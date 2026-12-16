@@ -22,7 +22,9 @@
 #include <random>
 #include <set>
 #include <thread>
+#include <arrow/array.h>
 #include <arrow/memory_pool.h>
+#include <arrow/table.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/logger/logger.h>
@@ -30,7 +32,10 @@
 #include <zvec/db/config.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/index/common/delete_store.h"
+#include "db/index/common/id_map.h"
 #include "db/index/common/version_manager.h"
+#include "db/index/segment/segment.h"
 #include "db/index/storage/parquet_memory_pool.h"
 #include "db/index/storage/wal/wal_file.h"
 
@@ -1584,18 +1589,28 @@ TEST_P(ParquetReadBudgetTest, UnorderedBatchFetchMatchesForwardBudget) {
                                         forward_keys.rend());
 
   // At 3.5 MiB headroom, both forward and reverse order must succeed without
-  // extra full-result materialization inside the Parquet budget pool.
+  // extra full-result materialization inside the Parquet budget pool or chunk
+  // halving (single-pass decode allocates ~96 MiB for the 32 MiB column;
+  // halving 480 -> 240 -> 240 would roughly double allocations to ~190+ MiB).
+  auto *arrow_pool = detail::parquet_memory_pool();
   Pressure pressure((7u << 19));  // 3.5 MiB
   ASSERT_TRUE(pressure.active());
+  std::vector<int64_t> deltas;
   for (const auto &keys_req : {forward_keys, reverse_keys}) {
+    const int64_t before = arrow_pool->total_bytes_allocated();
     auto res = collection_->fetch(keys_req, std::nullopt, false);
+    const int64_t delta = arrow_pool->total_bytes_allocated() - before;
     ASSERT_TRUE(res.has_value()) << res.error().message();
     ASSERT_EQ(res->size(), keys_req.size());
     for (const auto &key : keys_req) {
       ASSERT_NE(res->at(key), nullptr);
       EXPECT_EQ(res->at(key)->get<std::string>("label"), expected_label);
     }
+    EXPECT_LT(delta, 140LL << 20);
+    deltas.push_back(delta);
   }
+  ASSERT_EQ(deltas.size(), 2u);
+  EXPECT_LT(std::abs(deltas[0] - deltas[1]), 4LL << 20);
 }
 
 TEST_P(ParquetReadBudgetTest, MultiSegmentIndexedDdlScalesUnderFixedBudget) {
@@ -2872,6 +2887,226 @@ TEST_P(ParquetReadBudgetTest, WideTable140FlushesOptimizeThenImmediateFetch) {
       EXPECT_EQ(s0->size(), 3010u);
       EXPECT_EQ(s0->rfind("r" + std::to_string(i) + "_f0_", 0), 0u);
     }
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, MultiColumnBatchFetchAccountsTemporaryTables) {
+  constexpr int kRows = 512;
+  constexpr int kCols = 12;
+  constexpr size_t kStrLen = 2048;
+
+  CollectionSchema schema("multi_col_fetch_budget");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(
+      std::make_shared<FieldSchema>("id", DataType::INT32, false));
+  for (int c = 0; c < kCols; ++c) {
+    schema.add_field(std::make_shared<FieldSchema>("s" + std::to_string(c),
+                                                   DataType::STRING, false));
+  }
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  std::vector<std::string> pks;
+  pks.reserve(kRows);
+  {
+    std::vector<Doc> docs(kRows);
+    for (int r = 0; r < kRows; ++r) {
+      const std::string pk = "pk_" + std::to_string(r);
+      docs[r].set_pk(pk);
+      docs[r].set<int32_t>("id", r);
+      for (int c = 0; c < kCols; ++c) {
+        std::string val =
+            "r" + std::to_string(r) + "_c" + std::to_string(c) + "_";
+        val.append(kStrLen - val.size(), static_cast<char>('a' + ((r + c) % 26)));
+        docs[r].set<std::string>("s" + std::to_string(c), std::move(val));
+      }
+      pks.push_back(pk);
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  }
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+
+  auto verify_under_4mib = [&](bool has_extra) {
+    SCOPED_TRACE(has_extra ? "multi_file_after_add_column" : "single_file");
+    auto *default_pool = arrow::default_memory_pool();
+    auto *managed_pool = detail::parquet_memory_pool();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      Pressure pressure(4u << 20);
+      ASSERT_TRUE(pressure.active());
+      const int64_t def_before = default_pool->total_bytes_allocated();
+      const int64_t mgr_before = managed_pool->total_bytes_allocated();
+      auto res = collection_->fetch(pks);
+      const int64_t def_delta =
+          default_pool->total_bytes_allocated() - def_before;
+      const int64_t mgr_delta =
+          managed_pool->total_bytes_allocated() - mgr_before;
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      ASSERT_EQ(res->size(), static_cast<size_t>(kRows));
+      for (int r = 0; r < kRows; ++r) {
+        const auto &doc = res->at(pks[r]);
+        ASSERT_NE(doc, nullptr);
+        EXPECT_EQ(doc->get<int32_t>("id"), r);
+        if (has_extra) {
+          EXPECT_EQ(doc->get<int32_t>("extra"), r + 7);
+        }
+        auto s0 = doc->get<std::string>("s0");
+        auto s11 = doc->get<std::string>("s11");
+        ASSERT_TRUE(s0.has_value());
+        ASSERT_TRUE(s11.has_value());
+        EXPECT_EQ(s0->size(), kStrLen);
+        EXPECT_EQ(s11->size(), kStrLen);
+        EXPECT_EQ(s0->rfind("r" + std::to_string(r) + "_c0_", 0), 0u);
+        EXPECT_EQ(s11->rfind("r" + std::to_string(r) + "_c11_", 0), 0u);
+      }
+      // Temporary Arrow tables must stay in parquet_memory_pool() rather than
+      // allocating ~12 MiB (or ~3 MiB post-DDL) in arrow::default_memory_pool().
+      EXPECT_LT(def_delta, 64LL << 10);
+      EXPECT_GT(mgr_delta, 1LL << 20);
+    }
+  };
+
+  // 1. Single-file 12-column wide table under 4 MiB headroom.
+  ASSERT_NO_FATAL_FAILURE(verify_under_4mib(/*has_extra=*/false));
+
+  // 2. Multi-file layout after add_column under 4 MiB headroom.
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  ASSERT_TRUE(collection_->add_column(extra, "id + 7").ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(verify_under_4mib(/*has_extra=*/true));
+}
+
+TEST_P(ParquetReadBudgetTest, BufferedFallbackStringGatherBudget) {
+  // Exercise SegmentImpl::fetch_normal's general multi-block + reordered gather
+  // path (post-add_column across 2 persisted blocks with unordered rows,
+  // STRING + BINARY + LOCAL_ROW_ID columns) to verify no default_memory_pool()
+  // escape and clean OOM propagation.
+  CollectionSchema schema("buffered_fallback_string_gather");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(
+      std::make_shared<FieldSchema>("id", DataType::INT32, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("text", DataType::STRING, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("blob", DataType::BINARY, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  constexpr int kPerBlock = 256;
+  constexpr size_t kPayloadLen = 2048;
+  for (int blk = 0; blk < 2; ++blk) {
+    std::vector<Doc> docs(kPerBlock);
+    for (int i = 0; i < kPerBlock; ++i) {
+      const int id = blk * kPerBlock + i;
+      docs[i].set_pk("pk_" + std::to_string(id));
+      docs[i].set<int32_t>("id", id);
+      std::string txt = "t" + std::to_string(id) + "_";
+      txt.append(kPayloadLen - txt.size(), static_cast<char>('a' + (id % 26)));
+      std::string bin = "b" + std::to_string(id) + "_";
+      bin.append(kPayloadLen - bin.size(), static_cast<char>('A' + (id % 26)));
+      docs[i].set<std::string>("text", std::move(txt));
+      docs[i].set<std::string>("blob", std::move(bin));
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  ASSERT_TRUE(collection_->add_column(extra, "id * 2").ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  // Interleave rows across both blocks in reverse order so fetch_normal takes
+  // the general multi-block reorder path via Segment::fetch(columns, rows).
+  std::vector<int> rows;
+  rows.reserve(kPerBlock * 2);
+  for (int i = kPerBlock - 1; i >= 0; --i) {
+    rows.push_back(kPerBlock + i);
+    rows.push_back(i);
+  }
+
+  // Close collection before opening the persisted segment directly so RocksDB
+  // IDMap has no open lock contention.
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+
+  // Open the persisted segment directly via Segment::Open (same path used by
+  // SQL/projection callers calling Segment::fetch(columns, rows)).
+  auto vm_res = VersionManager::Recovery(path_);
+  ASSERT_TRUE(vm_res.has_value()) << vm_res.error().message();
+  const auto &persisted =
+      vm_res.value()->get_current_version().persisted_segment_metas();
+  ASSERT_FALSE(persisted.empty());
+  auto seg_schema = std::make_shared<CollectionSchema>(
+      vm_res.value()->get_current_version().schema());
+  auto id_map = IDMap::CreateAndOpen(
+      seg_schema->name(), FileHelper::MakeFilePath(path_, FileID::ID_FILE, 0),
+      false, true);
+  ASSERT_NE(id_map, nullptr);
+  auto del_store = DeleteStore::CreateAndLoad(
+      seg_schema->name(),
+      FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, 0));
+  ASSERT_NE(del_store, nullptr);
+  SegmentOptions seg_opts;
+  seg_opts.read_only_ = true;
+  seg_opts.enable_mmap_ = false;
+  auto seg_res = Segment::Open(path_, *seg_schema, **persisted.begin(), id_map,
+                               del_store, vm_res.value(), seg_opts);
+  ASSERT_TRUE(seg_res.has_value()) << seg_res.error().message();
+  auto seg = seg_res.value();
+
+  const std::vector<std::string> cols{LOCAL_ROW_ID, "id", "extra", "text",
+                                      "blob"};
+  auto *default_pool = arrow::default_memory_pool();
+  auto *managed_pool = detail::parquet_memory_pool();
+
+  // 1. Ample headroom: general multi-block reorder succeeds without leaking
+  // ~2 MiB of STRING/BINARY data into arrow::default_memory_pool().
+  {
+    Pressure pressure(8u << 20);
+    ASSERT_TRUE(pressure.active());
+    const int64_t def_before = default_pool->total_bytes_allocated();
+    const int64_t mgr_before = managed_pool->total_bytes_allocated();
+    auto tbl_res = seg->fetch(cols, rows);
+    const int64_t def_delta =
+        default_pool->total_bytes_allocated() - def_before;
+    const int64_t mgr_delta =
+        managed_pool->total_bytes_allocated() - mgr_before;
+    ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().ToString();
+    auto tbl = std::move(*tbl_res);
+    ASSERT_NE(tbl, nullptr);
+    ASSERT_EQ(tbl->num_rows(), static_cast<int64_t>(rows.size()));
+    auto row_ids =
+        std::static_pointer_cast<arrow::UInt64Array>(tbl->column(0)->chunk(0));
+    auto ids =
+        std::static_pointer_cast<arrow::Int32Array>(tbl->column(1)->chunk(0));
+    auto extras =
+        std::static_pointer_cast<arrow::Int32Array>(tbl->column(2)->chunk(0));
+    auto texts =
+        std::static_pointer_cast<arrow::StringArray>(tbl->column(3)->chunk(0));
+    auto blobs =
+        std::static_pointer_cast<arrow::BinaryArray>(tbl->column(4)->chunk(0));
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const int id = rows[i];
+      EXPECT_EQ(row_ids->Value(static_cast<int64_t>(i)),
+                static_cast<uint64_t>(id));
+      EXPECT_EQ(ids->Value(static_cast<int64_t>(i)), id);
+      EXPECT_EQ(extras->Value(static_cast<int64_t>(i)), id * 2);
+      EXPECT_EQ(texts->GetString(static_cast<int64_t>(i)).rfind(
+                    "t" + std::to_string(id) + "_", 0),
+                0u);
+      EXPECT_EQ(blobs->GetString(static_cast<int64_t>(i)).rfind(
+                    "b" + std::to_string(id) + "_", 0),
+                0u);
+    }
+    EXPECT_LT(def_delta, 64LL << 10);
+    EXPECT_GT(mgr_delta, 1LL << 20);
+  }
+
+  // 2. Tight headroom (512 KiB < 2 MiB output): budgeted array-slice builder
+  // refuses cleanly with OutOfMemory rather than silently bypassing the budget.
+  {
+    Pressure pressure(512u << 10);
+    ASSERT_TRUE(pressure.active());
+    auto tbl_res = seg->fetch(cols, rows);
+    EXPECT_TRUE(tbl_res.status().IsOutOfMemory())
+        << tbl_res.status().ToString();
   }
 }
 

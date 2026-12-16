@@ -62,6 +62,7 @@
 #include "db/index/storage/bufferpool_forward_store.h"
 #include "db/index/storage/memory_forward_store.h"
 #include "db/index/storage/mmap_forward_store.h"
+#include "db/index/storage/parquet_memory_pool.h"
 #include "db/index/storage/store_helper.h"
 #include "db/index/storage/wal/wal_file.h"
 #include "zvec/core/framework/index_provider.h"
@@ -3186,14 +3187,25 @@ arrow::Result<TablePtr> SegmentImpl::fetch_shared_block(
   }
   if (!store) return TablePtr(nullptr);
 
-  auto finish = [&](arrow::ChunkedArrayVector arrays) -> TablePtr {
+  arrow::MemoryPool *row_id_pool = !options_.enable_mmap_
+                                       ? detail::parquet_memory_pool()
+                                       : arrow::default_memory_pool();
+  auto finish =
+      [&](arrow::ChunkedArrayVector arrays) -> arrow::Result<TablePtr> {
     if (has_row_id) {
       // The synthetic ID is segment-local, even for a single persisted block.
-      arrow::UInt64Builder builder;
-      if (!builder.Reserve(segment_doc_ids.size()).ok()) return nullptr;
+      arrow::UInt64Builder builder(row_id_pool);
+      auto status = builder.Reserve(segment_doc_ids.size());
+      if (!status.ok()) {
+        if (status.IsOutOfMemory()) return status;
+        return TablePtr(nullptr);
+      }
       for (int row : segment_doc_ids) builder.UnsafeAppend(row);
       auto ids = builder.Finish();
-      if (!ids.ok()) return nullptr;
+      if (!ids.ok()) {
+        if (ids.status().IsOutOfMemory()) return ids.status();
+        return TablePtr(nullptr);
+      }
       arrays[row_id_column] = std::make_shared<arrow::ChunkedArray>(*ids);
     }
     return arrow::Table::Make(result_schema, std::move(arrays),
@@ -3212,11 +3224,11 @@ arrow::Result<TablePtr> SegmentImpl::fetch_shared_block(
     }
     return true;
   };
-  auto finish_gather = [&](const TablePtr &table) -> TablePtr {
-    if (!matches(table, segment_doc_ids.size())) return nullptr;
+  auto finish_gather = [&](const TablePtr &table) -> arrow::Result<TablePtr> {
+    if (!matches(table, segment_doc_ids.size())) return TablePtr(nullptr);
     for (const auto &array : table->columns()) {
       if (array->num_chunks() != 1 || array->length() != table->num_rows())
-        return nullptr;
+        return TablePtr(nullptr);
     }
     auto arrays = table->columns();
     if (has_row_id) arrays.insert(arrays.begin() + row_id_column, nullptr);
@@ -3360,9 +3372,43 @@ arrow::Result<TablePtr> SegmentImpl::fetch_normal(
   if (shared) {
     return shared;
   }
-  // Store scalars per column: column_index -> (output_row, scalar)
+  // Buffered mode accounts all staging Arrow buffers in parquet_memory_pool()
+  // and avoids Arrow's GetScalar() heap string copies on multi-block / reordered
+  // gathers. Mmap mode preserves its existing default_memory_pool() path.
+  const bool buffered_mode = !options_.enable_mmap_;
+  arrow::MemoryPool *staging_pool =
+      buffered_mode ? detail::parquet_memory_pool()
+                    : arrow::default_memory_pool();
+
+  // Direct multi-file assembly: when add_column splits columns across sibling
+  // files that each cover all requested rows in exact output order, combine
+  // their already-materialized arrays directly with zero copying.
+  const auto local_row_id_count =
+      std::count(columns.begin(), columns.end(), LOCAL_ROW_ID);
+  bool can_direct_assemble = local_row_id_count <= 1;
+  std::vector<std::shared_ptr<arrow::ChunkedArray>> direct_columns(
+      columns.size());
+  size_t direct_filled = 0;
+  const size_t expected_direct_cols =
+      columns.size() - static_cast<size_t>(local_row_id_count);
+
+  // Buffered array-slice gather state (avoids GetScalar heap string copies).
+  struct ArraySliceRef {
+    int output_row;
+    size_t array_idx;
+    int64_t local_row;
+    bool operator<(const ArraySliceRef &other) const {
+      return output_row < other.output_row;
+    }
+  };
+  std::vector<std::vector<std::shared_ptr<arrow::Array>>> buffered_col_arrays(
+      buffered_mode ? columns.size() : 0);
+  std::vector<std::vector<ArraySliceRef>> buffered_col_refs(
+      buffered_mode ? columns.size() : 0);
+
+  // Mmap scalar gather state (unchanged).
   std::vector<std::vector<std::pair<int, std::shared_ptr<arrow::Scalar>>>>
-      column_results(columns.size());
+      column_results(buffered_mode ? 0 : columns.size());
 
   // Collect segment-local row IDs when LOCAL_ROW_ID is requested.
   std::vector<std::pair<int, uint64_t>> segment_row_id_values;
@@ -3465,86 +3511,137 @@ arrow::Result<TablePtr> SegmentImpl::fetch_normal(
       return arrow::Status::ExecutionError("Incomplete block table read");
     }
 
-    // A complete block already has the requested row order. Reuse its owned
-    // arrays instead of converting them to scalars and rebuilding them.
-    if (block_request_map.size() == 1 &&
-        block_table->num_rows() ==
-            static_cast<int64_t>(segment_doc_ids.size()) &&
-        block_table->num_columns() == static_cast<int>(fetch_columns.size())) {
-      const auto &rows = col_to_rows.begin()->second;
-      bool complete = rows.size() == segment_doc_ids.size();
-      for (size_t row = 0; complete && row < rows.size(); ++row) {
-        complete = rows[row].first == static_cast<int>(row);
+    // Check whether this block covers every requested row in exact output order
+    // for all of its fetched columns (common for both single-file and
+    // post-add_column multi-file layouts on a single physical block).
+    bool block_exact_order =
+        can_direct_assemble &&
+        block_table->num_rows() == static_cast<int64_t>(segment_doc_ids.size());
+    if (block_exact_order) {
+      const auto &first_rows = col_to_rows.at(fetch_columns[0]);
+      block_exact_order = first_rows.size() == segment_doc_ids.size();
+      for (size_t row = 0; block_exact_order && row < first_rows.size();
+           ++row) {
+        block_exact_order = first_rows[row].first == static_cast<int>(row);
       }
       for (const auto &entry : col_to_rows) {
-        complete = complete && entry.second == rows;
+        block_exact_order = block_exact_order && entry.second == first_rows;
       }
-      const auto local_row_id_count =
-          std::count(columns.begin(), columns.end(), LOCAL_ROW_ID);
-      complete = complete && local_row_id_count <= 1 &&
-                 fetch_columns.size() + local_row_id_count == columns.size();
-      std::vector<std::shared_ptr<arrow::ChunkedArray>> arrays(columns.size());
-      for (size_t col = 0; complete && col < columns.size(); ++col) {
-        if (columns[col] == LOCAL_ROW_ID) continue;
-        const auto it = std::lower_bound(fetch_columns.begin(),
-                                         fetch_columns.end(), columns[col]);
-        complete = it != fetch_columns.end() && *it == columns[col];
-        if (!complete) break;
-        const auto &array = block_table->column(it - fetch_columns.begin());
-        complete = array->num_chunks() == 1 &&
-                   array->length() == block_table->num_rows() &&
-                   array->type()->Equals(result_schema->field(col)->type());
-        arrays[col] = array;
-      }
-      if (complete) {
-        if (local_row_id_count == 1) {
-          arrow::UInt64Builder builder;
-          auto status = builder.Reserve(segment_doc_ids.size());
-          for (int row : segment_doc_ids) {
-            if (!status.ok()) break;
-            status = builder.Append(static_cast<uint64_t>(row));
-          }
-          std::shared_ptr<arrow::Array> array;
-          if (status.ok()) status = builder.Finish(&array);
-          if (!status.ok()) {
-            LOG_ERROR("Build row IDs failed: %s", status.ToString().c_str());
-            return status;
-          }
-          const auto pos =
-              std::find(columns.begin(), columns.end(), LOCAL_ROW_ID);
-          arrays[pos - columns.begin()] =
-              std::make_shared<arrow::ChunkedArray>(std::move(array));
+    }
+    if (block_exact_order) {
+      bool all_match = true;
+      for (size_t i = 0; i < fetch_columns.size(); ++i) {
+        const std::string &col = fetch_columns[i];
+        auto col_it = std::find(columns.begin(), columns.end(), col);
+        if (col_it == columns.end()) {
+          all_match = false;
+          break;
         }
-        return arrow::Table::Make(result_schema, std::move(arrays),
-                                  segment_doc_ids.size());
+        const size_t col_index = std::distance(columns.begin(), col_it);
+        const auto &array = block_table->column(i);
+        if (direct_columns[col_index] != nullptr || array->num_chunks() != 1 ||
+            array->length() != block_table->num_rows() ||
+            !array->type()->Equals(result_schema->field(col_index)->type())) {
+          all_match = false;
+          break;
+        }
+      }
+      if (all_match) {
+        for (size_t i = 0; i < fetch_columns.size(); ++i) {
+          auto col_it =
+              std::find(columns.begin(), columns.end(), fetch_columns[i]);
+          const size_t col_index = std::distance(columns.begin(), col_it);
+          direct_columns[col_index] = block_table->column(i);
+          ++direct_filled;
+        }
+        continue;
       }
     }
 
-    // Fill results
+    // Fall back from direct assembly: migrate any columns already collected
+    // directly into the general gather buffers so no data is lost.
+    auto append_block_column =
+        [&](size_t col_index,
+            const std::shared_ptr<arrow::ChunkedArray> &chunked,
+            const std::vector<std::pair<int, int>> &row_map) -> arrow::Status {
+      std::shared_ptr<arrow::Array> flat_array;
+      if (chunked->num_chunks() == 1) {
+        flat_array = chunked->chunk(0);
+      } else {
+        ARROW_ASSIGN_OR_RAISE(
+            flat_array, arrow::Concatenate(chunked->chunks(), staging_pool));
+      }
+      if (buffered_mode) {
+        auto &arrs = buffered_col_arrays[col_index];
+        const size_t array_idx = arrs.size();
+        arrs.push_back(std::move(flat_array));
+        auto &refs = buffered_col_refs[col_index];
+        refs.reserve(refs.size() + row_map.size());
+        for (const auto &[output_row, local_row] : row_map) {
+          refs.push_back({output_row, array_idx, local_row});
+        }
+      } else {
+        for (const auto &[output_row, local_row] : row_map) {
+          auto scalar_result = flat_array->GetScalar(local_row);
+          if (!scalar_result.ok()) return scalar_result.status();
+          column_results[col_index].emplace_back(
+              output_row, std::move(scalar_result.ValueOrDie()));
+        }
+      }
+      return arrow::Status::OK();
+    };
+
+    if (can_direct_assemble) {
+      can_direct_assemble = false;
+      if (direct_filled > 0) {
+        std::vector<std::pair<int, int>> identity_map;
+        identity_map.reserve(segment_doc_ids.size());
+        for (size_t r = 0; r < segment_doc_ids.size(); ++r) {
+          identity_map.emplace_back(static_cast<int>(r), static_cast<int>(r));
+        }
+        for (size_t c = 0; c < direct_columns.size(); ++c) {
+          if (!direct_columns[c]) continue;
+          ARROW_RETURN_NOT_OK(
+              append_block_column(c, direct_columns[c], identity_map));
+          direct_columns[c].reset();
+        }
+      }
+    }
+
+    // Fill results for this block.
     for (size_t i = 0; i < fetch_columns.size(); ++i) {
       const std::string &col = fetch_columns[i];
       auto col_it = std::find(columns.begin(), columns.end(), col);
       if (col_it == columns.end()) continue;
       size_t col_index = std::distance(columns.begin(), col_it);
-
-      auto chunked_array = block_table->column(i)->chunks();
-      auto flat_array_res =
-          arrow::Concatenate(chunked_array, arrow::default_memory_pool());
-      if (!flat_array_res.ok()) {
-        LOG_ERROR("Concatenate failed: %s",
-                  flat_array_res.status().message().c_str());
-        return flat_array_res.status();
-      }
-      auto flat_array = flat_array_res.ValueOrDie();
-
-      for (size_t j = 0; j < fetch_block_rows.size(); ++j) {
-        auto scalar_result = flat_array->GetScalar(j);
-        if (!scalar_result.ok()) return scalar_result.status();
-        int output_row = output_to_result_index[j].first;
-        column_results[col_index].emplace_back(
-            output_row, std::move(scalar_result.ValueOrDie()));
-      }
+      ARROW_RETURN_NOT_OK(append_block_column(
+          col_index, block_table->column(i), output_to_result_index));
     }
+  }
+
+  // If every non-LOCAL_ROW_ID column was assembled directly across 1+ sibling
+  // files, finish without any copying or scalar conversion.
+  if (can_direct_assemble && direct_filled == expected_direct_cols) {
+    if (local_row_id_count == 1) {
+      arrow::UInt64Builder builder(staging_pool);
+      auto status = builder.Reserve(segment_doc_ids.size());
+      for (int row : segment_doc_ids) {
+        if (!status.ok()) break;
+        status = builder.Append(static_cast<uint64_t>(row));
+      }
+      std::shared_ptr<arrow::Array> array;
+      if (status.ok()) status = builder.Finish(&array);
+      if (!status.ok()) {
+        LOG_ERROR("Build row IDs failed: %s", status.ToString().c_str());
+        return status;
+      }
+      const auto pos =
+          std::find(columns.begin(), columns.end(), LOCAL_ROW_ID);
+      direct_columns[pos - columns.begin()] =
+          std::make_shared<arrow::ChunkedArray>(std::move(array));
+    }
+    return arrow::Table::Make(result_schema, std::move(direct_columns),
+                              segment_doc_ids.size());
   }
 
   // Phase 3: Construct result arrays
@@ -3558,6 +3655,41 @@ arrow::Result<TablePtr> SegmentImpl::fetch_normal(
     if (col == LOCAL_ROW_ID) {
       has_segment_row_id_column = true;
       segment_row_id_col_index = col_index;
+      continue;
+    }
+
+    if (buffered_mode) {
+      auto &refs = buffered_col_refs[col_index];
+      std::sort(refs.begin(), refs.end());
+      auto field_type =
+          result_schema->field(static_cast<int>(col_index))->type();
+      ARROW_ASSIGN_OR_RAISE(auto builder,
+                            arrow::MakeBuilder(field_type, staging_pool));
+      ARROW_RETURN_NOT_OK(builder->Reserve(segment_doc_ids.size()));
+
+      const auto &src_arrays = buffered_col_arrays[col_index];
+      std::vector<arrow::ArraySpan> spans;
+      spans.reserve(src_arrays.size());
+      for (const auto &arr : src_arrays) {
+        spans.emplace_back(*arr->data());
+      }
+
+      auto it = refs.begin();
+      for (int r = 0; r < static_cast<int>(segment_doc_ids.size()); ++r) {
+        while (it != refs.end() && it->output_row < r) {
+          ++it;
+        }
+        if (it != refs.end() && it->output_row == r) {
+          ARROW_RETURN_NOT_OK(
+              builder->AppendArraySlice(spans[it->array_idx], it->local_row, 1));
+        } else {
+          ARROW_RETURN_NOT_OK(builder->AppendNull());
+        }
+      }
+      ARROW_ASSIGN_OR_RAISE(result_arrays[col_index], builder->Finish());
+      // Release source arrays for this column before building the next column.
+      buffered_col_arrays[col_index].clear();
+      refs.clear();
       continue;
     }
 
@@ -3579,8 +3711,8 @@ arrow::Result<TablePtr> SegmentImpl::fetch_normal(
       }
     }
 
-    auto status = ConvertScalarVectorToArrayByType(ordered_scalars,
-                                                   &result_arrays[col_index]);
+    auto status = ConvertScalarVectorToArrayByType(
+        ordered_scalars, &result_arrays[col_index], staging_pool);
     if (!status.ok()) {
       LOG_ERROR("Failed to convert scalars to array for column '%s': %s",
                 col.c_str(), status.message().c_str());
@@ -3597,7 +3729,7 @@ arrow::Result<TablePtr> SegmentImpl::fetch_normal(
       values.push_back(segment_row_id);
     }
 
-    arrow::UInt64Builder builder;
+    arrow::UInt64Builder builder(staging_pool);
     auto s = builder.AppendValues(values);
     if (!s.ok()) {
       LOG_ERROR("Failed to append values to builder: %s", s.message().c_str());
