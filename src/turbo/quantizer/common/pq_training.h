@@ -196,9 +196,9 @@ struct PqTraining {
     };
     int ret =
         model.opq.train(data.data(), num, name, train,
-                        [&](const float *rotated, size_t count, float *x_hat) {
+                        [&](const float *rotated, size_t nrows, float *x_hat) {
                           return pq_reconstruct_batch<Pq::kNumCentroids>(
-                              rotated, count, pq.original_dim_,
+                              rotated, nrows, pq.original_dim_,
                               model.centroid_ptrs_cache, pq.l2_batch_fn_,
                               [&](size_t m) { return pq.chunk_dim(m); }, x_hat);
                         });
