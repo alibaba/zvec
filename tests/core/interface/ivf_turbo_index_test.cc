@@ -1038,7 +1038,8 @@ TEST(IVFTraining, ForcedPagingStillHonorsExplicitStoragePath) {
     EXPECT_EQ(0, pool.init(previous));
   });
   ASSERT_EQ(0, pool.init(32UL << 20));
-  constexpr uint32_t count = 64U, dim = 16384U;
+  constexpr uint32_t count = 32U, dim = 4096U;
+  constexpr size_t tight = (5UL << 20) / 4;
   const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, dim);
   core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params());
@@ -1054,19 +1055,31 @@ TEST(IVFTraining, ForcedPagingStillHonorsExplicitStoragePath) {
       core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
   ailego::Params level, params;
   level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
-  level.set(core::CLUSTER_TRAINING_STORAGE_PATH, path + ".training");
   level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
   level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
   params.set(key, level);
   params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
-  core::IVFBuilder builder;
-  ASSERT_EQ(0, builder.init(meta, params));
   auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
   {
-    // Resident 64x16384 fits in 6.5 MiB, but explicit storage path must still
-    // force paging (which requires ~7.5 MiB) and fail under 6.5 MiB.
+    // A single full batch (512 KiB) fits resident within 1.25 MiB on every
+    // platform page size (4 KiB and 16 KiB).
+    core::IVFBuilder resident_builder;
+    ASSERT_EQ(0, resident_builder.init(meta, params));
     const size_t fixed = pool.external_used() + pool.metadata_used();
-    const size_t tight = (13UL << 20) / 2;
+    ASSERT_GT(pool.capacity(), fixed + tight);
+    ailego::MemoryReservation filler;
+    filler.add(pool.capacity() - fixed - tight);
+    ASSERT_EQ(0, resident_builder.train(threads, input));
+  }
+
+  level.set(core::CLUSTER_TRAINING_STORAGE_PATH, path + ".training");
+  params.set(key, level);
+  core::IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(meta, params));
+  {
+    // Explicit storage path must still force paging, whose writable storage
+    // metadata alone exceeds 1.25 MiB on both 4 KiB and 16 KiB pages.
+    const size_t fixed = pool.external_used() + pool.metadata_used();
     ASSERT_GT(pool.capacity(), fixed + tight);
     ailego::MemoryReservation filler;
     filler.add(pool.capacity() - fixed - tight);
