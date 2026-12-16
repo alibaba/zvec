@@ -485,7 +485,8 @@ class MockSegment : public Segment {
   Status create_scalar_index(
       const std::vector<std::string> &columns,
       const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) override {
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 
@@ -510,7 +511,8 @@ class MockSegment : public Segment {
   Status create_fts_index(const std::string &column,
                           const IndexParams::Ptr &index_params,
                           SegmentMeta::Ptr *new_segment_meta,
-                          FtsIndexer::Ptr *output_fts_indexer) override {
+                          FtsIndexer::Ptr *output_fts_indexer,
+                          UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 

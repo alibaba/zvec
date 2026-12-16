@@ -227,10 +227,11 @@ class SegmentImpl : public Segment,
 
   bool all_vector_index_ready() const override;
 
-  Status create_scalar_index(const std::vector<std::string> &columns,
-                             const IndexParams::Ptr &index_params,
-                             SegmentMeta::Ptr *new_segment_meta,
-                             InvertedIndexer::Ptr *new_scalar_indexer) override;
+  Status create_scalar_index(
+      const std::vector<std::string> &columns,
+      const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
   Status drop_scalar_index(const std::vector<std::string> &columns,
                            SegmentMeta::Ptr *new_segment_meta,
@@ -240,10 +241,10 @@ class SegmentImpl : public Segment,
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
       const InvertedIndexer::Ptr &scalar_indexer) override;
 
-  Status create_fts_index(const std::string &column,
-                          const IndexParams::Ptr &index_params,
-                          SegmentMeta::Ptr *new_segment_meta,
-                          FtsIndexer::Ptr *output_fts_indexer) override;
+  Status create_fts_index(
+      const std::string &column, const IndexParams::Ptr &index_params,
+      SegmentMeta::Ptr *new_segment_meta, FtsIndexer::Ptr *output_fts_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
   Status drop_fts_index(const std::string &column,
                         SegmentMeta::Ptr *new_segment_meta,
@@ -2192,10 +2193,11 @@ bool SegmentImpl::all_vector_index_ready() const {
   return true;
 }
 
-Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
-                                        const IndexParams::Ptr &index_params,
-                                        SegmentMeta::Ptr *segment_meta,
-                                        InvertedIndexer::Ptr *scalar_indexer) {
+Status SegmentImpl::create_scalar_index(
+    const std::vector<std::string> &columns,
+    const IndexParams::Ptr &index_params, SegmentMeta::Ptr *segment_meta,
+    InvertedIndexer::Ptr *scalar_indexer,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   // validate
   std::vector<FieldSchema> fields;
   std::vector<std::string> field_names;
@@ -2241,11 +2243,19 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
   std::string new_invert_index_path =
       FileHelper::MakeInvertIndexPath(path_, id(), block_id);
 
+  UnpublishedArtifactGuard artifact_guard;
   Status s;
   InvertedIndexer::Ptr new_scalar_indexer{nullptr};
   if (invert_indexers_) {
+    const bool existed = FileHelper::DirectoryExists(new_invert_index_path);
     s = invert_indexers_->create_snapshot(new_invert_index_path);
-    CHECK_RETURN_STATUS(s);
+    if (!s.ok()) {
+      if (!existed && FileHelper::DirectoryExists(new_invert_index_path)) {
+        FileHelper::RemoveDirectory(new_invert_index_path);
+      }
+      return s;
+    }
+    artifact_guard.add_directory(new_invert_index_path);
 
     auto inverted_fields_ptr = collection_schema_->invert_fields();
     std::vector<FieldSchema> inverted_fields;
@@ -2272,6 +2282,9 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
       CHECK_RETURN_STATUS(s);
     }
   } else {
+    if (!FileHelper::DirectoryExists(new_invert_index_path)) {
+      artifact_guard.add_directory(new_invert_index_path);
+    }
     new_scalar_indexer = InvertedIndexer::CreateAndOpen(
         collection_schema_->name(), new_invert_index_path, true, fields, false);
     if (!new_scalar_indexer) {
@@ -2290,6 +2303,10 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
   while (true) {
     auto batch = reader->Next();
     if (!batch.ok()) {
+      if (batch.status().IsOutOfMemory()) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "reader next failed: " + batch.status().message());
+      }
       return Status::InternalError("reader next failed: ",
                                    batch.status().message());
     }
@@ -2321,6 +2338,11 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
 
   *segment_meta = new_segment_meta;
   *scalar_indexer = new_scalar_indexer;
+  if (unpublished_artifacts) {
+    unpublished_artifacts->adopt(std::move(artifact_guard));
+  } else {
+    artifact_guard.disarm();
+  }
 
   return Status::OK();
 }
@@ -5594,10 +5616,10 @@ Result<std::vector<fts::FtsResult>> SegmentImpl::fts_search(
   return std::move(ret.value());
 }
 
-Status SegmentImpl::create_fts_index(const std::string &column,
-                                     const IndexParams::Ptr &index_params,
-                                     SegmentMeta::Ptr *out_segment_meta,
-                                     FtsIndexer::Ptr *out_fts_indexer) {
+Status SegmentImpl::create_fts_index(
+    const std::string &column, const IndexParams::Ptr &index_params,
+    SegmentMeta::Ptr *out_segment_meta, FtsIndexer::Ptr *out_fts_indexer,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   auto fts_params = std::dynamic_pointer_cast<FtsIndexParams>(index_params);
   if (!fts_params) {
     return Status::InvalidArgument("create_fts_index: not FtsIndexParams");
@@ -5633,21 +5655,31 @@ Status SegmentImpl::create_fts_index(const std::string &column,
   auto new_schema = std::make_shared<CollectionSchema>(*collection_schema_);
   new_schema->get_field(column)->set_index_params(index_params);
 
+  UnpublishedArtifactGuard artifact_guard;
   FtsIndexer::Ptr new_fts_indexer;
   if (fts_indexer_) {
     // Snapshot existing fts DB, then open the copy with current schema.
+    const bool existed = FileHelper::DirectoryExists(new_fts_path);
     auto s = fts_indexer_->create_snapshot(new_fts_path);
-    CHECK_RETURN_STATUS(s);
+    if (!s.ok()) {
+      if (!existed && FileHelper::DirectoryExists(new_fts_path)) {
+        FileHelper::RemoveDirectory(new_fts_path);
+      }
+      return s;
+    }
+    artifact_guard.add_directory(new_fts_path);
 
     new_fts_indexer = FtsIndexer::CreateAndOpen(
         new_fts_path, collection_schema_->fts_fields(), false);
   } else {
     // No existing fts DB — create a fresh one.
+    if (!FileHelper::DirectoryExists(new_fts_path)) {
+      artifact_guard.add_directory(new_fts_path);
+    }
     new_fts_indexer =
         FtsIndexer::CreateAndOpen(new_fts_path, new_schema->fts_fields(), true);
   }
   if (!new_fts_indexer) {
-    FileHelper::RemoveDirectory(new_fts_path);
     return Status::InternalError("create_fts_index: failed to open snapshot");
   }
 
@@ -5655,20 +5687,14 @@ Status SegmentImpl::create_fts_index(const std::string &column,
   // first so we can recreate with the new params.
   if (new_fts_indexer->has_field(column)) {
     auto s = new_fts_indexer->remove_field_indexer(column);
-    if (!s.ok()) {
-      FileHelper::RemoveDirectory(new_fts_path);
-      return s;
-    }
+    CHECK_RETURN_STATUS(s);
   }
 
   {
     auto new_field_schema = std::make_shared<FieldSchema>(
         column, field->data_type(), field->nullable(), index_params);
     auto s = new_fts_indexer->create_field_indexer(*new_field_schema);
-    if (!s.ok()) {
-      FileHelper::RemoveDirectory(new_fts_path);
-      return s;
-    }
+    CHECK_RETURN_STATUS(s);
   }
 
   // Scan forward store and replay all existing documents.
@@ -5678,7 +5704,11 @@ Status SegmentImpl::create_fts_index(const std::string &column,
     while (true) {
       auto batch = reader->Next();
       if (!batch.ok()) {
-        FileHelper::RemoveDirectory(new_fts_path);
+        if (batch.status().IsOutOfMemory()) {
+          return Status(
+              StatusCode::RESOURCE_EXHAUSTED,
+              "create_fts_index: scan failed: " + batch.status().message());
+        }
         return Status::InternalError("create_fts_index: scan failed: ",
                                      batch.status().message());
       }
@@ -5697,10 +5727,7 @@ Status SegmentImpl::create_fts_index(const std::string &column,
         if (!string_array->IsNull(i)) {
           auto s = new_fts_indexer->insert(column, seg_doc_id,
                                            string_array->GetString(i));
-          if (!s.ok()) {
-            FileHelper::RemoveDirectory(new_fts_path);
-            return s;
-          }
+          CHECK_RETURN_STATUS(s);
         }
         seg_doc_id++;
       }
@@ -5709,16 +5736,10 @@ Status SegmentImpl::create_fts_index(const std::string &column,
 
   // Seal the new field (flush + convert to BitPacked + drop side CFs).
   auto s = new_fts_indexer->seal(column);
-  if (!s.ok()) {
-    FileHelper::RemoveDirectory(new_fts_path);
-    return s;
-  }
+  CHECK_RETURN_STATUS(s);
 
   s = new_fts_indexer->flush();
-  if (!s.ok()) {
-    FileHelper::RemoveDirectory(new_fts_path);
-    return s;
-  }
+  CHECK_RETURN_STATUS(s);
 
   // Register the new block in segment meta.
   BlockMeta block;
@@ -5728,6 +5749,11 @@ Status SegmentImpl::create_fts_index(const std::string &column,
 
   *out_segment_meta = new_segment_meta;
   *out_fts_indexer = new_fts_indexer;
+  if (unpublished_artifacts) {
+    unpublished_artifacts->adopt(std::move(artifact_guard));
+  } else {
+    artifact_guard.disarm();
+  }
 
   return Status::OK();
 }

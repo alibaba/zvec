@@ -27,6 +27,7 @@
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
 #include "db/common/constants.h"
+#include "db/common/unpublished_artifact_guard.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/inverted_column/inverted_column_indexer.h"
@@ -152,7 +153,8 @@ class Segment {
   virtual Status create_scalar_index(
       const std::vector<std::string> &columns,
       const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status drop_scalar_index(
       const std::vector<std::string> &columns,
@@ -163,10 +165,10 @@ class Segment {
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
       const InvertedIndexer::Ptr &scalar_indexer) = 0;
 
-  virtual Status create_fts_index(const std::string &column,
-                                  const IndexParams::Ptr &index_params,
-                                  SegmentMeta::Ptr *new_segment_meta,
-                                  FtsIndexer::Ptr *output_fts_indexer) = 0;
+  virtual Status create_fts_index(
+      const std::string &column, const IndexParams::Ptr &index_params,
+      SegmentMeta::Ptr *new_segment_meta, FtsIndexer::Ptr *output_fts_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status drop_fts_index(const std::string &column,
                                 SegmentMeta::Ptr *new_segment_meta,

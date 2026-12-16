@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <filesystem>
 #include <future>
 #include <mutex>
 #include <set>
@@ -188,10 +189,11 @@ class ForwardFilterCollectionTest : public testing::TestWithParam<bool> {
                     vector.size() * sizeof(float)));
     return q;
   }
-  void reopen() {
+  void reopen(bool read_only = true) {
     ASSERT_TRUE(collection_->close().ok());
     collection_.reset();
-    auto opened = Collection::Open(path_, CollectionOptions{true, GetParam()});
+    auto opened =
+        Collection::Open(path_, CollectionOptions{read_only, GetParam()});
     ASSERT_TRUE(opened.has_value()) << opened.error().message();
     collection_ = opened.value();
     reset_probe();
@@ -1002,6 +1004,409 @@ TEST_P(ParquetReadBudgetTest, RecallRefusalDiscardsPartialSegmentResults) {
   ASSERT_FALSE(groups.has_value());
   EXPECT_EQ(groups.error().code(), StatusCode::RESOURCE_EXHAUSTED)
       << groups.error().message();
+}
+
+TEST_P(ParquetReadBudgetTest, CreateScalarIndexCleanupAndReopenRetry) {
+  auto count_matching_dirs_in = [&](const std::string &root,
+                                    const std::string &prefix,
+                                    const std::string &suffix) {
+    size_t total = 0;
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(root)) {
+      if (!entry.is_directory()) continue;
+      const auto name = entry.path().filename().string();
+      if (name.size() >= prefix.size() + suffix.size() &&
+          name.compare(0, prefix.size(), prefix) == 0 &&
+          name.compare(name.size() - suffix.size(), suffix.size(), suffix) ==
+              0) {
+        ++total;
+      }
+    }
+    return total;
+  };
+
+  // Single-segment: existing inverted index on "value", add second index on
+  // "tag" under memory pressure, then reopen and verify first retry succeeds.
+  CollectionSchema schema("scalar_index_cleanup");
+  schema.set_max_doc_count_per_segment(1000);
+  schema.add_field(std::make_shared<FieldSchema>(
+      "value", DataType::INT32, false,
+      std::make_shared<InvertIndexParams>(true)));
+  schema.add_field(
+      std::make_shared<FieldSchema>("tag", DataType::INT32, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("label", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  std::vector<Doc> docs(512);
+  for (int i = 0; i < 512; ++i) {
+    docs[i].set_pk("pk_" + std::to_string(i));
+    docs[i].set<int32_t>("value", i);
+    docs[i].set<int32_t>("tag", i % 16);
+    docs[i].set<std::string>("label",
+                             std::string(4096, 'a') + std::to_string(i));
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+  const std::string seg0_dir = FileHelper::MakeSegmentPath(path_, 0);
+  const size_t baseline_seg0_dirs =
+      count_matching_dirs_in(seg0_dir, "scalar.index.", ".rocksdb");
+  ASSERT_EQ(baseline_seg0_dirs, 1u);
+
+  {
+    Pressure pressure(1024);
+    ASSERT_TRUE(pressure.active());
+    auto s = collection_->create_index(
+        "tag", std::make_shared<InvertIndexParams>(true));
+    ASSERT_EQ(s.code(), StatusCode::RESOURCE_EXHAUSTED) << s.message();
+  }
+  // Segment 0 must not retain any unpublished RocksDB checkpoint directory.
+  EXPECT_EQ(count_matching_dirs_in(seg0_dir, "scalar.index.", ".rocksdb"),
+            baseline_seg0_dirs);
+
+  // Reopen resets block_id allocation from persisted meta; first retry must
+  // succeed without hitting an orphan RocksDB checkpoint directory.
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+  auto created = collection_->create_index(
+      "tag", std::make_shared<InvertIndexParams>(true));
+  ASSERT_TRUE(created.ok()) << created.message();
+
+  SearchQuery old_q;
+  old_q.topk_ = 16;
+  old_q.filter_ = "value = 42";
+  old_q.output_fields_ = std::vector<std::string>{"value", "tag"};
+  auto old_res = collection_->query(old_q);
+  ASSERT_TRUE(old_res.has_value()) << old_res.error().message();
+  ASSERT_EQ(old_res->size(), 1u);
+  EXPECT_EQ((*old_res)[0]->pk(), "pk_42");
+  EXPECT_EQ((*old_res)[0]->get<int32_t>("tag"), 42 % 16);
+
+  SearchQuery new_q;
+  new_q.topk_ = 64;
+  new_q.filter_ = "tag = 7";
+  new_q.output_fields_ = std::vector<std::string>{"value", "tag"};
+  auto new_res = collection_->query(new_q);
+  ASSERT_TRUE(new_res.has_value()) << new_res.error().message();
+  EXPECT_EQ(new_res->size(), 32u);
+}
+
+TEST_P(ParquetReadBudgetTest,
+       MultiSegmentScalarIndexLastSegmentFailureCleansUp) {
+  auto count_scalar_index_dirs = [&](const std::string &dir) {
+    size_t total = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      if (!entry.is_directory()) continue;
+      const auto name = entry.path().filename().string();
+      if (name.rfind("scalar.index.", 0) == 0 && name.size() >= 8 &&
+          name.compare(name.size() - 8, 8, ".rocksdb") == 0) {
+        ++total;
+      }
+    }
+    return total;
+  };
+
+  // Segment 0 has small labels that fit in 64 KiB; segment 1 has distinct
+  // 4 KiB labels that exhaust the budget during scan.
+  CollectionSchema schema("multi_seg_scalar_index_cleanup");
+  schema.set_max_doc_count_per_segment(1000);
+  schema.add_field(std::make_shared<FieldSchema>(
+      "value", DataType::INT32, false,
+      std::make_shared<InvertIndexParams>(true)));
+  schema.add_field(
+      std::make_shared<FieldSchema>("label", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  std::vector<Doc> seg0(128);
+  for (int i = 0; i < 128; ++i) {
+    seg0[i].set_pk("s0_" + std::to_string(i));
+    seg0[i].set<int32_t>("value", i);
+    seg0[i].set<std::string>("label", "short_" + std::to_string(i));
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(seg0)));
+  // Seal segment 0 via a schema change so segment 1 is a separate persisted
+  // segment with large labels.
+  ASSERT_TRUE(collection_
+                  ->add_column(std::make_shared<FieldSchema>(
+                                   "seal", DataType::INT32, true),
+                               "value")
+                  .ok());
+
+  std::vector<Doc> seg1(256);
+  for (int i = 0; i < 256; ++i) {
+    seg1[i].set_pk("s1_" + std::to_string(i));
+    seg1[i].set<int32_t>("value", 1000 + i);
+    seg1[i].set<std::string>("label",
+                             std::string(4096, 'b') + std::to_string(i));
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(seg1)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+
+  std::vector<std::string> seg_dirs;
+  for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+    if (!entry.is_directory()) continue;
+    const auto name = entry.path().filename().string();
+    if (!name.empty() &&
+        std::all_of(name.begin(), name.end(),
+                    [](unsigned char c) { return std::isdigit(c) != 0; })) {
+      seg_dirs.push_back(entry.path().string());
+    }
+  }
+  ASSERT_EQ(seg_dirs.size(), 2u);
+  for (const auto &dir : seg_dirs) {
+    ASSERT_EQ(count_scalar_index_dirs(dir), 1u) << dir;
+  }
+
+  {
+    Pressure pressure(64u << 10);
+    ASSERT_TRUE(pressure.active());
+    auto s = collection_->create_index(
+        "label", std::make_shared<InvertIndexParams>(false));
+    ASSERT_EQ(s.code(), StatusCode::RESOURCE_EXHAUSTED) << s.message();
+  }
+  // Both segment 0's completed snapshot and segment 1's failed snapshot must
+  // have been cleaned up.
+  for (const auto &dir : seg_dirs) {
+    EXPECT_EQ(count_scalar_index_dirs(dir), 1u) << dir;
+  }
+
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+  auto s = collection_->create_index(
+      "label", std::make_shared<InvertIndexParams>(false));
+  ASSERT_TRUE(s.ok()) << s.message();
+
+  SearchQuery q;
+  q.topk_ = 8;
+  q.filter_ = "label = 'short_10'";
+  auto res = collection_->query(q);
+  ASSERT_TRUE(res.has_value()) << res.error().message();
+  ASSERT_EQ(res->size(), 1u);
+  EXPECT_EQ((*res)[0]->pk(), "s0_10");
+}
+
+TEST_P(ParquetReadBudgetTest, FtsIndexAndRepeatedOptimizeExhaustionCleanup) {
+  auto count_tmp_dirs = [&]() {
+    size_t total = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      if (!entry.is_directory()) continue;
+      const auto name = entry.path().filename().string();
+      if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) {
+        ++total;
+      }
+    }
+    return total;
+  };
+  auto count_fts_dirs = [&]() {
+    size_t total = 0;
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(path_)) {
+      if (!entry.is_directory()) continue;
+      const auto name = entry.path().filename().string();
+      if (name.rfind("fts.", 0) == 0 && name.size() >= 8 &&
+          name.compare(name.size() - 8, 8, ".rocksdb") == 0) {
+        ++total;
+      }
+    }
+    return total;
+  };
+
+  CollectionSchema schema("fts_and_optimize_cleanup");
+  schema.set_max_doc_count_per_segment(1000);
+  schema.add_field(
+      std::make_shared<FieldSchema>("text", DataType::STRING, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("label", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  // Create two persisted segments with 256 docs each so optimize merges both.
+  auto insert_batch = [&](int offset) {
+    std::vector<Doc> docs(256);
+    for (int i = 0; i < 256; ++i) {
+      const int id = offset + i;
+      docs[i].set_pk("pk_" + std::to_string(id));
+      docs[i].set<std::string>("text", "alpha token_" + std::to_string(id));
+      docs[i].set<std::string>("label",
+                               std::string(4096, 'c') + std::to_string(id));
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  };
+  ASSERT_NO_FATAL_FAILURE(insert_batch(0));
+  ASSERT_TRUE(collection_
+                  ->add_column(std::make_shared<FieldSchema>(
+                                   "seal", DataType::INT32, true),
+                               "1")
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(insert_batch(256));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+
+  {
+    Pressure pressure(4096);
+    ASSERT_TRUE(pressure.active());
+    auto s =
+        collection_->create_index("text", std::make_shared<FtsIndexParams>());
+    ASSERT_EQ(s.code(), StatusCode::RESOURCE_EXHAUSTED) << s.message();
+  }
+  EXPECT_EQ(count_fts_dirs(), 0u);
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    SCOPED_TRACE(attempt);
+    Pressure pressure(4096);
+    ASSERT_TRUE(pressure.active());
+    auto s = collection_->optimize();
+    ASSERT_EQ(s.code(), StatusCode::RESOURCE_EXHAUSTED) << s.message();
+    EXPECT_EQ(count_tmp_dirs(), 0u);
+  }
+
+  ASSERT_TRUE(collection_
+                  ->create_index("text", std::make_shared<FtsIndexParams>())
+                  .ok());
+  SearchQuery fts;
+  fts.topk_ = 8;
+  fts.output_fields_ = std::vector<std::string>{"text"};
+  fts.target_.field_name_ = "text";
+  fts.target_.clause_ = FtsClause{"token_300", ""};
+  auto before_opt = collection_->query(fts);
+  ASSERT_TRUE(before_opt.has_value()) << before_opt.error().message();
+  ASSERT_GE(before_opt->size(), 1u);
+  EXPECT_EQ((*before_opt)[0]->pk(), "pk_300");
+
+  ASSERT_TRUE(collection_->optimize().ok());
+  EXPECT_EQ(count_tmp_dirs(), 0u);
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto fetched = collection_->fetch({"pk_0", "pk_300", "pk_511"});
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  ASSERT_NE(fetched->at("pk_0"), nullptr);
+  ASSERT_NE(fetched->at("pk_300"), nullptr);
+  ASSERT_NE(fetched->at("pk_511"), nullptr);
+  EXPECT_EQ(fetched->at("pk_0")->get<std::string>("text"), "alpha token_0");
+  EXPECT_EQ(fetched->at("pk_300")->get<std::string>("text"), "alpha token_300");
+  EXPECT_EQ(fetched->at("pk_511")->get<std::string>("text"), "alpha token_511");
+}
+
+TEST_P(ParquetReadBudgetTest, VersionCommitFailureCleansUpAndRollsBack) {
+  auto next_manifest_path = [&]() {
+    uint32_t max_id = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      const auto name = entry.path().filename().string();
+      if (name.rfind("manifest.", 0) == 0) {
+        const auto id = static_cast<uint32_t>(std::stoul(name.substr(9)));
+        max_id = std::max(max_id, id);
+      }
+    }
+    return FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, max_id + 1);
+  };
+  auto count_scalar_index_dirs = [&](const std::string &dir) {
+    size_t total = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      if (!entry.is_directory()) continue;
+      const auto name = entry.path().filename().string();
+      if (name.rfind("scalar.index.", 0) == 0 && name.size() >= 8 &&
+          name.compare(name.size() - 8, 8, ".rocksdb") == 0) {
+        ++total;
+      }
+    }
+    return total;
+  };
+  auto list_top_dirs = [&]() {
+    std::set<std::string> dirs;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      if (entry.is_directory()) dirs.insert(entry.path().filename().string());
+    }
+    return dirs;
+  };
+
+  CollectionSchema schema("version_commit_rollback");
+  schema.set_max_doc_count_per_segment(1000);
+  schema.add_field(std::make_shared<FieldSchema>(
+      "value", DataType::INT32, false,
+      std::make_shared<InvertIndexParams>(true)));
+  schema.add_field(
+      std::make_shared<FieldSchema>("tag", DataType::INT32, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  auto insert_batch = [&](int offset) {
+    std::vector<Doc> docs(64);
+    for (int i = 0; i < 64; ++i) {
+      const int id = offset + i;
+      docs[i].set_pk("pk_" + std::to_string(id));
+      docs[i].set<int32_t>("value", id);
+      docs[i].set<int32_t>("tag", id % 8);
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  };
+  ASSERT_NO_FATAL_FAILURE(insert_batch(0));
+  ASSERT_TRUE(collection_
+                  ->add_column(std::make_shared<FieldSchema>(
+                                   "seal0", DataType::INT32, true),
+                               "value")
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(insert_batch(64));
+  // Seal the second segment as well so neither create_index nor optimize
+  // switches the writing segment before writing the manifest.
+  ASSERT_TRUE(collection_
+                  ->add_column(std::make_shared<FieldSchema>(
+                                   "seal1", DataType::INT32, true),
+                               "value")
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+
+  std::vector<std::string> seg_dirs;
+  for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+    if (!entry.is_directory()) continue;
+    const auto name = entry.path().filename().string();
+    if (!name.empty() &&
+        std::all_of(name.begin(), name.end(),
+                    [](unsigned char c) { return std::isdigit(c) != 0; })) {
+      seg_dirs.push_back(entry.path().string());
+    }
+  }
+  ASSERT_GE(seg_dirs.size(), 2u);
+  for (const auto &dir : seg_dirs) {
+    ASSERT_EQ(count_scalar_index_dirs(dir), 1u) << dir;
+  }
+
+  // Block manifest persistence during create_index: all unpublished index
+  // snapshots must be removed and the retry after unblocking must succeed.
+  {
+    const auto blocker = next_manifest_path();
+    ASSERT_TRUE(FileHelper::CreateDirectory(blocker));
+    auto s = collection_->create_index(
+        "tag", std::make_shared<InvertIndexParams>(true));
+    ASSERT_FALSE(s.ok());
+    ASSERT_TRUE(FileHelper::RemoveDirectory(blocker));
+    for (const auto &dir : seg_dirs) {
+      EXPECT_EQ(count_scalar_index_dirs(dir), 1u) << dir;
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+  ASSERT_TRUE(
+      collection_->create_index("tag", std::make_shared<InvertIndexParams>(true))
+          .ok());
+
+  // Block manifest persistence during optimize: new moved segment directory
+  // must be cleaned up and in-memory version must roll back cleanly.
+  const auto dirs_before_optimize = list_top_dirs();
+  {
+    const auto blocker = next_manifest_path();
+    ASSERT_TRUE(FileHelper::CreateDirectory(blocker));
+    auto s = collection_->optimize();
+    ASSERT_FALSE(s.ok());
+    ASSERT_TRUE(FileHelper::RemoveDirectory(blocker));
+    EXPECT_EQ(list_top_dirs(), dirs_before_optimize);
+  }
+  auto fetched = collection_->fetch({"pk_0", "pk_100"});
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  EXPECT_EQ(fetched->at("pk_0")->get<int32_t>("value"), 0);
+  EXPECT_EQ(fetched->at("pk_100")->get<int32_t>("value"), 100);
+
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto after = collection_->fetch({"pk_0", "pk_100"});
+  ASSERT_TRUE(after.has_value()) << after.error().message();
+  EXPECT_EQ(after->at("pk_0")->get<int32_t>("tag"), 0);
+  EXPECT_EQ(after->at("pk_100")->get<int32_t>("tag"), 100 % 8);
 }
 
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
