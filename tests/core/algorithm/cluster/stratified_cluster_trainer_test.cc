@@ -382,6 +382,170 @@ TEST_F(StratifiedTrainerInputTest, ReplacedSeedsReleaseTheirReservations) {
   EXPECT_EQ(baseline, pool.external_used());
 }
 
+TEST_F(StratifiedTrainerInputTest, NestedFirstStageOwnsOnlyLiveSubtrees) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto baseline = pool.external_used();
+  IndexThreads::Pointer parallel =
+      std::make_shared<SingleQueueIndexThreads>(4, false);
+  for (size_t dim : {1u, 64u}) {
+    IndexMeta meta(IndexMeta::DT_FP32, dim);
+    meta.set_metric("SquaredEuclidean", 0, Params());
+    auto input = std::make_shared<CompactIndexFeatures>(meta);
+    std::vector<float> row(dim);
+    for (size_t i = 0; i < 4; ++i) {
+      row[0] = static_cast<float>(i);
+      input->emplace(row.data());
+    }
+    Params level;
+    level.set(CLUSTER_BUDGET_WORKSPACE, true);
+    level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+    level.set(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+    for (bool charge_root : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << dim << " " << charge_root);
+      Params root = level, nested, params;
+      root.set(CLUSTER_BUDGET_WORKSPACE, charge_root);
+      nested.set(STRATIFIED_CLUSTER_FIRST_COUNT, 4U);
+      nested.set(STRATIFIED_CLUSTER_SECOND_COUNT, 1U);
+      nested.set(STRATIFIED_CLUSTER_FIRST_PARAMS, root);
+      nested.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
+      params.set(STRATIFIED_CLUSTER_FIRST_CLASS, "StratifiedCluster");
+      params.set(STRATIFIED_CLUSTER_FIRST_PARAMS, nested);
+      params.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
+      params.set(STRATIFIED_CLUSTER_SECOND_COUNT, 1U);
+      auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
+      auto *workspace = dynamic_cast<WorkspaceCluster *>(cluster.get());
+      ASSERT_NE(nullptr, workspace);
+      ASSERT_EQ(0, cluster->init(meta, params));
+      ASSERT_EQ(0, cluster->mount(input));
+      IndexCluster::CentroidList tree;
+      auto level_bytes = [](const IndexCluster::CentroidList &list) {
+        size_t bytes = list.capacity() * sizeof(IndexCluster::Centroid);
+        for (const auto &item : list) {
+          if (item.buffer().capacity() > std::string().capacity())
+            bytes += item.buffer().capacity() + 1;
+        }
+        return bytes;
+      };
+      for (const auto &workers : {threads, parallel}) {
+        // Both a new tree and a seeded retry replace all four child lists.
+        ailego::MemoryReservation memory;
+        ASSERT_EQ(0, workspace->cluster_with_workspace(workers, tree, memory));
+        ASSERT_EQ(4u, tree.size());
+        size_t live = charge_root ? level_bytes(tree) : 0;
+        for (const auto &parent : tree) {
+          ASSERT_EQ(1u, parent.subitems().size());
+          EXPECT_EQ(1u, parent.subitems().front().follows());
+          live += level_bytes(parent.subitems());
+        }
+        EXPECT_EQ(live, memory.bytes());
+        EXPECT_EQ(baseline + live, pool.external_used());
+      }
+      EXPECT_EQ(baseline, pool.external_used());
+    }
+  }
+}
+
+TEST_F(StratifiedTrainerInputTest, ReorderedParentsKeepTheirOwnChildBudget) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  auto input = std::make_shared<CompactIndexFeatures>(meta);
+  const float value = 1;
+  input->emplace(&value);
+  Params level, params;
+  level.set(CLUSTER_BUDGET_WORKSPACE, true);
+  level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+  params.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
+  for (bool purge : {false, true}) {
+    level.set(OPTKMEANS_CLUSTER_PURGE_EMPTY, purge);
+    params.set(STRATIFIED_CLUSTER_FIRST_PARAMS, level);
+    auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
+    auto *workspace = dynamic_cast<WorkspaceCluster *>(cluster.get());
+    ASSERT_NE(nullptr, workspace);
+    ASSERT_EQ(0, cluster->init(meta, params));
+    ASSERT_EQ(0, cluster->mount(input));
+    // The first parent is empty and moves behind the live parent. Only
+    // the latter replaces its child list. The two lists differ in size.
+    IndexCluster::CentroidList tree;
+    for (float v : {42.f, value}) {
+      auto &parent = tree.emplace_back(&v, sizeof(v));
+      parent.mutable_subitems()->emplace_back(&v, sizeof(v));
+      if (v != value) parent.mutable_subitems()->emplace_back(&v, sizeof(v));
+    }
+    ailego::MemoryReservation memory;
+    ASSERT_EQ(0, workspace->cluster_with_workspace(threads, tree, memory));
+    ASSERT_EQ(purge ? 1u : 2u, tree.size());
+    ASSERT_EQ(1u, tree[0].subitems().size());
+    if (!purge) ASSERT_EQ(2u, tree[1].subitems().size());
+    size_t slots = tree.capacity();
+    for (const auto &item : tree) slots += item.subitems().capacity();
+    EXPECT_EQ(slots * sizeof(IndexCluster::Centroid), memory.bytes());
+    EXPECT_EQ(baseline + memory.bytes(), pool.external_used());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+TEST_F(StratifiedTrainerInputTest,
+       NestedReplacementFailureKeepsTreeAndReleasesCandidate) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  auto input = std::make_shared<CompactIndexFeatures>(meta);
+  IndexCluster::CentroidList tree;
+  for (float v : {0.f, 1.f}) {
+    input->emplace(&v);
+    auto &parent = tree.emplace_back(&v, sizeof(v));
+    parent.mutable_subitems()->emplace_back(&v, sizeof(v));
+  }
+  Params level, nested, params;
+  level.set(CLUSTER_BUDGET_WORKSPACE, true);
+  level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+  nested.set(STRATIFIED_CLUSTER_FIRST_PARAMS, level);
+  nested.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
+  params.set(STRATIFIED_CLUSTER_FIRST_CLASS, "StratifiedCluster");
+  params.set(STRATIFIED_CLUSTER_FIRST_PARAMS, nested);
+  params.set(STRATIFIED_CLUSTER_SECOND_CLASS, "SecondChildFailure");
+  auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
+  auto *workspace = dynamic_cast<WorkspaceCluster *>(cluster.get());
+  ASSERT_NE(nullptr, workspace);
+  ASSERT_EQ(0, cluster->init(meta, params));
+  ASSERT_EQ(0, cluster->mount(input));
+  const auto *parents = tree.data();
+  const auto *children = tree.front().subitems().data();
+  // One worker completes the first replacement before the next child fails.
+  calls.child_result = IndexError_Busy;
+  ailego::MemoryReservation memory;
+  EXPECT_EQ(IndexError_Busy,
+            workspace->cluster_with_workspace(threads, tree, memory));
+  EXPECT_EQ(2u, calls.mount_calls);
+  EXPECT_EQ(0u, memory.bytes());
+  EXPECT_EQ(baseline, pool.external_used());
+  ASSERT_EQ(2u, tree.size());
+  EXPECT_EQ(parents, tree.data());
+  EXPECT_EQ(children, tree.front().subitems().data());
+  EXPECT_EQ(1u, tree.front().subitems().size());
+  params.set(STRATIFIED_CLUSTER_SECOND_CLASS, "OptKmeansCluster");
+  params.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
+  ASSERT_EQ(0, cluster->update(params));
+  ASSERT_EQ(0, cluster->cluster(threads, tree));
+  EXPECT_EQ(2u, tree.size());
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
 TEST_F(StratifiedTrainerInputTest,
        RetainsCompletedChildrenUntilTreePublication) {
   auto &pool = ailego::MemoryLimitPool::get_instance();

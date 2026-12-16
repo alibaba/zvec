@@ -965,6 +965,54 @@ TEST(IVFTraining, PagedTailFitsAlongsideOneBatchWorkspace) {
   }
 }
 
+TEST(IVFTraining, NestedFirstStageReplacesChildReservations) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  constexpr uint32_t dim = 2, parents = 16, children = 32;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto input =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          dim);
+  ailego::NumericalVector<float> row(dim);
+  for (uint32_t i = 0; i < parents * children; ++i) {
+    row[0] = static_cast<float>(i / children) * 10000.0f;
+    row[1] = static_cast<float>(i % children) * 0.001f;
+    input->emplace(i, row);
+  }
+  ailego::Params level, nested, options;
+  level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+  level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+  level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+  auto root = level;
+  root.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, parents * children);
+  nested.set(core::STRATIFIED_CLUSTER_FIRST_COUNT, parents);
+  nested.set(core::STRATIFIED_CLUSTER_SECOND_COUNT, children);
+  nested.set(core::STRATIFIED_CLUSTER_FIRST_PARAMS, root);
+  nested.set(core::STRATIFIED_CLUSTER_SECOND_PARAMS, level);
+  options.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "16*32");
+  options.set(core::PARAM_IVF_BUILDER_CLUSTER_CLASS,
+              "StratifiedCluster*OptKmeansCluster");
+  options.set(core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1",
+              nested);
+  options.set(core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "2",
+              level);
+  auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+  core::IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(meta, options));
+  // One whole tree and a child replacement fit. Two complete trees do not.
+  constexpr size_t tree_bytes =
+      parents * (1 + children) * sizeof(core::IndexCluster::Centroid);
+  constexpr size_t room = tree_bytes * 3 / 2;
+  ASSERT_GT(pool.available(), room);
+  ailego::MemoryReservation filler;
+  filler.add(pool.available() - room);
+  EXPECT_EQ(0, builder.train(threads, input));
+}
+
 TEST(IVFTraining, SecondLevelFailureCanRetryAndReopen) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();
