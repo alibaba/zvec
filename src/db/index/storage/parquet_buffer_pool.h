@@ -261,6 +261,11 @@ class ParquetBufferPool {
       const ParquetFileContext &context, int column, int row_group,
       std::unique_ptr<parquet::arrow::FileReader> &reader);
 
+  // Resident-only lookup for scans: returns a leased or owned copy when the
+  // column is already cached, or nullptr without starting any cold decode.
+  arrow::Result<std::shared_ptr<arrow::ChunkedArray>> try_read_cached_for_scan(
+      const ParquetFileContext &context, int column, int row_group);
+
   static constexpr int64_t kMaxInlineValueBytes = 4096;
 
   using SelectionPositions =

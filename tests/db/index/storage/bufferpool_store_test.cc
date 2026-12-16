@@ -1143,6 +1143,160 @@ TEST_F(BufferPoolStoreTest, MergedScanRetriesAtFirstUnconsumedRow) {
   EXPECT_EQ(*end, nullptr);
 }
 
+TEST_F(BufferPoolStoreTest,
+       MergedScanDowngradesPinnedSiblingsAcrossOrdersAndRowGroups) {
+  const auto wide_path = parquet_path + ".wide_downgrade.parquet";
+  const auto small_path = parquet_path + ".small_downgrade.parquet";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    FileHelper::RemoveFile(wide_path);
+    FileHelper::RemoveFile(small_path);
+  });
+
+  // 2048 rows with mismatched row-group boundaries:
+  //   wide_path:  4 KiB strings, RG size = 1024 (2 RGs, ~4 MiB each)
+  //   small_path: 1 KiB strings, RG size = 700  (3 RGs: 700, 700, 648)
+  constexpr int kRows = 2048;
+  auto make_wide = [](int r) {
+    std::string p = "w_" + std::to_string(r % 16) + "_";
+    p.append(4096 - p.size(), static_cast<char>('a' + (r % 16)));
+    return p;
+  };
+  auto make_small = [](int r) {
+    std::string p = "s_" + std::to_string(r) + "_";
+    p.append(1024 - p.size(), static_cast<char>('A' + (r % 26)));
+    return p;
+  };
+
+  {
+    arrow::StringBuilder wb, sb;
+    arrow::Int64Builder idb;
+    for (int i = 0; i < kRows; ++i) {
+      ASSERT_TRUE(wb.Append(make_wide(i)).ok());
+      ASSERT_TRUE(sb.Append(make_small(i)).ok());
+      ASSERT_TRUE(idb.Append(i).ok());
+    }
+    auto wide_arr = wb.Finish().ValueOrDie();
+    auto small_arr = sb.Finish().ValueOrDie();
+    auto id_arr = idb.Finish().ValueOrDie();
+
+    auto wide_tbl = arrow::Table::Make(
+        arrow::schema({arrow::field("id", arrow::int64()),
+                       arrow::field("wide", arrow::utf8())}),
+        {id_arr, wide_arr});
+    auto small_tbl = arrow::Table::Make(
+        arrow::schema({arrow::field("small", arrow::utf8())}), {small_arr});
+
+    auto props = parquet::WriterProperties::Builder()
+                     .disable_dictionary()
+                     ->data_pagesize(64 * 1024)
+                     ->write_batch_size(16)
+                     ->build();
+    auto wout = arrow::io::FileOutputStream::Open(wide_path).ValueOrDie();
+    ASSERT_TRUE(parquet::arrow::WriteTable(
+                    *wide_tbl, arrow::default_memory_pool(), wout, 1024, props)
+                    .ok());
+    ASSERT_TRUE(wout->Close().ok());
+
+    auto sout = arrow::io::FileOutputStream::Open(small_path).ValueOrDie();
+    ASSERT_TRUE(parquet::arrow::WriteTable(
+                    *small_tbl, arrow::default_memory_pool(), sout, 700, props)
+                    .ok());
+    ASSERT_TRUE(sout->Close().ok());
+  }
+
+  BufferPoolForwardStore wide_store(wide_path);
+  BufferPoolForwardStore small_store(small_path);
+  ASSERT_TRUE(wide_store.open().ok());
+  ASSERT_TRUE(small_store.open().ok());
+
+  auto merged_schema = arrow::schema({arrow::field("id", arrow::int64()),
+                                      arrow::field("wide", arrow::utf8()),
+                                      arrow::field("small", arrow::utf8())});
+  auto run_order = [&](bool small_first, bool warm_small_cache,
+                       size_t headroom_bytes) {
+    SCOPED_TRACE(std::string(small_first ? "small_first" : "wide_first") +
+                 (warm_small_cache ? "+hot_small" : "+cold_small"));
+    RecycleCache();
+    if (warm_small_cache) {
+      // Warm small_store's column cache (RG 0..2) so sibling starts hot-cached.
+      auto warm = small_store.scan({"small"});
+      ASSERT_NE(warm, nullptr);
+      std::shared_ptr<arrow::RecordBatch> wb;
+      while (warm->ReadNext(&wb).ok() && wb != nullptr) {
+      }
+    }
+
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const size_t avail = pool.available();
+    ASSERT_GT(avail, headroom_bytes);
+    const size_t charge = avail - headroom_bytes;
+    ASSERT_TRUE(pool.try_charge_external(charge));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(charge); });
+
+    std::vector<RecordBatchReaderPtr> inputs;
+    if (small_first) {
+      inputs = {small_store.scan({"small"}), wide_store.scan({"id", "wide"})};
+    } else {
+      inputs = {wide_store.scan({"id", "wide"}), small_store.scan({"small"})};
+    }
+    auto merger = ColumnMergingReader::Make(merged_schema, std::move(inputs));
+
+    int row = 0;
+    while (true) {
+      auto batch_res = merger->Next();
+      ASSERT_TRUE(batch_res.ok())
+          << "at row " << row << ": " << batch_res.status().ToString();
+      if (!*batch_res) break;
+      auto &b = *batch_res;
+      auto ids = std::static_pointer_cast<arrow::Int64Array>(b->column(0));
+      auto wides = std::static_pointer_cast<arrow::StringArray>(b->column(1));
+      auto smalls = std::static_pointer_cast<arrow::StringArray>(b->column(2));
+      for (int64_t i = 0; i < b->num_rows(); ++i) {
+        ASSERT_EQ(ids->Value(i), row);
+        ASSERT_EQ(wides->GetString(i), make_wide(row));
+        ASSERT_EQ(smalls->GetString(i), make_small(row));
+        ++row;
+      }
+    }
+    EXPECT_EQ(row, kRows);
+  };
+
+  // 1 MiB headroom: small_store's 700 KiB RG fits as a full column, while
+  // wide_store's 4 MiB RG must stream. Covers both reader orders, hot cached
+  // small sibling downgrade, and mismatched RG boundaries (700 vs 1024).
+  run_order(/*small_first=*/true, /*warm_small_cache=*/false, 1024UL << 10);
+  run_order(/*small_first=*/false, /*warm_small_cache=*/false, 1024UL << 10);
+  run_order(/*small_first=*/true, /*warm_small_cache=*/true, 1024UL << 10);
+  run_order(/*small_first=*/false, /*warm_small_cache=*/true, 1024UL << 10);
+
+  // Genuine insufficient budget after downgrade returns OutOfMemory cleanly
+  // (finite retry, no spin) even after partial consumption.
+  {
+    RecycleCache();
+    auto merger = ColumnMergingReader::Make(
+        merged_schema,
+        {small_store.scan({"small"}), wide_store.scan({"id", "wide"})});
+    // Consume one batch first under ample budget (partial consumption), then
+    // drop headroom to 4 KiB so downgrade + retry must fail cleanly with OOM.
+    auto first = merger->Next();
+    ASSERT_TRUE(first.ok()) << first.status().ToString();
+    ASSERT_NE(*first, nullptr);
+    ASSERT_LT((*first)->num_rows(), kRows);
+
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const size_t avail = pool.available();
+    ASSERT_GT(avail, 4096u);
+    const size_t charge = avail - 4096u;
+    ASSERT_TRUE(pool.try_charge_external(charge));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(charge); });
+
+    auto failed = merger->Next();
+    ASSERT_TRUE(failed.status().IsOutOfMemory()) << failed.status().ToString();
+  }
+}
+
 TEST_F(BufferPoolStoreTest, SparseReadReleasesUnselectedDecodeBatches) {
   arrow::StringBuilder values;
   auto value = [](int row) {

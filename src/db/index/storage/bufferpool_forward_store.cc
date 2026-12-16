@@ -105,6 +105,51 @@ ParquetRecordBatchReader::ParquetRecordBatchReader(
       with_cache_(true),
       file_context_(std::move(file_context)) {
   project_columns();
+  row_group_offsets_.reserve(num_row_groups_);
+  int64_t offset = 0;
+  for (int64_t rows : row_group_row_nums_) {
+    row_group_offsets_.push_back(offset);
+    offset += rows;
+  }
+  total_rows_ = offset;
+}
+
+int64_t ParquetRecordBatchReader::locate_row_group(int64_t logical_row) const {
+  if (logical_row < 0 || logical_row >= total_rows_ || num_row_groups_ <= 0) {
+    return num_row_groups_;
+  }
+  auto it = std::upper_bound(row_group_offsets_.begin(),
+                             row_group_offsets_.end(), logical_row);
+  int64_t rg = static_cast<int64_t>(it - row_group_offsets_.begin()) - 1;
+  while (rg < num_row_groups_ && row_group_row_nums_[rg] == 0) {
+    ++rg;
+  }
+  return rg;
+}
+
+bool ParquetRecordBatchReader::downgrade_to_streaming(
+    int64_t logical_row, bool has_unconsumed_batch) {
+  if (!with_cache_ || !file_context_) return false;
+  const int64_t rg = locate_row_group(logical_row);
+  if (rg >= num_row_groups_) return false;
+
+  const bool was_streaming_rg =
+      stream_batch_size_ > 0 && current_row_group_ == rg;
+  const bool has_full_column_state =
+      active_reader_ != nullptr || (has_unconsumed_batch && !was_streaming_rg);
+  if (!has_full_column_state || last_downgraded_rg_ == rg) {
+    return false;
+  }
+
+  active_reader_.reset();
+  stream_.reset();
+  reader_.reset();
+  current_row_group_ = rg;
+  emitted_ = logical_row - row_group_offsets_[rg];
+  const int64_t remaining = row_group_row_nums_[rg] - emitted_;
+  stream_batch_size_ = std::min(kMaxRecordBatchNumRows, remaining);
+  last_downgraded_rg_ = rg;
+  return true;
 }
 
 void ParquetRecordBatchReader::project_columns() {
@@ -183,6 +228,10 @@ arrow::Status ParquetRecordBatchReader::read_next(
       return arrow::Status::OK();
     }
     const int rg_id = current_row_group_;
+    if (row_group_row_nums_[rg_id] == 0) {
+      ++current_row_group_;
+      continue;
+    }
     if (stream_batch_size_) {
       // A short sibling tail must not permanently shrink this row group.
       const auto batch_size = std::min(stream_batch_size_, max_stream_rows);
@@ -191,7 +240,10 @@ arrow::Status ParquetRecordBatchReader::read_next(
         stream_.reset();
         if (!next.status().IsOutOfMemory() || batch_size == 1) {
           // The caller may retry after releasing memory.
-          stream_batch_size_ = emitted_ ? kMaxRecordBatchNumRows : 0;
+          stream_batch_size_ =
+              (emitted_ || last_downgraded_rg_ == rg_id)
+                  ? kMaxRecordBatchNumRows
+                  : 0;
           return next.status();
         }
         stream_batch_size_ = std::max<int64_t>(1, batch_size / 8);
@@ -209,9 +261,17 @@ arrow::Status ParquetRecordBatchReader::read_next(
     std::vector<std::shared_ptr<arrow::ChunkedArray>> columns;
     columns.reserve(col_indices_.size());
     if (with_cache_) {
+      // If the merger has already narrowed the batch window, keep hot cache
+      // hits but avoid cold full-column loads that would pin budget away from
+      // streaming siblings.
+      const bool allow_cold_full = max_stream_rows >= kMaxRecordBatchNumRows;
       for (int index : col_indices_) {
-        auto column = ParquetBufferPool::get_instance().read_for_scan(
-            *file_context_, index, rg_id, reader_);
+        auto column =
+            allow_cold_full
+                ? ParquetBufferPool::get_instance().read_for_scan(
+                      *file_context_, index, rg_id, reader_)
+                : ParquetBufferPool::get_instance().try_read_cached_for_scan(
+                      *file_context_, index, rg_id);
         if (column.status().IsOutOfMemory() && row_group_row_nums_[rg_id]) {
           // Drop all leases for this group before decoding it in batches.
           stream_batch_size_ =
@@ -219,6 +279,11 @@ arrow::Status ParquetRecordBatchReader::read_next(
           break;
         }
         ARROW_RETURN_NOT_OK(column.status());
+        if (!*column) {
+          stream_batch_size_ =
+              std::min(kMaxRecordBatchNumRows, row_group_row_nums_[rg_id]);
+          break;
+        }
         columns.push_back(std::move(*column));
       }
       if (stream_batch_size_) continue;

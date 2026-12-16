@@ -53,40 +53,70 @@ arrow::Status ColumnMergingReader::ReadNext(
     return arrow::Status::OK();
   }
 
-  // Include unconsumed slices even when their readers come later in the list.
-  int64_t output_rows = std::numeric_limits<int64_t>::max();
-  for (size_t i = 0; i < current_batches_.size(); ++i) {
-    if (!current_batches_[i]) continue;
-    const int64_t remaining_rows =
-        current_batches_[i]->num_rows() - current_batch_offsets_[i];
-    if (remaining_rows <= 0) {
-      return arrow::Status::Invalid("Input reader has an invalid batch offset");
-    }
-    output_rows = std::min(output_rows, remaining_rows);
-  }
-
   bool all_null = true;
   bool any_null = false;
-  for (size_t i = 0; i < input_readers_.size(); ++i) {
-    auto &batch = current_batches_[i];
-    while (!batch) {
-      // A streaming decoder shares the budget with its siblings. Only
-      // decode as far as the next merge boundary, without splitting cache hits.
-      auto *reader = input_readers_[i].get();
-      auto *parquet = output_rows < kMaxRecordBatchNumRows
-                          ? dynamic_cast<ParquetRecordBatchReader *>(reader)
-                          : nullptr;
-      ARROW_RETURN_NOT_OK(parquet ? parquet->read_next(&batch, output_rows)
-                                  : reader->ReadNext(&batch));
-      if (!batch) break;
-      if (batch->num_rows() == 0) batch.reset();
+  int64_t output_rows = std::numeric_limits<int64_t>::max();
+  for (;;) {
+    // Include unconsumed slices even when their readers come later in the list.
+    output_rows = std::numeric_limits<int64_t>::max();
+    for (size_t i = 0; i < current_batches_.size(); ++i) {
+      if (!current_batches_[i]) continue;
+      const int64_t remaining_rows =
+          current_batches_[i]->num_rows() - current_batch_offsets_[i];
+      if (remaining_rows <= 0) {
+        return arrow::Status::Invalid(
+            "Input reader has an invalid batch offset");
+      }
+      output_rows = std::min(output_rows, remaining_rows);
     }
-    if (!batch) {
-      any_null = true;
-    } else {
-      all_null = false;
-      output_rows = std::min(output_rows, batch->num_rows());
+
+    all_null = true;
+    any_null = false;
+    bool downgraded = false;
+    for (size_t i = 0; i < input_readers_.size(); ++i) {
+      auto &batch = current_batches_[i];
+      while (!batch) {
+        // A streaming decoder shares the budget with its siblings. Only
+        // decode as far as the next merge boundary, without splitting cache
+        // hits.
+        auto *reader = input_readers_[i].get();
+        auto *parquet = output_rows < kMaxRecordBatchNumRows
+                            ? dynamic_cast<ParquetRecordBatchReader *>(reader)
+                            : nullptr;
+        auto status = parquet ? parquet->read_next(&batch, output_rows)
+                              : reader->ReadNext(&batch);
+        if (!status.ok()) {
+          if (status.IsOutOfMemory()) {
+            // Release any sibling Parquet reader's pinned full-column state and
+            // reposition it to stream from emitted_rows_. Only retry when at
+            // least one reader strictly transitions out of full-column mode.
+            for (size_t k = 0; k < input_readers_.size(); ++k) {
+              auto *sibling = dynamic_cast<ParquetRecordBatchReader *>(
+                  input_readers_[k].get());
+              if (!sibling) continue;
+              if (sibling->downgrade_to_streaming(
+                      emitted_rows_, current_batches_[k] != nullptr)) {
+                current_batches_[k].reset();
+                current_batch_offsets_[k] = 0;
+                downgraded = true;
+              }
+            }
+            if (downgraded) break;
+          }
+          return status;
+        }
+        if (!batch) break;
+        if (batch->num_rows() == 0) batch.reset();
+      }
+      if (downgraded) break;
+      if (!batch) {
+        any_null = true;
+      } else {
+        all_null = false;
+        output_rows = std::min(output_rows, batch->num_rows());
+      }
     }
+    if (!downgraded) break;
   }
 
   if (all_null) {
@@ -141,6 +171,7 @@ arrow::Status ColumnMergingReader::ReadNext(
       current_batch_offsets_[i] = 0;
     }
   }
+  emitted_rows_ += output_rows;
 
   return arrow::Status::OK();
 }

@@ -108,12 +108,20 @@ class ParquetRecordBatchReader : public arrow::RecordBatchReader {
     return read_next(batch, kMaxRecordBatchNumRows);
   }
 
-  // The merge window limits streaming only. Cached columns remain zero-copy.
+  // The merge window limits cold full-column loads and streaming batch sizes.
+  // Cached columns remain zero-copy unless explicitly downgraded on OOM.
   arrow::Status read_next(std::shared_ptr<arrow::RecordBatch> *batch,
                           int64_t max_stream_rows);
 
+  // Release any pinned full-column state and reposition to stream from the
+  // merger's exact logical row. Returns true only when this reader actually
+  // transitioned from full-column mode to streaming for the target row group
+  // (at most once per row group).
+  bool downgrade_to_streaming(int64_t logical_row, bool has_unconsumed_batch);
+
  private:
   void project_columns();
+  int64_t locate_row_group(int64_t logical_row) const;
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> next_stream_batch(
       int64_t batch_size);
 
@@ -123,6 +131,7 @@ class ParquetRecordBatchReader : public arrow::RecordBatchReader {
   std::unique_ptr<arrow::RecordBatchReader> stream_;
   int64_t stream_batch_size_ = 0;
   int64_t emitted_ = 0;
+  int64_t last_downgraded_rg_ = -1;
   std::shared_ptr<arrow::Schema> schema_;
   std::shared_ptr<arrow::Schema> projected_schema_;
   std::vector<std::string> columns_;

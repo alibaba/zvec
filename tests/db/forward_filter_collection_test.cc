@@ -52,7 +52,13 @@ class ForwardAccessProbe final : public ailego::Logger {
     vsnprintf(text, sizeof(text), format, args);
     const std::string message(text);
     if (message.find("Opened Parquet with") != std::string::npos) {
-      ++parquet_opens;
+      const int opens = ++parquet_opens;
+      std::function<void(int)> callback;
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        callback = on_parquet_open;
+      }
+      if (callback) callback(opens);
       return;
     }
     if (message.find("Forward filter view:") != std::string::npos) {
@@ -90,6 +96,7 @@ class ForwardAccessProbe final : public ailego::Logger {
   }
   std::atomic<int> locked{0}, views{0}, row_interpreter{0}, arrow{0};
   std::atomic<int> parquet_opens{0};
+  std::function<void(int)> on_parquet_open;
   std::mutex mutex;
   std::condition_variable cv;
   bool entered{false}, block{false};
@@ -511,6 +518,42 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
    private:
     size_t charged_{0};
   };
+  // Exhaust remaining budget after `trigger_opens` Parquet opens complete so
+  // the next segment's open fails deterministically even with evictable footers.
+  class ExhaustBudgetAfterOpens {
+   public:
+    ExhaustBudgetAfterOpens(std::shared_ptr<ForwardAccessProbe> probe,
+                            int trigger_opens)
+        : probe_(std::move(probe)) {
+      probe_->parquet_opens = 0;
+      std::lock_guard<std::mutex> lock(probe_->mutex);
+      probe_->on_parquet_open = [this, trigger_opens](int opens) {
+        if (opens != trigger_opens) return;
+        for (int i = 0; i < 4; ++i) {
+          ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+        }
+        auto &pool = ailego::MemoryLimitPool::get_instance();
+        const size_t avail = pool.available();
+        if (avail > 0 && pool.try_charge_external(avail)) {
+          charged_.fetch_add(avail, std::memory_order_relaxed);
+        }
+      };
+    }
+    ~ExhaustBudgetAfterOpens() {
+      {
+        std::lock_guard<std::mutex> lock(probe_->mutex);
+        probe_->on_parquet_open = nullptr;
+      }
+      const size_t charged = charged_.exchange(0, std::memory_order_relaxed);
+      if (charged > 0) {
+        ailego::MemoryLimitPool::get_instance().release_external(charged);
+      }
+    }
+
+   private:
+    std::shared_ptr<ForwardAccessProbe> probe_;
+    std::atomic<size_t> charged_{0};
+  };
 
   void open_buffered(const CollectionSchema &schema) {
     auto created = Collection::CreateAndOpen(path_, schema,
@@ -756,9 +799,10 @@ TEST_P(ParquetReadBudgetTest, LaterSegmentRefusalLeavesBothSegmentsUnchanged) {
                                     std::make_shared<InvertIndexParams>(false));
   ASSERT_TRUE(collection_->flush().ok());
   {
-    Pressure pressure(15u << 10);
-    ASSERT_TRUE(pressure.active());
-    probe_->parquet_opens = 0;
+    // Segment 0 opens its newly written Parquet store cleanly; exhausting the
+    // remaining budget right after open #1 causes segment 1 to fail with
+    // RESOURCE_EXHAUSTED and roll back both segments.
+    ExhaustBudgetAfterOpens exhaust(probe_, 1);
     auto s = collection_->add_column(indexed, "value", {1});
     ASSERT_EQ(s.code(), StatusCode::RESOURCE_EXHAUSTED) << s.message();
     EXPECT_EQ(probe_->parquet_opens.load(), 1);
@@ -766,11 +810,7 @@ TEST_P(ParquetReadBudgetTest, LaterSegmentRefusalLeavesBothSegmentsUnchanged) {
   auto added = collection_->add_column(indexed, "value", {2});
   ASSERT_TRUE(added.ok()) << added.message();
   {
-    // A small file needs one 8 KiB metadata allowance plus its footer.
-    // Leave enough for one reader, and run the two segments serially.
-    Pressure pressure(15u << 10);
-    ASSERT_TRUE(pressure.active());
-    probe_->parquet_opens = 0;
+    ExhaustBudgetAfterOpens exhaust(probe_, 1);
     auto s = collection_->alter_column("extra", "renamed", nullptr, {1});
     ASSERT_EQ(s.code(), StatusCode::RESOURCE_EXHAUSTED) << s.message();
     EXPECT_EQ(probe_->parquet_opens.load(), 1);
@@ -870,18 +910,66 @@ TEST_P(ParquetReadBudgetTest, ScanLimitsStreamingPrefetchAcrossFiles) {
     }
   };
 
-  // At 568 KiB a retained full column can leave too little space for
-  // the next batch. A fresh scan must succeed once pressure is lifted.
-  ASSERT_NO_FATAL_FAILURE(check_merged_scan(8192, check, 568));
-  ASSERT_NO_FATAL_FAILURE(check_merged_scan(8192, check));
+  // Measure the 4 files' combined footer charge explicitly so we test both:
+  // (1) hot-footer + cold-column at the exact 544-688 KiB decode budgets, and
+  // (2) cold-footer + cold-column where footers and decode share the budget.
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  for (int i = 0; i < 4; ++i) {
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  }
+  const size_t before_footers = pool.external_used();
+  {
+    // Single-row fetch under 512 KiB warms all 4 footers while keeping full
+    // columns cold.
+    Pressure warm_pressure(512u << 10);
+    ASSERT_TRUE(warm_pressure.active());
+    auto row = collection_->fetch({"pk_0"}, std::nullopt, false);
+    ASSERT_TRUE(row.has_value()) << row.error().message();
+  }
+  const size_t footer_bytes = pool.external_used() > before_footers
+                                  ? pool.external_used() - before_footers
+                                  : 0;
+  ASSERT_GT(footer_bytes, 0u);
 
-  // At 664 KiB a later file used to decode 4096 rows up front and
-  // starve the wide file after just 8 rows.
-  for (size_t kib : {544u, 640u, 664u, 688u}) {
-    SCOPED_TRACE(kib);
-    Pressure pressure(kib << 10);
+  // (1) Hot-footer + cold-column sweep across the previously non-monotonic
+  // 544-688 KiB range: every budget must complete all 8192 rows cleanly.
+  for (size_t kib :
+       {544u, 552u, 560u, 568u, 576u, 584u, 632u, 640u, 664u, 688u}) {
+    SCOPED_TRACE("hot_footer_kib=" + std::to_string(kib));
+    const size_t avail = pool.available();
+    const size_t headroom = kib << 10;
+    ASSERT_GT(avail, headroom);
+    const size_t charge = avail - headroom;
+    ASSERT_TRUE(pool.try_charge_external(charge));
+    struct Release {
+      ailego::MemoryLimitPool &p;
+      size_t bytes;
+      ~Release() {
+        p.release_external(bytes);
+      }
+    } release{pool, charge};
+    ASSERT_NO_FATAL_FAILURE(check_merged_scan(8192, check));
+  }
+
+  // (2) Cold-footer + cold-column sweep: Pressure evicts all cached footers,
+  // so footer loading and streaming decode share (kib + footer_bytes).
+  for (size_t kib : {544u, 552u, 560u, 568u, 576u, 584u, 632u, 640u}) {
+    SCOPED_TRACE("cold_footer_kib=" + std::to_string(kib));
+    Pressure pressure((kib << 10) + footer_bytes);
     ASSERT_TRUE(pressure.active());
     ASSERT_NO_FATAL_FAILURE(check_merged_scan(8192, check));
+  }
+
+  // (3) Genuine insufficient budget still returns explicit RESOURCE_EXHAUSTED.
+  {
+    Pressure pressure(16u << 10);
+    ASSERT_TRUE(pressure.active());
+    auto reader = collection_->create_iterator();
+    ASSERT_TRUE(reader.has_value()) << reader.error().message();
+    auto next = (*reader)->next();
+    ASSERT_FALSE(next.has_value());
+    EXPECT_EQ(next.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    (*reader)->close();
   }
 }
 
@@ -1586,6 +1674,7 @@ TEST_P(ParquetReadBudgetTest, MultiSegmentIndexedDdlScalesUnderFixedBudget) {
     // unpublished parquet or rocksdb artifacts left behind.
     if (tc.segments == 4) {
       const auto dirs = numeric_seg_dirs();
+      ASSERT_GE(dirs.size(), 4u);
       std::vector<size_t> parquet_before, idx_before;
       for (const auto &d : dirs) {
         parquet_before.push_back(count_segment_entries(d, "scalar.", ".parquet"));
@@ -1593,12 +1682,14 @@ TEST_P(ParquetReadBudgetTest, MultiSegmentIndexedDdlScalesUnderFixedBudget) {
             count_segment_entries(d, "scalar.index.", ".rocksdb"));
       }
       {
-        // Enough for ~2-3 readers (~9 KiB each), refuses the last segment.
-        Pressure pressure(24u << 10);
-        ASSERT_TRUE(pressure.active());
+        // Segments 0..2 all prepare (writing new Parquet files and RocksDB
+        // snapshots); exhausting remaining budget right after open #3 causes
+        // segment 3 to fail with RESOURCE_EXHAUSTED and roll back all 4.
+        ExhaustBudgetAfterOpens exhaust(probe_, 3);
         auto s =
             collection_->alter_column("idx_renamed", "idx_v2", nullptr, {1});
         ASSERT_EQ(s.code(), StatusCode::RESOURCE_EXHAUSTED) << s.message();
+        EXPECT_EQ(probe_->parquet_opens.load(), 3);
       }
       for (size_t i = 0; i < dirs.size(); ++i) {
         EXPECT_EQ(count_segment_entries(dirs[i], "scalar.", ".parquet"),

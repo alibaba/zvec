@@ -485,6 +485,27 @@ ParquetBufferPool::read_for_scan(
 }
 
 arrow::Result<std::shared_ptr<arrow::ChunkedArray>>
+ParquetBufferPool::try_read_cached_for_scan(const ParquetFileContext &context,
+                                            int column, int row_group) {
+  auto key = context.buffer_id;
+  key.column = column;
+  key.row_group = row_group;
+  auto handle = try_acquire_buffer(key);
+  if (!handle.borrowed_data()) return nullptr;
+  auto leased = std::move(handle).borrow_for_scan(context);
+  if (leased) return leased;
+  const auto *cached = handle.borrowed_data();
+  if (cached->chunks().empty()) {
+    return std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{},
+                                                 cached->type());
+  }
+  ARROW_ASSIGN_OR_RAISE(
+      auto owned,
+      arrow::Concatenate(cached->chunks(), detail::parquet_memory_pool()));
+  return std::make_shared<arrow::ChunkedArray>(std::move(owned));
+}
+
+arrow::Result<std::shared_ptr<arrow::ChunkedArray>>
 ParquetBufferPool::read_uncached(
     const ParquetBufferID &key,
     std::unique_ptr<parquet::arrow::FileReader> *reuse) {
