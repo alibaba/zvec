@@ -33,6 +33,7 @@
 #include "parquet_cache_mutex.h"
 
 namespace arrow {
+class Array;
 class Buffer;
 class ChunkedArray;
 namespace io {
@@ -247,12 +248,18 @@ class ParquetBufferPool {
 
   static constexpr int64_t kMaxInlineValueBytes = 4096;
 
+  // A full column may not fit while another scan holds a lease.
+  arrow::Result<std::shared_ptr<arrow::Array>> read_selected(
+      const ParquetFileContext &context, int column, int row_group,
+      const std::vector<uint64_t> &rows);
+
   // A nonnegative row permits a bounded copy under the shard's shared lock,
   // even under pressure. The callback must not reenter the pool. Large or
   // nested values use a pin or an owned decode outside the shard lock.
   template <typename Read>
   bool read_owned_column(const ParquetFileContext &context, int column,
-                         int row_group, Read &&read, int64_t row = -1) {
+                         int row_group, Read &&read, int64_t row = -1,
+                         arrow::Status *failure = nullptr) {
     auto key = context.buffer_id;
     key.column = column;
     key.row_group = row_group;
@@ -270,11 +277,18 @@ class ParquetBufferPool {
     arrow::Status error;
     auto data = acquire(key, &error);
     if (!data) {
-      if (!error.ok()) return false;
+      if (!error.ok()) {
+        if (failure) *failure = error;
+        return false;
+      }
       // An admission miss has no pin to release. Keep the owned column
       // alive only until the caller has copied the selected values.
       auto owned = read_uncached(key);
-      return owned.ok() && read(**owned);
+      if (!owned.ok()) {
+        if (failure) *failure = owned.status();
+        return false;
+      }
+      return read(**owned);
     }
     auto unpin = ailego::ScopeGuard::Make([&] { release(key); });
     return read(*data);
@@ -294,10 +308,11 @@ class ParquetBufferPool {
   friend class ParquetBufferContextHandle;
   friend struct ailego::ExternalCacheTestPeer;
 
+  // The Arrow allocations own their budget until the last buffer is freed.
   using Cache =
       ailego::ExternalCache<ParquetBufferID, detail::ParquetBufferPayload,
                             detail::ParquetBufferLoader, ParquetBufferIDHash,
-                            ParquetBufferIDEqual, false,
+                            ParquetBufferIDEqual, /*PayloadOwnsBudget=*/true,
                             detail::ParquetCacheMutex>;
 
   ParquetBufferPool() = default;

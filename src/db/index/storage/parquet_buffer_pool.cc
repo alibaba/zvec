@@ -15,9 +15,11 @@
 #include "parquet_buffer_pool.h"
 #include <atomic>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <unordered_set>
 #include <arrow/array/array_binary.h>
+#include <arrow/array/builder_base.h>
 #include <arrow/array/concatenate.h>
 #include <arrow/array/util.h>
 #include <arrow/io/file.h>
@@ -27,8 +29,10 @@
 #include <arrow/status.h>
 #include <arrow/table.h>
 #include <parquet/arrow/reader.h>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
+#include "parquet_memory_pool.h"
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <io.h>
@@ -66,7 +70,8 @@ ParquetFileContext::make(
       return arrow::Status::IOError("Failed to duplicate opened parquet file: ",
                                     filename);
     }
-    auto readable = arrow::io::ReadableFile::Open(fd);
+    auto readable =
+        arrow::io::ReadableFile::Open(fd, detail::parquet_memory_pool());
     if (!readable.ok()) {
 #if defined(_WIN32) || defined(_WIN64)
       _close(fd);
@@ -79,9 +84,8 @@ ParquetFileContext::make(
   }
   std::shared_ptr<parquet::FileMetaData> metadata;
   if (initial_reader) {
-    ARROW_ASSIGN_OR_RAISE(
-        *initial_reader,
-        parquet::arrow::OpenFile(opened_file, arrow::default_memory_pool()));
+    ARROW_ASSIGN_OR_RAISE(*initial_reader,
+                          detail::open_managed_parquet_reader(opened_file));
     metadata = (*initial_reader)->parquet_reader()->metadata();
   }
   return std::shared_ptr<const ParquetFileContext>(
@@ -95,11 +99,7 @@ ParquetBufferID::open_reader() const {
   if (!file) return arrow::Status::IOError("Parquet file is no longer open");
   // Each load has independent reader state. A context without a cached
   // footer still goes through Arrow's normal metadata read and error path.
-  parquet::arrow::FileReaderBuilder builder;
-  ARROW_RETURN_NOT_OK(builder.Open(std::move(file),
-                                   parquet::default_reader_properties(),
-                                   source_->metadata.lock()));
-  return builder.Build();
+  return detail::open_managed_parquet_reader(file, source_->metadata.lock());
 }
 
 ParquetBufferID::ParquetBufferID(
@@ -412,7 +412,7 @@ ParquetBufferPool::read_for_scan(
     }
     ARROW_ASSIGN_OR_RAISE(
         auto owned,
-        arrow::Concatenate(cached->chunks(), arrow::default_memory_pool()));
+        arrow::Concatenate(cached->chunks(), detail::parquet_memory_pool()));
     return std::make_shared<arrow::ChunkedArray>(std::move(owned));
   }
 
@@ -436,6 +436,79 @@ ParquetBufferPool::read_uncached(
       reader->RowGroup(key.row_group)->Column(key.column)->Read(&owned));
   if (!owned) return arrow::Status::Invalid("Missing decoded Parquet column");
   return owned;
+}
+
+arrow::Result<std::shared_ptr<arrow::Array>> ParquetBufferPool::read_selected(
+    const ParquetFileContext &context, int column, int row_group,
+    const std::vector<uint64_t> &rows) try {
+  LoadSlot slot(*this);
+  ARROW_ASSIGN_OR_RAISE(auto reader, context.buffer_id.open_reader());
+  const auto metadata = reader->parquet_reader()->metadata();
+  if (rows.empty() || column < 0 || column >= metadata->num_columns() ||
+      row_group < 0 || row_group >= metadata->num_row_groups()) {
+    return arrow::Status::Invalid("Invalid Parquet selection");
+  }
+  // Zvec stores one physical leaf per field, including list fields.
+  const auto group = metadata->RowGroup(row_group);
+  const auto bytes = group->ColumnChunk(column)->total_uncompressed_size();
+  if (group->num_rows() <= 0 || bytes < 0) {
+    return arrow::Status::Invalid("Invalid Parquet column metadata");
+  }
+  constexpr int64_t kTargetBytes = 256 * 1024;
+  const int64_t width = std::min(bytes / group->num_rows(), kTargetBytes);
+  reader->set_batch_size(
+      std::clamp<int64_t>(kTargetBytes / (width + 1), 1, 4096));
+  ARROW_ASSIGN_OR_RAISE(auto batches,
+                        reader->GetRecordBatchReader({row_group}, {column}));
+  // Decode in file order, then gather in request order (including duplicates).
+  using Positions = std::vector<size_t, ailego::BudgetedAllocator<size_t>>;
+  Positions order(rows.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(),
+            [&](size_t a, size_t b) { return rows[a] < rows[b]; });
+  if (rows[order.back()] >= static_cast<uint64_t>(group->num_rows())) {
+    return arrow::Status::IndexError("Invalid Parquet row");
+  }
+  auto *pool = detail::parquet_memory_pool();
+  if (batches->schema()->num_fields() != 1) {
+    return arrow::Status::Invalid("Expected one Parquet column");
+  }
+  const auto type = batches->schema()->field(0)->type();
+  ARROW_ASSIGN_OR_RAISE(auto values, arrow::MakeBuilder(type, pool));
+  // Copy selected rows before advancing. Even a one-row slice would retain
+  // its entire decode batch until the last selected row was read.
+  const bool reorder = !std::is_sorted(order.begin(), order.end());
+  Positions positions(reorder ? rows.size() : 0);
+  uint64_t start = 0;
+  size_t next = 0;
+  while (next < order.size()) {
+    ARROW_ASSIGN_OR_RAISE(auto batch, batches->Next());
+    if (!batch || batch->num_columns() != 1 || !batch->num_rows()) {
+      return arrow::Status::Invalid("Incomplete Parquet selection");
+    }
+    const uint64_t end = start + batch->num_rows();
+    const arrow::ArraySpan span(*batch->column(0)->data());
+    while (next < order.size() && rows[order[next]] < end) {
+      const auto pos = order[next];
+      if (reorder) positions[pos] = next;
+      ARROW_RETURN_NOT_OK(values->AppendArraySlice(span, rows[pos] - start, 1));
+      ++next;
+    }
+    start = end;
+  }
+  ARROW_ASSIGN_OR_RAISE(auto result, values->Finish());
+  if (!reorder) return result;
+  const arrow::ArraySpan source(*result->data());
+  for (size_t pos : positions) {
+    ARROW_RETURN_NOT_OK(values->AppendArraySlice(source, pos, 1));
+  }
+  return values->Finish();
+} catch (const std::bad_alloc &) {
+  return arrow::Status::OutOfMemory("Parquet row selection");
+} catch (const parquet::ParquetStatusException &error) {
+  return error.status();
+} catch (const parquet::ParquetException &error) {
+  return arrow::Status::Invalid(error.what());
 }
 
 ParquetBufferContextHandle ParquetBufferPool::acquire_buffer(

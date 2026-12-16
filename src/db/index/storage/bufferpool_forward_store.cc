@@ -33,6 +33,7 @@
 #include "db/index/storage/store_helper.h"
 #include "lazy_record_batch_reader.h"
 #include "parquet_buffer_pool.h"
+#include "parquet_memory_pool.h"
 #include "selected_rows_plan.h"
 
 
@@ -377,17 +378,53 @@ arrow::Status AppendSelectedRows(const arrow::ChunkedArray &column,
       });
 }
 
+template <typename Read>
+bool ReadRow(const ParquetFileContext &context, int column, int group,
+             int64_t expected_rows, int64_t row, bool allow_inline, Read read) {
+  auto &pool = ParquetBufferPool::get_instance();
+  arrow::Status failure;
+  const bool ok = pool.read_owned_column(
+      context, column, group,
+      [&](const arrow::ChunkedArray &data) {
+        if (data.length() != expected_rows) return false;
+        int64_t local = row;
+        for (const auto &chunk : data.chunks()) {
+          if (local < chunk->length()) return read(*chunk, local);
+          local -= chunk->length();
+        }
+        return false;
+      },
+      allow_inline ? row : -1, &failure);
+  if (!failure.IsOutOfMemory()) return ok;
+  auto selected =
+      pool.read_selected(context, column, group, {static_cast<uint64_t>(row)});
+  // A nullable point lookup uses nullptr for a missing key. Keep budget
+  // refusal distinct until the enclosing operation can return a status.
+  if (selected.status().IsOutOfMemory()) throw std::bad_alloc();
+  return selected.ok() && read(**selected, 0);
+}
+
 bool GatherColumn(const ParquetFileContext &context, int column, int group,
                   int64_t expected_rows, detail::SelectedRowsPlan &plan,
                   arrow::ArrayBuilder *builder) {
-  return ParquetBufferPool::get_instance().read_owned_column(
-      context, column, group, [&](const arrow::ChunkedArray &data) {
+  auto &pool = ParquetBufferPool::get_instance();
+  arrow::Status failure;
+  const bool ok = pool.read_owned_column(
+      context, column, group,
+      [&](const arrow::ChunkedArray &data) {
         if (data.length() != expected_rows) return false;
         auto status = AppendSelectedRows(data, plan, builder);
         if (!status.ok())
           LOG_ERROR("Append forward row failed: %s", status.ToString().c_str());
         return status.ok();
-      });
+      },
+      -1, &failure);
+  if (!failure.IsOutOfMemory()) return ok;
+  auto selected = pool.read_selected(context, column, group, plan.rows());
+  if (selected.status().IsOutOfMemory()) throw std::bad_alloc();
+  if (!selected.ok()) return false;
+  const arrow::ArraySpan span(*(*selected)->data());
+  return builder->AppendArraySlice(span, 0, (*selected)->length()).ok();
 }
 
 }  // namespace
@@ -398,8 +435,9 @@ BufferPoolForwardStore::BufferPoolForwardStore(const std::string &uri)
 Status BufferPoolForwardStore::open() {
   std::string path;
   std::shared_ptr<arrow::io::RandomAccessFile> file;
-  auto status = CreateRandomAccessFileByUri(file_path_, &file, &path,
-                                            /*use_mmap=*/false);
+  auto status = CreateRandomAccessFileByUri(
+      file_path_, &file, &path, /*use_mmap=*/false,
+      arrow::io::IOContext(detail::parquet_memory_pool()));
   if (!status.ok()) {
     return Status::InternalError("Failed to create random access uri: ",
                                  file_path_, " : ", status.ToString());
@@ -407,6 +445,9 @@ Status BufferPoolForwardStore::open() {
   if (InferFileFormat(path) != FileFormat::PARQUET)
     return Status::InternalError("Unsupported format, file: ", path);
   status = open_parquet(path, file);
+  if (status.IsOutOfMemory()) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED, status.ToString());
+  }
   if (!status.ok()) {
     return Status::InternalError("Failed to open parquet file: ", path, " : ",
                                  status.ToString());
@@ -777,34 +818,26 @@ ExecBatchPtr BufferPoolForwardStore::fetch(
   int rg_id = find_row_group_for_row(index);
   int64_t offset = get_row_group_offset(rg_id);
 
-  auto &pool = ParquetBufferPool::get_instance();
   std::vector<arrow::Datum> scalars;
   scalars.reserve(col_indices.size());
   for (int column : col_indices) {
-    const bool copied = pool.read_owned_column(
-        *file_context_, column, rg_id, [&](const arrow::ChunkedArray &data) {
-          if (data.length() != row_group_row_nums_[rg_id]) return false;
-          int64_t row = index - offset;
-          for (const auto &chunk : data.chunks()) {
-            if (row >= chunk->length()) {
-              row -= chunk->length();
-              continue;
-            }
-            auto scalar = ReadOwnedScalar(*chunk, row);
-            if (!scalar) {
-              // Nested scalars can alias child buffers. Copy just this row
-              // before releasing the pin or the temporary decoded column.
-              auto owned = arrow::Concatenate({chunk->Slice(row, 1)});
-              if (!owned.ok()) return false;
-              auto result = (*owned)->GetScalar(0);
-              if (!result.ok()) return false;
-              scalar = std::move(*result);
-            }
-            scalars.emplace_back(std::move(scalar));
-            return true;
-          }
-          return false;
-        });
+    const bool copied =
+        ReadRow(*file_context_, column, rg_id, row_group_row_nums_[rg_id],
+                index - offset, /*allow_inline=*/false,
+                [&](const arrow::Array &chunk, int64_t row) {
+                  auto scalar = ReadOwnedScalar(chunk, row);
+                  if (!scalar) {
+                    // Nested scalars can alias child buffers. Copy just this
+                    // row.
+                    auto owned = arrow::Concatenate({chunk.Slice(row, 1)});
+                    if (!owned.ok()) return false;
+                    auto result = (*owned)->GetScalar(0);
+                    if (!result.ok()) return false;
+                    scalar = std::move(*result);
+                  }
+                  scalars.emplace_back(std::move(scalar));
+                  return true;
+                });
     if (!copied) return nullptr;
   }
 
@@ -853,24 +886,14 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
       continue;
     }
     DocFieldValue value;
-    const bool read = ParquetBufferPool::get_instance().read_owned_column(
-        *file_context_, selected[i], group,
-        [&](const arrow::ChunkedArray &column) {
-          if (column.length() != row_group_row_nums_[group]) return false;
-          int64_t row = local_row;
-          for (const auto &chunk : column.chunks()) {
-            if (row >= chunk->length()) {
-              row -= chunk->length();
-              continue;
-            }
-            if (chunk->IsNull(row)) return i >= 2;
-            return ReadDocFieldValue(*chunk, row, scratch, sizeof(scratch),
-                                     columns[i], *doc, value);
-          }
-          return false;
-        },
-        schema->fields()[i]->type()->id() == arrow::Type::LIST ? -1
-                                                               : local_row);
+    const bool read = ReadRow(
+        *file_context_, selected[i], group, row_group_row_nums_[group],
+        local_row, schema->fields()[i]->type()->id() != arrow::Type::LIST,
+        [&](const arrow::Array &chunk, int64_t row) {
+          if (chunk.IsNull(row)) return i >= 2;
+          return ReadDocFieldValue(chunk, row, scratch, sizeof(scratch),
+                                   columns[i], *doc, value);
+        });
     if (!read) return nullptr;
 
     // String allocation and the Doc's field map stay outside the shard lock.

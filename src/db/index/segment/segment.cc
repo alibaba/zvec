@@ -3219,9 +3219,12 @@ TablePtr SegmentImpl::fetch_normal(
 }
 
 TablePtr SegmentImpl::fetch(const std::vector<std::string> &columns,
-                            const std::vector<int> &segment_doc_ids) const {
+                            const std::vector<int> &segment_doc_ids) const try {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
   return fetch_unsafe(columns, segment_doc_ids);
+} catch (const std::bad_alloc &) {
+  // Query nodes treat a missing table as a failed read.
+  return nullptr;
 }
 
 arrow::Result<arrow::FieldVector> SegmentImpl::forward_fields_unsafe(
@@ -3376,9 +3379,11 @@ arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
 }
 
 ExecBatchPtr SegmentImpl::fetch(const std::vector<std::string> &columns,
-                                int segment_doc_id) const {
+                                int segment_doc_id) const try {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
   return fetch_exec_unsafe(columns, segment_doc_id);
+} catch (const std::bad_alloc &) {
+  return nullptr;
 }
 
 ExecBatchPtr SegmentImpl::fetch_exec_unsafe(
@@ -4707,6 +4712,9 @@ Status SegmentImpl::load_persist_scalar_blocks() {
         auto status = rb_reader->ReadNext(&batch);
         if (!status.ok()) {
           LOG_ERROR("Read batch failed: %s", status.message().c_str());
+          if (status.IsOutOfMemory()) {
+            return Status(StatusCode::RESOURCE_EXHAUSTED, status.message());
+          }
           return Status::InternalError(status.message());
         }
 
@@ -5218,10 +5226,11 @@ Status SegmentImpl::finish_memory_components() {
 
   auto block = segment_meta_->writing_forward_block().value();
 
-  // close for loading persist block
-  auto s = memory_store_->close();
+  // Parquet reader admission may be refused after the writer has closed.
+  // Retain the readable batches so a retry opens the same completed file.
+  auto s = memory_store_->close(/*keep_batches=*/!options_.enable_mmap_);
   CHECK_RETURN_STATUS(s);
-  memory_store_.reset();
+  if (options_.enable_mmap_) memory_store_.reset();
 
   // load forward store
   auto persist_forward_store_path = FileHelper::MakeForwardBlockPath(
@@ -5237,6 +5246,7 @@ Status SegmentImpl::finish_memory_components() {
   }
   s = persist_store->open();
   CHECK_RETURN_STATUS(s);
+  memory_store_.reset();
   persist_stores_.push_back(persist_store);
 
   BlockMeta b{block.id_,         block.type_,      block.min_doc_id_,

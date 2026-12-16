@@ -1560,7 +1560,7 @@ Status CollectionImpl::handle_upsert(Doc &doc) {
   return writing_segment_->upsert(doc);
 }
 
-Status CollectionImpl::handle_update(Doc &doc) {
+Status CollectionImpl::handle_update(Doc &doc) try {
   uint64_t doc_id;
   auto s = id_map_->get(doc.pk_ref(), &doc_id);
   CHECK_RETURN_STATUS(s);
@@ -1585,6 +1585,8 @@ Status CollectionImpl::handle_update(Doc &doc) {
   }
   old_doc->merge(doc);
   return writing_segment_->update(*old_doc, doc_id);
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot read row for update");
 }
 
 Status CollectionImpl::handle_insert(Doc &doc) {
@@ -1988,7 +1990,8 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
 }
 
 Result<std::vector<std::optional<std::string>>>
-CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
+CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const
+    try {
   std::shared_lock lock(schema_handle_mtx_);
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
@@ -2028,6 +2031,9 @@ CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
     resolved.emplace_back(doc->pk());
   }
   return resolved;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot read document keys"));
 }
 
 Result<DocPtrList> CollectionImpl::query(const MultiQuery &query) const {
@@ -2278,7 +2284,7 @@ Result<GroupResults> CollectionImpl::group_by_query(
 Result<DocPtrMap> CollectionImpl::fetch(
     const std::vector<std::string> &pks,
     const std::optional<std::vector<std::string>> &output_fields,
-    bool include_vector) const {
+    bool include_vector) const try {
   std::shared_lock lock(schema_handle_mtx_);
 
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
@@ -2359,6 +2365,9 @@ Result<DocPtrMap> CollectionImpl::fetch(
   }
 
   return results;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient memory to fetch documents"));
 }
 
 Result<std::string> CollectionImpl::debug_get_hnsw_storage_mode(
