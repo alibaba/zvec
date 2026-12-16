@@ -866,7 +866,12 @@ TEST(IVFTraining, WideBufferedInputWithExplicitAndDefaultOptKmeans) {
   for (const uint32_t dim : {8192u, 4096u}) {
     SCOPED_TRACE(dim);
     const uint32_t count = dim == 8192 ? 192 : 448;
-    ASSERT_EQ(0, pool.init((dim == 8192 ? 24UL : 22UL) << 20));
+    const size_t min_pool =
+        2 * core::TemporaryBufferStorage::EstimatedOverheadBytes(
+                count * dim * sizeof(float)) +
+        (8UL << 20);
+    ASSERT_EQ(0, pool.init(std::max<size_t>((dim == 8192 ? 24UL : 22UL) << 20,
+                                            min_pool)));
     const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, dim);
     core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
     meta.set_metric("SquaredEuclidean", 0, ailego::Params());
@@ -1008,7 +1013,7 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
   constexpr uint32_t kCrossoverCount = 256U;
   ASSERT_EQ(0, pool.init(32UL << 20));
   uint32_t crossover_dim = 1024U;
-  while (crossover_dim < 16384U) {
+  while (crossover_dim < 65536U) {
     const size_t matrix_bytes =
         static_cast<size_t>(kCrossoverCount) * crossover_dim * sizeof(float);
     const size_t batch_bytes =
@@ -1031,6 +1036,8 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
       static_cast<size_t>(kTrainingBatch) * crossover_dim * sizeof(float);
   const size_t crossover_room =
       crossover_matrix + crossover_batch + (200UL << 10);
+  const size_t auto_pool_size =
+      std::max<size_t>(32UL << 20, crossover_room * 2 + (16UL << 20));
 
   const std::vector<Case> cases = {
       {64U, 13824U, (13UL << 20) / 2, 0U, false},
@@ -1045,7 +1052,7 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
     SCOPED_TRACE(::testing::Message()
                  << "count=" << c.count << " dim=" << c.dim
                  << " chain=" << c.chain_length << " af=" << c.assumption_free);
-    ASSERT_EQ(0, pool.init(32UL << 20));
+    ASSERT_EQ(0, pool.init(auto_pool_size));
     const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, c.dim);
     core::IndexMeta meta(core::IndexMeta::DT_FP32, c.dim);
     meta.set_metric("SquaredEuclidean", 0, ailego::Params());
@@ -1087,7 +1094,7 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
     // 1. Budgeted in-memory StableMultiPassIndexHolder matches plain
     // MultiPassIndexHolder just below the paging crossover: both stay resident.
     {
-      ASSERT_EQ(0, pool.init(32UL << 20));
+      ASSERT_EQ(0, pool.init(auto_pool_size));
       core::IndexMeta meta(core::IndexMeta::DT_FP32, resident_dim);
       meta.set_metric("SquaredEuclidean", 0, ailego::Params());
       auto stable_holder = std::make_shared<
@@ -1211,26 +1218,35 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
   // increasing the budget never flips modes or causes OOM across BufferedInput,
   // integer quantizer converters, and spherical InnerProduct (no MIPS).
   {
-    constexpr uint32_t kDim = 256U, kCount = 8192U;
-    ASSERT_EQ(0, pool.init(64UL << 20));
+    constexpr uint32_t kDim = 256U;
+    constexpr size_t kRowBytes = kDim * sizeof(float);
+    uint32_t count = 8192U;
+    while (count < 65536U) {
+      const size_t matrix_bytes = static_cast<size_t>(count) * kRowBytes;
+      const size_t overhead =
+          core::TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
+      if (matrix_bytes >= overhead + (2UL << 20)) break;
+      count += 1024U;
+    }
+    const size_t matrix_bytes = static_cast<size_t>(count) * kRowBytes;
+    const size_t storage_overhead =
+        core::TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
+    const size_t tight_paged = storage_overhead + (1536UL << 10);
+    const size_t mid_room = matrix_bytes + (64UL << 10);
+    const size_t generous_room = matrix_bytes + (4UL << 20);
+    ASSERT_EQ(0, pool.init(std::max<size_t>(64UL << 20,
+                                            generous_room + (32UL << 20))));
     const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, kDim);
     test_util::RemoveTestFiles(path);
     auto input = std::make_shared<BufferedInput>(query_meta, path + ".input");
     std::vector<float> row(kDim);
-    for (uint32_t i = 0; i < kCount; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
       row[0] = 1.0f;
       row[1] = static_cast<float>(i % 64U) * 0.25f;
       ASSERT_EQ(0, input->add(i, row.data()));
     }
     ASSERT_EQ(0, input->prepare());
     ASSERT_EQ(0, input->flush());
-
-    const size_t matrix_bytes = kCount * kDim * sizeof(float);
-    const size_t storage_overhead =
-        core::TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
-    const size_t tight_paged = storage_overhead + (1536UL << 10);
-    const size_t mid_room = matrix_bytes + (64UL << 10);
-    const size_t generous_room = matrix_bytes + (4UL << 20);
 
     struct PathCase {
       const char *label;
@@ -1286,25 +1302,36 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
   // and BufferStorage: training remains monotonic across increasing budgets
   // without capacity-wait timeouts, and OOM releases all reservations cleanly.
   {
-    constexpr uint32_t kDim = 2048U, kCount = 1024U;
-    ASSERT_EQ(0, pool.init(64UL << 20));
+    constexpr uint32_t kDim = 2048U;
+    constexpr size_t kRowBytes = kDim * sizeof(float);
+    uint32_t count = 1024U;
+    while (count < 8192U) {
+      const size_t matrix_bytes = static_cast<size_t>(count) * kRowBytes;
+      const size_t overhead =
+          core::TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
+      if (matrix_bytes >= overhead + (2UL << 20)) break;
+      count += 256U;
+    }
+    const size_t matrix_bytes = static_cast<size_t>(count) * kRowBytes;
+    const size_t storage_overhead =
+        core::TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
+    const size_t tight_paged = storage_overhead + (2560UL << 10);
+    const size_t mid_room = matrix_bytes + (320UL << 10);
+    const size_t generous_room = matrix_bytes + (2UL << 20);
+    const size_t flat_pool_size =
+        std::max<size_t>(64UL << 20, generous_room + (32UL << 20));
+    ASSERT_EQ(0, pool.init(flat_pool_size));
     core::IndexMeta meta(core::IndexMeta::DT_FP32, kDim);
     meta.set_metric("SquaredEuclidean", 0, ailego::Params());
     auto holder =
         std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
             kDim);
     ailego::NumericalVector<float> vec(kDim);
-    for (uint32_t i = 0; i < kCount; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
       vec[0] = static_cast<float>(i % 16U);
       vec[1] = static_cast<float>(i / 16U);
       holder->emplace(i, vec);
     }
-    const size_t matrix_bytes = kCount * kDim * sizeof(float);
-    const size_t storage_overhead =
-        core::TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
-    const size_t tight_paged = storage_overhead + (2560UL << 10);
-    const size_t mid_room = matrix_bytes + (320UL << 10);
-    const size_t generous_room = matrix_bytes + (2UL << 20);
 
     struct FlatCase {
       const char *label;
@@ -1319,7 +1346,7 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
     };
     for (const auto &fc : flat_cases) {
       SCOPED_TRACE(fc.label);
-      ASSERT_EQ(0, pool.init(64UL << 20));
+      ASSERT_EQ(0, pool.init(flat_pool_size));
       const std::string flat_file = path + "." + fc.label + ".flat";
       auto remove_flat = ailego::ScopeGuard::Make(
           [&] { test_util::RemoveTestFiles(flat_file); });
@@ -1384,12 +1411,32 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
     }
   }
 
-  // 2b. Medium matrices (512x2048 and 576x2048 FP32) whose net paging saving
-  // exceeds cold-start overhead must auto-page across MultiPassIndexHolder,
-  // BufferReadStorage, and BufferStorage without OOM or capacity-wait timeouts.
+  // 2b. Matrices just above paging overhead (512x2048 and 576x2048 FP32 on
+  // 4/16 KiB pages, scaled dynamically on larger pages) must auto-page across
+  // MultiPassIndexHolder, BufferReadStorage, and BufferStorage without OOM or
+  // capacity-wait timeouts.
   {
     constexpr uint32_t kMedDim = 2048U;
-    ASSERT_EQ(0, pool.init(64UL << 20));
+    constexpr size_t kMedRowBytes = kMedDim * sizeof(float);
+    constexpr size_t kMedBatchBytes = kTrainingBatch * kMedRowBytes;
+    uint32_t flat_count = 512U;
+    while (flat_count < 8192U) {
+      const size_t mat = static_cast<size_t>(flat_count) * kMedRowBytes;
+      const size_t ov =
+          core::TemporaryBufferStorage::EstimatedOverheadBytes(mat);
+      if (mat > kMedBatchBytes && mat - kMedBatchBytes > ov) break;
+      flat_count += kTrainingBatch;
+    }
+    const uint32_t mem_count = flat_count + 2U * kTrainingBatch;
+    const size_t flat_matrix = static_cast<size_t>(flat_count) * kMedRowBytes;
+    const size_t mem_matrix = static_cast<size_t>(mem_count) * kMedRowBytes;
+    const size_t flat_ov =
+        core::TemporaryBufferStorage::EstimatedOverheadBytes(flat_matrix);
+    const size_t mem_ov =
+        core::TemporaryBufferStorage::EstimatedOverheadBytes(mem_matrix);
+    const size_t med_pool_size =
+        std::max<size_t>(64UL << 20, mem_matrix + (32UL << 20));
+    ASSERT_EQ(0, pool.init(med_pool_size));
     core::IndexMeta meta(core::IndexMeta::DT_FP32, kMedDim);
     meta.set_metric("SquaredEuclidean", 0, ailego::Params());
     ailego::Params level, params;
@@ -1399,20 +1446,24 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
     params.set(key, level);
     params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
 
-    // 576 x 2048 pure in-memory MultiPassIndexHolder under 4.5 / 4.625 MiB
-    // (smaller than the 4.75 MiB resident matrix + batch).
+    // Pure in-memory MultiPassIndexHolder under budgets strictly below the
+    // resident matrix + batch size (4.5 / 4.625 MiB for 576x2048 on 16 KiB).
     {
-      constexpr uint32_t kMemCount = 576U;
       auto mem_holder = std::make_shared<
           core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(kMedDim);
       ailego::NumericalVector<float> vec(kMedDim);
-      for (uint32_t i = 0; i < kMemCount; ++i) {
+      for (uint32_t i = 0; i < mem_count; ++i) {
         vec[0] = static_cast<float>(i);
         mem_holder->emplace(i, vec);
       }
-      for (const size_t room :
-           {(9UL << 20) / 2, (37UL << 20) / 8}) {  // 4.5 MiB, 4.625 MiB
-        SCOPED_TRACE(::testing::Message() << "mem_576x2048 room=" << room);
+      const std::vector<size_t> mem_rooms =
+          mem_count == 576U
+              ? std::vector<size_t>{(9UL << 20) / 2, (37UL << 20) / 8}
+              : std::vector<size_t>{mem_ov + (768UL << 10),
+                                    mem_matrix + kMedBatchBytes / 2};
+      for (const size_t room : mem_rooms) {
+        SCOPED_TRACE(::testing::Message()
+                     << "mem_" << mem_count << "x2048 room=" << room);
         core::IVFBuilder builder;
         ASSERT_EQ(0, builder.init(meta, params));
         const size_t fixed = pool.external_used() + pool.metadata_used();
@@ -1423,15 +1474,14 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
       }
     }
 
-    // 512 x 2048 FlatSearcherProvider over both BufferReadStorage and real
-    // BufferStorage at tight budgets (4.375 MiB, 4.5 MiB, and 4,735,263 B)
+    // FlatSearcherProvider over both BufferReadStorage and real BufferStorage
+    // at tight budgets (4.375 MiB, 4.5 MiB, and 4,735,263 B for 512x2048)
     // with zero capacity-wait timeouts.
     {
-      constexpr uint32_t kFlatCount = 512U;
       auto flat_holder = std::make_shared<
           core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(kMedDim);
       ailego::NumericalVector<float> vec(kMedDim);
-      for (uint32_t i = 0; i < kFlatCount; ++i) {
+      for (uint32_t i = 0; i < flat_count; ++i) {
         vec[0] = static_cast<float>(i);
         flat_holder->emplace(i, vec);
       }
@@ -1479,20 +1529,27 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
         ASSERT_EQ(0, src->close());
       }
 
+      const std::vector<size_t> read_rooms =
+          flat_count == 512U ? std::vector<size_t>{(35UL << 20) / 8}
+                             : std::vector<size_t>{flat_ov + (1UL << 20)};
+      const std::vector<size_t> bp_rooms =
+          flat_count == 512U
+              ? std::vector<size_t>{(35UL << 20) / 8, (9UL << 20) / 2,
+                                    size_t{4735263}}
+              : std::vector<size_t>{flat_ov + (1UL << 20),
+                                    flat_matrix + 2 * kMedBatchBytes};
       struct StorageCase {
         const char *storage_class;
         std::string file;
         std::vector<size_t> rooms;
       };
       const std::vector<StorageCase> storage_cases = {
-          {"BufferReadStorage", dump_file, {(35UL << 20) / 8}},
-          {"BufferStorage",
-           bp_file,
-           {(35UL << 20) / 8, (9UL << 20) / 2, size_t{4735263}}},
+          {"BufferReadStorage", dump_file, read_rooms},
+          {"BufferStorage", bp_file, bp_rooms},
       };
       for (const auto &sc : storage_cases) {
         SCOPED_TRACE(sc.storage_class);
-        ASSERT_EQ(0, pool.init(64UL << 20));
+        ASSERT_EQ(0, pool.init(med_pool_size));
         auto storage = core::IndexFactory::CreateStorage(sc.storage_class);
         ASSERT_NE(nullptr, storage);
         ASSERT_EQ(0, storage->init(ailego::Params()));

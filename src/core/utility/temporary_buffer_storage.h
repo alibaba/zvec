@@ -50,14 +50,17 @@ class TemporaryBufferStorage {
   // Minimum Buffer Pool overhead for a single-segment temporary workspace:
   // file header + segment page table + AIO staging + one resident page +
   // conservative page-aligned cold-start overhead (storage descriptors,
-  // eviction queue, and page allocator structures).
+  // eviction queue, and page allocator structures), plus Linux io_uring's
+  // optional writeback staging reservation when applicable.
   static size_t EstimatedOverheadBytes(size_t payload_bytes) {
     if (payload_bytes == 0) return 0;
+    auto sat_add = [](size_t a, size_t b) {
+      return a <= std::numeric_limits<size_t>::max() - b
+                 ? a + b
+                 : std::numeric_limits<size_t>::max();
+    };
     constexpr size_t kHeaderBytes = 4096UL;
-    const size_t file_bytes =
-        payload_bytes <= std::numeric_limits<size_t>::max() - kHeaderBytes
-            ? payload_bytes + kHeaderBytes
-            : std::numeric_limits<size_t>::max();
+    const size_t file_bytes = sat_add(payload_bytes, kHeaderBytes);
     const size_t page_count = (file_bytes - 1) / ailego::kVectorPageSize + 1;
     const size_t metadata =
         ailego::VecBufferPool::metadata_bytes_for_page_count(page_count, true);
@@ -66,12 +69,15 @@ class TemporaryBufferStorage {
     const size_t cold_start =
         page != 0 ? ((kColdStartMinBytes + page - 1) / page) * page
                   : kColdStartMinBytes;
-    const size_t extra = page <= std::numeric_limits<size_t>::max() - cold_start
-                             ? page + cold_start
-                             : std::numeric_limits<size_t>::max();
-    return metadata <= std::numeric_limits<size_t>::max() - extra
-               ? metadata + extra
-               : std::numeric_limits<size_t>::max();
+    size_t extra = sat_add(page, cold_start);
+#if defined(__linux__) && !defined(__ANDROID__)
+    // VecBufferPool::init() on Linux may additionally lock a non-reclaimable
+    // io_uring writeback staging reservation until the temporary storage
+    // closes.
+    extra = sat_add(extra, ailego::VecBufferPool::kWritebackBatchPages *
+                               ailego::kVectorPageSize);
+#endif
+    return sat_add(metadata, extra);
   }
 
   static int CreateEmptyWithDefault(const std::string &prefix,

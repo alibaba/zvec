@@ -37,6 +37,7 @@
 #include "metric/metric_params.h"
 #include "quantizer/record_quantizer.h"
 #include "utility/budgeted_input_policy.h"
+#include "utility/temporary_buffer_storage.h"
 #include "zvec/core/framework/index_framework.h"
 #include "../../../lloyd_allocation_probe.h"
 
@@ -165,7 +166,10 @@ TEST(OptKmeansCluster, CosineAutoPagingIgnoresTrailingNorm) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  const size_t meta_bytes =
+      VecBufferPool::metadata_bytes_for_page_count(1, true);
+  ASSERT_EQ(0,
+            pool.init(std::max<size_t>(16UL << 20, meta_bytes + (8UL << 20))));
   auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
   IndexMeta raw(IndexMeta::DT_FP32, 8);
   raw.set_metric("Cosine", 0, Params());
@@ -181,8 +185,6 @@ TEST(OptKmeansCluster, CosineAutoPagingIgnoresTrailingNorm) {
   // Choose a row count whose coordinate matrix stays below writable storage
   // metadata (so auto-paging must stay resident), while counting the trailing
   // norm would falsely exceed the paging threshold and OOM under `room`.
-  const size_t meta_bytes =
-      VecBufferPool::metadata_bytes_for_page_count(1, true);
   const size_t batch_coord_bytes = 32U * coord_bytes;
   const size_t full_batches = (meta_bytes * 9U / 10U) / batch_coord_bytes;
   const size_t count = full_batches * 32U;
@@ -1545,7 +1547,20 @@ TEST(OptKmeansCluster, BudgetedEmptyPathEnforcesBudgetAndPagesLargeMatrix) {
   for (bool source_only : {false, true}) {
     SCOPED_TRACE(source_only);
     constexpr size_t kDim = 256;
-    constexpr size_t kCount = 6144;  // 6 MiB > 4 MiB available budget
+    constexpr size_t kRowBytes = kDim * sizeof(float);
+    constexpr size_t kBatchBytes = 32U * kRowBytes;
+    // Scale row count and budget dynamically from EstimatedOverheadBytes() so
+    // the test works on 4 KiB, 16 KiB, and 64 KiB page platforms: `room` fits
+    // paged training comfortably while staying strictly below the resident
+    // matrix size.
+    const size_t base_overhead =
+        TemporaryBufferStorage::EstimatedOverheadBytes(6UL << 20);
+    const size_t room =
+        std::max<size_t>(4UL << 20, base_overhead + (1UL << 20));
+    const size_t target_matrix = room + (2UL << 20);
+    const size_t kCount =
+        ((target_matrix + kBatchBytes - 1) / kBatchBytes) * 32U;
+    ASSERT_EQ(0, pool.init(std::max<size_t>(16UL << 20, room + (16UL << 20))));
     auto holder = source_only
                       ? std::make_shared<BudgetedHolder>(kDim, kCount)
                       : std::make_shared<StreamingTestHolder>(kDim, kCount);
@@ -1564,8 +1579,8 @@ TEST(OptKmeansCluster, BudgetedEmptyPathEnforcesBudgetAndPagesLargeMatrix) {
     auto *fast = dynamic_cast<HolderCluster *>(cluster.get());
     ASSERT_NE(nullptr, fast);
     MemoryReservation filler;
-    ASSERT_GT(pool.available(), 4UL << 20);
-    const size_t reserved = pool.available() - (4UL << 20);
+    ASSERT_GT(pool.available(), room);
+    const size_t reserved = pool.available() - room;
     filler.add(reserved);
     IndexCluster::CentroidList cents;
     ASSERT_EQ(0, fast->cluster_holder(threads, holder, cents));
@@ -1587,7 +1602,11 @@ TEST(OptKmeansCluster, UnwritableStoragePathFallsBackToTempDirectory) {
   }
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  const size_t pool_size = std::max<size_t>(
+      16UL << 20,
+      TemporaryBufferStorage::EstimatedOverheadBytes(64 * 32 * sizeof(float)) +
+          (8UL << 20));
+  ASSERT_EQ(0, pool.init(pool_size));
   auto restore_pool =
       ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
 
