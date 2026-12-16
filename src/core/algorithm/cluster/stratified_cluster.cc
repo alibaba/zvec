@@ -14,6 +14,7 @@
 #include <atomic>
 #include <mutex>
 #include <new>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
@@ -23,6 +24,57 @@
 
 namespace zvec {
 namespace core {
+
+namespace {
+
+bool Budgeted(const ailego::Params &params) {
+  return params.get_as_bool(CLUSTER_BUDGET_WORKSPACE) ||
+         !params.get_as_string(CLUSTER_TRAINING_STORAGE_PATH).empty();
+}
+
+// A seed carries the center, batch statistics and child seeds. Assignments
+// borrow rows from the previous mount and must be rebuilt by classify().
+void CopySeeds(const IndexCluster::CentroidList &seeds,
+               IndexCluster::CentroidList &out,
+               ailego::MemoryReservation *memory) {
+  if (seeds.empty()) return;
+  if (memory) {
+    ailego::MemoryReservation list;
+    ailego::ReserveVectorCapacity(out, list, seeds.size());
+    memory->absorb(std::move(list));
+  } else {
+    out.reserve(seeds.size());
+  }
+  for (const auto &seed : seeds) {
+    auto &copy = out.emplace_back();
+    if (memory) {
+      ailego::MemoryReservation feature;
+      ailego::ReserveStringCapacity(*copy.mutable_buffer(), feature,
+                                    seed.size());
+      memory->absorb(std::move(feature));
+    }
+    copy.mutable_buffer()->assign(seed.buffer());
+    copy.set_score(seed.score());
+    copy.set_follows(seed.follows());
+    CopySeeds(seed.subitems(), *copy.mutable_subitems(), memory);
+  }
+}
+
+// Count the capacities reserved by CopySeeds. Inline features are already
+// covered by the list allocation. A replacement list has its own charge.
+size_t SeedBytes(const IndexCluster::CentroidList &seeds,
+                 bool include_level = true) {
+  size_t bytes =
+      include_level ? seeds.capacity() * sizeof(IndexCluster::Centroid) : 0;
+  for (const auto &seed : seeds) {
+    if (include_level && seed.buffer().capacity() > std::string().capacity())
+      bytes += seed.buffer().capacity() + 1;
+    bytes += SeedBytes(seed.subitems());
+  }
+  return bytes;
+}
+
+}  // namespace
 
 /*! Stratified Cluster
  */
@@ -163,20 +215,33 @@ int StratifiedCluster::cluster_with_workspace(
     first_cluster->suggest(first_cluster_count_);
   }
 
-  // Seeds and the previously published tree must survive a failed child.
-  IndexCluster::CentroidList candidate = cents;
+  const bool budget_seeds =
+      !cents.empty() &&
+      (Budgeted(first_cluster_params_) || Budgeted(second_cluster_params_));
+  ailego::MemoryReservation seed_memory;
+  IndexCluster::CentroidList candidate;
+  CopySeeds(cents, candidate, budget_seeds ? &seed_memory : nullptr);
 
   // Child instances are short-lived, but their output stays in candidate.
-  // Only the transfer of an existing charge needs synchronization.
+  // Only the transfer of existing charges needs synchronization.
   std::mutex memory_mutex;
   auto train = [&](IndexCluster &cluster, const IndexThreads::Pointer &pool,
                    CentroidList &output) {
     auto *child = dynamic_cast<WorkspaceCluster *>(&cluster);
-    if (!child) return cluster.cluster(pool, output);
+    const size_t before = budget_seeds ? SeedBytes(output) : 0;
     ailego::MemoryReservation part;
-    int ret = child->cluster_with_workspace(pool, output, part);
-    if (ret == 0 && part.bytes()) {
+    int ret = child ? child->cluster_with_workspace(pool, output, part)
+                    : cluster.cluster(pool, output);
+    if (ret != 0) return ret;
+    // OptKmeans moves surviving child seeds into the new list. Purged
+    // parents drop their entire subtree. A nested stratified cluster
+    // publishes a new tree and owns all its reservations.
+    size_t retained = 0;
+    if (before && !dynamic_cast<StratifiedCluster *>(child))
+      retained = SeedBytes(output, !part.bytes());
+    if (before > retained || part.bytes()) {
       std::lock_guard<std::mutex> lock(memory_mutex);
+      if (before > retained) seed_memory.take(before - retained);
       memory.absorb(std::move(part));
     }
     return ret;
@@ -302,6 +367,8 @@ int StratifiedCluster::cluster_with_workspace(
   }
   task_group->wait_finish();
   if (int error = first_error.load(); error != 0) return error;
+  // An in-place cluster can retain the seed buffers in its published output.
+  memory.absorb(std::move(seed_memory));
   cents.swap(candidate);
   return 0;
 } catch (const std::bad_alloc &) {
