@@ -41,6 +41,10 @@ namespace zvec {
 
 namespace {
 
+int64_t SmallerScanBatch(int64_t rows) {
+  return std::max<int64_t>(1, std::min(rows, kMaxRecordBatchNumRows) / 8);
+}
+
 // Isolate Arrow's internal CPU thread pool query so scan batch-splitting
 // policy stays in one place.
 bool ShouldSplitScanBatch(const arrow::Table &table, bool with_cache) {
@@ -122,14 +126,13 @@ void ParquetRecordBatchReader::project_columns() {
 ParquetRecordBatchReader::~ParquetRecordBatchReader() = default;
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-ParquetRecordBatchReader::next_stream_batch() try {
+ParquetRecordBatchReader::next_stream_batch(int64_t batch_size) try {
   ParquetBufferPool::LoadSlot slot(ParquetBufferPool::get_instance());
   int64_t skip = 0;
   if (!stream_) {
     if (!reader_) {
       ARROW_ASSIGN_OR_RAISE(reader_, file_context_->buffer_id.open_reader());
     }
-    reader_->set_batch_size(stream_batch_size_);
     const int group = current_row_group_;
     ARROW_ASSIGN_OR_RAISE(stream_,
                           reader_->GetRecordBatchReader({group}, col_indices_));
@@ -137,6 +140,7 @@ ParquetRecordBatchReader::next_stream_batch() try {
     // rows already returned even if the new batch boundaries differ.
     skip = emitted_;
   }
+  reader_->set_batch_size(batch_size);
   for (;;) {
     ARROW_ASSIGN_OR_RAISE(auto batch, stream_->Next());
     if (!batch || !batch->num_rows())
@@ -168,8 +172,26 @@ ParquetRecordBatchReader::next_stream_batch() try {
   return arrow::Status::OutOfMemory("Parquet scan");
 }
 
-arrow::Status ParquetRecordBatchReader::ReadNext(
-    std::shared_ptr<arrow::RecordBatch> *batch) {
+bool ParquetRecordBatchReader::retry_smaller(int64_t row,
+                                             int64_t previous_rows) {
+  if (!with_cache_) return false;
+  // The last batch may have completed its row group. Locate the next
+  // unconsumed row using the merger's position, not the decoder's cursor.
+  int64_t group = 0;
+  while (group < num_row_groups_ && row >= row_group_row_nums_[group]) {
+    row -= row_group_row_nums_[group++];
+  }
+  if (group == num_row_groups_) return false;
+  active_reader_.reset();
+  stream_.reset();
+  current_row_group_ = group;
+  emitted_ = row;
+  stream_batch_size_ = SmallerScanBatch(previous_rows);
+  return true;
+}
+
+arrow::Status ParquetRecordBatchReader::read_next(
+    std::shared_ptr<arrow::RecordBatch> *batch, int64_t max_stream_rows) {
   *batch = nullptr;
   while (true) {
     if (active_reader_) {
@@ -180,15 +202,17 @@ arrow::Status ParquetRecordBatchReader::ReadNext(
     if (current_row_group_ >= num_row_groups_) return arrow::Status::OK();
     const int rg_id = current_row_group_;
     if (stream_batch_size_) {
-      auto next = next_stream_batch();
+      // A short sibling tail must not permanently shrink this row group.
+      const auto batch_size = std::min(stream_batch_size_, max_stream_rows);
+      auto next = next_stream_batch(batch_size);
       if (!next.ok()) {
         stream_.reset();
-        if (!next.status().IsOutOfMemory() || stream_batch_size_ == 1) {
+        if (!next.status().IsOutOfMemory() || batch_size == 1) {
           // The caller may retry after releasing memory.
           stream_batch_size_ = emitted_ ? kMaxRecordBatchNumRows : 0;
           return next.status();
         }
-        stream_batch_size_ = std::max<int64_t>(1, stream_batch_size_ / 8);
+        stream_batch_size_ = SmallerScanBatch(batch_size);
         continue;
       }
       *batch = std::move(*next);

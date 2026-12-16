@@ -766,6 +766,44 @@ TEST_P(ParquetReadBudgetTest, ScanStreamsWhenFullColumnCannotFit) {
   }
 }
 
+TEST_P(ParquetReadBudgetTest, ScanCoordinatesAddedColumnsUnderPressure) {
+  ASSERT_NO_FATAL_FAILURE(create_repeated_strings(16));
+  const std::vector<std::pair<std::string, int64_t>> added = {
+      {"copy", 1}, {"extra0", 2}, {"extra1", 3}};
+  for (const auto &[name, value] : added) {
+    auto field = std::make_shared<FieldSchema>(name, DataType::INT64, false);
+    auto status = collection_->add_column(field, std::to_string(value));
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  const std::string value(4096, 'x');
+  // The wide file streams in small batches. At 664 KiB a later file could
+  // decode 4096 rows up front and starve the wide file after just 8 rows.
+  // At 568 KiB a retained full column also has to yield to the next batch.
+  for (size_t kib : {568u, 640u, 664u, 688u}) {
+    SCOPED_TRACE(kib);
+    Pressure pressure(kib << 10);
+    ASSERT_TRUE(pressure.active());
+    auto reader = collection_->create_iterator();
+    ASSERT_TRUE(reader.has_value()) << reader.error().message();
+    for (int i = 0; i < 8192; ++i) {
+      auto row = (*reader)->next();
+      ASSERT_TRUE(row.has_value())
+          << "row " << i << " " << row.error().message();
+      ASSERT_NE(*row, nullptr);
+      ASSERT_EQ((*row)->pk(), "pk_" + std::to_string(i));
+      ASSERT_EQ((*row)->get<std::string>("label"), value);
+      for (const auto &[name, expected] : added) {
+        ASSERT_EQ((*row)->get<int64_t>(name), expected);
+      }
+    }
+    auto end = (*reader)->next();
+    ASSERT_TRUE(end.has_value()) << end.error().message();
+    EXPECT_EQ(*end, nullptr);
+  }
+}
+
 TEST_P(ParquetReadBudgetTest, FailedReadsCannotChangeFilterOrGroup) {
   ASSERT_NO_FATAL_FAILURE(create_large_labels(1));
   auto q = query("label >= 'a' AND label < 'm'");

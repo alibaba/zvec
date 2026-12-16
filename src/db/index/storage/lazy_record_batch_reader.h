@@ -104,11 +104,19 @@ class ParquetRecordBatchReader : public arrow::RecordBatchReader {
     return projected_schema_;
   }
 
-  arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch> *batch) override;
+  arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch> *batch) override {
+    return read_next(batch, kMaxRecordBatchNumRows);
+  }
+
+  // The merge window limits streaming only. Cached columns remain zero-copy.
+  arrow::Status read_next(std::shared_ptr<arrow::RecordBatch> *batch,
+                          int64_t max_stream_rows);
+  bool retry_smaller(int64_t row, int64_t previous_rows);
 
  private:
   void project_columns();
-  arrow::Result<std::shared_ptr<arrow::RecordBatch>> next_stream_batch();
+  arrow::Result<std::shared_ptr<arrow::RecordBatch>> next_stream_batch(
+      int64_t batch_size);
 
   std::unique_ptr<arrow::TableBatchReader> active_reader_;
   std::unique_ptr<parquet::arrow::FileReader> reader_;

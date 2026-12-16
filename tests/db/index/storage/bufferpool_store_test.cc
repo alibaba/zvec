@@ -35,6 +35,7 @@
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
 #include <zvec/db/doc.h>
+#include "db/index/segment/column_merging_reader.h"
 #include "db/index/storage/bufferpool_forward_store.h"
 #include "db/index/storage/lazy_record_batch_reader.h"
 #include "db/index/storage/parquet_buffer_pool.h"
@@ -967,6 +968,109 @@ TEST_F(BufferPoolStoreTest, RefusedFooterAndDecodeCanRetry) {
   EXPECT_EQ(
       std::static_pointer_cast<arrow::Int64Array>(batch->column(0))->Value(0),
       100);
+}
+
+TEST_F(BufferPoolStoreTest, MergedScanAllowsEitherDecoderToStartFirst) {
+  constexpr int kRows = 8192;
+  arrow::Int64Builder ids;
+  arrow::StringBuilder labels;
+  const std::string prefix(4096, 'x');
+  for (int i = 0; i < kRows; ++i) {
+    ASSERT_TRUE(ids.Append(i).ok());
+    ASSERT_TRUE(labels.Append(prefix + std::to_string(i % 3)).ok());
+  }
+  auto schema = arrow::schema({arrow::field("id", arrow::int64()),
+                               arrow::field("label", arrow::utf8())});
+  auto src = arrow::RecordBatch::Make(
+      schema, kRows, {ids.Finish().ValueOrDie(), labels.Finish().ValueOrDie()});
+  auto table = arrow::Table::FromRecordBatches({src}).ValueOrDie();
+  ASSERT_TRUE(WriteParquetTable(parquet_path, *table, kRows).ok());
+  BufferPoolForwardStore store(parquet_path);
+  ASSERT_TRUE(store.open().ok());
+
+  // Independent decoders share a budget. Loading the ID dictionary needs
+  // more space at startup than it retains while decoding subsequent batches.
+  for (bool wide_first : {false, true}) {
+    SCOPED_TRACE(wide_first);
+    RecycleCache();
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const size_t headroom = 224u << 10;
+    ASSERT_GT(pool.available(), headroom);
+    const auto pressure = pool.available() - headroom;
+    ASSERT_TRUE(pool.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    std::vector<RecordBatchReaderPtr> inputs{store.scan({"id"}),
+                                             store.scan({"label"})};
+    if (wide_first) std::swap(inputs[0], inputs[1]);
+    auto reader = ColumnMergingReader::Make(schema, std::move(inputs));
+    int64_t row = 0;
+    for (;;) {
+      auto batch = reader->Next();
+      ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+      if (!*batch) break;
+      ASSERT_TRUE((*batch)->Equals(*src->Slice(row, (*batch)->num_rows())));
+      row += (*batch)->num_rows();
+    }
+    EXPECT_EQ(row, kRows);
+  }
+}
+
+TEST_F(BufferPoolStoreTest, MergedScanRetriesAtFirstUnconsumedRow) {
+  const auto other = parquet_path + ".second.parquet";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    std::error_code ec;
+    std::filesystem::remove(other, ec);
+  });
+  ASSERT_TRUE(WriteContextFile(parquet_path, 100).ok());
+  arrow::Int64Builder ids;
+  for (int i = 0; i < 8; ++i) ASSERT_TRUE(ids.Append(i).ok());
+  auto table =
+      arrow::Table::Make(arrow::schema({arrow::field("id", arrow::int64())}),
+                         {ids.Finish().ValueOrDie()});
+  ASSERT_TRUE(WriteParquetTable(other, *table, 3).ok());
+  RecycleCache();
+  BufferPoolForwardStore values(parquet_path), keys(other);
+  ASSERT_TRUE(values.open().ok() && keys.open().ok());
+  auto schema = arrow::schema({arrow::field("value", arrow::int64()),
+                               arrow::field("id", arrow::int64())});
+  auto reader = ColumnMergingReader::Make(
+      schema, {values.scan({"value"}), keys.scan({"id"})});
+  int row = 0;
+  auto read_until = [&](int end) {
+    while (row < end) {
+      auto batch = reader->Next();
+      ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+      ASSERT_NE(*batch, nullptr);
+      ASSERT_GT((*batch)->num_rows(), 0);
+      auto value =
+          std::static_pointer_cast<arrow::Int64Array>((*batch)->column(0));
+      auto id =
+          std::static_pointer_cast<arrow::Int64Array>((*batch)->column(1));
+      for (int64_t i = 0; i < (*batch)->num_rows(); ++i, ++row) {
+        EXPECT_EQ(value->Value(i), 100 + row);
+        EXPECT_EQ(id->Value(i), row);
+      }
+    }
+    ASSERT_EQ(row, end);
+  };
+
+  // Groups of four and three leave two unread values in the second
+  // group when the other file needs its third group. Refuse even one row.
+  ASSERT_NO_FATAL_FAILURE(read_until(6));
+  {
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const auto previous = pool.process_rss_limit();
+    ASSERT_TRUE(pool.configure_process_rss_limit(1));
+    auto restore = ailego::ScopeGuard::Make(
+        [&] { pool.configure_process_rss_limit(previous); });
+    auto failed = reader->Next();
+    ASSERT_TRUE(failed.status().IsOutOfMemory()) << failed.status().ToString();
+  }
+  ASSERT_NO_FATAL_FAILURE(read_until(8));
+  auto end = reader->Next();
+  ASSERT_TRUE(end.ok()) << end.status().ToString();
+  EXPECT_EQ(*end, nullptr);
 }
 
 TEST_F(BufferPoolStoreTest, SparseReadReleasesUnselectedDecodeBatches) {

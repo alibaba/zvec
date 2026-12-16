@@ -20,7 +20,7 @@
 #include <arrow/result.h>
 #include <arrow/status.h>
 #include <arrow/table.h>
-#include "db/index/storage/store_helper.h"
+#include "db/index/storage/lazy_record_batch_reader.h"
 
 namespace zvec {
 
@@ -45,6 +45,73 @@ std::shared_ptr<arrow::Schema> ColumnMergingReader::schema() const {
   return target_schema_;
 }
 
+arrow::Result<int64_t> ColumnMergingReader::load_batches(size_t first,
+                                                         size_t *failed) {
+  // Include unconsumed slices even when their readers come later in the list.
+  int64_t output_rows = std::numeric_limits<int64_t>::max();
+  for (size_t i = 0; i < current_batches_.size(); ++i) {
+    if (!current_batches_[i]) continue;
+    const int64_t remaining_rows =
+        current_batches_[i]->num_rows() - current_batch_offsets_[i];
+    if (remaining_rows <= 0) {
+      return arrow::Status::Invalid("Input reader has an invalid batch offset");
+    }
+    output_rows = std::min(output_rows, remaining_rows);
+  }
+
+  size_t finished = 0;
+  const auto count = input_readers_.size();
+  for (size_t step = 0; step < count; ++step) {
+    const size_t i = (first + step) % count;
+    auto &batch = current_batches_[i];
+    if (batch) continue;
+    // Limit streaming to the next merge boundary without splitting cache hits.
+    auto *reader = input_readers_[i].get();
+    auto *parquet = output_rows < kMaxRecordBatchNumRows
+                        ? dynamic_cast<ParquetRecordBatchReader *>(reader)
+                        : nullptr;
+    do {
+      auto status = parquet ? parquet->read_next(&batch, output_rows)
+                            : reader->ReadNext(&batch);
+      if (!status.ok()) {
+        if (failed) *failed = i;
+        return status;
+      }
+    } while (batch && !batch->num_rows());
+    if (batch) {
+      output_rows = std::min(output_rows, batch->num_rows());
+    } else {
+      ++finished;
+    }
+  }
+
+  if (finished == input_readers_.size()) return 0;
+  if (finished) {
+    return arrow::Status::Invalid(
+        "Input readers have inconsistent total row counts");
+  }
+  return output_rows;
+}
+
+bool ColumnMergingReader::shrink_pending_batches() {
+  // A reader can run out of memory even at one row if another file is
+  // pinning a full column or a larger batch. Each replay strictly reduces
+  // the pending batch until it too reaches one row.
+  bool retry = false;
+  for (size_t i = 0; i < current_batches_.size(); ++i) {
+    auto &batch = current_batches_[i];
+    if (!batch || batch->num_rows() <= 1) continue;
+    auto *parquet =
+        dynamic_cast<ParquetRecordBatchReader *>(input_readers_[i].get());
+    if (parquet && parquet->retry_smaller(rows_emitted_, batch->num_rows())) {
+      batch.reset();
+      current_batch_offsets_[i] = 0;
+      retry = true;
+    }
+  }
+  return retry;
+}
+
 arrow::Status ColumnMergingReader::ReadNext(
     std::shared_ptr<arrow::RecordBatch> *out) {
   *out = nullptr;
@@ -53,51 +120,17 @@ arrow::Status ColumnMergingReader::ReadNext(
     return arrow::Status::OK();
   }
 
-  // Load a non-empty batch for each reader that exhausted its current batch.
-  for (size_t i = 0; i < input_readers_.size(); ++i) {
-    while (current_batches_[i] == nullptr) {
-      arrow::Status status = input_readers_[i]->ReadNext(&current_batches_[i]);
-      if (!status.ok()) {
-        return status;
-      }
-      current_batch_offsets_[i] = 0;
-      if (current_batches_[i] == nullptr) {
-        break;
-      }
-      if (current_batches_[i]->num_rows() == 0) {
-        current_batches_[i] = nullptr;
-      }
-    }
+  size_t failed = 0;
+  auto rows = load_batches(0, &failed);
+  // Give the failing decoder room for its startup allocations. Keep this
+  // order fixed across retries so readers cannot displace each other forever.
+  while (rows.status().IsOutOfMemory() && shrink_pending_batches()) {
+    rows = load_batches(failed);
   }
-
-  // Check whether readers reached EOF at the same logical row.
-  bool all_null = true;
-  bool any_null = false;
-  for (const auto &batch : current_batches_) {
-    if (batch == nullptr) {
-      any_null = true;
-    } else {
-      all_null = false;
-    }
-  }
-
-  if (all_null) {
+  ARROW_ASSIGN_OR_RAISE(const int64_t output_rows, std::move(rows));
+  if (!output_rows) {
     has_more_ = false;
     return arrow::Status::OK();
-  }
-  if (any_null) {
-    return arrow::Status::Invalid(
-        "Input readers have inconsistent total row counts");
-  }
-
-  int64_t output_rows = std::numeric_limits<int64_t>::max();
-  for (size_t i = 0; i < current_batches_.size(); ++i) {
-    const int64_t remaining_rows =
-        current_batches_[i]->num_rows() - current_batch_offsets_[i];
-    if (remaining_rows <= 0) {
-      return arrow::Status::Invalid("Input reader has an invalid batch offset");
-    }
-    output_rows = std::min(output_rows, remaining_rows);
   }
 
   // Build each column
@@ -144,6 +177,7 @@ arrow::Status ColumnMergingReader::ReadNext(
     }
   }
 
+  rows_emitted_ += output_rows;
   return arrow::Status::OK();
 }
 
