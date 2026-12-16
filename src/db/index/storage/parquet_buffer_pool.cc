@@ -83,34 +83,32 @@ ParquetFileContext::make(
     }
     opened_file = std::move(readable).ValueOrDie();
   }
-  std::shared_ptr<parquet::FileMetaData> metadata;
+  auto context = std::shared_ptr<const ParquetFileContext>(
+      std::make_shared<ParquetFileContext>(filename, std::move(opened_file)));
   if (initial_reader) {
-    ARROW_ASSIGN_OR_RAISE(*initial_reader,
-                          detail::open_managed_parquet_reader(opened_file));
-    metadata = (*initial_reader)->parquet_reader()->metadata();
+    ARROW_ASSIGN_OR_RAISE(*initial_reader, context->buffer_id.open_reader());
   }
-  return std::shared_ptr<const ParquetFileContext>(
-      std::make_shared<ParquetFileContext>(filename, std::move(opened_file),
-                                           std::move(metadata)));
+  return context;
 }
 
 arrow::Result<std::unique_ptr<parquet::arrow::FileReader>>
 ParquetBufferID::open_reader() const {
   auto file = opened_file();
   if (!file) return arrow::Status::IOError("Parquet file is no longer open");
-  // Each load has independent reader state. A context without a cached
-  // footer still goes through Arrow's normal metadata read and error path.
-  return detail::open_managed_parquet_reader(file, source_->metadata.lock());
+  // Share parsed footers through the evictable cache so cold files can release
+  // their footer reservation under pressure while active readers stay pinned.
+  ARROW_ASSIGN_OR_RAISE(auto metadata,
+                        ParquetBufferPool::get_instance().acquire_footer(*this));
+  return detail::open_managed_parquet_reader(file, std::move(metadata));
 }
 
 ParquetBufferID::ParquetBufferID(
     const std::string &filename,
     const std::shared_ptr<arrow::io::RandomAccessFile> &file, int column,
-    int row_group, const std::shared_ptr<parquet::FileMetaData> &metadata)
+    int row_group)
     : column(column),
       row_group(row_group),
-      source_(
-          std::make_shared<const Source>(Source{filename, file, metadata})) {
+      source_(std::make_shared<const Source>(Source{filename, file})) {
   int fd = -1;
   if (auto *readable = dynamic_cast<arrow::io::ReadableFile *>(file.get())) {
     fd = readable->file_descriptor();
@@ -365,9 +363,75 @@ bool detail::ParquetBufferLoader::load(const ParquetBufferID &buffer_id,
   return true;
 }
 
+bool detail::ParquetFooterLoader::load(const ParquetBufferID &buffer_id,
+                                       ParquetFooterPayload &payload,
+                                       size_t &size) {
+  auto file = buffer_id.opened_file();
+  if (!file) {
+    throw ParquetReadFailure{
+        arrow::Status::IOError("Parquet file is no longer open")};
+  }
+  size_t charged = 0;
+  auto res = detail::read_managed_parquet_footer(file, &charged);
+  if (!res.ok()) throw ParquetReadFailure{std::move(res).status()};
+  payload.metadata = std::move(*res);
+  size = charged;
+  return true;
+}
+
 void detail::ParquetBufferLoader::clear(ParquetBufferPayload &payload) const {
   payload.arrow = nullptr;
   payload.arrow_refs.clear();
+}
+
+ParquetBufferPool::FooterCache &ParquetBufferPool::footer_cache_for(
+    const ParquetBufferID &buffer_id) {
+  return footer_caches_[ParquetBufferIDHash{}(buffer_id) % kCacheShards].cache;
+}
+
+void ParquetBufferPool::release_footer(const ParquetBufferID &buffer_id) {
+  footer_cache_for(buffer_id).release(buffer_id);
+}
+
+arrow::Result<std::shared_ptr<parquet::FileMetaData>>
+ParquetBufferPool::acquire_footer(const ParquetBufferID &buffer_id) {
+  ParquetBufferID key = buffer_id;
+  key.column = -1;
+  key.row_group = -1;
+  try {
+    auto &cache = footer_cache_for(key);
+    auto meta = cache.acquire(key);
+    if (!meta) return nullptr;
+    bool pin_transferred = false;
+    auto release_on_error = ailego::ScopeGuard::Make([&] {
+      if (!pin_transferred) {
+        meta.reset();
+        cache.release(key);
+      }
+    });
+    struct FooterPin {
+      FooterPin(ParquetBufferID pin_key,
+                std::shared_ptr<parquet::FileMetaData> pin_meta)
+          : key(std::move(pin_key)), meta(std::move(pin_meta)) {}
+      FooterPin(const FooterPin &) = delete;
+      FooterPin &operator=(const FooterPin &) = delete;
+      ~FooterPin() {
+        // Drop our copy while the cache entry is still pinned so eviction can
+        // release the sole remaining Footer::reservation once idle.
+        meta.reset();
+        ParquetBufferPool::get_instance().release_footer(key);
+      }
+      ParquetBufferID key;
+      std::shared_ptr<parquet::FileMetaData> meta;
+    };
+    auto pin = std::make_shared<FooterPin>(key, std::move(meta));
+    pin_transferred = true;
+    return std::shared_ptr<parquet::FileMetaData>(pin, pin->meta.get());
+  } catch (const ParquetReadFailure &failure) {
+    return failure.status;
+  } catch (const std::bad_alloc &) {
+    return arrow::Status::OutOfMemory("Parquet footer pin allocation failed");
+  }
 }
 
 std::shared_ptr<arrow::ChunkedArray> ParquetBufferPool::acquire(

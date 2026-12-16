@@ -177,7 +177,11 @@ arrow::Status ParquetRecordBatchReader::read_next(
       if (*batch) return arrow::Status::OK();
       active_reader_.reset();
     }
-    if (current_row_group_ >= num_row_groups_) return arrow::Status::OK();
+    if (current_row_group_ >= num_row_groups_) {
+      stream_.reset();
+      reader_.reset();
+      return arrow::Status::OK();
+    }
     const int rg_id = current_row_group_;
     if (stream_batch_size_) {
       // A short sibling tail must not permanently shrink this row group.
@@ -556,7 +560,7 @@ arrow::Status BufferPoolForwardStore::open_parquet(
                         ParquetFileContext::make(path, file, &reader));
   std::shared_ptr<arrow::Schema> schema;
   ARROW_RETURN_NOT_OK(reader->GetSchema(&schema));
-  const auto &metadata = context->metadata;
+  const auto &metadata = reader->parquet_reader()->metadata();
   const int groups = metadata->num_row_groups();
   std::vector<int64_t> offsets(groups);
   std::vector<int64_t> counts(groups);

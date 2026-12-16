@@ -886,13 +886,29 @@ TEST_F(BufferPoolStoreTest, FooterBudgetFollowsSharedMetadata) {
       ParquetFileContext::make(parquet_path, input, &reader).ValueOrDie();
   const auto with_footer = budget.external_used();
   EXPECT_GT(with_footer, before);
-  auto second = ctx->buffer_id.open_reader().ValueOrDie();
-  EXPECT_EQ(second->parquet_reader()->metadata(), ctx->metadata);
+  // While reader is alive, the footer cache entry remains pinned across
+  // reclamation so a second reader shares the exact same metadata and budget.
+  RecycleCache();
   EXPECT_EQ(budget.external_used(), with_footer);
-  ctx.reset();
+  auto second = ctx->buffer_id.open_reader().ValueOrDie();
+  EXPECT_EQ(second->parquet_reader()->metadata(),
+            reader->parquet_reader()->metadata());
+  EXPECT_EQ(budget.external_used(), with_footer);
   reader.reset();
+  // Active second reader still keeps the cache entry pinned across eviction.
+  RecycleCache();
   EXPECT_EQ(budget.external_used(), with_footer);
   second.reset();
+  // Once all readers release, eviction reclaims the footer even while ctx stays
+  // open.
+  RecycleCache();
+  EXPECT_EQ(budget.external_used(), before);
+  // Cold reopen re-parses and re-charges the footer on demand.
+  auto third = ctx->buffer_id.open_reader().ValueOrDie();
+  EXPECT_EQ(budget.external_used(), with_footer);
+  third.reset();
+  ctx.reset();
+  RecycleCache();
   EXPECT_EQ(budget.external_used(), before);
 }
 
@@ -952,6 +968,8 @@ TEST_F(BufferPoolStoreTest, RefusedFooterAndDecodeCanRetry) {
   ASSERT_NE(reader, nullptr);
   std::shared_ptr<arrow::RecordBatch> batch;
   {
+    // Reclaim the idle footer from open() so only 1024 B of headroom remains.
+    RecycleCache();
     const auto pressure = budget.available() - 1024;
     ASSERT_TRUE(budget.try_charge_external(pressure));
     auto release =

@@ -28,6 +28,8 @@
 #include <zvec/db/config.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/index/common/version_manager.h"
+#include "db/index/storage/wal/wal_file.h"
 
 namespace zvec::test {
 namespace {
@@ -2020,6 +2022,174 @@ TEST_P(ParquetReadBudgetTest, OptimizeVectorIndexCleanupWhenLaterCompactFails) {
   auto fetched = collection_->fetch({"pk_0", "pk_1000", "pk_1003"});
   ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
   EXPECT_EQ(fetched->size(), 3u);
+}
+
+TEST_P(ParquetReadBudgetTest, RepeatedSmallFlushCanOptimizeWithinFixedBudget) {
+  constexpr int kFields = 48;
+  constexpr int kFlushes = 32;
+  CollectionSchema schema("repeated_small_flush");
+  schema.set_max_doc_count_per_segment(1000);
+  for (int f = 0; f < kFields; ++f) {
+    schema.add_field(std::make_shared<FieldSchema>("s" + std::to_string(f),
+                                                   DataType::STRING, false));
+  }
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  auto make_doc = [](int id) {
+    Doc doc;
+    doc.set_pk("pk_" + std::to_string(id));
+    for (int f = 0; f < kFields; ++f) {
+      std::string val =
+          "r" + std::to_string(id) + "_f" + std::to_string(f) + "_";
+      val.append(3010 - val.size(), static_cast<char>('a' + (f % 26)));
+      doc.set<std::string>("s" + std::to_string(f), std::move(val));
+    }
+    return doc;
+  };
+
+  // Each flushed file has ~1.1 MiB of footer reservation (~35 MiB across 32
+  // flushes), well above the 16 MiB fixed budget headroom. Evictable footers
+  // must allow all flushes, WAL recovery on reopen, and optimize to succeed.
+  {
+    Pressure pressure(16u << 20);
+    ASSERT_TRUE(pressure.active());
+    for (int i = 0; i < kFlushes; ++i) {
+      SCOPED_TRACE("flush=" + std::to_string(i));
+      std::vector<Doc> batch;
+      batch.push_back(make_doc(i));
+      ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(batch)));
+      auto s = collection_->flush();
+      ASSERT_TRUE(s.ok()) << s.message();
+    }
+
+    // Close cleanly, then append an unflushed record directly into the writing
+    // segment's WAL file so reopen() must perform real WAL recovery under the
+    // same fixed 16 MiB budget.
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+
+    auto vm_res = VersionManager::Recovery(path_);
+    ASSERT_TRUE(vm_res.has_value()) << vm_res.error().message();
+    auto writing_meta = vm_res.value()->get_current_version().writing_segment_meta();
+    ASSERT_NE(writing_meta, nullptr);
+    ASSERT_TRUE(writing_meta->has_writing_forward_block());
+    const auto wal_file_path = FileHelper::MakeWalPath(
+        path_, writing_meta->id(), writing_meta->writing_forward_block()->id());
+    {
+      WalFilePtr wal;
+      ASSERT_EQ(WalFile::CreateAndOpen(wal_file_path, WalOptions{0, true}, &wal),
+                0);
+      ASSERT_NE(wal, nullptr);
+      Doc wal_doc = make_doc(kFlushes);
+      wal_doc.set_doc_id(static_cast<uint64_t>(kFlushes));
+      wal_doc.set_operator(Operator::INSERT);
+      auto serialized = wal_doc.serialize();
+      ASSERT_EQ(
+          wal->append(std::string(serialized.begin(), serialized.end())), 0);
+      ASSERT_EQ(wal->close(), 0);
+    }
+
+    // Read-only open must confirm unflushed WAL data is present.
+    auto ro_open = Collection::Open(path_, CollectionOptions{true, false});
+    ASSERT_FALSE(ro_open.has_value());
+    EXPECT_EQ(ro_open.error().code(), StatusCode::FAILED_PRECONDITION);
+
+    // Writable open performs genuine WAL recovery under the 16 MiB budget.
+    auto rw_open = Collection::Open(path_, CollectionOptions{false, false});
+    ASSERT_TRUE(rw_open.has_value()) << rw_open.error().message();
+    collection_ = rw_open.value();
+
+    auto opt = collection_->optimize(OptimizeOptions{1});
+    ASSERT_TRUE(opt.ok()) << opt.message();
+  }
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  std::vector<std::string> pks;
+  pks.reserve(kFlushes + 1);
+  for (int i = 0; i <= kFlushes; ++i) {
+    pks.push_back("pk_" + std::to_string(i));
+  }
+  auto fetched = collection_->fetch(pks, std::nullopt, false);
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  ASSERT_EQ(fetched->size(), static_cast<size_t>(kFlushes + 1));
+  for (int i = 0; i <= kFlushes; ++i) {
+    const auto &doc = fetched->at("pk_" + std::to_string(i));
+    ASSERT_NE(doc, nullptr);
+    auto v0 = doc->get<std::string>("s0");
+    auto vlast = doc->get<std::string>("s47");
+    ASSERT_TRUE(v0.has_value());
+    ASSERT_TRUE(vlast.has_value());
+    EXPECT_EQ(v0->size(), 3010u);
+    EXPECT_EQ(vlast->size(), 3010u);
+    EXPECT_EQ(v0->rfind("r" + std::to_string(i) + "_f0_", 0), 0u);
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, CompletedScanReadersReleaseFooterPins) {
+  constexpr int kFields = 48;
+  constexpr int kFlushes = 12;
+  CollectionSchema schema("completed_scan_footer_pins");
+  schema.set_max_doc_count_per_segment(1000);
+  for (int f = 0; f < kFields; ++f) {
+    schema.add_field(std::make_shared<FieldSchema>("s" + std::to_string(f),
+                                                   DataType::STRING, false));
+  }
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  for (int i = 0; i < kFlushes; ++i) {
+    std::vector<Doc> batch(1);
+    batch[0].set_pk("pk_" + std::to_string(i));
+    for (int f = 0; f < kFields; ++f) {
+      std::string val =
+          "r" + std::to_string(i) + "_f" + std::to_string(f) + "_";
+      val.append(3010 - val.size(), static_cast<char>('a' + (f % 26)));
+      batch[0].set<std::string>("s" + std::to_string(f), std::move(val));
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(batch)));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  // Leave 4 MiB headroom while scanning all 12 flushed files (~1.1 MiB footer
+  // each = ~13.5 MiB total if completed readers kept their FooterPins alive).
+  // Retain the first returned Doc across the entire iteration to prove earlier
+  // delivered results remain valid after their reader releases its FooterPin.
+  {
+    Pressure pressure(4u << 20);
+    ASSERT_TRUE(pressure.active());
+    auto iter_res = collection_->create_iterator();
+    ASSERT_TRUE(iter_res.has_value()) << iter_res.error().message();
+    auto iter = std::move(iter_res.value());
+
+    Doc::Ptr first_doc;
+    int seen = 0;
+    while (true) {
+      auto next = iter->next();
+      ASSERT_TRUE(next.has_value()) << next.error().message();
+      if (!next.value()) break;
+      if (!first_doc) first_doc = next.value();
+      ++seen;
+    }
+    EXPECT_EQ(seen, kFlushes);
+    ASSERT_NE(first_doc, nullptr);
+    auto v0 = first_doc->get<std::string>("s0");
+    auto vlast = first_doc->get<std::string>("s47");
+    ASSERT_TRUE(v0.has_value());
+    ASSERT_TRUE(vlast.has_value());
+    EXPECT_EQ(v0->size(), 3010u);
+    EXPECT_EQ(vlast->size(), 3010u);
+    EXPECT_EQ(v0->rfind("r0_f0_", 0), 0u);
+    EXPECT_EQ(vlast->rfind("r0_f47_", 0), 0u);
+
+    // Even before closing the iterator at EOF, all completed file footers must
+    // be reclaimable.
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    for (int i = 0; i < 4; ++i) {
+      ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+    }
+    EXPECT_GT(pool.available(), 3u << 20);
+    iter->close();
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,

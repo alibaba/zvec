@@ -165,6 +165,60 @@ size_t last_parquet_allocation_failure_bytes() noexcept {
   return g_last_refused_bytes;
 }
 
+arrow::Result<std::shared_ptr<parquet::FileMetaData>>
+read_managed_parquet_footer(
+    const std::shared_ptr<arrow::io::RandomAccessFile> &file,
+    size_t *charged_bytes) try {
+  auto *pool = parquet_memory_pool();
+  parquet::ReaderProperties properties(pool);
+  properties.enable_buffered_stream();
+  properties.set_buffer_size(64 * 1024);
+
+  ARROW_ASSIGN_OR_RAISE(const int64_t size, file->GetSize());
+  if (size < 12) return arrow::Status::Invalid("Invalid Parquet size");
+  std::array<uint8_t, 8> footer{};
+  ARROW_ASSIGN_OR_RAISE(auto read, file->ReadAt(size - 8, 8, footer.data()));
+  if (read != 8 || std::memcmp(footer.data() + 4, "PAR1", 4) != 0) {
+    return arrow::Status::Invalid("Invalid Parquet footer");
+  }
+  const size_t bytes = uint32_t{footer[0]} | (uint32_t{footer[1]} << 8) |
+                       (uint32_t{footer[2]} << 16) |
+                       (uint32_t{footer[3]} << 24);
+  if (bytes > static_cast<uint64_t>(size - 12)) {
+    return arrow::Status::Invalid("Parquet footer exceeds file size");
+  }
+  // Thrift allocates outside the Arrow pool. Reserve an estimate for its
+  // parsed footer before opening, once per shared metadata lifetime.
+  struct Footer {
+    ailego::MemoryReservation reservation;
+    std::shared_ptr<parquet::FileMetaData> metadata;
+  };
+  constexpr size_t kOverhead = 8 * 1024;
+  constexpr size_t kExpansion = 4;
+  if (bytes > (std::numeric_limits<size_t>::max() - kOverhead) / kExpansion) {
+    return arrow::Status::CapacityError("Parquet footer is too large");
+  }
+  const size_t charge = bytes * kExpansion + kOverhead;
+  auto &budget = Budget::get_instance();
+  if (budget.capacity() && budget.available() < charge) {
+    ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(charge);
+  }
+  auto owner = std::make_shared<Footer>();
+  properties.set_footer_read_size(bytes + footer.size());
+  owner->reservation.add_for_allocation(charge, [&] {
+    auto reader = parquet::ParquetFileReader::Open(file, properties);
+    owner->metadata = reader->metadata();
+  });
+  if (charged_bytes) *charged_bytes = owner->reservation.bytes();
+  return std::shared_ptr<parquet::FileMetaData>(owner, owner->metadata.get());
+} catch (const std::bad_alloc &) {
+  return arrow::Status::OutOfMemory("Parquet reader budget exhausted");
+} catch (const parquet::ParquetStatusException &error) {
+  return error.status();
+} catch (const parquet::ParquetException &error) {
+  return arrow::Status::Invalid(error.what());
+}
+
 arrow::Result<std::unique_ptr<parquet::arrow::FileReader>>
 open_managed_parquet_reader(
     const std::shared_ptr<arrow::io::RandomAccessFile> &file,
@@ -174,37 +228,7 @@ open_managed_parquet_reader(
   properties.enable_buffered_stream();
   properties.set_buffer_size(64 * 1024);
   if (!metadata) {
-    ARROW_ASSIGN_OR_RAISE(const int64_t size, file->GetSize());
-    if (size < 12) return arrow::Status::Invalid("Invalid Parquet size");
-    std::array<uint8_t, 8> footer{};
-    ARROW_ASSIGN_OR_RAISE(auto read, file->ReadAt(size - 8, 8, footer.data()));
-    if (read != 8 || std::memcmp(footer.data() + 4, "PAR1", 4) != 0) {
-      return arrow::Status::Invalid("Invalid Parquet footer");
-    }
-    const size_t bytes = uint32_t{footer[0]} | (uint32_t{footer[1]} << 8) |
-                         (uint32_t{footer[2]} << 16) |
-                         (uint32_t{footer[3]} << 24);
-    if (bytes > static_cast<uint64_t>(size - 12)) {
-      return arrow::Status::Invalid("Parquet footer exceeds file size");
-    }
-    // Thrift allocates outside the Arrow pool. Reserve an estimate for its
-    // parsed footer before opening, once per shared metadata lifetime.
-    struct Footer {
-      ailego::MemoryReservation reservation;
-      std::shared_ptr<parquet::FileMetaData> metadata;
-    };
-    constexpr size_t kOverhead = 8 * 1024;
-    constexpr size_t kExpansion = 4;
-    if (bytes > (std::numeric_limits<size_t>::max() - kOverhead) / kExpansion)
-      return arrow::Status::CapacityError("Parquet footer is too large");
-    auto owner = std::make_shared<Footer>();
-    properties.set_footer_read_size(bytes + footer.size());
-    owner->reservation.add_for_allocation(bytes * kExpansion + kOverhead, [&] {
-      auto reader = parquet::ParquetFileReader::Open(file, properties);
-      owner->metadata = reader->metadata();
-    });
-    metadata =
-        std::shared_ptr<parquet::FileMetaData>(owner, owner->metadata.get());
+    ARROW_ASSIGN_OR_RAISE(metadata, read_managed_parquet_footer(file));
   }
   parquet::ArrowReaderProperties output(/*use_threads=*/false);
   output.set_pre_buffer(false);

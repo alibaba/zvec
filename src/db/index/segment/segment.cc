@@ -3859,6 +3859,7 @@ arrow::Status SegmentImpl::CombinedRecordBatchReader::ReadNext(
       return arrow::Status::OK();
     }
 
+    readers_[current_reader_index_].reset();
     current_reader_index_++;
   }
 

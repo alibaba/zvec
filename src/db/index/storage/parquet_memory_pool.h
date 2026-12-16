@@ -30,6 +30,11 @@ arrow::MemoryPool *parquet_memory_pool();
 void clear_last_parquet_allocation_failure() noexcept;
 size_t last_parquet_allocation_failure_bytes() noexcept;
 
+arrow::Result<std::shared_ptr<parquet::FileMetaData>>
+read_managed_parquet_footer(
+    const std::shared_ptr<arrow::io::RandomAccessFile> &file,
+    size_t *charged_bytes = nullptr);
+
 arrow::Result<std::unique_ptr<parquet::arrow::FileReader>>
 open_managed_parquet_reader(
     const std::shared_ptr<arrow::io::RandomAccessFile> &file,
