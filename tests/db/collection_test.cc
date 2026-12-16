@@ -609,6 +609,37 @@ TEST_F(CollectionTest, Feature_CreateAndOpen_MultiThread) {
   ASSERT_FALSE(has_error.load());
 }
 
+TEST_F(CollectionTest, FailedDeleteSnapshotPublicationCanBeRetried) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial{make_doc("existing", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+  std::vector<Doc> updates{make_doc("existing", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->upsert(updates), 1));
+
+  auto manifest = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manifest.has_value()) << manifest.error().message();
+  auto current = manifest.value()->delete_snapshot_path_suffix();
+  auto next =
+      FileHelper::MakeFilePath(col_path, FileID::DELETE_FILE, current + 1);
+  // Block the temporary write without changing permissions or the live file.
+  ASSERT_TRUE(FileHelper::CreateDirectory(next + ".pending"));
+  EXPECT_FALSE(collection_->flush().ok());
+  EXPECT_FALSE(FileHelper::FileExists(next));
+  auto after_failure = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(after_failure.has_value()) << after_failure.error().message();
+  EXPECT_EQ(after_failure.value()->delete_snapshot_path_suffix(), current);
+  EXPECT_TRUE(FileHelper::FileExists(
+      FileHelper::MakeFilePath(col_path, FileID::DELETE_FILE, current)));
+
+  ASSERT_TRUE(FileHelper::RemoveDirectory(next + ".pending"));
+  ASSERT_TRUE(collection_->flush().ok());
+  EXPECT_TRUE(FileHelper::FileExists(next));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("existing", 2));
+  EXPECT_EQ(collection_->stats().value().doc_count, 1u);
+}
+
 TEST_F(CollectionTest, UpsertsRecoverWhenIdMapIsAheadOfManifest) {
   ASSERT_NO_FATAL_FAILURE(create(make_schema()));
   std::vector<Doc> initial{make_doc("existing", 1)};

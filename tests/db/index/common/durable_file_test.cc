@@ -22,6 +22,9 @@ namespace zvec {
 namespace {
 
 TEST(DurableFileTest, RenameNoReplaceRejectsEmptyAndExistingDestination) {
+  if (!ailego::StagedPath::supported()) {
+    GTEST_SKIP() << "Native no-replace rename is unavailable";
+  }
   const std::string root = "rename-noreplace.fixture";
   std::filesystem::create_directories(root);
   const auto src1 = root + "/src1";
@@ -70,10 +73,23 @@ TEST(DurableFileTest, PublishNewNeverReplacesAnotherGeneration) {
   ASSERT_TRUE(DurableFile::PublishNew(source, target).status.ok());
   ASSERT_TRUE(DurableFile::Replace(source, "second").status.ok());
   auto collision = DurableFile::PublishNew(source, target);
-  EXPECT_FALSE(collision.status.ok());
+  EXPECT_EQ(collision.status.code(), StatusCode::ALREADY_EXISTS);
   EXPECT_FALSE(collision.renamed);
   EXPECT_EQ(std::filesystem::file_size(target), 5u);
   EXPECT_EQ(std::filesystem::file_size(source), 6u);
+  EXPECT_TRUE(FileHelper::RemoveDirectory(root));
+}
+
+TEST(DurableFileTest, RejectsInvalidPublicationPathsWithoutMovingSource) {
+  const std::string root = "prepared.fixture";
+  const auto source = root + "/source";
+  std::filesystem::create_directories(root);
+  ASSERT_TRUE(DurableFile::Replace(source, "data").status.ok());
+  EXPECT_EQ(DurableFile::PublishPrepared(source, "other").status.code(),
+            StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(DurableFile::PublishNew(source, source).status.code(),
+            StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(std::filesystem::file_size(source), 4u);
   EXPECT_TRUE(FileHelper::RemoveDirectory(root));
 }
 

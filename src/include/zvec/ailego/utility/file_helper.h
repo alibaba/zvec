@@ -34,6 +34,7 @@ class ZVEC_AILEGO_API StagedPath {
   StagedPath &operator=(const StagedPath &) = delete;
   ~StagedPath();
 
+  // Reports native publish() support. prepare() can also stage a hard link.
   static bool supported();
   bool prepare(const std::string &destination);
   bool publish();

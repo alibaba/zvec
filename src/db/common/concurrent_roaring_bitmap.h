@@ -23,6 +23,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/status.h>
+#include "durable_file.h"
 
 
 namespace zvec {
@@ -174,7 +175,8 @@ class ConcurrentRoaringBitmap64 {
 
   /*****  Serialization and Deserialization - Start  *****/
  public:
-  Status serialize(const std::string &file_path, bool overwrite);
+  Status serialize(const std::string &file_path, bool overwrite,
+                   const DurableFile::Hook &hook = {});
 
   Status deserialize(const std::string &file_path);
 

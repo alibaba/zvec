@@ -21,7 +21,8 @@
 
 namespace zvec {
 
-// Internal publication boundary, called under the database writer lock.
+// Callers must serialize replacements of a given destination. Independent
+// creators may race to publish a new name from private staging paths.
 // Hooks run before each operation and are instance-local fault injection.
 // No callback may start another publication to the same destination.
 class DurableFile {
@@ -40,6 +41,10 @@ class DurableFile {
   static Outcome Replace(const std::string &destination,
                          std::string_view contents, const Hook &hook = {});
 
+  // Write in a private workspace and publish only if the name is still free.
+  static Outcome CreateNew(const std::string &destination,
+                           std::string_view contents, const Hook &hook = {});
+
   // Publishes an already completed, closed file in the SAME directory.
   // The caller owns unique naming and cleanup; this never deletes a source.
   static Outcome PublishPrepared(const std::string &prepared,
@@ -52,11 +57,6 @@ class DurableFile {
                             const std::string &destination,
                             const Hook &hook = {});
 
-  // Claim a fresh filename for a closed private file. The caller owns
-  // source cleanup and chooses the file and directory sync boundary.
-  static Status InstallNew(const std::string &prepared,
-                           const std::string &destination);
-
   static Status Sync(const std::string &path);
 
   // Used to finish a full-storage checkpoint before its manifest commit.
@@ -64,6 +64,11 @@ class DurableFile {
   static Status SyncDirectory(const std::string &path);
 
  private:
+  // Claim a fresh filename for a closed private file. The caller owns
+  // source cleanup and chooses the file and directory sync boundary.
+  static Status InstallNew(const std::string &prepared,
+                           const std::string &destination);
+
   static Outcome Publish(const std::string &prepared,
                          const std::string &destination, const Hook &hook,
                          bool replace);

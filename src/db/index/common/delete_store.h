@@ -82,6 +82,11 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
     return status;
   }
 
+  // The first snapshot must not replace a file belonging to another creator.
+  Status create_initial_snapshot(const std::string &file_path) {
+    return bitmap_.serialize(file_path, false);
+  }
+
   Status flush(const std::string &file_path) {
     Status status = bitmap_.serialize(file_path, true);
     if (status.ok()) {

@@ -478,7 +478,9 @@ bool CreatePrivateStagingDirectory(const fs::path &parent,
 
 bool StagedPath::prepare(const std::string &destination) {
   ClearFsError();
-  if (!directory_.empty() || !supported()) return false;
+  // A private workspace also supports callers that publish via a hard link
+  // on systems without native no-replace rename.
+  if (!directory_.empty()) return false;
   std::error_code absolute_error;
   auto target =
       fs::absolute(FileHelper::PathFromUtf8(destination), absolute_error);

@@ -14,6 +14,7 @@
 
 #include "durable_file.h"
 #include <filesystem>
+#include <system_error>
 #include <zvec/ailego/io/file.h>
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -27,14 +28,37 @@
 namespace zvec {
 namespace {
 
-Status IoError(const char *operation, const std::string &path) {
-  return {StatusCode::UNAVAILABLE,
-          std::string(operation) + " failed for " + path};
+std::error_code LastIoError() {
+#if defined(_WIN32) || defined(_WIN64)
+  return {static_cast<int>(::GetLastError()), std::system_category()};
+#else
+  return {errno, std::generic_category()};
+#endif
+}
+
+Status IoError(const char *operation, const std::string &path,
+               std::error_code error = LastIoError()) {
+  return {StatusCode::UNAVAILABLE, std::string(operation) + " failed for " +
+                                       path + ": " + error.message()};
 }
 
 Status Before(const DurableFile::Hook &hook, DurableFile::Stage stage,
               const std::string &path) {
   return hook ? hook(stage, path) : Status::OK();
+}
+
+Status WriteContents(const std::string &path, std::string_view contents) {
+  ailego::File file;
+  if (!file.create_exclusive(path.c_str())) {
+    return IoError("Create", path);
+  }
+  if (file.write(contents.data(), contents.size()) != contents.size()) {
+    auto error = IoError("Write", path);
+    file.close();
+    ailego::File::Delete(path);
+    return error;
+  }
+  return Status::OK();
 }
 
 #if !defined(_WIN32) && !defined(_WIN64)
@@ -51,8 +75,9 @@ Status SyncPath(const std::string &path, int flags) {
   do {
     result = ::fsync(fd);
   } while (result < 0 && errno == EINTR);
+  auto status = result == 0 ? Status::OK() : IoError("Sync", path);
   ::close(fd);
-  return result == 0 ? Status::OK() : IoError("Sync", path);
+  return status;
 }
 #endif
 
@@ -66,13 +91,41 @@ DurableFile::Outcome DurableFile::Replace(const std::string &destination,
     return {status, false};
   }
   const std::string pending = destination + ".pending";
-  ailego::File file;
-  if (!file.create(pending, 0) ||
-      file.write(contents.data(), contents.size()) != contents.size()) {
-    return {IoError("Write", pending), false};
+  // Unlink a stale private name instead of truncating the inode it points to.
+  if (ailego::File::IsExist(pending) && !ailego::File::Delete(pending)) {
+    return {Status::InternalError("Remove stale file ", pending, ": ",
+                                  ailego::FileHelper::GetLastErrorString()),
+            false};
   }
-  file.close();
-  return PublishPrepared(pending, destination, hook);
+  status = WriteContents(pending, contents);
+  if (!status.ok()) {
+    return {status, false};
+  }
+  auto outcome = PublishPrepared(pending, destination, hook);
+  if (!outcome.status.ok() && !outcome.renamed) {
+    ailego::File::Delete(pending);
+  }
+  return outcome;
+}
+
+DurableFile::Outcome DurableFile::CreateNew(const std::string &destination,
+                                            std::string_view contents,
+                                            const Hook &hook) {
+  auto status = Before(hook, Stage::kWrite, destination);
+  if (!status.ok()) {
+    return {status, false};
+  }
+  ailego::StagedPath staged;
+  if (!staged.prepare(destination)) {
+    return {Status::InternalError("Stage file ", destination, ": ",
+                                  ailego::FileHelper::GetLastErrorString()),
+            false};
+  }
+  status = WriteContents(staged.path(), contents);
+  if (!status.ok()) {
+    return {status, false};
+  }
+  return PublishNew(staged.path(), destination, hook);
 }
 
 DurableFile::Outcome DurableFile::PublishPrepared(
@@ -92,7 +145,9 @@ Status DurableFile::InstallNew(const std::string &prepared,
   if (ailego::FileHelper::RenameNoReplace(prepared, destination)) {
     return Status::OK();
   }
-#if !defined(_WIN32) && !defined(_WIN64)
+#if defined(_WIN32) || defined(_WIN64)
+  auto error = LastIoError();
+#else
   // Some POSIX filesystems lack exclusive rename. Linking the inode installs
   // a fresh name atomically; the private workspace still owns the source.
   std::error_code error;
@@ -103,7 +158,10 @@ Status DurableFile::InstallNew(const std::string &prepared,
     return Status::OK();
   }
 #endif
-  return IoError("Publish new file", destination);
+  if (error == std::errc::file_exists) {
+    return Status::AlreadyExists("File already exists: ", destination);
+  }
+  return IoError("Publish new file", destination, error);
 }
 
 DurableFile::Outcome DurableFile::Publish(const std::string &prepared,
@@ -145,7 +203,7 @@ DurableFile::Outcome DurableFile::Publish(const std::string &prepared,
     std::error_code error;
     std::filesystem::rename(source, target, error);
     if (error) {
-      return {IoError("Rename", destination), false};
+      return {IoError("Rename", destination, error), false};
     }
 #endif
   }
