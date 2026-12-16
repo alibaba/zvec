@@ -152,8 +152,7 @@ class Kmc2CentroidsGenerator {
 
     const auto result = owner->process_batches(
         pool, NeedsSphericalWeight && owner->spherical(),
-        [&](size_t row, const StoreType *block,
-            typename OwnerType::Batch &batch) {
+        [&](size_t row, const StoreType *block, auto &batch) {
           UpdateMatrixScores(owner, block, batch.rows, probs.data() + row);
         },
         [&] { UpdateCacheScores(owner, probs.data() + full); });
@@ -207,8 +206,9 @@ class Kmc2CentroidsGenerator {
   }
 
   //! Update matrix score
+  template <class Rows>
   static void UpdateMatrixScores(const OwnerType *owner, const StoreType *block,
-                                 ContainerType &rows, float *out) {
+                                 Rows &rows, float *out) {
     const auto *bench = owner->centroids().data();
     const size_t dim = owner->feature_cache().dimension();
     ContextType::template BatchDistance<1>(block, bench, dim, out);

@@ -25,6 +25,9 @@ using BudgetedString =
 using ConditionalBudgetedString =
     std::basic_string<char, std::char_traits<char>,
                       ConditionalBudgetedAllocator<char>>;
+using OptionalBudgetedString =
+    std::basic_string<char, std::char_traits<char>,
+                      OptionalBudgetedAllocator<char>>;
 
 // Reserve standard-string outputs before passing them to legacy conversion
 // APIs. Replacing a buffer charges the overlap and preserves it on rejection.

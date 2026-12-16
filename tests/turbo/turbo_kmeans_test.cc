@@ -672,6 +672,58 @@ TEST(LloydBudget, SingleBatchBudgetProcessesEveryBlockAfterRetry) {
   EXPECT_EQ(baseline, pool.external_used());
 }
 
+TEST(LloydBudget, ResidentExtraLanesDoNotWaitOnTightBudget) {
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  const size_t baseline = pool.external_used();
+  using Algorithm =
+      turbo::NumericalKmeans<float, ailego::ThreadPool>::BudgetedCluster;
+  constexpr size_t dim = 1024, rows = 256,
+                   batch = Algorithm::BatchCount * dim * sizeof(float);
+  ailego::ThreadPool threads(4, false);
+  {
+    Algorithm algorithm(1, dim);
+    algorithm.prepare_features(rows);
+    std::vector<float> row(dim, 1.0f);
+    for (size_t i = 0; i < rows; ++i) algorithm.append(row.data(), dim);
+    turbo::Kmc2CentroidsGenerator<Algorithm, ailego::ThreadPool> gen;
+    gen.set_chain_length(0);
+    ASSERT_EQ(Status::kOk, algorithm.init_centroids(threads, gen));
+
+    // Warm up persistent centroids_matrix_ and context_ storage once so the
+    // boundary sweep measures only lane allocations during cluster_once().
+    double cost = 0.0;
+    ASSERT_EQ(Status::kOk, algorithm.cluster_once(threads, &cost));
+    size_t primary_charge = 0;
+    {
+      const size_t before = pool.external_used();
+      Algorithm::Batch probe(dim);
+      probe.rows.resize(Algorithm::BatchCount);
+      primary_charge = pool.external_used() - before;
+    }
+
+    // Sweep the exact second-lane boundary margins (128 KiB - 1 through +256
+    // B).
+    for (const size_t extra :
+         {batch - 1, batch, batch + 64, batch + 128, batch + 256}) {
+      SCOPED_TRACE(extra);
+      ailego::MemoryReservation filler;
+      ASSERT_GT(pool.available(), primary_charge + extra);
+      filler.add(pool.available() - (primary_charge + extra));
+      const auto before = pool.stats();
+      for (int iter = 0; iter < 4; ++iter) {
+        ASSERT_EQ(Status::kOk, algorithm.cluster_once(threads, &cost));
+        EXPECT_EQ(rows, algorithm.context()[0].count());
+        EXPECT_FLOAT_EQ(1.0f, algorithm.centroids()[0][0]);
+      }
+      const auto after = pool.stats();
+      EXPECT_EQ(before.capacity_wait_timeouts, after.capacity_wait_timeouts);
+    }
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
 struct RejectSecondSubmission {
   struct Group {
     ailego::ClosureHandler pending;

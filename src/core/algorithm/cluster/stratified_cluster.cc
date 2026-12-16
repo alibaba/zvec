@@ -236,7 +236,8 @@ class StratifiedCluster : public WorkspaceCluster {
 
  private:
   int cluster_candidate(IndexThreads::Pointer threads, CentroidList &candidate,
-                        TreeBudget &budget, const CentroidList *seeds = nullptr);
+                        TreeBudget &budget,
+                        const CentroidList *seeds = nullptr);
 
   //! Members
   IndexMeta meta_{};
@@ -360,6 +361,55 @@ int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
     total_cluster_count = cluster_count_;
   }
 
+  auto cluster_child = [&](size_t index,
+                           const IndexThreads::Pointer &curr_threads) {
+    auto &it = candidate[index];
+    IndexCluster::Pointer second_cluster;
+    std::shared_ptr<FlexibleIndexFeatures> features =
+        std::make_shared<FlexibleIndexFeatures>(meta_, it.similars().data(),
+                                                it.similars().size());
+
+    int ret = this->init_second_cluster(&second_cluster, features);
+    if (ret != 0) {
+      LOG_ERROR("Failed to initialize the second cluster.");
+      return ret;
+    }
+
+    if (auto_tuning_) {
+      if (total_cluster_count) {
+        double factor = static_cast<double>(it.similars().size()) /
+                        static_cast<double>(this->features_->count());
+        second_cluster->suggest(std::max(
+            static_cast<uint32_t>(std::floor(total_cluster_count * factor)),
+            1u));
+      }
+    } else if (second_cluster_count_) {
+      second_cluster->suggest(second_cluster_count_);
+    }
+
+    LOG_DEBUG("Clustering with second cluster: %s.",
+              second_cluster_class_.c_str());
+    TreeBudget unbudgeted;
+    auto &owner = budget.children.empty() ? unbudgeted : budget.children[index];
+    ret = train(*second_cluster, curr_threads, *it.mutable_subitems(), owner);
+    if (ret != 0) {
+      LOG_ERROR("Failed to cluster in second cluster: %s.",
+                second_cluster_class_.c_str());
+    }
+    return ret;
+  };
+
+  // Budgeted children share one MemoryLimitPool. Run them sequentially with
+  // the caller's thread pool so concurrent matrices cannot starve each other.
+  if (budget_children) {
+    for (size_t i = 0; i < candidate.size(); ++i) {
+      if (candidate[i].similars().empty()) continue;
+      int ret = cluster_child(i, threads);
+      if (ret != 0) return ret;
+    }
+    return 0;
+  }
+
   // Use thread_threads cluster instead
   uint32_t tail_threads = threads->count() % second_threads_count_;
   std::vector<std::shared_ptr<IndexThreads>> threads_cluster;
@@ -407,43 +457,6 @@ int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
     }
   };
 
-  auto cluster_child = [&](size_t index,
-                           const IndexThreads::Pointer &curr_threads) {
-    auto &it = candidate[index];
-    IndexCluster::Pointer second_cluster;
-    std::shared_ptr<FlexibleIndexFeatures> features =
-        std::make_shared<FlexibleIndexFeatures>(meta_, it.similars().data(),
-                                                it.similars().size());
-
-    int ret = this->init_second_cluster(&second_cluster, features);
-    if (ret != 0) {
-      LOG_ERROR("Failed to initialize the second cluster.");
-      return ret;
-    }
-
-    if (auto_tuning_) {
-      if (total_cluster_count) {
-        double factor = static_cast<double>(it.similars().size()) /
-                        static_cast<double>(this->features_->count());
-        second_cluster->suggest(std::max(
-            static_cast<uint32_t>(std::floor(total_cluster_count * factor)),
-            1u));
-      }
-    } else if (second_cluster_count_) {
-      second_cluster->suggest(second_cluster_count_);
-    }
-
-    LOG_DEBUG("Clustering with second cluster: %s.",
-              second_cluster_class_.c_str());
-    TreeBudget unbudgeted;
-    auto &owner = budget.children.empty() ? unbudgeted : budget.children[index];
-    ret = train(*second_cluster, curr_threads, *it.mutable_subitems(), owner);
-    if (ret != 0) {
-      LOG_ERROR("Failed to cluster in second cluster: %s.",
-                second_cluster_class_.c_str());
-    }
-    return ret;
-  };
   for (size_t i = 0; i < candidate.size() && first_error.load() == 0; ++i) {
     if (candidate[i].similars().empty()) continue;
     auto curr_threads = threads_cluster[i % threads_cluster.size()];

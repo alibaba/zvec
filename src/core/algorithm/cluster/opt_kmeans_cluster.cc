@@ -176,11 +176,26 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
       const size_t matrix_bytes = Algorithm::full_batch_rows(count) * bytes;
       const bool pool_active =
           ailego::MemoryLimitPool::get_instance().capacity() != 0;
-      const bool page_matrix =
-          !buffered_storage_path_.empty() ||
-          (pool_active &&
-           matrix_bytes >
-               ailego::VecBufferPool::metadata_bytes_for_page_count(1, true));
+      bool page_matrix = !buffered_storage_path_.empty();
+      if (!page_matrix && pool_active && matrix_bytes != 0) {
+        // Paging replaces the resident matrix with storage metadata, one
+        // transposed batch buffer (writer or reader), and at least one page.
+        const size_t batch_bytes = Algorithm::BatchCount * bytes;
+        const size_t page_count =
+            (matrix_bytes - 1) / ailego::kVectorPageSize + 1;
+        const size_t metadata_bytes =
+            ailego::VecBufferPool::metadata_bytes_for_page_count(page_count,
+                                                                 true);
+        const size_t page_bytes = ailego::MemoryLimitPool::page_buffer_size();
+        const size_t paged_overhead =
+            metadata_bytes <=
+                        std::numeric_limits<size_t>::max() - batch_bytes &&
+                    metadata_bytes + batch_bytes <=
+                        std::numeric_limits<size_t>::max() - page_bytes
+                ? metadata_bytes + batch_bytes + page_bytes
+                : std::numeric_limits<size_t>::max();
+        page_matrix = matrix_bytes > paged_overhead;
+      }
       if (page_matrix && matrix_bytes != 0) {
         int ret = TemporaryBufferStorage::CreateWithDefault(
             buffered_storage_path_, "zvec-kmeans", matrix_bytes, &storage);

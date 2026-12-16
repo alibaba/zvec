@@ -728,8 +728,8 @@ int KmeansCluster::split_clusters(IndexThreads *threads,
     }
 
     // Process in work thread
-    tasks.submit(&KmeansCluster::split_clusters_thread, this, index,
-                 next_index, threads);
+    tasks.submit(&KmeansCluster::split_clusters_thread, this, index, next_index,
+                 threads);
 
     // Next index
     index = next_index;
@@ -764,8 +764,8 @@ int KmeansCluster::update_clusters(IndexThreads *threads,
       next_index = features_count;
     }
     // Process in work thread
-    tasks.submit(&KmeansCluster::update_cluster_thread, this, index,
-                 next_index, threads);
+    tasks.submit(&KmeansCluster::update_cluster_thread, this, index, next_index,
+                 threads);
 
     // Next index
     index = next_index;

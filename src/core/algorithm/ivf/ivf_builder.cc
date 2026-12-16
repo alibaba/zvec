@@ -967,6 +967,14 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
   }
 
   IndexMeta posting_meta = quantized_meta_;
+  if (!posting_meta.builder_params().empty()) {
+    auto posting_builder_params = posting_meta.builder_params();
+    StripBuilderWorkspace(posting_builder_params);
+    std::string builder_name = posting_meta.builder_name();
+    posting_meta.set_builder(std::move(builder_name),
+                             posting_meta.builder_revision(),
+                             std::move(posting_builder_params));
+  }
   posting_meta.mutable_attributes()->erase(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE);
   if (turbo_quantizer_) {
     posting_meta.mutable_attributes()->set(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE,

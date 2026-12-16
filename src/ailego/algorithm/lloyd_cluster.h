@@ -170,12 +170,18 @@ class LloydCluster {
   template <class U>
   using Vector = LloydVector<U, kBudgeted>;
 
-  struct Batch {
-    explicit Batch(size_t dim) : block(dim), rows(dim) {}
-    ContainerType block;
-    ContainerType rows;
+  template <class Container>
+  struct BatchStorage {
+    explicit BatchStorage(size_t dim) : block(dim), rows(dim) {}
+    Container block;
+    Container rows;
     size_t sampled_batch{std::numeric_limits<size_t>::max()};
   };
+
+  using Batch = BatchStorage<ContainerType>;
+  using OptionalContainerType =
+      typename ContainerType::template WithBuffer<OptionalBudgetedString>;
+  using OptionalBatch = BatchStorage<OptionalContainerType>;
 
   //! Constructor
   LloydCluster(size_t k, size_t dim)
@@ -236,8 +242,8 @@ class LloydCluster {
     ContextType::MatrixTranspose(feature_cache_.data(), dim, output[pos]);
     if (storage_) {
       const size_t bytes = writer_.bytes();
-      if (int ret = storage_->write(stored_batches_ * bytes, writer_.data(),
-                                    bytes)) {
+      if (int ret =
+              storage_->write(stored_batches_ * bytes, writer_.data(), bytes)) {
         record_matrix_error(ret);
         return;
       }
@@ -329,7 +335,7 @@ class LloydCluster {
 
     auto status = process_batches(
         pool, true,
-        [&](size_t, const StoreType *block, Batch &batch) {
+        [&](size_t, const StoreType *block, auto &batch) {
           cluster_matrix_features(block, batch.rows);
         },
         [&] { cluster_cache_features(); });
@@ -442,7 +448,7 @@ class LloydCluster {
     const size_t dim = feature_cache_.dimension();
     if (n && !pool.count()) return LloydStatus::kError;
     LloydTasks tasks(pool);
-    auto run = [&](Batch &batch, size_t first, size_t end, size_t step) {
+    auto run = [&](auto &batch, size_t first, size_t end, size_t step) {
       for (size_t i = first; i < end && tasks.ok(); i += step) {
         const auto *block = read_batch(i, batch);
         if (!block) return LloydStatus::kStorageError;
@@ -451,34 +457,49 @@ class LloydCluster {
       return LloydStatus::kOk;
     };
     if constexpr (kBudgeted) {
-      std::list<Batch, BudgetedAllocator<Batch>> lanes;
+      if (!n) {
+        if (!feature_cache_.empty()) tasks.submit(tail);
+        return tasks.wait();
+      }
       auto &budget = MemoryLimitPool::get_instance();
       const size_t limit = std::min<size_t>(n, pool.count());
-      for (size_t i = 0; i < limit; ++i) {
+      auto prepare = [&](auto &batch) {
+        if (storage_) batch.block.resize(BatchCount);
+        if (reverse) batch.rows.resize(BatchCount);
+      };
+      // Always attempt the first lane with normal reclamation.
+      Batch primary(dim);
+      try {
+        prepare(primary);
+      } catch (const std::bad_alloc &) {
+        return LloydStatus::kNoMemory;
+      }
+      // Extra lanes allocate non-blockingly so they never wait behind the
+      // not-yet-submitted primary lane or evict active pages.
+      std::list<OptionalBatch, OptionalBudgetedAllocator<OptionalBatch>>
+          extra_lanes;
+      for (size_t i = 1; i < limit; ++i) {
+        if (storage_ && budget.capacity()) {
+          const size_t room = budget.prefetch_available();
+          const size_t bytes = primary.block.bytes() + primary.rows.bytes();
+          if (bytes > room ||
+              (room - bytes) / (i + 1) < MemoryLimitPool::page_buffer_size())
+            break;
+        }
         try {
-          // Always attempt the first lane with normal reclamation. Extra
-          // lanes should not evict the pages that their readers will need.
-          if (i && storage_ && budget.capacity()) {
-            const size_t room = budget.prefetch_available();
-            const size_t bytes =
-                lanes.front().block.bytes() + lanes.front().rows.bytes();
-            if (bytes > room ||
-                (room - bytes) / (i + 1) < MemoryLimitPool::page_buffer_size())
-              break;
-          }
-          Batch batch(dim);
-          if (storage_) batch.block.resize(BatchCount);
-          if (reverse) batch.rows.resize(BatchCount);
-          lanes.emplace_back(std::move(batch));
+          OptionalBatch batch(dim);
+          prepare(batch);
+          extra_lanes.emplace_back(std::move(batch));
         } catch (const std::bad_alloc &) {
-          if (lanes.empty()) return LloydStatus::kNoMemory;
           break;
         }
       }
-      size_t i = 0;
-      for (auto &batch : lanes) {
+      const size_t lane_count = 1 + extra_lanes.size();
+      tasks.submit([&] { return run(primary, 0, n, lane_count); });
+      size_t i = 1;
+      for (auto &batch : extra_lanes) {
         tasks.submit(
-            [&, first = i++] { return run(batch, first, n, lanes.size()); });
+            [&, first = i++] { return run(batch, first, n, lane_count); });
       }
       if (!feature_cache_.empty()) tasks.submit(tail);
       return tasks.wait();
@@ -504,7 +525,8 @@ class LloydCluster {
     matrix_error_.compare_exchange_strong(expected, ret);
   }
 
-  const StoreType *read_batch(size_t i, Batch &batch) const {
+  template <class BatchType>
+  const StoreType *read_batch(size_t i, BatchType &batch) const {
     if (!storage_) return feature_matrix_[i * BatchCount];
     if (matrix_status()) return nullptr;
     batch.block.resize(BatchCount);
@@ -563,7 +585,8 @@ class LloydCluster {
   }
 
   //! Cluster the matrix features
-  void cluster_matrix_features(const StoreType *block, ContainerType &rows) {
+  template <class Rows>
+  void cluster_matrix_features(const StoreType *block, Rows &rows) {
     std::array<float, BatchCount * BatchCount> scores;
     auto comp = [](float i, float j) {
       if (std::isnan(i)) return false;
