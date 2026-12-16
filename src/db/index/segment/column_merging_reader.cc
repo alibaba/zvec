@@ -37,16 +37,27 @@ ColumnMergingReader::ColumnMergingReader(
     std::vector<std::shared_ptr<arrow::ipc::RecordBatchReader>> &&input_readers)
     : target_schema_(target_schema), input_readers_(std::move(input_readers)) {
   current_batches_.resize(input_readers_.size());
-  std::fill(current_batches_.begin(), current_batches_.end(), nullptr);
   current_batch_offsets_.resize(input_readers_.size(), 0);
+
+  // Bind once in the original input order, including repeated output fields.
+  sources_.resize(target_schema_->num_fields());
+  for (size_t i = 0; i < input_readers_.size(); ++i) {
+    const auto schema = input_readers_[i]->schema();
+    for (int j = 0; j < schema->num_fields(); ++j) {
+      const auto &name = schema->field(j)->name();
+      if (schema->GetFieldIndex(name) != j) continue;
+      for (int output : target_schema_->GetAllFieldIndices(name)) {
+        if (sources_[output].column < 0) sources_[output] = {i, j};
+      }
+    }
+  }
 }
 
 std::shared_ptr<arrow::Schema> ColumnMergingReader::schema() const {
   return target_schema_;
 }
 
-arrow::Result<int64_t> ColumnMergingReader::load_batches(size_t first,
-                                                         size_t *failed) {
+arrow::Result<int64_t> ColumnMergingReader::load_batches(size_t &failed) {
   // Include unconsumed slices even when their readers come later in the list.
   int64_t output_rows = std::numeric_limits<int64_t>::max();
   for (size_t i = 0; i < current_batches_.size(); ++i) {
@@ -61,20 +72,21 @@ arrow::Result<int64_t> ColumnMergingReader::load_batches(size_t first,
 
   size_t finished = 0;
   const auto count = input_readers_.size();
-  for (size_t step = 0; step < count; ++step) {
-    const size_t i = (first + step) % count;
+  for (size_t i = 0; i < count; ++i) {
     auto &batch = current_batches_[i];
     if (batch) continue;
     // Limit streaming to the next merge boundary without splitting cache hits.
     auto *reader = input_readers_[i].get();
-    auto *parquet = output_rows < kMaxRecordBatchNumRows
+    const auto limit =
+        stream_limit_ ? std::min(stream_limit_, output_rows) : output_rows;
+    auto *parquet = limit < kMaxRecordBatchNumRows
                         ? dynamic_cast<ParquetRecordBatchReader *>(reader)
                         : nullptr;
     do {
-      auto status = parquet ? parquet->read_next(&batch, output_rows)
+      auto status = parquet ? parquet->read_next(&batch, limit)
                             : reader->ReadNext(&batch);
       if (!status.ok()) {
-        if (failed) *failed = i;
+        failed = i;
         return status;
       }
     } while (batch && !batch->num_rows());
@@ -93,23 +105,53 @@ arrow::Result<int64_t> ColumnMergingReader::load_batches(size_t first,
   return output_rows;
 }
 
-bool ColumnMergingReader::shrink_pending_batches() {
-  // A reader can run out of memory even at one row if another file is
-  // pinning a full column or a larger batch. Each replay strictly reduces
-  // the pending batch until it too reaches one row.
-  bool retry = false;
-  for (size_t i = 0; i < current_batches_.size(); ++i) {
-    auto &batch = current_batches_[i];
-    if (!batch || batch->num_rows() <= 1) continue;
-    auto *parquet =
-        dynamic_cast<ParquetRecordBatchReader *>(input_readers_[i].get());
-    if (parquet && parquet->retry_smaller(rows_emitted_, batch->num_rows())) {
-      batch.reset();
-      current_batch_offsets_[i] = 0;
-      retry = true;
+bool ColumnMergingReader::retry_columns(size_t failed) {
+  if (input_readers_.size() < 2 || stream_limit_ == 1) return false;
+
+  if (!stream_limit_) {
+    // Only buffered Parquet scans can reopen at a logical row.
+    for (const auto &reader : input_readers_) {
+      auto *p = dynamic_cast<ParquetRecordBatchReader *>(reader.get());
+      if (!p || !p->buffered() || !p->schema()->num_fields()) return false;
     }
+
+    // Give the failed file first use of the budget. Independent columns
+    // keep cheap cache hits even when a sibling has to stream.
+    decltype(input_readers_) columns;
+    std::vector<size_t> starts(input_readers_.size());
+    auto append = [&](size_t i) {
+      starts[i] = columns.size();
+      auto &file = static_cast<ParquetRecordBatchReader &>(*input_readers_[i]);
+      const int count = file.schema()->num_fields();
+      if (count == 1) {
+        columns.push_back(input_readers_[i]);
+      } else {
+        for (int j = 0; j < count; ++j)
+          columns.push_back(
+              std::make_shared<ParquetRecordBatchReader>(file, j));
+      }
+    };
+    append(failed);
+    for (size_t i = 0; i < input_readers_.size(); ++i) {
+      if (i != failed) append(i);
+    }
+    for (auto &source : sources_) {
+      if (source.column >= 0)
+        source = {starts[source.reader] + source.column, 0};
+    }
+    input_readers_.swap(columns);
+    stream_limit_ = kMaxRecordBatchNumRows;
+  } else {
+    // Keep the mapping and decoder order fixed. Only the stream limit falls.
+    stream_limit_ = ParquetRecordBatchReader::smaller_batch_size(stream_limit_);
   }
-  return retry;
+
+  current_batches_.assign(input_readers_.size(), nullptr);
+  current_batch_offsets_.assign(input_readers_.size(), 0);
+  for (auto &reader : input_readers_) {
+    static_cast<ParquetRecordBatchReader &>(*reader).restart_at(rows_emitted_);
+  }
+  return true;
 }
 
 arrow::Status ColumnMergingReader::ReadNext(
@@ -121,10 +163,8 @@ arrow::Status ColumnMergingReader::ReadNext(
   }
 
   size_t failed = 0;
-  auto rows = load_batches(0, &failed);
-  // Give the failing decoder room for its startup allocations. Keep this
-  // order fixed across retries so readers cannot displace each other forever.
-  while (rows.status().IsOutOfMemory() && shrink_pending_batches()) {
+  auto rows = load_batches(failed);
+  while (rows.status().IsOutOfMemory() && retry_columns(failed)) {
     rows = load_batches(failed);
   }
   ARROW_ASSIGN_OR_RAISE(const int64_t output_rows, std::move(rows));
@@ -133,33 +173,18 @@ arrow::Status ColumnMergingReader::ReadNext(
     return arrow::Status::OK();
   }
 
-  // Build each column
-  std::vector<std::shared_ptr<arrow::Array>> columns;
-  columns.reserve(target_schema_->num_fields());
-
-  for (int i = 0; i < target_schema_->num_fields(); ++i) {
-    auto field = target_schema_->field(i);
-    std::shared_ptr<arrow::Array> col_array = nullptr;
-
-    // Try to find this column from any batch
-    for (size_t reader_idx = 0; reader_idx < current_batches_.size();
-         ++reader_idx) {
-      const auto &batch = current_batches_[reader_idx];
-      if (!batch) continue;
-      int col_idx = batch->schema()->GetFieldIndex(field->name());
-      if (col_idx != -1) {
-        col_array = batch->column(col_idx)->Slice(
-            current_batch_offsets_[reader_idx], output_rows);
-        break;
-      }
-    }
-
-    if (!col_array) {
+  arrow::ArrayVector columns;
+  columns.reserve(sources_.size());
+  for (const auto &source : sources_) {
+    if (source.column < 0) {
       return arrow::Status::Invalid(
-          "Failed to find column in any input reader: ", field->name());
+          "Failed to find column in any input reader: ",
+          target_schema_->field(columns.size())->name());
     }
-
-    columns.push_back(std::move(col_array));
+    columns.push_back(
+        current_batches_[source.reader]
+            ->column(source.column)
+            ->Slice(current_batch_offsets_[source.reader], output_rows));
   }
 
   // Construct final batch

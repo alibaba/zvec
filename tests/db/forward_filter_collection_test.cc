@@ -535,6 +535,61 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
     ASSERT_TRUE(collection_->flush().ok());
   }
 
+  // Add each expression as its own Parquet file. Columns copied from id
+  // need a larger dictionary than the constant columns.
+  void check_mixed_file_scan(int rows, size_t headroom_kib,
+                             const std::vector<std::string> &expressions,
+                             int cardinality, int width) {
+    CollectionSchema schema("scanfiles");
+    schema.set_max_doc_count_per_segment(10000);
+    schema.add_field(
+        std::make_shared<FieldSchema>("label", DataType::STRING, false));
+    schema.add_field(
+        std::make_shared<FieldSchema>("id", DataType::INT64, false));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+    const std::string text(width, 'a');
+    for (int start = 0; start < rows; start += 512) {
+      std::vector<Doc> docs(std::min(512, rows - start));
+      for (size_t k = 0; k < docs.size(); ++k) {
+        const int i = start + static_cast<int>(k);
+        docs[k].set_pk("pk_" + std::to_string(i));
+        docs[k].set<std::string>("label", text);
+        docs[k].set<int64_t>("id", i % cardinality);
+      }
+      ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    }
+    ASSERT_TRUE(collection_->flush().ok());
+    std::vector<std::string> names;
+    for (const auto &expr : expressions) {
+      names.push_back("copy" + std::to_string(names.size()));
+      auto field =
+          std::make_shared<FieldSchema>(names.back(), DataType::INT64, false);
+      auto status = collection_->add_column(field, expr);
+      ASSERT_TRUE(status.ok()) << status.message();
+    }
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    Pressure pressure(headroom_kib << 10);
+    ASSERT_TRUE(pressure.active());
+    auto iter = collection_->create_iterator();
+    ASSERT_TRUE(iter.has_value()) << iter.error().message();
+    for (int i = 0; i < rows; ++i) {
+      auto doc = (*iter)->next();
+      ASSERT_TRUE(doc.has_value())
+          << "after " << i << " rows, " << doc.error().message();
+      ASSERT_NE(*doc, nullptr);
+      ASSERT_EQ((*doc)->pk(), "pk_" + std::to_string(i));
+      ASSERT_EQ((*doc)->get<std::string>("label"), text);
+      ASSERT_EQ((*doc)->get<int64_t>("id"), i % cardinality);
+      for (size_t j = 0; j < names.size(); ++j) {
+        ASSERT_EQ((*doc)->get<int64_t>(names[j]),
+                  expressions[j] == "id" ? i % cardinality : 1);
+      }
+    }
+    auto end = (*iter)->next();
+    ASSERT_TRUE(end.has_value()) << end.error().message();
+    EXPECT_EQ(*end, nullptr);
+  }
+
   void create_large_labels(int batches) {
     CollectionSchema schema("projection");
     schema.set_max_doc_count_per_segment(1000);
@@ -802,6 +857,26 @@ TEST_P(ParquetReadBudgetTest, ScanCoordinatesAddedColumnsUnderPressure) {
     ASSERT_TRUE(end.has_value()) << end.error().message();
     EXPECT_EQ(*end, nullptr);
   }
+}
+
+TEST_P(ParquetReadBudgetTest, MergeRetryKeepsWideFileAheadOfConstants) {
+  check_mixed_file_scan(8192, 800, {"id", "1", "1"}, 8192, 4096);
+}
+
+TEST_P(ParquetReadBudgetTest, MergeRetryWithMultipleDictionaryColumns) {
+  check_mixed_file_scan(8192, 640, {"1", "id", "id", "1"}, 1024, 1024);
+}
+
+TEST_P(ParquetReadBudgetTest, MergeRetryRetainsCompactCachedColumns) {
+  check_mixed_file_scan(2048, 296, {"id", "id", "1", "id", "1"}, 2048, 4096);
+}
+
+TEST_P(ParquetReadBudgetTest, MergePreservesLowerBudgetScan) {
+  check_mixed_file_scan(8192, 622, {"1", "id", "id", "1"}, 1024, 1024);
+}
+
+TEST_P(ParquetReadBudgetTest, MergeWithThreeIdCopies) {
+  check_mixed_file_scan(8192, 932, {"id", "id", "id"}, 8192, 4096);
 }
 
 TEST_P(ParquetReadBudgetTest, FailedReadsCannotChangeFilterOrGroup) {

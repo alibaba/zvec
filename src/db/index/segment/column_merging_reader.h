@@ -40,15 +40,22 @@ class ColumnMergingReader : public arrow::RecordBatchReader {
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch> *out) override;
 
  private:
-  arrow::Result<int64_t> load_batches(size_t first, size_t *failed = nullptr);
-  bool shrink_pending_batches();
+  struct ColumnSource {
+    size_t reader = 0;
+    int column = -1;
+  };
+
+  arrow::Result<int64_t> load_batches(size_t &failed);
+  bool retry_columns(size_t failed);
 
   std::shared_ptr<arrow::Schema> target_schema_;
   std::vector<std::shared_ptr<arrow::ipc::RecordBatchReader>> input_readers_;
 
   std::vector<std::shared_ptr<arrow::RecordBatch>> current_batches_;
   std::vector<int64_t> current_batch_offsets_;
+  std::vector<ColumnSource> sources_;
   int64_t rows_emitted_ = 0;
+  int64_t stream_limit_ = 0;  // Zero until the first per-column retry.
   bool has_more_ = true;
 };
 

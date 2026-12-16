@@ -98,6 +98,10 @@ class ParquetRecordBatchReader : public arrow::RecordBatchReader {
       std::shared_ptr<const ParquetFileContext> file_context,
       const std::vector<int64_t> &row_group_rows);
 
+  // A single projected column shares the file and row group metadata, but
+  // owns its decoder and cursor.
+  ParquetRecordBatchReader(const ParquetRecordBatchReader &source, int column);
+
   ~ParquetRecordBatchReader() override;
 
   std::shared_ptr<arrow::Schema> schema() const override {
@@ -111,10 +115,20 @@ class ParquetRecordBatchReader : public arrow::RecordBatchReader {
   // The merge window limits streaming only. Cached columns remain zero-copy.
   arrow::Status read_next(std::shared_ptr<arrow::RecordBatch> *batch,
                           int64_t max_stream_rows);
-  bool retry_smaller(int64_t row, int64_t previous_rows);
+  bool buffered() const {
+    return with_cache_;
+  }
+  void restart_at(int64_t row);
+  static int64_t smaller_batch_size(int64_t rows);
 
  private:
-  void project_columns();
+  void project_columns(const std::vector<std::string> &columns);
+  int64_t group_begin() const {
+    return current_row_group_ ? (*row_group_ends_)[current_row_group_ - 1] : 0;
+  }
+  int64_t group_rows() const {
+    return (*row_group_ends_)[current_row_group_] - group_begin();
+  }
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> next_stream_batch(
       int64_t batch_size);
 
@@ -126,15 +140,11 @@ class ParquetRecordBatchReader : public arrow::RecordBatchReader {
   int64_t emitted_ = 0;
   std::shared_ptr<arrow::Schema> schema_;
   std::shared_ptr<arrow::Schema> projected_schema_;
-  std::vector<std::string> columns_;
   std::vector<int> col_indices_;
   std::string file_path_;
 
-  int64_t current_row_group_ = 0;
-  int64_t num_row_groups_ = 0;
-  int64_t total_rows_ = 0;
-  std::vector<int64_t> row_group_offsets_;
-  std::vector<int64_t> row_group_row_nums_;
+  size_t current_row_group_ = 0;
+  std::shared_ptr<const std::vector<int64_t>> row_group_ends_;
   bool with_cache_;
   std::shared_ptr<const ParquetFileContext> file_context_;
 };

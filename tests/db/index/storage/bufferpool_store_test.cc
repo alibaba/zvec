@@ -1022,20 +1022,37 @@ TEST_F(BufferPoolStoreTest, MergedScanRetriesAtFirstUnconsumedRow) {
     std::error_code ec;
     std::filesystem::remove(other, ec);
   });
-  ASSERT_TRUE(WriteContextFile(parquet_path, 100).ok());
-  arrow::Int64Builder ids;
-  for (int i = 0; i < 8; ++i) ASSERT_TRUE(ids.Append(i).ok());
-  auto table =
-      arrow::Table::Make(arrow::schema({arrow::field("id", arrow::int64())}),
-                         {ids.Finish().ValueOrDie()});
-  ASSERT_TRUE(WriteParquetTable(other, *table, 3).ok());
+  arrow::Int64Builder ids, values, mirrors;
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_TRUE(ids.Append(i).ok());
+    ASSERT_TRUE(values.Append(100 + i).ok());
+    ASSERT_TRUE((i % 3 ? mirrors.Append(-i) : mirrors.AppendNull()).ok());
+  }
+  auto id = arrow::field("id", arrow::int64());
+  auto value = arrow::field("value", arrow::int64());
+  auto mirror = arrow::field("mirror", arrow::int64());
+  auto keys = ids.Finish().ValueOrDie();
+  auto data = values.Finish().ValueOrDie();
+  auto nullable = mirrors.Finish().ValueOrDie();
+  auto left =
+      arrow::Table::Make(arrow::schema({mirror, value}), {nullable, data});
+  auto right = arrow::Table::Make(arrow::schema({id}), {keys});
+  ASSERT_TRUE(WriteParquetTable(parquet_path, *left, 4).ok());
+  ASSERT_TRUE(WriteParquetTable(other, *right, 3).ok());
   RecycleCache();
-  BufferPoolForwardStore values(parquet_path), keys(other);
-  ASSERT_TRUE(values.open().ok() && keys.open().ok());
-  auto schema = arrow::schema({arrow::field("value", arrow::int64()),
-                               arrow::field("id", arrow::int64())});
-  auto reader = ColumnMergingReader::Make(
-      schema, {values.scan({"value"}), keys.scan({"id"})});
+
+  // Physical order, scan order and output order differ. The second file
+  // will be retried first, after both stores have gone out of scope.
+  auto schema = arrow::schema({id, mirror, value, value});
+  auto expected =
+      arrow::RecordBatch::Make(schema, 8, {keys, nullable, data, data});
+  RecordBatchReaderPtr reader;
+  {
+    BufferPoolForwardStore a(parquet_path), b(other);
+    ASSERT_TRUE(a.open().ok() && b.open().ok());
+    reader = ColumnMergingReader::Make(
+        schema, {a.scan({"value", "mirror"}), b.scan({"id"})});
+  }
   int row = 0;
   auto read_until = [&](int end) {
     while (row < end) {
@@ -1043,14 +1060,9 @@ TEST_F(BufferPoolStoreTest, MergedScanRetriesAtFirstUnconsumedRow) {
       ASSERT_TRUE(batch.ok()) << batch.status().ToString();
       ASSERT_NE(*batch, nullptr);
       ASSERT_GT((*batch)->num_rows(), 0);
-      auto value =
-          std::static_pointer_cast<arrow::Int64Array>((*batch)->column(0));
-      auto id =
-          std::static_pointer_cast<arrow::Int64Array>((*batch)->column(1));
-      for (int64_t i = 0; i < (*batch)->num_rows(); ++i, ++row) {
-        EXPECT_EQ(value->Value(i), 100 + row);
-        EXPECT_EQ(id->Value(i), row);
-      }
+      ASSERT_TRUE(
+          (*batch)->Equals(*expected->Slice(row, (*batch)->num_rows())));
+      row += (*batch)->num_rows();
     }
     ASSERT_EQ(row, end);
   };
