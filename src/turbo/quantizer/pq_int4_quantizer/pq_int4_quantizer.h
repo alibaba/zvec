@@ -74,7 +74,7 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   // Rebuild the centroid-pair table for SDC before graph inserts.
   // Read-only ADC queries use their own LUT and do not need this table.
   int prepare_build() override {
-    if (model_.dist_table.empty()) compute_dist_table();
+    if (model_.dist_table.empty()) compute_dist_table(model_);
     return 0;
   }
 
@@ -153,35 +153,20 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   int deserialize(const void *data, size_t len) override;
 
  private:
-  //! Train a single sub-quantizer (KMeans, k=16) on the sub-vectors.
-  //! Templated on the data type T (float or ailego::Float16) so that
-  //! NumericalKmeans<T> operates natively in the input precision.
-  //! sub_idx selects which sub-quantizer to train, max_iters caps the Lloyd
-  //! iterations (the OPQ loop trains with a smaller cap per round).
-  template <typename T>
-  void train_subquantizer(const T *data, size_t num, size_t stride,
-                          size_t sub_idx, uint32_t max_iters);
+  friend struct PqTraining;
+  size_t chunk_dim(size_t) const {
+    return sub_dim_;
+  }
 
-  //! Train every sub-quantizer of \p data in parallel.
-  //! This is OPQ step 2: fix the rotation matrix, train the codebook.
-  void train_all_chunks(const void *data, size_t num, size_t stride,
-                        uint32_t max_iters);
-
-  //! Encode \p rotated with the current codebook and write the reconstruction
-  //! back into \p x_hat (num * original_dim floats, rotated space).  Returns
-  //! the mean squared reconstruction error per vector.  fp32-only, used by the
-  //! OPQ loop to feed the preprocessor's two-input train().
-  float encode_reconstruct_batch(const float *rotated, size_t num,
-                                 float *x_hat) const;
 
   //! L2-normalize a batch of vectors in-place (train-time use).
   template <typename T>
-  void normalize(T *data, size_t num) const;
+  void normalize_batch(T *data, size_t num) const;
 
   //! Compute the per-dimension mean (accumulated in float to avoid FP16
   //! overflow) and subtract it from all training vectors in-place.
   template <typename T>
-  void compute_and_subtract_center(T *data, size_t num);
+  void compute_and_subtract_center(T *data, size_t num, PqModel &model) const;
 
   //! L2-normalize a single vector in-place; optionally writes the norm out.
   template <typename T>
@@ -192,15 +177,15 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   void subtract_center(T *vec) const;
 
   //! Compute the centroid-to-centroid distance table for SDC.
-  void compute_dist_table();
+  void compute_dist_table(PqModel &model) const;
 
   //! Compute ||c_m[j]||^2 for every sub-centroid, consumed by
   //! build_centroid_distance_table().  Built in train() and deserialize().
-  void compute_sub_centroid_norms();
+  void compute_sub_centroid_norms(PqModel &model) const;
 
   //! Build a pointer cache for this codebook.
   //! Called after train() and deserialize() when centroids are available.
-  void build_centroid_ptrs_cache();
+  void build_centroid_ptrs_cache(PqModel &model) const;
 
   //! Re-dispatch kernels and batch distance functions (init/deserialize).
   //! Yields kErrUnsupported if any of them is unavailable for the configured

@@ -14,18 +14,14 @@
 
 #include "quantizer/pq_int8_quantizer/pq_int8_quantizer.h"
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <random>
 #include <vector>
-#include <turbo/algorithm/kmeans.h>
 #include <turbo/norm/normalizer.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_factory.h>
-#include <zvec/core/framework/index_threads.h>
-#include "quantizer/common/pq_training_samples.h"
+#include "quantizer/common/pq_training.h"
 
 namespace zvec {
 namespace turbo {
@@ -105,6 +101,7 @@ int PqInt8Quantizer::setup_functions() {
 
 int PqInt8Quantizer::init(const IndexMeta &meta, const ailego::Params &params) {
   initialized_ = false;
+  model_ = PqModel{};
   meta_ = meta;
 
   // Map core IndexMeta::DataType to turbo DataType.
@@ -178,231 +175,24 @@ void PqInt8Quantizer::setup_chunk_offsets() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Simple Lloyd's KMeans for one chunk (templated on data type T).
-// ---------------------------------------------------------------------------
-
-template <typename T>
-void PqInt8Quantizer::train_chunk(const T *data, size_t num, size_t stride,
-                                  size_t sub_idx, uint32_t max_iters,
-                                  const void *const *rows) {
-  const size_t k = kNumCentroids;
-  const size_t d = chunk_dim(sub_idx);
-  const size_t offset = chunk_offsets_[sub_idx];
-  uint8_t *centroids_m = model_.centroids.data() + offset * k * sizeof(T);
-
-  // Non-spherical L2 KMeans: the PQ codebook must minimize L2 reconstruction
-  // error, so centroids are the true (magnitude-preserving) means.
-  turbo::NumericalKmeans<T, SingleQueueIndexThreads> algorithm(k, d);
-
-  // Append sub-vectors (NumericalKmeans handles transpose internally)
-  for (size_t i = 0; i < num; ++i) {
-    const T *row =
-        rows ? static_cast<const T *>(rows[i])
-             : reinterpret_cast<const T *>(
-                   reinterpret_cast<const uint8_t *>(data) + i * stride);
-    algorithm.append(row + offset, d);
-  }
-
-  // Single-threaded pool -- parallelism is at the chunk level.
-  auto local_threads = std::make_shared<SingleQueueIndexThreads>(1, false);
-
-  // KMC2 centroid initialization.
-  turbo::Kmc2CentroidsGenerator<
-      turbo::NumericalKmeans<T, SingleQueueIndexThreads>,
-      SingleQueueIndexThreads>
-      gen;
-  gen.set_chain_length(markov_chain_length_);
-  gen.set_assumption_free(false);
-  algorithm.init_centroids(*local_threads, gen);
-
-  // Lloyd iterations
-  double cost = 0.0;
-  for (uint32_t iter = 0; iter < max_iters; ++iter) {
-    double old_cost = cost;
-    bool result = algorithm.cluster_once(*local_threads, &cost);
-    if (!result) {
-      break;
-    }
-    double new_epsilon = std::abs(cost - old_cost);
-    if (new_epsilon < epsilon_) {
-      break;
-    }
-  }
-
-  // Extract centroids into the flat model_.centroids byte buffer
-  const auto &cents = algorithm.centroids();
-  for (size_t c = 0; c < cents.count(); ++c) {
-    std::memcpy(centroids_m + c * d * sizeof(T), cents[c], d * sizeof(T));
-  }
-}
-
 int PqInt8Quantizer::train(IndexHolder::Pointer holder) {
-  if (!holder) {
-    return kErrUnsupported;
-  }
-
-  const size_t input_count = holder->count();
-  const uint32_t elem_size = element_size();
-  const size_t vec_bytes = static_cast<size_t>(original_dim_) * elem_size;
-  if (!input_count || holder->dimension() != original_dim_ ||
-      holder->element_size() != vec_bytes ||
-      holder->data_type() != (input_data_type_ == DataType::kFp16
-                                  ? IndexMeta::DataType::DT_FP16
-                                  : IndexMeta::DataType::DT_FP32)) {
-    return kErrUnsupported;
-  }
-  size_t num = std::min(input_count, static_cast<size_t>(kMaxTrainVectors));
-  if (num > std::numeric_limits<size_t>::max() / vec_bytes) {
-    return kErrUnsupported;
-  }
-
-  auto finish_training = [this]() {
-    // ADC-only consumers do not need the quadratic centroid-pair table.
-    build_centroid_ptrs_cache();
-    if (precompute_sdc_) compute_dist_table();
-    compute_sub_centroid_norms();
-    return 0;
-  };
-
-  // Ordinary L2/IP training only reads the samples. KMeans copies each
-  // chunk's sub-vectors into its own small matrix; a full-width sample copy
-  // is unnecessary when the source can guarantee stable addresses.
-  if (!model_.opq.enabled() && !use_zero_mean_ &&
-      meta_.metric_name() != "Cosine") {
-    std::vector<const void *> rows;
-    std::shared_ptr<const void> lifetime;
-    int ret = BorrowPqTrainingSamples(holder, kMaxTrainVectors, vec_bytes,
-                                      &rows, &lifetime);
-    if (ret == 0) {
-      holder.reset();
-      train_all_chunks(nullptr, num, 0, kMaxKmeansIters, rows.data());
-      // All workers have joined; the learned centroids own their data.
-      std::vector<const void *>().swap(rows);
-      lifetime.reset();
-      return finish_training();
-    }
-    if (ret != IndexError_NotImplemented) return ret;
-  }
-
-  std::vector<uint8_t> all_data;
-  if (const int ret = CollectPqTrainingSamplesStatus(holder, kMaxTrainVectors,
-                                                     vec_bytes, &all_data);
-      ret != 0) {
-    return ret;
-  }
-  holder.reset();
-
-  size_t data_stride = original_dim_ * elem_size;
-
-  // For Cosine: normalize training data so centroids are learned in
-  // normalized space (L2 minimization == maximizing cosine similarity).
-  if (meta_.metric_name() == "Cosine") {
-    switch (input_data_type_) {
-      case DataType::kFp16:
-        normalize(reinterpret_cast<ailego::Float16 *>(all_data.data()), num);
-        break;
-      case DataType::kFp32:
-        normalize(reinterpret_cast<float *>(all_data.data()), num);
-        break;
-      default:
-        break;
-    }
-  }
-
-  // Zero-mean centering: subtract the per-dimension mean; the centroid is
-  // saved for quantize_data / quantize_query / dequantize.  For Cosine this
-  // runs AFTER normalization, so all paths keep the same order
-  // (normalize -> center; dequantize: un-center -> rescale).
-  if (use_zero_mean_) {
-    switch (input_data_type_) {
-      case DataType::kFp16:
-        compute_and_subtract_center(
-            reinterpret_cast<ailego::Float16 *>(all_data.data()), num);
-        break;
-      case DataType::kFp32:
-        compute_and_subtract_center(reinterpret_cast<float *>(all_data.data()),
-                                    num);
-        break;
-      default:
-        break;
-    }
-  }
-
-  model_.opq.train(
-      all_data.data(), num, "PqInt8Quantizer",
-      [&](uint32_t max_iters) {
-        train_all_chunks(all_data.data(), num, data_stride, max_iters);
-        build_centroid_ptrs_cache();
-      },
-      [this](const float *rotated, size_t count, float *x_hat) {
-        return encode_reconstruct_batch(rotated, count, x_hat);
-      });
-
-  train_all_chunks(all_data.data(), num, data_stride, kMaxKmeansIters);
-
-  return finish_training();
+  return PqTraining::Train(*this, std::move(holder), thread_count_,
+                           "PqInt8Quantizer", [this](PqModel &candidate) {
+                             if (precompute_sdc_) compute_dist_table(candidate);
+                             compute_sub_centroid_norms(candidate);
+                           });
 }
 
-void PqInt8Quantizer::train_all_chunks(const void *data, size_t num,
-                                       size_t stride, uint32_t max_iters,
-                                       const void *const *rows) {
-  // Create thread pool.
-  auto threads =
-      std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
-  auto task_group = threads->make_group();
-
-  // Distribute chunks across threads, dispatched by data type.
-  std::atomic<size_t> finished{0};
-  size_t pool_count = threads->count();
-
-  auto submit_training = [&](const auto *typed_data) {
-    using T = std::remove_const_t<std::remove_pointer_t<decltype(typed_data)>>;
-    for (size_t i = 0; i < pool_count; ++i) {
-      task_group->submit(
-          ailego::Closure::New([this, typed_data, num, stride, rows, i,
-                                pool_count, max_iters, &finished]() {
-            for (uint32_t m = static_cast<uint32_t>(i); m < num_chunk_;
-                 m += static_cast<uint32_t>(pool_count)) {
-              train_chunk<T>(typed_data, num, stride, m, max_iters, rows);
-              finished++;
-            }
-          }));
-    }
-  };
-
-  switch (input_data_type_) {
-    case DataType::kFp16:
-      submit_training(reinterpret_cast<const ailego::Float16 *>(data));
-      break;
-    case DataType::kFp32:
-      submit_training(reinterpret_cast<const float *>(data));
-      break;
-    default:
-      break;
-  }
-
-  task_group->wait_finish();
-}
-
-float PqInt8Quantizer::encode_reconstruct_batch(const float *rotated,
-                                                size_t num,
-                                                float *x_hat) const {
-  return pq_reconstruct_batch<kNumCentroids>(
-      rotated, num, original_dim_, model_.centroid_ptrs_cache, l2_batch_fn_,
-      [this](size_t m) { return chunk_dim(m); }, x_hat);
-}
-
-void PqInt8Quantizer::build_centroid_ptrs_cache() {
+void PqInt8Quantizer::build_centroid_ptrs_cache(PqModel &model) const {
   const size_t k = kNumCentroids;
   const size_t type_size = element_size();
-  const uint8_t *base = model_.centroids.data();
+  const uint8_t *base = model.centroids.data();
 
-  model_.centroid_ptrs_cache.resize(num_chunk_);
+  model.centroid_ptrs_cache.resize(num_chunk_);
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const size_t d = chunk_dim(m);
     const size_t offset = chunk_offsets_[m];
-    auto &ptrs = model_.centroid_ptrs_cache[m];
+    auto &ptrs = model.centroid_ptrs_cache[m];
     ptrs.resize(k);
     for (size_t c = 0; c < k; ++c) {
       ptrs[c] = base + (offset * k + c * d) * type_size;
@@ -410,9 +200,9 @@ void PqInt8Quantizer::build_centroid_ptrs_cache() {
   }
 }
 
-void PqInt8Quantizer::compute_dist_table() {
+void PqInt8Quantizer::compute_dist_table(PqModel &model) const {
   const size_t k = kNumCentroids;
-  model_.dist_table.resize(static_cast<size_t>(num_chunk_) * k * k, 0.0f);
+  model.dist_table.resize(static_cast<size_t>(num_chunk_) * k * k, 0.0f);
 
   // Centroid-to-centroid distances via the metric-aware batch_fn_:
   // L2:  dist_table[m][i][j] = ||c_m[i] - c_m[j]||^2
@@ -420,12 +210,12 @@ void PqInt8Quantizer::compute_dist_table() {
   // Cosine: centroids trained on normalized data, uses L2.
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const size_t d = chunk_dim(m);
-    float *table_m = model_.dist_table.data() + m * k * k;
+    float *table_m = model.dist_table.data() + m * k * k;
 
     // Use pre-built centroid pointer cache.
     // const_cast: .data() returns const void* const* but batch_fn_
     // expects const void**.  The kernel never modifies the pointer array.
-    const auto &centroid_ptrs = model_.centroid_ptrs_cache[m];
+    const auto &centroid_ptrs = model.centroid_ptrs_cache[m];
     const void *centroid_i = centroid_ptrs[0];
     for (uint32_t i = 0; i < k; ++i) {
       batch_fn_(const_cast<const void **>(centroid_ptrs.data()),
@@ -436,18 +226,18 @@ void PqInt8Quantizer::compute_dist_table() {
   }
 }
 
-void PqInt8Quantizer::compute_sub_centroid_norms() {
+void PqInt8Quantizer::compute_sub_centroid_norms(PqModel &model) const {
   const size_t k = kNumCentroids;
-  model_.sub_centroid_norms.resize(static_cast<size_t>(num_chunk_) * k);
+  model.sub_centroid_norms.resize(static_cast<size_t>(num_chunk_) * k);
 
   // ||c_m[j]||^2 = dist(zero, c_m[j]): reuse the L2 batch kernel with a
   // zero query vector instead of hand-rolling a norm loop.
   std::vector<uint8_t> zero(chunk_dim(0) * element_size(), 0);
   for (uint32_t m = 0; m < num_chunk_; ++m) {
-    const auto &centroid_ptrs = model_.centroid_ptrs_cache[m];
+    const auto &centroid_ptrs = model.centroid_ptrs_cache[m];
     // const_cast: see compute_dist_table for rationale.
     l2_batch_fn_(const_cast<const void **>(centroid_ptrs.data()), zero.data(),
-                 k, chunk_dim(m), model_.sub_centroid_norms.data() + m * k,
+                 k, chunk_dim(m), model.sub_centroid_norms.data() + m * k,
                  nullptr);
   }
 }
@@ -1341,10 +1131,10 @@ int PqInt8Quantizer::deserialize(const void *data, size_t len) {
   meta_.set_extra_meta_size(extra_meta_size_);
 
   // Pre-build centroid pointer cache for fast encode/search.
-  build_centroid_ptrs_cache();
+  build_centroid_ptrs_cache(model_);
 
   // Pre-compute sub-centroid norms for the precomputed residual table.
-  compute_sub_centroid_norms();
+  compute_sub_centroid_norms(model_);
 
   return 0;
 }
@@ -1360,8 +1150,8 @@ int PqInt8Quantizer::import_codebook(const void *data, size_t len) {
   // Discard derivatives of the old codebook, including an allocated SDC table.
   // SDC can compute directly from the newly imported centroids.
   std::vector<float>().swap(model_.dist_table);
-  build_centroid_ptrs_cache();
-  compute_sub_centroid_norms();
+  build_centroid_ptrs_cache(model_);
+  compute_sub_centroid_norms(model_);
 
   return 0;
 }
@@ -1373,7 +1163,7 @@ INDEX_FACTORY_REGISTER_QUANTIZER(PqInt8Quantizer);
 // ---------------------------------------------------------------------------
 
 template <typename T>
-void PqInt8Quantizer::normalize(T *data, size_t num) const {
+void PqInt8Quantizer::normalize_batch(T *data, size_t num) const {
   for (size_t i = 0; i < num; ++i) {
     float norm = 0.0f;
     turbo::Normalizer<T>::L2(data + i * original_dim_, original_dim_, &norm);
@@ -1381,21 +1171,22 @@ void PqInt8Quantizer::normalize(T *data, size_t num) const {
 }
 
 template <typename T>
-void PqInt8Quantizer::compute_and_subtract_center(T *data, size_t num) {
-  model_.centroid.assign(original_dim_, 0.0f);
+void PqInt8Quantizer::compute_and_subtract_center(T *data, size_t num,
+                                                  PqModel &model) const {
+  model.centroid.assign(original_dim_, 0.0f);
   for (size_t i = 0; i < num; ++i) {
     const T *v = data + i * original_dim_;
     for (uint32_t d = 0; d < original_dim_; ++d) {
-      model_.centroid[d] += static_cast<float>(v[d]);
+      model.centroid[d] += static_cast<float>(v[d]);
     }
   }
   for (uint32_t d = 0; d < original_dim_; ++d) {
-    model_.centroid[d] /= static_cast<float>(num);
+    model.centroid[d] /= static_cast<float>(num);
   }
   for (size_t i = 0; i < num; ++i) {
     T *v = data + i * original_dim_;
     for (uint32_t d = 0; d < original_dim_; ++d) {
-      v[d] -= model_.centroid[d];
+      v[d] -= model.centroid[d];
     }
   }
 }
