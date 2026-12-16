@@ -51,6 +51,15 @@ class ForwardAccessProbe final : public ailego::Logger {
     char text[4096];
     vsnprintf(text, sizeof(text), format, args);
     const std::string message(text);
+    if (message.find("Batch fetch shared layout validated once") !=
+        std::string::npos) {
+      ++batch_shared_layout_validations;
+      return;
+    }
+    if (message.find("Fetch shared block layout scan") != std::string::npos) {
+      ++fetch_shared_block_scans;
+      return;
+    }
     if (message.find("Opened Parquet with") != std::string::npos) {
       const int opens = ++parquet_opens;
       std::function<void(int)> callback;
@@ -96,6 +105,8 @@ class ForwardAccessProbe final : public ailego::Logger {
   }
   std::atomic<int> locked{0}, views{0}, row_interpreter{0}, arrow{0};
   std::atomic<int> parquet_opens{0};
+  std::atomic<int> batch_shared_layout_validations{0};
+  std::atomic<int> fetch_shared_block_scans{0};
   std::function<void(int)> on_parquet_open;
   std::mutex mutex;
   std::condition_variable cv;
@@ -2747,6 +2758,69 @@ TEST_P(ParquetReadBudgetTest, MergedStreamingReadersCoordinateBatchReduction) {
     ASSERT_FALSE(next.has_value());
     EXPECT_EQ(next.error().code(), StatusCode::RESOURCE_EXHAUSTED)
         << next.error().message();
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, BatchFetchValidatesSharedLayoutOnceAcrossBlocks) {
+  constexpr int kBlocks = 140;
+  constexpr int kFields = 48;
+
+  CollectionSchema schema("batch_fetch_shared_layout_once");
+  schema.set_max_doc_count_per_segment(10000);
+  for (int f = 0; f < kFields; ++f) {
+    schema.add_field(std::make_shared<FieldSchema>("f" + std::to_string(f),
+                                                   DataType::INT64, false));
+  }
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  std::vector<std::string> pks;
+  pks.reserve(kBlocks);
+  for (int b = 0; b < kBlocks; ++b) {
+    Doc doc;
+    const std::string pk = "pk_" + std::to_string(b);
+    doc.set_pk(pk);
+    for (int f = 0; f < kFields; ++f) {
+      doc.set<int64_t>("f" + std::to_string(f),
+                       static_cast<int64_t>(b) * 1000 + f);
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows({std::move(doc)}));
+    ASSERT_TRUE(collection_->flush().ok());
+    pks.push_back(pk);
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto verify_fetch = [&](bool include_vector, bool cold_cache) {
+    SCOPED_TRACE(std::string("include_vector=") +
+                 (include_vector ? "true" : "false") +
+                 " cold=" + (cold_cache ? "true" : "false"));
+    if (cold_cache) {
+      for (int i = 0; i < 4; ++i) {
+        ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+      }
+    }
+    probe_->batch_shared_layout_validations = 0;
+    probe_->fetch_shared_block_scans = 0;
+
+    auto res = collection_->fetch(pks, {}, include_vector);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), static_cast<size_t>(kBlocks));
+    for (int b = 0; b < kBlocks; ++b) {
+      const auto &doc = res->at(pks[b]);
+      ASSERT_NE(doc, nullptr);
+      EXPECT_EQ(doc->get<int64_t>("f0"), static_cast<int64_t>(b) * 1000);
+      EXPECT_EQ(doc->get<int64_t>("f" + std::to_string(kFields - 1)),
+                static_cast<int64_t>(b) * 1000 + (kFields - 1));
+    }
+    // Shared layout must be validated once for the entire request, never
+    // re-scanning all 140 blocks per physical block in fetch_shared_block().
+    EXPECT_EQ(probe_->batch_shared_layout_validations.load(), 1);
+    EXPECT_EQ(probe_->fetch_shared_block_scans.load(), 0);
+  };
+
+  for (bool include_vector : {true, false}) {
+    // Cold cache pass followed by warm cache pass.
+    ASSERT_NO_FATAL_FAILURE(verify_fetch(include_vector, /*cold_cache=*/true));
+    ASSERT_NO_FATAL_FAILURE(verify_fetch(include_vector, /*cold_cache=*/false));
   }
 }
 

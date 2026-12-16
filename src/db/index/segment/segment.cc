@@ -1681,7 +1681,20 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
     lock.unlock();
     return Segment::fetch_batch_result(doc_ids, output_fields, include_vector);
   };
-  const auto columns = fetch_columns(output_fields);
+  FetchProjection custom_projection;
+  std::shared_ptr<const FetchProjection> cached_projection;
+  const FetchProjection *projection = nullptr;
+  if (!output_fields.has_value()) {
+    cached_projection = default_fetch_projection();
+    projection = cached_projection.get();
+  } else if (build_fetch_projection(output_fields, custom_projection)) {
+    projection = &custom_projection;
+  }
+  const std::vector<std::string> fallback_columns =
+      projection ? std::vector<std::string>{} : fetch_columns(output_fields);
+  const auto &columns = projection ? projection->columns : fallback_columns;
+  const auto &result_schema =
+      projection ? projection->schema : std::shared_ptr<arrow::Schema>{};
 
   struct RowTarget {
     int row;
@@ -1707,42 +1720,144 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
   const bool need_vectors =
       include_vector && !collection_schema_->vector_fields().empty();
 
-  // Partition sorted targets by persisted primary data block (identified by
-  // GLOBAL_DOC_ID so sibling files added by DDL do not split logical row
-  // ranges), plus one trailing range for any rows in the writing store. Each
-  // physical block starts fresh and preserves its discovered chunk_size within
-  // that block without ever spanning across block boundaries.
-  std::vector<int> primary_block_ends;
-  const auto &scalar_blocks = get_persist_block_metas(BlockType::SCALAR);
-  int primary_row_end = 0;
-  for (const auto &block : scalar_blocks) {
-    if (!block.contain_column(GLOBAL_DOC_ID) || block.doc_count_ == 0) continue;
-    primary_row_end += static_cast<int>(block.doc_count_);
-    primary_block_ends.push_back(primary_row_end);
-  }
-  if (primary_block_ends.empty() && !scalar_blocks.empty() &&
-      !scalar_blocks[0].columns().empty()) {
-    const auto &anchor_col = scalar_blocks[0].columns()[0];
-    for (const auto &block : scalar_blocks) {
-      if (!block.contain_column(anchor_col) || block.doc_count_ == 0) continue;
-      primary_row_end += static_cast<int>(block.doc_count_);
-      primary_block_ends.push_back(primary_row_end);
+  // Pre-resolve FieldSchema pointers once under seg_mtx_ to avoid O(B * C)
+  // schema lookups in the block loop.
+  std::vector<const FieldSchema *> col_fields(columns.size(), nullptr);
+  for (size_t col = 0; col < columns.size(); ++col) {
+    const auto &name = columns[col];
+    if (name != GLOBAL_DOC_ID && name != USER_ID) {
+      col_fields[col] = collection_schema_->get_field(name);
+      if (!col_fields[col]) return fallback();
     }
   }
+
+  // Partition sorted targets by persisted primary data block (identified by
+  // GLOBAL_DOC_ID so sibling files added by DDL do not split logical row
+  // ranges), plus one trailing range for any rows in the writing store.
+  // Validate the shared column layout once per request under seg_mtx_ so each
+  // physical block reads its target store directly without re-scanning all B
+  // blocks in fetch_shared_block() (avoiding O(B^2 * C^2) layout checks).
+  struct PhysicalRange {
+    int begin;
+    int end;
+    BaseForwardStore *store;
+  };
+  std::vector<PhysicalRange> primary_ranges;
+  const auto &scalar_blocks = get_persist_block_metas(BlockType::SCALAR);
+  const auto &scalar_offsets = get_persist_block_offsets(BlockType::SCALAR);
+  const bool can_try_direct =
+      result_schema != nullptr && !columns.empty() &&
+      get_fetch_perf_chunk_offsets(columns) == nullptr &&
+      scalar_blocks.size() == scalar_offsets.size() &&
+      scalar_blocks.size() == persist_stores_.size();
+
+  auto block_has_all_columns = [&](const BlockMeta &block) {
+    if (block.columns_.size() < columns.size()) return false;
+    std::unordered_set<std::string_view> block_cols;
+    block_cols.reserve(block.columns_.size() * 2);
+    for (const auto &col : block.columns_) {
+      block_cols.emplace(col);
+    }
+    for (const auto &col : columns) {
+      if (block_cols.find(col) == block_cols.end()) return false;
+    }
+    return true;
+  };
+
+  bool shared_persisted_layout = can_try_direct;
+  bool prev_block_has_all = false;
+  int primary_row_end = 0;
+  primary_ranges.reserve(scalar_blocks.size() + 1);
+  for (size_t i = 0; i < scalar_blocks.size(); ++i) {
+    const auto &block = scalar_blocks[i];
+    if (shared_persisted_layout) {
+      if (scalar_offsets[i] != primary_row_end || !persist_stores_[i]) {
+        shared_persisted_layout = false;
+      } else {
+        const bool has_all =
+            (i > 0 && block.columns_ == scalar_blocks[i - 1].columns_)
+                ? prev_block_has_all
+                : block_has_all_columns(block);
+        prev_block_has_all = has_all;
+        if (!has_all) shared_persisted_layout = false;
+      }
+    }
+    if (!block.contain_column(GLOBAL_DOC_ID) || block.doc_count_ == 0) continue;
+    const int begin = primary_row_end;
+    primary_row_end += static_cast<int>(block.doc_count_);
+    primary_ranges.push_back(
+        {begin, primary_row_end,
+         shared_persisted_layout ? persist_stores_[i].get() : nullptr});
+  }
+  if (!shared_persisted_layout) {
+    for (auto &range : primary_ranges) range.store = nullptr;
+  }
+  if (primary_ranges.empty() && !scalar_blocks.empty() &&
+      !scalar_blocks[0].columns().empty()) {
+    const auto &anchor_col = scalar_blocks[0].columns()[0];
+    primary_row_end = 0;
+    for (const auto &block : scalar_blocks) {
+      if (!block.contain_column(anchor_col) || block.doc_count_ == 0) continue;
+      const int begin = primary_row_end;
+      primary_row_end += static_cast<int>(block.doc_count_);
+      primary_ranges.push_back({begin, primary_row_end, nullptr});
+    }
+  }
+
+  BaseForwardStore *writing_direct_store = nullptr;
+  int writing_row_end = primary_row_end;
+  if (can_try_direct && segment_meta_->has_writing_forward_block() &&
+      memory_store_) {
+    const auto &writing_block = segment_meta_->writing_forward_block().value();
+    if (block_has_all_columns(writing_block)) {
+      writing_direct_store = memory_store_.get();
+      writing_row_end =
+          primary_row_end + static_cast<int>(writing_block.doc_count_);
+    }
+  }
+  if (shared_persisted_layout && !primary_ranges.empty()) {
+    LOG_DEBUG("Batch fetch shared layout validated once across %zu blocks",
+              primary_ranges.size());
+  }
+
+  auto table_matches_schema = [&](const TablePtr &table, size_t expected_rows) {
+    if (!table || table->num_rows() != static_cast<int64_t>(expected_rows) ||
+        table->num_columns() != static_cast<int>(columns.size()) ||
+        !table->Validate().ok()) {
+      return false;
+    }
+    if (result_schema) {
+      for (size_t col = 0; col < columns.size(); ++col) {
+        if (table->field(col)->name() != columns[col] ||
+            !table->column(col)->type()->Equals(
+                result_schema->field(static_cast<int>(col))->type())) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
 
   std::vector<int> chunk_rows;
   size_t range_begin = 0;
   while (range_begin < targets.size()) {
-    auto end_it = std::upper_bound(primary_block_ends.begin(),
-                                   primary_block_ends.end(),
-                                   targets[range_begin].row);
+    auto end_it = std::upper_bound(
+        primary_ranges.begin(), primary_ranges.end(), targets[range_begin].row,
+        [](int row, const PhysicalRange &range) { return row < range.end; });
     size_t range_end = targets.size();
-    if (end_it != primary_block_ends.end()) {
-      const int block_end = *end_it;
+    int block_row_begin = primary_row_end;
+    BaseForwardStore *direct_store = nullptr;
+    if (end_it != primary_ranges.end()) {
+      block_row_begin = end_it->begin;
+      direct_store = end_it->store;
+      const int block_end = end_it->end;
       range_end = range_begin + 1;
       while (range_end < targets.size() && targets[range_end].row < block_end) {
         ++range_end;
       }
+    } else if (writing_direct_store &&
+               targets.back().row < writing_row_end) {
+      direct_store = writing_direct_store;
     }
 
     size_t chunk_size = range_end - range_begin;
@@ -1750,11 +1865,31 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
     while (start < range_end) {
       const size_t count = std::min(chunk_size, range_end - start);
       chunk_rows.resize(count);
-      for (size_t i = 0; i < count; ++i) {
-        chunk_rows[i] = targets[start + i].row;
+
+      arrow::Result<TablePtr> table_res = arrow::Status::Invalid("uninitialized");
+      bool table_validated = false;
+      if (direct_store) {
+        for (size_t i = 0; i < count; ++i) {
+          chunk_rows[i] = targets[start + i].row - block_row_begin;
+        }
+        table_res = direct_store->fetch_result(columns, chunk_rows);
+        if (table_res.ok()) {
+          if (table_matches_schema(*table_res, count)) {
+            table_validated = true;
+          } else {
+            direct_store = nullptr;
+          }
+        } else if (!table_res.status().IsOutOfMemory()) {
+          direct_store = nullptr;
+        }
+      }
+      if (!direct_store) {
+        for (size_t i = 0; i < count; ++i) {
+          chunk_rows[i] = targets[start + i].row;
+        }
+        table_res = fetch_unsafe(columns, chunk_rows);
       }
 
-      auto table_res = fetch_unsafe(columns, chunk_rows);
       if (!table_res.ok()) {
         if (table_res.status().IsOutOfMemory()) {
           if (count == 1) {
@@ -1767,9 +1902,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
         return fallback();
       }
       auto table = std::move(*table_res);
-      if (!table || table->num_rows() != static_cast<int64_t>(count) ||
-          table->num_columns() != static_cast<int>(columns.size()) ||
-          !table->Validate().ok()) {
+      if (!table_validated && !table_matches_schema(table, count)) {
         return fallback();
       }
       DocPtrList docs(count);
@@ -1792,10 +1925,9 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
               docs[offset + row]->set_pk(std::string(pks->GetView(row)));
             }
           } else {
-            auto *field = collection_schema_->get_field(name);
-            if (!field || !ConvertArrowColumnToDocFields(chunk.get(), *field,
-                                                         docs.begin() + offset)
-                               .ok()) {
+            if (!ConvertArrowColumnToDocFields(chunk.get(), *col_fields[col],
+                                               docs.begin() + offset)
+                     .ok()) {
               return fallback();
             }
           }
@@ -3023,6 +3155,7 @@ arrow::Result<TablePtr> SegmentImpl::fetch_shared_block(
   }
   // All selected columns must have the same contiguous block layout. Map
   // each requested row once, rather than rebuilding a row/column map.
+  LOG_DEBUG("Fetch shared block layout scan across %zu blocks", blocks.size());
   int64_t persisted_rows = 0;
   for (size_t i = 0; i < blocks.size(); ++i) {
     if (offsets[i] != persisted_rows) return TablePtr(nullptr);
