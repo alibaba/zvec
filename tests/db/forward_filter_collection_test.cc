@@ -1409,6 +1409,63 @@ TEST_P(ParquetReadBudgetTest, VersionCommitFailureCleansUpAndRollsBack) {
   EXPECT_EQ(after->at("pk_100")->get<int32_t>("tag"), 100 % 8);
 }
 
+TEST_P(ParquetReadBudgetTest, IteratorReleasesBudgetOnTerminalError) {
+  ASSERT_NO_FATAL_FAILURE(create_repeated_strings(16));
+  for (const auto &[name, expr] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"copy", "1"}, {"extra0", "2"}, {"extra1", "3"}}) {
+    auto field = std::make_shared<FieldSchema>(name, DataType::INT64, false);
+    ASSERT_TRUE(collection_->add_column(field, expr).ok());
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+
+  const std::string expected_label(4096, 'x');
+  constexpr size_t kHeadroom = 560u << 10;
+  Pressure pressure(kHeadroom);
+  ASSERT_TRUE(pressure.active());
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t initial_available = pool.available();
+
+  auto iter = collection_->create_iterator();
+  ASSERT_TRUE(iter.has_value()) << iter.error().message();
+
+  Status terminal_error = Status::OK();
+  for (int i = 0; i < 8192; ++i) {
+    auto row = (*iter)->next();
+    if (!row.has_value()) {
+      terminal_error = row.error();
+      break;
+    }
+    ASSERT_NE(*row, nullptr);
+  }
+  ASSERT_EQ(terminal_error.code(), StatusCode::RESOURCE_EXHAUSTED)
+      << terminal_error.message();
+
+  // Subsequent next() must keep returning the exact same terminal error.
+  auto again = (*iter)->next();
+  ASSERT_FALSE(again.has_value());
+  EXPECT_EQ(again.error().code(), terminal_error.code());
+  EXPECT_EQ(again.error().message(), terminal_error.message());
+
+  // Even while the failed iterator stays open, its reader resources must be
+  // released so cache eviction restores budget and independent fetches succeed.
+  for (int i = 0; i < 4; ++i) {
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  }
+  EXPECT_EQ(pool.available(), initial_available);
+
+  auto fetched = collection_->fetch({"pk_0"}, std::nullopt, false);
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  ASSERT_NE(fetched->at("pk_0"), nullptr);
+  EXPECT_EQ(fetched->at("pk_0")->get<std::string>("label"), expected_label);
+
+  // The iterator slot itself must remain held until close().
+  auto blocked_ddl = collection_->drop_column("extra1");
+  ASSERT_FALSE(blocked_ddl.ok());
+  (*iter)->close();
+  ASSERT_TRUE(collection_->drop_column("extra1").ok());
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 
