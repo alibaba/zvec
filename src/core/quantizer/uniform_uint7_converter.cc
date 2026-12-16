@@ -337,6 +337,10 @@ class UniformUint7Converter : public IndexConverter {
       return ShouldBudgetWorkspace(front_.get());
     }
 
+    size_t iterator_workspace_bytes() const noexcept override {
+      return HolderIteratorWorkspaceBytes(front_.get());
+    }
+
     size_t dimension() const override {
       return original_dim_;
     }

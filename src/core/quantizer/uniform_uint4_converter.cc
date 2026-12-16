@@ -422,6 +422,10 @@ class UniformUint4Converter : public IndexConverter {
     bool budget_workspace() const override {
       return ShouldBudgetWorkspace(front_.get());
     }
+
+    size_t iterator_workspace_bytes() const noexcept override {
+      return HolderIteratorWorkspaceBytes(front_.get());
+    }
     IndexHolder::Iterator::Pointer create_iterator() override {
       auto iter = front_->create_iterator();
       return iter ? IndexHolder::Iterator::Pointer(

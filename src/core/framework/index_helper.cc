@@ -234,6 +234,10 @@ class TwoPassIndexHolder : public IndexHolder,
     return budget_workspace_;
   }
 
+  size_t iterator_workspace_bytes() const noexcept override {
+    return pass_ == 0 ? HolderIteratorWorkspaceBytes(front_.get()) : 0;
+  }
+
   //! Retrieve count of elements in holder (-1 indicates unknown)
   size_t count() const override {
     return count_;

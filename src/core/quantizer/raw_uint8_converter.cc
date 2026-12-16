@@ -127,6 +127,10 @@ class RawUint8Holder : public IndexHolder,
     return ShouldBudgetWorkspace(front_.get());
   }
 
+  size_t iterator_workspace_bytes() const noexcept override {
+    return HolderIteratorWorkspaceBytes(front_.get());
+  }
+
   IndexHolder::Iterator::Pointer create_iterator() override {
     auto iterator = front_->create_iterator();
     return iterator ? std::make_unique<Iterator>(this, std::move(iterator))

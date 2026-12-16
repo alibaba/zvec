@@ -323,6 +323,10 @@ class UniformUint8Converter : public IndexConverter {
       return ShouldBudgetWorkspace(holder_.get());
     }
 
+    size_t iterator_workspace_bytes() const noexcept override {
+      return HolderIteratorWorkspaceBytes(holder_.get());
+    }
+
     IndexHolder::Iterator::Pointer create_iterator() override {
       auto iterator = holder_->create_iterator();
       return iterator ? std::make_unique<Iterator>(this, std::move(iterator))
