@@ -450,13 +450,13 @@ TEST(LloydBudget, PagedCentroidsAndConcurrentTrainingReleaseBudgetOnRetry) {
     std::array<std::unique_ptr<Algorithm>, kWorkers> live;
     std::atomic<int> failures{0};
     for (int c = 0; c < kWorkers; ++c) {
-      group->submit(ailego::Closure::New([&, c]() {
+      group->submit(ailego::Closure::New([&slot = live[c], &failures, c] {
         try {
           ailego::ThreadPool local(1, false);
           // 128 x 512 FP32 per chunk: centroids (256 KiB) + transpose (256 KiB)
           // + double context (512 KiB) = >= 1 MiB per concurrent chunk.
-          live[c] = std::make_unique<Algorithm>(128, 512);
-          auto &algo = *live[c];
+          slot = std::make_unique<Algorithm>(128, 512);
+          auto &algo = *slot;
           auto matrix = std::make_shared<TestLloydMatrix>();
           algo.set_feature_matrix_storage(matrix);
           std::vector<float> row(512, static_cast<float>(c + 1));
