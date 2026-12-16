@@ -1049,8 +1049,12 @@ Status SegmentImpl::internal_update(Doc &doc) {
 }
 
 Status SegmentImpl::internal_delete(const Doc &doc) {
+  // Keep the row visible and retryable if removing its primary key fails.
+  if (!doc.pk_ref().empty()) {
+    auto s = id_map_->remove(doc.pk_ref());
+    CHECK_RETURN_STATUS(s);
+  }
   delete_store_->mark_deleted(doc.doc_id());
-  id_map_->remove(doc.pk_ref());
   return Status::OK();
 }
 

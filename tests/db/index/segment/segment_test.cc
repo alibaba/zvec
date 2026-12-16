@@ -651,6 +651,46 @@ TEST_P(SegmentTest, DeleteDoc) {
   EXPECT_EQ(count, 8);
 }
 
+TEST_P(SegmentTest, DeletePropagatesIdMapFailureAndRetriesOnReplay) {
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
+      options_, 0, 2);
+  ASSERT_NE(segment, nullptr);
+  ASSERT_TRUE(segment->flush().ok());
+  const auto meta = segment->meta();
+  const auto path = id_map_->working_dir();
+  ASSERT_TRUE(id_map_->close().ok());
+  ASSERT_TRUE(id_map_->open(path, false, true).ok());
+
+  // A doc-ID delete has no key to remove. A keyed delete must report the error.
+  ASSERT_TRUE(segment->Delete(1).ok());
+  auto status = segment->Delete("pk_0");
+  ASSERT_EQ(StatusCode::INTERNAL_ERROR, status.code());
+  EXPECT_FALSE(delete_store_->is_deleted(0));
+  uint64_t id;
+  ASSERT_TRUE(id_map_->get("pk_0", &id).ok());
+  EXPECT_EQ(0u, id);
+
+  // The read-only map prevents a checkpoint on close, leaving the WAL intact.
+  segment.reset();
+  auto reopen = [&] {
+    delete_store_ = std::make_shared<DeleteStore>(col_name_);
+    return Segment::Open(col_path_, *schema_, *meta, id_map_, delete_store_,
+                         version_manager_, options_);
+  };
+  auto failed = reopen();
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_NE(failed.error().message().find(status.message()), std::string::npos);
+  ASSERT_TRUE(id_map_->close().ok());
+  ASSERT_TRUE(id_map_->open(path, false, false).ok());
+  auto recovered = reopen();
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+  EXPECT_TRUE(delete_store_->is_deleted(0));
+  EXPECT_TRUE(delete_store_->is_deleted(1));
+  ASSERT_TRUE(id_map_->get("pk_0", &id).ok());
+  EXPECT_EQ(INVALID_DOC_ID, id);
+}
+
 TEST_P(SegmentTest, DeleteBatch) {
   int doc_count = 10;
   auto segment = test::TestHelper::CreateSegmentWithDoc(

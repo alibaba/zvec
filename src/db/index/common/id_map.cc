@@ -93,6 +93,7 @@ Status IDMap::close() {
 
   Status status = rocksdb_context_.close();
   if (status.ok()) {
+    opened_ = false;
     LOG_INFO("Closed IDMap[%s]", working_dir_.c_str());
   } else {
     LOG_ERROR("Failed to close IDMap[%s]", working_dir_.c_str());
@@ -116,6 +117,14 @@ Status IDMap::flush() {
 }
 
 
+Status IDMap::create_snapshot(const std::string &snapshot_dir) {
+  if (!opened_) {
+    return Status::FailedPrecondition("Cannot snapshot a closed ID map");
+  }
+  return rocksdb_context_.create_checkpoint(snapshot_dir);
+}
+
+
 Status IDMap::upsert(const std::string &key, uint64_t doc_id) {
   if (!opened_) {
     return Status::InternalError();
@@ -134,12 +143,23 @@ Status IDMap::upsert(const std::string &key, uint64_t doc_id) {
 }
 
 
-void IDMap::remove(const std::string &key) {
-  rocksdb_context_.db_->Delete(rocksdb_context_.write_opts_, key);
+Status IDMap::remove(const std::string &key) {
+  if (!opened_) {
+    return Status::FailedPrecondition("Cannot remove from a closed ID map");
+  }
+  auto status = rocksdb_context_.db_->Delete(rocksdb_context_.write_opts_, key);
+  if (!status.ok()) {
+    return Status::InternalError("Failed to delete IDMap key [", key,
+                                 "]: ", status.ToString());
+  }
+  return Status::OK();
 }
 
 
 Status IDMap::get(const std::string &key, uint64_t *doc_id) const {
+  if (!opened_) {
+    return Status::FailedPrecondition("Cannot read a closed ID map");
+  }
   auto *db = rocksdb_context_.db_.get();
   rocksdb::PinnableSlice value;
   auto status = db->Get(rocksdb_context_.read_opts_, db->DefaultColumnFamily(),
@@ -150,6 +170,10 @@ Status IDMap::get(const std::string &key, uint64_t *doc_id) const {
 
 Status IDMap::multi_get(const std::vector<std::string> &keys,
                         std::vector<uint64_t> *doc_ids) const {
+  if (!opened_) {
+    doc_ids->clear();
+    return Status::FailedPrecondition("Cannot read a closed ID map");
+  }
   if (keys.empty()) {
     doc_ids->clear();
     return Status::OK();
@@ -188,12 +212,12 @@ Status IDMap::multi_get(const std::vector<std::string> &keys,
 
 
 size_t IDMap::storage_size_in_bytes() {
-  return rocksdb_context_.sst_file_size();
+  return opened_ ? rocksdb_context_.sst_file_size() : 0;
 }
 
 
 size_t IDMap::count() {
-  return rocksdb_context_.count();
+  return opened_ ? rocksdb_context_.count() : 0;
 }
 
 
