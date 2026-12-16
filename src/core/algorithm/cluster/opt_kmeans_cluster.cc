@@ -195,44 +195,57 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
         const size_t batch_bytes = Algorithm::BatchCount * bytes;
         const size_t tail_bytes = (count - full_rows) * bytes;
         const size_t k = algorithm.k_value();
-        const size_t centroids_bytes = sat_mul(k, bytes);
-        const size_t context_bytes = sat_mul(k, dimensions * sizeof(double));
+        const size_t matrix_alloc =
+            ailego::BudgetedStringAllocationBytes(matrix_bytes);
+        const size_t batch_alloc =
+            ailego::BudgetedStringAllocationBytes(batch_bytes);
+        const size_t tail_alloc =
+            ailego::BudgetedStringAllocationBytes(tail_bytes);
+        const size_t centroids_alloc =
+            ailego::BudgetedStringAllocationBytes(sat_mul(k, bytes));
+        const size_t context_alloc =
+            Algorithm::ContextType::estimated_bytes(k, dimensions);
         const size_t page_bytes = ailego::MemoryLimitPool::page_buffer_size();
 
-        // Estimate resident minimum peak per lifetime phase rather than summing
-        // non-overlapping buffers (import staging is retired before init, and
-        // training matrices are released before publication).
-        size_t import_peak = sat_add(matrix_bytes, batch_bytes);
+        // Estimate resident minimum peak per lifetime phase using the actual
+        // allocator, context, and K-MC2 charge formulas.
+        size_t import_peak = sat_add(matrix_alloc, batch_alloc);
         if (holder) import_peak = sat_add(import_peak, page_bytes);
-        if (record_dimension_) import_peak = sat_add(import_peak, bytes);
+        if (record_dimension_) {
+          import_peak =
+              sat_add(import_peak,
+                      ailego::BudgetedAllocator<StoreType>::allocation_bytes(
+                          dimensions));
+        }
 
         size_t init_peak =
-            sat_add(sat_add(matrix_bytes, tail_bytes), centroids_bytes);
+            sat_add(sat_add(matrix_alloc, tail_alloc), centroids_alloc);
         if (!seeded) {
-          init_peak = sat_add(init_peak, batch_bytes);
-          if (markov_chain_length_ > 0) {
-            if (assumption_free_) {
-              init_peak = sat_add(init_peak, sat_mul(count, sizeof(float)));
-            }
-            if (k > 1) {
-              const size_t benches =
-                  assumption_free_
-                      ? static_cast<size_t>(markov_chain_length_)
-                      : std::min<size_t>(markov_chain_length_, count);
-              init_peak = sat_add(init_peak, sat_mul(benches, bytes));
-            }
-          }
+          turbo::Kmc2CentroidsGenerator<Algorithm, IndexThreads> generator;
+          generator.set_chain_length(markov_chain_length_);
+          generator.set_assumption_free(assumption_free_);
+          init_peak = sat_add(init_peak, generator.estimated_scratch_bytes(
+                                             count, k, bytes, batch_bytes,
+                                             algorithm.spherical()));
         }
 
         const size_t lloyd_peak = sat_add(
-            sat_add(sat_add(matrix_bytes, tail_bytes),
-                    sat_add(sat_mul(centroids_bytes, 2), context_bytes)),
-            batch_bytes);
+            sat_add(sat_add(matrix_alloc, tail_alloc),
+                    sat_add(sat_mul(centroids_alloc, 2), context_alloc)),
+            batch_alloc);
 
+        const size_t output_bytes =
+            record_dimension_ ? meta_.element_size()
+                              : IndexMeta::ElementSizeof(meta_.data_type(),
+                                                         meta_.dimension());
+        const size_t per_output_string =
+            output_bytes > std::string().capacity() ? output_bytes + 1 : 0;
+        const size_t candidate_alloc = sat_add(
+            sat_mul(k,
+                    sat_add(sizeof(IndexCluster::Centroid), per_output_string)),
+            per_output_string);
         const size_t publish_peak =
-            sat_add(sat_add(centroids_bytes, context_bytes),
-                    sat_mul(k, sat_add(sizeof(IndexCluster::Centroid),
-                                       meta_.element_size())));
+            sat_add(sat_add(centroids_alloc, context_alloc), candidate_alloc);
 
         const size_t resident_peak =
             std::max({import_peak, init_peak, lloyd_peak, publish_peak});
@@ -245,8 +258,8 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
         if (resident_peak > reclaimable_room) {
           const size_t storage_overhead =
               TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
-          const size_t paging_overhead = sat_add(storage_overhead, batch_bytes);
-          page_matrix = matrix_bytes > paging_overhead;
+          const size_t paging_overhead = sat_add(storage_overhead, batch_alloc);
+          page_matrix = matrix_alloc > paging_overhead;
         }
       }
       if (page_matrix && matrix_bytes != 0) {

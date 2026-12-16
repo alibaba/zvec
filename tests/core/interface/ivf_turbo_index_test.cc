@@ -34,6 +34,7 @@
 #endif
 #include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
+#include <turbo/algorithm/kmeans.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
@@ -1073,6 +1074,161 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
     EXPECT_EQ(c.count, builder.stats().built_count());
     test_util::RemoveTestFiles(path);
     CheckTrainedIVF(builder, path, key, row.data(), query_meta, c.count - 1);
+  }
+
+  if (!cold_child) {
+    // 1. Multi-centroid adjacent 1-byte budgets: increasing the budget across
+    // the exact resident Lloyd peak must never regress from paging to OOM.
+    {
+      constexpr uint32_t kMultiCount = 8192U, kMultiDim = 256U,
+                         kCentroids = 128;
+      ASSERT_EQ(0, pool.init(32UL << 20));
+      core::IndexMeta meta(core::IndexMeta::DT_FP32, kMultiDim);
+      meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+      auto input = std::make_shared<
+          core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(kMultiDim);
+      ailego::NumericalVector<float> vec(kMultiDim);
+      for (uint32_t i = 0; i < kMultiCount; ++i) {
+        vec[0] = static_cast<float>(i % kCentroids);
+        input->emplace(i, vec);
+      }
+      const std::string key =
+          core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
+      ailego::Params level, params;
+      level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+      level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+      level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+      params.set(key, level);
+      params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT,
+                 std::to_string(kCentroids));
+
+      const size_t row_bytes = kMultiDim * sizeof(float);
+      const size_t matrix_bytes = kMultiCount * row_bytes;
+      const size_t batch_bytes = kTrainingBatch * row_bytes;
+      const size_t cent_bytes = kCentroids * row_bytes;
+      const size_t naive_peak = matrix_bytes + 2 * cent_bytes +
+                                kCentroids * kMultiDim * sizeof(double) +
+                                batch_bytes;
+      const size_t exact_peak =
+          ailego::BudgetedStringAllocationBytes(matrix_bytes) +
+          2 * ailego::BudgetedStringAllocationBytes(cent_bytes) +
+          turbo::NumericalKmeansContext<float, kTrainingBatch,
+                                        true>::estimated_bytes(kCentroids,
+                                                               kMultiDim) +
+          ailego::BudgetedStringAllocationBytes(batch_bytes);
+      auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+      for (const size_t room :
+           {naive_peak - 1, naive_peak + 3072, exact_peak - 1, exact_peak}) {
+        SCOPED_TRACE(::testing::Message() << "multi_centroid room=" << room);
+        core::IVFBuilder builder;
+        ASSERT_EQ(0, builder.init(meta, params));
+        const size_t fixed = pool.external_used() + pool.metadata_used();
+        ASSERT_GT(pool.capacity(), fixed + room);
+        ailego::MemoryReservation filler;
+        filler.add(pool.capacity() - fixed - room);
+        ASSERT_EQ(0, builder.train(threads, input));
+      }
+    }
+
+    // 2. AF-KMC2 sampling heap + bench_probs + scores dominated init phase:
+    // resident cannot fit the full AF-KMC2 scratch, so auto-paging must run.
+    {
+      constexpr uint32_t kAfCount = 65536U, kAfDim = 32U, kAfCentroids = 4U,
+                         kAfChain = 4096U;
+      ASSERT_EQ(0, pool.init(32UL << 20));
+      core::IndexMeta meta(core::IndexMeta::DT_FP32, kAfDim);
+      meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+      auto input = std::make_shared<
+          core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(kAfDim);
+      ailego::NumericalVector<float> vec(kAfDim);
+      for (uint32_t i = 0; i < kAfCount; ++i) {
+        vec[0] = static_cast<float>(i % kAfCentroids);
+        input->emplace(i, vec);
+      }
+      const std::string key =
+          core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
+      ailego::Params level, params;
+      level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+      level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, kAfChain);
+      level.set(core::OPTKMEANS_CLUSTER_ASSUMPTION_FREE, true);
+      level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+      params.set(key, level);
+      params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT,
+                 std::to_string(kAfCentroids));
+
+      using AfAlgo =
+          turbo::NumericalKmeans<float, core::IndexThreads>::BudgetedCluster;
+      turbo::Kmc2CentroidsGenerator<AfAlgo, core::IndexThreads> gen;
+      gen.set_chain_length(kAfChain);
+      gen.set_assumption_free(true);
+      const size_t row_bytes = kAfDim * sizeof(float);
+      const size_t matrix_alloc =
+          ailego::BudgetedStringAllocationBytes(kAfCount * row_bytes);
+      const size_t cent_alloc =
+          ailego::BudgetedStringAllocationBytes(kAfCentroids * row_bytes);
+      const size_t exact_init =
+          matrix_alloc + cent_alloc +
+          gen.estimated_scratch_bytes(kAfCount, kAfCentroids, row_bytes,
+                                      kTrainingBatch * row_bytes, false);
+      const size_t room = exact_init - (64UL << 10);
+      auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+      core::IVFBuilder builder;
+      ASSERT_EQ(0, builder.init(meta, params));
+      const size_t fixed = pool.external_used() + pool.metadata_used();
+      ASSERT_GT(pool.capacity(), fixed + room);
+      ailego::MemoryReservation filler;
+      filler.add(pool.capacity() - fixed - room);
+      ASSERT_EQ(0, builder.train(threads, input));
+    }
+
+    // 3. AF-KMC2 with chain_length > count clamps candidate benches to count,
+    // so chain_length=512 uses the same resident budget as chain_length=256.
+    {
+      constexpr uint32_t kClampCentroids = 2U;
+      ASSERT_EQ(0, pool.init(32UL << 20));
+      core::IndexMeta meta(core::IndexMeta::DT_FP32, crossover_dim);
+      meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+      auto input = std::make_shared<
+          core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(crossover_dim);
+      ailego::NumericalVector<float> vec(crossover_dim);
+      for (uint32_t i = 0; i < kCrossoverCount; ++i) {
+        vec[0] = static_cast<float>(i % kClampCentroids);
+        input->emplace(i, vec);
+      }
+      using AfAlgo =
+          turbo::NumericalKmeans<float, core::IndexThreads>::BudgetedCluster;
+      turbo::Kmc2CentroidsGenerator<AfAlgo, core::IndexThreads> gen;
+      gen.set_chain_length(kCrossoverCount);
+      gen.set_assumption_free(true);
+      const size_t row_bytes = crossover_dim * sizeof(float);
+      const size_t clamp_room =
+          ailego::BudgetedStringAllocationBytes(crossover_matrix) +
+          ailego::BudgetedStringAllocationBytes(kClampCentroids * row_bytes) +
+          gen.estimated_scratch_bytes(kCrossoverCount, kClampCentroids,
+                                      row_bytes, crossover_batch, false) +
+          (64UL << 10);
+      const std::string key =
+          core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
+      auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+      for (const uint32_t chain : {kCrossoverCount, kCrossoverCount * 2U}) {
+        SCOPED_TRACE(::testing::Message() << "af_clamp chain=" << chain);
+        ailego::Params level, params;
+        level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+        level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, chain);
+        level.set(core::OPTKMEANS_CLUSTER_ASSUMPTION_FREE, true);
+        level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+        params.set(key, level);
+        params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT,
+                   std::to_string(kClampCentroids));
+        core::IVFBuilder builder;
+        ASSERT_EQ(0, builder.init(meta, params));
+        const size_t fixed = pool.external_used() + pool.metadata_used();
+        ASSERT_GT(pool.capacity(), fixed + clamp_room);
+        ailego::MemoryReservation filler;
+        filler.add(pool.capacity() - fixed - clamp_room);
+        ASSERT_EQ(0, builder.train(threads, input));
+      }
+    }
   }
 
   // Re-run in a clean child process so process-global eviction queues and page

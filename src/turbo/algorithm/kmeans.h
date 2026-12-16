@@ -68,6 +68,64 @@ class Kmc2CentroidsGenerator {
                             : init_centroids_kmc2(owner, pool);
   }
 
+  //! Estimate peak budgeted scratch allocated during centroid initialization.
+  size_t estimated_scratch_bytes(size_t count, size_t k, size_t row_bytes,
+                                 size_t batch_bytes,
+                                 bool spherical) const noexcept {
+    if constexpr (!OwnerType::kBudgeted) return 0;
+    if (count == 0 || k == 0) return 0;
+    auto sat_add = [](size_t a, size_t b) {
+      return a <= std::numeric_limits<size_t>::max() - b
+                 ? a + b
+                 : std::numeric_limits<size_t>::max();
+    };
+    auto sat_mul = [](size_t a, size_t b) {
+      return b == 0 || a <= std::numeric_limits<size_t>::max() / b
+                 ? a * b
+                 : std::numeric_limits<size_t>::max();
+    };
+    const size_t batch_alloc =
+        ailego::BudgetedStringAllocationBytes(batch_bytes);
+    if (chain_length_ == 0) return batch_alloc;
+
+    const size_t benches_count = std::min<size_t>(chain_length_, count);
+    const size_t benches_alloc = ailego::BudgetedStringAllocationBytes(
+        sat_mul(benches_count, row_bytes));
+    const size_t scores_alloc =
+        ailego::BudgetedAllocator<float>::allocation_bytes(benches_count);
+    const size_t norms_alloc =
+        (NeedsSphericalWeight && spherical && k > 1)
+            ? ailego::BudgetedAllocator<float>::allocation_bytes(k - 1)
+            : 0;
+
+    if (!assumption_free_) {
+      if (k <= 1) return batch_alloc;
+      return sat_add(sat_add(benches_alloc, batch_alloc),
+                     sat_add(scores_alloc, norms_alloc));
+    }
+
+    const size_t probs_alloc =
+        ailego::BudgetedAllocator<float>::allocation_bytes(count);
+    // Phase 1: process_batches over the full matrix while probs is live.
+    const size_t score_phase = sat_add(
+        probs_alloc, (NeedsSphericalWeight && spherical) ? batch_alloc : 0);
+    if (k <= 1) return score_phase;
+
+    // Phase 2: RandomSelectBenches (sampling heap + batch + benches +
+    // bench_probs) while probs, scores, and centroid_norms are live.
+    using Item = std::pair<size_t, double>;
+    const size_t heap_alloc = ailego::BudgetedAllocator<Item>::allocation_bytes(
+        std::max<size_t>(benches_count, 1u));
+    const size_t bench_probs_alloc =
+        ailego::BudgetedAllocator<float>::allocation_bytes(benches_count);
+    const size_t sample_phase = sat_add(
+        sat_add(probs_alloc, heap_alloc),
+        sat_add(
+            sat_add(benches_alloc, batch_alloc),
+            sat_add(bench_probs_alloc, sat_add(scores_alloc, norms_alloc))));
+    return std::max(score_phase, sample_phase);
+  }
+
   //! Retrieve the markov chain length
   size_t chain_length() const {
     return chain_length_;
@@ -364,6 +422,25 @@ class Kmc2CentroidsGenerator {
   bool assumption_free_{false};
 };
 
+template <typename Cluster, bool Budgeted>
+inline size_t EstimatedKmeansContextBytes(size_t k_value, size_t dim) noexcept {
+  if constexpr (!Budgeted) return 0;
+  if (k_value == 0) return 0;
+  const size_t cluster_array =
+      ailego::BudgetedAllocator<Cluster>::allocation_bytes(k_value);
+  const size_t per_accum =
+      ailego::BudgetedAllocator<double>::allocation_bytes(dim);
+  if (cluster_array == std::numeric_limits<size_t>::max() ||
+      (per_accum != 0 &&
+       k_value > std::numeric_limits<size_t>::max() / per_accum)) {
+    return std::numeric_limits<size_t>::max();
+  }
+  const size_t accum_total = k_value * per_accum;
+  return cluster_array <= std::numeric_limits<size_t>::max() - accum_total
+             ? cluster_array + accum_total
+             : std::numeric_limits<size_t>::max();
+}
+
 /*! Numerical K-Means Context
  */
 template <typename T, size_t BATCH_COUNT = 32u, bool Budgeted = false>
@@ -490,6 +567,10 @@ class NumericalKmeansContext {
     clusters_.clear();
     clusters_.reserve(k_value);
     for (size_t i = 0; i < k_value; ++i) clusters_.emplace_back(dim);
+  }
+
+  static size_t estimated_bytes(size_t k_value, size_t dim) noexcept {
+    return EstimatedKmeansContextBytes<Cluster, Budgeted>(k_value, dim);
   }
 
   //! Retrieve context of clusters
@@ -681,6 +762,10 @@ class NibbleKmeansContext {
     for (size_t i = 0; i < k_value; ++i) clusters_.emplace_back(dim);
   }
 
+  static size_t estimated_bytes(size_t k_value, size_t dim) noexcept {
+    return EstimatedKmeansContextBytes<Cluster, Budgeted>(k_value, dim);
+  }
+
   //! Retrieve context of clusters
   const ailego::LloydVector<Cluster, Budgeted> &clusters() const {
     return clusters_;
@@ -854,6 +939,10 @@ class NumericalInnerProductKmeansContext {
     clusters_.clear();
     clusters_.reserve(k_value);
     for (size_t i = 0; i < k_value; ++i) clusters_.emplace_back(dim);
+  }
+
+  static size_t estimated_bytes(size_t k_value, size_t dim) noexcept {
+    return EstimatedKmeansContextBytes<Cluster, Budgeted>(k_value, dim);
   }
 
   //! Retrieve context of clusters
@@ -1062,6 +1151,10 @@ class NibbleInnerProductKmeansContext {
     clusters_.clear();
     clusters_.reserve(k_value);
     for (size_t i = 0; i < k_value; ++i) clusters_.emplace_back(dim);
+  }
+
+  static size_t estimated_bytes(size_t k_value, size_t dim) noexcept {
+    return EstimatedKmeansContextBytes<Cluster, Budgeted>(k_value, dim);
   }
 
   //! Retrieve context of clusters
