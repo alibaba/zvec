@@ -14,6 +14,7 @@
 #pragma once
 
 #include <zvec/core/framework/index_factory.h>
+#include "framework/cosine_layout.h"
 #include "turbo/quantizer/quantizer.h"
 
 namespace zvec::core {
@@ -33,18 +34,9 @@ inline turbo::Quantizer::Pointer CreateDistanceQuantizer(
   if (!half && meta.data_type() != IndexMeta::DT_FP32) {
     return nullptr;
   }
-  const size_t unit = half ? sizeof(ailego::Float16) : sizeof(float);
   size_t dim = meta.dimension();
   if (metric == "Cosine") {
-    // Legacy cosine includes the stored float norm in dimension(), whereas
-    // Turbo describes the norm separately as extra metadata.
-    if (meta.extra_meta_size() == 0) {
-      const size_t tail = sizeof(float) / unit;
-      if (dim <= tail) return nullptr;
-      dim -= tail;
-    } else if (meta.extra_meta_size() != sizeof(float)) {
-      return nullptr;
-    }
+    dim = CosineCoordinateCount(meta);
   } else if (meta.extra_meta_size() != 0) {
     return nullptr;
   }

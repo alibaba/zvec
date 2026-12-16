@@ -13,14 +13,17 @@
 // limitations under the License.
 
 #include "rabitq_converter.h"
+#include <cmath>
 #include <cstring>
 #include <memory>
+#include <vector>
 #include <rabitqlib/core/rotator.hpp>
 #include <zvec/ailego/container/params.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/core/interface/constants.h>
 #include "ailego/pattern/defer.h"
+#include "algorithm/cluster/cluster_params.h"
 #include "algorithm/hnsw_rabitq/rabitq_reformer.h"
 #include "utility/ordinal_access_holder.h"
 #include "zvec/core/framework/index_cluster.h"
@@ -169,6 +172,26 @@ int RabitqConverter::train(IndexHolder::Pointer holder,
     return IndexError_InvalidLength;
   }
 
+  // Normalize sampled Cosine inputs so raw vectors of unequal lengths have
+  // equal weight during spherical K-means clustering.
+  if (meta_.metric_name() == "Cosine") {
+    std::vector<float> normalized(dimension_);
+    for (size_t i = 0; i < sampler->count(); ++i) {
+      std::memcpy(normalized.data(), sampler->at(i),
+                  dimension_ * sizeof(float));
+      double squared_norm = 0.0;
+      for (float value : normalized) {
+        squared_norm += static_cast<double>(value) * value;
+      }
+      if (squared_norm > 0.0 && std::isfinite(squared_norm)) {
+        const double scale = 1.0 / std::sqrt(squared_norm);
+        for (float &value : normalized) {
+          value = static_cast<float>(value * scale);
+        }
+        sampler->replace(i, normalized.data());
+      }
+    }
+  }
 
   // Create KmeansCluster for training centroids
   auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
@@ -177,12 +200,21 @@ int RabitqConverter::train(IndexHolder::Pointer holder,
     return IndexError_NoExist;
   }
 
+  // RabitqConverter holds d-dim vectors without a trailing norm. InnerProduct
+  // selects spherical K-means in OptKmeansCluster for Cosine as well.
+  IndexMeta cluster_meta = meta_;
+  if (cluster_meta.metric_name() == "Cosine") {
+    cluster_meta.set_metric("InnerProduct", 0, ailego::Params());
+  }
+
   // Initialize cluster
   LOG_INFO(
       "Initializing KmeansCluster with meta: dim=%u, data_type=%d, metric=%s",
-      meta_.dimension(), (int)meta_.data_type(), meta_.metric_name().c_str());
+      cluster_meta.dimension(), (int)cluster_meta.data_type(),
+      cluster_meta.metric_name().c_str());
   ailego::Params cluster_params;
-  int ret = cluster->init(meta_, cluster_params);
+  cluster_params.set(OPTKMEANS_CLUSTER_PURGE_EMPTY, true);
+  int ret = cluster->init(cluster_meta, cluster_params);
   if (ret != 0) {
     LOG_ERROR("Failed to initialize KmeansCluster: %d", ret);
     return ret;
@@ -206,6 +238,10 @@ int RabitqConverter::train(IndexHolder::Pointer holder,
     return ret;
   }
 
+  if (cents.empty()) {
+    LOG_ERROR("Clustering produced no centroids");
+    return IndexError_Runtime;
+  }
   if (cents.size() != num_clusters_) {
     LOG_WARN("Expected %zu clusters, got %zu", num_clusters_, cents.size());
     num_clusters_ = cents.size();

@@ -19,6 +19,7 @@
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include "framework/cosine_layout.h"
 #include "metric/metric_params.h"
 #include "quantizer/record_quantizer.h"
 #include "utility/ordinal_access_holder.h"
@@ -83,7 +84,8 @@ class OptKmeansAlgorithm : public IndexCluster {
   int check_dimension() const;
 
   size_t cluster_dimension() const {
-    return record_dimension_ ? record_dimension_ : meta_.dimension();
+    if (record_dimension_) return record_dimension_;
+    return cosine_dimension_ ? cosine_dimension_ : meta_.dimension();
   }
 
   template <typename T>
@@ -128,6 +130,17 @@ class OptKmeansAlgorithm : public IndexCluster {
         }
         return;
       }
+    }
+    if (cosine_dimension_) {
+      // Spherical K-means already normalized the coordinates. The trailing
+      // float can be unaligned for odd FP16 dimensions.
+      auto &record = *centroid.mutable_buffer();
+      record.resize(meta_.element_size());
+      const size_t bytes = cosine_dimension_ * sizeof(T);
+      constexpr float unit = 1.0f;
+      std::memcpy(record.data(), data, bytes);
+      std::memcpy(record.data() + bytes, &unit, sizeof(unit));
+      return;
     }
     centroid.set_feature(data, meta_.dimension() * sizeof(T));
   }
@@ -243,6 +256,7 @@ class OptKmeansAlgorithm : public IndexCluster {
   uint32_t markov_chain_length_{32};
   IndexMeta meta_{};
   size_t record_dimension_{0u};
+  size_t cosine_dimension_{0u};
   bool record_euclidean_{false};
   bool record_cosine_{false};
   IndexFeatures::Pointer features_{};
@@ -494,7 +508,11 @@ int OptKmeansAlgorithm::init(const IndexMeta &meta,
                              const ailego::Params &params) {
   meta_ = meta;
   record_dimension_ = 0;
-  if (meta.metric_name() == "QuantizedInteger") {
+  cosine_dimension_ = 0;
+  if (IsFloatingPointCosine(meta)) {
+    cosine_dimension_ = CosineCoordinateCount(meta);
+    if (!cosine_dimension_) return IndexError_InvalidArgument;
+  } else if (meta.metric_name() == "QuantizedInteger") {
     const bool int8 = meta.data_type() == IndexMeta::DT_INT8;
     if (!int8 && meta.data_type() != IndexMeta::DT_INT4) {
       return IndexError_Unsupported;
@@ -1032,16 +1050,41 @@ int NumericalInnerProductKmeansAlgorithm<T, Context>::cluster_impl(
     algorithm.init_centroids(*threads, g);
   }
 
+  // Lloyd creates assignment counts only on the first iteration. Keep all
+  // Cosine seeds when the caller requests initialization only.
+  if (cosine_dimension_ && max_iterations_ == 0) {
+    cents.clear();
+    cents.resize(centroid_count);
+    for (size_t i = 0; i < centroid_count; ++i) {
+      set_centroid_feature(algorithm.centroids()[i], cents[i]);
+    }
+    return 0;
+  }
+
   double cost = 0.0;
 
   for (uint32_t i = 0; i < max_iterations_; ++i) {
     double old_cost, new_epsilon;
     old_cost = cost;
 
-    bool result = algorithm.cluster_once(*threads, &cost);
-    if (result != true) {
+    const bool result = cosine_dimension_
+                            ? algorithm.assign(*threads)
+                            : algorithm.cluster_once(*threads, &cost);
+    if (!result) {
       LOG_ERROR("(%u) Failed to cluster.", i + 1);
       return -1;
+    }
+    if (cosine_dimension_) {
+      // Rounding the mean to FP16 before normalization can erase its direction.
+      // Empty or cancelling clusters retain their previous unit direction.
+      auto &centroids = *algorithm.mutable_centroids();
+      cost = 0.0;
+      for (size_t j = 0; j < centroid_count; ++j) {
+        const auto &item = algorithm.context()[j];
+        WriteCosineCoordinates<T>(item.sums(),
+                                  reinterpret_cast<char *>(centroids[j]));
+        cost += item.cost();
+      }
     }
 
     new_epsilon = std::abs(cost - old_cost);
@@ -1300,7 +1343,7 @@ int OptKmeansCluster::init(const IndexMeta &meta,
                              QUANTIZED_INTEGER_METRIC_ORIGIN_METRIC_NAME)
                        : meta.metric_name();
   const bool inner_product =
-      metric_name == "InnerProduct" ||
+      metric_name == "InnerProduct" || IsFloatingPointCosine(meta) ||
       (record_quantized &&
        (metric_name == "Cosine" || metric_name == "NormalizedCosine"));
   if ((inner_product || metric_name == "SquaredEuclidean" ||

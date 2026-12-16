@@ -21,6 +21,7 @@
 #include "zvec/ailego/utility/file_helper.h"
 #include "zvec/core/framework/index_holder.h"
 #include "zvec/core/framework/index_streamer.h"
+#include "hnsw_rabitq_query_entity.h"
 #include "hnsw_rabitq_streamer.h"
 #include "rabitq_converter.h"
 #include "rabitq_reformer.h"
@@ -683,6 +684,67 @@ TEST_F(HnswRabitqStreamerTest, TestExBitsMismatch) {
 
   // open() should detect ex_bits mismatch and return IndexError_Mismatch
   ASSERT_EQ(IndexError_Mismatch, streamer->open(storage));
+}
+
+TEST_F(HnswRabitqStreamerTest, CosineTrainingNormalizesCentroids) {
+  constexpr size_t kCosineDim = 64;
+  IndexMeta meta(IndexMeta::DT_FP32, kCosineDim);
+  meta.set_metric("Cosine", 0, ailego::Params());
+  // Use unequal vector lengths so input normalization and centroid
+  // normalization are both verified.
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kCosineDim);
+  for (size_t i = 0; i < 20; ++i) {
+    NumericalVector<float> vec(kCosineDim, 0.0f);
+    vec[i % 2] = (i % 2 == 0) ? 10.0f : 1.0f;
+    ASSERT_TRUE(holder->emplace(i, vec));
+  }
+  ailego::Params params;
+  params.set(PARAM_RABITQ_NUM_CLUSTERS, 1U);
+  RabitqConverter converter;
+  ASSERT_EQ(0, converter.init(meta, params));
+  ASSERT_EQ(0, converter.train(holder));
+  std::shared_ptr<IndexReformer> index_reformer;
+  ASSERT_EQ(0, converter.to_reformer(&index_reformer));
+  auto reformer = std::dynamic_pointer_cast<RabitqReformer>(index_reformer);
+  ASSERT_NE(nullptr, reformer);
+
+  NumericalVector<float> query(kCosineDim, 0.0f);
+  query[0] = 1.0f;
+  HnswRabitqQueryEntity entity;
+  ASSERT_EQ(0, reformer->transform_to_entity(query.data(), &entity));
+  ASSERT_EQ(2U, entity.q_to_centroids.size());
+  // Unit centroid (sqrt(0.5), sqrt(0.5), 0, ...) gives dot = sqrt(0.5),
+  // whereas an unnormalized L2 mean gives 0.5 and unnormalized inputs skew it.
+  EXPECT_NEAR(std::sqrt(0.5f), entity.q_to_centroids[0], 1e-4f);
+
+  // Duplicate inputs must purge empty clusters instead of writing NaN.
+  auto dup_holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kCosineDim);
+  for (size_t i = 0; i < 20; ++i) {
+    NumericalVector<float> vec(kCosineDim, 0.0f);
+    vec[0] = 1.0f;
+    ASSERT_TRUE(dup_holder->emplace(i, vec));
+  }
+  ailego::Params dup_params;
+  dup_params.set(PARAM_RABITQ_NUM_CLUSTERS, 2U);
+  RabitqConverter dup_converter;
+  ASSERT_EQ(0, dup_converter.init(meta, dup_params));
+  ASSERT_EQ(0, dup_converter.train(dup_holder));
+  std::shared_ptr<IndexReformer> dup_index_reformer;
+  ASSERT_EQ(0, dup_converter.to_reformer(&dup_index_reformer));
+  auto dup_reformer =
+      std::dynamic_pointer_cast<RabitqReformer>(dup_index_reformer);
+  ASSERT_NE(nullptr, dup_reformer);
+
+  HnswRabitqQueryEntity dup_entity;
+  ASSERT_EQ(0, dup_reformer->transform_to_entity(query.data(), &dup_entity));
+  ASSERT_EQ(2U, dup_entity.q_to_centroids.size());
+  for (float val : dup_entity.q_to_centroids) {
+    EXPECT_TRUE(std::isfinite(val));
+  }
+  EXPECT_NEAR(1.0f, dup_entity.q_to_centroids[0], 1e-4f);
+  EXPECT_NEAR(0.0f, dup_entity.q_to_centroids[1], 1e-4f);
 }
 
 }  // namespace core
