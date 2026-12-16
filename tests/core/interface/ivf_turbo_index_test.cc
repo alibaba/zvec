@@ -1156,20 +1156,26 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
       params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT,
                  std::to_string(kAfCentroids));
 
-      using AfAlgo =
-          turbo::NumericalKmeans<float, core::IndexThreads>::BudgetedCluster;
-      turbo::Kmc2CentroidsGenerator<AfAlgo, core::IndexThreads> gen;
-      gen.set_chain_length(kAfChain);
-      gen.set_assumption_free(true);
       const size_t row_bytes = kAfDim * sizeof(float);
       const size_t matrix_alloc =
           ailego::BudgetedStringAllocationBytes(kAfCount * row_bytes);
       const size_t cent_alloc =
           ailego::BudgetedStringAllocationBytes(kAfCentroids * row_bytes);
-      const size_t exact_init =
-          matrix_alloc + cent_alloc +
-          gen.estimated_scratch_bytes(kAfCount, kAfCentroids, row_bytes,
-                                      kTrainingBatch * row_bytes, false);
+      const size_t probs_alloc =
+          ailego::BudgetedAllocator<float>::allocation_bytes(kAfCount);
+      using SampleItem = std::pair<size_t, double>;
+      const size_t heap_alloc =
+          ailego::BudgetedAllocator<SampleItem>::allocation_bytes(kAfChain);
+      const size_t benches_alloc =
+          ailego::BudgetedStringAllocationBytes(kAfChain * row_bytes);
+      const size_t batch_alloc =
+          ailego::BudgetedStringAllocationBytes(kTrainingBatch * row_bytes);
+      const size_t scores_alloc =
+          ailego::BudgetedAllocator<float>::allocation_bytes(kAfChain);
+      // k == 4 >= 3: later candidate iterations overlap scores with sampling.
+      const size_t exact_init = matrix_alloc + cent_alloc + probs_alloc +
+                                heap_alloc + benches_alloc + batch_alloc +
+                                2 * scores_alloc;
       const size_t room = exact_init - (64UL << 10);
       auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
       core::IVFBuilder builder;
@@ -1181,10 +1187,12 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
       ASSERT_EQ(0, builder.train(threads, input));
     }
 
-    // 3. AF-KMC2 with chain_length > count clamps candidate benches to count,
-    // so chain_length=512 uses the same resident budget as chain_length=256.
+    // 3. Two-centroid K-MC2 and AF-KMC2: the single candidate iteration frees
+    // batch (and AF-KMC2's sampling heap) before allocating scores, and
+    // chain_length > count clamps benches to count. Budgets between the true
+    // resident peak and the over-counted (+scores) peak must stay resident.
     {
-      constexpr uint32_t kClampCentroids = 2U;
+      constexpr uint32_t kTwoCentroids = 2U;
       ASSERT_EQ(0, pool.init(32UL << 20));
       core::IndexMeta meta(core::IndexMeta::DT_FP32, crossover_dim);
       meta.set_metric("SquaredEuclidean", 0, ailego::Params());
@@ -1192,40 +1200,67 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
           core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(crossover_dim);
       ailego::NumericalVector<float> vec(crossover_dim);
       for (uint32_t i = 0; i < kCrossoverCount; ++i) {
-        vec[0] = static_cast<float>(i % kClampCentroids);
+        vec[0] = static_cast<float>(i % kTwoCentroids);
         input->emplace(i, vec);
       }
-      using AfAlgo =
-          turbo::NumericalKmeans<float, core::IndexThreads>::BudgetedCluster;
-      turbo::Kmc2CentroidsGenerator<AfAlgo, core::IndexThreads> gen;
-      gen.set_chain_length(kCrossoverCount);
-      gen.set_assumption_free(true);
       const size_t row_bytes = crossover_dim * sizeof(float);
-      const size_t clamp_room =
-          ailego::BudgetedStringAllocationBytes(crossover_matrix) +
-          ailego::BudgetedStringAllocationBytes(kClampCentroids * row_bytes) +
-          gen.estimated_scratch_bytes(kCrossoverCount, kClampCentroids,
-                                      row_bytes, crossover_batch, false) +
-          (64UL << 10);
+      const size_t matrix_alloc =
+          ailego::BudgetedStringAllocationBytes(crossover_matrix);
+      const size_t cent_alloc =
+          ailego::BudgetedStringAllocationBytes(kTwoCentroids * row_bytes);
+      const size_t benches_alloc =
+          ailego::BudgetedStringAllocationBytes(kCrossoverCount * row_bytes);
+      const size_t batch_alloc =
+          ailego::BudgetedStringAllocationBytes(crossover_batch);
+      const size_t scores_alloc =
+          ailego::BudgetedAllocator<float>::allocation_bytes(kCrossoverCount);
+      const size_t probs_alloc =
+          ailego::BudgetedAllocator<float>::allocation_bytes(kCrossoverCount);
+      const size_t bench_probs_alloc =
+          ailego::BudgetedAllocator<float>::allocation_bytes(kCrossoverCount);
+      using SampleItem = std::pair<size_t, double>;
+      const size_t heap_alloc =
+          ailego::BudgetedAllocator<SampleItem>::allocation_bytes(
+              kCrossoverCount);
+      const size_t kmc2_exact =
+          matrix_alloc + cent_alloc + benches_alloc + batch_alloc;
+      const size_t afkmc2_exact = matrix_alloc + cent_alloc + probs_alloc +
+                                  benches_alloc + bench_probs_alloc +
+                                  heap_alloc + batch_alloc;
+
       const std::string key =
           core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
       auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
-      for (const uint32_t chain : {kCrossoverCount, kCrossoverCount * 2U}) {
-        SCOPED_TRACE(::testing::Message() << "af_clamp chain=" << chain);
+      struct TwoCentroidCase {
+        uint32_t chain;
+        bool assumption_free;
+        size_t room;
+      };
+      const std::vector<TwoCentroidCase> two_cases = {
+          {kCrossoverCount, false, kmc2_exact},
+          {kCrossoverCount, false, kmc2_exact + scores_alloc / 2},
+          {kCrossoverCount, true, afkmc2_exact},
+          {kCrossoverCount, true, afkmc2_exact + scores_alloc / 2},
+          {kCrossoverCount * 2U, true, afkmc2_exact + scores_alloc / 2},
+      };
+      for (const auto &tc : two_cases) {
+        SCOPED_TRACE(::testing::Message()
+                     << "two_centroid chain=" << tc.chain
+                     << " af=" << tc.assumption_free << " room=" << tc.room);
         ailego::Params level, params;
         level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
-        level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, chain);
-        level.set(core::OPTKMEANS_CLUSTER_ASSUMPTION_FREE, true);
+        level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, tc.chain);
+        level.set(core::OPTKMEANS_CLUSTER_ASSUMPTION_FREE, tc.assumption_free);
         level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
         params.set(key, level);
         params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT,
-                   std::to_string(kClampCentroids));
+                   std::to_string(kTwoCentroids));
         core::IVFBuilder builder;
         ASSERT_EQ(0, builder.init(meta, params));
         const size_t fixed = pool.external_used() + pool.metadata_used();
-        ASSERT_GT(pool.capacity(), fixed + clamp_room);
+        ASSERT_GT(pool.capacity(), fixed + tc.room);
         ailego::MemoryReservation filler;
-        filler.add(pool.capacity() - fixed - clamp_room);
+        filler.add(pool.capacity() - fixed - tc.room);
         ASSERT_EQ(0, builder.train(threads, input));
       }
     }

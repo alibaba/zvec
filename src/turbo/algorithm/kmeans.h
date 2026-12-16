@@ -98,10 +98,15 @@ class Kmc2CentroidsGenerator {
             ? ailego::BudgetedAllocator<float>::allocation_bytes(k - 1)
             : 0;
 
+    const size_t scoring_scratch = sat_add(scores_alloc, norms_alloc);
     if (!assumption_free_) {
       if (k <= 1) return batch_alloc;
-      return sat_add(sat_add(benches_alloc, batch_alloc),
-                     sat_add(scores_alloc, norms_alloc));
+      // For k == 2, the single candidate loop frees `batch` when
+      // RandomSelectBenches returns before allocating `scores` / `norms`.
+      if (k == 2) {
+        return sat_add(benches_alloc, std::max(batch_alloc, scoring_scratch));
+      }
+      return sat_add(sat_add(benches_alloc, batch_alloc), scoring_scratch);
     }
 
     const size_t probs_alloc =
@@ -112,17 +117,22 @@ class Kmc2CentroidsGenerator {
     if (k <= 1) return score_phase;
 
     // Phase 2: RandomSelectBenches (sampling heap + batch + benches +
-    // bench_probs) while probs, scores, and centroid_norms are live.
+    // bench_probs) while probs is live. For k == 2, the single iteration
+    // releases the sampling heap and batch before allocating scores / norms;
+    // for k >= 3, scores and norms from earlier iterations remain allocated.
     using Item = std::pair<size_t, double>;
     const size_t heap_alloc = ailego::BudgetedAllocator<Item>::allocation_bytes(
         std::max<size_t>(benches_count, 1u));
     const size_t bench_probs_alloc =
         ailego::BudgetedAllocator<float>::allocation_bytes(benches_count);
-    const size_t sample_phase = sat_add(
-        sat_add(probs_alloc, heap_alloc),
-        sat_add(
-            sat_add(benches_alloc, batch_alloc),
-            sat_add(bench_probs_alloc, sat_add(scores_alloc, norms_alloc))));
+    const size_t persistent_phase2 =
+        sat_add(probs_alloc, sat_add(benches_alloc, bench_probs_alloc));
+    const size_t sample_scratch = sat_add(heap_alloc, batch_alloc);
+    const size_t sample_phase =
+        k == 2 ? sat_add(persistent_phase2,
+                         std::max(sample_scratch, scoring_scratch))
+               : sat_add(persistent_phase2,
+                         sat_add(sample_scratch, scoring_scratch));
     return std::max(score_phase, sample_phase);
   }
 
