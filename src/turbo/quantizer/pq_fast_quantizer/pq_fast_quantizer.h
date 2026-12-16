@@ -21,8 +21,8 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_meta.h>
 // Rooted at src/ so this header stays includable from core (ivf_entity).
+#include <turbo/quantizer/common/pq_model.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
-#include <turbo/quantizer/common/pq_quantizer/pq_opq.h>
 #include <turbo/quantizer/common/pq_quantizer/precompute_table_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 
@@ -198,7 +198,7 @@ class PqFastQuantizer : public Quantizer,
   template <typename T>
   void compute_and_subtract_center(T *data, size_t num);
 
-  //! Subtract the pre-computed centroid_ from a single vector.
+  //! Subtract the pre-computed global mean from a single vector.
   template <typename T>
   void subtract_center(T *vec) const;
 
@@ -232,7 +232,7 @@ class PqFastQuantizer : public Quantizer,
   //! build_centroid_distance_table().  Built in train() and deserialize().
   void compute_sub_centroid_norms();
 
-  //! Build centroid_ptrs_cache_ from current centroids_.
+  //! Build a pointer cache for this codebook.
   void build_centroid_ptrs_cache();
 
   //! Re-dispatch kernels and batch distance functions (init/deserialize).
@@ -286,15 +286,7 @@ class PqFastQuantizer : public Quantizer,
   uint32_t num_chunk_{0};
   uint32_t sub_dim_{0};
 
-  //! Centroids stored as raw bytes in the original data type:
-  //! [num_chunk * kNumCentroids * sub_dim * sizeof(T)]
-  std::vector<uint8_t> centroids_;
-
-  //! Global centroid (per-dimension mean) for zero-mean centering.
-  std::vector<float> centroid_;
-
-  //! Pre-built centroid pointer arrays for each sub-quantizer.
-  std::vector<std::vector<const void *>> centroid_ptrs_cache_;
+  PqModel model_;
 
   //! ISA-dispatched FastScan scan32 kernel.
   CodebookFastScanFunc scan_fn_{nullptr};
@@ -311,12 +303,6 @@ class PqFastQuantizer : public Quantizer,
   //! search metric; the kernel returns -<a, b> per element.
   BatchDistanceFunc ip_batch_fn_{};
 
-  //! Squared norms of the sub-centroids: [num_chunk * kNumCentroids].
-  //! Used by build_centroid_distance_table().
-  std::vector<float> sub_centroid_norms_;
-
-  //! Shared OPQ training, rotation and persistence.
-  PqOpq opq_;
 };
 
 }  // namespace turbo
