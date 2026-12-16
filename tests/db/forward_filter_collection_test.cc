@@ -518,6 +518,23 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
     for (const auto &s : *result) ASSERT_TRUE(s.ok()) << s.message();
   }
 
+  void create_repeated_strings(int batches) {
+    CollectionSchema schema("repeated_strings");
+    schema.add_field(
+        std::make_shared<FieldSchema>("label", DataType::STRING, false));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+    const std::string value(4096, 'x');
+    for (int b = 0; b < batches; ++b) {
+      std::vector<Doc> docs(512);
+      for (int i = 0; i < 512; ++i) {
+        docs[i].set_pk("pk_" + std::to_string(i + 512 * b));
+        docs[i].set<std::string>("label", value);
+      }
+      ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    }
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+
   void create_one_row() {
     CollectionSchema schema("one_row");
     schema.add_field(
@@ -641,20 +658,8 @@ TEST_P(ParquetReadBudgetTest, IteratorPreservesMemoryError) {
 }
 
 TEST_P(ParquetReadBudgetTest, DictionaryEncodedSparseReads) {
-  CollectionSchema schema("repeated_strings");
-  schema.add_field(
-      std::make_shared<FieldSchema>("label", DataType::STRING, false));
-  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  ASSERT_NO_FATAL_FAILURE(create_repeated_strings(4));
   const std::string value(4096, 'x');
-  for (int b = 0; b < 4; ++b) {
-    std::vector<Doc> docs(512);
-    for (int i = 0; i < 512; ++i) {
-      docs[i].set_pk("pk_" + std::to_string(i + 512 * b));
-      docs[i].set<std::string>("label", value);
-    }
-    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
-  }
-  ASSERT_TRUE(collection_->flush().ok());
   Pressure pressure(5u << 20);
   ASSERT_TRUE(pressure.active());
   for (const auto &ids :
@@ -666,6 +671,34 @@ TEST_P(ParquetReadBudgetTest, DictionaryEncodedSparseReads) {
       ASSERT_NE(result->at(key), nullptr);
       EXPECT_EQ(result->at(key)->get<std::string>("label"), value);
     }
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, ScanStreamsWhenFullColumnCannotFit) {
+  ASSERT_NO_FATAL_FAILURE(create_repeated_strings(16));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  const std::string value(4096, 'x');
+  // 56 MiB fits the cached 32 MiB column but not a second copy. At 5 MiB
+  // even the first full decode fails despite the small dictionary page.
+  for (size_t headroom : {56u << 20, 5u << 20}) {
+    SCOPED_TRACE(headroom);
+    Pressure pressure(headroom);
+    ASSERT_TRUE(pressure.active());
+    auto row = collection_->fetch({"pk_0"}, std::nullopt, false);
+    ASSERT_TRUE(row.has_value()) << row.error().message();
+    ASSERT_EQ(row->at("pk_0")->get<std::string>("label"), value);
+    auto reader = collection_->create_iterator();
+    ASSERT_TRUE(reader.has_value()) << reader.error().message();
+    for (int i = 0; i < 8192; ++i) {
+      auto next = (*reader)->next();
+      ASSERT_TRUE(next.has_value()) << next.error().message();
+      ASSERT_NE(*next, nullptr);
+      ASSERT_EQ((*next)->pk(), "pk_" + std::to_string(i));
+      ASSERT_EQ((*next)->get<std::string>("label"), value);
+    }
+    auto end = (*reader)->next();
+    ASSERT_TRUE(end.has_value()) << end.error().message();
+    EXPECT_EQ(*end, nullptr);
   }
 }
 

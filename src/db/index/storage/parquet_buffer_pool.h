@@ -306,6 +306,7 @@ class ParquetBufferPool {
 
  private:
   friend class ParquetBufferContextHandle;
+  friend class ParquetRecordBatchReader;
   friend struct ailego::ExternalCacheTestPeer;
 
   // The Arrow allocations own their budget until the last buffer is freed.

@@ -108,9 +108,14 @@ class ParquetRecordBatchReader : public arrow::RecordBatchReader {
 
  private:
   void project_columns();
+  arrow::Result<std::shared_ptr<arrow::RecordBatch>> next_stream_batch();
 
   std::unique_ptr<arrow::TableBatchReader> active_reader_;
   std::unique_ptr<parquet::arrow::FileReader> reader_;
+  // Arrow's batch reader borrows reader_. Zero batch size selects the cache.
+  std::unique_ptr<arrow::RecordBatchReader> stream_;
+  int64_t stream_batch_size_ = 0;
+  int64_t emitted_ = 0;
   std::shared_ptr<arrow::Schema> schema_;
   std::shared_ptr<arrow::Schema> projected_schema_;
   std::vector<std::string> columns_;

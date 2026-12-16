@@ -121,6 +121,53 @@ void ParquetRecordBatchReader::project_columns() {
 
 ParquetRecordBatchReader::~ParquetRecordBatchReader() = default;
 
+arrow::Result<std::shared_ptr<arrow::RecordBatch>>
+ParquetRecordBatchReader::next_stream_batch() try {
+  ParquetBufferPool::LoadSlot slot(ParquetBufferPool::get_instance());
+  int64_t skip = 0;
+  if (!stream_) {
+    if (!reader_) {
+      ARROW_ASSIGN_OR_RAISE(reader_, file_context_->buffer_id.open_reader());
+    }
+    reader_->set_batch_size(stream_batch_size_);
+    const int group = current_row_group_;
+    ARROW_ASSIGN_OR_RAISE(stream_,
+                          reader_->GetRecordBatchReader({group}, col_indices_));
+    // A failed Arrow stream cannot resume. Replay only on retry, skipping
+    // rows already returned even if the new batch boundaries differ.
+    skip = emitted_;
+  }
+  for (;;) {
+    ARROW_ASSIGN_OR_RAISE(auto batch, stream_->Next());
+    if (!batch || !batch->num_rows())
+      return arrow::Status::Invalid("Incomplete Parquet row group");
+    if (skip >= batch->num_rows()) {
+      skip -= batch->num_rows();
+      continue;
+    }
+    if (skip) batch = batch->Slice(skip);
+    if (batch->num_rows() > row_group_row_nums_[current_row_group_] - emitted_)
+      return arrow::Status::Invalid("Unexpected Parquet row group length");
+
+    // Arrow deduplicates physical columns. Restore the requested projection
+    // without copying any values.
+    arrow::ArrayVector columns;
+    for (const auto &field : projected_schema_->fields()) {
+      auto column = batch->GetColumnByName(field->name());
+      if (!column) return arrow::Status::Invalid("Missing Parquet column");
+      columns.push_back(std::move(column));
+    }
+    return arrow::RecordBatch::Make(projected_schema_, batch->num_rows(),
+                                    std::move(columns));
+  }
+} catch (const parquet::ParquetStatusException &error) {
+  return error.status();
+} catch (const parquet::ParquetException &error) {
+  return arrow::Status::Invalid(error.what());
+} catch (const std::bad_alloc &) {
+  return arrow::Status::OutOfMemory("Parquet scan");
+}
+
 arrow::Status ParquetRecordBatchReader::ReadNext(
     std::shared_ptr<arrow::RecordBatch> *batch) {
   *batch = nullptr;
@@ -132,15 +179,43 @@ arrow::Status ParquetRecordBatchReader::ReadNext(
     }
     if (current_row_group_ >= num_row_groups_) return arrow::Status::OK();
     const int rg_id = current_row_group_;
+    if (stream_batch_size_) {
+      auto next = next_stream_batch();
+      if (!next.ok()) {
+        stream_.reset();
+        if (!next.status().IsOutOfMemory() || stream_batch_size_ == 1) {
+          // The caller may retry after releasing memory.
+          stream_batch_size_ = emitted_ ? kMaxRecordBatchNumRows : 0;
+          return next.status();
+        }
+        stream_batch_size_ = std::max<int64_t>(1, stream_batch_size_ / 8);
+        continue;
+      }
+      *batch = std::move(*next);
+      emitted_ += (*batch)->num_rows();
+      if (emitted_ == row_group_row_nums_[rg_id]) {
+        stream_.reset();
+        stream_batch_size_ = emitted_ = 0;
+        ++current_row_group_;
+      }
+      return arrow::Status::OK();
+    }
     std::vector<std::shared_ptr<arrow::ChunkedArray>> columns;
     columns.reserve(col_indices_.size());
     if (with_cache_) {
       for (int index : col_indices_) {
-        ARROW_ASSIGN_OR_RAISE(auto column,
-                              ParquetBufferPool::get_instance().read_for_scan(
-                                  *file_context_, index, rg_id, reader_));
-        columns.push_back(std::move(column));
+        auto column = ParquetBufferPool::get_instance().read_for_scan(
+            *file_context_, index, rg_id, reader_);
+        if (column.status().IsOutOfMemory() && row_group_row_nums_[rg_id]) {
+          // Drop all leases for this group before decoding it in batches.
+          stream_batch_size_ =
+              std::min(kMaxRecordBatchNumRows, row_group_row_nums_[rg_id]);
+          break;
+        }
+        ARROW_RETURN_NOT_OK(column.status());
+        columns.push_back(std::move(*column));
       }
+      if (stream_batch_size_) continue;
     } else {
       std::shared_ptr<arrow::Table> table;
       ARROW_RETURN_NOT_OK(

@@ -1010,6 +1010,38 @@ TEST_F(BufferPoolStoreTest, SparseReadReleasesUnselectedDecodeBatches) {
     EXPECT_EQ(table->column(0)->GetScalar(i).ValueOrDie()->ToString(),
               value(rows[i]));
   }
+
+  // A retry after a partial scan must resume at the next unread row,
+  // including when the same physical column is requested twice.
+  auto scan = store.scan({"text", "text"});
+  ASSERT_NE(scan, nullptr);
+  std::shared_ptr<arrow::RecordBatch> batch;
+  ASSERT_TRUE(scan->ReadNext(&batch).ok());
+  ASSERT_NE(batch, nullptr);
+  ASSERT_GT(batch->num_rows(), 0);
+  ASSERT_LT(batch->num_rows(), kRows);
+  EXPECT_EQ(ailego::ExternalCacheTestPeer::active_loads(), 0u);
+  {
+    ASSERT_GT(pool.available(), 1024u);
+    const size_t extra = pool.available() - 1024;
+    ASSERT_TRUE(pool.try_charge_external(extra));
+    auto restore =
+        ailego::ScopeGuard::Make([&] { pool.release_external(extra); });
+    auto next = scan->Next();
+    EXPECT_TRUE(next.status().IsOutOfMemory()) << next.status().ToString();
+    EXPECT_EQ(ailego::ExternalCacheTestPeer::active_loads(), 0u);
+  }
+  int row = 0;
+  while (batch) {
+    ASSERT_EQ(batch->num_columns(), 2);
+    ASSERT_TRUE(batch->column(0)->Equals(batch->column(1)));
+    auto text = std::static_pointer_cast<arrow::StringArray>(batch->column(0));
+    for (int i = 0; i < batch->num_rows(); ++i) {
+      ASSERT_EQ(text->GetString(i), value(row++));
+    }
+    ASSERT_TRUE(scan->ReadNext(&batch).ok());
+  }
+  EXPECT_EQ(row, kRows);
 }
 
 TEST_F(BufferPoolStoreTest, ListReadsRetryWhenEvenOnePageCannotFit) {
