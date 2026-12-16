@@ -322,22 +322,12 @@ struct CompactTask {
   SegmentMeta::Ptr output_segment_meta_;
 };
 
-struct CreateVectorIndexTask {
-  CreateVectorIndexTask(const Segment::Ptr &input_segment,
-                        const std::string &column_to_build_vector_index,
-                        const IndexParams::Ptr &index_params, int concurrency)
-      : input_segment_(input_segment),
-        column_to_build_vector_index_(column_to_build_vector_index),
-        index_params_(index_params),
-        concurrency_(concurrency) {}
+// Both creating an index and reverting to Flat replace files in a sealed
+// segment. Only newly built handles belong to the task until publication.
+struct VectorIndexTask {
+  explicit VectorIndexTask(const Segment::Ptr &input) : input_segment_(input) {}
 
   Segment::Ptr input_segment_;
-  std::string column_to_build_vector_index_;  // if empty means create index for
-  // all vector columns
-  IndexParams::Ptr index_params_;
-  int concurrency_;
-
-  // output
   SegmentMeta::Ptr output_segment_meta_;
   std::unordered_map<std::string, VectorColumnIndexer::Ptr>
       output_vector_indexers_;
@@ -345,19 +335,28 @@ struct CreateVectorIndexTask {
       output_quant_vector_indexers_;
 };
 
-struct DropVectorIndexTask {
+struct CreateVectorIndexTask : VectorIndexTask {
+  CreateVectorIndexTask(const Segment::Ptr &input_segment,
+                        const std::string &column_to_build_vector_index,
+                        const IndexParams::Ptr &index_params, int concurrency)
+      : VectorIndexTask(input_segment),
+        column_to_build_vector_index_(column_to_build_vector_index),
+        index_params_(index_params),
+        concurrency_(concurrency) {}
+
+  // Empty builds all vector columns.
+  std::string column_to_build_vector_index_;
+  IndexParams::Ptr index_params_;
+  int concurrency_;
+};
+
+struct DropVectorIndexTask : VectorIndexTask {
   DropVectorIndexTask(const Segment::Ptr &input_segment,
                       const std::string &column_to_drop_vector_index)
-      : input_segment_(input_segment),
+      : VectorIndexTask(input_segment),
         column_to_drop_vector_index_(column_to_drop_vector_index) {}
 
-  Segment::Ptr input_segment_;
   std::string column_to_drop_vector_index_;
-
-  // output
-  SegmentMeta::Ptr output_segment_meta_;
-  std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-      output_vector_indexers_;
 };
 
 struct CreateScalarIndexTask {
@@ -476,6 +475,13 @@ class SegmentTask {
 
   TaskInfo &task_info() {
     return task_info_;
+  }
+
+  const VectorIndexTask *vector_task() const noexcept {
+    if (auto *task = std::get_if<CreateVectorIndexTask>(&task_info_)) {
+      return task;
+    }
+    return std::get_if<DropVectorIndexTask>(&task_info_);
   }
 
   void release_staged_index() noexcept;

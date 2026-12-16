@@ -154,7 +154,7 @@ class SegmentImpl : public Segment,
 
   Ptr prepare_sealed(const SegmentMeta &meta) const;
   Ptr prepare_vector_reload(
-      const CreateVectorIndexTask &task, const CollectionSchema &schema,
+      const VectorIndexTask &task, const CollectionSchema &schema,
       std::vector<VectorColumnIndexer::Ptr> &retired) const;
   Result<Segment::Ptr> stage_column_change(
       const CollectionSchema &target) const;
@@ -1994,6 +1994,9 @@ Status SegmentImpl::create_vector_index(
           index_file_path.c_str());
       FileHelper::RemoveFile(index_file_path);
     }
+    // Allocate the output slot before creating the file so handing it to
+    // the rollback guard cannot fail after a successful merge.
+    auto &output = (*vector_indexers)[column];
     auto vector_indexer =
         merge_vector_indexer(index_file_path, *field_with_new_index_params,
                              vector_indexers_[column], concurrency);
@@ -2001,7 +2004,7 @@ Status SegmentImpl::create_vector_index(
       return vector_indexer.error();
     }
 
-    vector_indexers->insert({column, vector_indexer.value()});
+    output = std::move(*vector_indexer);
 
     new_segment_meta->remove_vector_persisted_block(column);
     BlockMeta block;
@@ -2062,6 +2065,7 @@ Status SegmentImpl::create_vector_index(
             index_file_path.c_str());
         FileHelper::RemoveFile(index_file_path);
       }
+      auto &output = (*vector_indexers)[column];
       auto vector_indexer =
           merge_vector_indexer(index_file_path, *field_with_flat,
                                vector_indexers_[column], concurrency);
@@ -2069,7 +2073,7 @@ Status SegmentImpl::create_vector_index(
         return vector_indexer.error();
       }
 
-      vector_indexers->insert({column, vector_indexer.value()});
+      output = std::move(*vector_indexer);
 
       new_segment_meta->remove_vector_persisted_block(column, false);
       BlockMeta block;
@@ -2081,7 +2085,7 @@ Status SegmentImpl::create_vector_index(
       block.set_doc_count(meta()->doc_count());
       new_segment_meta->add_persisted_block(block);
       if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
-        raw_vector_provider = vector_indexer.value()->create_index_provider();
+        raw_vector_provider = output->create_index_provider();
       }
     } else if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
       raw_vector_provider =
@@ -2141,13 +2145,14 @@ Status SegmentImpl::create_vector_index(
       }
     }
 
+    auto &output = (*quant_vector_indexers)[column];
     auto vector_indexer = merge_vector_indexer(
         index_file_path, *field_for_quantize, *quantize_sources, concurrency);
     if (!vector_indexer.has_value()) {
       return vector_indexer.error();
     }
 
-    quant_vector_indexers->insert({column, vector_indexer.value()});
+    output = std::move(*vector_indexer);
 
     new_segment_meta->remove_vector_persisted_block(column, true);
     BlockMeta block;
@@ -2189,18 +2194,11 @@ Status SegmentImpl::drop_vector_index(
   std::string index_file_path = FileHelper::MakeVectorIndexPath(
       path_, column, segment_meta_->id(), block_id);
 
-  auto new_vector_indexer = std::make_shared<VectorColumnIndexer>(
-      index_file_path, *field_with_default_index);
-  vector_column_params::ReadOptions options{options_.enable_mmap_, true};
-
-  auto s = new_vector_indexer->open(options);
-  CHECK_RETURN_STATUS(s);
-  s = new_vector_indexer->merge(vector_indexers_[column], nullptr);
-  CHECK_RETURN_STATUS(s);
-  s = new_vector_indexer->flush();
-  CHECK_RETURN_STATUS(s);
-
-  (*vector_indexers)[column] = new_vector_indexer;
+  auto &output = (*vector_indexers)[column];
+  auto merged = merge_vector_indexer(index_file_path, *field_with_default_index,
+                                     vector_indexers_[column], 1);
+  if (!merged) return merged.error();
+  output = std::move(*merged);
   new_segment_meta->remove_vector_persisted_block(column);
 
   BlockMeta block;
@@ -3971,7 +3969,7 @@ SegmentImpl::Ptr SegmentImpl::prepare_sealed(const SegmentMeta &meta) const {
 }
 
 SegmentImpl::Ptr SegmentImpl::prepare_vector_reload(
-    const CreateVectorIndexTask &task, const CollectionSchema &schema,
+    const VectorIndexTask &task, const CollectionSchema &schema,
     std::vector<VectorColumnIndexer::Ptr> &retired) const {
   std::shared_lock lock(seg_mtx_);
   auto staged = clone_sealed(schema, *task.output_segment_meta_);
@@ -3988,6 +3986,15 @@ SegmentImpl::Ptr SegmentImpl::prepare_vector_reload(
   };
   replace(staged->vector_indexers_, task.output_vector_indexers_);
   replace(staged->quant_vector_indexers_, task.output_quant_vector_indexers_);
+  // A raw-only replacement also supersedes any old quantized index for
+  // that column. Other columns and reused Flat readers stay live.
+  for (const auto &[name, _] : task.output_vector_indexers_) {
+    if (task.output_quant_vector_indexers_.count(name)) continue;
+    auto old = staged->quant_vector_indexers_.find(name);
+    if (old == staged->quant_vector_indexers_.end()) continue;
+    retired.insert(retired.end(), old->second.begin(), old->second.end());
+    staged->quant_vector_indexers_.erase(old);
+  }
   staged->fresh_persist_block_offset();
   staged->publish_persisted_read_state();
   return staged;
@@ -5663,7 +5670,7 @@ Segment::Ptr Segment::PrepareSealed(const Ptr &source,
 }
 
 Segment::Ptr Segment::PrepareVectorReload(
-    const CreateVectorIndexTask &task, const CollectionSchema &schema,
+    const VectorIndexTask &task, const CollectionSchema &schema,
     std::vector<VectorColumnIndexer::Ptr> &retired) {
   return static_cast<const SegmentImpl &>(*task.input_segment_)
       .prepare_vector_reload(task, schema, retired);

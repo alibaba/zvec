@@ -43,7 +43,7 @@ namespace zvec {
 
 class CombinedRecordBatchReader;
 
-struct CreateVectorIndexTask;
+struct VectorIndexTask;
 namespace segment_detail {
 struct IndexStage;
 }
@@ -75,7 +75,7 @@ class Segment {
   // Build an unpublished generation. Existing readers keep their own handles.
   static Ptr PrepareSealed(const Ptr &source, const SegmentMeta &meta);
   static Ptr PrepareVectorReload(
-      const CreateVectorIndexTask &task, const CollectionSchema &schema,
+      const VectorIndexTask &task, const CollectionSchema &schema,
       std::vector<VectorColumnIndexer::Ptr> &retired);
   static Result<Ptr> StageColumnChange(const Ptr &source,
                                        const CollectionSchema &target);

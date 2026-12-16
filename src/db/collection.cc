@@ -21,8 +21,10 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -77,12 +79,40 @@ enum class WriteMode : uint8_t {
 Collection::~Collection() = default;
 
 namespace {
+template <typename Resource>
+void DestroyObsolete(const std::shared_ptr<Resource> &resource) noexcept {
+  if (!resource) return;
+  try {
+    auto status = resource->destroy();
+    if (!status.ok()) {
+      LOG_WARN("Failed to remove obsolete resource: %s",
+               status.message().c_str());
+    }
+  } catch (...) {
+    // Cleanup must preserve the result of manifest publication.
+  }
+}
+
+void DiscardVectorOutputs(const VectorIndexTask &task) noexcept {
+  for (const auto &[_, indexer] : task.output_quant_vector_indexers_) {
+    DestroyObsolete(indexer);
+  }
+  for (const auto &[_, indexer] : task.output_vector_indexers_) {
+    DestroyObsolete(indexer);
+  }
+}
+
 // Index builders hand ownership to the task only for new checkpoints. Drain
 // all output handles before deleting any paths, including on early returns.
 void FinishIndexTasks(const std::vector<SegmentTask::Ptr> &tasks,
                       bool published) noexcept {
   if (!published) {
-    for (const auto &task : tasks) task->release_staged_index();
+    for (const auto &task : tasks) {
+      if (const auto *vector = task->vector_task()) {
+        DiscardVectorOutputs(*vector);
+      }
+      task->release_staged_index();
+    }
   }
   for (const auto &task : tasks) task->staged_index.finish(published);
 }
@@ -329,7 +359,8 @@ class CollectionImpl : public Collection {
   std::vector<SegmentTask::Ptr> build_drop_fts_index_task(
       const std::vector<Segment::Ptr> &segments, const std::string &column);
 
-  Status execute_tasks(std::vector<SegmentTask::Ptr> &tasks) const;
+  Status commit_index_change(const CollectionSchema::Ptr &new_schema,
+                             std::vector<SegmentTask::Ptr> &tasks);
 
  private:
   //! Rejects while iterators are open; caller holds schema_handle_mtx_
@@ -749,17 +780,6 @@ Status CollectionImpl::create_index(const std::string &column_name,
     CHECK_RETURN_STATUS(s);
   }
 
-  auto old_writing_segment = writing_segment_;
-  std::optional<Version> snapshot;
-  try {
-    snapshot.emplace(version_manager_->get_current_version());
-  } catch (const std::bad_alloc &) {
-    return ResourceExhausted();
-  }
-  auto &new_version = *snapshot;
-  uint64_t writing_min_doc_id, ignored;
-  old_writing_segment->doc_id_range(&writing_min_doc_id, &ignored);
-
   // DDL tasks only run on persisted segments. Non-empty writing segment has
   // already been switched to a persisted segment above.
   auto persist_segments = get_all_persist_segments();
@@ -783,72 +803,7 @@ Status CollectionImpl::create_index(const std::string &column_name,
         "] is not supported");
   }
 
-  bool published = false;
-  auto rollback = ailego::ScopeGuard::Make([&] {
-    if (!published) FinishIndexTasks(tasks, false);
-  });
-  if (!tasks.empty()) {
-    s = execute_tasks(tasks);
-    CHECK_RETURN_STATUS(s);
-  }
-
-  new_version.set_schema(*new_schema);
-
-  for (auto &task : tasks) {
-    const auto &task_info = task->task_info();
-
-    if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
-      const auto &create_index_task =
-          std::get<CreateVectorIndexTask>(task_info);
-      s = new_version.update_persisted_segment_meta(
-          create_index_task.output_segment_meta_);
-    } else if (std::holds_alternative<CreateScalarIndexTask>(task_info)) {
-      const auto &create_index_task =
-          std::get<CreateScalarIndexTask>(task_info);
-      s = new_version.update_persisted_segment_meta(
-          create_index_task.output_segment_meta_);
-    } else if (std::holds_alternative<CreateFtsIndexTask>(task_info)) {
-      const auto &fts_task = std::get<CreateFtsIndexTask>(task_info);
-      s = new_version.update_persisted_segment_meta(
-          fts_task.output_segment_meta_);
-    }
-    CHECK_RETURN_STATUS(s);
-  }
-
-  s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, &new_version, writing_min_doc_id);
-  CHECK_RETURN_STATUS(s);
-
-  published = true;
-  FinishIndexTasks(tasks, true);
-
-  // 4. remove old segments or block
-  for (auto &task : tasks) {
-    const auto &task_info = task->task_info();
-
-    if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
-      const auto &create_index_task =
-          std::get<CreateVectorIndexTask>(task_info);
-      s = create_index_task.input_segment_->reload_vector_index(
-          *new_schema, create_index_task.output_segment_meta_,
-          create_index_task.output_vector_indexers_,
-          create_index_task.output_quant_vector_indexers_);
-    } else if (std::holds_alternative<CreateScalarIndexTask>(task_info)) {
-      const auto &create_index_task =
-          std::get<CreateScalarIndexTask>(task_info);
-      s = create_index_task.input_segment_->reload_scalar_index(
-          *new_schema, create_index_task.output_segment_meta_,
-          create_index_task.output_scalar_indexer_);
-    } else if (std::holds_alternative<CreateFtsIndexTask>(task_info)) {
-      const auto &fts_task = std::get<CreateFtsIndexTask>(task_info);
-      s = fts_task.input_segment_->reload_fts_index(
-          *new_schema, fts_task.output_segment_meta_,
-          fts_task.output_fts_indexer_);
-    }
-    CHECK_RETURN_STATUS(s);
-  }
-
-  return Status::OK();
+  return commit_index_change(new_schema, tasks);
 }
 
 std::vector<SegmentTask::Ptr> CollectionImpl::build_create_vector_index_task(
@@ -896,17 +851,79 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_drop_fts_index_task(
   return tasks;
 }
 
-Status CollectionImpl::execute_tasks(
-    std::vector<SegmentTask::Ptr> &tasks) const {
-  Status s;
+Status CollectionImpl::commit_index_change(
+    const CollectionSchema::Ptr &new_schema,
+    std::vector<SegmentTask::Ptr> &tasks) try {
+  auto old_writing_segment = writing_segment_;
+  auto new_version = version_manager_->get_current_version();
+  new_version.set_schema(*new_schema);
+  uint64_t writing_min_doc_id, ignored;
+  old_writing_segment->doc_id_range(&writing_min_doc_id, &ignored);
+
+  bool published = false;
+  auto rollback = ailego::ScopeGuard::Make([&] {
+    if (!published) FinishIndexTasks(tasks, false);
+  });
+  std::vector<Segment::Ptr> replacements;
+  std::vector<SegmentID> remove;
+  std::vector<VectorColumnIndexer::Ptr> retired;
   for (auto &task : tasks) {
-    s = SegmentHelper::Execute(task);
-    if (!s.ok()) {
-      return s;
+    auto s = SegmentHelper::Execute(task);
+    CHECK_RETURN_STATUS(s);
+    s = std::visit(
+        [&](const auto &info) {
+          return new_version.update_persisted_segment_meta(
+              info.output_segment_meta_);
+        },
+        task->task_info());
+    CHECK_RETURN_STATUS(s);
+    if (const auto *vector = task->vector_task()) {
+      remove.push_back(vector->input_segment_->id());
+      replacements.push_back(
+          Segment::PrepareVectorReload(*vector, *new_schema, retired));
     }
   }
 
+  // Prepare every vector reader and the entire map before publishing. The
+  // schema lock excludes queries until the non-throwing swap is complete.
+  std::optional<SegmentManager::PreparedSegments> prepared;
+  if (!replacements.empty()) {
+    auto update = segment_manager_->prepare_update(replacements, remove);
+    if (!update) return update.error();
+    prepared.emplace(std::move(*update));
+  }
+  auto s = commit_schema_change_with_new_writing_segment(
+      new_schema, old_writing_segment, &new_version, writing_min_doc_id);
+  CHECK_RETURN_STATUS(s);
+  published = true;
+  if (prepared) segment_manager_->commit_update(std::move(*prepared));
+  FinishIndexTasks(tasks, true);
+  for (const auto &indexer : retired) DestroyObsolete(indexer);
+
+  for (const auto &task : tasks) {
+    s = std::visit(
+        [&](const auto &info) {
+          using T = std::decay_t<decltype(info)>;
+          if constexpr (std::is_same_v<T, CreateScalarIndexTask> ||
+                        std::is_same_v<T, DropScalarIndexTask>) {
+            return info.input_segment_->reload_scalar_index(
+                *new_schema, info.output_segment_meta_,
+                info.output_scalar_indexer_);
+          } else if constexpr (std::is_same_v<T, CreateFtsIndexTask> ||
+                               std::is_same_v<T, DropFtsIndexTask>) {
+            return info.input_segment_->reload_fts_index(
+                *new_schema, info.output_segment_meta_,
+                info.output_fts_indexer_);
+          } else {
+            return Status::OK();
+          }
+        },
+        task->task_info());
+    CHECK_RETURN_STATUS(s);
+  }
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return ResourceExhausted();
 }
 
 Status CollectionImpl::drop_index(const std::string &column_name) {
@@ -942,17 +959,6 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
     CHECK_RETURN_STATUS(s);
   }
 
-  auto old_writing_segment = writing_segment_;
-  std::optional<Version> snapshot;
-  try {
-    snapshot.emplace(version_manager_->get_current_version());
-  } catch (const std::bad_alloc &) {
-    return ResourceExhausted();
-  }
-  auto &new_version = *snapshot;
-  uint64_t writing_min_doc_id, ignored;
-  old_writing_segment->doc_id_range(&writing_min_doc_id, &ignored);
-
   auto persist_segments = get_all_persist_segments();
 
   bool is_vector_field = field->is_vector_field();
@@ -971,67 +977,7 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
         "] on column[", column_name, "] is not supported");
   }
 
-  bool published = false;
-  auto rollback = ailego::ScopeGuard::Make([&] {
-    if (!published) FinishIndexTasks(tasks, false);
-  });
-  if (!tasks.empty()) {
-    s = execute_tasks(tasks);
-    CHECK_RETURN_STATUS(s);
-  }
-
-  new_version.set_schema(*new_schema);
-
-  for (auto &task : tasks) {
-    const auto &task_info = task->task_info();
-
-    if (std::holds_alternative<DropVectorIndexTask>(task_info)) {
-      const auto &drop_index_task = std::get<DropVectorIndexTask>(task_info);
-      s = new_version.update_persisted_segment_meta(
-          drop_index_task.output_segment_meta_);
-    } else if (std::holds_alternative<DropScalarIndexTask>(task_info)) {
-      const auto &drop_index_task = std::get<DropScalarIndexTask>(task_info);
-      s = new_version.update_persisted_segment_meta(
-          drop_index_task.output_segment_meta_);
-    } else if (std::holds_alternative<DropFtsIndexTask>(task_info)) {
-      const auto &fts_task = std::get<DropFtsIndexTask>(task_info);
-      s = new_version.update_persisted_segment_meta(
-          fts_task.output_segment_meta_);
-    }
-    CHECK_RETURN_STATUS(s);
-  }
-
-  s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, &new_version, writing_min_doc_id);
-  CHECK_RETURN_STATUS(s);
-
-  published = true;
-  FinishIndexTasks(tasks, true);
-
-  // 4. remove old segments or block
-  for (auto &task : tasks) {
-    const auto &task_info = task->task_info();
-
-    if (std::holds_alternative<DropVectorIndexTask>(task_info)) {
-      const auto &drop_index_task = std::get<DropVectorIndexTask>(task_info);
-      s = drop_index_task.input_segment_->reload_vector_index(
-          *new_schema, drop_index_task.output_segment_meta_,
-          drop_index_task.output_vector_indexers_);
-    } else if (std::holds_alternative<DropScalarIndexTask>(task_info)) {
-      const auto &drop_index_task = std::get<DropScalarIndexTask>(task_info);
-      s = drop_index_task.input_segment_->reload_scalar_index(
-          *new_schema, drop_index_task.output_segment_meta_,
-          drop_index_task.output_scalar_indexer_);
-    } else if (std::holds_alternative<DropFtsIndexTask>(task_info)) {
-      const auto &fts_task = std::get<DropFtsIndexTask>(task_info);
-      s = fts_task.input_segment_->reload_fts_index(
-          *new_schema, fts_task.output_segment_meta_,
-          fts_task.output_fts_indexer_);
-    }
-    CHECK_RETURN_STATUS(s);
-  }
-
-  return Status::OK();
+  return commit_index_change(new_schema, tasks);
 }
 
 std::vector<SegmentTask::Ptr> CollectionImpl::build_drop_vector_index_task(
@@ -1115,21 +1061,8 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) try {
         if (FileHelper::DirectoryExists(tmp_segment_path)) {
           FileHelper::RemoveDirectory(tmp_segment_path);
         }
-      } else if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
-        const auto &create_index_task =
-            std::get<CreateVectorIndexTask>(task_info);
-        for (const auto &[_, indexer] :
-             create_index_task.output_vector_indexers_) {
-          if (indexer) {
-            (void)indexer->destroy();
-          }
-        }
-        for (const auto &[_, indexer] :
-             create_index_task.output_quant_vector_indexers_) {
-          if (indexer) {
-            (void)indexer->destroy();
-          }
-        }
+      } else if (const auto *vector = task->vector_task()) {
+        DiscardVectorOutputs(*vector);
       }
     }
   };
@@ -1231,19 +1164,8 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) try {
 
   // Only compacted inputs own obsolete directories. Vector replacements
   // share their segment directory and all unchanged files with the source.
-  const auto retire = [](const auto &resource) noexcept {
-    try {
-      auto status = resource->destroy();
-      if (!status.ok()) {
-        LOG_WARN("Failed to retire compacted resource: %s",
-                 status.message().c_str());
-      }
-    } catch (...) {
-      // The published generation is already serving queries.
-    }
-  };
-  for (const auto &segment : retired_segments) retire(segment);
-  for (const auto &indexer : retired_indexers) retire(indexer);
+  for (const auto &segment : retired_segments) DestroyObsolete(segment);
+  for (const auto &indexer : retired_indexers) DestroyObsolete(indexer);
   return Status::OK();
 } catch (const std::bad_alloc &) {
   return ResourceExhausted();
