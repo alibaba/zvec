@@ -30,79 +30,8 @@
 #include "quantizer/pq_fast_quantizer/pq_fast_quantizer.h"
 #include "quantizer/pq_int4_quantizer/pq_int4_quantizer.h"
 #include "quantizer/pq_int8_quantizer/pq_int8_quantizer.h"
+#include "../lloyd_allocation_probe.h"
 
-namespace {
-
-// Intercept one allocation in this test binary only. Workers are joined
-// before train returns, so the probe and optional weak reference outlive them.
-struct AllocationProbe;
-std::atomic<AllocationProbe *> active_probe{nullptr};
-struct AllocationProbe {
-  const size_t bytes;
-  const bool worker;
-  const int reject;
-  const std::thread::id caller = std::this_thread::get_id();
-  std::atomic<int> hits{0};
-  const std::weak_ptr<const void> *source = nullptr;
-  bool retained = false;
-
-  template <class Pq>
-  int train(Pq &pq, zvec::core::IndexHolder::Pointer holder) {
-    active_probe = this;
-    auto clear = zvec::ailego::ScopeGuard::Make([] { active_probe = nullptr; });
-    return pq.train(std::move(holder));
-  }
-};
-
-}  // namespace
-
-void *operator new(std::size_t size) {
-  if (auto *probe = active_probe.load();
-      probe && size == probe->bytes &&
-      (std::this_thread::get_id() != probe->caller) == probe->worker) {
-    if (++probe->hits == probe->reject) {
-      if (probe->source) probe->retained = !probe->source->expired();
-      throw std::bad_alloc();
-    }
-  }
-  if (void *p = std::malloc(size ? size : 1)) return p;
-  throw std::bad_alloc();
-}
-void *operator new[](std::size_t size) {
-  return ::operator new(size);
-}
-// Factory registration allocates with nothrow new. Route it through the same
-// malloc/free pair as the throwing overloads, including under ASan.
-void *operator new(std::size_t size, const std::nothrow_t &) noexcept {
-  try {
-    return ::operator new(size);
-  } catch (...) {
-    return nullptr;
-  }
-}
-void *operator new[](std::size_t size, const std::nothrow_t &tag) noexcept {
-  return ::operator new(size, tag);
-}
-void operator delete(void *p, const std::nothrow_t &) noexcept {
-  std::free(p);
-}
-void operator delete[](void *p, const std::nothrow_t &) noexcept {
-  std::free(p);
-}
-void operator delete(void *p) noexcept {
-  std::free(p);
-}
-void operator delete[](void *p) noexcept {
-  std::free(p);
-}
-#if defined(__cpp_sized_deallocation)
-void operator delete(void *p, std::size_t) noexcept {
-  std::free(p);
-}
-void operator delete[](void *p, std::size_t) noexcept {
-  std::free(p);
-}
-#endif
 namespace zvec::turbo {
 namespace {
 
@@ -631,6 +560,30 @@ TYPED_TEST(PqPublication, OpqRoundAndFinalTrainingKeepPreviousRotation) {
   EXPECT_TRUE(before.blob != after.blob);
 }
 
+TYPED_TEST(PqPublication, InnerLloydFailureInSecondOpqRoundIsRetryable) {
+  TypeParam pq;
+  auto params = TrainingParams();
+  params.set("rotate_type", std::string("opq"));
+  params.set("opq_iter", uint32_t{2});
+  params.set("opq_pq_iter", uint32_t{1});
+  ASSERT_EQ(0, pq.init(TrainingMeta(), params));
+  ASSERT_EQ(0, pq.train(MakeSource<IndexMeta::DT_FP32>(9, kDim)));
+  Snapshot before;
+  before.capture(pq);
+  // 256 rows, one local thread, two matrix tasks per chunk, two chunks
+  // per round. The fifth reverse transpose belongs to round two.
+  auto rows = MakeSource<IndexMeta::DT_FP32>(256, kDim);
+  auto fault = AllocationProbe::LloydBatch(kWidth * sizeof(float), true, 5);
+  EXPECT_EQ(core::IndexError_NoMemory, fault.train(pq, rows));
+  EXPECT_GE(fault.hits.load(), 5);
+  EXPECT_GT(fault.outer_hits.load(), 0);
+  before.check(pq);
+  ASSERT_EQ(0, pq.train(rows));
+  Snapshot after;
+  after.capture(pq);
+  EXPECT_TRUE(before.blob != after.blob);
+}
+
 TEST(PqPublicationBorrowed, ImportSurvivesFailureAndRowsOutliveWorker) {
   PqInt8Quantizer pq;
   auto params = TrainingParams();
@@ -656,9 +609,15 @@ TEST(PqPublicationBorrowed, ImportSurvivesFailureAndRowsOutliveWorker) {
   EXPECT_TRUE(rows.expired());
   before.check(pq);
   auto retry =
-      std::make_shared<StableHolder>(MakeSource<IndexMeta::DT_FP32>(13, kDim));
-  ASSERT_EQ(0, pq.train(retry));
+      std::make_shared<StableHolder>(MakeSource<IndexMeta::DT_FP32>(256, kDim));
+  auto inner = AllocationProbe::LloydBatch(kWidth * sizeof(float), true);
+  EXPECT_EQ(core::IndexError_NoMemory, inner.train(pq, retry));
+  EXPECT_GT(inner.hits.load(), 0);
+  EXPECT_GT(inner.outer_hits.load(), 0);
   EXPECT_EQ(1u, retry->retain_calls);
+  before.check(pq);
+  ASSERT_EQ(0, pq.train(retry));
+  EXPECT_EQ(2u, retry->retain_calls);
   Snapshot after;
   after.capture(pq);
   EXPECT_TRUE(before.blob != after.blob);

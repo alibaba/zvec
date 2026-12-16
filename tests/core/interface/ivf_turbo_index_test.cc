@@ -32,6 +32,8 @@
 #include <zvec/core/interface/index_param_builders.h>
 #include "algorithm/ivf/ivf_builder.h"
 #include "algorithm/ivf/ivf_searcher.h"
+#include "tests/ailego/buffer/pool_payload_budget.h"
+#include "tests/lloyd_allocation_probe.h"
 #include "tests/test_util.h"
 
 namespace zvec::core_interface {
@@ -775,6 +777,75 @@ INSTANTIATE_TEST_SUITE_P(
                                      MetricType::kInnerProduct,
                                      MetricType::kCosine),
                      testing::Bool()));
+
+// Mode -1 is unquantized IVF. The bools select the PQ stage and BufferPool.
+class IVFLloydStatusTest
+    : public testing::TestWithParam<std::tuple<int, bool, bool>> {};
+
+TEST_P(IVFLloydStatusTest, WorkerAllocationFailureCanRetry) {
+  const auto [mode, pq_stage, pooled] = GetParam();
+  constexpr uint32_t width = 43, dim = 3 * width;
+  const auto storage = pooled ? StorageOptions::StorageType::kBufferPool
+                              : StorageOptions::StorageType::kMMAP;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16u << 20));
+  const std::string path = "ivf_lloyd_" + std::to_string(mode) +
+                           std::to_string(pq_stage) + std::to_string(pooled);
+  test_util::RemoveTestFiles(path);
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+
+  auto builder = IVFIndexParamBuilder()
+                     .with_dimension(dim)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_n_list(3)
+                     .with_n_iters(3);
+  if (mode >= 0) {
+    PqQuantizerParam pq(3, mode == 8 ? 8 : 4);
+    pq.fast_scan = mode == 0;
+    builder.with_quantizer_param(pq);
+  }
+  auto index = IndexFactory::CreateAndInitIndex(*builder.build());
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {storage, true}));
+  std::mt19937 random(963);
+  std::normal_distribution<float> value;
+  std::vector<float> row(dim);
+  for (uint32_t i = 0; i < kPqCount; ++i) {
+    for (auto &v : row) v = value(random);
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
+  }
+  // Coarse Lloyd consumes full rows. Each posting quantizer trains on
+  // one third of a row in a separate pool owned by a chunk worker.
+  auto fault = AllocationProbe::LloydBatch(
+      (pq_stage ? width : dim) * sizeof(float), pq_stage);
+  EXPECT_EQ(core::IndexError_NoMemory,
+            fault.run([&] { return index->train(); }));
+  ASSERT_GT(fault.hits.load(), 0);
+  if (pq_stage) ASSERT_GT(fault.outer_hits.load(), 0);
+  ASSERT_EQ(0, index->train());
+  ASSERT_EQ(kPqCount, index->get_doc_count());
+  auto query =
+      IVFQueryParamBuilder().with_nprobe(3).with_topk(kPqCount).build();
+  SearchResult result;
+  ASSERT_EQ(0,
+            index->search(VectorData{DenseVector{row.data()}}, query, &result));
+  EXPECT_EQ(kPqCount, result.doc_list_.size());
+  ASSERT_EQ(0, index->close());
+}
+
+INSTANTIATE_TEST_SUITE_P(Coarse, IVFLloydStatusTest,
+                         testing::Combine(testing::Values(-1, 0, 4, 8),
+                                          testing::Values(false),
+                                          testing::Bool()));
+INSTANTIATE_TEST_SUITE_P(Posting, IVFLloydStatusTest,
+                         testing::Combine(testing::Values(0, 4, 8),
+                                          testing::Values(true),
+                                          testing::Bool()));
 
 TEST(IVFPqStorage, PackedBlocksAcrossPages) {
   const std::string path = "ivf_pq_cross_page.index";

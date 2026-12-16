@@ -28,6 +28,7 @@
 #include "metric/metric_params.h"
 #include "quantizer/record_quantizer.h"
 #include "zvec/core/framework/index_framework.h"
+#include "../../../lloyd_allocation_probe.h"
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -229,6 +230,33 @@ void ExpectSameCentroids(const IndexCluster::CentroidList &expected,
     EXPECT_DOUBLE_EQ(expected[i].score(), actual[i].score());
     EXPECT_EQ(expected[i].follows(), actual[i].follows());
     EXPECT_TRUE(actual[i].similars().empty());
+  }
+}
+
+TEST(OptKmeansCluster, WorkerFailurePreservesSeedsAndCanRetry) {
+  auto threads = std::make_shared<SingleQueueIndexThreads>(2, false);
+  for (auto type : {IndexMeta::DT_FP32, IndexMeta::DT_INT4}) {
+    for (const char *metric : {"SquaredEuclidean", "InnerProduct"}) {
+      SCOPED_TRACE(metric);
+      SCOPED_TRACE(static_cast<int>(type));
+      StreamingTestHolder holder(128, 65, type, metric);
+      auto features = Materialize(holder);
+      auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+      ASSERT_NE(nullptr, cluster);
+      ASSERT_EQ(0, cluster->init(holder.meta_, Params()));
+      ASSERT_EQ(0, cluster->mount(features));
+      IndexCluster::CentroidList seeds;
+      for (size_t i = 0; i < 3; ++i)
+        seeds.emplace_back(features->element(i), features->element_size());
+      auto output = seeds;
+      auto fault = AllocationProbe::LloydBatch(features->element_size());
+      EXPECT_EQ(IndexError_NoMemory,
+                fault.run([&] { return cluster->cluster(threads, output); }));
+      EXPECT_GT(fault.hits.load(), 0);
+      ExpectSameCentroids(seeds, output);
+      ASSERT_EQ(0, cluster->cluster(threads, output));
+      ASSERT_FALSE(output.empty());
+    }
   }
 }
 
