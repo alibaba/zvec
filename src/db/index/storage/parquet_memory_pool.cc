@@ -213,12 +213,14 @@ size_t parquet_footer_refusal_bytes(const arrow::Status &status) noexcept {
 
 void reclaim_parquet_budget(size_t needed) {
   auto &budget = Budget::get_instance();
-  if (!needed || !budget.capacity() || budget.available() >= needed) return;
+  if (!needed || !budget.capacity()) return;
   auto &queue = ailego::BlockEvictionQueue::get_instance();
   constexpr int kMaxReclaimPasses = 512;
-  for (int pass = 0; pass < kMaxReclaimPasses && budget.available() < needed;
-       ++pass) {
+  for (int pass = 0; pass < kMaxReclaimPasses; ++pass) {
+    // Use one budget snapshot for both the stop check and shortfall subtraction
+    // so concurrent releases cannot underflow `needed - before`.
     const size_t before = budget.available();
+    if (before >= needed) break;
     const size_t evicted = queue.reclaim_for_allocation(needed - before);
     if (evicted == 0 && budget.available() <= before) {
       break;

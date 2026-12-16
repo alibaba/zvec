@@ -2832,3 +2832,112 @@ TEST_F(BufferPoolStoreTest, SingleRowAndMultiKeyFixedFooterRefusalStopsOnce) {
   EXPECT_GE(detail::parquet_footer_refusal_bytes(batch.status()), 8192u);
   EXPECT_EQ(counter->refusals.load(), 1);
 }
+
+TEST_F(BufferPoolStoreTest, ReclaimParquetBudgetUsesSingleSnapshotNoOverEvict) {
+  // Warm 96 small INT32 columns into ParquetBufferPool, then verify
+  // reclaim_parquet_budget() uses a single budget.available() snapshot per pass
+  // so a concurrent budget refund never underflows `needed - before` and wipes
+  // out all 96 hot entries.
+  constexpr int kCols = 96;
+  constexpr int kRows = 256;
+  arrow::FieldVector fields;
+  arrow::ArrayVector arrays;
+  fields.reserve(kCols);
+  arrays.reserve(kCols);
+  std::vector<std::string> col_names;
+  col_names.reserve(kCols);
+  for (int c = 0; c < kCols; ++c) {
+    const std::string name = "c" + std::to_string(c);
+    col_names.push_back(name);
+    fields.push_back(arrow::field(name, arrow::int32()));
+    arrow::Int32Builder b;
+    ASSERT_TRUE(b.Reserve(kRows).ok());
+    for (int r = 0; r < kRows; ++r) {
+      ASSERT_TRUE(b.Append(c * 1000 + r).ok());
+    }
+    arrays.push_back(b.Finish().ValueOrDie());
+  }
+  const std::string wide_path = parquet_path + ".reclaim_snapshot.parquet";
+  {
+    auto out = arrow::io::FileOutputStream::Open(wide_path).ValueOrDie();
+    auto props = parquet::WriterProperties::Builder().build();
+    auto writer = parquet::arrow::FileWriter::Open(
+                      *arrow::schema(fields), arrow::default_memory_pool(), out,
+                      props)
+                      .ValueOrDie();
+    ASSERT_TRUE(writer->WriteTable(*arrow::Table::Make(arrow::schema(fields),
+                                                       arrays, kRows))
+                    .ok());
+    ASSERT_TRUE(writer->Close().ok());
+  }
+  auto cleanup =
+      ailego::ScopeGuard::Make([&] { std::remove(wide_path.c_str()); });
+
+  BufferPoolForwardStore store(wide_path);
+  ASSERT_TRUE(store.open().ok());
+  auto &mem = ailego::MemoryLimitPool::get_instance();
+
+  auto warm_all = [&] {
+    RecycleCache();
+    auto reader = store.scan(col_names);
+    ASSERT_NE(reader, nullptr);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    ASSERT_TRUE(reader->ReadNext(&batch).ok());
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->num_rows(), kRows);
+  };
+
+  // 1. When available() already satisfies `needed`, reclaim_parquet_budget must
+  // perform zero evictions and preserve all hot cache entries.
+  warm_all();
+  const size_t used_before = mem.used();
+  ASSERT_GT(mem.available(), 64u << 10);
+  detail::reclaim_parquet_budget(48u << 10);
+  EXPECT_EQ(mem.used(), used_before);
+
+  // 2. Concurrent refund race: repeatedly hold headroom just below `needed`
+  // (48 KiB) while a helper thread refunds the reservation right as
+  // reclaim_parquet_budget(48 KiB) runs. Even across 32 races, a single pass
+  // requesting <= 48 KiB can at most evict ceil(48 KiB / page) <= 12 entries,
+  // never underflowing to ~SIZE_MAX and wiping all 96 entries.
+  constexpr size_t kNeeded = 48u << 10;
+  constexpr size_t kTight = 32u << 10;
+  for (int iter = 0; iter < 32; ++iter) {
+    warm_all();
+    const size_t warm_used = mem.used();
+    const size_t avail = mem.available();
+    ASSERT_GT(avail, kTight);
+    const size_t pressure = avail - kTight;
+    ASSERT_TRUE(mem.try_charge_external(pressure));
+    std::atomic<bool> go{false};
+    std::thread refunder([&] {
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      mem.release_external(pressure);
+    });
+    go.store(true, std::memory_order_release);
+    detail::reclaim_parquet_budget(kNeeded);
+    refunder.join();
+
+    // At least half of the 96 cached columns (~96 KiB+) must survive (an
+    // underflowed reclaim_for_allocation(~UINT64_MAX) would wipe all 96).
+    const size_t surviving = mem.used();
+    EXPECT_GT(surviving, warm_used / 2)
+        << "iter=" << iter << " warm_used=" << warm_used
+        << " surviving=" << surviving;
+  }
+
+  // Verify data remains completely intact after reclamation.
+  auto tbl = store.fetch_result({"c0", "c95"}, {0, kRows - 1});
+  ASSERT_TRUE(tbl.ok()) << tbl.status().ToString();
+  ASSERT_EQ((*tbl)->num_rows(), 2);
+  auto c0 =
+      std::static_pointer_cast<arrow::Int32Array>((*tbl)->column(0)->chunk(0));
+  auto c95 =
+      std::static_pointer_cast<arrow::Int32Array>((*tbl)->column(1)->chunk(0));
+  EXPECT_EQ(c0->Value(0), 0);
+  EXPECT_EQ(c0->Value(1), kRows - 1);
+  EXPECT_EQ(c95->Value(0), 95 * 1000);
+  EXPECT_EQ(c95->Value(1), 95 * 1000 + kRows - 1);
+}
