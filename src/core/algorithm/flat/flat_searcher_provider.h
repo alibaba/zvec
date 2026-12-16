@@ -83,6 +83,25 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
     return owner_->meta().element_size();
   }
 
+  size_t iterator_workspace_bytes() const noexcept override {
+    if (!budget_workspace() || total_vector_count_ == 0 || feature_size_ == 0) {
+      return 0;
+    }
+    const size_t batch = std::min(BATCH_SIZE, total_vector_count_);
+    if (batch > std::numeric_limits<size_t>::max() / feature_size_) {
+      return kUnknownIteratorWorkspace;
+    }
+    const size_t read_size = batch * feature_size_;
+    const size_t read_bytes = StorageBlockReadWorkspaceBytes(read_size);
+    const size_t transpose_bytes =
+        (owner_->column_major_order() && total_vector_count_ >= BATCH_SIZE)
+            ? ailego::BudgetedAllocator<uint8_t>::allocation_bytes(read_size)
+            : 0;
+    return read_bytes <= std::numeric_limits<size_t>::max() - transpose_bytes
+               ? read_bytes + transpose_bytes
+               : std::numeric_limits<size_t>::max();
+  }
+
   //! Retrieve a vector using a primary key
   const void *get_vector(uint64_t key) const override {
     if (magic_ != owner_->magic()) return nullptr;

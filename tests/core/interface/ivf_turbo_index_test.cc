@@ -1738,6 +1738,205 @@ TEST(IVFTraining, ConverterWrappersPreserveBufferedInputWorkspace) {
   }
 }
 
+TEST(IVFTraining, FlatProviderImportBoundaryAndRetry) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  const std::string path = "ivf_flat_provider_import_boundary.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  constexpr uint32_t kDim = 2048U;
+  constexpr size_t kTrainingBatch = 32U;
+  const size_t page_bytes = ailego::MemoryLimitPool::page_buffer_size();
+  const size_t row_bytes = kDim * sizeof(float);
+  const size_t batch_bytes = kTrainingBatch * row_bytes;
+  const size_t batch_alloc = ailego::BudgetedStringAllocationBytes(batch_bytes);
+  const std::string key =
+      core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
+
+  // Pick a 32-aligned count large enough for auto-paging on both 4 KiB and
+  // 16 KiB page platforms (1024 rows = 8 MiB on 16 KiB pages).
+  const size_t col_provider_ws =
+      core::StorageBlockReadWorkspaceBytes(batch_bytes) +
+      ailego::BudgetedAllocator<uint8_t>::allocation_bytes(batch_bytes);
+  uint32_t count = kTrainingBatch;
+  while (count < 16384U) {
+    const size_t matrix_bytes = static_cast<size_t>(count) * row_bytes;
+    const size_t matrix_alloc =
+        ailego::BudgetedStringAllocationBytes(matrix_bytes);
+    const size_t storage_overhead =
+        core::TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
+    const size_t paging_overhead = storage_overhead + batch_alloc;
+    const size_t paged_need =
+        storage_overhead + 2 * batch_alloc + col_provider_ws + (512UL << 10);
+    if (matrix_alloc > paging_overhead &&
+        matrix_alloc + batch_alloc + page_bytes > paged_need) {
+      break;
+    }
+    count += kTrainingBatch;
+  }
+
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto holder =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          kDim);
+  ailego::NumericalVector<float> vec(kDim);
+  for (uint32_t i = 0; i < count; ++i) {
+    vec[0] = static_cast<float>(i % 16U);
+    vec[1] = static_cast<float>(i / 16U);
+    holder->emplace(i, vec);
+  }
+  auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+  const size_t matrix_alloc =
+      ailego::BudgetedStringAllocationBytes(count * row_bytes);
+
+  struct FlatModeCase {
+    const char *label;
+    bool column_major;
+    uint32_t k;
+    uint32_t chain;
+  };
+  const std::vector<FlatModeCase> cases = {
+      {"row_k1", false, 1U, 0U},
+      {"col_k1", true, 1U, 0U},
+      {"row_k4", false, 4U, 32U},
+      {"col_k4", true, 4U, 32U},
+  };
+
+  for (const auto &fc : cases) {
+    SCOPED_TRACE(fc.label);
+    ASSERT_EQ(0, pool.init(64UL << 20));
+    const std::string flat_file = path + "." + fc.label + ".flat";
+    auto remove_flat = ailego::ScopeGuard::Make(
+        [&] { test_util::RemoveTestFiles(flat_file); });
+    test_util::RemoveTestFiles(flat_file);
+
+    auto flat_builder = core::IndexFactory::CreateBuilder("FlatBuilder");
+    ASSERT_NE(nullptr, flat_builder);
+    ailego::Params flat_params;
+    flat_params.set("proxima.flat.column_major_order", fc.column_major);
+    ASSERT_EQ(0, flat_builder->init(meta, flat_params));
+    ASSERT_EQ(0, flat_builder->build(threads, holder));
+    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(flat_file));
+    ASSERT_EQ(0, flat_builder->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+
+    auto storage = core::IndexFactory::CreateStorage("BufferReadStorage");
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->open(flat_file, false));
+    auto searcher = core::IndexFactory::CreateSearcher("FlatSearcher");
+    ASSERT_NE(nullptr, searcher);
+    ASSERT_EQ(0, searcher->init(ailego::Params()));
+    ASSERT_EQ(0, searcher->load(storage, nullptr));
+    auto provider = searcher->create_provider();
+    ASSERT_NE(nullptr, provider);
+
+    const size_t expected_ws =
+        core::StorageBlockReadWorkspaceBytes(batch_bytes) +
+        (fc.column_major
+             ? ailego::BudgetedAllocator<uint8_t>::allocation_bytes(batch_bytes)
+             : 0);
+    EXPECT_EQ(expected_ws, core::HolderIteratorWorkspaceBytes(provider.get()));
+    EXPECT_GT(expected_ws, page_bytes);
+
+    const size_t cent_alloc =
+        ailego::BudgetedStringAllocationBytes(fc.k * row_bytes);
+    const size_t context_alloc =
+        turbo::NumericalKmeansContext<float, kTrainingBatch,
+                                      true>::estimated_bytes(fc.k, kDim);
+    size_t init_scratch = batch_alloc;
+    if (fc.chain > 0 && fc.k > 1) {
+      const size_t benches_alloc =
+          ailego::BudgetedStringAllocationBytes(fc.chain * row_bytes);
+      const size_t scores_alloc =
+          ailego::BudgetedAllocator<float>::allocation_bytes(fc.chain);
+      init_scratch = benches_alloc + batch_alloc + scores_alloc;
+    }
+    const size_t old_import = matrix_alloc + batch_alloc + page_bytes;
+    const size_t exact_import = matrix_alloc + batch_alloc + expected_ws;
+    const size_t init_peak = matrix_alloc + cent_alloc + init_scratch;
+    const size_t lloyd_peak =
+        matrix_alloc + 2 * cent_alloc + context_alloc + batch_alloc;
+    const size_t old_resident = std::max({old_import, init_peak, lloyd_peak});
+    const size_t exact_resident =
+        std::max({exact_import, init_peak, lloyd_peak});
+
+    enum class Mode { kDefault, kAuto, kForced };
+    auto run_train = [&](size_t room, Mode mode) {
+      ailego::Params level, params;
+      if (mode != Mode::kDefault) {
+        level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+      }
+      if (mode == Mode::kForced) {
+        level.set(core::CLUSTER_TRAINING_STORAGE_PATH, path + ".paged");
+      }
+      level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, fc.chain);
+      level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+      params.set(key, level);
+      params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, std::to_string(fc.k));
+      core::IVFBuilder builder;
+      EXPECT_EQ(0, builder.init(meta, params));
+      const size_t fixed = pool.external_used() + pool.metadata_used();
+      EXPECT_GT(pool.capacity(), fixed + room);
+      ailego::MemoryReservation filler;
+      filler.add(pool.capacity() - fixed - room);
+      return builder.train(threads, provider);
+    };
+
+    for (const size_t room :
+         {old_resident - 1, old_resident, old_resident + 1, exact_resident - 1,
+          exact_resident, exact_resident + 1}) {
+      SCOPED_TRACE(::testing::Message() << fc.label << " room=" << room);
+      EXPECT_EQ(0, run_train(room, Mode::kAuto));
+    }
+    EXPECT_EQ(0, run_train(old_resident + 1, Mode::kDefault));
+    EXPECT_EQ(0, run_train(old_resident + 1, Mode::kForced));
+
+    // Verify failure under an impossible budget releases all temporary
+    // reservations so subsequent training succeeds cleanly.
+    const size_t baseline_ext = pool.external_used();
+    EXPECT_EQ(core::IndexError_NoMemory, run_train(64UL << 10, Mode::kAuto));
+    EXPECT_EQ(baseline_ext, pool.external_used());
+    EXPECT_EQ(0, run_train(exact_resident + (1UL << 20), Mode::kAuto));
+    EXPECT_EQ(baseline_ext, pool.external_used());
+  }
+
+  // Unmodeled storage-backed holders report kUnknownIteratorWorkspace so
+  // auto-paging conservatively avoids assuming a resident matrix fits.
+  struct UnmodeledBudgetedHolder : core::IndexHolder,
+                                   core::BudgetedInputPolicy {
+    size_t count() const override {
+      return 0;
+    }
+    size_t dimension() const override {
+      return 0;
+    }
+    core::IndexMeta::DataType data_type() const override {
+      return core::IndexMeta::DT_FP32;
+    }
+    size_t element_size() const override {
+      return 0;
+    }
+    bool multipass() const override {
+      return true;
+    }
+    bool budget_workspace() const override {
+      return true;
+    }
+    Iterator::Pointer create_iterator() override {
+      return nullptr;
+    }
+  };
+  UnmodeledBudgetedHolder unmodeled;
+  EXPECT_EQ(core::BudgetedInputPolicy::kUnknownIteratorWorkspace,
+            core::HolderIteratorWorkspaceBytes(&unmodeled));
+}
+
 TEST(IVFTraining, SphericalKmc2NormCapacityMonotonicity) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();
