@@ -2502,6 +2502,184 @@ TEST_P(ParquetReadBudgetTest, DefaultBatchFetchSharesStreamingDecode) {
   }
 }
 
+TEST_P(ParquetReadBudgetTest, BatchFetchRecoversChunkSizeAcrossPhysicalBlocks) {
+  auto make_payload = [](size_t len, int seed) {
+    std::string s = "b" + std::to_string(seed) + "_";
+    s.append(len - s.size(), static_cast<char>('a' + (seed % 26)));
+    return s;
+  };
+  auto make_vec = [](int id) {
+    std::vector<float> v(4, 0.0f);
+    v[0] = static_cast<float>(id % 31);
+    v[1] = static_cast<float>(id % 17);
+    v[2] = 1.0f;
+    v[3] = static_cast<float>(id % 7);
+    return v;
+  };
+
+  auto run_layout = [&](const std::string &name,
+                        const std::vector<std::pair<int, size_t>> &blocks,
+                        bool with_vector, bool with_added_column,
+                        size_t headroom_bytes, int64_t max_alloc_bytes,
+                        int64_t *first_alloc_out = nullptr) {
+    SCOPED_TRACE(name);
+    if (collection_) {
+      ASSERT_TRUE(collection_->close().ok());
+      collection_.reset();
+    }
+    FileHelper::RemoveDirectory(path_);
+
+    CollectionSchema schema(name);
+    schema.set_max_doc_count_per_segment(100000);
+    schema.add_field(
+        std::make_shared<FieldSchema>("id", DataType::INT32, false));
+    schema.add_field(
+        std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+    if (with_vector) {
+      schema.add_field(std::make_shared<FieldSchema>(
+          "vec", DataType::VECTOR_FP32, 4, false,
+          std::make_shared<FlatIndexParams>(MetricType::L2)));
+    }
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+    struct ExpectedRow {
+      std::string pk;
+      int id;
+      size_t payload_len;
+      int seed;
+    };
+    std::vector<std::vector<ExpectedRow>> per_block;
+    int next_id = 0;
+    for (size_t b = 0; b < blocks.size(); ++b) {
+      const int rows = blocks[b].first;
+      const size_t len = blocks[b].second;
+      std::vector<ExpectedRow> block_rows;
+      block_rows.reserve(rows);
+      for (int off = 0; off < rows; off += 256) {
+        const int batch_n = std::min(256, rows - off);
+        std::vector<Doc> docs(batch_n);
+        for (int i = 0; i < batch_n; ++i) {
+          const int id = next_id++;
+          // Keep wide blocks dictionary-encoded (1 x 768 KiB dict page < 1 MiB)
+          // so 1 row fits cleanly under tight headroom while 2+ rows force
+          // chunk_size down to 1.
+          const int seed = len >= (64u << 10) ? 0 : (id % 16);
+          const std::string pk = "pk_" + std::to_string(id);
+          docs[i].set_pk(pk);
+          docs[i].set<int32_t>("id", id);
+          docs[i].set<std::string>("payload", make_payload(len, seed));
+          if (with_vector) {
+            docs[i].set<std::vector<float>>("vec", make_vec(id));
+          }
+          block_rows.push_back({pk, id, len, seed});
+        }
+        ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+      }
+      ASSERT_TRUE(collection_->flush().ok());
+      per_block.push_back(std::move(block_rows));
+    }
+
+    if (with_added_column) {
+      auto extra =
+          std::make_shared<FieldSchema>("extra", DataType::INT64, false);
+      ASSERT_TRUE(collection_->add_column(extra, "id + 100").ok());
+    }
+    ASSERT_NO_FATAL_FAILURE(reopen());
+
+    // Pick 4 rows from every wide block and the tail 96 rows from every narrow
+    // block so narrow blocks would degrade ~30x if chunk_size stayed at 1.
+    std::vector<ExpectedRow> selected;
+    for (size_t b = 0; b < blocks.size(); ++b) {
+      const auto &rows = per_block[b];
+      if (blocks[b].second >= (64u << 10)) {
+        const int take = std::min<int>(4, static_cast<int>(rows.size()));
+        for (int i = 0; i < take; ++i) selected.push_back(rows[i]);
+      } else {
+        const int take = std::min<int>(96, static_cast<int>(rows.size()));
+        for (size_t i = rows.size() - take; i < rows.size(); ++i) {
+          selected.push_back(rows[i]);
+        }
+      }
+    }
+
+    std::vector<std::string> asc;
+    asc.reserve(selected.size());
+    for (const auto &row : selected) asc.push_back(row.pk);
+    std::vector<std::string> desc(asc.rbegin(), asc.rend());
+    std::vector<std::string> rnd = asc;
+    std::mt19937 rng(7331);
+    std::shuffle(rnd.begin(), rnd.end(), rng);
+
+    auto *arrow_pool = detail::parquet_memory_pool();
+    for (bool include_vector : {true, false}) {
+      for (const auto &[order_name, keys] :
+           std::vector<std::pair<const char *, const std::vector<std::string> *>>{
+               {"asc", &asc}, {"desc", &desc}, {"rnd", &rnd}}) {
+        SCOPED_TRACE(std::string("include_vector=") +
+                     (include_vector ? "true" : "false") +
+                     " order=" + order_name);
+        Pressure pressure(headroom_bytes);
+        ASSERT_TRUE(pressure.active());
+        const int64_t before = arrow_pool->total_bytes_allocated();
+        auto res = collection_->fetch(*keys, {}, include_vector);
+        const int64_t delta = arrow_pool->total_bytes_allocated() - before;
+        ASSERT_TRUE(res.has_value()) << res.error().message();
+        ASSERT_EQ(res->size(), selected.size());
+        for (const auto &exp : selected) {
+          const auto &doc = res->at(exp.pk);
+          ASSERT_NE(doc, nullptr) << exp.pk;
+          EXPECT_EQ(doc->get<int32_t>("id"), exp.id);
+          auto payload = doc->get<std::string>("payload");
+          ASSERT_TRUE(payload.has_value());
+          EXPECT_EQ(payload->size(), exp.payload_len);
+          EXPECT_EQ(payload->rfind("b" + std::to_string(exp.seed) + "_", 0),
+                    0u);
+          if (with_added_column) {
+            EXPECT_EQ(doc->get<int64_t>("extra"), exp.id + 100);
+          }
+          if (with_vector && include_vector) {
+            auto vec = doc->get<std::vector<float>>("vec");
+            ASSERT_TRUE(vec.has_value());
+            EXPECT_EQ(*vec, make_vec(exp.id));
+          }
+        }
+        EXPECT_LT(delta, max_alloc_bytes);
+        if (first_alloc_out && *first_alloc_out == 0) {
+          *first_alloc_out = delta;
+        }
+      }
+    }
+  };
+
+  // 1. Wide block (16 x 768 KiB) -> narrow block (1024 x 4 KiB) under 3.5 MiB
+  // headroom: wide block forces chunk_size down to 1, while the 4 MiB narrow
+  // column cannot fit in full-column cache and must stream. Resetting
+  // chunk_size per physical block keeps total allocations around ~88 MiB
+  // (matching narrow-first order) instead of multi-hundred-MiB/GiB per-key
+  // decoding.
+  int64_t wide_first_alloc = 0;
+  ASSERT_NO_FATAL_FAILURE(run_layout(
+      "wide_then_narrow", {{16, 768u << 10}, {1024, 4u << 10}},
+      /*with_vector=*/false, /*with_added_column=*/false, 3584u << 10,
+      128LL << 20, &wide_first_alloc));
+
+  // 2. Reverse layout: narrow block -> wide block with vector column.
+  int64_t narrow_first_alloc = 0;
+  ASSERT_NO_FATAL_FAILURE(run_layout(
+      "narrow_then_wide_vec", {{1024, 4u << 10}, {16, 768u << 10}},
+      /*with_vector=*/true, /*with_added_column=*/false, 3584u << 10,
+      128LL << 20, &narrow_first_alloc));
+  EXPECT_LT(std::abs(wide_first_alloc - narrow_first_alloc), 8LL << 20);
+
+  // 3. Alternating flushes + add_column (sibling single-column Parquet files
+  // must not split primary GLOBAL_DOC_ID block boundaries).
+  ASSERT_NO_FATAL_FAILURE(run_layout(
+      "alternating_with_ddl",
+      {{8, 768u << 10}, {1024, 4u << 10}, {8, 768u << 10}, {1024, 4u << 10}},
+      /*with_vector=*/true, /*with_added_column=*/true, 3584u << 10,
+      256LL << 20));
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 

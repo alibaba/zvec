@@ -1707,83 +1707,120 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
   const bool need_vectors =
       include_vector && !collection_schema_->vector_fields().empty();
 
-  // Keep the discovered chunk_size across subsequent chunks so large requests
-  // under tight budgets do not repeatedly probe oversized batches.
-  size_t chunk_size = targets.size();
-  size_t start = 0;
+  // Partition sorted targets by persisted primary data block (identified by
+  // GLOBAL_DOC_ID so sibling files added by DDL do not split logical row
+  // ranges), plus one trailing range for any rows in the writing store. Each
+  // physical block starts fresh and preserves its discovered chunk_size within
+  // that block without ever spanning across block boundaries.
+  std::vector<int> primary_block_ends;
+  const auto &scalar_blocks = get_persist_block_metas(BlockType::SCALAR);
+  int primary_row_end = 0;
+  for (const auto &block : scalar_blocks) {
+    if (!block.contain_column(GLOBAL_DOC_ID) || block.doc_count_ == 0) continue;
+    primary_row_end += static_cast<int>(block.doc_count_);
+    primary_block_ends.push_back(primary_row_end);
+  }
+  if (primary_block_ends.empty() && !scalar_blocks.empty() &&
+      !scalar_blocks[0].columns().empty()) {
+    const auto &anchor_col = scalar_blocks[0].columns()[0];
+    for (const auto &block : scalar_blocks) {
+      if (!block.contain_column(anchor_col) || block.doc_count_ == 0) continue;
+      primary_row_end += static_cast<int>(block.doc_count_);
+      primary_block_ends.push_back(primary_row_end);
+    }
+  }
+
   std::vector<int> chunk_rows;
-  while (start < targets.size()) {
-    const size_t count = std::min(chunk_size, targets.size() - start);
-    chunk_rows.resize(count);
-    for (size_t i = 0; i < count; ++i) {
-      chunk_rows[i] = targets[start + i].row;
-    }
-
-    auto table_res = fetch_unsafe(columns, chunk_rows);
-    if (!table_res.ok()) {
-      if (table_res.status().IsOutOfMemory()) {
-        if (count == 1) {
-          return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                            table_res.status().message()));
-        }
-        chunk_size = std::max<size_t>(1, count / 2);
-        continue;
-      }
-      return fallback();
-    }
-    auto table = std::move(*table_res);
-    if (!table || table->num_rows() != static_cast<int64_t>(count) ||
-        table->num_columns() != static_cast<int>(columns.size()) ||
-        !table->Validate().ok()) {
-      return fallback();
-    }
-    DocPtrList docs(count);
-    for (auto &doc : docs) doc = std::make_shared<Doc>();
-    for (size_t col = 0; col < columns.size(); ++col) {
-      const auto &name = columns[col];
-      if (table->field(col)->name() != name) return fallback();
-      size_t offset = 0;
-      for (const auto &chunk : table->column(col)->chunks()) {
-        if (name == GLOBAL_DOC_ID) {
-          auto ids = std::dynamic_pointer_cast<arrow::UInt64Array>(chunk);
-          if (!ids || ids->null_count() != 0) return fallback();
-          for (int64_t row = 0; row < ids->length(); ++row) {
-            docs[offset + row]->set_doc_id(ids->Value(row));
-          }
-        } else if (name == USER_ID) {
-          auto pks = std::dynamic_pointer_cast<arrow::StringArray>(chunk);
-          if (!pks || pks->null_count() != 0) return fallback();
-          for (int64_t row = 0; row < pks->length(); ++row) {
-            docs[offset + row]->set_pk(std::string(pks->GetView(row)));
-          }
-        } else {
-          auto *field = collection_schema_->get_field(name);
-          if (!field || !ConvertArrowColumnToDocFields(chunk.get(), *field,
-                                                       docs.begin() + offset)
-                             .ok()) {
-            return fallback();
-          }
-        }
-        offset += chunk->length();
+  size_t range_begin = 0;
+  while (range_begin < targets.size()) {
+    auto end_it = std::upper_bound(primary_block_ends.begin(),
+                                   primary_block_ends.end(),
+                                   targets[range_begin].row);
+    size_t range_end = targets.size();
+    if (end_it != primary_block_ends.end()) {
+      const int block_end = *end_it;
+      range_end = range_begin + 1;
+      while (range_end < targets.size() && targets[range_end].row < block_end) {
+        ++range_end;
       }
     }
-    // Release budgeted Arrow buffers before populating vectors or fetching the
-    // next chunk.
-    table.reset();
 
-    if (need_vectors) {
+    size_t chunk_size = range_end - range_begin;
+    size_t start = range_begin;
+    while (start < range_end) {
+      const size_t count = std::min(chunk_size, range_end - start);
+      chunk_rows.resize(count);
       for (size_t i = 0; i < count; ++i) {
-        if (!populate_doc_vectors_unsafe(targets[start + i].row,
-                                         doc_ids[targets[start + i].pos],
-                                         docs[i].get())) {
-          docs[i].reset();
+        chunk_rows[i] = targets[start + i].row;
+      }
+
+      auto table_res = fetch_unsafe(columns, chunk_rows);
+      if (!table_res.ok()) {
+        if (table_res.status().IsOutOfMemory()) {
+          if (count == 1) {
+            return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                              table_res.status().message()));
+          }
+          chunk_size = std::max<size_t>(1, count / 2);
+          continue;
+        }
+        return fallback();
+      }
+      auto table = std::move(*table_res);
+      if (!table || table->num_rows() != static_cast<int64_t>(count) ||
+          table->num_columns() != static_cast<int>(columns.size()) ||
+          !table->Validate().ok()) {
+        return fallback();
+      }
+      DocPtrList docs(count);
+      for (auto &doc : docs) doc = std::make_shared<Doc>();
+      for (size_t col = 0; col < columns.size(); ++col) {
+        const auto &name = columns[col];
+        if (table->field(col)->name() != name) return fallback();
+        size_t offset = 0;
+        for (const auto &chunk : table->column(col)->chunks()) {
+          if (name == GLOBAL_DOC_ID) {
+            auto ids = std::dynamic_pointer_cast<arrow::UInt64Array>(chunk);
+            if (!ids || ids->null_count() != 0) return fallback();
+            for (int64_t row = 0; row < ids->length(); ++row) {
+              docs[offset + row]->set_doc_id(ids->Value(row));
+            }
+          } else if (name == USER_ID) {
+            auto pks = std::dynamic_pointer_cast<arrow::StringArray>(chunk);
+            if (!pks || pks->null_count() != 0) return fallback();
+            for (int64_t row = 0; row < pks->length(); ++row) {
+              docs[offset + row]->set_pk(std::string(pks->GetView(row)));
+            }
+          } else {
+            auto *field = collection_schema_->get_field(name);
+            if (!field || !ConvertArrowColumnToDocFields(chunk.get(), *field,
+                                                         docs.begin() + offset)
+                               .ok()) {
+              return fallback();
+            }
+          }
+          offset += chunk->length();
         }
       }
+      // Release budgeted Arrow buffers before populating vectors or fetching the
+      // next chunk.
+      table.reset();
+
+      if (need_vectors) {
+        for (size_t i = 0; i < count; ++i) {
+          if (!populate_doc_vectors_unsafe(targets[start + i].row,
+                                           doc_ids[targets[start + i].pos],
+                                           docs[i].get())) {
+            docs[i].reset();
+          }
+        }
+      }
+      for (size_t i = 0; i < count; ++i) {
+        result[targets[start + i].pos] = std::move(docs[i]);
+      }
+      start += count;
     }
-    for (size_t i = 0; i < count; ++i) {
-      result[targets[start + i].pos] = std::move(docs[i]);
-    }
-    start += count;
+    range_begin = range_end;
   }
   return result;
 } catch (const std::bad_alloc &) {
