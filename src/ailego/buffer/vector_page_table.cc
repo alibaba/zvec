@@ -1409,10 +1409,15 @@ int VecBufferPool::init() {
   writeback_staging_size_ = staging_charge;
   writeback_staging_projection_ = staging_projection;
 #if defined(__linux__) && !defined(__ANDROID__)
-  // An optional io_uring stage owns its reservation. Leave enough room for
-  // the initial data page and slab header before trying the optional path.
+  // An optional io_uring stage owns its reservation. Skip it for temporary
+  // discard-on-close scratch files so optional writeback staging cannot
+  // preempt mandatory training workspace; temporary files still coalesce
+  // contiguous dirty pages through the mandatory writeback_staging_ buffer.
+  // Leave enough room for the initial data page and slab header before trying
+  // the optional path.
   const size_t io_staging_charge = kBlockingAioBatchSize * kVectorPageSize;
-  if (writable_ && io_backend_type_ == IOBackendType::kIoUring &&
+  if (writable_ && !discard_on_close_ &&
+      io_backend_type_ == IOBackendType::kIoUring &&
       !pool.under_process_rss_pressure() &&
       pool.available() >= io_staging_charge + 2 * kVectorPageSize) {
     try {

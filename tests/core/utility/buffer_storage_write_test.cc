@@ -100,10 +100,21 @@ class BufferStorageWriteTest : public ::testing::Test {
 };
 
 TEST_F(BufferStorageWriteTest, TrainingScratchPreservesDataAcrossPageBoundary) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t before_meta = pool.metadata_used();
   const size_t bytes = 2 * ailego::kVectorPageSize + 17;
+  const size_t io_staging =
+      ailego::VecBufferPool::kWritebackBatchPages * ailego::kVectorPageSize;
+  ASSERT_GE(pool.available(), io_staging + 4 * ailego::kVectorPageSize);
   TemporaryBufferStorage::Pointer scratch;
   ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
                    file_path_, "zvec-test", bytes, &scratch));
+  const size_t pages = (bytes + 4096U - 1) / ailego::kVectorPageSize + 1;
+  const size_t mandatory_meta =
+      ailego::VecBufferPool::metadata_bytes_for_page_count(pages, true);
+  // Temporary discard-on-close storage must not lock optional Linux io_uring
+  // writeback staging even when ample pool headroom is available.
+  EXPECT_LT(pool.metadata_used() - before_meta, mandatory_meta + io_staging);
   std::array<char, 32> row{}, actual{};
   std::iota(row.begin(), row.end(), 1);
   ASSERT_EQ(0, scratch->write(bytes - row.size(), row.data(), row.size()));

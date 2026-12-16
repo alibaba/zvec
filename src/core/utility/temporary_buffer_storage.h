@@ -48,10 +48,10 @@ class TemporaryBufferStorage {
   TemporaryBufferStorage &operator=(const TemporaryBufferStorage &) = delete;
 
   // Minimum Buffer Pool overhead for a single-segment temporary workspace:
-  // file header + segment page table + AIO staging + one resident page +
-  // conservative page-aligned cold-start overhead (storage descriptors,
-  // eviction queue, and page allocator structures), plus Linux io_uring's
-  // optional writeback staging reservation when applicable.
+  // file header + segment page table + mandatory writeback staging + one
+  // resident page + conservative page-aligned cold-start overhead (storage
+  // descriptors, eviction queue, and page allocator structures). Temporary
+  // discard-on-close pools skip optional Linux io_uring writeback staging.
   static size_t EstimatedOverheadBytes(size_t payload_bytes) {
     if (payload_bytes == 0) return 0;
     auto sat_add = [](size_t a, size_t b) {
@@ -69,20 +69,7 @@ class TemporaryBufferStorage {
     const size_t cold_start =
         page != 0 ? ((kColdStartMinBytes + page - 1) / page) * page
                   : kColdStartMinBytes;
-    size_t extra = sat_add(page, cold_start);
-#if defined(__linux__) && !defined(__ANDROID__)
-    // VecBufferPool::init() on Linux may additionally lock a non-reclaimable
-    // io_uring writeback staging reservation until the temporary storage
-    // closes. Gate on the active process I/O backend so pread/libaio hosts do
-    // not overestimate; if a specific temporary filesystem rejects O_DIRECT
-    // and falls back to pread on an io_uring host, this remains a known
-    // conservative bound.
-    if (ailego::current_io_backend_type() == ailego::IOBackendType::kIoUring) {
-      extra = sat_add(extra, ailego::VecBufferPool::kWritebackBatchPages *
-                                 ailego::kVectorPageSize);
-    }
-#endif
-    return sat_add(metadata, extra);
+    return sat_add(metadata, sat_add(page, cold_start));
   }
 
   static int CreateEmptyWithDefault(const std::string &prefix,

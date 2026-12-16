@@ -983,8 +983,9 @@ TEST(IVFTraining, ResidentBatchImportAndTailFitOneWorkspace) {
 }
 
 TEST(IVFTraining, PagedTailFitsAlongsideOneBatchWorkspace) {
-  const size_t room = ailego::PoolPayloadBudget::storage_metadata_bytes(1) +
-                      2 * kTrainingBlock + 3 * kTrainingBlock / 4;
+  const size_t room =
+      ailego::VecBufferPool::metadata_bytes_for_page_count(1, true) +
+      2 * kTrainingBlock + 3 * kTrainingBlock / 4;
   for (bool explicit_path : {false, true}) {
     // Six batches exceed both the resident working set and paging overhead
     // under `room`. An explicit path forces paging even for smaller matrices.
@@ -1446,7 +1447,7 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
           (payload_bytes + 4096U - 1) / ailego::kVectorPageSize + 1;
       const size_t cold =
           ((192UL << 10) + page_bytes - 1) / page_bytes * page_bytes;
-      return ailego::PoolPayloadBudget::storage_metadata_bytes(pages, true) +
+      return ailego::VecBufferPool::metadata_bytes_for_page_count(pages, true) +
              page_bytes + cold;
     };
     uint32_t flat_count = 512U;
@@ -1604,6 +1605,102 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
         }
         EXPECT_EQ(before_timeouts, pool.stats().capacity_wait_timeouts);
       }
+    }
+  }
+
+  // 2c. Paging across VecBufferPool::init()'s optional io_uring writeback
+  // staging threshold (threshold - 1 / threshold / threshold + 1): temporary
+  // discard-on-close storage must not lock optional staging and starve
+  // mandatory Lloyd batch workspaces under auto-paging or explicit paging.
+  {
+    constexpr uint32_t kDim = 512U;
+    constexpr size_t kRowBytes = kDim * sizeof(float);
+    constexpr size_t kBatchBytes = kTrainingBatch * kRowBytes;
+    const size_t cold =
+        ((192UL << 10) + page_bytes - 1) / page_bytes * page_bytes;
+    uint32_t count = 4096U;
+    while (count < 32768U) {
+      const size_t mat = static_cast<size_t>(count) * kRowBytes;
+      const size_t pages = (mat + 4096U - 1) / ailego::kVectorPageSize + 1;
+      const size_t ov =
+          ailego::VecBufferPool::metadata_bytes_for_page_count(pages, true) +
+          page_bytes + cold;
+      if (mat > kBatchBytes && mat - kBatchBytes > ov + (1UL << 20)) break;
+      count += 512U;
+    }
+    const size_t mat = static_cast<size_t>(count) * kRowBytes;
+    const size_t pages = (mat + 4096U - 1) / ailego::kVectorPageSize + 1;
+    const size_t mandatory_meta =
+        ailego::VecBufferPool::metadata_bytes_for_page_count(pages, true);
+    const size_t io_staging =
+        ailego::VecBufferPool::kWritebackBatchPages * ailego::kVectorPageSize;
+    const size_t threshold =
+        mandatory_meta + io_staging + 2 * ailego::kVectorPageSize;
+    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(
+                     std::max<size_t>(64UL << 20, threshold + (32UL << 20))));
+
+    const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, kDim);
+    core::IndexMeta meta(core::IndexMeta::DT_FP32, kDim);
+    meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+    auto holder =
+        std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+            kDim);
+    ailego::NumericalVector<float> vec(kDim);
+    for (uint32_t i = 0; i < count; ++i) {
+      vec[0] = static_cast<float>(i);
+      holder->emplace(i, vec);
+    }
+
+    for (const bool explicit_path : {false, true}) {
+      SCOPED_TRACE(explicit_path ? "explicit_paging" : "auto_paging");
+      ailego::Params level, params;
+      level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+      if (explicit_path) {
+        level.set(core::CLUSTER_TRAINING_STORAGE_PATH,
+                  path + ".staging_boundary");
+      }
+      level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+      level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
+      params.set(key, level);
+      params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+
+      const size_t baseline_ext = pool.external_used();
+      for (const size_t room : {threshold - 1, threshold, threshold + 1}) {
+        SCOPED_TRACE(::testing::Message() << "room=" << room);
+        core::IVFBuilder builder;
+        ASSERT_EQ(0, builder.init(meta, params));
+        const size_t fixed = pool.external_used() + pool.metadata_used();
+        ASSERT_GT(pool.capacity(), fixed + room);
+        ailego::MemoryReservation filler;
+        filler.add(pool.capacity() - fixed - room);
+        ASSERT_EQ(0, builder.train(threads, holder));
+      }
+      EXPECT_EQ(baseline_ext, pool.external_used());
+
+      // Tight failure releases reservations cleanly and retries at `threshold`.
+      {
+        core::IVFBuilder retry_builder;
+        ASSERT_EQ(0, retry_builder.init(meta, params));
+        {
+          const size_t fixed = pool.external_used() + pool.metadata_used();
+          ailego::MemoryReservation filler;
+          filler.add(pool.capacity() - fixed - (64UL << 10));
+          EXPECT_EQ(core::IndexError_NoMemory,
+                    retry_builder.train(threads, holder));
+        }
+        EXPECT_EQ(baseline_ext, pool.external_used());
+        {
+          const size_t fixed = pool.external_used() + pool.metadata_used();
+          ailego::MemoryReservation filler;
+          filler.add(pool.capacity() - fixed - threshold);
+          ASSERT_EQ(0, retry_builder.train(threads, holder));
+        }
+        ASSERT_EQ(0, retry_builder.build(threads, holder));
+        test_util::RemoveTestFiles(path);
+        CheckTrainedIVF(retry_builder, path, key, vec.data(), query_meta,
+                        count - 1);
+      }
+      EXPECT_EQ(baseline_ext, pool.external_used());
     }
   }
 

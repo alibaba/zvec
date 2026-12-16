@@ -108,7 +108,9 @@ TEST(OptKmeansCluster, CosineRecordsKeepNormSeparateFromLloydCoordinates) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  const size_t overhead = VecBufferPool::metadata_bytes_for_page_count(1, true);
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
+                   std::max<size_t>(16UL << 20, overhead + (8UL << 20))));
   auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
   IndexMeta raw(IndexMeta::DT_FP32, 8);
   raw.set_metric("Cosine", 0, Params());
@@ -231,7 +233,8 @@ TEST(OptKmeansCluster, RotatedIntegerCentroidsUseDecodedCoordinates) {
   const auto previous = pool.capacity();
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   for (const bool buffered : {false, true}) {
-    ASSERT_EQ(0, pool.init(buffered ? (64U << 20) : 0));
+    ASSERT_EQ(
+        0, PoolPayloadBudget::get_instance().init(buffered ? (64U << 20) : 0));
     Params params;
     if (buffered)
       params.set(CLUSTER_TRAINING_STORAGE_PATH, "./rotated-integer-training");
@@ -242,7 +245,7 @@ TEST(OptKmeansCluster, RotatedIntegerCentroidsUseDecodedCoordinates) {
     }
   }
   // Both stores must size the tail using decoded coordinates.
-  ASSERT_EQ(0, pool.init(64U << 20));
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(64U << 20));
   for (bool paged : {false, true}) {
     Params params;
     params.set(CLUSTER_BUDGET_WORKSPACE, true);
@@ -440,7 +443,9 @@ TEST(OptKmeansCluster, PublicationRespectsBudgetAndPreservesSeeds) {
   };
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  const size_t overhead = VecBufferPool::metadata_bytes_for_page_count(1, true);
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
+                   std::max<size_t>(16UL << 20, overhead + (8UL << 20))));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   const auto baseline = pool.external_used();
   auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
@@ -510,7 +515,9 @@ class HolderTrainingTest : public ::testing::TestWithParam<HolderTrainingCase> {
 TEST(OptKmeansCluster, ResidentImportFailurePreservesSeedsAndCanRetry) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  const size_t overhead = VecBufferPool::metadata_bytes_for_page_count(1, true);
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
+                   std::max<size_t>(16UL << 20, overhead + (8UL << 20))));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   const auto baseline = pool.external_used();
   constexpr size_t batch = TurboKmeansContext<float>::BatchCount;
@@ -551,7 +558,10 @@ TEST(OptKmeansCluster, ResidentImportFailurePreservesSeedsAndCanRetry) {
 TEST(OptKmeansCluster, BudgetedKmc2TrainsOnFullBatchesAndTail) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(32UL << 20));
+  ASSERT_EQ(
+      0, PoolPayloadBudget::get_instance().init(std::max<size_t>(
+             32UL << 20, VecBufferPool::metadata_bytes_for_page_count(1, true) +
+                             (8UL << 20))));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   auto threads = std::make_shared<SingleQueueIndexThreads>(2, false);
   constexpr size_t count = 2 * TurboKmeansContext<float>::BatchCount + 1;
@@ -584,7 +594,7 @@ TEST(OptKmeansCluster, BudgetedKmc2TrainsOnFullBatchesAndTail) {
 TEST(OptKmeansCluster, ExternalMatrixBudgetFailureCanRetry) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(64UL << 20));
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(64UL << 20));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   constexpr size_t batch =
       zvec::turbo::NumericalKmeansContext<float>::BatchCount;
@@ -676,7 +686,10 @@ TEST_P(HolderTrainingTest, MatchesMountedFeatures) {
       const auto previous = pool.capacity();
       auto restore =
           ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-      ASSERT_EQ(0, pool.init(16UL << 20));
+      const size_t overhead =
+          VecBufferPool::metadata_bytes_for_page_count(1, true);
+      ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
+                       std::max<size_t>(16UL << 20, overhead + (8UL << 20))));
       for (bool paged : {false, true}) {
         SCOPED_TRACE(paged);
         Params params;
@@ -1489,7 +1502,9 @@ TEST(OptKmeansCluster, BudgetedEmptyPathEnforcesBudgetAndPagesLargeMatrix) {
 
   // 1. Small matrix with CLUSTER_BUDGET_WORKSPACE=true and empty path must
   //    still charge its feature matrix against MemoryLimitPool.
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  const size_t overhead = VecBufferPool::metadata_bytes_for_page_count(1, true);
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
+                   std::max<size_t>(16UL << 20, overhead + (8UL << 20))));
   {
     constexpr size_t kDim = 256;
     constexpr size_t kCount = 64;  // 64 KiB feature matrix
@@ -1556,7 +1571,7 @@ TEST(OptKmeansCluster, BudgetedEmptyPathEnforcesBudgetAndPagesLargeMatrix) {
     // while staying strictly below the resident matrix size.
     const size_t base_pages = (6UL << 20) / kVectorPageSize + 2;
     const size_t base_overhead =
-        PoolPayloadBudget::storage_metadata_bytes(base_pages, true) +
+        VecBufferPool::metadata_bytes_for_page_count(base_pages, true) +
         MemoryLimitPool::page_buffer_size() + (192UL << 10);
     const size_t room =
         std::max<size_t>(4UL << 20, base_overhead + (1UL << 20));
