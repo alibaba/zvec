@@ -90,64 +90,129 @@ std::vector<SegmentMeta::Ptr> SegmentManager::get_segments_meta() const {
   return segments_meta;
 }
 
+std::vector<SegmentMeta::Ptr>
+SegmentManager::PreparedColumnBatch::segment_metas() const {
+  std::vector<SegmentMeta::Ptr> metas;
+  metas.reserve(changes_.size());
+  for (const auto &change : changes_) {
+    if (change.meta) {
+      metas.push_back(change.meta);
+    }
+  }
+  std::sort(metas.begin(), metas.end(),
+            [](const SegmentMeta::Ptr &a, const SegmentMeta::Ptr &b) {
+              return a->min_doc_id() < b->min_doc_id();
+            });
+  return metas;
+}
+
+void SegmentManager::PreparedColumnBatch::disarm_all() noexcept {
+  for (auto &change : changes_) {
+    if (change.disarm) {
+      change.disarm();
+    }
+  }
+}
+
+void SegmentManager::PreparedColumnBatch::publish_and_retire() {
+  // Serial publish: Collection holds schema and write locks, and prepared
+  // state swaps do not spawn threads or perform fallible work.
+  for (auto &change : changes_) {
+    if (change.publish) {
+      change.publish();
+    }
+  }
+  for (auto &change : changes_) {
+    if (change.retire) {
+      change.retire();
+    }
+  }
+  changes_.clear();
+}
+
 namespace {
 template <typename Prepare>
-Status ChangeColumn(const std::vector<Segment::Ptr> &segments, int concurrency,
-                    Prepare prepare) {
+Status PrepareColumnBatch(const std::vector<Segment::Ptr> &segments,
+                          int concurrency,
+                          std::vector<Segment::PreparedColumnChange> *changes,
+                          Prepare prepare) {
   if (concurrency <= 0) {
     concurrency =
         std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
   }
 
-  // Collection holds the schema and write locks across both phases. Finish
-  // admission on every segment before changing any live index or block.
-  std::vector<Segment::ApplyColumn> pending(segments.size());
-  auto run = [&](bool publish) {
-    for (size_t i = 0; i < segments.size(); i += concurrency) {
-      std::vector<std::future<Status>> futures;
-      const size_t end = std::min(i + concurrency, segments.size());
-      for (size_t j = i; j < end; ++j) {
-        if (publish && !pending[j]) continue;
-        futures.emplace_back(std::async(std::launch::async, [&, j]() {
-          if (publish) {
-            auto apply = std::move(pending[j]);
-            return apply();
-          }
-          return prepare(*segments[j],
-                         segments.size() > 1 ? &pending[j] : nullptr);
-        }));
-      }
-      for (auto &future : futures) {
-        auto s = future.get();
-        if (!s.ok()) return s;
+  std::vector<Segment::PreparedColumnChange> pending(segments.size());
+  for (size_t i = 0; i < segments.size(); i += concurrency) {
+    std::vector<std::future<Status>> futures;
+    const size_t end = std::min(i + concurrency, segments.size());
+    futures.reserve(end - i);
+    for (size_t j = i; j < end; ++j) {
+      futures.emplace_back(std::async(std::launch::async, [&, j]() {
+        return prepare(*segments[j], &pending[j]);
+      }));
+    }
+    Status first_error = Status::OK();
+    // Always join all futures in this wave before returning so no worker
+    // accesses `pending` while it unwinds on failure.
+    for (auto &future : futures) {
+      auto s = future.get();
+      if (first_error.ok() && !s.ok()) {
+        first_error = std::move(s);
       }
     }
-    return Status::OK();
-  };
-  auto s = run(false);
-  return s.ok() ? run(true) : s;
+    if (!first_error.ok()) {
+      return first_error;
+    }
+  }
+  *changes = std::move(pending);
+  return Status::OK();
 }
 }  // namespace
+
+Status SegmentManager::prepare_add_column(const FieldSchema::Ptr &column_schema,
+                                          const std::string &expression,
+                                          int concurrency,
+                                          PreparedColumnBatch *batch) {
+  return PrepareColumnBatch(
+      get_segments(), concurrency, &batch->changes_,
+      [&](Segment &segment, Segment::PreparedColumnChange *prepared) {
+        return segment.add_column(column_schema, expression, {concurrency},
+                                  prepared);
+      });
+}
+
+Status SegmentManager::prepare_alter_column(
+    const std::string &column_name, const FieldSchema::Ptr &new_column_schema,
+    int concurrency, PreparedColumnBatch *batch) {
+  return PrepareColumnBatch(
+      get_segments(), concurrency, &batch->changes_,
+      [&](Segment &segment, Segment::PreparedColumnChange *prepared) {
+        return segment.alter_column(column_name, new_column_schema,
+                                    {concurrency}, prepared);
+      });
+}
 
 Status SegmentManager::add_column(const FieldSchema::Ptr &column_schema,
                                   const std::string &expression,
                                   int concurrency) {
-  return ChangeColumn(get_segments(), concurrency,
-                      [&](Segment &segment, Segment::ApplyColumn *apply) {
-                        return segment.add_column(column_schema, expression,
-                                                  {concurrency}, apply);
-                      });
+  PreparedColumnBatch batch;
+  auto s = prepare_add_column(column_schema, expression, concurrency, &batch);
+  CHECK_RETURN_STATUS(s);
+  batch.disarm_all();
+  batch.publish_and_retire();
+  return Status::OK();
 }
 
 Status SegmentManager::alter_column(const std::string &column_name,
                                     const FieldSchema::Ptr &new_column_schema,
                                     int concurrency) {
-  return ChangeColumn(get_segments(), concurrency,
-                      [&](Segment &segment, Segment::ApplyColumn *apply) {
-                        return segment.alter_column(column_name,
-                                                    new_column_schema,
-                                                    {concurrency}, apply);
-                      });
+  PreparedColumnBatch batch;
+  auto s = prepare_alter_column(column_name, new_column_schema, concurrency,
+                                &batch);
+  CHECK_RETURN_STATUS(s);
+  batch.disarm_all();
+  batch.publish_and_retire();
+  return Status::OK();
 }
 
 Status SegmentManager::drop_column(const std::string &column_name) {

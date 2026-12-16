@@ -103,17 +103,23 @@ class Segment {
   virtual bool has_record() = 0;
 
   // ---- Schema and index mutation -----------------------------------------
-  // SegmentManager defers publication until all buffered readers are open.
-  using ApplyColumn = std::function<Status()>;
+  // Deferred column DDL handle for Prepare -> Commit -> Disarm -> Publish ->
+  // Retire. Prepared state owns unpublished artifacts until disarm() is called.
+  struct PreparedColumnChange {
+    SegmentMeta::Ptr meta;
+    std::function<void()> disarm;
+    std::function<void()> publish;
+    std::function<void()> retire;
+  };
   virtual Status add_column(FieldSchema::Ptr column_schema,
                             const std::string &expression,
                             const AddColumnOptions &options,
-                            ApplyColumn *apply = nullptr) = 0;
+                            PreparedColumnChange *prepared = nullptr) = 0;
 
   virtual Status alter_column(const std::string &column_name,
                               const FieldSchema::Ptr &new_column_schema,
                               const AlterColumnOptions &options,
-                              ApplyColumn *apply = nullptr) = 0;
+                              PreparedColumnChange *prepared = nullptr) = 0;
 
   virtual Status drop_column(const std::string &column_name) = 0;
 

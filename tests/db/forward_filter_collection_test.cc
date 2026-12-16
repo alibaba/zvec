@@ -1494,6 +1494,411 @@ TEST_P(ParquetReadBudgetTest, UnorderedBatchFetchMatchesForwardBudget) {
   }
 }
 
+TEST_P(ParquetReadBudgetTest, MultiSegmentIndexedDdlScalesUnderFixedBudget) {
+  auto count_segment_entries = [&](const std::string &seg_dir,
+                                   const std::string &prefix,
+                                   const std::string &suffix) {
+    size_t total = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(seg_dir)) {
+      const auto name = entry.path().filename().string();
+      if (name.size() >= prefix.size() + suffix.size() &&
+          name.compare(0, prefix.size(), prefix) == 0 &&
+          name.compare(name.size() - suffix.size(), suffix.size(), suffix) ==
+              0) {
+        ++total;
+      }
+    }
+    return total;
+  };
+  auto numeric_seg_dirs = [&]() {
+    std::vector<std::string> dirs;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      if (!entry.is_directory()) continue;
+      const auto name = entry.path().filename().string();
+      if (!name.empty() &&
+          std::all_of(name.begin(), name.end(),
+                      [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        dirs.push_back(entry.path().string());
+      }
+    }
+    std::sort(dirs.begin(), dirs.end());
+    return dirs;
+  };
+
+  // Run fixed-budget indexed add_column + rename across 1, 4, and 16 segments
+  // (4096 INT64 rows = 32 KiB per segment, concurrency = 1).
+  // At 4 segments: 128 KiB of INT64 values exceeds 104 KiB headroom.
+  // At 16 segments: 512 KiB of INT64 values exceeds 256 KiB headroom.
+  struct Case {
+    int segments;
+    size_t headroom_kib;
+  };
+  for (const auto &tc : std::vector<Case>{{1, 104}, {4, 104}, {16, 256}}) {
+    SCOPED_TRACE("segments=" + std::to_string(tc.segments));
+    if (collection_) {
+      ASSERT_TRUE(collection_->close().ok());
+      collection_.reset();
+    }
+    FileHelper::RemoveDirectory(path_);
+
+    CollectionSchema schema("ddl_scale_" + std::to_string(tc.segments));
+    schema.set_max_doc_count_per_segment(4096);
+    schema.add_field(
+        std::make_shared<FieldSchema>("value", DataType::INT64, false));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+    for (int seg = 0; seg < tc.segments; ++seg) {
+      for (int off = 0; off < 4096; off += 512) {
+        std::vector<Doc> batch(512);
+        for (int i = 0; i < 512; ++i) {
+          const int id = seg * 4096 + off + i;
+          batch[i].set_pk("pk_" + std::to_string(id));
+          batch[i].set<int64_t>("value", id);
+        }
+        ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(batch)));
+      }
+    }
+    ASSERT_TRUE(collection_->flush().ok());
+    ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+
+    auto indexed = std::make_shared<FieldSchema>(
+        "idx_col", DataType::INT64, false,
+        std::make_shared<InvertIndexParams>(true));
+    {
+      Pressure pressure(tc.headroom_kib << 10);
+      ASSERT_TRUE(pressure.active());
+      auto s = collection_->add_column(indexed, "value", {1});
+      ASSERT_TRUE(s.ok()) << s.message();
+    }
+    {
+      Pressure pressure(tc.headroom_kib << 10);
+      ASSERT_TRUE(pressure.active());
+      auto s = collection_->alter_column("idx_col", "idx_renamed", nullptr, {1});
+      ASSERT_TRUE(s.ok()) << s.message();
+    }
+
+    // Verify last-segment refusal leaves all earlier segments unchanged with no
+    // unpublished parquet or rocksdb artifacts left behind.
+    if (tc.segments == 4) {
+      const auto dirs = numeric_seg_dirs();
+      std::vector<size_t> parquet_before, idx_before;
+      for (const auto &d : dirs) {
+        parquet_before.push_back(count_segment_entries(d, "scalar.", ".parquet"));
+        idx_before.push_back(
+            count_segment_entries(d, "scalar.index.", ".rocksdb"));
+      }
+      {
+        // Enough for ~2-3 readers (~9 KiB each), refuses the last segment.
+        Pressure pressure(24u << 10);
+        ASSERT_TRUE(pressure.active());
+        auto s =
+            collection_->alter_column("idx_renamed", "idx_v2", nullptr, {1});
+        ASSERT_EQ(s.code(), StatusCode::RESOURCE_EXHAUSTED) << s.message();
+      }
+      for (size_t i = 0; i < dirs.size(); ++i) {
+        EXPECT_EQ(count_segment_entries(dirs[i], "scalar.", ".parquet"),
+                  parquet_before[i])
+            << dirs[i];
+        EXPECT_EQ(count_segment_entries(dirs[i], "scalar.index.", ".rocksdb"),
+                  idx_before[i])
+            << dirs[i];
+      }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    const int last_id = tc.segments * 4096 - 1;
+    SearchQuery q;
+    q.topk_ = 8;
+    q.filter_ = "idx_renamed = " + std::to_string(last_id);
+    q.output_fields_ = std::vector<std::string>{"value", "idx_renamed"};
+    auto res = collection_->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), 1u);
+    EXPECT_EQ((*res)[0]->pk(), "pk_" + std::to_string(last_id));
+    EXPECT_EQ((*res)[0]->get<int64_t>("idx_renamed"), last_id);
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, BufferedDdlCoversAllSixInvertIndexTransitions) {
+  auto count_scalar_index_dirs = [&]() {
+    size_t total = 0;
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(path_)) {
+      if (!entry.is_directory()) continue;
+      const auto name = entry.path().filename().string();
+      if (name.rfind("scalar.index.", 0) == 0 && name.size() >= 8 &&
+          name.compare(name.size() - 8, 8, ".rocksdb") == 0) {
+        ++total;
+      }
+    }
+    return total;
+  };
+
+  for (int num_segments : {1, 2}) {
+    SCOPED_TRACE("segments=" + std::to_string(num_segments));
+    if (collection_) {
+      ASSERT_TRUE(collection_->close().ok());
+      collection_.reset();
+    }
+    FileHelper::RemoveDirectory(path_);
+
+    CollectionSchema schema("ddl_six_transitions");
+    schema.set_max_doc_count_per_segment(1000);
+    schema.add_field(
+        std::make_shared<FieldSchema>("base", DataType::INT32, false));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+    for (int s = 0; s < num_segments; ++s) {
+      std::vector<Doc> docs(1000);
+      for (int i = 0; i < 1000; ++i) {
+        const int id = s * 1000 + i;
+        docs[i].set_pk("pk_" + std::to_string(id));
+        docs[i].set<int32_t>("base", id);
+      }
+      ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    }
+    ASSERT_TRUE(collection_->flush().ok());
+    ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+    ASSERT_EQ(count_scalar_index_dirs(), 0u);
+
+    // 1. No index -> No index
+    ASSERT_TRUE(collection_
+                    ->add_column(std::make_shared<FieldSchema>(
+                                     "plain_col", DataType::INT32, false),
+                                 "base")
+                    .ok());
+    EXPECT_EQ(count_scalar_index_dirs(), 0u);
+
+    // 2. No index -> Has index
+    ASSERT_TRUE(
+        collection_
+            ->add_column(std::make_shared<FieldSchema>(
+                             "idx1", DataType::INT32, false,
+                             std::make_shared<InvertIndexParams>(true)),
+                         "base")
+            .ok());
+    ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+    {
+      SearchQuery q;
+      q.topk_ = 8;
+      q.filter_ = "idx1 = 42";
+      auto res = collection_->query(q);
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      ASSERT_EQ(res->size(), 1u);
+      EXPECT_EQ((*res)[0]->pk(), "pk_42");
+    }
+
+    // 3. Existing index -> Add second indexed column
+    ASSERT_TRUE(
+        collection_
+            ->add_column(std::make_shared<FieldSchema>(
+                             "idx2", DataType::INT32, false,
+                             std::make_shared<InvertIndexParams>(true)),
+                         "base")
+            .ok());
+    ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+    {
+      SearchQuery q;
+      q.topk_ = 8;
+      q.filter_ = "idx2 = 77";
+      auto res = collection_->query(q);
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      ASSERT_EQ(res->size(), 1u);
+      EXPECT_EQ((*res)[0]->pk(), "pk_77");
+    }
+
+    // 4. Existing index -> Alter / rename indexed column
+    ASSERT_TRUE(
+        collection_->alter_column("idx2", "idx2_renamed", nullptr, {1}).ok());
+    ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+    {
+      SearchQuery q;
+      q.topk_ = 8;
+      q.filter_ = "idx2_renamed = 77";
+      auto res = collection_->query(q);
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      ASSERT_EQ(res->size(), 1u);
+      EXPECT_EQ((*res)[0]->pk(), "pk_77");
+    }
+
+    // 5. Multiple indexed columns -> Remove index on one column (keep idx1)
+    ASSERT_TRUE(
+        collection_
+            ->alter_column(
+                "idx2_renamed", "",
+                std::make_shared<FieldSchema>("idx2_renamed", DataType::INT64,
+                                              false),
+                {1})
+            .ok());
+    ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+    {
+      SearchQuery q;
+      q.topk_ = 8;
+      q.filter_ = "idx1 = 42";
+      q.output_fields_ = std::vector<std::string>{"idx1", "idx2_renamed"};
+      auto res = collection_->query(q);
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      ASSERT_EQ(res->size(), 1u);
+      EXPECT_EQ((*res)[0]->get<int64_t>("idx2_renamed"), 42);
+    }
+
+    // 6. Sole indexed column -> Remove last indexed column
+    ASSERT_TRUE(
+        collection_
+            ->alter_column(
+                "idx1", "",
+                std::make_shared<FieldSchema>("idx1", DataType::INT64, false),
+                {1})
+            .ok());
+    EXPECT_EQ(count_scalar_index_dirs(), 0u);
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    const std::string last_pk = "pk_" + std::to_string(num_segments * 1000 - 1);
+    auto fetched = collection_->fetch({"pk_0", last_pk});
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    EXPECT_EQ(fetched->at("pk_0")->get<int64_t>("idx1"), 0);
+    EXPECT_EQ(fetched->at(last_pk)->get<int64_t>("idx2_renamed"),
+              num_segments * 1000 - 1);
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, BufferedDdlCommitFailurePreservesOldArtifacts) {
+  auto next_manifest_path = [&]() {
+    uint32_t max_id = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      const auto name = entry.path().filename().string();
+      if (name.rfind("manifest.", 0) == 0) {
+        const auto id = static_cast<uint32_t>(std::stoul(name.substr(9)));
+        max_id = std::max(max_id, id);
+      }
+    }
+    return FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, max_id + 1);
+  };
+  auto snapshot_segment_entries = [&]() {
+    std::set<std::string> entries;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      if (!entry.is_directory()) continue;
+      const auto name = entry.path().filename().string();
+      if (name.empty() ||
+          !std::all_of(name.begin(), name.end(),
+                       [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        continue;
+      }
+      for (const auto &child :
+           std::filesystem::directory_iterator(entry.path())) {
+        entries.insert(name + "/" + child.path().filename().string());
+      }
+    }
+    return entries;
+  };
+
+  for (int num_segments : {1, 2}) {
+    SCOPED_TRACE("segments=" + std::to_string(num_segments));
+    if (collection_) {
+      ASSERT_TRUE(collection_->close().ok());
+      collection_.reset();
+    }
+    FileHelper::RemoveDirectory(path_);
+
+    CollectionSchema schema("ddl_commit_failure");
+    schema.set_max_doc_count_per_segment(1000);
+    schema.add_field(std::make_shared<FieldSchema>(
+        "value", DataType::INT32, false,
+        std::make_shared<InvertIndexParams>(true)));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+    for (int s = 0; s < num_segments; ++s) {
+      std::vector<Doc> docs(1000);
+      for (int i = 0; i < 1000; ++i) {
+        const int id = s * 1000 + i;
+        docs[i].set_pk("pk_" + std::to_string(id));
+        docs[i].set<int32_t>("value", id);
+      }
+      ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    }
+    ASSERT_TRUE(collection_->flush().ok());
+    // Seal the final writing segment so add_column goes directly into
+    // Prepare -> commit_schema_change_with_new_writing_segment without first
+    // triggering switch_to_new_segment_for_writing().
+    ASSERT_TRUE(collection_
+                    ->add_column(std::make_shared<FieldSchema>(
+                                     "seal", DataType::INT32, false),
+                                 "value", {1})
+                    .ok());
+    ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+
+    // Block manifest flush during add_column (indexed): new parquet files and
+    // index snapshots must be cleaned up, while committed files remain intact.
+    const auto before_add = snapshot_segment_entries();
+    auto idx_field = std::make_shared<FieldSchema>(
+        "extra", DataType::INT32, false,
+        std::make_shared<InvertIndexParams>(true));
+    {
+      const auto blocker = next_manifest_path();
+      ASSERT_TRUE(FileHelper::CreateDirectory(blocker));
+      auto s = collection_->add_column(idx_field, "value", {1});
+      ASSERT_FALSE(s.ok());
+      ASSERT_TRUE(FileHelper::RemoveDirectory(blocker));
+    }
+    EXPECT_EQ(snapshot_segment_entries(), before_add);
+
+    // Live collection must still serve queries against the existing index.
+    {
+      SearchQuery q;
+      q.topk_ = 8;
+      q.filter_ = "value = 55";
+      q.output_fields_ = std::vector<std::string>{"value"};
+      auto res = collection_->query(q);
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      ASSERT_EQ(res->size(), 1u);
+      EXPECT_EQ((*res)[0]->pk(), "pk_55");
+    }
+
+    // Retry add_column after unblocking must succeed.
+    ASSERT_TRUE(collection_->add_column(idx_field, "value", {1}).ok());
+    ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+
+    // Block manifest flush during alter_column (rename single-column file and
+    // indexed column): old files/dirs must NOT be deleted before commit, and
+    // new unpublished files/dirs must be cleaned up.
+    const auto before_alter = snapshot_segment_entries();
+    {
+      const auto blocker = next_manifest_path();
+      ASSERT_TRUE(FileHelper::CreateDirectory(blocker));
+      auto s = collection_->alter_column("extra", "renamed", nullptr, {1});
+      ASSERT_FALSE(s.ok());
+      ASSERT_TRUE(FileHelper::RemoveDirectory(blocker));
+    }
+    EXPECT_EQ(snapshot_segment_entries(), before_alter);
+
+    // Live collection must still serve queries against the old column/index.
+    {
+      SearchQuery q;
+      q.topk_ = 8;
+      q.filter_ = "extra = 55";
+      q.output_fields_ = std::vector<std::string>{"extra"};
+      auto res = collection_->query(q);
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      ASSERT_EQ(res->size(), 1u);
+      EXPECT_EQ((*res)[0]->pk(), "pk_55");
+    }
+
+    // Retry alter_column after unblocking succeeds and persists across reopen.
+    ASSERT_TRUE(
+        collection_->alter_column("extra", "renamed", nullptr, {1}).ok());
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    {
+      SearchQuery q;
+      q.topk_ = 8;
+      q.filter_ = "renamed = 55";
+      q.output_fields_ = std::vector<std::string>{"renamed"};
+      auto res = collection_->query(q);
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      ASSERT_EQ(res->size(), 1u);
+      EXPECT_EQ((*res)[0]->pk(), "pk_55");
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 

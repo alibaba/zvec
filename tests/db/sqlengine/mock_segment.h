@@ -422,14 +422,14 @@ class MockSegment : public Segment {
   Status add_column(FieldSchema::Ptr column_schema,
                     const std::string &expression,
                     const AddColumnOptions &options,
-                    ApplyColumn * = nullptr) override {
+                    PreparedColumnChange * = nullptr) override {
     return Status::InternalError();
   }
 
   Status alter_column(const std::string &column_name,
                       const FieldSchema::Ptr &new_column_schema,
                       const AlterColumnOptions &options,
-                      ApplyColumn * = nullptr) override {
+                      PreparedColumnChange * = nullptr) override {
     return Status::InternalError();
   }
 

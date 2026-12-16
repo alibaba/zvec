@@ -1421,9 +1421,11 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   Version old_version = version_manager_->get_current_version();
   Version new_version = old_version;
 
-  // add column on segment manager
-  s = segment_manager_->add_column(field_copy, expression,
-                                   options.concurrency_);
+  // Prepare column across all persisted segments without mutating live state.
+  SegmentManager::PreparedColumnBatch prepared_batch;
+  s = segment_manager_->prepare_add_column(field_copy, expression,
+                                           options.concurrency_,
+                                           &prepared_batch);
   CHECK_RETURN_STATUS(s);
 
   auto min_doc_id = writing_segment_->meta()->min_doc_id();
@@ -1431,16 +1433,18 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   // update new version
   new_version.set_schema(*new_schema);
 
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
+  auto new_segment_metas = prepared_batch.segment_metas();
+  for (auto &meta : new_segment_metas) {
     s = new_version.update_persisted_segment_meta(meta);
     CHECK_RETURN_STATUS(s);
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
+      new_schema, old_writing_segment, old_version, &new_version, min_doc_id,
+      [&]() { prepared_batch.disarm_all(); });
   CHECK_RETURN_STATUS(s);
 
+  prepared_batch.publish_and_retire();
   return Status::OK();
 }
 
@@ -1539,9 +1543,11 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   Version old_version = version_manager_->get_current_version();
   Version new_version = old_version;
 
-  // alter column on segment manager
-  s = segment_manager_->alter_column(column_name, field_copy,
-                                     options.concurrency_);
+  // Prepare column across all persisted segments without mutating live state.
+  SegmentManager::PreparedColumnBatch prepared_batch;
+  s = segment_manager_->prepare_alter_column(column_name, field_copy,
+                                             options.concurrency_,
+                                             &prepared_batch);
   CHECK_RETURN_STATUS(s);
 
   auto min_doc_id = writing_segment_->meta()->min_doc_id();
@@ -1549,16 +1555,18 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   // update new version
   new_version.set_schema(*new_schema);
 
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
+  auto new_segment_metas = prepared_batch.segment_metas();
+  for (auto &meta : new_segment_metas) {
     s = new_version.update_persisted_segment_meta(meta);
     CHECK_RETURN_STATUS(s);
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
+      new_schema, old_writing_segment, old_version, &new_version, min_doc_id,
+      [&]() { prepared_batch.disarm_all(); });
   CHECK_RETURN_STATUS(s);
 
+  prepared_batch.publish_and_retire();
   return Status::OK();
 }
 
