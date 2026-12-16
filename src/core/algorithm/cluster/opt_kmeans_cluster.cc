@@ -133,7 +133,8 @@ class OptKmeansAlgorithm : public IndexCluster {
         return;
       }
     }
-    centroid.set_feature(data, meta_.element_size());
+    centroid.set_feature(
+        data, IndexMeta::ElementSizeof(meta_.data_type(), meta_.dimension()));
   }
 
   class TrainingMatrix final : public ailego::LloydClusterMatrixStorage {
@@ -950,6 +951,11 @@ int OptKmeansCluster::mount(IndexFeatures::Pointer feats) {
 
 int OptKmeansCluster::init(const IndexMeta &meta,
                            const ailego::Params &params) {
+  // Lloyd produces only coordinates, not per-record metadata such as a
+  // separate cosine norm. QuantizedInteger encodes its fields in dimension().
+  if (meta.extra_meta_size() != 0) {
+    return IndexError_Unsupported;
+  }
   const bool record_quantized = meta.metric_name() == "QuantizedInteger";
   const auto type = record_quantized ? IndexMeta::DT_FP32 : meta.data_type();
   const std::string metric_name =

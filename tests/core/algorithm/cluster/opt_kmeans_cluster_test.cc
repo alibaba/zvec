@@ -28,6 +28,7 @@
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/algorithm/kmeans.h>
+#include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/params.h>
 #include "algorithm/cluster/cluster_params.h"
@@ -102,6 +103,28 @@ void CheckRotatedIntegerCentroid(IndexMeta::DataType type, bool buffered) {
   distance(centroids.front().feature(), features->element(0), meta.dimension(),
            &score);
   EXPECT_NEAR(expected_score, score, 1e-2f);
+}
+
+TEST(OptKmeansCluster, RejectsCosineRecordsWithExtraNorm) {
+  IndexMeta raw(IndexMeta::DT_FP32, 8);
+  raw.set_metric("Cosine", 0, Params());
+  for (auto name : {"Fp32Quantizer", "Fp16Quantizer"}) {
+    SCOPED_TRACE(name);
+    auto quantizer = IndexFactory::CreateQuantizer(name);
+    ASSERT_NE(nullptr, quantizer);
+    ASSERT_EQ(0, quantizer->init(raw, Params()));
+    ASSERT_EQ(sizeof(float), quantizer->meta().extra_meta_size());
+    for (bool paged : {false, true}) {
+      SCOPED_TRACE(paged);
+      Params params;
+      if (paged) params.set(CLUSTER_TRAINING_STORAGE_PATH, "./cosine-training");
+      auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+      ASSERT_NE(nullptr, cluster);
+      EXPECT_EQ(IndexError_Unsupported,
+                cluster->init(quantizer->meta(), params));
+      EXPECT_EQ(0, cluster->init(raw, params));
+    }
+  }
 }
 
 TEST(OptKmeansCluster, RotatedIntegerCentroidsUseDecodedCoordinates) {
