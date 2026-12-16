@@ -26,12 +26,15 @@
 #include <gtest/gtest.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
+#include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_builder.h"
 #include "algorithm/ivf/ivf_searcher.h"
+#include "interface/indexes/buffered_input.h"
 #include "tests/ailego/buffer/pool_payload_budget.h"
 #include "tests/lloyd_allocation_probe.h"
 #include "tests/test_util.h"
@@ -777,6 +780,94 @@ INSTANTIATE_TEST_SUITE_P(
                                      MetricType::kInnerProduct,
                                      MetricType::kCosine),
                      testing::Bool()));
+
+// Exercise the real BufferPool holder through the builder's level-one
+// parameters. A full set of concurrent read + transpose batches alone
+// would need 12 or 14 MiB on top of both files and their metadata.
+TEST(IVFTraining, WideBufferedInputWithExplicitAndDefaultOptKmeans) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  const std::string path = "ivf_wide_opt_kmeans.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  for (const uint32_t dim : {8192u, 4096u}) {
+    SCOPED_TRACE(dim);
+    const uint32_t count = dim == 8192 ? 192 : 448;
+    ASSERT_EQ(0, pool.init((dim == 8192 ? 24UL : 22UL) << 20));
+    const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, dim);
+    core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+    meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+    auto input = std::make_shared<BufferedInput>(query_meta, path + ".input");
+    std::vector<float> row(dim);
+    for (uint32_t i = 0; i < count; ++i) {
+      row.front() = static_cast<float>(i);
+      ASSERT_EQ(0, input->add(i, row.data()));
+    }
+    ASSERT_EQ(0, input->prepare());
+    ASSERT_EQ(0, input->flush());
+    const std::string key =
+        core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
+    for (bool paged : {false, true}) {
+      SCOPED_TRACE(paged);
+      test_util::RemoveTestFiles(path);
+      ailego::Params level, params;
+      level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
+      if (paged) {
+        level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+        if (dim == 8192)
+          level.set(core::CLUSTER_TRAINING_STORAGE_PATH, path + ".training");
+      }
+      params.set(key, level);
+      params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
+      core::IVFBuilder builder;
+      ASSERT_EQ(0, builder.init(meta, params));
+      if (paged) {
+        ailego::MemoryReservation filler;
+        // Input pages are evictable. Reserving only available() might still
+        // leave enough reclaimable space for the whole training run.
+        const size_t headroom =
+            pool.capacity() - pool.external_used() - pool.metadata_used();
+        ASSERT_GT(headroom, 256UL << 10);
+        filler.add(headroom - (256UL << 10));
+        ASSERT_EQ(core::IndexError_NoMemory, builder.train(nullptr, input));
+        ASSERT_EQ(0, input->status());
+      }
+      ASSERT_EQ(0, builder.train(nullptr, input));
+      ASSERT_EQ(0, builder.build(nullptr, input));
+      auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+      ASSERT_NE(nullptr, dumper);
+      ASSERT_EQ(0, dumper->create(path));
+      ASSERT_EQ(0, builder.dump(dumper));
+      ASSERT_EQ(0, dumper->close());
+      auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+      ASSERT_NE(nullptr, storage);
+      ASSERT_EQ(0, storage->init({}));
+      ASSERT_EQ(0, storage->open(path, false));
+      core::IVFSearcher searcher;
+      ailego::Params search_params;
+      search_params.set(core::PARAM_IVF_SEARCHER_NPROBE, 3U);
+      search_params.set(core::PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+      ASSERT_EQ(0, searcher.init(search_params));
+      ASSERT_EQ(0, searcher.load(storage, nullptr));
+      ailego::Params saved;
+      ASSERT_TRUE(searcher.meta().builder_params().get(key, &saved));
+      EXPECT_EQ(2U,
+                saved.get_as_uint32(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS));
+      EXPECT_FALSE(saved.has(core::CLUSTER_TRAINING_STORAGE_PATH));
+      EXPECT_FALSE(saved.has(core::CLUSTER_BUDGET_WORKSPACE));
+      auto context = searcher.create_context();
+      ASSERT_NE(nullptr, context);
+      context->set_topk(1);
+      ASSERT_EQ(0, searcher.search_impl(row.data(), query_meta, context));
+      const auto &matches = context->result(0);
+      ASSERT_EQ(1U, matches.size());
+      EXPECT_EQ(count - 1, matches[0].key());
+      EXPECT_FLOAT_EQ(0.0f, matches[0].score());
+    }
+  }
+}
 
 // Mode -1 is unquantized IVF. The bools select the PQ stage and BufferPool.
 class IVFLloydStatusTest

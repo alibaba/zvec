@@ -719,6 +719,11 @@ int IVFBuilder::parse_clustering_params(const ailego::Params &params) {
     ailego::Params level_params;
     params.get<ailego::Params>(level_params_key, &level_params);
     cluster_params_.push_back(level_params);
+    // Keep build-local workspace settings out of the persisted builder meta.
+    const bool has_path = level_params.erase(CLUSTER_TRAINING_STORAGE_PATH);
+    if (level_params.erase(CLUSTER_BUDGET_WORKSPACE) || has_path) {
+      params_.set(level_params_key, level_params);
+    }
   }
 
   return 0;
