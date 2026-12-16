@@ -25,41 +25,6 @@
 namespace zvec {
 namespace core {
 
-namespace {
-
-constexpr size_t kMaxClusterLevels = 2;
-
-void StripBuilderWorkspace(ailego::Params &params) {
-  // Both supported levels may be configured even for a single-level build.
-  for (size_t i = 1; i <= kMaxClusterLevels; ++i) {
-    StripClusterWorkspace(
-        params,
-        PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i));
-  }
-  if (params.get_as_string(PARAM_IVF_BUILDER_OPTIMIZER_CLASS) != "IVFBuilder") {
-    return;
-  }
-  auto *optimizer =
-      params.mutable_hypercube()->get(PARAM_IVF_BUILDER_OPTIMIZER_PARAMS);
-  if (optimizer && optimizer->compatible<ailego::Params>()) {
-    StripBuilderWorkspace(optimizer->cast<ailego::Params>());
-  }
-}
-
-IndexMeta StripTrainingWorkspace(IndexMeta meta) {
-  if (!meta.builder_params().empty()) {
-    auto params = meta.builder_params();
-    StripBuilderWorkspace(params);
-    std::string name = meta.builder_name();
-    meta.set_builder(std::move(name), meta.builder_revision(),
-                     std::move(params));
-  }
-  StripTrainerMetaWorkspace(meta);
-  return meta;
-}
-
-}  // namespace
-
 /*! IndexHolder support filtered by vector labels
  */
 class LabelFilteredIndexHolder : public IndexHolder {
@@ -710,6 +675,8 @@ int IVFBuilder::check_and_update_major_order(IndexMeta &meta) {
 
   return 0;
 }
+
+static constexpr size_t kMaxClusterLevels = 2;
 
 int IVFBuilder::parse_centroids_num(const ailego::Params &params) {
   std::string centroids_num =

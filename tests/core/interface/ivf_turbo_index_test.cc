@@ -1595,6 +1595,10 @@ TEST(IVFTraining, InvertedHeaderStripsWorkspaceAndPreservesBuilderMeta) {
       meta.set_metric("SquaredEuclidean", 0, ailego::Params());
       meta.set_trainer("StratifiedClusterTrainer", kCustomRevision,
                        trainer_params);
+      ailego::Params meta_builder_params;
+      meta_builder_params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
+      meta_builder_params.set(key, trainer_level);
+      meta.set_builder("IVFBuilder", kCustomRevision, meta_builder_params);
 
       auto trainer =
           core::IndexFactory::CreateTrainer("StratifiedClusterTrainer");
@@ -1616,6 +1620,13 @@ TEST(IVFTraining, InvertedHeaderStripsWorkspaceAndPreservesBuilderMeta) {
       EXPECT_TRUE(live_level.get_as_bool(core::CLUSTER_BUDGET_WORKSPACE));
       EXPECT_EQ(marker,
                 live_level.get_as_string(core::CLUSTER_TRAINING_STORAGE_PATH));
+      ailego::Params live_builder_level;
+      ASSERT_TRUE(
+          trainer->meta().builder_params().get(key, &live_builder_level));
+      EXPECT_TRUE(
+          live_builder_level.get_as_bool(core::CLUSTER_BUDGET_WORKSPACE));
+      EXPECT_EQ(marker, live_builder_level.get_as_string(
+                            core::CLUSTER_TRAINING_STORAGE_PATH));
 
       ailego::Params ivf_params;
       ivf_params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
@@ -1664,9 +1675,20 @@ TEST(IVFTraining, InvertedHeaderStripsWorkspaceAndPreservesBuilderMeta) {
       ASSERT_EQ(0, core::IndexHelper::DeserializeFromStorage(
                        trainer_storage.get(), &dumped_trainer_meta));
       check_clean_trainer(dumped_trainer_meta);
+      EXPECT_EQ("IVFBuilder", dumped_trainer_meta.builder_name());
+      EXPECT_EQ(kCustomRevision, dumped_trainer_meta.builder_revision());
+      ailego::Params dumped_builder_level;
+      ASSERT_TRUE(
+          dumped_trainer_meta.builder_params().get(key, &dumped_builder_level));
+      EXPECT_EQ(2U, dumped_builder_level.get_as_uint32(
+                        core::OPTKMEANS_CLUSTER_MAX_ITERATIONS));
+      EXPECT_FALSE(dumped_builder_level.has(core::CLUSTER_BUDGET_WORKSPACE));
+      EXPECT_FALSE(
+          dumped_builder_level.has(core::CLUSTER_TRAINING_STORAGE_PATH));
     }
 
-    // Persisted trainer params must train cleanly with the memory pool off.
+    // Both persisted trainer and builder params from the dumped trainer must
+    // train cleanly with the memory pool off.
     ASSERT_EQ(0, pool.init(0));
     auto retrain =
         core::IndexFactory::CreateTrainer("StratifiedClusterTrainer");
@@ -1674,6 +1696,10 @@ TEST(IVFTraining, InvertedHeaderStripsWorkspaceAndPreservesBuilderMeta) {
     ASSERT_EQ(0, retrain->init(dumped_trainer_meta,
                                dumped_trainer_meta.trainer_params()));
     EXPECT_EQ(0, retrain->train(threads, input));
+    core::IVFBuilder rebuild;
+    ASSERT_EQ(0, rebuild.init(dumped_trainer_meta,
+                              dumped_trainer_meta.builder_params()));
+    EXPECT_EQ(0, rebuild.train(threads, input));
   }
 }
 

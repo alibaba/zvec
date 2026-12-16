@@ -361,8 +361,7 @@ int StratifiedClusterTrainer::load(IndexStorage::Pointer cntr) {
 }
 
 int StratifiedClusterTrainer::dump(const IndexDumper::Pointer &dumper) {
-  IndexMeta saved_meta = meta_;
-  StripTrainerMetaWorkspace(saved_meta);
+  const IndexMeta saved_meta = StripTrainingWorkspace(meta_);
   IndexBundle::Pointer bundle;
   int result = IndexCluster::Serialize(saved_meta, centroids_, &bundle);
   if (result != 0) {

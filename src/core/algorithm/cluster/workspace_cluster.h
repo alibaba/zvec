@@ -6,6 +6,7 @@
 #include <utility>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_cluster.h>
+#include "algorithm/ivf/ivf_params.h"
 #include "cluster_params.h"
 
 namespace zvec::core {
@@ -23,6 +24,24 @@ inline void StripClusterWorkspace(ailego::Params &parent,
   StripClusterWorkspace(params, STRATIFIED_CLUSTER_SECOND_PARAMS);
 }
 
+inline void StripBuilderWorkspace(ailego::Params &params) {
+  constexpr size_t kMaxClusterLevels = 2;
+  // Both supported levels may be configured even for a single-level build.
+  for (size_t i = 1; i <= kMaxClusterLevels; ++i) {
+    StripClusterWorkspace(
+        params,
+        PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i));
+  }
+  if (params.get_as_string(PARAM_IVF_BUILDER_OPTIMIZER_CLASS) != "IVFBuilder") {
+    return;
+  }
+  auto *optimizer =
+      params.mutable_hypercube()->get(PARAM_IVF_BUILDER_OPTIMIZER_PARAMS);
+  if (optimizer && optimizer->compatible<ailego::Params>()) {
+    StripBuilderWorkspace(optimizer->cast<ailego::Params>());
+  }
+}
+
 inline void StripTrainerWorkspace(ailego::Params &params) {
   constexpr size_t kMaxClusterLevels = 2;
   for (size_t i = 1; i <= kMaxClusterLevels; ++i) {
@@ -31,12 +50,22 @@ inline void StripTrainerWorkspace(ailego::Params &params) {
   }
 }
 
-inline void StripTrainerMetaWorkspace(IndexMeta &meta) {
-  if (meta.trainer_params().empty()) return;
-  auto params = meta.trainer_params();
-  StripTrainerWorkspace(params);
-  std::string name = meta.trainer_name();
-  meta.set_trainer(std::move(name), meta.trainer_revision(), std::move(params));
+inline IndexMeta StripTrainingWorkspace(IndexMeta meta) {
+  if (!meta.builder_params().empty()) {
+    auto params = meta.builder_params();
+    StripBuilderWorkspace(params);
+    std::string name = meta.builder_name();
+    meta.set_builder(std::move(name), meta.builder_revision(),
+                     std::move(params));
+  }
+  if (!meta.trainer_params().empty()) {
+    auto params = meta.trainer_params();
+    StripTrainerWorkspace(params);
+    std::string name = meta.trainer_name();
+    meta.set_trainer(std::move(name), meta.trainer_revision(),
+                     std::move(params));
+  }
+  return meta;
 }
 
 // A standalone call publishes its output on return. A parent cluster keeps
