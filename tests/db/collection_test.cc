@@ -2544,10 +2544,6 @@ TEST_F(CollectionTest, Feature_CreateIndex_Vector) {
 }
 
 TEST_F(CollectionTest, Feature_CreateIndex_Scalar) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   auto func = [&](std::string field_name, bool enable_optimize,
                   IndexParams::Ptr scalar_index_params = nullptr) {
     FileHelper::RemoveDirectory(col_path);
@@ -2881,10 +2877,6 @@ TEST_F(CollectionTest, DroppedQuantizedIndexReopensWithBothVectorColumns) {
 }
 
 TEST_F(CollectionTest, Feature_DropIndex_Scalar) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   auto func = [&](std::string field_name, bool enable_optimize) {
     FileHelper::RemoveDirectory(col_path);
 
@@ -3006,10 +2998,6 @@ TEST_F(CollectionTest, Feature_DropIndex_Scalar) {
 
 TEST_F(CollectionTest,
        Feature_DropIndex_Scalar_FailureKeepsPersistedOldSchema) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   FileHelper::RemoveDirectory(col_path);
 
   int doc_count = 1;
@@ -5388,10 +5376,6 @@ TEST_F(CollectionTest, Feature_Query_Validate) {
 }
 
 TEST_F(CollectionTest, Feature_Query_MaximumLengthFieldNames) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   auto check = [&](bool enable_mmap) {
     SCOPED_TRACE(enable_mmap);
     options_.enable_mmap_ = enable_mmap;
@@ -8571,10 +8555,6 @@ TEST_F(CollectionTest, Feature_NoVectorCollection_FtsReopenThenInsert) {
 // Force the persisted segment FTS snapshot task to fail before schema commit,
 // then verify reopen still sees the old schema and data.
 TEST_F(CollectionTest, Feature_DropFtsIndex_FailureKeepsPersistedOldSchema) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   FileHelper::RemoveDirectory(col_path);
 
   auto schema = std::make_shared<CollectionSchema>("fts_drop_reopen");
@@ -8640,10 +8620,6 @@ TEST_F(CollectionTest, Feature_DropFtsIndex_FailureKeepsPersistedOldSchema) {
 // that already has data, verify queries hit, then drop the index and verify FTS
 // is no longer available. Also covers reopen persistence.
 TEST_F(CollectionTest, Feature_CreateOrDropFtsIndex) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   auto build_schema = [](bool with_fts) {
     auto schema = std::make_shared<CollectionSchema>("fts_dyn");
     schema->add_field(std::make_shared<FieldSchema>("title", DataType::STRING));
@@ -8972,10 +8948,6 @@ TEST_F(CollectionTest, Feature_CreateOrDropFtsIndex) {
 }
 
 TEST_F(CollectionTest, Feature_DropAndRecreateScalarIndex) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   int doc_count = 100;
 
   auto schema = TestHelper::CreateNormalSchema(false, "demo");
@@ -9025,10 +8997,6 @@ TEST_F(CollectionTest, Feature_DropAndRecreateScalarIndex) {
 }
 
 TEST_F(CollectionTest, Feature_DropAndRecreateScalarIndex_MultipleFields) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   int doc_count = 100;
 
   auto schema = TestHelper::CreateNormalSchema(false, "demo");
