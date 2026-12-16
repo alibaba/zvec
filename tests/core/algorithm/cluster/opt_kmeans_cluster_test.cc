@@ -105,24 +105,61 @@ void CheckRotatedIntegerCentroid(IndexMeta::DataType type, bool buffered) {
   EXPECT_NEAR(expected_score, score, 1e-2f);
 }
 
-TEST(OptKmeansCluster, RejectsCosineRecordsWithExtraNorm) {
+TEST(OptKmeansCluster, CosineRecordsKeepNormSeparateFromLloydCoordinates) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
   IndexMeta raw(IndexMeta::DT_FP32, 8);
   raw.set_metric("Cosine", 0, Params());
+  IndexQueryMeta query(IndexMeta::DT_FP32, raw.dimension());
   for (auto name : {"Fp32Quantizer", "Fp16Quantizer"}) {
     SCOPED_TRACE(name);
     auto quantizer = IndexFactory::CreateQuantizer(name);
     ASSERT_NE(nullptr, quantizer);
     ASSERT_EQ(0, quantizer->init(raw, Params()));
-    ASSERT_EQ(sizeof(float), quantizer->meta().extra_meta_size());
+    const auto &meta = quantizer->meta();
+    ASSERT_EQ(sizeof(float), meta.extra_meta_size());
+    IndexCluster::CentroidList seeds;
+    for (size_t i = 0; i < 2; ++i) {
+      std::array<float, 8> row{};
+      row[i] = 2.0f;
+      IndexQueryMeta encoded;
+      std::string record;
+      ASSERT_EQ(0, quantizer->quantize(row.data(), query, &record, &encoded));
+      ASSERT_EQ(meta.element_size(), record.size());
+      seeds.emplace_back(record.data(), record.size());
+    }
+    auto features = std::make_shared<CompactIndexFeatures>(meta);
+    for (size_t i = 0; i < 64; ++i) features->emplace(seeds[i % 2].feature());
+
     for (bool paged : {false, true}) {
       SCOPED_TRACE(paged);
       Params params;
       if (paged) params.set(CLUSTER_TRAINING_STORAGE_PATH, "./cosine-training");
       auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
       ASSERT_NE(nullptr, cluster);
-      EXPECT_EQ(IndexError_Unsupported,
-                cluster->init(quantizer->meta(), params));
-      EXPECT_EQ(0, cluster->init(raw, params));
+      ASSERT_EQ(0, cluster->init(meta, params));
+      ASSERT_EQ(0, cluster->mount(features));
+
+      // Existing cosine centroids include a norm and can be used for
+      // assignment.
+      auto centroids = seeds;
+      std::vector<uint32_t> labels;
+      ASSERT_EQ(0, cluster->label(threads, centroids, &labels));
+      ASSERT_EQ(features->count(), labels.size());
+      for (size_t i = 0; i < labels.size(); ++i) EXPECT_EQ(i % 2, labels[i]);
+      ASSERT_EQ(0, cluster->classify(threads, centroids));
+      for (const auto &c : centroids) EXPECT_EQ(32u, c.similars().size());
+
+      // Lloyd returns only the coordinates. Both groups contain identical rows.
+      ASSERT_EQ(0, cluster->cluster(threads, centroids));
+      ASSERT_EQ(seeds.size(), centroids.size());
+      const size_t bytes = meta.element_size() - meta.extra_meta_size();
+      for (size_t i = 0; i < seeds.size(); ++i) {
+        EXPECT_EQ(seeds[i].buffer().substr(0, bytes), centroids[i].buffer());
+      }
     }
   }
 }
