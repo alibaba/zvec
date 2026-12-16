@@ -18,6 +18,7 @@
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_helper.h>
+#include "utility/ordinal_access_holder.h"
 #include "cluster_params.h"
 #include "holder_cluster.h"
 
@@ -201,6 +202,11 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
   // must propagate, rather than retrying an already consumed holder.
   if (result == IndexError_NotImplemented) {
     IndexFeatures::Pointer features;
+    IndexHolder::Iterator::Pointer iter;
+    if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+        iter_ret != 0) {
+      return iter_ret;
+    }
     if (train_sample_count > 0) {
       LOG_INFO(
           "Train sampling, SampleCount=%u, SampleRatio=%f, HolderCount=%lu, "
@@ -214,9 +220,11 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
                                ? train_sample_count
                                : holder->count();
       sampler->reserve(pre_reserve);
-      for (auto iter = holder->create_iterator(); iter && iter->is_valid();
-           iter->next()) {
-        sampler->emplace(iter->data());
+      for (; iter->is_valid(); iter->next()) {
+        const void *data = iter->data();
+        if (int status = iter->status(); status != 0) return status;
+        if (!data) return IndexError_ReadData;
+        sampler->emplace(data);
       }
       features = sampler;
     } else {
@@ -231,13 +239,18 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
       if (holder->count() != static_cast<size_t>(-1)) {
         no_sampler->reserve(holder->count());
       }
-      for (auto iter = holder->create_iterator(); iter && iter->is_valid();
-           iter->next()) {
-        no_sampler->emplace(iter->data());
+      for (; iter->is_valid(); iter->next()) {
+        const void *data = iter->data();
+        if (int status = iter->status(); status != 0) return status;
+        if (!data) return IndexError_ReadData;
+        no_sampler->emplace(data);
       }
 
       features = no_sampler;
     }
+
+    if (int status = iter->status(); status != 0) return status;
+    iter.reset();
 
     // A requested sample may exceed the corpus, and an iterator's size may be
     // unknown until it has been consumed. Report the actual training input.

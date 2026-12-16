@@ -117,6 +117,12 @@ class IndexMapping {
   //! Create a new index file without replacing an existing path.
   int create_exclusive(const std::string &path, size_t segs_size);
 
+#if !defined(_WIN32)
+  //! Create a new index file relative to an open directory descriptor.
+  int create_exclusive_at(int dir_fd, const std::string &path,
+                          size_t segs_size);
+#endif
+
   ailego::File::Identity file_identity() const {
     return file_.identity();
   }
@@ -199,7 +205,7 @@ class IndexMapping {
   friend class HnswBuildDumper;
 
   int create_impl(const std::string &path, size_t seg_meta_capacity,
-                  bool exclusive);
+                  bool exclusive, int dir_fd = -1);
   void reset_mappings();
   static void unmap_segment(SegmentInfo &segment_info);
   int check_backing_file();

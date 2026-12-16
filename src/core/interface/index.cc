@@ -19,6 +19,7 @@
 #include <map>
 #include <new>
 #include <thread>
+#include <ailego/pattern/defer.h>
 #include <magic_enum/magic_enum.hpp>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/utility/float_helper.h>
@@ -26,7 +27,9 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
+#include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 
 namespace zvec::core_interface {
@@ -149,9 +152,10 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
         source_iter_.reset();
         if (source_index_ >= owner_->sources_.size()) return;
         source_ = &owner_->sources_[source_index_++];
-        source_iter_ = source_->holder->create_iterator();
-        if (!source_iter_) {
-          owner_->error_ = core::IndexError_ReadData;
+        const int iter_ret = core::CreateHolderIterator(
+            source_->holder.get(), &source_iter_, core::IndexError_ReadData);
+        if (iter_ret != 0) {
+          owner_->error_ = iter_ret;
           return;
         }
       }
@@ -360,14 +364,24 @@ bool Index::is_trained() const {
 }
 
 uint32_t Index::get_doc_count() const {
+  if (!is_trained_) {
+    if (dumped_doc_count_.has_value()) return *dumped_doc_count_;
+    if (buffered_input_) return buffered_input_->count();
+    if (param_.index_type == IndexType::kIVF ||
+        param_.index_type == IndexType::kDiskAnn) {
+      return doc_cache_count_.load(std::memory_order_acquire);
+    }
+  }
   if (pending_quantizer_training_) return 0;
   if (streamer_ == nullptr) {
     return -1;
   }
   if (is_sparse_) {
-    return streamer_->create_sparse_provider()->count();
+    auto provider = streamer_->create_sparse_provider();
+    return provider ? provider->count() : 0;
   }
-  return streamer_->create_provider()->count();
+  auto provider = streamer_->create_provider();
+  return provider ? provider->count() : 0;
 }
 
 core::IndexStreamer::Pointer Index::index_searcher() {
@@ -375,7 +389,9 @@ core::IndexStreamer::Pointer Index::index_searcher() {
 }
 
 core::IndexProvider::Pointer Index::create_index_provider() const {
-  if (pending_quantizer_training_) return nullptr;
+  if (!is_provider_ready()) {
+    return nullptr;
+  }
   return streamer_->create_provider();
 }
 
@@ -662,11 +678,48 @@ int Index::init(const BaseIndexParam &param) {
   return 0;
 }
 
-
 int Index::open(const std::string &file_path, StorageOptions storage_options) {
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
+  }
+  if (storage_options.type != StorageOptions::StorageType::kMMAP &&
+      storage_options.type != StorageOptions::StorageType::kBufferPool) {
+    LOG_ERROR("Unsupported storage type");
+    return core::IndexError_Unsupported;
+  }
+  std::shared_ptr<std::atomic<bool>> next_session;
+  if (const int session_ret = allocate_open_session(&next_session);
+      session_ret != 0) {
+    return session_ret;
+  }
+  return open_with_session(file_path, storage_options, std::move(next_session));
+}
+
+int Index::open_with_session(
+    const std::string &file_path, StorageOptions storage_options,
+    std::shared_ptr<std::atomic<bool>> next_session) try {
+  if (storage_options.read_only && storage_options.create_new) {
+    LOG_ERROR("Cannot create storage for a read-only index");
+    return core::IndexError_Runtime;
+  }
+  if (storage_options.type != StorageOptions::StorageType::kMMAP &&
+      storage_options.type != StorageOptions::StorageType::kBufferPool) {
+    LOG_ERROR("Unsupported storage type");
+    return core::IndexError_Unsupported;
+  }
+  // Subclasses that support reopening a live reader isolate a fresh candidate
+  // streamer and clear is_open_ before calling open_with_session(). Reject any
+  // direct reopen on an already-open streamer without touching the live reader
+  // or its open session.
+  if (is_open_) {
+    LOG_ERROR("Index is already open; close before reopening, path: %s",
+              file_path.c_str());
+    return core::IndexError_Runtime;
+  }
+  // Callers must allocate the session token before mutating any index state.
+  if (!next_session) {
+    return core::IndexError_InvalidArgument;
   }
   ailego::Params storage_params;
   if (storage_options.create_new &&
@@ -687,16 +740,17 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
   storage_params.set(core::MMAPFILE_STORAGE_FORCE_FLUSH,
                      storage_options.copy_on_write);
 
+  core::IndexStorage::Pointer next_storage;
   switch (storage_options.type) {
     case StorageOptions::StorageType::kMMAP: {
       const char *storage_name =
           storage_options.read_only ? "MMapFileReadStorage" : "MMapFileStorage";
-      storage_ = core::IndexFactory::CreateStorage(storage_name);
-      if (storage_ == nullptr) {
+      next_storage = core::IndexFactory::CreateStorage(storage_name);
+      if (next_storage == nullptr) {
         LOG_ERROR("Failed to create %s", storage_name);
         return core::IndexError_Runtime;
       }
-      int ret = storage_->init(storage_params);
+      int ret = next_storage->init(storage_params);
       if (ret != 0) {
         LOG_ERROR("Failed to init %s, path: %s, err: %s", storage_name,
                   file_path.c_str(), core::IndexError::What(ret));
@@ -705,12 +759,12 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
       break;
     }
     case StorageOptions::StorageType::kBufferPool: {
-      storage_ = core::IndexFactory::CreateStorage("BufferStorage");
-      if (storage_ == nullptr) {
+      next_storage = core::IndexFactory::CreateStorage("BufferStorage");
+      if (next_storage == nullptr) {
         LOG_ERROR("Failed to create BufferStorage");
         return core::IndexError_Runtime;
       }
-      int ret = storage_->init(storage_params);
+      int ret = next_storage->init(storage_params);
       if (ret != 0) {
         LOG_ERROR("Failed to init BufferStorage, path: %s, err: %s",
                   file_path.c_str(), core::IndexError::What(ret));
@@ -726,22 +780,73 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
   const core::IndexStorage::OpenOptions open_options{storage_options.create_new,
                                                      storage_options.read_only};
   int ret = storage_options.type == StorageOptions::StorageType::kBufferPool
-                ? storage_->open(file_path, open_options)
-                : storage_->open(file_path, storage_options.create_new);
+                ? next_storage->open(file_path, open_options)
+                : next_storage->open(file_path, storage_options.create_new);
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path.c_str(),
               core::IndexError::What(ret));
     return ret;
   }
+  ailego::File::Identity next_file_identity;
+  {
+    ailego::File opened;
+    next_file_identity = opened.open(file_path, true)
+                             ? opened.identity()
+                             : ailego::File::IdentifyPath(file_path);
+  }
+
+  // Keep the live reader and open session intact until the candidate streamer,
+  // reformer, and query context all succeed. Copy allocating metadata before
+  // moving storage_ out, and only commit_open_session() retires the old session
+  // once the replacement reader is ready.
+  core::IndexMeta saved_proxima_meta(proxima_index_meta_);
+  auto saved_storage = std::move(storage_);
+  auto saved_streamer = streamer_;
+  auto saved_reformer = reformer_;
+  auto saved_converter = converter_;
+  auto saved_metric = metric_;
+  auto saved_turbo_quantizer = turbo_quantizer_;
+  auto saved_input_meta = input_vector_meta_;
+  auto saved_streamer_meta = streamer_vector_meta_;
+  const bool saved_pending_quantizer_training = pending_quantizer_training_;
+  const size_t saved_context_index = context_index_;
+  bool committed = false;
+  AILEGO_DEFER([&] {
+    if (committed) return;
+    if (streamer_ && streamer_ != saved_streamer) {
+      streamer_->close();
+    }
+    if (next_storage) {
+      next_storage->close();
+    }
+    storage_ = std::move(saved_storage);
+    streamer_ = std::move(saved_streamer);
+    reformer_ = std::move(saved_reformer);
+    converter_ = std::move(saved_converter);
+    metric_ = std::move(saved_metric);
+    turbo_quantizer_ = std::move(saved_turbo_quantizer);
+    proxima_index_meta_ = std::move(saved_proxima_meta);
+    input_vector_meta_ = saved_input_meta;
+    streamer_vector_meta_ = saved_streamer_meta;
+    pending_quantizer_training_ = saved_pending_quantizer_training;
+    context_index_ = saved_context_index;
+  });
+
+  storage_ = next_storage;
   ret = prepare_streamer_open(storage_options);
   if (ret != 0) {
     return ret;
   }
-  if (!pending_quantizer_training_ &&
-      (streamer_ == nullptr ||
-       streamer_->open(storage_, storage_options.read_only) != 0)) {
-    LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
-    return core::IndexError_Runtime;
+  if (!pending_quantizer_training_) {
+    if (streamer_ == nullptr) {
+      LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
+      return core::IndexError_Runtime;
+    }
+    ret = streamer_->open(storage_, storage_options.read_only);
+    if (ret != 0) {
+      LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+    }
   }
 
   // If a converter exists but reformer was not created during init() because
@@ -779,14 +884,21 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
     // storage so the reformer can load it.  This is needed for
     // enable_rotate with INT8 quantization.
     if (storage_options.create_new && converter_ != nullptr) {
-      if (converter_->dump_to_storage(storage_) != 0) {
+      if (const int dump_ret = converter_->dump_to_storage(storage_);
+          dump_ret != 0) {
         LOG_ERROR("Failed to dump converter to storage, path: %s",
                   file_path.c_str());
+        if (dump_ret == core::IndexError_NoMemory) {
+          return dump_ret;
+        }
         return core::IndexError_Runtime;
       }
     }
-    if (reformer_->load(storage_) != 0) {
+    if (const int load_ret = reformer_->load(storage_); load_ret != 0) {
       LOG_ERROR("Failed to load reformer, path: %s", file_path.c_str());
+      if (load_ret == core::IndexError_NoMemory) {
+        return load_ret;
+      }
       return core::IndexError_Runtime;
     }
   }
@@ -797,9 +909,69 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
     return core::IndexError_Runtime;
   }
 
+  committed = true;
+  commit_open_session(std::move(next_session));
+  open_file_identity_ = next_file_identity;
   is_open_ = true;
   is_read_only_ = storage_options.read_only;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
+}
+
+int Index::flush_if_reopening_same_file(const std::string &file_path) {
+  if (!is_open_ || is_read_only_ || pending_quantizer_training_ ||
+      !open_file_identity_.valid) {
+    return 0;
+  }
+  ailego::File opened;
+  const ailego::File::Identity target_identity =
+      opened.open(file_path, true) ? opened.identity()
+                                   : ailego::File::IdentifyPath(file_path);
+  if (!target_identity.valid || !(open_file_identity_ == target_identity)) {
+    return 0;
+  }
+  return flush();
+}
+
+Index::~Index() = default;
+
+int Index::allocate_open_session(
+    std::shared_ptr<std::atomic<bool>> *out) noexcept {
+  if (!out) return core::IndexError_InvalidArgument;
+  try {
+    *out = std::make_shared<std::atomic<bool>>(true);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return core::IndexError_NoMemory;
+  }
+}
+
+void Index::commit_open_session(
+    std::shared_ptr<std::atomic<bool>> next_session) noexcept {
+  end_open_session();
+  dumped_doc_count_.reset();
+  open_session_ = std::move(next_session);
+}
+
+void Index::end_open_session() noexcept {
+  if (open_session_) {
+    open_session_->store(false, std::memory_order_release);
+    open_session_.reset();
+  }
+}
+
+int Index::reset_build_pipeline(const BaseIndexParam &param) {
+  builder_.reset();
+  streamer_.reset();
+  converter_.reset();
+  reformer_.reset();
+  metric_.reset();
+  turbo_quantizer_.reset();
+  pending_quantizer_training_ = false;
+  proxima_index_meta_.clear();
+  proxima_index_params_.clear();
+  return init(param);
 }
 
 int Index::close() {
@@ -808,15 +980,24 @@ int Index::close() {
     return core::IndexError_Runtime;
   }
 
-  if (!is_read_only_ && !pending_quantizer_training_) {
-    if (ailego_unlikely(flush() != 0)) {
+  const bool abandon_build =
+      !is_trained_ &&
+      (buffered_input_ || param_.index_type == IndexType::kIVF ||
+       param_.index_type == IndexType::kIVFRabitq ||
+       param_.index_type == IndexType::kDiskAnn);
+  if (!is_read_only_ && !pending_quantizer_training_ && !abandon_build) {
+    if (const int ret = flush(); ailego_unlikely(ret != 0)) {
       LOG_ERROR("Failed to cleanup streamer");
-      return core::IndexError_Runtime;
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
   }
-  if (ailego_unlikely(streamer_->cleanup() != 0)) {
-    LOG_ERROR("Failed to cleanup streamer");
-    return core::IndexError_Runtime;
+  // Invalidate any deferred merge borrow before tearing down streamer/storage.
+  end_open_session();
+  if (streamer_) {
+    if (const int ret = streamer_->cleanup(); ailego_unlikely(ret != 0)) {
+      LOG_ERROR("Failed to cleanup streamer");
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+    }
   }
   // Contexts are cached per index type in thread-local storage. IVF contexts
   // own cloned storage segments, so leaving the current thread's context in
@@ -830,10 +1011,25 @@ int Index::close() {
     std::lock_guard<std::mutex> lock(diskann_contexts_->mutex);
     diskann_contexts_->idle.clear();
   }
-  if (ailego_unlikely(storage_->close() != 0)) {
-    LOG_ERROR("Failed to close storage");
-    return core::IndexError_Runtime;
+  if (storage_) {
+    if (const int ret = storage_->close(); ailego_unlikely(ret != 0)) {
+      LOG_ERROR("Failed to close storage");
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+    }
   }
+  if (abandon_build) {
+    builder_.reset();
+    converter_.reset();
+    holder_.reset();
+    release_build_input();
+    if (buffered_input_) buffered_input_->clear();
+    buffered_input_.reset();
+    restore_before_open_ = true;
+  }
+  // The dedicated streamer returns to its uninitialized state on cleanup.
+  if (param_.index_type == IndexType::kIVFRabitq) restore_before_open_ = true;
+  open_file_identity_ = {};
+  dumped_doc_count_.reset();
   is_open_ = false;
   return 0;
 }
@@ -849,13 +1045,14 @@ int Index::flush() {
     LOG_ERROR("Cannot flush read-only index");
     return core::IndexError_Runtime;
   }
-  if (ailego_unlikely(streamer_->flush(0) != 0)) {
+  if (buffered_input_ && !is_trained_) return buffered_input_->flush();
+  if (const int ret = streamer_->flush(0); ailego_unlikely(ret != 0)) {
     LOG_ERROR("Failed to flush streamer");
-    return core::IndexError_Runtime;
+    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
-  if (ailego_unlikely(storage_->flush() != 0)) {
+  if (const int ret = storage_->flush(); ailego_unlikely(ret != 0)) {
     LOG_ERROR("Failed to flush storage");
-    return core::IndexError_Runtime;
+    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
   return 0;
 }
@@ -947,8 +1144,7 @@ int Index::search(const VectorData &vector_data,
     const int status = this->train();
     if (status != 0) {
       LOG_ERROR("Failed to train index");
-      return status == core::IndexError_NoMemory ? status
-                                                 : core::IndexError_Runtime;
+      return normalize_read_status(status);
     }
   }
 
@@ -1018,8 +1214,7 @@ int Index::search(const VectorData &vector_data,
       if (ret != 0) {
         LOG_ERROR("Failed to search");
         if (context) context->reset();
-        return ret == core::IndexError_NoMemory ? ret
-                                                : core::IndexError_Runtime;
+        return normalize_read_status(ret);
       }
       result->reverted_vector_list_.clear();
       ret = reference_index->_refine_dense_candidates(vector_data, search_param,
@@ -1054,7 +1249,7 @@ int Index::_dense_fetch(const uint32_t doc_id,
   int ret = streamer_->get_vector_by_id(doc_id, vector_block);
   if (ret != 0) {
     LOG_ERROR("Failed to fetch vector, doc_id: %u", doc_id);
-    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+    return normalize_read_status(ret);
   }
   const void *vector = vector_block.data();
 
@@ -1142,16 +1337,17 @@ int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
   const DenseVector &dense_vector = std::get<DenseVector>(vector_data.vector);
   std::string fp32_buffer;
   const void *input = prepare_dense_input(dense_vector.data, &fp32_buffer);
+  const auto add = [&](const void *data, const core::IndexQueryMeta &meta) {
+    const int ret = streamer_->add_with_id_impl(doc_id, data, meta, context);
+    if (ret == 0) return 0;
+    LOG_ERROR("Failed to add vector");
+    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+  };
   if (turbo_quantizer_ != nullptr) {
     auto *new_vector = context->mutable_features();
     new_vector->resize(turbo_quantizer_->quantized_datapoint_vector_length());
     turbo_quantizer_->quantize_data(input, new_vector->data());
-    if (streamer_->add_with_id_impl(doc_id, new_vector->data(),
-                                    streamer_vector_meta_, context) != 0) {
-      LOG_ERROR("Failed to add vector");
-      return core::IndexError_Runtime;
-    }
-    return 0;
+    return add(new_vector->data(), streamer_vector_meta_);
   }
   if (reformer_ != nullptr) {
     core::IndexQueryMeta new_meta;
@@ -1160,23 +1356,11 @@ int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
     ret = reformer_->convert(input, input_vector_meta_, new_vector, &new_meta);
     if (ret != 0) {
       LOG_ERROR("Failed to convert vector");
-      return core::IndexError_Runtime;
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
-    ret = streamer_->add_with_id_impl(doc_id, new_vector->data(), new_meta,
-                                      context);
-    if (ret != 0) {
-      LOG_ERROR("Failed to add vector");
-      return core::IndexError_Runtime;
-    }
-  } else {
-    int ret =
-        streamer_->add_with_id_impl(doc_id, input, input_vector_meta_, context);
-    if (ret != 0) {
-      LOG_ERROR("Failed to add vector");
-      return core::IndexError_Runtime;
-    }
+    return add(new_vector->data(), new_meta);
   }
-  return 0;
+  return add(input, input_vector_meta_);
 }
 
 
@@ -1286,13 +1470,13 @@ int Index::_execute_dense_search(
         new_meta, 1, context);
     if (ret != 0) {
       LOG_ERROR("Failed to search_bf_by_p_keys_impl vector");
-      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+      return normalize_read_status(ret);
     }
   } else if (search_param->is_linear) {
     const int ret = streamer_->search_bf_impl(vector, new_meta, 1, context);
     if (ret != 0) {
       LOG_ERROR("Failed to search vector");
-      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+      return normalize_read_status(ret);
     }
   } else if (candidate_keys) {
     return streamer_->search_candidates_impl(vector, new_meta, *candidate_keys,
@@ -1301,7 +1485,7 @@ int Index::_execute_dense_search(
     const int ret = streamer_->search_impl(vector, new_meta, 1, context);
     if (ret != 0) {
       LOG_ERROR("Failed to search vector");
-      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+      return normalize_read_status(ret);
     }
   }
 
@@ -1324,9 +1508,12 @@ int Index::_refine_dense_candidates(
     LOG_ERROR("Reference index must be open and dense");
     return core::IndexError_Runtime;
   }
-  if (!is_trained_ && this->train() != 0) {
-    LOG_ERROR("Failed to train reference index");
-    return core::IndexError_Runtime;
+  if (!is_trained_) {
+    const int status = this->train();
+    if (status != 0) {
+      LOG_ERROR("Failed to train reference index");
+      return normalize_read_status(status);
+    }
   }
 
   auto &context = acquire_context();
@@ -1670,7 +1857,7 @@ int Index::_sparse_search(const VectorData &vector_data,
 
 
 int Index::merge(const std::vector<Index::Pointer> &indexes,
-                 const IndexFilter &filter, const MergeOptions &options) {
+                 const IndexFilter &filter, const MergeOptions &options) try {
   if (!is_open_ || is_read_only_) {
     LOG_ERROR("Cannot merge into an index that is closed or read-only");
     return core::IndexError_Runtime;
@@ -1683,7 +1870,11 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     return core::IndexError_Unsupported;
   }
   for (const auto &index : indexes) {
-    if (index && index->param_.index_type == IndexType::kFlat &&
+    if (!index) return core::IndexError_InvalidArgument;
+    if (!index->is_provider_ready()) {
+      return core::IndexError_NoReady;
+    }
+    if (index->param_.index_type == IndexType::kFlat &&
         index->param_.use_external_vector) {
       return core::IndexError_Unsupported;
     }
@@ -1715,7 +1906,28 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         static_cast<uint32_t>(local_thread_pool->count());
   }
 
+  const bool allow_deferred_dump = allow_deferred_dump_reads();
+  const bool is_buffer_pool_storage =
+      storage_ && (storage_->name() == "BufferStorage" ||
+                   storage_->name() == "BufferReadStorage");
+  const bool memory_budget_enabled =
+      ailego::MemoryLimitPool::get_instance().capacity() != 0;
+  const bool budget_build_input =
+      is_buffer_pool_storage && memory_budget_enabled;
+  const bool prefer_ordinal_input = allow_deferred_dump && budget_build_input;
+  const bool budget_materialized_input =
+      !allow_deferred_dump && budget_build_input;
   ailego::Params reducer_params;
+  reducer_params.set(
+      core::PARAM_MIXED_STREAMER_REDUCER_ALLOW_DEFERRED_DUMP_READS,
+      allow_deferred_dump);
+  reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_BUDGET_BUILD_INPUT,
+                     budget_build_input);
+  reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
+                     prefer_ordinal_input);
+  reducer_params.set(
+      core::PARAM_MIXED_STREAMER_REDUCER_BUDGET_MATERIALIZED_INPUT,
+      budget_materialized_input);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_ENABLE_PK_REWRITE,
                      true);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
@@ -1813,20 +2025,30 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     return core::IndexError_Runtime;
   }
 
+  auto *session_reducer =
+      dynamic_cast<core::SourceSessionStreamerReducer *>(reducer.get());
   for (const auto &index : indexes) {
-    if (reducer->feed_streamer_with_reformer(index->streamer_,
-                                             merge_reformer(*index),
-                                             index->turbo_quantizer_) != 0) {
+    const auto reformer = merge_reformer(*index);
+    const int feed_ret =
+        session_reducer
+            ? session_reducer->feed_streamer_with_reformer_session(
+                  index->streamer_, reformer, index->turbo_quantizer_,
+                  index->open_session_)
+            : reducer->feed_streamer_with_reformer(index->streamer_, reformer,
+                                                   index->turbo_quantizer_);
+    if (feed_ret != 0) {
       LOG_ERROR("Failed to feed streamer");
       return core::IndexError_Runtime;
     }
   }
-  if (reducer->reduce(filter) != 0) {
-    LOG_ERROR("Failed to reduce");
-    return core::IndexError_Runtime;
+  if (const int ret = reducer->reduce(filter); ret != 0) {
+    LOG_ERROR("Failed to reduce, ret=%d: %s", ret, core::IndexError::What(ret));
+    return ret;
   }
   is_trained_ = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int Index::_get_coarse_search_topk(

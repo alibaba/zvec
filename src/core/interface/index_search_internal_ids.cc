@@ -81,8 +81,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
     const int status = train();
     if (status != 0) {
       LOG_ERROR("Failed to train index");
-      return status == core::IndexError_NoMemory ? status
-                                                 : core::IndexError_Runtime;
+      return normalize_read_status(status);
     }
   }
   QueryContext acquired(*this);
@@ -164,12 +163,14 @@ int Index::_search_refine_internal_ids(
   if (!is_trained_) {
     const int status = train();
     if (status != 0) {
-      return status == core::IndexError_NoMemory ? status
-                                                 : core::IndexError_Runtime;
+      return normalize_read_status(status);
     }
   }
-  if (!reference->is_trained_ && reference->train() != 0) {
-    return core::IndexError_Runtime;
+  if (!reference->is_trained_) {
+    const int status = reference->train();
+    if (status != 0) {
+      return normalize_read_status(status);
+    }
   }
   QueryContext acquired(*this);
   auto &context = acquired.get();

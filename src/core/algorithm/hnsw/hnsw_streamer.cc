@@ -930,6 +930,10 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
 
 IndexProvider::Pointer HnswStreamer::create_provider() const {
   LOG_DEBUG("HnswStreamer create provider");
+  if (ailego_unlikely(state_ != STATE_OPENED || !entity_)) {
+    LOG_ERROR("Open HnswStreamer first before creating a provider");
+    return nullptr;
+  }
 
   auto entity = entity_->clone();
   if (ailego_unlikely(!entity)) {
@@ -938,8 +942,10 @@ IndexProvider::Pointer HnswStreamer::create_provider() const {
   }
   std::shared_ptr<const void> lifetime;
   entity_->retain_stable_data(&lifetime);
-  return Provider::Pointer(new HnswIndexProvider(meta_, entity, "HnswStreamer",
-                                                 std::move(lifetime)));
+  const bool budget_workspace =
+      entity_->storage_mode() == HnswStorageMode::kBufferPool;
+  return Provider::Pointer(new HnswIndexProvider(
+      meta_, entity, "HnswStreamer", budget_workspace, std::move(lifetime)));
 }
 
 int HnswStreamer::update_context(HnswContext *ctx) const {

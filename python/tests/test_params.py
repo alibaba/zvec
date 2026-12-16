@@ -46,7 +46,7 @@ from zvec import (
     VamanaIndexParam,
 )
 
-from zvec._zvec.param import _SearchQuery
+from zvec._zvec.param import SegmentOption, _SearchQuery
 
 
 @pytest.mark.parametrize(
@@ -309,17 +309,47 @@ class TestCollectionOption:
         assert option is not None
         assert option.read_only == False
         assert option.enable_mmap == True
+        assert option.wal_sync_interval_ms == 1000
 
     def test_custom(self):
-        option = CollectionOption(read_only=True, enable_mmap=False)
+        option = CollectionOption(
+            read_only=True, enable_mmap=False, wal_sync_interval_ms=0
+        )
         assert option.read_only == True
         assert option.enable_mmap == False
+        assert option.wal_sync_interval_ms == 0
 
-        option = CollectionOption(read_only=False, enable_mmap=True)
+        option = CollectionOption(
+            read_only=False, enable_mmap=True, wal_sync_interval_ms=250
+        )
         assert option.read_only == False
         assert option.enable_mmap == True
+        assert option.wal_sync_interval_ms == 250
 
-    @pytest.mark.parametrize("attr", ["read_only", "enable_mmap"])
+        restored = pickle.loads(pickle.dumps(option))
+        assert restored.read_only == False
+        assert restored.enable_mmap == True
+        assert restored.wal_sync_interval_ms == 250
+        assert '"wal_sync_interval_ms":250' in repr(option)
+
+    def test_legacy_pickle_uses_default_wal_interval(self):
+        option = CollectionOption.__new__(CollectionOption)
+        option.__setstate__((False, True, 64 * 1024 * 1024))
+        assert option.wal_sync_interval_ms == 1000
+
+    def test_invalid_wal_sync_interval_ms(self):
+        with pytest.raises(ValueError):
+            CollectionOption(wal_sync_interval_ms=-1)
+        with pytest.raises(ValueError):
+            CollectionOption(wal_sync_interval_ms=1 << 32)
+        with pytest.raises(TypeError):
+            CollectionOption(wal_sync_interval_ms=True)
+        with pytest.raises(TypeError):
+            CollectionOption(wal_sync_interval_ms="100")
+
+    @pytest.mark.parametrize(
+        "attr", ["read_only", "enable_mmap", "wal_sync_interval_ms"]
+    )
     def test_readonly_attributes(self, attr):
         param = CollectionOption()
         import sys
@@ -330,6 +360,18 @@ class TestCollectionOption:
             match_pattern = r"can't set attribute"
         with pytest.raises(AttributeError, match=match_pattern):
             setattr(param, attr, getattr(param, attr))
+
+
+@pytest.mark.parametrize(
+    "state, interval", [((False, True, 1024), 1000), ((False, True, 1024, 250), 250)]
+)
+def test_segment_option_wal_pickle(state, interval):
+    option = SegmentOption.__new__(SegmentOption)
+    option.__setstate__(state)
+    assert option.wal_sync_interval_ms == interval
+    assert pickle.loads(pickle.dumps(option)).wal_sync_interval_ms == interval
+    with pytest.raises(AttributeError):
+        option.wal_sync_interval_ms = 10
 
 
 # ----------------------------

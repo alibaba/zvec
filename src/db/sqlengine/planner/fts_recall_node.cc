@@ -17,6 +17,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/config.h>
 #include "db/sqlengine/common/util.h"
+#include "db/sqlengine/planner/ops/fetch_vector_op.h"
 
 namespace cp = arrow::compute;
 
@@ -27,12 +28,14 @@ FtsRecallNode::FtsRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
     : segment_(std::move(segment)),
       query_info_(std::move(query_info)),
       doc_filter_(std::move(doc_filter)),
-      fetched_columns_(query_info_->get_all_fetched_scalar_field_names()),
+      fetched_columns_(query_info_->get_selected_scalar_field_names()),
       batch_size_(batch_size) {
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
   // Append BM25 score column so downstream fill_doc_score() surfaces it to
   // the Python Doc.score, matching the vector-recall path.
   schema_ = Util::append_field(*table->schema(), FIELD_SCORE, arrow::float32());
+  schema_ =
+      FetchVectorOp::append_vector_schema(*query_info_, std::move(schema_));
 }
 
 arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
@@ -101,43 +104,56 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
           arrow::Status::ExecutionError("add score column failed:",
                                         with_score.status().ToString()));
     }
-    cp::ExecBatch exec_batch(*with_score.ValueUnsafe());
+    record_batch = std::move(with_score.ValueUnsafe());
+    auto vec_status = FetchVectorOp::append_vector_columns(
+        *self->segment_, *self->query_info_, indices, &record_batch);
+    if (!vec_status.ok()) {
+      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+          vec_status);
+    }
+    cp::ExecBatch exec_batch(*record_batch);
     return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
         std::move(exec_batch));
   };
 }
 
-Result<FtsIndexResults::Ptr> FtsRecallNode::prepare() {
-  auto filter_status = doc_filter_->compute_filter();
+Result<IndexResults::Ptr> FtsRecallNode::Recall(
+    const Segment::Ptr &segment, const QueryInfo::Ptr &query_info,
+    const DocFilter::Ptr &doc_filter) {
+  auto filter_status = doc_filter->compute_filter();
   if (!filter_status.ok()) {
     return tl::make_unexpected(filter_status);
   }
 
-  const auto &fts_cond = query_info_->fts_cond_info();
+  const auto &fts_cond = query_info->fts_cond_info();
   if (!fts_cond) {
     return tl::make_unexpected(
         Status::InvalidArgument("FtsRecallNode: no fts_cond_info in query"));
   }
 
   fts::FtsQueryParams params;
-  params.topk = query_info_->query_topn();
+  params.topk = query_info->query_topn();
   // Brute-force path: get_bf_by_keys_and_update also clears invert_filter_
   // when it returns ids, so the filter set below won't double-check them.
-  if (auto bf_keys = doc_filter_->get_bf_by_keys_and_update(
+  if (auto bf_keys = doc_filter->get_bf_by_keys_and_update(
           GlobalConfig::Instance().fts_brute_force_by_keys_ratio())) {
     params.candidate_ids = std::move(bf_keys.value());
   }
   // Push down remaining filters (delete / forward) so filtered docs are
   // skipped during scoring and we still return up to topk results.
-  params.filter = doc_filter_->empty() ? nullptr : doc_filter_;
+  params.filter = doc_filter->empty() ? nullptr : doc_filter;
 
   auto results =
-      segment_->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);
+      segment->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);
   if (!results) {
     return tl::make_unexpected(results.error());
   }
 
   return std::make_shared<FtsIndexResults>(std::move(results.value()));
+}
+
+Result<IndexResults::Ptr> FtsRecallNode::prepare() {
+  return Recall(segment_, query_info_, doc_filter_);
 }
 
 }  // namespace zvec::sqlengine

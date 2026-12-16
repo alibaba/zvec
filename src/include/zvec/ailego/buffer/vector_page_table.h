@@ -194,9 +194,6 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   //! eviction this never persists or discards a dirty page.
   bool reclaim_clean_block(block_id_t block_id);
 
-  //! Reclaim loaded entries without scanning untouched file pages.
-  void force_evict_all_loaded();
-
   void set_evict_priority(block_id_t block_id, uint8_t priority) {
     assert(block_id < entry_num_.load(std::memory_order_acquire));
     Entry &e = entry_at(block_id);
@@ -426,6 +423,9 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   friend struct VectorPageTableTestPeer;
   friend class VecBufferPool;
 
+  //! Reclaim loaded entries during teardown without scanning untouched pages.
+  void force_evict_all_loaded(bool discard_dirty);
+
   bool extend_with_retained_metadata(size_t new_entry_num,
                                      size_t retained_metadata);
   bool can_discard_tail(size_t new_entry_num) const;
@@ -608,7 +608,7 @@ class ZVEC_AILEGO_API VecBufferPool {
 
   VecBufferPool(const std::string &filename, bool writable = false);
   VecBufferPool(const std::string &filename, bool writable,
-                bool share_delete_for_publish);
+                bool share_delete_for_publish, int dir_fd = -1);
   ~VecBufferPool();
 
   int init();
@@ -838,6 +838,11 @@ class ZVEC_AILEGO_API VecBufferPool {
   //! repeatedly; no-op in read-only mode.
   int flush_all();
 
+  //! Mark an exclusively owned temporary file for disposal at final release.
+  void discard_on_close() noexcept {
+    discard_on_close_ = true;
+  }
+
   //! Extend the backing file and page table to at least `new_size`, rounding
   //! the physical size up to the host page size. Callers only need to align
   //! their requests to the index format's own page size.
@@ -959,6 +964,9 @@ class ZVEC_AILEGO_API VecBufferPool {
                                      size_t *written = nullptr);
   PageWriteStatus write_fragments_status(
       const VecBufferWriteFragment *fragments, size_t count);
+  PageWriteStatus write_fragments_status_staged(
+      const VecBufferWriteFragment *fragments, size_t count,
+      const std::function<void()> &on_prepared);
   struct WriteFragmentLayout {
     block_id_t page_id{0};
     bool has_data{false};
@@ -985,7 +993,7 @@ class ZVEC_AILEGO_API VecBufferPool {
   void stop_writeback();
   void drain_writeback();
   void writeback_loop();
-  bool flush_writeback_batch(std::vector<block_id_t> &page_ids, char *staging);
+  bool flush_writeback_batch(block_id_t *page_ids, size_t count, char *staging);
   bool flush_whole_pages(const block_id_t *page_ids, size_t count,
                          char *staging);
   bool flush_shared_page(block_id_t page_id);
@@ -999,8 +1007,11 @@ class ZVEC_AILEGO_API VecBufferPool {
   // Pin a dirty page for writeback. Waits out an in-flight load/eviction so a
   // flush never mistakes a temporarily unavailable dirty page for a persisted
   // one. Returns nullptr for clean pages; sets *failed when the page is still
-  // dirty but cannot be pinned after the transition settles.
-  char *acquire_writeback_block(block_id_t page_id, bool *failed);
+  // dirty but unloaded, or a transition times out. With wait=false, a busy
+  // page returns nullptr without failure so the caller can release its latches
+  // before retrying.
+  char *acquire_writeback_block(block_id_t page_id, bool *failed,
+                                bool wait = true);
   int writeback_error() const {
     return writeback_error_.load(std::memory_order_acquire);
   }
@@ -1097,6 +1108,7 @@ class ZVEC_AILEGO_API VecBufferPool {
   std::mutex writeback_flush_mutex_{};
   size_t writeback_inflight_{0};
   bool writeback_stopping_{false};
+  bool discard_on_close_{false};
 };
 
 class ZVEC_AILEGO_API VecBufferPoolHandle {
@@ -1157,8 +1169,16 @@ class ZVEC_AILEGO_API VecBufferPoolHandle {
                   size_t *written);
 
   int write_fragments(const VecBufferWriteFragment *fragments, size_t count);
+
+  //! Apply ordered fragments after acquiring every destination page.
+  //! Admission failure leaves all destination bytes unchanged.
   PageWriteStatus write_fragments_status(
       const VecBufferWriteFragment *fragments, size_t count);
+
+  //! Run the callback after page admission and before writing any fragments.
+  PageWriteStatus write_fragments_status_staged(
+      const VecBufferWriteFragment *fragments, size_t count,
+      const std::function<void()> &on_prepared);
 
   int write_meta(size_t offset, size_t length, const char *buffer);
 

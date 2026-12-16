@@ -14,6 +14,7 @@
 #pragma once
 
 #include <memory>
+#include "budgeted_input_policy.h"
 
 namespace zvec {
 namespace core {
@@ -26,10 +27,22 @@ namespace core {
 // time. Acquiring a lifetime reads no vectors and does not evaluate filters.
 // Errors leave the output unchanged. Only NotImplemented allows copying as a
 // fallback; other errors must propagate.
-class StableVectorHolder {
+class StableVectorHolder : public virtual BudgetedInputPolicy {
  public:
-  virtual ~StableVectorHolder() = default;
+  ~StableVectorHolder() override = default;
   virtual int retain_stable_data(std::shared_ptr<const void> *lifetime) = 0;
+
+  // Return 0 if all borrowed source sessions remain active (and, when
+  // check_layout is true, source counts and layouts still match the planned
+  // build), or an error (such as IndexError_NoReady / IndexError_Mismatch).
+  virtual int validate_stable_data(bool /*check_layout*/ = true) {
+    return 0;
+  }
+
+  // True when temporary borrow tables (pointer/key tables) built from this
+  // holder should be charged against MemoryLimitPool (BufferPool builds).
+  // Plain MMAP builds return false so they preserve baseline heap allocation.
+  virtual bool budget_borrowed_tables() const = 0;
 };
 
 }  // namespace core

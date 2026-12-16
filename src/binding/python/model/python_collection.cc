@@ -207,6 +207,15 @@ void ZVecPyCollection::bind_ddl_methods(
              }
              throw_if_error(status);
            })
+      .def("SyncWal",
+           [](Collection &self) {
+             Status status;
+             {
+               py::gil_scoped_release release;
+               status = self.sync_wal();
+             }
+             throw_if_error(status);
+           })
       .def("Flush", [](Collection &self) {
         Status status;
         {

@@ -53,24 +53,28 @@
 - **稠密 + 稀疏向量**：支持稠密向量、稀疏向量与多向量查询，以及从内存到磁盘、丰富多样的[向量索引类型](https://zvec.org/zh/docs/db/concepts/vector-index/#向量索引类型)。
 - **全文检索（FTS）**：原生的基于关键词的全文检索——使用自然语言或结构化表达式检索字符串字段。
 - **混合检索**：在单次查询中融合向量语义、全文检索与标量过滤，获得精确结果。
-- **持久化存储**：WAL 预写日志保障数据持久性 — 即使进程崩溃或意外断电，数据也不会丢失。
+- **持久化存储**：通过预写日志（WAL）实现崩溃恢复，支持定期或按需将日志同步到磁盘。
 - **并发访问**：支持多进程同时读取同一个 Collection；写入为单进程独占模式。
 - **进程内运行**：无需单独部署服务，纯进程内运行。Notebook、高性能服务器、CLI 工具、边缘设备 — 随处可用。
 
 ## 📦 安装
 
-Zvec 提供多语言官方 SDK：
+Zvec 提供多语言 SDK。官方 SDK 由 Zvec 团队维护；社区 SDK 由各项目独立维护，升级前请查看对应仓库的发布说明：
 
-| SDK | 安装 / 依赖 | 源码 |
-| --- | --- | --- |
-| [Python](https://pypi.org/project/zvec/) | `pip install zvec` | [源码](https://github.com/alibaba/zvec/tree/main/python/zvec) |
-| [Node.js](https://www.npmjs.com/package/@zvec/zvec) | `npm install @zvec/zvec` | [源码](https://github.com/zvec-ai/zvec-node) |
-| [Go](https://pkg.go.dev/github.com/zvec-ai/zvec-go) | [安装指南](https://github.com/zvec-ai/zvec-go/blob/main/README_CN.md#安装) | [源码](https://github.com/zvec-ai/zvec-go) |
-| [Rust](https://crates.io/crates/zvec-rust) | `cargo add zvec-rust` | [源码](https://github.com/zvec-ai/zvec-rust) |
-| [Java](https://central.sonatype.com/artifact/org.zvec/zvec-java) | `org.zvec:zvec-java`（Maven） | [源码](https://github.com/zvec-ai/zvec-java) |
-| [Dart / Flutter](https://pub.dev/packages/zvec) | `flutter pub add zvec` | [源码](https://github.com/zvec-ai/zvec-dart) |
+| 语言 | 安装 / 依赖 | 源码 | 维护方 |
+| --- | --- | --- | --- |
+| [C / C++](https://github.com/alibaba/zvec/releases) | `#include <zvec/c_api.h>` | [c_api.h](https://github.com/alibaba/zvec/blob/main/src/include/zvec/c_api.h) | Zvec 团队 |
+| [Python](https://pypi.org/project/zvec/) | `pip install zvec` | [python/zvec](https://github.com/alibaba/zvec/tree/main/python/zvec) | Zvec 团队 |
+| [Node.js](https://www.npmjs.com/package/@zvec/zvec) | `npm install @zvec/zvec` | [zvec-node](https://github.com/zvec-ai/zvec-node) | Zvec 团队 |
+| [Go](https://pkg.go.dev/github.com/zvec-ai/zvec-go) | [安装指南](https://github.com/zvec-ai/zvec-go/blob/main/README_CN.md#安装) | [zvec-go](https://github.com/zvec-ai/zvec-go) | Zvec 团队 |
+| [Rust](https://crates.io/crates/zvec-rust) | `cargo add zvec-rust` | [zvec-rust](https://github.com/zvec-ai/zvec-rust) | Zvec 团队 |
+| [Java](https://central.sonatype.com/artifact/org.zvec/zvec-java) | `org.zvec:zvec-java`（Maven） | [zvec-java](https://github.com/zvec-ai/zvec-java) | Zvec 团队 |
+| [Dart / Flutter](https://pub.dev/packages/zvec) | `flutter pub add zvec` | [zvec-dart](https://github.com/zvec-ai/zvec-dart) | Zvec 团队 |
+| [.NET / C#](https://www.nuget.org/packages/Zvec) | `dotnet add package Zvec` | [zvec-dotnet](https://github.com/thebitbrine/zvec-dotnet) | 社区 · [@thebitbrine](https://github.com/thebitbrine) |
+| [.NET / C#](https://www.nuget.org/packages/ZVec.NET) | `dotnet add package ZVec.NET --prerelease` | [AdamSystems.ZVec.NET](https://github.com/ahmedSamir50/AdamSystems.ZVec.NET) | 社区 · [@ahmedSamir50](https://github.com/ahmedSamir50) |
+| [Elixir](https://hex.pm/packages/zvex) | `{:zvex, "~> 0.4"}` | [zvex](https://github.com/edlontech/zvex) | 社区 · [@ycastorium](https://github.com/ycastorium) |
 
-Python 需 64 位 Python 3.10–3.14；Java 需 Java 8+。
+想为其他语言做绑定？从上面的 C API 入手并提个 issue——绑定放在各自仓库维护，我们会把你的项目收录到这里。
 
 想搜索代码或文档？试试 **[zvec-grep](https://github.com/zvec-ai/zvec-grep)**（`zg`）— 本地优先的搜索 CLI，统一 ripgrep、BM25 与向量检索，为人类与 AI Agent 而设计。
 

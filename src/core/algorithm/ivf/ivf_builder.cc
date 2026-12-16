@@ -267,9 +267,10 @@ int IVFBuilder::cleanup() {
   holder_.reset();
   source_reader_.reset();
   source_holder_.reset();
-  converted_meta_ = meta_;
+  stable_source_holder_.reset();
+  converted_meta_.clear();
   converter_.reset();
-  quantized_meta_ = meta_;
+  quantized_meta_.clear();
   quantizers_.clear();
   turbo_quantizer_.reset();
 
@@ -454,22 +455,32 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   holder_.reset();
   source_reader_.reset();
   source_holder_.reset();
+  stable_source_holder_.reset();
   labels_.clear();
   quantizers_.clear();
   error_ = false;
   err_code_ = 0;
+  AILEGO_DEFER([&]() {
+    if (state_ != BUILT) {
+      holder_.reset();
+      source_reader_.reset();
+      source_holder_.reset();
+      stable_source_holder_.reset();
+    }
+  });
 
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
   // iterator pointers may be transient, so merely retaining them is unsafe.
+  int ordinal_ret = IndexError_NotImplemented;
   auto *ordinal_holder = dynamic_cast<OrdinalAccessHolder *>(holder.get());
   if (ordinal_holder && !converter_ &&
       params_.get_as_string(PARAM_IVF_BUILDER_QUANTIZER_CLASS).empty() &&
       holder->count() <= std::numeric_limits<uint32_t>::max()) {
-    int ret = ordinal_holder->create_ordinal_reader(&source_reader_);
-    if (ret != 0 && ret != IndexError_NotImplemented) {
-      return ret;
+    ordinal_ret = ordinal_holder->create_ordinal_reader(&source_reader_);
+    if (ordinal_ret != 0 && ordinal_ret != IndexError_NotImplemented) {
+      return ordinal_ret;
     }
-    if (ret == 0) {
+    if (ordinal_ret == 0) {
       if (!source_reader_) {
         return IndexError_Runtime;
       }
@@ -491,17 +502,24 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     } else if (ret != IndexError_NotImplemented) {
       return ret;
     }
-    holder_ =
-        std::make_shared<RandomAccessIndexHolder>(meta_, std::move(lifetime));
+    const bool borrows_source = (lifetime != nullptr);
+    const bool budget_borrowed =
+        borrows_source && stable != nullptr && stable->budget_borrowed_tables();
+    holder_ = std::make_shared<RandomAccessIndexHolder>(
+        meta_, std::move(lifetime), budget_borrowed);
     if (!holder_) {
       return IndexError_NoMemory;
     }
     if (holder->count() > 0) {
-      holder_->reserve(holder->count());
+      if (const int reserve_ret = holder_->reserve(holder->count());
+          reserve_ret != 0) {
+        return reserve_ret;
+      }
     }
-    auto iter = holder->create_iterator();
-    if (!iter) {
-      return IndexError_NoMemory;
+    IndexHolder::Iterator::Pointer iter;
+    if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+        iter_ret != 0) {
+      return iter_ret;
     }
     for (; iter->is_valid(); iter->next()) {
       if (iter->status() != 0) return iter->status();
@@ -517,12 +535,18 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       if (!data) {
         return IndexError_ReadData;
       }
-      holder_->emplace(key, data);
+      if (const int emplace_ret = holder_->emplace(key, data);
+          emplace_ret != 0) {
+        return emplace_ret;
+      }
     }
     if (iter->status() != 0) {
       return iter->status();
     }
     if (holder_->count() != holder->count()) return IndexError_Mismatch;
+    if (borrows_source) {
+      stable_source_holder_ = holder;
+    }
     converted_holder = holder_;
   }
 
@@ -580,7 +604,9 @@ int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   ailego::Params params;
   params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, scan_ratio);
   meta_.set_searcher("IVFSearcher", 0, std::move(params));
-  meta_.set_builder("IVFBuilder", 0, std::move(params_));
+  // Copy params_ so retrying dump() after a publish failure preserves the
+  // serialized builder parameters.
+  meta_.set_builder("IVFBuilder", 0, params_);
 
   ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   if (ret != 0) {
@@ -777,10 +803,11 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
 
 int IVFBuilder::build_label_index(IndexThreads *threads,
                                   const IndexHolder::Pointer &holder) {
-  auto iter = holder->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Create iterator for holder failed");
-    return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+      iter_ret != 0) {
+    LOG_ERROR("Create iterator for holder failed, ret=%d", iter_ret);
+    return iter_ret;
   }
 
   auto task_group = threads->make_group();
@@ -851,9 +878,24 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
   return err_code_;
 }
 
+int IVFBuilder::validate_borrowed_source(bool check_layout) const {
+  if (!stable_source_holder_) {
+    return 0;
+  }
+  if (auto *stable =
+          dynamic_cast<StableVectorHolder *>(stable_source_holder_.get())) {
+    return stable->validate_stable_data(check_layout);
+  }
+  return 0;
+}
+
 int IVFBuilder::read_vector(size_t id, uint64_t *key, const void **data) {
   if (source_reader_) {
     return source_reader_->read(id, key, data);
+  }
+  if (const int valid_ret = validate_borrowed_source(/*check_layout=*/false);
+      valid_ret != 0) {
+    return valid_ret;
   }
   *key = holder_->key(id);
   *data = holder_->element(id);
@@ -866,6 +908,25 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
       source_reader_->reset();
     }
   });
+  if (!source_reader_ && source_holder_) {
+    auto *ordinal_holder =
+        dynamic_cast<OrdinalAccessHolder *>(source_holder_.get());
+    if (!ordinal_holder) {
+      return IndexError_Runtime;
+    }
+    const int reader_ret =
+        ordinal_holder->create_ordinal_reader(&source_reader_);
+    if (reader_ret != 0) {
+      return reader_ret;
+    }
+    if (!source_reader_) {
+      return IndexError_Runtime;
+    }
+  }
+  if (const int valid_ret = validate_borrowed_source(/*check_layout=*/true);
+      valid_ret != 0) {
+    return valid_ret;
+  }
   int ret = 0;
   if (!turbo_quantizer_) {
     ret = check_and_update_major_order(quantized_meta_);
@@ -937,6 +998,11 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
 
       auto iter = quantizer->result()->create_iterator();
       for (; iter->is_valid(); iter->next()) {
+        if (const int valid_ret =
+                validate_borrowed_source(/*check_layout=*/false);
+            valid_ret != 0) {
+          return valid_ret;
+        }
         uint32_t id = iter->key();
         if (iter->status() != 0) {
           return iter->status();
@@ -986,7 +1052,7 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
     }
   }
 
-  stats_.set_dumped_count(stats_.dumped_count() + ivf_dumper->dumped_count());
+  stats_.set_dumped_count(ivf_dumper->dumped_count());
 
   return 0;
 }

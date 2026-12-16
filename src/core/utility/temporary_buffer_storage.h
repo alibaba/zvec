@@ -1,0 +1,286 @@
+// Copyright 2025-present the zvec project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+#pragma once
+
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <zvec/ailego/utility/file_helper.h>
+#include <zvec/core/framework/index_error.h>
+#include <zvec/core/framework/index_factory.h>
+#include <zvec/core/framework/index_storage.h>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace zvec::core {
+
+// An exclusively owned Buffer Pool file for build inputs that append
+// segments as data arrives. On POSIX the file and its private directory are
+// unlinked immediately after open so the OS reclaims them even on abnormal
+// process exit; on Windows they are removed when the storage is destroyed.
+class TemporaryBufferStorage {
+ public:
+  using Pointer = std::shared_ptr<TemporaryBufferStorage>;
+
+  TemporaryBufferStorage(const TemporaryBufferStorage &) = delete;
+  TemporaryBufferStorage &operator=(const TemporaryBufferStorage &) = delete;
+
+  static int CreateEmpty(const std::string &prefix, Pointer *out,
+                         bool *directory_unwritable = nullptr) {
+    if (directory_unwritable) *directory_unwritable = false;
+    if (!out || prefix.empty()) return IndexError_InvalidArgument;
+    try {
+      Pointer candidate(new TemporaryBufferStorage());
+      int ret = candidate->init(prefix, directory_unwritable);
+      if (ret != 0) return ret;
+      *out = std::move(candidate);
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    } catch (const std::exception &) {
+      return IndexError_Runtime;
+    }
+  }
+
+  const IndexStorage::Pointer &storage() const {
+    return storage_;
+  }
+
+#if !defined(_WIN32)
+  // Test-only hook invoked after open_temporary() and before the early unlink.
+  using BeforeEarlyUnlinkHook = void (*)(int parent_fd,
+                                         const std::string &directory_name,
+                                         const std::string &relative_path);
+  static BeforeEarlyUnlinkHook &before_early_unlink_hook() {
+    static BeforeEarlyUnlinkHook hook = nullptr;
+    return hook;
+  }
+#endif
+
+  ~TemporaryBufferStorage() {
+    if (storage_) storage_->close();
+    storage_.reset();
+    // Only remove the file we created and our empty, exclusively owned
+    // directory. Never recursively remove a caller-supplied path.
+#if defined(_WIN32)
+    std::error_code error;
+    if (!native_path_.empty()) std::filesystem::remove(native_path_, error);
+    if (!directory_.empty()) std::filesystem::remove(directory_, error);
+#else
+    unlink_posix(/*final_attempt=*/true);
+#endif
+  }
+
+  int flush() {
+    try {
+      return storage_->flush();
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    } catch (const std::exception &) {
+      return IndexError_WriteData;
+    }
+  }
+
+ private:
+  TemporaryBufferStorage() = default;
+
+#if !defined(_WIN32)
+  void unlink_posix(bool final_attempt) noexcept {
+    // Resolve these names relative to the parent we opened at creation,
+    // even if that directory has moved. Only clear a target after removal
+    // succeeds or confirms ENOENT; otherwise retain parent_fd_ so teardown can
+    // retry once permissions or transient errors clear.
+    if (parent_fd_ == -1) return;
+    if (!relative_path_.empty()) {
+      if (::unlinkat(parent_fd_, relative_path_.c_str(), 0) == 0 ||
+          errno == ENOENT) {
+        relative_path_.clear();
+      }
+    }
+    if (relative_path_.empty() && !directory_name_.empty()) {
+      if (::unlinkat(parent_fd_, directory_name_.c_str(), AT_REMOVEDIR) == 0 ||
+          errno == ENOENT) {
+        directory_name_.clear();
+      }
+    }
+    if (final_attempt || (relative_path_.empty() && directory_name_.empty())) {
+      ::close(parent_fd_);
+      parent_fd_ = -1;
+    }
+  }
+#endif
+
+  int init(const std::string &prefix, bool *directory_unwritable) {
+    // FileDumper normally creates the output's parent directories. Scratch is
+    // needed before dump, so preserve that behavior here, including UTF-8
+    // paths on Windows. These caller-owned parents are never removed by us.
+    auto parent = ailego::FileHelper::PathFromUtf8(prefix).parent_path();
+    std::error_code error;
+#if defined(_WIN32)
+    // Keep cleanup tied to the creation directory even if the process moves.
+    if (!parent.is_absolute()) {
+      parent = parent.empty() ? std::filesystem::current_path(error)
+                              : std::filesystem::absolute(parent, error);
+      if (error) return IndexError_OpenFile;
+    }
+    std::filesystem::create_directories(parent, error);
+    if (error) {
+      if (directory_unwritable && (error == std::errc::permission_denied ||
+                                   error == std::errc::read_only_file_system)) {
+        *directory_unwritable = true;
+      }
+      return IndexError_OpenFile;
+    }
+#else
+    // Keep relative parents relative on POSIX so deeply nested working
+    // directories (> PATH_MAX) do not fail with ENAMETOOLONG. All scratch
+    // operations use parent_fd_ directly.
+    if (!parent.empty()) {
+      std::filesystem::create_directories(parent, error);
+      if (error) {
+        if (directory_unwritable &&
+            (error == std::errc::permission_denied ||
+             error == std::errc::read_only_file_system)) {
+          *directory_unwritable = true;
+        }
+        return IndexError_OpenFile;
+      }
+    }
+    // Search permission is sufficient when the platform supports it.
+#if defined(O_SEARCH)
+    constexpr int kAccess = O_SEARCH;
+#elif defined(O_PATH)
+    constexpr int kAccess = O_PATH;
+#else
+    constexpr int kAccess = O_RDONLY;
+#endif
+    const char *open_parent = parent.empty() ? "." : parent.c_str();
+    parent_fd_ = ::open(open_parent, kAccess | O_DIRECTORY | O_CLOEXEC);
+    if (parent_fd_ == -1) {
+      if (directory_unwritable && (errno == EACCES || errno == EPERM)) {
+        *directory_unwritable = true;
+      }
+      return IndexError_OpenFile;
+    }
+#endif
+    static std::atomic<uint64_t> sequence{0};
+    const auto stamp =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    for (size_t attempt = 0; attempt < 64; ++attempt) {
+      const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
+      auto name = ".zvec-buffer-build-" + std::to_string(stamp) + "-" +
+                  std::to_string(unique);
+#if defined(_WIN32)
+      auto directory = parent / name;
+      auto native_path = directory / "data";
+      const std::string path = ailego::FileHelper::PathToUtf8(native_path);
+      const bool created = std::filesystem::create_directory(directory, error);
+      if (!created && error && error != std::errc::file_exists) {
+        if (directory_unwritable &&
+            (error == std::errc::permission_denied ||
+             error == std::errc::read_only_file_system)) {
+          *directory_unwritable = true;
+        }
+        return IndexError_OpenFile;
+      }
+#else
+      auto relative_path = name + "/data";
+      const bool created = ::mkdirat(parent_fd_, name.c_str(), S_IRWXU) == 0;
+      if (!created && errno != EEXIST) {
+        if (directory_unwritable &&
+            (errno == EACCES || errno == EPERM || errno == EROFS)) {
+          *directory_unwritable = true;
+        }
+        return IndexError_OpenFile;
+      }
+#endif
+      if (!created) continue;
+#if !defined(_WIN32)
+      // Ensure owner rwx on the private staging directory regardless of
+      // process umask (e.g. umask 0200), while preserving any inherited
+      // S_ISGID bit from a setgid parent directory.
+      struct stat dir_st {};
+      bool dir_chmod_ok = false;
+      const int dir_fd =
+          ::openat(parent_fd_, name.c_str(),
+                   O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (dir_fd >= 0) {
+        if (::fstat(dir_fd, &dir_st) == 0) {
+          const mode_t desired = (dir_st.st_mode & S_ISGID) | S_IRWXU;
+          dir_chmod_ok = ((dir_st.st_mode & S_IRWXU) == S_IRWXU) ||
+                         (::fchmod(dir_fd, desired) == 0);
+        }
+        ::close(dir_fd);
+      } else if (errno == EACCES) {
+        if (::fstatat(parent_fd_, name.c_str(), &dir_st, AT_SYMLINK_NOFOLLOW) ==
+                0 &&
+            S_ISDIR(dir_st.st_mode)) {
+          const mode_t desired = (dir_st.st_mode & S_ISGID) | S_IRWXU;
+          dir_chmod_ok =
+              (::fchmodat(parent_fd_, name.c_str(), desired, 0) == 0);
+        }
+      }
+      if (!dir_chmod_ok) {
+        ::unlinkat(parent_fd_, name.c_str(), AT_REMOVEDIR);
+        return IndexError_CreateFile;
+      }
+#endif
+#if defined(_WIN32)
+      directory_ = std::move(directory);
+      native_path_ = std::move(native_path);
+#else
+      directory_name_ = std::move(name);
+      relative_path_ = std::move(relative_path);
+#endif
+      storage_ = IndexFactory::CreateStorage("BufferStorage");
+      if (!storage_) return IndexError_NoExist;
+      int ret = storage_->init(ailego::Params{});
+      if (ret != 0) return ret;
+#if defined(_WIN32)
+      return storage_->open_temporary(path);
+#else
+      ret = storage_->open_temporary(relative_path_, parent_fd_);
+      if (ret != 0) return ret;
+      if (auto *hook = before_early_unlink_hook()) {
+        hook(parent_fd_, directory_name_, relative_path_);
+      }
+      // Unlink while the BufferStorage descriptors are open so abnormal exit
+      // cannot leave scratch files behind. BufferStorage never reopens by path.
+      unlink_posix(/*final_attempt=*/false);
+      return 0;
+#endif
+    }
+    return IndexError_OpenFile;
+  }
+
+#if defined(_WIN32)
+  std::filesystem::path directory_;
+  std::filesystem::path native_path_;
+#else
+  int parent_fd_{-1};
+  std::string directory_name_;
+  std::string relative_path_;
+#endif
+  IndexStorage::Pointer storage_;
+};
+
+}  // namespace zvec::core

@@ -2095,6 +2095,23 @@ ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_vector_query_set_query_vector(
     zvec_vector_query_t *query, const void *data, size_t size);
 
 /**
+ * @brief Set sparse vector indices and values
+ *
+ * Both arrays are copied, so `indices` and `values` may be released as soon as
+ * this call returns. Only ZVEC_DATA_TYPE_SPARSE_VECTOR_FP32 fields are
+ * supported. Passing `count == 0` clears a previously set sparse vector.
+ *
+ * @param query Vector query pointer
+ * @param indices Array of uint32_t indices
+ * @param values Array of float values
+ * @param count Number of sparse vector entries
+ * @return zvec_error_code_t Error code
+ */
+ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_vector_query_set_sparse_vector(
+    zvec_vector_query_t *query, const uint32_t *indices, const float *values,
+    size_t count);
+
+/**
  * @brief Set filter expression
  * @param query Vector query pointer
  * @param filter Filter expression string
@@ -2414,6 +2431,24 @@ ZVEC_EXPORT uint32_t ZVEC_CALL zvec_group_by_vector_query_get_topk_per_group(
 ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
 zvec_group_by_vector_query_set_query_vector(zvec_group_by_vector_query_t *query,
                                             const void *data, size_t size);
+
+/**
+ * @brief Set sparse vector indices and values
+ *
+ * Both arrays are copied, so `indices` and `values` may be released as soon as
+ * this call returns. Only ZVEC_DATA_TYPE_SPARSE_VECTOR_FP32 fields are
+ * supported. Passing `count == 0` clears a previously set sparse vector.
+ *
+ * @param query Group by vector query pointer
+ * @param indices Array of uint32_t indices
+ * @param values Array of float values
+ * @param count Number of sparse vector entries
+ * @return zvec_error_code_t Error code
+ */
+ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
+zvec_group_by_vector_query_set_sparse_vector(
+    zvec_group_by_vector_query_t *query, const uint32_t *indices,
+    const float *values, size_t count);
 
 /**
  * @brief Set filter expression
@@ -2914,6 +2949,16 @@ zvec_collection_options_set_max_buffer_size(zvec_collection_options_t *options,
  * @return size_t Maximum buffer size in bytes
  */
 ZVEC_EXPORT size_t ZVEC_CALL zvec_collection_options_get_max_buffer_size(
+    const zvec_collection_options_t *options);
+
+/** Set the periodic WAL sync interval in milliseconds (default 1000, zero
+ * disables it). */
+ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
+zvec_collection_options_set_wal_sync_interval_ms(
+    zvec_collection_options_t *options, uint32_t interval_ms);
+
+/** Get the periodic WAL sync interval in milliseconds. */
+ZVEC_EXPORT uint32_t ZVEC_CALL zvec_collection_options_get_wal_sync_interval_ms(
     const zvec_collection_options_t *options);
 
 /**
@@ -3504,6 +3549,11 @@ zvec_collection_destroy(zvec_collection_t *collection);
  */
 ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
 zvec_collection_flush(zvec_collection_t *collection);
+
+/** Sync pending records in the active WAL file without creating a checkpoint.
+ */
+ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
+zvec_collection_sync_wal(zvec_collection_t *collection);
 
 /**
  * @brief Get collection schema
