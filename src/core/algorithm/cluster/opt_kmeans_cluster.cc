@@ -16,6 +16,7 @@
 #include <type_traits>
 #include <ailego/container/reservoir.h>
 #include <turbo/algorithm/kmeans.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
@@ -23,6 +24,7 @@
 #include "quantizer/record_quantizer.h"
 #include "utility/lloyd_status.h"
 #include "utility/ordinal_access_holder.h"
+#include "utility/temporary_buffer_storage.h"
 #include "cluster_params.h"
 #include "holder_cluster.h"
 #include "turbo_kmeans_context.h"
@@ -87,8 +89,9 @@ class OptKmeansAlgorithm : public IndexCluster {
     return record_dimension_ ? record_dimension_ : meta_.dimension();
   }
 
-  template <typename T>
-  const T *training_feature(const void *data, std::vector<T> &scratch) const {
+  template <typename T, typename Alloc>
+  const T *training_feature(const void *data,
+                            std::vector<T, Alloc> &scratch) const {
     if constexpr (std::is_same_v<T, float>) {
       if (record_dimension_) {
         scratch.resize(record_dimension_);
@@ -106,13 +109,13 @@ class OptKmeansAlgorithm : public IndexCluster {
     return static_cast<const T *>(data);
   }
 
-  template <typename T>
-  void set_centroid_feature(const T *data, IndexCluster::Centroid &centroid) {
+  template <typename T, class Zero>
+  void set_centroid_feature(const T *data, IndexCluster::Centroid &centroid,
+                            Zero &zero) {
     if constexpr (std::is_same_v<T, float>) {
       if (record_dimension_) {
         // Lloyd stores NaNs for empty clusters. Retained empty lists still
         // need a valid record for centroid search.
-        std::vector<float> zero;
         if (centroid.follows() == 0) {
           zero.resize(record_dimension_);
           data = zero.data();
@@ -130,22 +133,70 @@ class OptKmeansAlgorithm : public IndexCluster {
         return;
       }
     }
-    centroid.set_feature(data, meta_.dimension() * sizeof(T));
+    centroid.set_feature(data, meta_.element_size());
   }
 
-  // All kernels own their training matrix. Consume each input before advancing
-  // its iterator; never materialize a second, full IndexFeatures corpus.
+  class TrainingMatrix final : public ailego::LloydClusterMatrixStorage {
+   public:
+    explicit TrainingMatrix(TemporaryBufferStorage::Pointer storage)
+        : storage_(std::move(storage)) {}
+
+    int read(size_t offset, void *out, size_t bytes) const override {
+      return storage_->read(offset, out, bytes);
+    }
+
+    int write(size_t offset, const void *data, size_t bytes) override {
+      return storage_->write(offset, data, bytes);
+    }
+
+   private:
+    TemporaryBufferStorage::Pointer storage_;
+  };
+
+  // Consume each input before advancing its iterator. The optional backing
+  // stores exactly the same transposed matrix without retaining it on the heap.
   template <typename Algorithm>
   int load_features(Algorithm &algorithm, const IndexHolder::Pointer &holder) {
     using StoreType = typename Algorithm::StoreType;
     const size_t count = holder ? holder->count() : features_->count();
-    std::vector<StoreType> scratch;
+    const size_t dimensions = cluster_dimension();
+    if (dimensions > std::numeric_limits<size_t>::max() / sizeof(double))
+      return IndexError_Overflow;
+    const size_t bytes =
+        record_dimension_ ? dimensions * sizeof(float) : meta_.element_size();
+    if (bytes == 0 || count > std::numeric_limits<size_t>::max() / bytes) {
+      return IndexError_InvalidArgument;
+    }
+    const size_t matrix_count =
+        count / Algorithm::BatchCount * Algorithm::BatchCount;
+    const size_t matrix_bytes = matrix_count * bytes;
+    TemporaryBufferStorage::Pointer storage;
+    if constexpr (Algorithm::kBudgeted) {
+      const bool pool_active =
+          ailego::MemoryLimitPool::get_instance().capacity() != 0;
+      const bool page_matrix =
+          !buffered_storage_path_.empty() ||
+          (pool_active &&
+           matrix_bytes >
+               ailego::VecBufferPool::metadata_bytes_for_page_count(1, true));
+      if (page_matrix && matrix_count != 0) {
+        int ret = TemporaryBufferStorage::CreateWithDefault(
+            buffered_storage_path_, "zvec-kmeans", matrix_bytes, &storage);
+        if (ret != 0) return ret;
+        algorithm.set_feature_matrix_storage(
+            std::make_shared<TrainingMatrix>(storage));
+      }
+    }
+    // Lloyd's vector arrays charge the resident matrix and partial batch
+    // directly. Paged full batches are owned by the temporary storage.
+    typename Algorithm::template Vector<StoreType> aligned;
     auto append = [&](const void *data) -> int {
       if (!data) {
         return IndexError_InvalidArgument;
       }
-      algorithm.append(training_feature(data, scratch), cluster_dimension());
-      return 0;
+      // Consume reusable iterator storage before advancing it.
+      algorithm.append(training_feature(data, aligned), dimensions);
+      return algorithm.matrix_status();
     };
 
     algorithm.feature_matrix_reserve(count);
@@ -176,15 +227,16 @@ class OptKmeansAlgorithm : public IndexCluster {
       if (int status = iter->status(); status != 0) {
         return status;
       }
-      return loaded == count ? 0 : IndexError_InvalidArgument;
-    }
-    for (size_t i = 0; i < count; ++i) {
-      int ret = append(features_->element(i));
-      if (ret != 0) {
-        return ret;
+      if (loaded != count) return IndexError_InvalidArgument;
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        int ret = append(features_->element(i));
+        if (ret != 0) {
+          return ret;
+        }
       }
     }
-    return 0;
+    return storage ? storage->flush() : 0;
   }
 
   //! Update parameters
@@ -230,9 +282,6 @@ class OptKmeansAlgorithm : public IndexCluster {
                             std::vector<uint32_t> *labels,
                             const IndexCluster::CentroidList &cents);
 
-  //! Initialize Centroids
-  void init_centroids(size_t count, IndexCluster::CentroidList *out);
-
  protected:
   uint32_t cluster_count_{0u};
   uint32_t thread_count_{0u};
@@ -241,6 +290,8 @@ class OptKmeansAlgorithm : public IndexCluster {
   float shard_factor_{16.0f};
   bool purge_empty_{false};
   bool assumption_free_{false};
+  bool budget_workspace_{false};
+  std::string buffered_storage_path_;
   uint32_t markov_chain_length_{32};
   IndexMeta meta_{};
   size_t record_dimension_{0u};
@@ -269,6 +320,8 @@ bool OptKmeansAlgorithm::check_centroids(
 }
 
 void OptKmeansAlgorithm::update_params(const ailego::Params &params) {
+  params.get(CLUSTER_BUDGET_WORKSPACE, &budget_workspace_);
+  params.get(CLUSTER_TRAINING_STORAGE_PATH, &buffered_storage_path_);
   params.get(GENERAL_THREAD_COUNT, &thread_count_);
   params.get(GENERAL_CLUSTER_COUNT, &cluster_count_);
   params.get(OPTKMEANS_CLUSTER_COUNT, &cluster_count_);
@@ -435,12 +488,6 @@ void OptKmeansAlgorithm::update_labels_thread(
 
     (*labels)[i] = static_cast<uint32_t>(sel_index);
   }
-}
-
-void OptKmeansAlgorithm::init_centroids(size_t count,
-                                        IndexCluster::CentroidList *out) {
-  // Just resize, because the get random centroid step is done by cluster_once
-  out->resize(count);
 }
 
 void OptKmeansAlgorithm::update_features_thread(
@@ -662,6 +709,8 @@ int OptKmeansAlgorithm::reset() {
 }
 
 int OptKmeansAlgorithm::cleanup() {
+  budget_workspace_ = false;
+  buffered_storage_path_.clear();
   features_.reset();
   shard_cluster_features_.clear();
 
@@ -669,537 +718,140 @@ int OptKmeansAlgorithm::cleanup() {
 }
 
 
-/*! Numerical K-Means cluster algorithm
- */
+// All layouts use the same loading, initialization and publication sequence.
+// Keep ordinary allocators on the default path, even for a buffered holder.
+template <class InMemoryAlgorithm, bool Spherical = false>
+class TypedOptKmeansAlgorithm final : public OptKmeansAlgorithm {
+ private:
+  int cluster_impl(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
+                   IndexCluster::CentroidList &cents) override try {
+    if (budget_workspace_ || !buffered_storage_path_.empty()) {
+      return train<typename InMemoryAlgorithm::BudgetedCluster>(
+          std::move(threads), std::move(holder), cents);
+    }
+    return train<InMemoryAlgorithm>(std::move(threads), std::move(holder),
+                                    cents);
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  } catch (const std::exception &) {
+    return IndexError_Runtime;
+  }
+
+  template <class Algorithm>
+  int train(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
+            IndexCluster::CentroidList &cents) {
+    ailego::ElapsedTime stamp;
+
+    if (!threads) {
+      threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
+      if (!threads) {
+        return IndexError_NoMemory;
+      }
+    }
+    if (!this->check_centroids(cents)) {
+      LOG_ERROR("The input centroid's list includes some invalid centroids.");
+      return IndexError_InvalidArgument;
+    }
+
+    if (!holder && !this->is_valid()) {
+      LOG_ERROR("The cluster is not ready.");
+      return IndexError_NoReady;
+    }
+
+    // get cluster algorithm
+    const size_t features_count = holder ? holder->count() : features_->count();
+    size_t centroid_count =
+        cents.empty()
+            ? std::min(cluster_count_, static_cast<uint32_t>(features_count))
+            : cents.size();
+    if (centroid_count == 0) {
+      LOG_ERROR("The count of cluster is unknown.");
+      return IndexError_NoReady;
+    }
+    Algorithm algorithm(centroid_count, cluster_dimension(), Spherical);
+
+    // Mount directly into the algorithm's matrix.
+    int ret = load_features(algorithm, holder);
+    if (ret != 0) {
+      return ret;
+    }
+    holder.reset();
+
+    if (!cents.empty()) {
+      auto centroids = algorithm.mutable_centroids();
+      centroids->reserve(cents.size());
+      typename Algorithm::template Vector<typename Algorithm::StoreType>
+          scratch;
+      for (const auto &it : cents) {
+        centroids->append(training_feature(it.feature(), scratch),
+                          cluster_dimension());
+      }
+    } else {
+      turbo::Kmc2CentroidsGenerator<Algorithm, IndexThreads> g;
+      g.set_chain_length(markov_chain_length_);
+      g.set_assumption_free(assumption_free_);
+      const auto status = algorithm.init_centroids(*threads, g);
+      ret = LloydIndexStatus(status, algorithm.matrix_status());
+      if (ret != 0) return ret;
+    }
+
+    double cost = 0.0;
+
+    for (uint32_t i = 0; i < max_iterations_; ++i) {
+      double old_cost, new_epsilon;
+      old_cost = cost;
+
+      const auto status = algorithm.cluster_once(*threads, &cost);
+      ret = LloydIndexStatus(status, algorithm.matrix_status());
+      if (ret != 0) {
+        LOG_ERROR("(%u) Failed to cluster, ret=%d", i + 1, ret);
+        return ret;
+      }
+
+      new_epsilon = std::abs(cost - old_cost);
+      LOG_DEBUG(
+          "(%u) Updated %zu Clusters, %zu Features: %zu ms, %f -> %f = %f", i,
+          algorithm.centroids().count(), features_count,
+          (size_t)stamp.milli_seconds(), old_cost, cost, new_epsilon);
+      stamp.reset();
+
+      if (new_epsilon < epsilon_) {
+        break;
+      }
+    }
+
+    // A failed allocation or record conversion must leave the seeds reusable.
+    IndexCluster::CentroidList candidate(algorithm.centroids().count());
+    typename Algorithm::template Vector<float> zero;
+    for (size_t i = 0; i < candidate.size(); ++i) {
+      const auto &item = algorithm.context().clusters()[i];
+      candidate[i].set_score(item.cost());
+      candidate[i].set_follows(item.count());
+      set_centroid_feature(algorithm.centroids()[i], candidate[i], zero);
+    }
+    for (size_t i = 0; i < std::min(candidate.size(), cents.size()); ++i) {
+      candidate[i].mutable_similars()->swap(*cents[i].mutable_similars());
+      candidate[i].mutable_subitems()->swap(*cents[i].mutable_subitems());
+    }
+    PurgeCentroids(candidate, purge_empty_);
+    cents.swap(candidate);
+    return 0;
+  }
+};
+
 template <typename T, typename Context = turbo::NumericalKmeansContext<T>>
-class NumericalKmeansAlgorithm : public OptKmeansAlgorithm {
- public:
-  //! Type of value
-  using ValueType = typename std::remove_cv<T>::type;
-
-  // Check supporting type
-  static_assert(ailego::IsArithmetic<ValueType>::value,
-                "ValueType must be arithmetic");
-
-  //! Constructor
-  NumericalKmeansAlgorithm() = default;
-
-  //! Destructor
-  ~NumericalKmeansAlgorithm() override = default;
-
- protected:
-  int cluster_impl(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-                   IndexCluster::CentroidList &cents) override;
-
-  void update_centroids(
-      IndexCluster::CentroidList &cents,
-      const turbo::NumericalKmeans<T, IndexThreads, Context> &algorithm);
-};
-
-template <typename T, typename Context>
-void NumericalKmeansAlgorithm<T, Context>::update_centroids(
-    IndexCluster::CentroidList &cents,
-    const turbo::NumericalKmeans<T, IndexThreads, Context> &algorithm) {
-  this->init_centroids(algorithm.centroids().count(), &cents);
-  for (size_t i = 0; i < cents.size(); ++i) {
-    IndexCluster::Centroid *centroid = &(cents.at(i));
-    centroid->set_score(algorithm.context().clusters()[i].cost());
-    centroid->set_follows(algorithm.context().clusters()[i].count());
-    set_centroid_feature(algorithm.centroids()[i], *centroid);
-  }
-}
-
-template <typename T, typename Context>
-int NumericalKmeansAlgorithm<T, Context>::cluster_impl(
-    IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-    IndexCluster::CentroidList &cents) {
-  ailego::ElapsedTime stamp;
-
-  if (!threads) {
-    threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
-    if (!threads) {
-      return IndexError_NoMemory;
-    }
-  }
-  if (!this->check_centroids(cents)) {
-    LOG_ERROR("The input centroid's list includes some invalid centroids.");
-    return IndexError_InvalidArgument;
-  }
-
-  if (!holder && !this->is_valid()) {
-    LOG_ERROR("The cluster is not ready.");
-    return IndexError_NoReady;
-  }
-
-  // get cluster algorithm
-  const size_t features_count = holder ? holder->count() : features_->count();
-  size_t centroid_count =
-      cents.empty()
-          ? std::min(cluster_count_, static_cast<uint32_t>(features_count))
-          : cents.size();
-  if (centroid_count == 0) {
-    LOG_ERROR("The count of cluster is unknown.");
-    return IndexError_NoReady;
-  }
-  turbo::NumericalKmeans<T, IndexThreads, Context> algorithm(
-      centroid_count, cluster_dimension());
-
-  // Mount directly into the algorithm's matrix.
-  int ret = load_features(algorithm, holder);
-  if (ret != 0) {
-    return ret;
-  }
-  holder.reset();
-
-  if (!cents.empty()) {
-    auto centroids = algorithm.mutable_centroids();
-    centroids->reserve(cents.size());
-    std::vector<T> scratch;
-    for (const auto &it : cents) {
-      centroids->append(training_feature(it.feature(), scratch),
-                        cluster_dimension());
-    }
-  } else {
-    turbo::Kmc2CentroidsGenerator<
-        turbo::NumericalKmeans<ValueType, IndexThreads, Context>, IndexThreads>
-        g;
-    g.set_chain_length(markov_chain_length_);
-    g.set_assumption_free(assumption_free_);
-    ret = LloydIndexStatus(algorithm.init_centroids(*threads, g));
-    if (ret != 0) return ret;
-  }
-
-  double cost = 0.0;
-
-  for (uint32_t i = 0; i < max_iterations_; ++i) {
-    double old_cost, new_epsilon;
-    old_cost = cost;
-
-    ret = LloydIndexStatus(algorithm.cluster_once(*threads, &cost));
-    if (ret != 0) {
-      LOG_ERROR("(%u) Failed to cluster, ret=%d", i + 1, ret);
-      return ret;
-    }
-
-    new_epsilon = std::abs(cost - old_cost);
-    LOG_DEBUG("(%u) Updated %zu Clusters, %zu Features: %zu ms, %f -> %f = %f",
-              i, algorithm.centroids().count(), features_count,
-              (size_t)stamp.milli_seconds(), old_cost, cost, new_epsilon);
-    stamp.reset();
-
-    if (new_epsilon < epsilon_) {
-      break;
-    }
-  }
-
-  // update_centroids(cents);
-  update_centroids(cents, algorithm);
-
-  // Purge the empty centroids
-  PurgeCentroids(cents, purge_empty_);
-  return 0;
-}
-
-/*! Nibble K-Means cluster algorithm
- */
+using NumericalKmeansAlgorithm =
+    TypedOptKmeansAlgorithm<turbo::NumericalKmeans<T, IndexThreads, Context>>;
 template <typename T>
-class NibbleKmeansAlgorithm : public OptKmeansAlgorithm {
- public:
-  //! Type of value
-  using ValueType = typename std::remove_cv<T>::type;
-
-  // Check supporting type
-  static_assert(ailego::IsArithmetic<ValueType>::value,
-                "ValueType must be arithmetic");
-
-  //! Constructor
-  NibbleKmeansAlgorithm() = default;
-
-  //! Destructor
-  ~NibbleKmeansAlgorithm() override = default;
-
- protected:
-  int cluster_impl(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-                   IndexCluster::CentroidList &cents) override;
-
-  //! update centroids
-  void update_centroids(IndexCluster::CentroidList &cents,
-                        const turbo::NibbleKmeans<T, IndexThreads> &algorithm);
-};
-
-template <typename T>
-void NibbleKmeansAlgorithm<T>::update_centroids(
-    IndexCluster::CentroidList &cents,
-    const turbo::NibbleKmeans<T, IndexThreads> &algorithm) {
-  this->init_centroids(algorithm.centroids().count(), &cents);
-  for (size_t i = 0; i < cents.size(); ++i) {
-    IndexCluster::Centroid *centroid = &(cents.at(i));
-    centroid->set_score(algorithm.context().clusters()[i].cost());
-    centroid->set_follows(algorithm.context().clusters()[i].count());
-    centroid->set_feature(algorithm.centroids()[i], (meta_.dimension() >> 1));
-  }
-}
-
-template <typename T>
-int NibbleKmeansAlgorithm<T>::cluster_impl(IndexThreads::Pointer threads,
-                                           IndexHolder::Pointer holder,
-                                           IndexCluster::CentroidList &cents) {
-  ailego::ElapsedTime stamp;
-
-  if (!threads) {
-    threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
-    if (!threads) {
-      return IndexError_NoMemory;
-    }
-  }
-  if (!this->check_centroids(cents)) {
-    LOG_ERROR("The input centroid's list includes some invalid centroids.");
-    return IndexError_InvalidArgument;
-  }
-
-  if (!holder && !this->is_valid()) {
-    LOG_ERROR("The cluster is not ready.");
-    return IndexError_NoReady;
-  }
-
-  // get cluster algorithm
-  const size_t features_count = holder ? holder->count() : features_->count();
-  size_t centroid_count =
-      cents.empty()
-          ? std::min(cluster_count_, static_cast<uint32_t>(features_count))
-          : cents.size();
-  if (centroid_count == 0) {
-    LOG_ERROR("The count of cluster is unknown.");
-    return IndexError_NoReady;
-  }
-  turbo::NibbleKmeans<T, IndexThreads> algorithm(centroid_count,
-                                                 meta_.dimension());
-
-  int ret = load_features(algorithm, holder);
-  if (ret != 0) {
-    return ret;
-  }
-  holder.reset();
-
-  if (!cents.empty()) {
-    auto centroids = algorithm.mutable_centroids();
-    centroids->reserve(cents.size());
-    for (const auto &it : cents) {
-      centroids->append(
-          reinterpret_cast<const typename std::make_unsigned<T>::type *>(
-              it.feature()),
-          size_t(meta_.dimension()));
-    }
-  } else {
-    turbo::Kmc2CentroidsGenerator<turbo::NibbleKmeans<ValueType, IndexThreads>,
-                                  IndexThreads>
-        g;
-    g.set_chain_length(markov_chain_length_);
-    g.set_assumption_free(assumption_free_);
-    ret = LloydIndexStatus(algorithm.init_centroids(*threads, g));
-    if (ret != 0) return ret;
-  }
-
-  double cost = 0.0;
-
-  for (uint32_t i = 0; i < max_iterations_; ++i) {
-    double old_cost, new_epsilon;
-    old_cost = cost;
-
-    ret = LloydIndexStatus(algorithm.cluster_once(*threads, &cost));
-    if (ret != 0) {
-      LOG_ERROR("(%u) Failed to cluster, ret=%d", i + 1, ret);
-      return ret;
-    }
-
-    new_epsilon = std::abs(cost - old_cost);
-    LOG_DEBUG(
-        "(%u) Updated %zu Clusters, %zu Features: %zu ms, %f -> "
-        "%f = %f",
-        i, algorithm.centroids().count(), features_count,
-        (size_t)stamp.milli_seconds(), old_cost, cost, new_epsilon);
-    stamp.reset();
-
-    if (new_epsilon < epsilon_) {
-      break;
-    }
-  }
-
-  // update centroids
-  update_centroids(cents, algorithm);
-
-  // Purge the empty centroids
-  PurgeCentroids(cents, purge_empty_);
-  return 0;
-}
-
-/*! Numerical K-Means cluster algorithm
- */
+using NibbleKmeansAlgorithm =
+    TypedOptKmeansAlgorithm<turbo::NibbleKmeans<T, IndexThreads>>;
 template <typename T,
           typename Context = turbo::NumericalInnerProductKmeansContext<T>>
-class NumericalInnerProductKmeansAlgorithm : public OptKmeansAlgorithm {
- public:
-  //! Type of value
-  using ValueType = typename std::remove_cv<T>::type;
-
-  // Check supporting type
-  static_assert(ailego::IsArithmetic<ValueType>::value,
-                "ValueType must be arithmetic");
-
-  //! Constructor
-  NumericalInnerProductKmeansAlgorithm() = default;
-
-  //! Destructor
-  ~NumericalInnerProductKmeansAlgorithm() override = default;
-
- protected:
-  int cluster_impl(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-                   IndexCluster::CentroidList &cents) override;
-
-  void update_centroids(
-      IndexCluster::CentroidList &cents,
-      const turbo::NumericalInnerProductKmeans<T, IndexThreads, Context>
-          &algorithm);
-};
-
-template <typename T, typename Context>
-void NumericalInnerProductKmeansAlgorithm<T, Context>::update_centroids(
-    IndexCluster::CentroidList &cents,
-    const turbo::NumericalInnerProductKmeans<T, IndexThreads, Context>
-        &algorithm) {
-  this->init_centroids(algorithm.centroids().count(), &cents);
-  for (size_t i = 0; i < cents.size(); ++i) {
-    IndexCluster::Centroid *centroid = &(cents.at(i));
-    centroid->set_score(algorithm.context().clusters()[i].cost());
-    centroid->set_follows(algorithm.context().clusters()[i].count());
-    set_centroid_feature(algorithm.centroids()[i], *centroid);
-  }
-}
-
-template <typename T, typename Context>
-int NumericalInnerProductKmeansAlgorithm<T, Context>::cluster_impl(
-    IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-    IndexCluster::CentroidList &cents) {
-  ailego::ElapsedTime stamp;
-
-  if (!threads) {
-    threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
-    if (!threads) {
-      return IndexError_NoMemory;
-    }
-  }
-  if (!this->check_centroids(cents)) {
-    LOG_ERROR("The input centroid's list includes some invalid centroids.");
-    return IndexError_InvalidArgument;
-  }
-
-  if (!holder && !this->is_valid()) {
-    LOG_ERROR("The cluster is not ready.");
-    return IndexError_NoReady;
-  }
-
-  // get cluster algorithm
-  const size_t features_count = holder ? holder->count() : features_->count();
-  size_t centroid_count =
-      cents.empty()
-          ? std::min(cluster_count_, static_cast<uint32_t>(features_count))
-          : cents.size();
-  if (centroid_count == 0) {
-    LOG_ERROR("The count of cluster is unknown.");
-    return IndexError_NoReady;
-  }
-  turbo::NumericalInnerProductKmeans<T, IndexThreads, Context> algorithm(
-      centroid_count, cluster_dimension(), true);
-
-  int ret = load_features(algorithm, holder);
-  if (ret != 0) {
-    return ret;
-  }
-  holder.reset();
-
-  if (!cents.empty()) {
-    auto centroids = algorithm.mutable_centroids();
-    centroids->reserve(cents.size());
-    std::vector<T> scratch;
-    for (const auto &it : cents) {
-      centroids->append(training_feature(it.feature(), scratch),
-                        cluster_dimension());
-    }
-  } else {
-    turbo::Kmc2CentroidsGenerator<
-        turbo::NumericalInnerProductKmeans<ValueType, IndexThreads, Context>,
-        IndexThreads>
-        g;
-    g.set_chain_length(markov_chain_length_);
-    g.set_assumption_free(assumption_free_);
-    ret = LloydIndexStatus(algorithm.init_centroids(*threads, g));
-    if (ret != 0) return ret;
-  }
-
-  double cost = 0.0;
-
-  for (uint32_t i = 0; i < max_iterations_; ++i) {
-    double old_cost, new_epsilon;
-    old_cost = cost;
-
-    ret = LloydIndexStatus(algorithm.cluster_once(*threads, &cost));
-    if (ret != 0) {
-      LOG_ERROR("(%u) Failed to cluster, ret=%d", i + 1, ret);
-      return ret;
-    }
-
-    new_epsilon = std::abs(cost - old_cost);
-    LOG_DEBUG("(%u) Updated %zu Clusters, %zu Features: %zu ms, %f -> %f = %f",
-              i, algorithm.centroids().count(), features_count,
-              (size_t)stamp.milli_seconds(), old_cost, cost, new_epsilon);
-    stamp.reset();
-
-    if (new_epsilon < epsilon_) {
-      break;
-    }
-  }
-
-  // update_centroids(cents);
-  update_centroids(cents, algorithm);
-
-  // Purge the empty centroids
-  PurgeCentroids(cents, purge_empty_);
-  return 0;
-}
-
-/*! Nibble Inner Product K-Means cluster algorithm
- */
+using NumericalInnerProductKmeansAlgorithm = TypedOptKmeansAlgorithm<
+    turbo::NumericalInnerProductKmeans<T, IndexThreads, Context>, true>;
 template <typename T>
-class NibbleInnerProductKmeansAlgorithm : public OptKmeansAlgorithm {
- public:
-  //! Type of value
-  using ValueType = typename std::remove_cv<T>::type;
-
-  // Check supporting type
-  static_assert(ailego::IsArithmetic<ValueType>::value,
-                "ValueType must be arithmetic");
-
-  //! Constructor
-  NibbleInnerProductKmeansAlgorithm() = default;
-
-  //! Destructor
-  ~NibbleInnerProductKmeansAlgorithm() override = default;
-
- protected:
-  int cluster_impl(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-                   IndexCluster::CentroidList &cents) override;
-
-  //! update centroids
-  void update_centroids(
-      IndexCluster::CentroidList &cents,
-      const turbo::NibbleInnerProductKmeans<T, IndexThreads> &algorithm);
-};
-
-template <typename T>
-void NibbleInnerProductKmeansAlgorithm<T>::update_centroids(
-    IndexCluster::CentroidList &cents,
-    const turbo::NibbleInnerProductKmeans<T, IndexThreads> &algorithm) {
-  this->init_centroids(algorithm.centroids().count(), &cents);
-  for (size_t i = 0; i < cents.size(); ++i) {
-    IndexCluster::Centroid *centroid = &(cents.at(i));
-    centroid->set_score(algorithm.context().clusters()[i].cost());
-    centroid->set_follows(algorithm.context().clusters()[i].count());
-    centroid->set_feature(algorithm.centroids()[i], (meta_.dimension() >> 1));
-  }
-}
-
-template <typename T>
-int NibbleInnerProductKmeansAlgorithm<T>::cluster_impl(
-    IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-    IndexCluster::CentroidList &cents) {
-  ailego::ElapsedTime stamp;
-
-  if (!threads) {
-    threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
-    if (!threads) {
-      return IndexError_NoMemory;
-    }
-  }
-  if (!this->check_centroids(cents)) {
-    LOG_ERROR("The input centroid's list includes some invalid centroids.");
-    return IndexError_InvalidArgument;
-  }
-
-  if (!holder && !this->is_valid()) {
-    LOG_ERROR("The cluster is not ready.");
-    return IndexError_NoReady;
-  }
-
-  // get cluster algorithm
-  const size_t features_count = holder ? holder->count() : features_->count();
-  size_t centroid_count =
-      cents.empty()
-          ? std::min(cluster_count_, static_cast<uint32_t>(features_count))
-          : cents.size();
-  if (centroid_count == 0) {
-    LOG_ERROR("The count of cluster is unknown.");
-    return IndexError_NoReady;
-  }
-  turbo::NibbleInnerProductKmeans<T, IndexThreads> algorithm(centroid_count,
-                                                             meta_.dimension());
-
-  int ret = load_features(algorithm, holder);
-  if (ret != 0) {
-    return ret;
-  }
-  holder.reset();
-
-  if (!cents.empty()) {
-    auto centroids = algorithm.mutable_centroids();
-    centroids->reserve(cents.size());
-    for (const auto &it : cents) {
-      centroids->append(
-          reinterpret_cast<const typename std::make_unsigned<T>::type *>(
-              it.feature()),
-          size_t(meta_.dimension()));
-    }
-  } else {
-    turbo::Kmc2CentroidsGenerator<
-        turbo::NibbleInnerProductKmeans<ValueType, IndexThreads>, IndexThreads>
-        g;
-    g.set_chain_length(markov_chain_length_);
-    g.set_assumption_free(assumption_free_);
-    ret = LloydIndexStatus(algorithm.init_centroids(*threads, g));
-    if (ret != 0) return ret;
-  }
-
-  double cost = 0.0;
-
-  for (uint32_t i = 0; i < max_iterations_; ++i) {
-    double old_cost, new_epsilon;
-    old_cost = cost;
-
-    ret = LloydIndexStatus(algorithm.cluster_once(*threads, &cost));
-    if (ret != 0) {
-      LOG_ERROR("(%u) Failed to cluster, ret=%d", i + 1, ret);
-      return ret;
-    }
-
-    new_epsilon = std::abs(cost - old_cost);
-    LOG_DEBUG(
-        "(%u) Updated %zu Clusters, %zu Features: %zu ms, %f -> "
-        "%f = %f",
-        i, algorithm.centroids().count(), features_count,
-        (size_t)stamp.milli_seconds(), old_cost, cost, new_epsilon);
-    stamp.reset();
-
-    if (new_epsilon < epsilon_) {
-      break;
-    }
-  }
-
-  // update centroids
-  update_centroids(cents, algorithm);
-
-  // Purge the empty centroids
-  PurgeCentroids(cents, purge_empty_);
-  return 0;
-}
+using NibbleInnerProductKmeansAlgorithm =
+    TypedOptKmeansAlgorithm<turbo::NibbleInnerProductKmeans<T, IndexThreads>>;
 
 /*! Kmeans Cluster
  */

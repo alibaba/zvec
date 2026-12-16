@@ -15,18 +15,27 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <functional>
 #include <limits>
 #include <random>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/algorithm/kmeans.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/params.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/holder_cluster.h"
 #include "algorithm/cluster/turbo_kmeans_context.h"
 #include "metric/metric_params.h"
 #include "quantizer/record_quantizer.h"
+#include "utility/budgeted_input_policy.h"
 #include "zvec/core/framework/index_framework.h"
 #include "../../../lloyd_allocation_probe.h"
 
@@ -35,11 +44,14 @@ using namespace zvec::ailego;
 
 namespace {
 
-TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
+void CheckRotatedIntegerCentroid(IndexMeta::DataType type, bool buffered) {
   constexpr size_t dim = 64;
   constexpr size_t count = 32;
-  constexpr size_t record_size = dim + 4 * sizeof(float) + sizeof(int32_t);
-  IndexMeta meta(IndexMeta::DT_INT8, record_size);
+  const auto units = type == IndexMeta::DT_INT8
+                         ? dim + 4 * sizeof(float) + sizeof(int32_t)
+                         : dim + 8 * sizeof(float);
+  IndexMeta meta(type, units);
+  const auto record_size = meta.element_size();
   Params metric_params;
   metric_params.set(QUANTIZED_INTEGER_METRIC_ORIGIN_METRIC_NAME,
                     "SquaredEuclidean");
@@ -52,7 +64,7 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
     // A fixed quarter-turn keeps the original input reproducible.
     std::swap(row[0], row[32]);
     row[0] = -row[0];
-    std::array<int8_t, record_size> record;
+    std::vector<int8_t> record(record_size);
     RecordQuantizer::quantize_record(row.data(), dim, meta.data_type(), true,
                                      record.data());
     features->emplace(record.data());
@@ -63,7 +75,10 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
 
   auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
   ASSERT_NE(nullptr, cluster);
-  ASSERT_EQ(0, cluster->init(meta, {}));
+  Params params;
+  if (buffered)
+    params.set(CLUSTER_TRAINING_STORAGE_PATH, "./rotated-integer-training");
+  ASSERT_EQ(0, cluster->init(meta, params));
   ASSERT_EQ(0, cluster->mount(features));
   cluster->suggest(1);
   IndexCluster::CentroidList centroids;
@@ -77,7 +92,7 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
   ASSERT_EQ(0, metric->init(meta, metric_params));
   std::array<float, dim> mean;
   for (size_t j = 0; j < dim; ++j) mean[j] = sum[j] / count;
-  std::array<int8_t, record_size> expected;
+  std::vector<int8_t> expected(record_size);
   RecordQuantizer::quantize_record(mean.data(), dim, meta.data_type(), true,
                                    expected.data());
   float expected_score, score;
@@ -87,6 +102,20 @@ TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
   distance(centroids.front().feature(), features->element(0), meta.dimension(),
            &score);
   EXPECT_NEAR(expected_score, score, 1e-2f);
+}
+
+TEST(OptKmeansCluster, RotatedIntegerCentroidsUseDecodedCoordinates) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  for (const bool buffered : {false, true}) {
+    ASSERT_EQ(0, pool.init(buffered ? (64U << 20) : 0));
+    for (const auto type : {IndexMeta::DT_INT8, IndexMeta::DT_INT4}) {
+      SCOPED_TRACE(static_cast<int>(type));
+      SCOPED_TRACE(buffered);
+      CheckRotatedIntegerCentroid(type, buffered);
+    }
+  }
 }
 
 // Generate vectors on demand in one reused, deliberately unaligned buffer.
@@ -111,6 +140,7 @@ class StreamingTestHolder : public IndexHolder {
     }
     const void *data() const override {
       ++owner_->reads;
+      if (owner_->on_read) owner_->on_read(index_);
       if (index_ == owner_->null_at) return nullptr;
       owner_->fill(index_, buffer_.data() + 1);
       return buffer_.data() + 1;
@@ -209,6 +239,7 @@ class StreamingTestHolder : public IndexHolder {
   size_t reads{0};
   size_t live_iterators{0};
   size_t null_at{std::numeric_limits<size_t>::max()};
+  std::function<void(size_t)> on_read;
   bool fail_iterator{false};
   float offset{0};
 };
@@ -287,6 +318,54 @@ class HolderTrainingTest : public ::testing::TestWithParam<HolderTrainingCase> {
 
 }  // namespace
 
+TEST(OptKmeansCluster, ExternalMatrixBudgetFailureCanRetry) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  constexpr size_t batch =
+      zvec::turbo::NumericalKmeansContext<float>::BatchCount;
+  constexpr size_t dim = 1024;
+  auto holder = std::make_shared<StreamingTestHolder>(dim, batch + 1);
+  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  Params params;
+  params.set(CLUSTER_TRAINING_STORAGE_PATH, "./lloyd-matrix-training");
+  ASSERT_EQ(0, cluster->init(holder->meta_, params));
+  cluster->suggest(1);
+  auto fast = dynamic_cast<HolderCluster *>(cluster.get());
+  ASSERT_NE(nullptr, fast);
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  IndexCluster::CentroidList result;
+  {
+    // Reject storage creation before consuming any input.
+    MemoryReservation filler;
+    filler.add(pool.available());
+    EXPECT_EQ(IndexError_NoMemory,
+              fast->cluster_holder(threads, holder, result));
+    EXPECT_EQ(0u, holder->iterations);
+    EXPECT_TRUE(result.empty());
+  }
+  {
+    // Let the row cache grow, then reject the first transposed write buffer.
+    MemoryReservation filler;
+    holder->on_read = [&](size_t row) {
+      if (row + 1 != batch) return;
+      constexpr size_t remaining = batch * dim * sizeof(float) / 2;
+      ASSERT_GT(pool.available(), remaining);
+      filler.add(pool.available() - remaining);
+    };
+    EXPECT_EQ(IndexError_NoMemory,
+              fast->cluster_holder(threads, holder, result));
+    holder->on_read = nullptr;
+    EXPECT_EQ(batch, holder->reads);
+    EXPECT_TRUE(result.empty());
+  }
+  ASSERT_EQ(0, fast->cluster_holder(threads, holder, result));
+  ASSERT_EQ(1u, result.size());
+  EXPECT_EQ(holder->count(), result.front().follows());
+}
+
 TEST_P(HolderTrainingTest, MatchesMountedFeatures) {
   const auto &param = GetParam();
   SCOPED_TRACE(::testing::Message()
@@ -328,6 +407,22 @@ TEST_P(HolderTrainingTest, MatchesMountedFeatures) {
     }
     EXPECT_EQ(before + 2, holder->iterations);
     EXPECT_EQ(count * 3, holder->reads);
+    if (count == 259) {
+      // Exercise the same explicit seeds, eight complete batches and a tail
+      // through the temporary matrix for every supported layout and metric.
+      auto &pool = MemoryLimitPool::get_instance();
+      const auto previous = pool.capacity();
+      auto restore =
+          ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+      ASSERT_EQ(0, pool.init(16UL << 20));
+      Params paged;
+      paged.set(CLUSTER_TRAINING_STORAGE_PATH, "./opt-kmeans-seeded");
+      ASSERT_EQ(0, streamed->update(paged));
+      auto result = seeds;
+      ASSERT_EQ(0, fast->cluster_holder(threads, holder, result));
+      ExpectSameCentroids(expected, result);
+      EXPECT_EQ(count * 4, holder->reads);
+    }
     // One-shot input is not implicitly mounted or retained by the cluster.
     auto actual = seeds;
     EXPECT_EQ(IndexError_NoReady, streamed->cluster(threads, actual));
@@ -1118,3 +1213,146 @@ TEST(OptKmeansCluster, DistanceQuantizerTracksTrainingDimension) {
   CheckQuantizerDimensionChanges<float>();
   CheckQuantizerDimensionChanges<Float16>();
 }
+
+TEST(OptKmeansCluster, BudgetedEmptyPathEnforcesBudgetAndPagesLargeMatrix) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+
+  // 1. Small matrix with CLUSTER_BUDGET_WORKSPACE=true and empty path must
+  //    still charge its feature matrix against MemoryLimitPool.
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  {
+    constexpr size_t kDim = 256;
+    constexpr size_t kCount = 64;  // 64 KiB feature matrix
+    auto holder = std::make_shared<StreamingTestHolder>(kDim, kCount);
+    auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+    ASSERT_NE(nullptr, cluster);
+    Params params;
+    params.set(CLUSTER_BUDGET_WORKSPACE, true);
+    ASSERT_EQ(0, cluster->init(holder->meta_, params));
+    cluster->suggest(2);
+    auto *fast = dynamic_cast<HolderCluster *>(cluster.get());
+    ASSERT_NE(nullptr, fast);
+    IndexCluster::CentroidList cents;
+    {
+      MemoryReservation filler;
+      ASSERT_GT(pool.available(), 32UL << 10);
+      filler.add(pool.available() - (32UL << 10));
+      EXPECT_EQ(IndexError_NoMemory,
+                fast->cluster_holder(threads, holder, cents));
+    }
+    // Inspect the live reservation just after reserve() and before the
+    // first row. A second manual reservation would double the charge.
+    const auto baseline = pool.external_used();
+    constexpr size_t payload = kCount * kDim * sizeof(float);
+    MemoryReservation filler;
+    ASSERT_GT(pool.available(), payload + payload / 2);
+    filler.add(pool.available() - (payload + payload / 2));
+    size_t charged = 0;
+    holder->on_read = [&](size_t row) {
+      if (row != 0) return;
+      filler.retain_at_most(0);
+      charged = pool.external_used() - baseline;
+    };
+    ASSERT_EQ(0, fast->cluster_holder(threads, holder, cents));
+    EXPECT_EQ(2u, cents.size());
+    EXPECT_GE(charged, payload);
+    EXPECT_LT(charged, 2 * payload);
+    EXPECT_EQ(baseline, pool.external_used());
+
+    // A later run can explicitly restore the default workspace policy.
+    params.set(CLUSTER_BUDGET_WORKSPACE, false);
+    ASSERT_EQ(0, cluster->update(params));
+    cents.clear();
+    ASSERT_EQ(0, fast->cluster_holder(threads, holder, cents));
+    EXPECT_EQ(0u, charged);
+    EXPECT_EQ(2u, cents.size());
+  }
+
+  // Only an explicit parameter opts in, even for a budgeted source.
+  struct BudgetedHolder : StreamingTestHolder, BudgetedInputPolicy {
+    using StreamingTestHolder::StreamingTestHolder;
+    bool budget_workspace() const override {
+      return true;
+    }
+  };
+  for (bool source_only : {false, true}) {
+    SCOPED_TRACE(source_only);
+    constexpr size_t kDim = 256;
+    constexpr size_t kCount = 6144;  // 6 MiB > 4 MiB available budget
+    auto holder = source_only
+                      ? std::make_shared<BudgetedHolder>(kDim, kCount)
+                      : std::make_shared<StreamingTestHolder>(kDim, kCount);
+    auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+    ASSERT_NE(nullptr, cluster);
+    Params params;
+    if (!source_only) params.set(CLUSTER_BUDGET_WORKSPACE, true);
+    size_t charged = 0;
+    const auto baseline = pool.external_used();
+    holder->on_read = [&](size_t row) {
+      if (row == 0) charged = pool.external_used() - baseline;
+    };
+    params.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1u);
+    ASSERT_EQ(0, cluster->init(holder->meta_, params));
+    cluster->suggest(2);
+    auto *fast = dynamic_cast<HolderCluster *>(cluster.get());
+    ASSERT_NE(nullptr, fast);
+    MemoryReservation filler;
+    ASSERT_GT(pool.available(), 4UL << 20);
+    const size_t reserved = pool.available() - (4UL << 20);
+    filler.add(reserved);
+    IndexCluster::CentroidList cents;
+    ASSERT_EQ(0, fast->cluster_holder(threads, holder, cents));
+    ASSERT_EQ(2u, cents.size());
+    if (source_only) {
+      EXPECT_EQ(reserved, charged);
+    } else {
+      EXPECT_GT(charged, reserved);
+    }
+    EXPECT_EQ(baseline + reserved, pool.external_used());
+    EXPECT_EQ(kCount, cents[0].follows() + cents[1].follows());
+  }
+}
+
+#if !defined(_WIN32)
+TEST(OptKmeansCluster, UnwritableStoragePathFallsBackToTempDirectory) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root bypasses directory write permissions";
+  }
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore_pool =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  const std::filesystem::path ro_dir =
+      std::filesystem::temp_directory_path() /
+      ("zvec-optkmeans-ro-" + std::to_string(::getpid()));
+  ASSERT_TRUE(std::filesystem::create_directory(ro_dir));
+  auto cleanup_dir = ScopeGuard::Make([&] {
+    ::chmod(ro_dir.c_str(), 0700);
+    std::error_code remove_ec;
+    std::filesystem::remove(ro_dir, remove_ec);
+  });
+  ASSERT_EQ(0, ::chmod(ro_dir.c_str(), 0500));
+
+  constexpr size_t kDim = 32;
+  constexpr size_t kCount = 64;
+  auto holder = std::make_shared<StreamingTestHolder>(kDim, kCount);
+  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  Params params;
+  params.set(CLUSTER_TRAINING_STORAGE_PATH, (ro_dir / "kmeans").string());
+  ASSERT_EQ(0, cluster->init(holder->meta_, params));
+  cluster->suggest(2);
+  auto *fast = dynamic_cast<HolderCluster *>(cluster.get());
+  ASSERT_NE(nullptr, fast);
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  IndexCluster::CentroidList cents;
+  ASSERT_EQ(0, fast->cluster_holder(threads, holder, cents));
+  ASSERT_EQ(2u, cents.size());
+  EXPECT_EQ(kCount, cents[0].follows() + cents[1].follows());
+}
+#endif
