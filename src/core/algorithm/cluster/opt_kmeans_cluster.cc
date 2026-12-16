@@ -13,9 +13,11 @@
 // limitations under the License.
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <type_traits>
 #include <ailego/container/reservoir.h>
 #include <turbo/algorithm/kmeans.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
@@ -111,7 +113,7 @@ class OptKmeansAlgorithm : public IndexCluster {
 
   template <typename T, class Zero>
   void set_centroid_feature(const T *data, IndexCluster::Centroid &centroid,
-                            Zero &zero) {
+                            size_t bytes, Zero &zero) {
     if constexpr (std::is_same_v<T, float>) {
       if (record_dimension_) {
         // Lloyd stores NaNs for empty clusters. Retained empty lists still
@@ -121,7 +123,7 @@ class OptKmeansAlgorithm : public IndexCluster {
           data = zero.data();
         }
         std::string &record = *centroid.mutable_buffer();
-        record.resize(meta_.element_size());
+        record.resize(bytes);
         RecordQuantizer::quantize_record(data, record_dimension_,
                                          meta_.data_type(), record_euclidean_,
                                          record.data());
@@ -133,8 +135,8 @@ class OptKmeansAlgorithm : public IndexCluster {
         return;
       }
     }
-    centroid.set_feature(
-        data, IndexMeta::ElementSizeof(meta_.data_type(), meta_.dimension()));
+    centroid.mutable_buffer()->assign(reinterpret_cast<const char *>(data),
+                                      bytes);
   }
 
   class TrainingMatrix final : public ailego::LloydClusterMatrixStorage {
@@ -256,8 +258,8 @@ class OptKmeansAlgorithm : public IndexCluster {
   bool is_valid() const;
 
   //! Update Clusters
-  void update_clusters(IndexThreads *threads,
-                       const IndexCluster::CentroidList &cents);
+  int update_clusters(IndexThreads *threads,
+                      const IndexCluster::CentroidList &cents);
 
   //! Update Cluster in Thread
   void update_cluster_thread(size_t index_begin, size_t index_end,
@@ -268,8 +270,7 @@ class OptKmeansAlgorithm : public IndexCluster {
   void init_features_containers(size_t shard_count);
 
   //! Update Clusters' Features
-  void update_features(IndexThreads *threads,
-                       IndexCluster::CentroidList &cents);
+  int update_features(IndexThreads *threads, IndexCluster::CentroidList &cents);
 
   //! Update Cluster's Features in Thread
   void update_features_thread(size_t column, IndexCluster::CentroidList *out);
@@ -362,11 +363,11 @@ int OptKmeansAlgorithm::init_distance_func() {
   return 0;
 }
 
-void OptKmeansAlgorithm::update_clusters(
+int OptKmeansAlgorithm::update_clusters(
     IndexThreads *threads, const IndexCluster::CentroidList &cents) {
   // Initilize containers
   this->init_features_containers(threads->count() * cents.size());
-  auto task_group = threads->make_group();
+  ailego::LloydTasks tasks(*threads);
 
   size_t features_count = features_->count();
   size_t shard_count = std::max<size_t>(
@@ -380,15 +381,13 @@ void OptKmeansAlgorithm::update_clusters(
       next_index = features_count;
     }
 
-    // Process in work thread·
-    task_group->submit(
-        ailego::Closure::New(this, &OptKmeansAlgorithm::update_cluster_thread,
-                             index, next_index, threads, cents));
+    tasks.submit(&OptKmeansAlgorithm::update_cluster_thread, this, index,
+                 next_index, threads, std::cref(cents));
 
     // Next index
     index = next_index;
   }
-  task_group->wait_finish();
+  return LloydIndexStatus(tasks.wait());
 }
 
 void OptKmeansAlgorithm::update_cluster_thread(
@@ -425,15 +424,13 @@ void OptKmeansAlgorithm::init_features_containers(size_t shard_count) {
   }
 }
 
-void OptKmeansAlgorithm::update_features(IndexThreads *threads,
-                                         IndexCluster::CentroidList &cents) {
-  auto task_group = threads->make_group();
+int OptKmeansAlgorithm::update_features(IndexThreads *threads,
+                                        IndexCluster::CentroidList &cents) {
+  ailego::LloydTasks tasks(*threads);
   for (size_t i = 0; i < cents.size(); ++i) {
-    // Process in work thread
-    task_group->submit(ailego::Closure::New(
-        this, &OptKmeansAlgorithm::update_features_thread, i, &cents));
+    tasks.submit(&OptKmeansAlgorithm::update_features_thread, this, i, &cents);
   }
-  task_group->wait_finish();
+  return LloydIndexStatus(tasks.wait());
 }
 
 void OptKmeansAlgorithm::update_labels(
@@ -663,9 +660,9 @@ int OptKmeansAlgorithm::classify(IndexThreads::Pointer threads,
     return IndexError_NoReady;
   }
 
-  this->update_clusters(threads.get(), cents);
-  this->update_features(threads.get(), cents);
-  return 0;
+  int result = this->update_clusters(threads.get(), cents);
+  if (result != 0) return result;
+  return this->update_features(threads.get(), cents);
 }
 
 int OptKmeansAlgorithm::label(IndexThreads::Pointer threads,
@@ -822,13 +819,31 @@ class TypedOptKmeansAlgorithm final : public OptKmeansAlgorithm {
     }
 
     // A failed allocation or record conversion must leave the seeds reusable.
-    IndexCluster::CentroidList candidate(algorithm.centroids().count());
+    ailego::MemoryReservation candidate_memory;
+    IndexCluster::CentroidList candidate;
+    if constexpr (Algorithm::kBudgeted) {
+      algorithm.release_training_matrices();
+      ailego::ReserveVectorCapacity(candidate, candidate_memory,
+                                    algorithm.centroids().count());
+    }
+    candidate.resize(algorithm.centroids().count());
+    const size_t bytes =
+        record_dimension_
+            ? meta_.element_size()
+            : IndexMeta::ElementSizeof(meta_.data_type(), meta_.dimension());
     typename Algorithm::template Vector<float> zero;
     for (size_t i = 0; i < candidate.size(); ++i) {
       const auto &item = algorithm.context().clusters()[i];
       candidate[i].set_score(item.cost());
       candidate[i].set_follows(item.count());
-      set_centroid_feature(algorithm.centroids()[i], candidate[i], zero);
+      if (purge_empty_ && !item.count()) continue;
+      if constexpr (Algorithm::kBudgeted) {
+        ailego::MemoryReservation feature_memory;
+        ailego::ReserveStringCapacity(*candidate[i].mutable_buffer(),
+                                      feature_memory, bytes);
+        candidate_memory.absorb(std::move(feature_memory));
+      }
+      set_centroid_feature(algorithm.centroids()[i], candidate[i], bytes, zero);
     }
     for (size_t i = 0; i < std::min(candidate.size(), cents.size()); ++i) {
       candidate[i].mutable_similars()->swap(*cents[i].mutable_similars());

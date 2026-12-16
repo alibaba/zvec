@@ -351,6 +351,59 @@ TEST(OptKmeansCluster, WorkerFailurePreservesSeedsAndCanRetry) {
   }
 }
 
+TEST(OptKmeansCluster, PublicationRespectsBudgetAndPreservesSeeds) {
+  // One seeded tail-only round has allocated all its Lloyd buffers by the
+  // time it submits the task. Only released matrices can fund publication.
+  struct TightBudget : SingleQueueIndexThreads {
+    TightBudget() : SingleQueueIndexThreads(1, false) {}
+    TaskGroup::Pointer make_group() override {
+      filler.add(MemoryLimitPool::get_instance().available());
+      return SingleQueueIndexThreads::make_group();
+    }
+    MemoryReservation filler;
+  };
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto baseline = pool.external_used();
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  // Narrow rows cannot fund the list. For wider rows the two released
+  // matrices cover ~1.5 lists, enough for a list and one nonempty row.
+  constexpr size_t wide =
+      sizeof(IndexCluster::Centroid) * 3 / (4 * sizeof(float));
+  for (size_t dim : {size_t{1}, wide}) {
+    SCOPED_TRACE(dim);
+    StreamingTestHolder holder(dim, 16);
+    auto features = Materialize(holder);
+    IndexCluster::Centroid seed(features->element(0), features->element_size());
+    IndexCluster::CentroidList seeds(16, seed);
+    auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+    ASSERT_NE(nullptr, cluster);
+    Params params;
+    params.set(CLUSTER_BUDGET_WORKSPACE, true);
+    params.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+    ASSERT_EQ(0, cluster->init(holder.meta_, params));
+    ASSERT_EQ(0, cluster->mount(features));
+    auto output = seeds;
+    EXPECT_EQ(IndexError_NoMemory,
+              cluster->cluster(std::make_shared<TightBudget>(), output));
+    ExpectSameCentroids(seeds, output);
+    EXPECT_EQ(baseline, pool.external_used());
+    ASSERT_EQ(0, cluster->cluster(threads, output));
+    EXPECT_EQ(seeds.size(), output.size());
+    if (dim == wide) {
+      params.set(OPTKMEANS_CLUSTER_PURGE_EMPTY, true);
+      ASSERT_EQ(0, cluster->update(params));
+      output = seeds;
+      ASSERT_EQ(0, cluster->cluster(std::make_shared<TightBudget>(), output));
+      ASSERT_EQ(1u, output.size());
+      EXPECT_EQ(holder.count(), output.front().follows());
+    }
+    EXPECT_EQ(baseline, pool.external_used());
+  }
+}
+
 struct HolderTrainingCase {
   IndexMeta::DataType type;
   std::string metric;

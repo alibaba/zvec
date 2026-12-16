@@ -271,12 +271,65 @@ class RejectChildSubmission : public SingleQueueIndexThreads {
     ailego::ClosureHandler pending;
     bool waited = false;
   };
-  RejectChildSubmission() : SingleQueueIndexThreads(1, false) {}
+  explicit RejectChildSubmission(size_t skip = 0)
+      : SingleQueueIndexThreads(1, false), skip_(skip) {}
   TaskGroup::Pointer make_group() override {
+    if (skip_) {
+      --skip_;
+      return SingleQueueIndexThreads::make_group();
+    }
     return group;
   }
   std::shared_ptr<Group> group = std::make_shared<Group>();
+
+ private:
+  size_t skip_;
 };
+
+TEST_F(StratifiedTrainerInputTest,
+       FirstLevelFailureDrainsBeforeDiscardingTree) {
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  auto input = std::make_shared<CompactIndexFeatures>(meta);
+  IndexCluster::CentroidList seeds;
+  for (float v : {0.f, 1.f}) {
+    input->emplace(&v);
+    seeds.emplace_back(&v, sizeof(v));
+  }
+  for (bool opt : {false, true}) {
+    SCOPED_TRACE(opt);
+    Params first, params;
+    first.set(opt ? OPTKMEANS_CLUSTER_MAX_ITERATIONS
+                  : KMEANS_CLUSTER_MAX_ITERATIONS,
+              1U);
+    params.set(STRATIFIED_CLUSTER_FIRST_CLASS,
+               opt ? "OptKmeansCluster" : "KmeansCluster");
+    params.set(STRATIFIED_CLUSTER_FIRST_PARAMS, first);
+    params.set(STRATIFIED_CLUSTER_SECOND_COUNT, 1U);
+    auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
+    ASSERT_NE(nullptr, cluster);
+    ASSERT_EQ(0, cluster->init(meta, params));
+    ASSERT_EQ(0, cluster->mount(input));
+    // One seeded round runs split + update (OptKmeans uses one tail task),
+    // then classification runs assignment + merge. Reject the second
+    // submission in each group that borrows the candidate tree.
+    auto output = seeds;
+    for (size_t skip = opt ? 1 : 0; skip < (opt ? 3u : 4u); ++skip) {
+      SCOPED_TRACE(skip);
+      auto rejecting = std::make_shared<RejectChildSubmission>(skip);
+      EXPECT_EQ(IndexError_NoMemory, cluster->cluster(rejecting, output));
+      EXPECT_TRUE(rejecting->group->waited);
+      EXPECT_TRUE(rejecting->group->is_finished());
+      ASSERT_EQ(seeds.size(), output.size());
+      for (size_t i = 0; i < seeds.size(); ++i) {
+        EXPECT_EQ(seeds[i].buffer(), output[i].buffer());
+        EXPECT_TRUE(output[i].similars().empty());
+      }
+    }
+    ASSERT_EQ(0, cluster->cluster(threads, output));
+    for (const auto &parent : output) EXPECT_EQ(1u, parent.subitems().size());
+  }
+}
 
 TEST_F(StratifiedTrainerInputTest,
        ChildSetupFailurePreservesSeedsAndDrainsTasks) {

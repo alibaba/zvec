@@ -784,7 +784,7 @@ INSTANTIATE_TEST_SUITE_P(
 void CheckTrainedIVF(core::IVFBuilder &builder, const std::string &path,
                      const std::string &key, const float *row,
                      const core::IndexQueryMeta &query_meta,
-                     uint64_t expected) {
+                     uint64_t expected, bool nested = false) {
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   ASSERT_NE(nullptr, dumper);
   ASSERT_EQ(0, dumper->create(path));
@@ -800,11 +800,29 @@ void CheckTrainedIVF(core::IVFBuilder &builder, const std::string &path,
   search_params.set(core::PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
   ASSERT_EQ(0, searcher.init(search_params));
   ASSERT_EQ(0, searcher.load(storage, nullptr));
+  auto check_options = [](const ailego::Params &options) {
+    EXPECT_EQ(2U,
+              options.get_as_uint32(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS));
+    EXPECT_FALSE(options.has(core::CLUSTER_TRAINING_STORAGE_PATH));
+    EXPECT_FALSE(options.has(core::CLUSTER_BUDGET_WORKSPACE));
+  };
   ailego::Params saved;
-  ASSERT_TRUE(searcher.meta().builder_params().get(key, &saved));
-  EXPECT_EQ(2U, saved.get_as_uint32(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS));
-  EXPECT_FALSE(saved.has(core::CLUSTER_TRAINING_STORAGE_PATH));
-  EXPECT_FALSE(saved.has(core::CLUSTER_BUDGET_WORKSPACE));
+  const auto &builder_params = searcher.meta().builder_params();
+  ASSERT_TRUE(builder_params.get(key, &saved));
+  check_options(saved);
+  if (nested) {
+    // The single active level is itself stratified. The unused second
+    // level must also keep ordinary settings but no workspace options.
+    ailego::Params level;
+    ASSERT_TRUE(builder_params.get(
+        core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1", &level));
+    for (const auto &child : {core::STRATIFIED_CLUSTER_FIRST_PARAMS,
+                              core::STRATIFIED_CLUSTER_SECOND_PARAMS}) {
+      ailego::Params options;
+      ASSERT_TRUE(level.get(child, &options));
+      check_options(options);
+    }
+  }
   auto context = searcher.create_context();
   ASSERT_NE(nullptr, context);
   context->set_topk(1);
@@ -895,17 +913,30 @@ TEST(IVFTraining, SecondLevelFailureCanRetryAndReopen) {
     for (uint32_t j = 0; j < dim; ++j) row[j] = static_cast<float>(i);
     input->emplace(i, row);
   }
-  for (bool budgeted : {false, true}) {
-    SCOPED_TRACE(budgeted);
+  for (const std::string layout : {"mixed", "budgeted", "nested"}) {
+    SCOPED_TRACE(layout);
+    const bool nested = layout == "nested";
+    const bool budgeted = layout != "mixed";
     auto threads = std::make_shared<core::SingleQueueIndexThreads>(2, false);
     ailego::Params params;
-    params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1*3");
+    params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, nested ? "3" : "1*3");
     const std::string key =
         core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "2";
     ailego::Params level;
     level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
     if (budgeted) {
       level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+      if (nested) {
+        level.set(core::CLUSTER_TRAINING_STORAGE_PATH, path + ".training");
+        ailego::Params parent;
+        parent.set(core::STRATIFIED_CLUSTER_FIRST_COUNT, 1U);
+        parent.set(core::STRATIFIED_CLUSTER_SECOND_COUNT, 3U);
+        parent.set(core::STRATIFIED_CLUSTER_FIRST_PARAMS, level);
+        parent.set(core::STRATIFIED_CLUSTER_SECOND_PARAMS, level);
+        params.set(core::PARAM_IVF_BUILDER_CLUSTER_CLASS, "StratifiedCluster");
+        params.set(core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1",
+                   parent);
+      }
     } else {
       // Only the second level runs Lloyd in an inner pool.
       params.set(core::PARAM_IVF_BUILDER_CLUSTER_CLASS,
@@ -930,7 +961,7 @@ TEST(IVFTraining, SecondLevelFailureCanRetryAndReopen) {
     test_util::RemoveTestFiles(path);
     CheckTrainedIVF(builder, path, key, row.data(),
                     core::IndexQueryMeta(core::IndexMeta::DT_FP32, dim),
-                    count - 1);
+                    count - 1, nested);
   }
 }
 

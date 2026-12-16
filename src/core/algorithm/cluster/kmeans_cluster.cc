@@ -17,6 +17,7 @@
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/lloyd_status.h"
 #include "cluster_params.h"
 #include "linear_seeker.h"
 #include "vector_mean.h"
@@ -102,20 +103,19 @@ class KmeansCluster : public IndexCluster {
   void init_features_containers(size_t shard_count);
 
   //! Split Clusters
-  void split_clusters(IndexThreads *threads,
-                      const IndexCluster::CentroidList &cents);
+  int split_clusters(IndexThreads *threads,
+                     const IndexCluster::CentroidList &cents);
 
   //! Update Centroids
-  void update_centroids(IndexThreads *threads,
-                        IndexCluster::CentroidList &cents);
+  int update_centroids(IndexThreads *threads,
+                       IndexCluster::CentroidList &cents);
 
   //! Update Clusters
-  void update_clusters(IndexThreads *threads,
-                       const IndexCluster::CentroidList &cents);
+  int update_clusters(IndexThreads *threads,
+                      const IndexCluster::CentroidList &cents);
 
   //! Update Clusters' Features
-  void update_features(IndexThreads *threads,
-                       IndexCluster::CentroidList &cents);
+  int update_features(IndexThreads *threads, IndexCluster::CentroidList &cents);
 
   //! Update Labels
   void update_labels(IndexThreads *threads, std::vector<uint32_t> *labels);
@@ -563,9 +563,9 @@ int KmeansCluster::classify(IndexThreads::Pointer threads,
     return result;
   }
 
-  this->update_clusters(threads.get(), cents);
-  this->update_features(threads.get(), cents);
-  return 0;
+  result = this->update_clusters(threads.get(), cents);
+  if (result != 0) return result;
+  return this->update_features(threads.get(), cents);
 }
 
 int KmeansCluster::label(IndexThreads::Pointer threads,
@@ -617,8 +617,10 @@ int KmeansCluster::clustering(IndexThreads *threads,
     return result;
   }
 
-  this->split_clusters(threads, cents);
-  this->update_centroids(threads, cents);
+  result = this->split_clusters(threads, cents);
+  if (result != 0) return result;
+  result = this->update_centroids(threads, cents);
+  if (result != 0) return result;
   *cost = CalculateSSE(cents);
   return 0;
 }
@@ -705,11 +707,12 @@ void KmeansCluster::init_features_containers(size_t shard_count) {
   }
 }
 
-void KmeansCluster::split_clusters(IndexThreads *threads,
-                                   const IndexCluster::CentroidList &cents) {
+int KmeansCluster::split_clusters(IndexThreads *threads,
+                                  const IndexCluster::CentroidList &cents) {
   // Initilize containers
   this->init_containers(threads->count() * cents.size());
-  auto task_group = threads->make_group();
+  // The seeker borrows the caller's centroids until all shards finish.
+  ailego::LloydTasks tasks(*threads);
 
   // Initilize base information
   size_t features_count = features_->count();
@@ -725,31 +728,29 @@ void KmeansCluster::split_clusters(IndexThreads *threads,
     }
 
     // Process in work thread
-    task_group->submit(
-        ailego::Closure::New(this, &KmeansCluster::split_clusters_thread, index,
-                             next_index, threads));
+    tasks.submit(&KmeansCluster::split_clusters_thread, this, index,
+                 next_index, threads);
 
     // Next index
     index = next_index;
   }
-  task_group->wait_finish();
+  return LloydIndexStatus(tasks.wait());
 }
 
-void KmeansCluster::update_centroids(IndexThreads *threads,
-                                     IndexCluster::CentroidList &cents) {
-  auto task_group = threads->make_group();
+int KmeansCluster::update_centroids(IndexThreads *threads,
+                                    IndexCluster::CentroidList &cents) {
+  ailego::LloydTasks tasks(*threads);
   for (size_t i = 0; i < cents.size(); ++i) {
-    task_group->submit(ailego::Closure::New(
-        this, &KmeansCluster::update_centroid_thread, i, &cents));
+    tasks.submit(&KmeansCluster::update_centroid_thread, this, i, &cents);
   }
-  task_group->wait_finish();
+  return LloydIndexStatus(tasks.wait());
 }
 
-void KmeansCluster::update_clusters(IndexThreads *threads,
-                                    const IndexCluster::CentroidList &cents) {
+int KmeansCluster::update_clusters(IndexThreads *threads,
+                                   const IndexCluster::CentroidList &cents) {
   // Initilize containers
   this->init_features_containers(threads->count() * cents.size());
-  auto task_group = threads->make_group();
+  ailego::LloydTasks tasks(*threads);
 
   size_t features_count = features_->count();
   size_t shard_count = std::max<size_t>(
@@ -763,25 +764,22 @@ void KmeansCluster::update_clusters(IndexThreads *threads,
       next_index = features_count;
     }
     // Process in work thread
-    task_group->submit(
-        ailego::Closure::New(this, &KmeansCluster::update_cluster_thread, index,
-                             next_index, threads));
+    tasks.submit(&KmeansCluster::update_cluster_thread, this, index,
+                 next_index, threads);
 
     // Next index
     index = next_index;
   }
-  task_group->wait_finish();
+  return LloydIndexStatus(tasks.wait());
 }
 
-void KmeansCluster::update_features(IndexThreads *threads,
-                                    IndexCluster::CentroidList &cents) {
-  auto task_group = threads->make_group();
+int KmeansCluster::update_features(IndexThreads *threads,
+                                   IndexCluster::CentroidList &cents) {
+  ailego::LloydTasks tasks(*threads);
   for (size_t i = 0; i < cents.size(); ++i) {
-    // Process in work thread
-    task_group->submit(ailego::Closure::New(
-        this, &KmeansCluster::update_features_thread, i, &cents));
+    tasks.submit(&KmeansCluster::update_features_thread, this, i, &cents);
   }
-  task_group->wait_finish();
+  return LloydIndexStatus(tasks.wait());
 }
 
 void KmeansCluster::update_labels(IndexThreads *threads,

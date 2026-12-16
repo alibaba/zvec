@@ -361,6 +361,15 @@ class LloydCluster {
     return feature_matrix_;
   }
 
+  // After the last round only centroids and cluster statistics are needed.
+  void release_training_matrices() {
+    release_buffer(feature_cache_);
+    release_buffer(feature_matrix_);
+    release_buffer(centroids_matrix_);
+    storage_.reset();
+    stored_batches_ = 0;
+  }
+
   //! Reserve the feature matrix
   void feature_matrix_reserve(size_t count) {
     if (storage_) return;
@@ -499,16 +508,17 @@ class LloydCluster {
     return batch.block.data();
   }
 
-  void release_writer() {
+  static void release_buffer(ContainerType &buffer) {
     // Move-assigning an empty string can retain the old allocation in
-    // libstdc++. Release both staging buffers before admitting read batches.
-    auto release = [](ContainerType &buffer) {
-      ContainerType empty(buffer.dimension());
-      std::swap(buffer, empty);
-    };
-    if (!writer_.empty()) release(writer_);
+    // libstdc++. Swap it into a temporary so capacity is released here.
+    ContainerType empty(buffer.dimension());
+    std::swap(buffer, empty);
+  }
+
+  void release_writer() {
+    if (!writer_.empty()) release_buffer(writer_);
     if constexpr (kBudgeted) {
-      if (feature_cache_.empty()) release(feature_cache_);
+      if (feature_cache_.empty()) release_buffer(feature_cache_);
     }
   }
 
