@@ -65,6 +65,16 @@ class ForwardAccessProbe final : public ailego::Logger {
       ++fetch_shared_block_scans;
       return;
     }
+    if (message.find("Parquet footer budget refused:") != std::string::npos) {
+      ++footer_refusals;
+      std::function<void()> callback;
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        callback = on_footer_refusal;
+      }
+      if (callback) callback();
+      return;
+    }
     if (message.find("Opened Parquet with") != std::string::npos) {
       const int opens = ++parquet_opens;
       std::function<void(int)> callback;
@@ -112,7 +122,9 @@ class ForwardAccessProbe final : public ailego::Logger {
   std::atomic<int> parquet_opens{0};
   std::atomic<int> batch_shared_layout_validations{0};
   std::atomic<int> fetch_shared_block_scans{0};
+  std::atomic<int> footer_refusals{0};
   std::function<void(int)> on_parquet_open;
+  std::function<void()> on_footer_refusal;
   std::mutex mutex;
   std::condition_variable cv;
   bool entered{false}, block{false};
@@ -3271,6 +3283,171 @@ TEST_P(ParquetReadBudgetTest, UnpublishedSnapshotArtifactDoesNotBlockReopenDdl) 
     collection_.reset();
   }
   FileHelper::RemoveDirectory(max_dir);
+}
+
+TEST_P(ParquetReadBudgetTest, SingleRowNineFilesScanReleasesFooterPinAtFinalBatch) {
+  // 9 separate single-row flushed Parquet files (~10 KiB footer each).
+  // Releasing reader_'s FooterPin right on the final row group (instead of
+  // waiting for the extra EOF ReadNext() call) keeps footer memory O(1) across
+  // sequential files even under 24 KiB and 80 KiB headroom.
+  CollectionSchema schema("nine_single_row_files");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(std::make_shared<FieldSchema>("id", DataType::INT32, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("tag", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  constexpr int kFiles = 9;
+  for (int i = 0; i < kFiles; ++i) {
+    Doc d;
+    d.set_pk("pk_" + std::to_string(i));
+    d.set<int32_t>("id", i);
+    d.set<std::string>("tag", "row_" + std::to_string(i));
+    ASSERT_NO_FATAL_FAILURE(insert_rows({std::move(d)}));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  for (size_t headroom : {size_t{24u << 10}, size_t{80u << 10}}) {
+    SCOPED_TRACE("headroom=" + std::to_string(headroom));
+    Pressure pressure(headroom);
+    ASSERT_TRUE(pressure.active());
+    auto iter_res = collection_->create_iterator();
+    ASSERT_TRUE(iter_res.has_value()) << iter_res.error().message();
+    auto iter = iter_res.value();
+    std::vector<int32_t> seen;
+    while (true) {
+      auto next = iter->next();
+      ASSERT_TRUE(next.has_value()) << next.error().message();
+      if (!next.value()) break;
+      const int32_t id = next.value()->get<int32_t>("id").value();
+      EXPECT_EQ(next.value()->get<std::string>("tag").value(),
+                "row_" + std::to_string(id));
+      seen.push_back(id);
+    }
+    std::sort(seen.begin(), seen.end());
+    ASSERT_EQ(seen.size(), static_cast<size_t>(kFiles));
+    for (int i = 0; i < kFiles; ++i) {
+      EXPECT_EQ(seen[i], i);
+    }
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, FixedFooterRefusalDoesNotAmplifyWithKeyCount) {
+  // When remaining headroom is smaller than a single Parquet footer (< 8 KiB),
+  // both 512-key batch fetch and 1-key fetch must fail after ONE footer
+  // refusal instead of retrying across chunk halving and read_selected.
+  CollectionSchema schema("fixed_footer_refusal");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(std::make_shared<FieldSchema>("id", DataType::INT32, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  constexpr int kRows = 512;
+  std::vector<Doc> docs(kRows);
+  std::vector<std::string> pks;
+  pks.reserve(kRows);
+  for (int i = 0; i < kRows; ++i) {
+    const std::string pk = "pk_" + std::to_string(i);
+    pks.push_back(pk);
+    docs[i].set_pk(pk);
+    docs[i].set<int32_t>("id", i);
+    docs[i].set<std::string>("payload", "val_" + std::to_string(i));
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  Pressure pressure(4u << 10);
+  ASSERT_TRUE(pressure.active());
+
+  probe_->footer_refusals.store(0, std::memory_order_relaxed);
+  auto batch_res = collection_->fetch(pks);
+  ASSERT_FALSE(batch_res.has_value());
+  EXPECT_EQ(batch_res.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+      << batch_res.error().message();
+  EXPECT_EQ(probe_->footer_refusals.load(), 1);
+
+  probe_->footer_refusals.store(0, std::memory_order_relaxed);
+  auto single_res = collection_->fetch({pks[0]});
+  ASSERT_FALSE(single_res.has_value());
+  EXPECT_EQ(single_res.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+      << single_res.error().message();
+  EXPECT_EQ(probe_->footer_refusals.load(), 1);
+}
+
+TEST_P(ParquetReadBudgetTest, FooterRefusalRecoversAfterChunkReduction) {
+  // Verify SegmentImpl::fetch_batch_result does not treat a footer refusal as
+  // unconditionally fatal when budget becomes sufficient (>= footer_bytes)
+  // after unwinding the failed chunk (e.g., staging buffers or transient
+  // concurrent pressure released): it halves chunk_size and succeeds with
+  // exact row values after a single footer refusal.
+  constexpr int kRows = 64;
+  CollectionSchema schema("recoverable_footer_refusal");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(std::make_shared<FieldSchema>("id", DataType::INT32, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  std::vector<Doc> docs(kRows);
+  std::vector<std::string> pks;
+  pks.reserve(kRows);
+  for (int r = 0; r < kRows; ++r) {
+    const std::string pk = "pk_" + std::to_string(r);
+    pks.push_back(pk);
+    docs[r].set_pk(pk);
+    docs[r].set<int32_t>("id", r);
+    docs[r].set<std::string>("payload",
+                             "row_" + std::to_string(r) + "_" +
+                                 std::string(256, static_cast<char>('a' + (r % 26))));
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  // Hold transient external pressure leaving only 4 KiB (< 8 KiB footer
+  // overhead) so chunk=64 hits ParquetFooterBudgetDetail once; release that
+  // transient pressure upon the refusal so fetch_batch_result observes
+  // available() >= footer_bytes, halves chunk_size, and recovers cleanly.
+  Pressure baseline(4u << 20);
+  ASSERT_TRUE(baseline.active());
+  auto &mem = ailego::MemoryLimitPool::get_instance();
+  constexpr size_t kTightHeadroom = 4u << 10;
+  const size_t avail = mem.available();
+  ASSERT_GT(avail, kTightHeadroom);
+  const size_t transient_bytes = avail - kTightHeadroom;
+  ASSERT_TRUE(mem.try_charge_external(transient_bytes));
+  std::atomic<size_t> held_transient{transient_bytes};
+  auto release_transient = ailego::ScopeGuard::Make([&] {
+    {
+      std::lock_guard<std::mutex> lock(probe_->mutex);
+      probe_->on_footer_refusal = nullptr;
+    }
+    const size_t rem = held_transient.exchange(0, std::memory_order_acq_rel);
+    if (rem > 0) mem.release_external(rem);
+  });
+  {
+    std::lock_guard<std::mutex> lock(probe_->mutex);
+    probe_->on_footer_refusal = [&] {
+      const size_t rem = held_transient.exchange(0, std::memory_order_acq_rel);
+      if (rem > 0) mem.release_external(rem);
+    };
+  }
+
+  probe_->footer_refusals.store(0, std::memory_order_relaxed);
+  auto res = collection_->fetch(pks);
+  ASSERT_TRUE(res.has_value()) << res.error().message();
+  ASSERT_EQ(res->size(), static_cast<size_t>(kRows));
+  EXPECT_EQ(probe_->footer_refusals.load(), 1);
+  for (int r = 0; r < kRows; ++r) {
+    auto it = res->find(pks[r]);
+    ASSERT_NE(it, res->end());
+    EXPECT_EQ(it->second->get<int32_t>("id"), r);
+    const std::string val = it->second->get<std::string>("payload").value();
+    EXPECT_EQ(val.rfind("row_" + std::to_string(r) + "_", 0), 0u);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,

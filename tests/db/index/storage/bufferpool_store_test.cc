@@ -34,6 +34,7 @@
 #include <arrow/util/byte_size.h>
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
+#include <zvec/ailego/logger/logger.h>
 #include <zvec/db/doc.h>
 #include "db/index/segment/column_merging_reader.h"
 #include "db/index/storage/bufferpool_forward_store.h"
@@ -2507,4 +2508,327 @@ TEST_F(BufferPoolStoreTest, MappingReclaimsAcrossMultipleSmallEvictionPasses) {
   auto oom = arrow_pool->Allocate(kRequestBytes, &buf2);
   EXPECT_TRUE(oom.IsOutOfMemory()) << oom.ToString();
   EXPECT_EQ(buf2, nullptr);
+}
+
+TEST_F(BufferPoolStoreTest, ConcurrentFooterRefusalPropagation) {
+  // Hold the first loader inside ReadAt briefly so concurrent threads join the
+  // exact same FooterCache flight and verify Arrow StatusDetail propagates the
+  // fixed footer requirement to every waiter (no TLS reliance).
+  class FlightGateFile final : public arrow::io::RandomAccessFile {
+   public:
+    explicit FlightGateFile(std::shared_ptr<arrow::io::RandomAccessFile> inner)
+        : inner_(std::move(inner)) {}
+    arrow::Status Close() override {
+      return inner_->Close();
+    }
+    bool closed() const override {
+      return inner_->closed();
+    }
+    arrow::Result<int64_t> Tell() const override {
+      return inner_->Tell();
+    }
+    arrow::Status Seek(int64_t pos) override {
+      return inner_->Seek(pos);
+    }
+    arrow::Result<int64_t> GetSize() override {
+      return inner_->GetSize();
+    }
+    arrow::Result<int64_t> Read(int64_t nbytes, void *out) override {
+      return inner_->Read(nbytes, out);
+    }
+    arrow::Result<std::shared_ptr<arrow::Buffer>> Read(
+        int64_t nbytes) override {
+      return inner_->Read(nbytes);
+    }
+    arrow::Result<int64_t> ReadAt(int64_t pos, int64_t nbytes,
+                                  void *out) override {
+      if (nbytes == 8) {
+        footer_probes.fetch_add(1, std::memory_order_relaxed);
+        std::unique_lock<std::mutex> lock(mu);
+        entered = true;
+        cv.notify_all();
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
+      }
+      return inner_->ReadAt(pos, nbytes, out);
+    }
+    arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(
+        int64_t pos, int64_t nbytes) override {
+      return inner_->ReadAt(pos, nbytes);
+    }
+    std::atomic<int> footer_probes{0};
+    std::mutex mu;
+    std::condition_variable cv;
+    bool entered{false};
+    bool release{false};
+
+   private:
+    std::shared_ptr<arrow::io::RandomAccessFile> inner_;
+  };
+
+  auto raw = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  auto gated = std::make_shared<FlightGateFile>(raw);
+  std::unique_ptr<parquet::arrow::FileReader> r;
+  {
+    std::lock_guard<std::mutex> lock(gated->mu);
+    gated->release = true;
+  }
+  auto ctx =
+      ParquetFileContext::make(parquet_path + "#concurrent_footer", gated, &r)
+          .ValueOrDie();
+  r.reset();
+  RecycleCache();
+  {
+    std::lock_guard<std::mutex> lock(gated->mu);
+    gated->entered = false;
+    gated->release = false;
+  }
+  gated->footer_probes.store(0, std::memory_order_relaxed);
+
+  auto &mem = ailego::MemoryLimitPool::get_instance();
+  constexpr size_t kHeadroom = 4u << 10;  // Smaller than 8 KiB footer overhead.
+  const size_t avail = mem.available();
+  ASSERT_GT(avail, kHeadroom);
+  const size_t pressure = avail - kHeadroom;
+  ASSERT_TRUE(mem.try_charge_external(pressure));
+  auto release_mem =
+      ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
+
+  constexpr int kThreads = 4;
+  std::vector<arrow::Status> statuses(kThreads);
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+
+  // Launch thread 0 first and wait until it is inside the FooterCache load.
+  workers.emplace_back([&] {
+    auto res = ParquetBufferPool::get_instance().acquire_footer(ctx->buffer_id);
+    statuses[0] = res.status();
+  });
+  {
+    std::unique_lock<std::mutex> lock(gated->mu);
+    ASSERT_TRUE(gated->cv.wait_for(lock, std::chrono::seconds(5),
+                                   [&] { return gated->entered; }));
+  }
+  // Launch the remaining waiters so they join the in-flight load.
+  for (int i = 1; i < kThreads; ++i) {
+    workers.emplace_back([&, i] {
+      auto res =
+          ParquetBufferPool::get_instance().acquire_footer(ctx->buffer_id);
+      statuses[i] = res.status();
+    });
+  }
+  // Wait briefly for waiters to enqueue on the shared flight, then release.
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  {
+    std::lock_guard<std::mutex> lock(gated->mu);
+    gated->release = true;
+  }
+  gated->cv.notify_all();
+  for (auto &t : workers) t.join();
+
+  EXPECT_EQ(gated->footer_probes.load(), 1);
+  for (int i = 0; i < kThreads; ++i) {
+    EXPECT_TRUE(statuses[i].IsOutOfMemory())
+        << "thread " << i << ": " << statuses[i].ToString();
+    EXPECT_GE(detail::parquet_footer_refusal_bytes(statuses[i]), 8192u)
+        << "thread " << i << ": " << statuses[i].ToString();
+  }
+}
+
+TEST_F(BufferPoolStoreTest, StreamingFooterRefusalDoesNotRetryByBatchSize) {
+  class FooterProbeFile final : public arrow::io::RandomAccessFile {
+   public:
+    explicit FooterProbeFile(
+        std::shared_ptr<arrow::io::RandomAccessFile> inner)
+        : inner_(std::move(inner)) {}
+    arrow::Status Close() override {
+      return inner_->Close();
+    }
+    bool closed() const override {
+      return inner_->closed();
+    }
+    arrow::Result<int64_t> Tell() const override {
+      return inner_->Tell();
+    }
+    arrow::Status Seek(int64_t pos) override {
+      return inner_->Seek(pos);
+    }
+    arrow::Result<int64_t> GetSize() override {
+      return inner_->GetSize();
+    }
+    arrow::Result<int64_t> Read(int64_t nbytes, void *out) override {
+      return inner_->Read(nbytes, out);
+    }
+    arrow::Result<std::shared_ptr<arrow::Buffer>> Read(
+        int64_t nbytes) override {
+      return inner_->Read(nbytes);
+    }
+    arrow::Result<int64_t> ReadAt(int64_t pos, int64_t nbytes,
+                                  void *out) override {
+      if (nbytes == 8) {
+        footer_probes.fetch_add(1, std::memory_order_relaxed);
+      }
+      return inner_->ReadAt(pos, nbytes, out);
+    }
+    arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(
+        int64_t pos, int64_t nbytes) override {
+      return inner_->ReadAt(pos, nbytes);
+    }
+    std::atomic<int> footer_probes{0};
+
+   private:
+    std::shared_ptr<arrow::io::RandomAccessFile> inner_;
+  };
+
+  auto raw = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  auto probe_file = std::make_shared<FooterProbeFile>(raw);
+  std::unique_ptr<parquet::arrow::FileReader> r;
+  auto ctx =
+      ParquetFileContext::make(parquet_path + "#stream_footer", probe_file, &r)
+          .ValueOrDie();
+  std::shared_ptr<arrow::Schema> schema;
+  ASSERT_TRUE(r->GetSchema(&schema).ok());
+  std::vector<int64_t> rg_rows;
+  int64_t total_rows = 0;
+  {
+    const auto meta_info = r->parquet_reader()->metadata();
+    for (int rg = 0; rg < meta_info->num_row_groups(); ++rg) {
+      rg_rows.push_back(meta_info->RowGroup(rg)->num_rows());
+    }
+    total_rows = meta_info->num_rows();
+  }
+  r.reset();
+
+  // 1. Direct-streaming path (max_stream_rows < kMaxRecordBatchNumRows) must
+  // stop after a single footer refusal without retrying 8 -> 1.
+  RecycleCache();
+  probe_file->footer_probes.store(0, std::memory_order_relaxed);
+  {
+    auto &mem = ailego::MemoryLimitPool::get_instance();
+    constexpr size_t kHeadroom = 4u << 10;
+    const size_t avail = mem.available();
+    ASSERT_GT(avail, kHeadroom);
+    const size_t pressure = avail - kHeadroom;
+    ASSERT_TRUE(mem.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
+
+    ParquetRecordBatchReader reader({"id", "name"}, schema, ctx, rg_rows);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    auto status = reader.read_next(&batch, 8);
+    EXPECT_TRUE(status.IsOutOfMemory()) << status.ToString();
+    EXPECT_GE(detail::parquet_footer_refusal_bytes(status), 8192u);
+    EXPECT_EQ(probe_file->footer_probes.load(), 1);
+  }
+
+  // 2. Full-column scan path must also stop after a single footer refusal
+  // without falling back to streaming and retrying the footer.
+  RecycleCache();
+  probe_file->footer_probes.store(0, std::memory_order_relaxed);
+  {
+    auto &mem = ailego::MemoryLimitPool::get_instance();
+    constexpr size_t kHeadroom = 4u << 10;
+    const size_t avail = mem.available();
+    ASSERT_GT(avail, kHeadroom);
+    const size_t pressure = avail - kHeadroom;
+    ASSERT_TRUE(mem.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
+
+    ParquetRecordBatchReader reader({"id", "name"}, schema, ctx, rg_rows);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    auto status = reader.ReadNext(&batch);
+    EXPECT_TRUE(status.IsOutOfMemory()) << status.ToString();
+    EXPECT_GE(detail::parquet_footer_refusal_bytes(status), 8192u);
+    EXPECT_EQ(probe_file->footer_probes.load(), 1);
+  }
+
+  // 3. Final non-empty row group (even followed by trailing empty row groups)
+  // must release reader_'s FooterPin immediately without requiring an extra
+  // ReadNext() EOF call so the footer becomes evictable while reader is alive.
+  RecycleCache();
+  {
+    std::vector<int64_t> rg_rows_with_trailing_empty = rg_rows;
+    rg_rows_with_trailing_empty.push_back(0);
+    ParquetRecordBatchReader reader({"id", "name"}, schema, ctx,
+                                    rg_rows_with_trailing_empty);
+    int64_t seen_rows = 0;
+    std::shared_ptr<arrow::RecordBatch> last_batch;
+    while (seen_rows < total_rows) {
+      std::shared_ptr<arrow::RecordBatch> batch;
+      ASSERT_TRUE(reader.read_next(&batch, 2).ok());
+      ASSERT_NE(batch, nullptr);
+      seen_rows += batch->num_rows();
+      last_batch = std::move(batch);
+    }
+    EXPECT_EQ(seen_rows, total_rows);
+    // Keep both `reader` and `last_batch` alive without calling ReadNext() for
+    // EOF; footer must already be unpinned and evictable from FooterCache.
+    RecycleCache();
+    probe_file->footer_probes.store(0, std::memory_order_relaxed);
+    auto meta =
+        ParquetBufferPool::get_instance().acquire_footer(ctx->buffer_id);
+    ASSERT_TRUE(meta.ok()) << meta.status().ToString();
+    EXPECT_EQ(probe_file->footer_probes.load(), 1);
+    // Subsequent ReadNext() cleanly signals EOF.
+    std::shared_ptr<arrow::RecordBatch> eof;
+    ASSERT_TRUE(reader.ReadNext(&eof).ok());
+    EXPECT_EQ(eof, nullptr);
+  }
+}
+
+TEST_F(BufferPoolStoreTest, SingleRowAndMultiKeyFixedFooterRefusalStopsOnce) {
+  struct FooterRefusalCounter final : public ailego::Logger {
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format,
+             va_list args) override {
+      char buf[512];
+      vsnprintf(buf, sizeof(buf), format, args);
+      if (std::string(buf).find("Parquet footer budget refused:") !=
+          std::string::npos) {
+        ++refusals;
+      }
+    }
+    std::atomic<int> refusals{0};
+  };
+
+  auto store = std::make_shared<BufferPoolForwardStore>(parquet_path);
+  ASSERT_TRUE(store->open().ok());
+  RecycleCache();
+
+  auto counter = std::make_shared<FooterRefusalCounter>();
+  auto prev_logger = ailego::LoggerBroker::Register(counter);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_DEBUG);
+  auto restore_logger = ailego::ScopeGuard::Make([&] {
+    ailego::LoggerBroker::Register(prev_logger);
+    ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
+  });
+
+  auto &mem = ailego::MemoryLimitPool::get_instance();
+  constexpr size_t kHeadroom = 4u << 10;
+  const size_t avail = mem.available();
+  ASSERT_GT(avail, kHeadroom);
+  const size_t pressure = avail - kHeadroom;
+  ASSERT_TRUE(mem.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
+
+  // Single-row fetch_result (ReadRow) must not fall back to read_selected.
+  counter->refusals.store(0, std::memory_order_relaxed);
+  auto single = store->fetch_result({"id", "name"}, 0);
+  EXPECT_TRUE(single.status().IsOutOfMemory()) << single.status().ToString();
+  EXPECT_GE(detail::parquet_footer_refusal_bytes(single.status()), 8192u);
+  EXPECT_EQ(counter->refusals.load(), 1);
+
+  // Multi-row fetch_result (GatherColumn/GatherColumnArray) must also stop
+  // after a single footer refusal without retrying read_selected.
+  counter->refusals.store(0, std::memory_order_relaxed);
+  auto batch = store->fetch_result({"id", "name"}, {0, 1, 2, 3, 4});
+  EXPECT_TRUE(batch.status().IsOutOfMemory()) << batch.status().ToString();
+  EXPECT_GE(detail::parquet_footer_refusal_bytes(batch.status()), 8192u);
+  EXPECT_EQ(counter->refusals.load(), 1);
 }

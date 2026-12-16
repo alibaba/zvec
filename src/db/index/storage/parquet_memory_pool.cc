@@ -9,9 +9,11 @@
 #include <new>
 #include <arrow/io/interfaces.h>
 #include <arrow/memory_pool.h>
+#include <arrow/status.h>
 #include <parquet/arrow/reader.h>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
+#include <zvec/ailego/logger/logger.h>
 
 namespace zvec::detail {
 namespace {
@@ -63,7 +65,7 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
         if (!mapping) {
           const size_t needed = Budget::workspace_buffer_charge(bytes);
           auto &queue = ailego::BlockEvictionQueue::get_instance();
-          constexpr int kMaxReclaimPasses = 16;
+          constexpr int kMaxReclaimPasses = 512;
           for (int pass = 0; pass < kMaxReclaimPasses && !mapping; ++pass) {
             const size_t before = budget.available();
             const size_t shortfall =
@@ -158,6 +160,30 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
   arrow::internal::MemoryPoolStats stats_;
 };
 
+class ParquetFooterBudgetDetail final : public arrow::StatusDetail {
+ public:
+  explicit ParquetFooterBudgetDetail(size_t required_bytes)
+      : required_bytes_(required_bytes) {}
+
+  const char *type_id() const override {
+    return kTypeId;
+  }
+
+  std::string ToString() const override {
+    return "Parquet footer requires " + std::to_string(required_bytes_) +
+           " bytes";
+  }
+
+  size_t required_bytes() const noexcept {
+    return required_bytes_;
+  }
+
+  static constexpr const char *kTypeId = "zvec.parquet.footer_budget";
+
+ private:
+  size_t required_bytes_;
+};
+
 }  // namespace
 
 arrow::MemoryPool *parquet_memory_pool() {
@@ -175,11 +201,21 @@ size_t last_parquet_allocation_failure_bytes() noexcept {
   return g_last_refused_bytes;
 }
 
+size_t parquet_footer_refusal_bytes(const arrow::Status &status) noexcept {
+  if (!status.IsOutOfMemory() || !status.detail()) return 0;
+  if (std::strcmp(status.detail()->type_id(),
+                  ParquetFooterBudgetDetail::kTypeId) != 0) {
+    return 0;
+  }
+  return static_cast<const ParquetFooterBudgetDetail *>(status.detail().get())
+      ->required_bytes();
+}
+
 void reclaim_parquet_budget(size_t needed) {
   auto &budget = Budget::get_instance();
   if (!needed || !budget.capacity() || budget.available() >= needed) return;
   auto &queue = ailego::BlockEvictionQueue::get_instance();
-  constexpr int kMaxReclaimPasses = 16;
+  constexpr int kMaxReclaimPasses = 512;
   for (int pass = 0; pass < kMaxReclaimPasses && budget.available() < needed;
        ++pass) {
     const size_t before = budget.available();
@@ -227,10 +263,34 @@ read_managed_parquet_footer(
   reclaim_parquet_budget(charge);
   auto owner = std::make_shared<Footer>();
   properties.set_footer_read_size(bytes + footer.size());
-  owner->reservation.add_for_allocation(charge, [&] {
-    auto reader = parquet::ParquetFileReader::Open(file, properties);
-    owner->metadata = reader->metadata();
-  });
+  bool footer_reserved = false;
+  try {
+    owner->reservation.add_for_allocation(charge, [&] {
+      footer_reserved = true;
+      clear_last_parquet_allocation_failure();
+      auto reader = parquet::ParquetFileReader::Open(file, properties);
+      owner->metadata = reader->metadata();
+    });
+  } catch (const std::bad_alloc &) {
+    if (!footer_reserved) {
+      LOG_DEBUG("Parquet footer budget refused: %zu bytes", charge);
+      return arrow::Status::OutOfMemory("Parquet footer budget exhausted")
+          .WithDetail(std::make_shared<ParquetFooterBudgetDetail>(charge));
+    }
+    throw;
+  } catch (const parquet::ParquetStatusException &error) {
+    if (error.status().IsOutOfMemory()) {
+      const size_t read_bytes = last_parquet_allocation_failure_bytes();
+      const size_t required =
+          read_bytes > std::numeric_limits<size_t>::max() - charge
+              ? std::numeric_limits<size_t>::max()
+              : charge + read_bytes;
+      LOG_DEBUG("Parquet footer budget refused: %zu bytes", required);
+      return error.status().WithDetail(
+          std::make_shared<ParquetFooterBudgetDetail>(required));
+    }
+    throw;
+  }
   if (charged_bytes) *charged_bytes = owner->reservation.bytes();
   return std::shared_ptr<parquet::FileMetaData>(owner, owner->metadata.get());
 } catch (const std::bad_alloc &) {

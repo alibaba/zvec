@@ -263,9 +263,13 @@ arrow::Status ParquetRecordBatchReader::read_next(
       auto next = next_stream_batch(batch_size);
       if (!next.ok()) {
         stream_.reset();
-        if (!next.status().IsOutOfMemory() || batch_size == 1) {
+        const size_t footer_bytes =
+            detail::parquet_footer_refusal_bytes(next.status());
+        if (!next.status().IsOutOfMemory() || batch_size == 1 ||
+            footer_bytes > 0) {
           // The caller may retry after releasing memory. Never expand above an
-          // established downgrade cap for this row group.
+          // established downgrade cap for this row group. Fixed footer
+          // refusals cannot be helped by shrinking this reader's batch size.
           stream_batch_size_ =
               (emitted_ || last_downgraded_rg_ == rg_id) ? rg_cap : 0;
           return next.status();
@@ -280,6 +284,13 @@ arrow::Status ParquetRecordBatchReader::read_next(
         stream_.reset();
         stream_batch_size_ = emitted_ = 0;
         ++current_row_group_;
+        while (current_row_group_ < num_row_groups_ &&
+               row_group_row_nums_[current_row_group_] == 0) {
+          ++current_row_group_;
+        }
+        if (current_row_group_ >= num_row_groups_) {
+          reader_.reset();
+        }
       }
       return arrow::Status::OK();
     }
@@ -298,6 +309,16 @@ arrow::Status ParquetRecordBatchReader::read_next(
                 : ParquetBufferPool::get_instance().try_read_cached_for_scan(
                       *file_context_, index, rg_id);
         if (column.status().IsOutOfMemory() && row_group_row_nums_[rg_id]) {
+          const size_t footer_bytes =
+              detail::parquet_footer_refusal_bytes(column.status());
+          if (footer_bytes > 0) {
+            columns.clear();
+            detail::reclaim_parquet_budget(footer_bytes);
+            if (ailego::MemoryLimitPool::get_instance().available() <
+                footer_bytes) {
+              return column.status();
+            }
+          }
           // Drop all leases for this group before decoding it in batches.
           stream_batch_size_ = std::min(rg_cap, row_group_row_nums_[rg_id]);
           break;
@@ -332,6 +353,13 @@ arrow::Status ParquetRecordBatchReader::read_next(
         split_batches ? 4096 : std::numeric_limits<int64_t>::max());
     // A failed read must leave this group available for retry.
     ++current_row_group_;
+    while (current_row_group_ < num_row_groups_ &&
+           row_group_row_nums_[current_row_group_] == 0) {
+      ++current_row_group_;
+    }
+    if (current_row_group_ >= num_row_groups_) {
+      reader_.reset();
+    }
   }
 }
 
@@ -566,7 +594,8 @@ arrow::Result<bool> ReadRow(const ParquetFileContext &context, int column,
       },
       allow_inline ? row : -1, &failure);
   if (ok) return true;
-  if (!failure.IsOutOfMemory()) {
+  if (!failure.IsOutOfMemory() ||
+      detail::parquet_footer_refusal_bytes(failure) > 0) {
     if (!failure.ok()) return failure;
     return false;
   }
@@ -595,7 +624,8 @@ arrow::Status GatherColumn(const ParquetFileContext &context, int column,
       },
       -1, &failure);
   if (ok) return arrow::Status::OK();
-  if (!failure.IsOutOfMemory()) {
+  if (!failure.IsOutOfMemory() ||
+      detail::parquet_footer_refusal_bytes(failure) > 0) {
     if (!failure.ok()) return failure;
     if (!append_status.ok()) return append_status;
     return arrow::Status::ExecutionError("Failed to gather Parquet column");
@@ -650,7 +680,8 @@ arrow::Result<std::shared_ptr<arrow::Array>> GatherColumnArray(
       },
       -1, &failure);
   if (ok) return result;
-  if (!failure.IsOutOfMemory()) {
+  if (!failure.IsOutOfMemory() ||
+      detail::parquet_footer_refusal_bytes(failure) > 0) {
     if (!failure.ok()) return failure;
     if (!append_status.ok()) return append_status;
     return arrow::Status::ExecutionError("Failed to gather Parquet column");

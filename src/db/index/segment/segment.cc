@@ -1980,6 +1980,19 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
 
       if (!table_res.ok()) {
         if (table_res.status().IsOutOfMemory()) {
+          const size_t footer_bytes =
+              detail::parquet_footer_refusal_bytes(table_res.status());
+          if (footer_bytes > 0) {
+            // The failed chunk's staging buffers have already been released.
+            // If even after reclaiming evictable entries the fixed footer
+            // charge cannot fit, halving chunk_size cannot help.
+            detail::reclaim_parquet_budget(footer_bytes);
+            if (ailego::MemoryLimitPool::get_instance().available() <
+                footer_bytes) {
+              return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                                table_res.status().message()));
+            }
+          }
           if (count == 1) {
             return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
                                               table_res.status().message()));

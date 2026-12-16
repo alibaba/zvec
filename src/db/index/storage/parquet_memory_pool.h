@@ -35,6 +35,12 @@ void reclaim_parquet_budget(size_t needed);
 void clear_last_parquet_allocation_failure() noexcept;
 size_t last_parquet_allocation_failure_bytes() noexcept;
 
+// Returns the fixed footer budget requirement attached via Arrow StatusDetail
+// when `status` originated from a Parquet footer budget refusal; returns 0
+// otherwise. Automatically propagates across concurrent waiters sharing a
+// FooterCache load.
+size_t parquet_footer_refusal_bytes(const arrow::Status &status) noexcept;
+
 arrow::Result<std::shared_ptr<parquet::FileMetaData>>
 read_managed_parquet_footer(
     const std::shared_ptr<arrow::io::RandomAccessFile> &file,
