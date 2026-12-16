@@ -87,15 +87,17 @@ arrow::Status ColumnMergingReader::ReadNext(
                               : reader->ReadNext(&batch);
         if (!status.ok()) {
           if (status.IsOutOfMemory()) {
-            // Release any sibling Parquet reader's pinned full-column state and
-            // reposition it to stream from emitted_rows_. Only retry when at
-            // least one reader strictly transitions out of full-column mode.
+            // Release pinned full-column state or shrink unconsumed streaming
+            // batches on sibling Parquet readers and reposition them to
+            // emitted_rows_. Only retry when at least one reader strictly
+            // downgrades along the finite ladder.
             for (size_t k = 0; k < input_readers_.size(); ++k) {
               auto *sibling = dynamic_cast<ParquetRecordBatchReader *>(
                   input_readers_[k].get());
               if (!sibling) continue;
-              if (sibling->downgrade_to_streaming(
-                      emitted_rows_, current_batches_[k] != nullptr)) {
+              const int64_t held_rows =
+                  current_batches_[k] ? current_batches_[k]->num_rows() : 0;
+              if (sibling->downgrade_to_streaming(emitted_rows_, held_rows)) {
                 current_batches_[k].reset();
                 current_batch_offsets_[k] = 0;
                 downgraded = true;

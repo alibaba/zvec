@@ -2680,6 +2680,76 @@ TEST_P(ParquetReadBudgetTest, BatchFetchRecoversChunkSizeAcrossPhysicalBlocks) {
       256LL << 20));
 }
 
+TEST_P(ParquetReadBudgetTest, MergedStreamingReadersCoordinateBatchReduction) {
+  constexpr int kRows = 8192;
+  const std::string kLabel(4096, 'm');
+
+  CollectionSchema schema("merged_streaming_coord");
+  schema.set_max_doc_count_per_segment(16384);
+  schema.add_field(
+      std::make_shared<FieldSchema>("id", DataType::INT64, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("label", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  for (int off = 0; off < kRows; off += 512) {
+    std::vector<Doc> batch(512);
+    for (int i = 0; i < 512; ++i) {
+      const int id = off + i;
+      batch[i].set_pk("pk_" + std::to_string(id));
+      batch[i].set<int64_t>("id", id);
+      batch[i].set<std::string>("label", kLabel);
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(batch)));
+  }
+  ASSERT_TRUE(collection_->flush().ok());
+
+  auto copy0 = std::make_shared<FieldSchema>("copy0", DataType::INT64, false);
+  ASSERT_TRUE(collection_->add_column(copy0, "id").ok());
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/true));
+
+  // Sweep the exact 896..1152 KiB headroom range (including the 972..1120 KiB
+  // window where the main reader enters streaming at 64 rows and previously
+  // refused further downgrade when sibling `copy0` hit OOM).
+  for (size_t headroom_kib :
+       std::vector<size_t>{896, 960, 972, 1000, 1024, 1056, 1088, 1120, 1152}) {
+    SCOPED_TRACE("headroom_kib=" + std::to_string(headroom_kib));
+    Pressure pressure(headroom_kib << 10);
+    ASSERT_TRUE(pressure.active());
+
+    auto iter = collection_->create_iterator();
+    ASSERT_TRUE(iter.has_value()) << iter.error().message();
+    int seen = 0;
+    while (true) {
+      auto next = (*iter)->next();
+      ASSERT_TRUE(next.has_value())
+          << "failed at row " << seen << ": " << next.error().message();
+      if (!*next) break;
+      const auto &doc = *next;
+      ASSERT_EQ(doc->pk(), "pk_" + std::to_string(seen));
+      EXPECT_EQ(doc->get<int64_t>("id"), seen);
+      EXPECT_EQ(doc->get<int64_t>("copy0"), seen);
+      EXPECT_EQ(doc->get<std::string>("label"), kLabel);
+      ++seen;
+    }
+    EXPECT_EQ(seen, kRows);
+    (*iter)->close();
+  }
+
+  // Genuine budget exhaustion (16 KiB) must still fail finitely with
+  // RESOURCE_EXHAUSTED rather than spinning.
+  {
+    Pressure pressure(16u << 10);
+    ASSERT_TRUE(pressure.active());
+    auto iter = collection_->create_iterator();
+    ASSERT_TRUE(iter.has_value()) << iter.error().message();
+    auto next = (*iter)->next();
+    ASSERT_FALSE(next.has_value());
+    EXPECT_EQ(next.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+        << next.error().message();
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 

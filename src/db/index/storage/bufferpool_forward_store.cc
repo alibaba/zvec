@@ -127,28 +127,44 @@ int64_t ParquetRecordBatchReader::locate_row_group(int64_t logical_row) const {
   return rg;
 }
 
-bool ParquetRecordBatchReader::downgrade_to_streaming(
-    int64_t logical_row, bool has_unconsumed_batch) {
+bool ParquetRecordBatchReader::downgrade_to_streaming(int64_t logical_row,
+                                                      int64_t held_batch_rows) {
   if (!with_cache_ || !file_context_) return false;
   const int64_t rg = locate_row_group(logical_row);
   if (rg >= num_row_groups_) return false;
 
-  const bool was_streaming_rg =
-      stream_batch_size_ > 0 && current_row_group_ == rg;
-  const bool has_full_column_state =
-      active_reader_ != nullptr || (has_unconsumed_batch && !was_streaming_rg);
-  if (!has_full_column_state || last_downgraded_rg_ == rg) {
+  const bool in_full_column =
+      active_reader_ != nullptr ||
+      (held_batch_rows > 0 && !last_batch_was_streaming_);
+  int64_t next_limit = 0;
+  if (in_full_column) {
+    if (last_downgraded_rg_ == rg) {
+      return false;
+    }
+    next_limit = kMaxRecordBatchNumRows;
+  } else if (held_batch_rows > 0 && last_batch_was_streaming_) {
+    const int64_t current_cap =
+        (last_downgraded_rg_ == rg && downgrade_limit_ > 0)
+            ? std::min(downgrade_limit_, held_batch_rows)
+            : held_batch_rows;
+    if (current_cap <= 1) {
+      return false;
+    }
+    next_limit = std::max<int64_t>(1, current_cap / 8);
+  } else {
     return false;
   }
 
   active_reader_.reset();
   stream_.reset();
   reader_.reset();
+  last_batch_was_streaming_ = false;
   current_row_group_ = rg;
   emitted_ = logical_row - row_group_offsets_[rg];
   const int64_t remaining = row_group_row_nums_[rg] - emitted_;
-  stream_batch_size_ = std::min(kMaxRecordBatchNumRows, remaining);
   last_downgraded_rg_ = rg;
+  downgrade_limit_ = next_limit;
+  stream_batch_size_ = std::min(downgrade_limit_, remaining);
   return true;
 }
 
@@ -219,7 +235,10 @@ arrow::Status ParquetRecordBatchReader::read_next(
   while (true) {
     if (active_reader_) {
       ARROW_RETURN_NOT_OK(active_reader_->ReadNext(batch));
-      if (*batch) return arrow::Status::OK();
+      if (*batch) {
+        last_batch_was_streaming_ = false;
+        return arrow::Status::OK();
+      }
       active_reader_.reset();
     }
     if (current_row_group_ >= num_row_groups_) {
@@ -232,24 +251,30 @@ arrow::Status ParquetRecordBatchReader::read_next(
       ++current_row_group_;
       continue;
     }
+    const int64_t rg_cap =
+        (last_downgraded_rg_ == rg_id && downgrade_limit_ > 0)
+            ? downgrade_limit_
+            : kMaxRecordBatchNumRows;
     if (stream_batch_size_) {
-      // A short sibling tail must not permanently shrink this row group.
-      const auto batch_size = std::min(stream_batch_size_, max_stream_rows);
+      // A short sibling tail must not permanently shrink this row group, while
+      // an established budget downgrade cap must never be exceeded on retry.
+      const auto batch_size =
+          std::min({stream_batch_size_, max_stream_rows, rg_cap});
       auto next = next_stream_batch(batch_size);
       if (!next.ok()) {
         stream_.reset();
         if (!next.status().IsOutOfMemory() || batch_size == 1) {
-          // The caller may retry after releasing memory.
+          // The caller may retry after releasing memory. Never expand above an
+          // established downgrade cap for this row group.
           stream_batch_size_ =
-              (emitted_ || last_downgraded_rg_ == rg_id)
-                  ? kMaxRecordBatchNumRows
-                  : 0;
+              (emitted_ || last_downgraded_rg_ == rg_id) ? rg_cap : 0;
           return next.status();
         }
         stream_batch_size_ = std::max<int64_t>(1, batch_size / 8);
         continue;
       }
       *batch = std::move(*next);
+      last_batch_was_streaming_ = true;
       emitted_ += (*batch)->num_rows();
       if (emitted_ == row_group_row_nums_[rg_id]) {
         stream_.reset();
@@ -274,14 +299,12 @@ arrow::Status ParquetRecordBatchReader::read_next(
                       *file_context_, index, rg_id);
         if (column.status().IsOutOfMemory() && row_group_row_nums_[rg_id]) {
           // Drop all leases for this group before decoding it in batches.
-          stream_batch_size_ =
-              std::min(kMaxRecordBatchNumRows, row_group_row_nums_[rg_id]);
+          stream_batch_size_ = std::min(rg_cap, row_group_row_nums_[rg_id]);
           break;
         }
         ARROW_RETURN_NOT_OK(column.status());
         if (!*column) {
-          stream_batch_size_ =
-              std::min(kMaxRecordBatchNumRows, row_group_row_nums_[rg_id]);
+          stream_batch_size_ = std::min(rg_cap, row_group_row_nums_[rg_id]);
           break;
         }
         columns.push_back(std::move(*column));

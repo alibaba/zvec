@@ -1295,6 +1295,116 @@ TEST_F(BufferPoolStoreTest,
     auto failed = merger->Next();
     ASSERT_TRUE(failed.status().IsOutOfMemory()) << failed.status().ToString();
   }
+
+  // Partial consumption while already in streaming mode: force wide_store to
+  // stream at 64 rows, consume 12 rows via a non-Parquet sibling slice, then
+  // tighten headroom so the next sibling triggers streaming-to-streaming
+  // downgrade from emitted_rows_ == 12 without losing or duplicating any rows.
+  {
+    RecycleCache();
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    class ScriptedSiblingReader : public arrow::RecordBatchReader {
+     public:
+      ScriptedSiblingReader(std::shared_ptr<arrow::Schema> schema,
+                            int total_rows)
+          : schema_(std::move(schema)), total_rows_(total_rows) {}
+      std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
+      arrow::Status ReadNext(
+          std::shared_ptr<arrow::RecordBatch> *out) override {
+        *out = nullptr;
+        if (offset_ >= total_rows_) return arrow::Status::OK();
+        if (offset_ == 12 && oom_remaining_ > 0) {
+          --oom_remaining_;
+          ++oom_attempts;
+          return arrow::Status::OutOfMemory("scripted sibling pressure");
+        }
+        const int take = std::min(offset_ == 0 ? 12 : 64, total_rows_ - offset_);
+        arrow::Int64Builder b;
+        for (int i = 0; i < take; ++i) {
+          ARROW_RETURN_NOT_OK(b.Append(offset_ + i));
+        }
+        ARROW_ASSIGN_OR_RAISE(auto arr, b.Finish());
+        *out = arrow::RecordBatch::Make(schema_, take, {arr});
+        offset_ += take;
+        return arrow::Status::OK();
+      }
+      int oom_attempts = 0;
+
+     private:
+      std::shared_ptr<arrow::Schema> schema_;
+      int total_rows_;
+      int offset_ = 0;
+      int oom_remaining_ = 2;
+    };
+
+    auto tag_schema = arrow::schema({arrow::field("tag", arrow::int64())});
+    auto combo_schema = arrow::schema({arrow::field("id", arrow::int64()),
+                                       arrow::field("wide", arrow::utf8()),
+                                       arrow::field("tag", arrow::int64())});
+    // 1 MiB headroom forces wide_store (4 MiB RG) directly into streaming mode.
+    const size_t avail = pool.available();
+    ASSERT_GT(avail, 1024UL << 10);
+    const size_t charge = avail - (1024UL << 10);
+    ASSERT_TRUE(pool.try_charge_external(charge));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(charge); });
+
+    auto scripted = std::make_shared<ScriptedSiblingReader>(tag_schema, kRows);
+    auto merger = ColumnMergingReader::Make(
+        combo_schema, {wide_store.scan({"id", "wide"}), scripted});
+    int row = 0;
+    while (true) {
+      auto batch_res = merger->Next();
+      ASSERT_TRUE(batch_res.ok())
+          << "at row " << row << ": " << batch_res.status().ToString();
+      if (!*batch_res) break;
+      auto &b = *batch_res;
+      auto ids = std::static_pointer_cast<arrow::Int64Array>(b->column(0));
+      auto wides = std::static_pointer_cast<arrow::StringArray>(b->column(1));
+      auto tags = std::static_pointer_cast<arrow::Int64Array>(b->column(2));
+      for (int64_t i = 0; i < b->num_rows(); ++i) {
+        ASSERT_EQ(ids->Value(i), row);
+        ASSERT_EQ(wides->GetString(i), make_wide(row));
+        ASSERT_EQ(tags->Value(i), row);
+        ++row;
+      }
+    }
+    EXPECT_EQ(row, kRows);
+    EXPECT_EQ(scripted->oom_attempts, 2);
+  }
+
+  // Persistent sibling OOM must terminate finitely once streaming reaches 1 row
+  // instead of re-expanding to 4096.
+  {
+    RecycleCache();
+    class AlwaysOomReader : public arrow::RecordBatchReader {
+     public:
+      explicit AlwaysOomReader(std::shared_ptr<arrow::Schema> schema)
+          : schema_(std::move(schema)) {}
+      std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
+      arrow::Status ReadNext(
+          std::shared_ptr<arrow::RecordBatch> *out) override {
+        *out = nullptr;
+        ++attempts;
+        return arrow::Status::OutOfMemory("persistent sibling OOM");
+      }
+      int attempts = 0;
+
+     private:
+      std::shared_ptr<arrow::Schema> schema_;
+    };
+    auto tag_schema = arrow::schema({arrow::field("tag", arrow::int64())});
+    auto combo_schema = arrow::schema({arrow::field("id", arrow::int64()),
+                                       arrow::field("wide", arrow::utf8()),
+                                       arrow::field("tag", arrow::int64())});
+    auto always_oom = std::make_shared<AlwaysOomReader>(tag_schema);
+    auto merger = ColumnMergingReader::Make(
+        combo_schema, {wide_store.scan({"id", "wide"}), always_oom});
+    auto failed = merger->Next();
+    ASSERT_TRUE(failed.status().IsOutOfMemory()) << failed.status().ToString();
+    // Bounded by FULL -> 4096 -> 512 -> 64 -> 8 -> 1 (at most 6 attempts).
+    EXPECT_LE(always_oom->attempts, 6);
+  }
 }
 
 TEST_F(BufferPoolStoreTest, SparseReadReleasesUnselectedDecodeBatches) {
