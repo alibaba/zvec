@@ -1,0 +1,16 @@
+diff --git a/env/fs_posix.cc b/env/fs_posix.cc
+--- a/env/fs_posix.cc
++++ b/env/fs_posix.cc
+@@ -694,6 +694,12 @@
+                     const IOOptions& /*opts*/,
+                     IODebugContext* /*dbg*/) override {
+     if (link(src.c_str(), target.c_str()) != 0) {
++#ifdef OS_ANDROID
++      // Let checkpoints copy files when Android denies hard links.
++      if (errno == EPERM || errno == EACCES) {
++        return IOStatus::NotSupported("Hard links denied by Android");
++      }
++#endif
+       if (errno == EXDEV || errno == ENOTSUP) {
+         return IOStatus::NotSupported(errno == EXDEV
+                                           ? "No cross FS links allowed"

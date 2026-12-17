@@ -120,10 +120,7 @@ TEST(FtsAstRewriterTest, AndDedupsRepeatedTerms) {
 }
 
 TEST(FtsAstRewriterTest, DifferentOccurDoesNotMerge) {
-  // OR(apple, +apple) — the +apple becomes a must clause, plain apple becomes
-  // should. After canonicalization into AND(apple, ?apple) and dedup (same term
-  // text, same must/must_not bits post-canonicalization), they merge into a
-  // single term with boost=2.0.
+  // Canonicalization preserves both the required clause and optional score.
   std::vector<FtsAstNodePtr> children;
   children.push_back(term("apple"));
   children.push_back(term("apple", /*must=*/true));
@@ -131,8 +128,34 @@ TEST(FtsAstRewriterTest, DifferentOccurDoesNotMerge) {
 
   simplify(ast);
 
-  ASSERT_EQ(ast->type(), FtsNodeType::TERM);
-  EXPECT_FLOAT_EQ(ast->boost, 2.0f);
+  ASSERT_EQ(ast->type(), FtsNodeType::AND);
+  const auto &children_out = as_and(*ast).children;
+  ASSERT_EQ(children_out.size(), 2u);
+  EXPECT_FALSE(children_out.front()->should);
+  EXPECT_TRUE(children_out.back()->should);
+}
+
+TEST(FtsAstRewriterTest, OptionalSiblingPreservesRequiredOrExcludedTerm) {
+  for (bool excluded : {false, true}) {
+    std::vector<FtsAstNodePtr> inner;
+    inner.push_back(term("apple", true));
+    inner.push_back(term("banana"));
+    std::vector<FtsAstNodePtr> outer;
+    outer.push_back(or_node(std::move(inner)));
+    outer.push_back(term("banana", false, excluded));
+    auto ast = and_node(std::move(outer));
+
+    simplify(ast);
+
+    ASSERT_EQ(ast->type(), FtsNodeType::AND);
+    const auto &children = as_and(*ast).children;
+    ASSERT_EQ(children.size(), 3u);
+    EXPECT_EQ(as_term(*children[1]).term, "banana");
+    EXPECT_TRUE(children[1]->should);
+    EXPECT_EQ(as_term(*children[2]).term, "banana");
+    EXPECT_FALSE(children[2]->should);
+    EXPECT_EQ(children[2]->must_not, excluded);
+  }
 }
 
 // --- Conflict ---
