@@ -477,33 +477,30 @@ TEST_P(IpcForwardFilterReadTest, IncompleteBlockFallsBackToLockedFetch) {
 }
 
 TEST_P(IpcForwardFilterReadTest, FailedDdlKeepsThePublishedState) {
-#ifdef _WIN32
-  GTEST_SKIP() << "Windows cannot remove a mapped block file";
-#endif
   ASSERT_NO_FATAL_FAILURE(create(24));
   ASSERT_NO_FATAL_FAILURE(reopen_persisted());
-  ASSERT_TRUE(segment_
-                  ->add_column(std::make_shared<FieldSchema>(
-                                   "extra", DataType::INT32, true),
-                               "7", AddColumnOptions())
-                  .ok());
-  // Make drop_column fail after it has started changing the segment: the
-  // single-column block file of "extra" can no longer be removed.
-  const auto &blocks = segment_->meta()->persisted_blocks();
-  const auto block =
-      std::find_if(blocks.begin(), blocks.end(), [](const BlockMeta &b) {
-        return b.type() == BlockType::SCALAR && b.columns().size() == 1 &&
-               b.columns()[0] == "extra";
-      });
-  ASSERT_NE(block, blocks.end());
-  ASSERT_TRUE(FileHelper::RemoveFile(
-      FileHelper::MakeForwardBlockPath(path_, segment_->id(), block->id())));
-  EXPECT_FALSE(segment_->drop_column("extra").ok());
-  // Columns unaffected by the failed DDL keep the sealed fast path.
-  auto view = capture({"i32"});
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  ASSERT_TRUE(segment_->add_column(extra, "7", AddColumnOptions()).ok());
+  auto before = capture({"i32", "extra"});
+  ASSERT_NE(before, nullptr);
+  // Fail during staged preparation after writing candidate blocks, and
+  // discard a prepared drop before publication.
+  EXPECT_FALSE(segment_->add_column(extra, "9", AddColumnOptions()).ok());
+  auto conflict = std::make_shared<FieldSchema>("i32", DataType::INT32, true);
+  auto alter = segment_->alter_column("extra", conflict, AlterColumnOptions());
+  EXPECT_FALSE(alter.ok());
+  Segment::PreparedColumnChange prepared;
+  ASSERT_TRUE(segment_->drop_column("extra", &prepared).ok());
+  prepared = {};
+  // Failed or uncommitted DDL leaves the published sealed fast path intact.
+  auto view = capture({"i32", "extra"});
   ASSERT_NE(view, nullptr);
-  EXPECT_EQ(view->read_row(2)->values[0].scalar_as<arrow::Int32Scalar>().value,
-            2);
+  EXPECT_EQ(view->column(0), before->column(0));
+  EXPECT_EQ(view->column(1), before->column(1));
+  auto row = view->read_row(2);
+  ASSERT_NE(row, nullptr);
+  EXPECT_EQ(row->values[0].scalar_as<arrow::Int32Scalar>().value, 2);
+  EXPECT_EQ(row->values[1].scalar_as<arrow::Int32Scalar>().value, 7);
 }
 
 TEST_P(IpcForwardFilterReadTest,
