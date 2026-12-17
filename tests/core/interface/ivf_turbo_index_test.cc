@@ -1200,6 +1200,82 @@ TEST(IVFTraining, SecondLevelFailureCanRetryAndReopen) {
   }
 }
 
+TEST(IVFTraining, ExplicitStratifiedClusterPropagatesBufferPoolBudget) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  const std::string path = "ivf_explicit_stratified_bp.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    test_util::RemoveTestFiles(path + ".input");
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  const size_t baseline = pool.external_used();
+
+  constexpr uint32_t dim = 129U, count = 256U;
+  const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, dim);
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto input = std::make_shared<BufferedInput>(query_meta, path + ".input");
+  std::vector<float> row(dim, 0.0f);
+  for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t j = 0; j < dim; ++j) row[j] = static_cast<float>(i + j);
+    ASSERT_EQ(0, input->add(i, row.data()));
+  }
+  ASSERT_EQ(0, input->prepare());
+  ASSERT_EQ(0, input->flush());
+
+  auto make_params = [](const std::string &mode) {
+    ailego::Params params;
+    if (mode == "1x3") {
+      params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1*3");
+    } else if (mode == "explicit_implicit_children") {
+      ailego::Params parent;
+      parent.set(core::STRATIFIED_CLUSTER_FIRST_COUNT, 1U);
+      parent.set(core::STRATIFIED_CLUSTER_SECOND_COUNT, 3U);
+      params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
+      params.set(core::PARAM_IVF_BUILDER_CLUSTER_CLASS, "StratifiedCluster");
+      params.set(core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1",
+                 parent);
+    } else {
+      ailego::Params child, parent;
+      child.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+      parent.set(core::STRATIFIED_CLUSTER_FIRST_COUNT, 1U);
+      parent.set(core::STRATIFIED_CLUSTER_SECOND_COUNT, 3U);
+      parent.set(core::STRATIFIED_CLUSTER_FIRST_PARAMS, child);
+      parent.set(core::STRATIFIED_CLUSTER_SECOND_PARAMS, child);
+      params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
+      params.set(core::PARAM_IVF_BUILDER_CLUSTER_CLASS, "StratifiedCluster");
+      params.set(core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1",
+                 parent);
+    }
+    return params;
+  };
+
+  auto threads = std::make_shared<core::SingleQueueIndexThreads>(2, false);
+  for (const std::string mode :
+       {"1x3", "explicit_implicit_children", "explicit_budgeted_children"}) {
+    SCOPED_TRACE(mode);
+    core::IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(meta, make_params(mode)));
+    {
+      const size_t headroom =
+          pool.capacity() - pool.external_used() - pool.metadata_used();
+      ASSERT_GT(headroom, 192UL << 10);
+      ailego::MemoryReservation filler;
+      filler.add(headroom - (192UL << 10));
+      EXPECT_EQ(core::IndexError_NoMemory, builder.train(threads, input));
+    }
+    // With ample space, neither level may fall back to unbudgeted Lloyd heap
+    // allocations.
+    auto fault = AllocationProbe::LloydBatch(dim * sizeof(float), false);
+    ASSERT_EQ(0, fault.run([&] { return builder.train(threads, input); }));
+    EXPECT_EQ(0, fault.hits.load());
+  }
+  input.reset();
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
 TEST(IVFTraining, InvertedHeaderStripsWorkspaceAndPreservesBuilderMeta) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();

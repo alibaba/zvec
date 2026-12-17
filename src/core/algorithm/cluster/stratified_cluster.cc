@@ -171,6 +171,10 @@ class StratifiedCluster : public WorkspaceCluster {
   //! Initialize Cluster
   int init(const IndexMeta &meta, const ailego::Params &params) override {
     meta_ = meta;
+    has_budget_workspace_ = false;
+    budget_workspace_ = false;
+    has_training_path_ = false;
+    training_path_.clear();
     this->update_params(params);
     return 0;
   }
@@ -250,6 +254,19 @@ class StratifiedCluster : public WorkspaceCluster {
                           IndexFeatures::Pointer features);
 
  private:
+  ailego::Params effective_child_params(const ailego::Params &child) const {
+    ailego::Params merged = child;
+    if (has_budget_workspace_ && !merged.has(CLUSTER_BUDGET_WORKSPACE)) {
+      merged.set(CLUSTER_BUDGET_WORKSPACE, budget_workspace_);
+    }
+    if (has_training_path_ && !merged.has(CLUSTER_TRAINING_STORAGE_PATH) &&
+        (!merged.has(CLUSTER_BUDGET_WORKSPACE) ||
+         merged.get_as_bool(CLUSTER_BUDGET_WORKSPACE))) {
+      merged.set(CLUSTER_TRAINING_STORAGE_PATH, training_path_);
+    }
+    return merged;
+  }
+
   int cluster_candidate(IndexThreads::Pointer threads, CentroidList &candidate,
                         TreeBudget &budget,
                         const CentroidList *seeds = nullptr);
@@ -262,6 +279,10 @@ class StratifiedCluster : public WorkspaceCluster {
   uint32_t first_cluster_count_{0u};
   uint32_t second_cluster_count_{0u};
   bool auto_tuning_{false};
+  bool has_budget_workspace_{false};
+  bool budget_workspace_{false};
+  bool has_training_path_{false};
+  std::string training_path_{};
   std::string first_cluster_class_{"OptKmeansCluster"};
   std::string second_cluster_class_{"OptKmeansCluster"};
   ailego::Params first_cluster_params_{};
@@ -318,11 +339,12 @@ int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
     first_cluster->suggest(first_cluster_count_);
   }
 
+  const auto first_params = effective_child_params(first_cluster_params_);
+  const auto second_params = effective_child_params(second_cluster_params_);
   const bool active = ailego::MemoryLimitPool::get_instance().capacity() != 0;
-  const bool budget_children =
-      active && UsesClusterBudget(second_cluster_params_);
+  const bool budget_children = active && UsesClusterBudget(second_params);
   const bool charge =
-      budget_children || (active && UsesClusterBudget(first_cluster_params_));
+      budget_children || (active && UsesClusterBudget(first_params));
   if (seeds && !seeds->empty()) {
     CopySeeds(*seeds, candidate, charge ? &budget : nullptr);
   }
@@ -617,6 +639,14 @@ void StratifiedCluster::update_params(const ailego::Params &params) {
   params.get(STRATIFIED_CLUSTER_SECOND_PARAMS, &second_cluster_params_);
   params.get(STRATIFIED_CLUSTER_AUTO_TUNING, &auto_tuning_);
   params.get(STRATIFIED_CLUSTER_SECOND_POOL_COUNT, &second_threads_count_);
+  if (params.has(CLUSTER_BUDGET_WORKSPACE)) {
+    has_budget_workspace_ = true;
+    params.get(CLUSTER_BUDGET_WORKSPACE, &budget_workspace_);
+  }
+  if (params.has(CLUSTER_TRAINING_STORAGE_PATH)) {
+    has_training_path_ = true;
+    params.get(CLUSTER_TRAINING_STORAGE_PATH, &training_path_);
+  }
 }
 
 bool StratifiedCluster::check_centroids(
@@ -649,14 +679,16 @@ int StratifiedCluster::init_sub_clusters(IndexCluster::Pointer *first,
     return IndexError_NoExist;
   }
 
-  int result = first_cluster->init(meta_, first_cluster_params_);
+  int result =
+      first_cluster->init(meta_, effective_child_params(first_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize first cluster: %s.",
               first_cluster_class_.c_str());
     return result;
   }
 
-  result = second_cluster->init(meta_, second_cluster_params_);
+  result = second_cluster->init(meta_,
+                                effective_child_params(second_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize second cluster: %s.",
               second_cluster_class_.c_str());
@@ -685,7 +717,8 @@ int StratifiedCluster::init_first_cluster(IndexCluster::Pointer *first) {
     return IndexError_NoExist;
   }
 
-  int result = first_cluster->init(meta_, first_cluster_params_);
+  int result =
+      first_cluster->init(meta_, effective_child_params(first_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize first cluster: %s.",
               first_cluster_class_.c_str());
@@ -714,7 +747,8 @@ int StratifiedCluster::init_second_cluster(IndexCluster::Pointer *second,
     return IndexError_NoExist;
   }
 
-  int result = second_cluster->init(meta_, second_cluster_params_);
+  int result = second_cluster->init(
+      meta_, effective_child_params(second_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize second cluster: %s.",
               second_cluster_class_.c_str());

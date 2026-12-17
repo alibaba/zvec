@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_centroid_index.h"
+#include <cstring>
+#include <limits>
+#include <ailego/pattern/defer.h>
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_framework.h>
 #include "algorithm/flat/flat_utility.h"
@@ -413,9 +416,146 @@ int IVFCentroidIndex::quantize_holder(IndexHolder::Pointer &holder) {
   return holder ? 0 : IndexError_Runtime;
 }
 
+namespace {
+
+// Budgeted in-memory dumper for centroid indexes. Reserves backing capacity
+// before every allocation or growth (accounting for overlap with the old
+// buffer) and transfers the retained capacity reservation to the index.
+class BudgetedMemoryDumper : public IndexDumper {
+ public:
+  BudgetedMemoryDumper() = default;
+  ~BudgetedMemoryDumper() override = default;
+
+  int init(const ailego::Params &) override {
+    return 0;
+  }
+
+  int cleanup() override {
+    stab_.clear();
+    packer_.reset();
+    buffer_.clear();
+    buffer_.shrink_to_fit();
+    memory_ = {};
+    path_.clear();
+    error_ = 0;
+    return 0;
+  }
+
+  int reserve(size_t bytes) {
+    if (error_ != 0) return error_;
+    try {
+      ailego::ReserveVectorCapacity(buffer_, memory_, bytes);
+    } catch (const std::bad_alloc &) {
+      error_ = IndexError_NoMemory;
+      return IndexError_NoMemory;
+    }
+    return 0;
+  }
+
+  int create(const std::string &path) override {
+    stab_.clear();
+    packer_.reset();
+    buffer_.clear();
+    path_ = path;
+    error_ = 0;
+    auto write_data = [this](const void *buf, size_t size) {
+      return this->append_bytes(buf, size);
+    };
+    if (!packer_.setup(write_data)) {
+      return error_ ? error_ : IndexError_WriteData;
+    }
+    return 0;
+  }
+
+  int close() override {
+    auto write_data = [this](const void *buf, size_t size) {
+      return this->append_bytes(buf, size);
+    };
+    if (!packer_.finish(write_data, stab_)) {
+      return error_ ? error_ : IndexError_PackIndex;
+    }
+    auto rope = IndexMemory::Instance()->create(path_);
+    if (!rope) {
+      return IndexError_CreateFile;
+    }
+    rope->append(std::move(buffer_));
+    stab_.clear();
+    packer_.reset();
+    return 0;
+  }
+
+  int append(const std::string &id, size_t data_size, size_t padding_size,
+             uint32_t crc) override {
+    try {
+      stab_.emplace_back(id, data_size, padding_size, crc);
+      return 0;
+    } catch (const std::bad_alloc &) {
+      error_ = IndexError_NoMemory;
+      return IndexError_NoMemory;
+    }
+  }
+
+  size_t write(const void *data, size_t len) override {
+    return packer_.pack(
+        [this](const void *buf, size_t size) {
+          return this->append_bytes(buf, size);
+        },
+        data, len);
+  }
+
+  uint32_t magic() const override {
+    return packer_.magic();
+  }
+
+  int error() const {
+    return error_;
+  }
+
+  ailego::MemoryReservation release_memory() noexcept {
+    return std::move(memory_);
+  }
+
+ private:
+  size_t append_bytes(const void *buf, size_t len) {
+    if (error_ != 0) return 0;
+    if (len == 0) return 0;
+    if (len > std::numeric_limits<size_t>::max() - buffer_.size()) {
+      error_ = IndexError_Overflow;
+      return 0;
+    }
+    const size_t needed = buffer_.size() + len;
+    if (needed > buffer_.capacity()) {
+      size_t next = buffer_.capacity();
+      next = next <= std::numeric_limits<size_t>::max() / 2
+                 ? next * 2
+                 : std::numeric_limits<size_t>::max();
+      next = std::max(next, needed);
+      try {
+        ailego::ReserveVectorCapacity(buffer_, memory_, next);
+      } catch (const std::bad_alloc &) {
+        error_ = IndexError_NoMemory;
+        return 0;
+      }
+    }
+    const auto *src = static_cast<const uint8_t *>(buf);
+    buffer_.insert(buffer_.end(), src, src + len);
+    return len;
+  }
+
+  // Declare memory_ before buffer_ so memory_ is released only after buffer_
+  // is destroyed if close() never transfers ownership to IndexMemory.
+  ailego::MemoryReservation memory_{};
+  std::vector<uint8_t> buffer_{};
+  std::vector<IndexPacker::SegmentMeta> stab_{};
+  IndexPacker packer_{};
+  std::string path_{};
+  int error_{0};
+};
+
+}  // namespace
+
 int IVFCentroidIndex::build_index(
-    const IndexCluster::CentroidList &centroid_list,
-    const IndexDumper::Pointer &dumper, bool budgeted) {
+    const IndexCluster::CentroidList &centroid_list, bool budgeted) {
   IndexBuilder::Pointer builder = IndexFactory::CreateBuilder(builder_class_);
   if (!builder) {
     LOG_ERROR("Failed to create builder %s", builder_class_.c_str());
@@ -461,38 +601,113 @@ int IVFCentroidIndex::build_index(
   ret = builder->train(holder);
   ivf_check_with_msg(ret, "%s train failed, ret=%d", name, ret);
 
-  // Admit the leaf payload before the dumper writes it. The finished index
-  // remains live after the trainer and the temporary pointer table go away.
-  if (budgeted)
-    index_memory_.add_array(holder->count(), holder->element_size());
   ret = builder->build(holder);
   ivf_check_with_msg(ret, "%s build failed, ret=%d", name, ret);
 
+  IndexDumper::Pointer dumper;
+  std::shared_ptr<BudgetedMemoryDumper> budgeted_dumper;
+  if (budgeted) {
+    budgeted_dumper = std::make_shared<BudgetedMemoryDumper>();
+    if (!budgeted_dumper) {
+      return IndexError_NoMemory;
+    }
+    // Pre-size for Flat centroid layout plus metadata/version framing so the
+    // common dump uses a single exact allocation. Any larger output still
+    // admits growth and overlap before reallocating.
+    const size_t rows = holder->count();
+    const size_t width = holder->element_size();
+    constexpr size_t kPerRowMeta = sizeof(uint64_t) + sizeof(uint32_t);
+    if (width > std::numeric_limits<size_t>::max() - kPerRowMeta) {
+      return IndexError_Overflow;
+    }
+    const size_t per_row = width + kPerRowMeta;
+    if (rows > std::numeric_limits<size_t>::max() / per_row) {
+      return IndexError_Overflow;
+    }
+    const size_t payload = rows * per_row;
+    std::string meta_bytes;
+    meta_.serialize(&meta_bytes);
+    const size_t framing =
+        ((std::strlen(IndexVersion::Details()) + 31u) & ~31u) +
+        ((meta_bytes.size() + 31u) & ~31u) + 1024u;
+    const size_t estimate =
+        payload <= std::numeric_limits<size_t>::max() - framing
+            ? payload + framing
+            : payload;
+    ret = budgeted_dumper->reserve(estimate);
+    ivf_check_error_code(ret);
+    dumper = budgeted_dumper;
+  } else {
+    dumper = IndexFactory::CreateDumper("MemoryDumper");
+    if (!dumper) {
+      LOG_ERROR("Failed to create MemoryDumper");
+      return IndexError_NoExist;
+    }
+  }
+
+  ret = dumper->create(path_);
+  if (ret != 0) {
+    LOG_ERROR("IndexDumper create path %s failed", path_.c_str());
+    return ret;
+  }
+
   ret = builder->dump(dumper);
+  if (budgeted_dumper && budgeted_dumper->error() != 0) {
+    ret = budgeted_dumper->error();
+  }
   ivf_check_with_msg(ret, "%s dump failed, ret=%d", name, ret);
 
   ret = dumper->close();
+  if (budgeted_dumper && budgeted_dumper->error() != 0) {
+    ret = budgeted_dumper->error();
+  }
   ivf_check_error_code(ret);
+
+  if (budgeted_dumper) {
+    index_memory_ = budgeted_dumper->release_memory();
+  }
 
   return 0;
 }
 
 int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list,
-                            bool budgeted) {
+                            bool budgeted) try {
+  searcher_.reset();
+  reformer_.reset();
+  data_ = nullptr;
+  size_ = 0;
+  if (!path_.empty()) {
+    if (IndexMemory *instance = IndexMemory::Instance()) {
+      if (instance->has(path_)) {
+        instance->remove(path_);
+      }
+    }
+    path_.clear();
+  }
+  index_memory_ = {};
+
   index_building_ = true;
-  //! Build and dump the index
-  IndexDumper::Pointer dumper = IndexFactory::CreateDumper("MemoryDumper");
-  if (!dumper) {
-    LOG_ERROR("Failed to create MemoryDumper");
-    return IndexError_NoExist;
-  }
   path_ = IVFUtility::GenerateRandomPath(kTempralPathPrefix);
-  int ret = dumper->create(path_);
-  if (ret != 0) {
-    LOG_ERROR("IndexDumper create path %s failed", path_.c_str());
-    return ret;
-  }
-  ret = this->build_index(centroid_list, dumper, budgeted);
+  bool published = false;
+  AILEGO_DEFER([&] {
+    if (!published) {
+      searcher_.reset();
+      reformer_.reset();
+      data_ = nullptr;
+      size_ = 0;
+      if (!path_.empty()) {
+        if (IndexMemory *instance = IndexMemory::Instance()) {
+          if (instance->has(path_)) {
+            instance->remove(path_);
+          }
+        }
+        path_.clear();
+      }
+      index_memory_ = {};
+    }
+  });
+
+  int ret = this->build_index(centroid_list, budgeted);
   ivf_check_error_code(ret);
 
   auto rope = IndexMemory::Instance()->open(path_);
@@ -506,11 +721,6 @@ int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list,
   }
   (*rope)[0].read(0, &data_, 0);
   size_ = (*rope)[0].size();
-  if (budgeted) {
-    if (size_ > index_memory_.bytes())
-      index_memory_.add(size_ - index_memory_.bytes());
-    index_memory_.retain_at_most(size_);
-  }
 
   //! Load the index
   IndexStorage::Pointer container =
@@ -537,7 +747,10 @@ int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list,
   ivf_check_with_msg(ret, "IVFCentroidIndex load failed with %s",
                      IndexError::What(ret));
 
+  published = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFCentroidIndex::load(const IndexStorage::Pointer &container,

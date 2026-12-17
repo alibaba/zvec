@@ -412,4 +412,135 @@ TEST(KmeansCluster, OrdinalInputSkipsStagingAndUsesPerWorkerReaders) {
   EXPECT_EQ(kCount / 2, cents[1].follows());
 }
 
+TEST(KmeansCluster, MultiThreadRequestFallsBackToSingleWorkerUnderTightBudget) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(16u << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+
+  constexpr size_t kDim = 1024;
+  constexpr size_t kCount = 8;
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  auto mounted = std::make_shared<CompactIndexFeatures>(meta);
+  std::vector<float> row(kDim, 0.0f);
+  for (size_t i = 0; i < kCount; ++i) {
+    std::fill(row.begin(), row.end(), static_cast<float>(i + 1));
+    mounted->emplace(row.data());
+  }
+
+  auto one_thread = std::make_shared<SingleQueueIndexThreads>(1, false);
+  auto four_threads = std::make_shared<SingleQueueIndexThreads>(4, false);
+
+  auto cluster = IndexFactory::CreateCluster("KmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  Params params;
+  params.set(CLUSTER_BUDGET_WORKSPACE, true);
+  params.set(KMEANS_CLUSTER_COUNT, 1u);
+  params.set(KMEANS_CLUSTER_MAX_ITERATIONS, 2u);
+  ASSERT_EQ(0, cluster->init(meta, params));
+  ASSERT_EQ(0, cluster->mount(mounted));
+
+  IndexCluster::CentroidList expected;
+  ASSERT_EQ(0, cluster->cluster(one_thread, expected));
+  ASSERT_EQ(1u, expected.size());
+  EXPECT_EQ(kCount, expected[0].follows());
+  EXPECT_FLOAT_EQ(4.5f, expected[0].vector<float>()[0]);
+  EXPECT_EQ(baseline, pool.external_used());
+
+  // Across tight budgets where a single-worker layout fits but multi-worker
+  // shards do not, a 4-thread request must degrade to 1 worker instead of OOM.
+  for (const size_t room : {44UL << 10, 48UL << 10, 52UL << 10}) {
+    SCOPED_TRACE(room);
+    for (const auto &threads : {one_thread, four_threads}) {
+      MemoryReservation filler;
+      ASSERT_GT(pool.available(), room);
+      filler.add(pool.available() - room);
+      IndexCluster::CentroidList cents;
+      ASSERT_EQ(0, cluster->cluster(threads, cents));
+      ASSERT_EQ(1u, cents.size());
+      EXPECT_EQ(expected[0].follows(), cents[0].follows());
+      EXPECT_FLOAT_EQ(expected[0].vector<float>()[0],
+                      cents[0].vector<float>()[0]);
+    }
+    EXPECT_EQ(baseline, pool.external_used());
+  }
+
+  // Sequential one-pass holder under a tight budget also commits the shrunk
+  // layout before consuming the holder once.
+  class CountingHolder final : public IndexHolder {
+   public:
+    CountingHolder(size_t count, size_t dim) : dim_(dim) {
+      rows_.resize(count * dim, 0.0f);
+      for (size_t i = 0; i < count; ++i) {
+        std::fill(rows_.begin() + i * dim, rows_.begin() + (i + 1) * dim,
+                  static_cast<float>(i + 1));
+      }
+    }
+    size_t count() const override {
+      return rows_.size() / dim_;
+    }
+    size_t dimension() const override {
+      return dim_;
+    }
+    size_t element_size() const override {
+      return dim_ * sizeof(float);
+    }
+    IndexMeta::DataType data_type() const override {
+      return IndexMeta::DT_FP32;
+    }
+    bool multipass() const override {
+      return false;
+    }
+    Iterator::Pointer create_iterator() override {
+      iterator_calls.fetch_add(1, std::memory_order_relaxed);
+      class Iter : public Iterator {
+       public:
+        explicit Iter(const CountingHolder *owner) : owner_(owner) {}
+        const void *data() const override {
+          return owner_->rows_.data() + pos_ * owner_->dim_;
+        }
+        uint64_t key() const override {
+          return pos_;
+        }
+        bool is_valid() const override {
+          return pos_ < owner_->count();
+        }
+        void next() override {
+          ++pos_;
+        }
+
+       private:
+        const CountingHolder *owner_;
+        size_t pos_{0};
+      };
+      return std::make_unique<Iter>(this);
+    }
+    size_t dim_;
+    std::vector<float> rows_;
+    std::atomic<size_t> iterator_calls{0};
+  };
+
+  auto *streaming = dynamic_cast<HolderCluster *>(cluster.get());
+  ASSERT_NE(nullptr, streaming);
+  auto sequential = std::make_shared<CountingHolder>(kCount, kDim);
+  {
+    // Staged input (32 KiB) + 1 worker layout (~41 KiB) fits in 96 KiB,
+    // whereas 4 worker shards + optional lanes exceed 96 KiB.
+    constexpr size_t room = 96UL << 10;
+    MemoryReservation filler;
+    ASSERT_GT(pool.available(), room);
+    filler.add(pool.available() - room);
+    IndexCluster::CentroidList cents;
+    ASSERT_EQ(0, streaming->cluster_holder(four_threads, sequential, cents));
+    EXPECT_EQ(1u, sequential->iterator_calls.load());
+    ASSERT_EQ(1u, cents.size());
+    EXPECT_EQ(expected[0].follows(), cents[0].follows());
+    EXPECT_FLOAT_EQ(expected[0].vector<float>()[0],
+                    cents[0].vector<float>()[0]);
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
 }  // namespace

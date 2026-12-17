@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <atomic>
+#include <optional>
 #include <ailego/container/reservoir.h>
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/float_helper.h>
@@ -545,31 +546,8 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
   const size_t staged = holder && !ordinal ? count : 0;
   if (staged > SIZE_MAX / width || sums > SIZE_MAX - sizeof(size_t))
     return IndexError_Overflow;
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  if (workers > 1 && training_path_.empty() && pool.capacity()) {
-    // Decide how many accumulator shards to provision before consuming a
-    // one-pass source. Keep at least half the remaining space for centers,
-    // the reduction and reader scratch. A single lane may reclaim pages.
-    const size_t input = staged * width;
-    const size_t room = pool.prefetch_available();
-    const size_t staging =
-        std::min(input, TemporaryBufferStorage::EstimatedOverheadBytes(input));
-    const size_t slots =
-        (room - std::min(room, staging)) / 2 / k / (sums + sizeof(size_t));
-    workers = std::min(workers, std::max<size_t>(slots, 1));
-  }
-  PagedKmeansWorkspace pages;
-  int ret = pages.init(training_path_, staged, width, batch_ ? k : 0,
-                       workers * k, sums);
-  if (ret) return ret;
-  if (ordinal) {
-    ret = pages.bind_ordinal_input(std::move(holder), ordinal, count);
-    if (ret) return ret;
-  } else if (holder) {
-    ret = pages.stage(holder.get());
-    if (ret) return ret;
-    holder.reset();
-  }
+  const size_t stride = sums + sizeof(size_t);
+  const bool has_holder = holder != nullptr;
 
   struct Lane {
     ailego::MemoryReservation memory;
@@ -579,8 +557,6 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
     std::shared_ptr<VectorMean> mean, total;
     std::vector<double> scores;
   };
-  ailego::BudgetedVector<Lane> lanes;
-  lanes.reserve(workers);
   auto make_lane = [&](bool optional) {
     Lane lane;
     if (sums > (SIZE_MAX - k * sizeof(double)) / 2) throw std::bad_alloc();
@@ -594,8 +570,8 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
       lane.memory.add_for_allocation<false>(bytes, allocate);
     else
       lane.memory.add_for_allocation(bytes, allocate);
-    lane.scratch.resize(sums + sizeof(size_t));
-    if (pages.feature_count()) {
+    lane.scratch.resize(stride);
+    if (has_holder) {
       if (optional)
         lane.row.resize_optional(width, 64);
       else
@@ -603,60 +579,134 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
     }
     return lane;
   };
-  lanes.emplace_back(make_lane(false));
-  lanes.front().reader = std::move(first);
-  auto read = [&](Lane &lane, size_t i, const void **row) -> int {
-    if (pages.feature_count())
-      return pages.read_feature(i, lane.reader.get(), &lane.row, row);
-    *row = features_->element(i);
-    return *row ? 0 : IndexError_ReadData;
-  };
+
+  // Reserve the mandatory single-worker buffers and candidate centers before
+  // sizing optional accumulator shards or consuming any one-pass input.
+  Lane first_lane = make_lane(false);
+  first_lane.reader = std::move(first);
 
   // Retain the caller's original centers (and any child trees) until success.
   ailego::MemoryReservation pending;
   CentroidList candidate;
   ailego::ReserveVectorCapacity(candidate, pending, k);
   candidate.resize(k);
-  {
-    ailego::Reservoir<size_t, ailego::BudgetedAllocator<size_t>> sampler(
-        cents.empty() ? k : 0);
-    if (cents.empty()) {
-      for (size_t i = 0; i < count; ++i) sampler.fill(i);
-    }
-    for (size_t i = 0; i < k; ++i) {
-      auto &center = candidate[i];
-      ailego::MemoryReservation feature;
-      ailego::ReserveStringCapacity(*center.mutable_buffer(), feature, width);
-      pending.absorb(std::move(feature));
-      const void *row = nullptr;
-      if (cents.empty()) {
-        ret = read(lanes.front(), sampler.pool()[i], &row);
-        if (ret) return ret;
-      } else {
-        row = cents[i].feature();
-        center.set_follows(cents[i].follows());
-        center.set_score(cents[i].score());
-      }
-      center.mutable_buffer()->assign(static_cast<const char *>(row), width);
-      if (batch_) {
-        // Preserve the type-specific conversion of prior means and counts.
-        ailego::MemoryReservation prior;
-        prior.add(sums);
-        prior.add(width);
-        CentroidList prior_center;
-        prior_center.push_back(center);
-        auto seed = NewVectorMeanArray(meta_, prior_center);
-        ret = pages.write(i, seed->at(0), lanes.front().scratch);
-        if (ret) return ret;
-      }
+  for (size_t i = 0; i < k; ++i) {
+    auto &center = candidate[i];
+    ailego::MemoryReservation feature;
+    ailego::ReserveStringCapacity(*center.mutable_buffer(), feature, width);
+    pending.absorb(std::move(feature));
+    if (!cents.empty()) {
+      center.set_follows(cents[i].follows());
+      center.set_score(cents[i].score());
+      center.mutable_buffer()->assign(
+          static_cast<const char *>(cents[i].feature()), width);
     }
   }
   ailego::BudgetedVector<double> prior_scores;
+  ailego::MemoryReservation batch_prior;
   if (batch_) {
     prior_scores.reserve(k);
-    for (const auto &seed : candidate) prior_scores.push_back(seed.score());
+    batch_prior.add(sums);
+    batch_prior.add(width);
   }
-  for (size_t i = 1; i < workers; ++i) {
+  std::optional<ailego::Reservoir<size_t, ailego::BudgetedAllocator<size_t>>>
+      sampler;
+  if (cents.empty()) {
+    sampler.emplace(k);
+    for (size_t i = 0; i < count; ++i) sampler->fill(i);
+  }
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  auto fit_workers = [&](size_t max_workers) -> size_t {
+    if (max_workers <= 1 || !pool.capacity()) return max_workers;
+    const size_t room = pool.prefetch_available();
+    const size_t input = staged * width;
+    const size_t priors = batch_ ? k : 0;
+    const size_t scores_bytes = k * sizeof(double);
+    if (sums > SIZE_MAX - scores_bytes) return 1;
+    size_t extra_lane = sums + scores_bytes;
+    if (extra_lane > SIZE_MAX - stride) return 1;
+    extra_lane += stride;
+    if (has_holder) {
+      if (extra_lane > SIZE_MAX - width) return 1;
+      extra_lane += width;
+    }
+    if (extra_lane > SIZE_MAX - sizeof(Lane)) return 1;
+    extra_lane += sizeof(Lane);
+    const size_t page_unit =
+        std::max(width, ailego::MemoryLimitPool::page_buffer_size());
+
+    auto fits = [&](size_t w) -> bool {
+      const size_t shards = w * k;
+      if (priors > SIZE_MAX - shards) return false;
+      const size_t rows = priors + shards;
+      if (rows > (SIZE_MAX - input) / stride) return false;
+      const size_t total = input + rows * stride;
+      if (total > static_cast<size_t>(INT64_MAX)) return false;
+      const size_t overhead =
+          TemporaryBufferStorage::EstimatedOverheadBytes(total);
+      const bool resident = training_path_.empty() && total <= overhead;
+      size_t needed = resident ? total : overhead;
+      if (needed > SIZE_MAX - sizeof(Lane)) return false;
+      needed += sizeof(Lane);
+      if (w - 1 > (SIZE_MAX - needed) / extra_lane) return false;
+      needed += (w - 1) * extra_lane;
+      if (has_holder || !resident) {
+        if (w > (SIZE_MAX - needed) / page_unit) return false;
+        needed += w * page_unit;
+      }
+      return needed <= room;
+    };
+
+    size_t lo = 1, hi = max_workers;
+    while (lo < hi) {
+      const size_t mid = lo + (hi - lo + 1) / 2;
+      if (fits(mid))
+        lo = mid;
+      else
+        hi = mid - 1;
+    }
+    return lo;
+  };
+
+  auto init_pages = [&](size_t lane_count, PagedKmeansWorkspace *out) -> int {
+    PagedKmeansWorkspace trial;
+    int status = 0;
+    try {
+      status = trial.init(training_path_, staged, width, batch_ ? k : 0,
+                          lane_count * k, sums);
+    } catch (const std::bad_alloc &) {
+      status = IndexError_NoMemory;
+    }
+    if (status == 0) *out = std::move(trial);
+    return status;
+  };
+
+  size_t target_workers = fit_workers(workers);
+  PagedKmeansWorkspace pages;
+  int ret = 0;
+  while (true) {
+    ret = init_pages(target_workers, &pages);
+    if (ret == 0) break;
+    if (ret != IndexError_NoMemory || target_workers == 1) return ret;
+    target_workers /= 2;
+  }
+
+  ailego::BudgetedVector<Lane> lanes;
+  if (target_workers > 1) {
+    try {
+      lanes.reserve(target_workers);
+    } catch (const std::bad_alloc &) {
+      target_workers = 1;
+      pages = PagedKmeansWorkspace{};
+      ret = init_pages(1, &pages);
+      if (ret) return ret;
+    }
+  }
+  if (lanes.capacity() == 0) lanes.reserve(1);
+  lanes.emplace_back(std::move(first_lane));
+
+  for (size_t i = 1; i < target_workers; ++i) {
     // Ordinal readers can allocate their own row lazily. Leave room for
     // those rows and for concurrent page reads before adding another lane.
     if (pool.capacity()) {
@@ -664,20 +714,74 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
       const size_t scores = k * sizeof(double);
       if (room < scores || (room - scores) / 2 < sums) break;
       room -= scores + 2 * sums;
-      if (room < width ||
-          (room - width) / (i + 1) <
-              std::max(width, ailego::MemoryLimitPool::page_buffer_size()))
-        break;
+      if (has_holder || !pages.is_resident()) {
+        if (room < width ||
+            (room - width) / (i + 1) <
+                std::max(width, ailego::MemoryLimitPool::page_buffer_size()))
+          break;
+      }
     }
     try {
       Lane lane = make_lane(true);
-      ret = pages.create_feature_reader(&lane.reader);
-      if (ret == IndexError_NoMemory) break;
-      if (ret) return ret;
+      if (ordinal) {
+        ret = ordinal->create_ordinal_reader(&lane.reader);
+        if (ret == IndexError_NoMemory) break;
+        if (ret) return ret;
+        if (!lane.reader) return IndexError_Runtime;
+      }
       lanes.emplace_back(std::move(lane));
     } catch (const std::bad_alloc &) {
       break;
     }
+  }
+  if (lanes.size() < target_workers) {
+    // Release unused accumulator shards before staging any one-pass input.
+    pages = PagedKmeansWorkspace{};
+    ret = init_pages(lanes.size(), &pages);
+    if (ret == IndexError_NoMemory && lanes.size() > 1) {
+      lanes.resize(1);
+      ret = init_pages(1, &pages);
+    }
+    if (ret) return ret;
+  }
+
+  if (ordinal) {
+    ret = pages.bind_ordinal_input(std::move(holder), ordinal, count);
+    if (ret) return ret;
+  } else if (holder) {
+    ret = pages.stage(holder.get());
+    if (ret) return ret;
+    holder.reset();
+  }
+
+  auto read = [&](Lane &lane, size_t i, const void **row) -> int {
+    if (pages.feature_count())
+      return pages.read_feature(i, lane.reader.get(), &lane.row, row);
+    *row = features_->element(i);
+    return *row ? 0 : IndexError_ReadData;
+  };
+
+  for (size_t i = 0; i < k; ++i) {
+    auto &center = candidate[i];
+    if (cents.empty()) {
+      const void *row = nullptr;
+      ret = read(lanes.front(), sampler->pool()[i], &row);
+      if (ret) return ret;
+      center.mutable_buffer()->assign(static_cast<const char *>(row), width);
+    }
+    if (batch_) {
+      // Preserve the type-specific conversion of prior means and counts.
+      CentroidList prior_center;
+      prior_center.push_back(center);
+      auto seed = NewVectorMeanArray(meta_, prior_center);
+      ret = pages.write(i, seed->at(0), lanes.front().scratch);
+      if (ret) return ret;
+    }
+  }
+  sampler.reset();
+  batch_prior = {};
+  if (batch_) {
+    for (const auto &seed : candidate) prior_scores.push_back(seed.score());
   }
 
   auto assign = [&](size_t id) -> int {

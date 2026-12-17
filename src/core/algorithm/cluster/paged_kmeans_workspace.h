@@ -109,6 +109,10 @@ class PagedKmeansWorkspace {
     return ordinal_source_ != nullptr;
   }
 
+  bool is_resident() const {
+    return !storage_;
+  }
+
   int create_feature_reader(OrdinalAccessHolder::Reader::Pointer *out) const {
     if (!out) return IndexError_InvalidArgument;
     out->reset();

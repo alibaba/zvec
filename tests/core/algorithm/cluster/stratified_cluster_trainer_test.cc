@@ -698,6 +698,65 @@ TEST_F(StratifiedTrainerInputTest, CleanupResetsLevelParamsAcrossReinit) {
 }
 
 TEST_F(StratifiedTrainerInputTest,
+       StratifiedClusterPropagatesBudgetAndRespectsChildOverrides) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+
+  constexpr uint32_t kDim = 129U, kCount = 256U;
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  auto input = std::make_shared<CompactIndexFeatures>(meta);
+  std::vector<float> row(kDim, 0.0f);
+  for (uint32_t i = 0; i < kCount; ++i) {
+    row[0] = static_cast<float>(i);
+    input->emplace(row.data());
+  }
+  auto two_threads = std::make_shared<SingleQueueIndexThreads>(2, false);
+
+  auto run_under_room = [&](const Params &params, size_t room) {
+    auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
+    EXPECT_NE(nullptr, cluster);
+    EXPECT_EQ(0, cluster->init(meta, params));
+    EXPECT_EQ(0, cluster->mount(input));
+    ailego::MemoryReservation filler;
+    EXPECT_GT(pool.available(), room);
+    filler.add(pool.available() - room);
+    IndexCluster::CentroidList cents;
+    return cluster->cluster(two_threads, cents);
+  };
+
+  // 1. Parent CLUSTER_BUDGET_WORKSPACE=true propagates to both children when
+  //    neither specifies an explicit setting.
+  Params parent_budgeted;
+  parent_budgeted.set(CLUSTER_BUDGET_WORKSPACE, true);
+  parent_budgeted.set(STRATIFIED_CLUSTER_FIRST_COUNT, 1U);
+  parent_budgeted.set(STRATIFIED_CLUSTER_SECOND_COUNT, 3U);
+  EXPECT_EQ(IndexError_NoMemory, run_under_room(parent_budgeted, 64UL << 10));
+  EXPECT_EQ(baseline, pool.external_used());
+
+  // 2. Explicit child CLUSTER_BUDGET_WORKSPACE=false overrides the parent.
+  Params unbudgeted_child;
+  unbudgeted_child.set(CLUSTER_BUDGET_WORKSPACE, false);
+  unbudgeted_child.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
+  Params both_disabled = parent_budgeted;
+  both_disabled.set(STRATIFIED_CLUSTER_FIRST_PARAMS, unbudgeted_child);
+  both_disabled.set(STRATIFIED_CLUSTER_SECOND_PARAMS, unbudgeted_child);
+  EXPECT_EQ(0, run_under_room(both_disabled, 64UL << 10));
+  EXPECT_EQ(baseline, pool.external_used());
+
+  // 3. Disabling only the first child still propagates the parent budget to
+  //    the second child (which lacks an explicit setting).
+  Params second_inherits = parent_budgeted;
+  second_inherits.set(STRATIFIED_CLUSTER_FIRST_PARAMS, unbudgeted_child);
+  EXPECT_EQ(IndexError_NoMemory, run_under_room(second_inherits, 64UL << 10));
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+TEST_F(StratifiedTrainerInputTest,
        ReinitInvalidatesPreviousModelAcrossConfigs) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
