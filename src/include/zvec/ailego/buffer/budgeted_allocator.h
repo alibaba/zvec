@@ -19,6 +19,12 @@ class BudgetedAllocator {
     ProcessRssBudget::MaterializationStamp creation;
   };
 
+  static constexpr size_t allocation_size(size_t n) noexcept {
+    // Count T slots even when T itself is a pointer.
+    // NOLINTNEXTLINE(bugprone-sizeof-expression)
+    return sizeof(Header) + n * sizeof(T);
+  }
+
  public:
   using value_type = T;
   // sparsehash still uses the pre-allocator_traits interface.
@@ -75,9 +81,7 @@ class BudgetedAllocator {
                           MemoryLimitPool::PendingAllocation::Kind kind,
                           std::chrono::milliseconds wait = {}) {
     if (n > max_size()) throw std::bad_alloc();
-    // Count T slots even when T itself is a pointer.
-    // NOLINTNEXTLINE(bugprone-sizeof-expression)
-    const size_t bytes = sizeof(Header) + n * sizeof(T);
+    const size_t bytes = allocation_size(n);
     auto &pool = MemoryLimitPool::get_instance();
     const size_t charge = pool.capacity() ? bytes : 0;
     using Pending = MemoryLimitPool::PendingAllocation;
@@ -96,7 +100,7 @@ class BudgetedAllocator {
   // cache slots. Keep the materialization stamp next to the allocation.
   T *allocate_process(size_t n) {
     if (n > max_size()) throw std::bad_alloc();
-    const size_t bytes = sizeof(Header) + n * sizeof(T);
+    const size_t bytes = allocation_size(n);
     auto &pool = MemoryLimitPool::get_instance();
     if (!pool.try_reserve_process_backing(bytes)) throw std::bad_alloc();
     T *data;
@@ -117,13 +121,12 @@ class BudgetedAllocator {
     const auto stamp = header->creation;
     ::operator delete(header, std::align_val_t{alignof(Header)});
     MemoryLimitPool::get_instance().release_heap_process_backing(
-        sizeof(Header) + n * sizeof(T), stamp);
+        allocation_size(n), stamp);
   }
 
   T *allocate_unbudgeted(size_t n) {
     if (n > max_size()) throw std::bad_alloc();
-    // NOLINTNEXTLINE(bugprone-sizeof-expression)
-    const size_t bytes = sizeof(Header) + n * sizeof(T);
+    const size_t bytes = allocation_size(n);
     void *raw = ::operator new(bytes, std::align_val_t{alignof(Header)});
     auto *header = new (raw) Header{0, {}};
     return reinterpret_cast<T *>(header + 1);
