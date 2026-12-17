@@ -4248,6 +4248,375 @@ TEST_P(ParquetReadBudgetTest,
   ASSERT_TRUE(ro.value()->close().ok());
 }
 
+TEST_P(ParquetReadBudgetTest, AutoFlushAtBlockIdBoundaryPreservesWalRecovery) {
+  // Reproduces R10-F7: when max_buffer_size_=1 triggers ready_for_dump_block()
+  // -> flush_unsafe() inside append_wal(), the auto-flush consumes the
+  // reserved next writing block ID and rotates to UINT32_MAX. append_wal()
+  // must re-check headroom AFTER auto-flush and BEFORE creating/appending the
+  // new WAL record across scalar, Flat vector, quantized HNSW+FP16,
+  // insert/update/upsert, and buffered/mmap modes.
+  enum class SchemaKind { kScalarOnly, kFlatVector, kQuantizedHnsw };
+  enum class SecondOp { kInsert, kUpdate, kUpsertNew, kUpsertExisting };
+
+  auto make_schema = [](SchemaKind kind, const std::string &name) {
+    CollectionSchema schema(name);
+    schema.set_max_doc_count_per_segment(4096);
+    schema.add_field(
+        std::make_shared<FieldSchema>("value", DataType::INT32, false));
+    if (kind == SchemaKind::kFlatVector) {
+      schema.add_field(std::make_shared<FieldSchema>(
+          "vec", DataType::VECTOR_FP32, 4, false,
+          std::make_shared<FlatIndexParams>(MetricType::L2)));
+    } else if (kind == SchemaKind::kQuantizedHnsw) {
+      schema.add_field(std::make_shared<FieldSchema>(
+          "vec", DataType::VECTOR_FP32, 4, false,
+          std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100,
+                                            QuantizeType::FP16)));
+    }
+    return schema;
+  };
+
+  auto make_doc = [](SchemaKind kind, const std::string &pk, int32_t value) {
+    Doc doc;
+    doc.set_pk(pk);
+    doc.set<int32_t>("value", value);
+    if (kind != SchemaKind::kScalarOnly) {
+      doc.set<std::vector<float>>(
+          "vec", {static_cast<float>(value), 1.0f, 2.0f, 3.0f});
+    }
+    return doc;
+  };
+
+  auto verify_docs =
+      [](const Collection::Ptr &col, SchemaKind kind,
+         const std::vector<std::pair<std::string, int32_t>> &exp) {
+        std::vector<std::string> pks;
+        pks.reserve(exp.size());
+        for (const auto &[pk, _] : exp) pks.push_back(pk);
+        auto fetched = col->fetch(pks);
+        ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+        ASSERT_EQ(fetched->size(), exp.size());
+        for (const auto &[pk, val] : exp) {
+          auto it = fetched->find(pk);
+          ASSERT_NE(it, fetched->end());
+          ASSERT_NE(it->second, nullptr);
+          EXPECT_EQ(it->second->get<int32_t>("value"), val);
+          if (kind != SchemaKind::kScalarOnly) {
+            auto vec = it->second->get<std::vector<float>>("vec");
+            ASSERT_TRUE(vec.has_value());
+            ASSERT_EQ(vec->size(), 4u);
+            EXPECT_FLOAT_EQ((*vec)[0], static_cast<float>(val));
+          }
+        }
+      };
+
+  struct Case {
+    const char *name;
+    SchemaKind kind;
+    bool enable_mmap;
+    uint32_t marker_id;
+    SecondOp op;
+  };
+  constexpr uint32_t kMaxId = std::numeric_limits<uint32_t>::max();
+  const std::vector<Case> cases = {
+      {"scalar_buf_insert", SchemaKind::kScalarOnly, false, kMaxId - 1,
+       SecondOp::kInsert},
+      {"scalar_buf_update", SchemaKind::kScalarOnly, false, kMaxId - 1,
+       SecondOp::kUpdate},
+      {"scalar_buf_upsert_new", SchemaKind::kScalarOnly, false, kMaxId - 1,
+       SecondOp::kUpsertNew},
+      {"scalar_buf_upsert_existing", SchemaKind::kScalarOnly, false, kMaxId - 1,
+       SecondOp::kUpsertExisting},
+      {"scalar_mmap_insert", SchemaKind::kScalarOnly, true, kMaxId - 1,
+       SecondOp::kInsert},
+      {"flat_buf_insert", SchemaKind::kFlatVector, false, kMaxId - 2,
+       SecondOp::kInsert},
+      {"flat_buf_update", SchemaKind::kFlatVector, false, kMaxId - 2,
+       SecondOp::kUpdate},
+      {"flat_buf_upsert_new", SchemaKind::kFlatVector, false, kMaxId - 2,
+       SecondOp::kUpsertNew},
+      {"flat_mmap_insert", SchemaKind::kFlatVector, true, kMaxId - 2,
+       SecondOp::kInsert},
+      {"quant_buf_insert", SchemaKind::kQuantizedHnsw, false, kMaxId - 3,
+       SecondOp::kInsert},
+      {"quant_buf_update", SchemaKind::kQuantizedHnsw, false, kMaxId - 3,
+       SecondOp::kUpdate},
+      {"quant_buf_upsert_existing", SchemaKind::kQuantizedHnsw, false,
+       kMaxId - 3, SecondOp::kUpsertExisting},
+  };
+
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const std::string dir = path_ + "_autoflush_" + tc.name;
+    FileHelper::RemoveDirectory(dir);
+    AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+    {
+      auto created = Collection::CreateAndOpen(
+          dir, make_schema(tc.kind, tc.name),
+          CollectionOptions{false, tc.enable_mmap});
+      ASSERT_TRUE(created.has_value()) << created.error().message();
+      std::vector<Doc> seed{make_doc(tc.kind, "pk_0", 10)};
+      auto ins = created.value()->insert(seed);
+      ASSERT_TRUE(ins.has_value()) << ins.error().message();
+      ASSERT_TRUE((*ins)[0].ok()) << (*ins)[0].message();
+      ASSERT_TRUE(created.value()->flush().ok());
+      ASSERT_TRUE(created.value()->close().ok());
+    }
+
+    const std::string marker =
+        dir + "/0/scalar.index." + std::to_string(tc.marker_id) + ".rocksdb";
+    ASSERT_TRUE(FileHelper::CreateDirectory(marker));
+
+    {
+      auto opened = Collection::Open(
+          dir, CollectionOptions{false, tc.enable_mmap, /*max_buffer_size=*/1});
+      ASSERT_TRUE(opened.has_value()) << opened.error().message();
+      auto col = opened.value();
+
+      // First write fills the 1-byte buffer and reserves UINT32_MAX as the
+      // next writing block ID.
+      std::vector<Doc> first{make_doc(tc.kind, "pk_1", 20)};
+      auto res1 = col->insert(first);
+      ASSERT_TRUE(res1.has_value()) << res1.error().message();
+      ASSERT_EQ(res1->size(), 1u);
+      ASSERT_TRUE((*res1)[0].ok()) << (*res1)[0].message();
+
+      // Second write triggers ready_for_dump_block() -> flush_unsafe() inside
+      // append_wal(), rotating the writing block to UINT32_MAX, and must be
+      // rejected cleanly BEFORE creating 4294967295.wal.
+      Result<WriteResults> res2;
+      if (tc.op == SecondOp::kInsert) {
+        std::vector<Doc> second{make_doc(tc.kind, "pk_2", 30)};
+        res2 = col->insert(second);
+      } else if (tc.op == SecondOp::kUpdate) {
+        std::vector<Doc> second{make_doc(tc.kind, "pk_0", 99)};
+        res2 = col->update(second);
+      } else if (tc.op == SecondOp::kUpsertNew) {
+        std::vector<Doc> second{make_doc(tc.kind, "pk_2", 30)};
+        res2 = col->upsert(second);
+      } else {
+        std::vector<Doc> second{make_doc(tc.kind, "pk_0", 88)};
+        res2 = col->upsert(second);
+      }
+      ASSERT_TRUE(res2.has_value()) << res2.error().message();
+      ASSERT_EQ(res2->size(), 1u);
+      EXPECT_EQ((*res2)[0].code(), StatusCode::INTERNAL_ERROR)
+          << (*res2)[0].message();
+
+      // No unreplayable WAL may exist for the exhausted writing block.
+      const std::string max_wal =
+          dir + "/0/" + std::to_string(kMaxId) + ".wal";
+      EXPECT_FALSE(FileHelper::FileExists(max_wal));
+
+      ASSERT_TRUE(col->flush().ok());
+      ASSERT_TRUE(col->close().ok());
+    }
+
+    const std::vector<std::pair<std::string, int32_t>> expected = {
+        {"pk_0", 10}, {"pk_1", 20}};
+    for (int i = 0; i < 2; ++i) {
+      auto rw = Collection::Open(dir, CollectionOptions{false, tc.enable_mmap});
+      ASSERT_TRUE(rw.has_value()) << "rw reopen " << i << ": "
+                                  << rw.error().message();
+      ASSERT_NO_FATAL_FAILURE(verify_docs(rw.value(), tc.kind, expected));
+      ASSERT_TRUE(rw.value()->close().ok());
+    }
+    auto ro = Collection::Open(dir, CollectionOptions{true, tc.enable_mmap});
+    ASSERT_TRUE(ro.has_value()) << "ro reopen: " << ro.error().message();
+    ASSERT_NO_FATAL_FAILURE(verify_docs(ro.value(), tc.kind, expected));
+    ASSERT_TRUE(ro.value()->close().ok());
+  }
+}
+
+TEST_P(ParquetReadBudgetTest,
+       RepeatCrashRecoveryPreservesHistoricalVectorOrphans) {
+  // Reproduces R10-F8: WAL recovery near UINT32_MAX must only reclaim
+  // unpublished vector artifacts matching the current schema above both the
+  // current writing block and the headroom boundary (UINT32_MAX - needed).
+  // Historical low-ID orphans (< writing_block.id()), non-blocking orphans
+  // (<= UINT32_MAX - needed), unrelated-column .proxima files, and read-only
+  // opens must never remove unrelated artifacts.
+  constexpr uint32_t kMaxId = std::numeric_limits<uint32_t>::max();
+  const std::string dir = path_ + "_repeat_crash_f8";
+  FileHelper::RemoveDirectory(dir);
+  AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+
+  auto make_schema = []() {
+    CollectionSchema schema("repeat_crash_f8");
+    schema.set_max_doc_count_per_segment(4096);
+    schema.add_field(
+        std::make_shared<FieldSchema>("value", DataType::INT32, false));
+    schema.add_field(std::make_shared<FieldSchema>(
+        "vec", DataType::VECTOR_FP32, 4, false,
+        std::make_shared<FlatIndexParams>(MetricType::L2)));
+    return schema;
+  };
+  auto make_doc = [](const std::string &pk, int32_t value) {
+    Doc doc;
+    doc.set_pk(pk);
+    doc.set<int32_t>("value", value);
+    doc.set<std::vector<float>>(
+        "vec", {static_cast<float>(value), 1.0f, 2.0f, 3.0f});
+    return doc;
+  };
+
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        FileHelper::RemoveDirectory(dir);
+        auto created = Collection::CreateAndOpen(
+            dir, make_schema(), CollectionOptions{false, false});
+        if (!created.has_value()) std::_Exit(11);
+        std::vector<Doc> d0{make_doc("pk_0", 10)};
+        auto ins0 = created.value()->insert(d0);
+        if (!ins0.has_value() || !(*ins0)[0].ok()) std::_Exit(12);
+        if (!created.value()->flush().ok()) std::_Exit(13);
+        if (!created.value()->close().ok()) std::_Exit(14);
+
+        // Simulate an earlier interrupted write's unpublished vector artifact
+        // (ID 3, earlier than the later writing block) using a real .proxima.
+        std::error_code copy_ec;
+        std::filesystem::copy_file(dir + "/0/vec.index.1.proxima",
+                                   dir + "/0/vec.index.3.proxima", copy_ec);
+        if (copy_ec) std::_Exit(15);
+
+        // Commit a second batch so writing block advances past ID 3.
+        auto r1 = Collection::Open(dir, CollectionOptions{false, false});
+        if (!r1.has_value()) std::_Exit(16);
+        std::vector<Doc> d1{make_doc("pk_1", 20)};
+        auto ins1 = r1.value()->insert(d1);
+        if (!ins1.has_value() || !(*ins1)[0].ok()) std::_Exit(17);
+        if (!r1.value()->flush().ok()) std::_Exit(18);
+        if (!r1.value()->close().ok()) std::_Exit(19);
+
+        // Also place a non-blocking mid-range orphan (ID 200 > writing block 5,
+        // but <= UINT32_MAX - 2) and the boundary marker at UINT32_MAX - 2.
+        std::filesystem::copy_file(dir + "/0/vec.index.1.proxima",
+                                   dir + "/0/vec.index.200.proxima", copy_ec);
+        if (copy_ec) std::_Exit(20);
+        const std::string marker = dir + "/0/scalar.index." +
+                                   std::to_string(kMaxId - 2) + ".rocksdb";
+        if (!FileHelper::CreateDirectory(marker)) std::_Exit(21);
+
+        // Second crash at the exact UINT32_MAX - 2 boundary leaves WAL +
+        // vec.index.(UINT32_MAX - 1).proxima on disk.
+        auto r2 = Collection::Open(dir, CollectionOptions{false, false});
+        if (!r2.has_value()) std::_Exit(22);
+        std::vector<Doc> d2{make_doc("pk_2", 30)};
+        auto ins2 = r2.value()->insert(d2);
+        if (!ins2.has_value() || !(*ins2)[0].ok()) std::_Exit(23);
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  const std::string low_orphan = dir + "/0/vec.index.3.proxima";
+  const std::string mid_orphan = dir + "/0/vec.index.200.proxima";
+  const std::string high_residue =
+      dir + "/0/vec.index." + std::to_string(kMaxId - 1) + ".proxima";
+  ASSERT_TRUE(FileHelper::FileExists(low_orphan));
+  ASSERT_TRUE(FileHelper::FileExists(mid_orphan));
+  ASSERT_TRUE(FileHelper::FileExists(high_residue));
+
+  // Read-only open must fail with FAILED_PRECONDITION and perform no cleanup.
+  auto ro_before = Collection::Open(dir, CollectionOptions{true, false});
+  ASSERT_FALSE(ro_before.has_value());
+  EXPECT_EQ(ro_before.error().code(), StatusCode::FAILED_PRECONDITION)
+      << ro_before.error().message();
+  EXPECT_TRUE(FileHelper::FileExists(low_orphan));
+  EXPECT_TRUE(FileHelper::FileExists(mid_orphan));
+  EXPECT_TRUE(FileHelper::FileExists(high_residue));
+
+  // Writable open must recover WAL cleanly while preserving both unrelated
+  // historical orphans (ID 3 and ID 200).
+  auto verify_all_three = [](const Collection::Ptr &col) {
+    auto fetched = col->fetch({"pk_0", "pk_1", "pk_2"});
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    ASSERT_EQ(fetched->size(), 3u);
+    for (const auto &[pk, val] : std::vector<std::pair<std::string, int32_t>>{
+             {"pk_0", 10}, {"pk_1", 20}, {"pk_2", 30}}) {
+      auto it = fetched->find(pk);
+      ASSERT_NE(it, fetched->end());
+      ASSERT_NE(it->second, nullptr);
+      EXPECT_EQ(it->second->get<int32_t>("value"), val);
+      auto vec = it->second->get<std::vector<float>>("vec");
+      ASSERT_TRUE(vec.has_value());
+      ASSERT_EQ(vec->size(), 4u);
+      EXPECT_FLOAT_EQ((*vec)[0], static_cast<float>(val));
+    }
+  };
+
+  {
+    auto recovered = Collection::Open(dir, CollectionOptions{false, false});
+    ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+    EXPECT_TRUE(FileHelper::FileExists(low_orphan));
+    EXPECT_TRUE(FileHelper::FileExists(mid_orphan));
+    ASSERT_NO_FATAL_FAILURE(verify_all_three(recovered.value()));
+    ASSERT_TRUE(recovered.value()->flush().ok());
+    ASSERT_TRUE(recovered.value()->close().ok());
+  }
+
+  EXPECT_TRUE(FileHelper::FileExists(low_orphan));
+  EXPECT_TRUE(FileHelper::FileExists(mid_orphan));
+  for (int i = 0; i < 2; ++i) {
+    auto rw = Collection::Open(dir, CollectionOptions{false, false});
+    ASSERT_TRUE(rw.has_value()) << rw.error().message();
+    ASSERT_NO_FATAL_FAILURE(verify_all_three(rw.value()));
+    ASSERT_TRUE(rw.value()->close().ok());
+  }
+  auto ro = Collection::Open(dir, CollectionOptions{true, false});
+  ASSERT_TRUE(ro.has_value()) << ro.error().message();
+  ASSERT_NO_FATAL_FAILURE(verify_all_three(ro.value()));
+  ASSERT_TRUE(ro.value()->close().ok());
+  EXPECT_TRUE(FileHelper::FileExists(low_orphan));
+  EXPECT_TRUE(FileHelper::FileExists(mid_orphan));
+
+  // Verify unrelated-column .proxima at UINT32_MAX - 1 is never deleted and
+  // suppresses deletion of even a matching vec.index.(UINT32_MAX - 1).proxima
+  // because deleting the matching file alone cannot unblock recovery.
+  const std::string blocked_dir = path_ + "_repeat_crash_f8_blocked";
+  FileHelper::RemoveDirectory(blocked_dir);
+  AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(blocked_dir); });
+  {
+    auto created = Collection::CreateAndOpen(
+        blocked_dir, make_schema(), CollectionOptions{false, false});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    std::vector<Doc> d0{make_doc("pk_0", 10)};
+    auto ins0 = created.value()->insert(d0);
+    ASSERT_TRUE(ins0.has_value() && (*ins0)[0].ok());
+    ASSERT_TRUE(created.value()->flush().ok());
+    ASSERT_TRUE(created.value()->close().ok());
+  }
+  const std::string matching_high =
+      blocked_dir + "/0/vec.index." + std::to_string(kMaxId - 1) + ".proxima";
+  const std::string unrelated_high =
+      blocked_dir + "/0/other.index." + std::to_string(kMaxId - 1) + ".proxima";
+  std::error_code copy_ec;
+  std::filesystem::copy_file(blocked_dir + "/0/vec.index.1.proxima",
+                             matching_high, copy_ec);
+  ASSERT_FALSE(copy_ec);
+  std::filesystem::copy_file(blocked_dir + "/0/vec.index.1.proxima",
+                             unrelated_high, copy_ec);
+  ASSERT_FALSE(copy_ec);
+  {
+    const std::string wal_path = FileHelper::MakeWalPath(blocked_dir, 0, 2);
+    WalFilePtr wal;
+    ASSERT_EQ(WalFile::CreateAndOpen(wal_path, WalOptions{0, true}, &wal), 0);
+    Doc pending = make_doc("pk_1", 20);
+    pending.set_doc_id(1);
+    pending.set_operator(Operator::INSERT);
+    auto serialized = pending.serialize();
+    ASSERT_EQ(wal->append(std::string(serialized.begin(), serialized.end())), 0);
+    ASSERT_EQ(wal->close(), 0);
+  }
+  auto blocked_open =
+      Collection::Open(blocked_dir, CollectionOptions{false, false});
+  ASSERT_FALSE(blocked_open.has_value());
+  EXPECT_EQ(blocked_open.error().code(), StatusCode::INTERNAL_ERROR)
+      << blocked_open.error().message();
+  EXPECT_TRUE(FileHelper::FileExists(matching_high));
+  EXPECT_TRUE(FileHelper::FileExists(unrelated_high));
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 

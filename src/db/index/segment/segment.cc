@@ -1138,11 +1138,6 @@ Status SegmentImpl::insert(Doc &doc) {
                                  "' already exists");
   }
 
-  // Verify writing lifecycle block ID headroom before appending to WAL so
-  // block ID exhaustion cannot leave an unreplayable WAL record on disk.
-  s = ensure_writing_block_id_headroom();
-  CHECK_RETURN_STATUS(s);
-
   doc.set_operator(Operator::INSERT);
 
   // append WAL
@@ -1162,14 +1157,11 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
     }
   }
 
-  auto s = ensure_writing_block_id_headroom();
-  CHECK_RETURN_STATUS(s);
-
   doc.set_doc_id(previous_id);
   doc.set_operator(Operator::UPDATE);
 
   // append WAL
-  s = append_wal(doc);
+  auto s = append_wal(doc);
   CHECK_RETURN_STATUS(s);
 
   return internal_update(doc);
@@ -1180,9 +1172,6 @@ Status SegmentImpl::upsert(Doc &doc) {
 
   uint64_t previous_id;
   auto s = id_map_->get(doc.pk_ref(), &previous_id);
-  CHECK_RETURN_STATUS(s);
-
-  s = ensure_writing_block_id_headroom();
   CHECK_RETURN_STATUS(s);
 
   // The ID map may already contain the new ID when this WAL is replayed.
@@ -6407,6 +6396,13 @@ Status SegmentImpl::append_wal(const Doc &doc) {
     auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);
   }
+  // Check writing lifecycle block ID headroom after any auto-flush rotation
+  // and before creating/appending the WAL record so block ID exhaustion cannot
+  // leave an unreplayable WAL on disk.
+  if (doc.get_operator() != Operator::DELETE) {
+    auto s = ensure_writing_block_id_headroom();
+    CHECK_RETURN_STATUS(s);
+  }
 
   std::vector<uint8_t> buf;
   try {
@@ -6633,13 +6629,67 @@ Status SegmentImpl::scan_max_block_id_from_meta_and_disk(
 }
 
 Status SegmentImpl::reclaim_unpublished_vector_artifacts_for_recovery() {
-  std::unordered_set<BlockID> committed_vector_ids;
+  const auto writing_block = segment_meta_->writing_forward_block();
+  if (!writing_block.has_value()) {
+    return Status::OK();
+  }
+  const size_t needed = needed_writing_lifecycle_block_ids();
+  if (needed == 0 || has_block_id_headroom(needed)) {
+    return Status::OK();
+  }
+
+  // Only unpublished vector artifacts above both the current writing block and
+  // the headroom boundary (UINT32_MAX - needed) can block this WAL replay;
+  // older low-ID orphans are left untouched for dedicated GC.
+  const uint64_t max_id = std::numeric_limits<BlockID>::max();
+  const uint64_t target_max_id = max_id >= needed ? max_id - needed : 0;
+  const uint64_t min_reclaim_id =
+      std::max<uint64_t>(writing_block->id(), target_max_id);
+
+  std::unordered_set<BlockID> committed_ids;
+  uint64_t max_non_reclaimed_id = writing_block->id();
+  committed_ids.insert(writing_block->id());
   for (const auto &block : segment_meta_->persisted_blocks()) {
-    if (block.type() == BlockType::VECTOR_INDEX ||
-        block.type() == BlockType::VECTOR_INDEX_QUANTIZE) {
-      committed_vector_ids.insert(block.id());
+    committed_ids.insert(block.id());
+    max_non_reclaimed_id = std::max<uint64_t>(max_non_reclaimed_id, block.id());
+  }
+
+  // Match only vector artifact prefixes that init_memory_components() creates
+  // for the current schema.
+  std::vector<std::string> allowed_vector_prefixes;
+  for (const auto &field : collection_schema_->vector_fields()) {
+    auto index_params =
+        std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
+    allowed_vector_prefixes.push_back(field->name() + ".index.");
+    if (index_params->quantize_type() != QuantizeType::UNDEFINED &&
+        index_params->quantize_type() != QuantizeType::UNIFORM_UINT7 &&
+        index_params->quantize_type() != QuantizeType::UNIFORM_UINT8 &&
+        index_params->quantize_type() != QuantizeType::UNIFORM_UINT4 &&
+        index_params->quantize_type() != QuantizeType::PQ) {
+      allowed_vector_prefixes.push_back(field->name() + ".qindex.");
     }
   }
+  if (allowed_vector_prefixes.empty()) {
+    return Status::OK();
+  }
+
+  auto matches_writing_vector_artifact = [&](const std::string &filename,
+                                             BlockID disk_id) {
+    if (filename.size() <= 8 ||
+        filename.compare(filename.size() - 8, 8, ".proxima") != 0) {
+      return false;
+    }
+    const std::string_view stem(filename.data(), filename.size() - 8);
+    const std::string id_str = std::to_string(disk_id);
+    for (const auto &prefix : allowed_vector_prefixes) {
+      if (stem.size() == prefix.size() + id_str.size() &&
+          stem.compare(0, prefix.size(), prefix) == 0 &&
+          stem.compare(prefix.size(), id_str.size(), id_str) == 0) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const std::string seg_dir = FileHelper::MakeSegmentPath(path_, id());
   if (FileHelper::DirectoryExists(seg_dir)) {
@@ -6655,25 +6705,33 @@ Status SegmentImpl::reclaim_unpublished_vector_artifacts_for_recovery() {
     for (; it != end; it.increment(ec)) {
       const std::string filename =
           ailego::FileHelper::PathToUtf8(it->path().filename());
-      if (filename.size() <= 8 ||
-          filename.compare(filename.size() - 8, 8, ".proxima") != 0) {
-        continue;
-      }
       BlockID disk_id = 0;
       if (!segment_detail::ParseZvecBlockId(filename, &disk_id)) {
         continue;
       }
-      if (committed_vector_ids.count(disk_id) > 0) {
-        continue;
+      bool reclaimable = false;
+      if (static_cast<uint64_t>(disk_id) > min_reclaim_id &&
+          committed_ids.count(disk_id) == 0 &&
+          matches_writing_vector_artifact(filename, disk_id)) {
+        std::error_code type_ec;
+        if (it->is_regular_file(type_ec) && !type_ec) {
+          reclaimable = true;
+        }
       }
-      std::error_code type_ec;
-      if (it->is_regular_file(type_ec) && !type_ec) {
+      if (reclaimable) {
         stale_files.push_back(it->path());
+      } else {
+        max_non_reclaimed_id = std::max<uint64_t>(max_non_reclaimed_id, disk_id);
       }
     }
     if (ec) {
       return Status::InternalError("Failed to iterate segment directory: ",
                                    ec.message());
+    }
+    // Skip deletion entirely if non-reclaimable artifacts would still prevent
+    // allocating the required writing lifecycle block IDs.
+    if (stale_files.empty() || max_non_reclaimed_id > target_max_id) {
+      return Status::OK();
     }
     for (const auto &stale_path : stale_files) {
       std::error_code remove_ec;
