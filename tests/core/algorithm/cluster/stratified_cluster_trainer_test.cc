@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "algorithm/cluster/stratified_cluster_trainer.h"
 #include <cstring>
 #include <limits>
 #include <ailego/pattern/scope_guard.h>
@@ -80,7 +81,8 @@ class RecordingHolderCluster : public IndexCluster, public HolderCluster {
     return IndexError_NotImplemented;
   }
   int cluster_holder(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-                     CentroidList &cents) override {
+                     CentroidList &cents,
+                     ailego::MemoryReservation &) override {
     ++calls.holder_calls;
     if (calls.holder_result != 0) {
       return calls.holder_result;
@@ -158,14 +160,15 @@ class StratifiedTrainerInputTest : public ::testing::Test {
   void SetUp() override {
     calls = {};
   }
-  IndexTrainer::Pointer make_trainer(uint32_t sample_count,
-                                     float ratio = 0.0f) {
+  IndexTrainer::Pointer make_trainer(uint32_t sample_count, float ratio = 0.0f,
+                                     const Params &level = {}) {
     auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
     Params params;
     params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "1");
     params.set(STRATIFIED_TRAINER_CLASS_NAME, "RecordingHolderCluster");
     params.set(STRATIFIED_TRAINER_SAMPLE_COUNT, sample_count);
     params.set(STRATIFIED_TRAINER_SAMPLE_RATIO, ratio);
+    params.set(STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "1", level);
     EXPECT_NE(nullptr, trainer);
     if (trainer) {
       EXPECT_EQ(0, trainer->init(IndexMeta(IndexMeta::DT_FP32, 1), params));
@@ -424,6 +427,105 @@ TEST_F(StratifiedTrainerInputTest, SamplingKeepsTheReservoirSequence) {
   }
 }
 
+TEST_F(StratifiedTrainerInputTest,
+       BudgetedReservoirPreservesOrderAndReadsSourceOnce) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+  auto reference = make_trainer(4);
+  ASSERT_EQ(0,
+            reference->train(threads, std::make_shared<TrainerTestHolder>()));
+  const auto expected = calls.values;
+  for (bool spill : {false, true}) {
+    for (bool fallback : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "spill=" << spill << " fallback=" << fallback);
+      Params level;
+      level.set(CLUSTER_BUDGET_WORKSPACE, true);
+      if (spill)
+        level.set(CLUSTER_TRAINING_STORAGE_PATH, "./trainer-reservoir");
+      auto trainer = make_trainer(4, 0, level);
+      auto input = std::make_shared<TrainerTestHolder>();
+      if (spill) input->reported_count = SIZE_MAX;
+      calls = {};
+      calls.holder_result = fallback ? IndexError_NotImplemented : 0;
+      input->failed_row = 15;
+      EXPECT_EQ(IndexError_ReadData, trainer->train(threads, input));
+      EXPECT_EQ(0u, calls.holder_calls);
+      EXPECT_EQ(0u, trainer->stats().trained_count());
+      EXPECT_EQ(baseline, pool.external_used());
+      input->failed_row = SIZE_MAX;
+      ASSERT_EQ(0, trainer->train(threads, input));
+      EXPECT_EQ(2u, input->iterator_calls);
+      EXPECT_EQ(1u, calls.holder_calls);
+      EXPECT_EQ(fallback ? 1u : 0u, calls.mount_calls);
+      EXPECT_EQ(expected, calls.values);
+      EXPECT_EQ(expected.size(), trainer->stats().trained_count());
+      EXPECT_EQ(baseline, pool.external_used());
+    }
+  }
+}
+
+TEST_F(StratifiedTrainerInputTest,
+       BudgetedTreeSurvivesFailedRetrainUntilCleanup) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  for (const char *algorithm :
+       {"OptKmeansCluster", "KmeansCluster", "BatchKmeansCluster"}) {
+    for (bool nested : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << algorithm << " nested=" << nested);
+      Params params, level;
+      level.set(CLUSTER_BUDGET_WORKSPACE, true);
+      level.set(KMEANS_CLUSTER_MAX_ITERATIONS, 2u);
+      level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2u);
+      params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, nested ? "2*2" : "2");
+      params.set(STRATIFIED_TRAINER_CLASS_NAME, algorithm);
+      params.set(STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "1", level);
+      if (nested)
+        params.set(STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "2", level);
+      auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+      ASSERT_EQ(0, trainer->init(meta, params));
+      auto input = std::make_shared<TrainerTestHolder>();
+      ASSERT_EQ(0, trainer->train(threads, input));
+      auto *tree = dynamic_cast<StratifiedClusterTrainer *>(trainer.get());
+      ASSERT_NE(nullptr, tree);
+      ASSERT_FALSE(tree->centroids().empty());
+      const auto *published = tree->centroids().data();
+      const auto live = pool.external_used();
+      EXPECT_GT(live, baseline);
+      for (const auto &c : tree->centroids()) {
+        EXPECT_TRUE(c.similars().empty());
+        if (nested && c.follows()) EXPECT_FALSE(c.subitems().empty());
+      }
+      {
+        ailego::MemoryReservation filler;
+        filler.add(pool.available() - 8);
+        ASSERT_EQ(IndexError_NoMemory, trainer->train(threads, input));
+      }
+      EXPECT_EQ(published, tree->centroids().data());
+      EXPECT_EQ(live, pool.external_used());
+      input->failed_row = 15;
+      EXPECT_EQ(IndexError_ReadData, trainer->train(threads, input));
+      EXPECT_EQ(16u, trainer->stats().trained_count());
+      EXPECT_EQ(published, tree->centroids().data());
+      EXPECT_EQ(live, pool.external_used());
+      input->failed_row = SIZE_MAX;
+      ASSERT_EQ(0, trainer->train(threads, input));
+      ASSERT_EQ(0, trainer->cleanup());
+      EXPECT_EQ(baseline, pool.external_used());
+    }
+  }
+}
+
 TEST_F(StratifiedTrainerInputTest, MaterializationPropagatesReadErrors) {
   for (uint32_t sample_count : {0u, 4u}) {
     for (size_t failed_row : {0u, 15u}) {
@@ -649,7 +751,9 @@ TEST_F(StratifiedTrainerInputTest,
   auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
   ASSERT_NE(nullptr, trainer);
   ASSERT_EQ(0, trainer->init(ip_meta, budgeted_params));
+  const auto baseline = pool.external_used();
   ASSERT_EQ(0, trainer->train(threads, ip_holder));
+  EXPECT_GT(pool.external_used(), baseline);
   float cx = 0.0f, cy = 0.0f;
   ASSERT_EQ(0, read_centroid(*trainer, &cx, &cy));
   EXPECT_NEAR(0.6f, cx, 1e-4f);
@@ -673,6 +777,9 @@ TEST_F(StratifiedTrainerInputTest,
   ASSERT_EQ(0, trainer->dump(dumper));
   ASSERT_EQ(0, dumper->close());
 
+  ASSERT_EQ(0, trainer->init(l2_meta, budgeted_params));
+  EXPECT_EQ(baseline, pool.external_used());
+
   // Loading an old model, re-initializing with a new config, and hitting OOM
   // must invalidate old centroids and stats rather than publishing stale data.
   auto loaded = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
@@ -693,11 +800,15 @@ TEST_F(StratifiedTrainerInputTest,
   EXPECT_EQ(0u, loaded->stats().trained_count());
   EXPECT_NE(0, read_centroid(*loaded, &cx, &cy));
 
+  const auto before_train = pool.external_used();
   ASSERT_EQ(0, loaded->train(threads, l2_holder));
   EXPECT_EQ(256u, loaded->stats().trained_count());
   ASSERT_EQ(0, read_centroid(*loaded, &cx, &cy));
   EXPECT_NEAR(100.0f, cx, 1e-3f);
   EXPECT_NEAR(200.0f, cy, 1e-3f);
+
+  ASSERT_EQ(0, loaded->load(storage));
+  EXPECT_EQ(before_train, pool.external_used());
 }
 
 }  // namespace

@@ -70,7 +70,8 @@ class KmeansCluster : public WorkspaceCluster, public HolderCluster {
                              ailego::MemoryReservation &memory) override;
 
   int cluster_holder(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-                     CentroidList &cents) override;
+                     CentroidList &cents,
+                     ailego::MemoryReservation &memory) override;
 
   //! Classify
   int classify(IndexThreads::Pointer threads,
@@ -137,7 +138,7 @@ class KmeansCluster : public WorkspaceCluster, public HolderCluster {
   int update_features(IndexThreads *threads, IndexCluster::CentroidList &cents);
 
   //! Update Labels
-  void update_labels(IndexThreads *threads, std::vector<uint32_t> *labels);
+  int update_labels(IndexThreads *threads, std::vector<uint32_t> *labels);
 
   //! Split Clusters in Thread
   void split_clusters_thread(size_t index_begin, size_t index_end,
@@ -495,13 +496,13 @@ int KmeansCluster::check_dimension(size_t dimension) const {
 
 int KmeansCluster::cluster_holder(IndexThreads::Pointer threads,
                                   IndexHolder::Pointer holder,
-                                  CentroidList &cents) {
+                                  CentroidList &cents,
+                                  ailego::MemoryReservation &memory) {
   if (!holder || !holder->count()) return IndexError_InvalidArgument;
   if (!budgeted() || holder->count() == SIZE_MAX)
     return IndexError_NotImplemented;
   if (!holder->is_matched(meta_) || check_dimension(holder->dimension()) != 0)
     return IndexError_Mismatch;
-  ailego::MemoryReservation memory;
   return train_budgeted(std::move(threads), std::move(holder), cents, memory);
 }
 
@@ -911,8 +912,7 @@ int KmeansCluster::label(IndexThreads::Pointer threads,
     return result;
   }
 
-  this->update_labels(threads.get(), out);
-  return 0;
+  return this->update_labels(threads.get(), out);
 }
 
 bool KmeansCluster::is_valid() const {
@@ -1097,13 +1097,13 @@ int KmeansCluster::update_features(IndexThreads *threads,
   return LloydIndexStatus(tasks.wait());
 }
 
-void KmeansCluster::update_labels(IndexThreads *threads,
-                                  std::vector<uint32_t> *labels) {
+int KmeansCluster::update_labels(IndexThreads *threads,
+                                 std::vector<uint32_t> *labels) {
   size_t features_count = features_->count();
   size_t shard_count = std::max<size_t>(
       static_cast<size_t>(std::ceil(threads->count() * shard_factor_)), 1u);
   size_t fregment_count = (features_count + shard_count - 1) / shard_count;
-  auto task_group = threads->make_group();
+  ailego::LloydTasks tasks(*threads);
 
   // Prepare buffer
   labels->resize(features_count);
@@ -1116,13 +1116,13 @@ void KmeansCluster::update_labels(IndexThreads *threads,
     }
 
     // Process in work thread
-    task_group->submit(ailego::Closure::New(
-        this, &KmeansCluster::update_labels_thread, index, next_index, labels));
+    tasks.submit(&KmeansCluster::update_labels_thread, this, index, next_index,
+                 labels);
 
     // Next index
     index = next_index;
   }
-  task_group->wait_finish();
+  return LloydIndexStatus(tasks.wait());
 }
 
 void KmeansCluster::split_clusters_thread(size_t index_begin, size_t index_end,

@@ -11,6 +11,20 @@
 
 namespace zvec::core {
 
+inline bool UsesClusterBudget(const ailego::Params &params) {
+  if (params.get_as_bool(CLUSTER_BUDGET_WORKSPACE) ||
+      !params.get_as_string(CLUSTER_TRAINING_STORAGE_PATH).empty())
+    return true;
+  for (const auto *key :
+       {&STRATIFIED_CLUSTER_FIRST_PARAMS, &STRATIFIED_CLUSTER_SECOND_PARAMS}) {
+    const auto *value = params.hypercube().get(*key);
+    if (value && value->compatible<ailego::Params>() &&
+        UsesClusterBudget(value->cast<ailego::Params>()))
+      return true;
+  }
+  return false;
+}
+
 // Strip build-local workspace parameters from a single cluster parameter block
 // and any nested StratifiedCluster stages while keeping ordinary options.
 inline void StripClusterWorkspace(ailego::Params &parent,

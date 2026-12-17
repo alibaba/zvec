@@ -149,10 +149,12 @@ class PagedKmeansWorkspace {
   int clear_shards() {
     size_t pos = offset(priors_);
     size_t left = shards_ * stride_;
-    const Scratch zeros(std::min<size_t>(left, 64 * 1024), 0);
+    // Extra worker lanes may already have used the remaining headroom.
+    // The zero page is read-only and shared across workspaces.
+    static constexpr uint8_t zeros[4096]{};
     while (left != 0) {
-      const size_t len = std::min(zeros.size(), left);
-      int ret = store(pos, zeros.data(), len);
+      const size_t len = std::min(sizeof(zeros), left);
+      int ret = store(pos, zeros, len);
       if (ret != 0) return ret;
       pos += len;
       left -= len;

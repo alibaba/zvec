@@ -17,6 +17,7 @@
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/cluster/stratified_cluster_trainer.h"
 #include "algorithm/cluster/workspace_cluster.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
@@ -291,7 +292,7 @@ int IVFBuilder::cleanup() {
 }
 
 int IVFBuilder::train(IndexThreads::Pointer threads,
-                      IndexHolder::Pointer holder) {
+                      IndexHolder::Pointer holder) try {
   LOG_INFO("Begin IVFBuilder::train with holder");
   if (state_ != INITED) {
     LOG_ERROR("IVFBuilder train failed, wrong state=%d", state_);
@@ -371,9 +372,11 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
 
   state_ = TRAINED;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
+int IVFBuilder::train(const IndexTrainer::Pointer &trainer) try {
   LOG_DEBUG("Begin IVFBuilder::train by trainer");
   ailego::ElapsedTime timer;
 
@@ -387,10 +390,20 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
     return IndexError_InvalidArgument;
   }
 
-  IndexCluster::CentroidList centroid_list;
-  IndexBundle::Pointer boundle = trainer->indexes();
-  int ret = IndexCluster::Deserialize(trainer->meta(), boundle, &centroid_list);
-  ivf_check_with_msg(ret, "Failed to deserialize index");
+  // The trainer stays alive throughout both synchronous builds. Borrow its
+  // charged tree directly instead of round-tripping through a second bundle.
+  auto *trained = dynamic_cast<const StratifiedClusterTrainer *>(trainer.get());
+  const bool budgeted = trained && trained->budgeted();
+  IndexCluster::CentroidList decoded;
+  if (!budgeted) {
+    int status = IndexCluster::Deserialize(trainer->meta(), trainer->indexes(),
+                                           &decoded);
+    ivf_check_with_msg(status, "Failed to deserialize index");
+  }
+  const auto &centroids = budgeted ? trained->centroids() : decoded;
+  if (centroids.empty()) return IndexError_InvalidArgument;
+  for (const auto &item : centroids)
+    if (!item.is_matched(trainer->meta())) return IndexError_Mismatch;
 
   IndexConverter::Pointer previous_converter = converter_;
   IndexMeta previous_meta = converted_meta_;
@@ -422,41 +435,46 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
   if (turbo_quantizer_) {
     converted_meta_.set_quantizer(std::string(), 0, ailego::Params());
   }
-  centroid_index_ = std::make_shared<IVFCentroidIndex>();
-  if (!centroid_index_) {
+  auto centroid_index = std::make_shared<IVFCentroidIndex>();
+  if (!centroid_index) {
     return IndexError_NoMemory;
   }
   const IndexMeta centroid_meta = StripTrainingWorkspace(converted_meta_);
-  ret = centroid_index_->init(centroid_meta, params_);
+  int ret = centroid_index->init(centroid_meta, params_);
   ivf_check_error_code(ret);
 
-  ret = centroid_index_->build(centroid_list);
+  ret = centroid_index->build(centroids, budgeted);
   ivf_check_with_msg(ret, "Failed to build centroid index");
 
+  IVFCentroidIndex::Pointer searcher_centroid_index;
   if (params_.has(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_CLASS)) {
     //! Quantize the centroids for searcher
-    searcher_centroid_index_ = std::make_shared<IVFCentroidIndex>();
-    if (!searcher_centroid_index_) {
+    searcher_centroid_index = std::make_shared<IVFCentroidIndex>();
+    if (!searcher_centroid_index) {
       return IndexError_NoMemory;
     }
     ailego::Params params;
     params_.get(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_PARAMS, &params);
-    searcher_centroid_index_->set_quantizer(
+    searcher_centroid_index->set_quantizer(
         params_.get_as_string(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_CLASS),
         params);
-    ret = searcher_centroid_index_->init(centroid_meta, params_);
+    ret = searcher_centroid_index->init(centroid_meta, params_);
     ivf_check_error_code(ret);
 
-    ret = searcher_centroid_index_->build(centroid_list);
+    ret = searcher_centroid_index->build(centroids, budgeted);
     ivf_check_with_msg(ret, "Failed to build centroid index");
   }
 
+  centroid_index_ = std::move(centroid_index);
+  searcher_centroid_index_ = std::move(searcher_centroid_index);
   stats_.set_trained_costtime(timer.milli_seconds());
 
   LOG_DEBUG("End IVFBuilder::train by trainer");
 
   state_ = TRAINED;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFBuilder::build(IndexThreads::Pointer threads,

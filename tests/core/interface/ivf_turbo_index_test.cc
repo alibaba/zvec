@@ -843,6 +843,58 @@ void CheckTrainedIVF(core::IVFBuilder &builder, const std::string &path,
 // Exercise the real BufferPool holder through the builder's level-one
 // parameters. A full set of concurrent read + transpose batches alone
 // would need 12 or 14 MiB on top of both files and their metadata.
+TEST(IVFTraining, CentroidHandoffKeepsOnlyPublishedIndexCharged) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto baseline = pool.external_used();
+  constexpr size_t dim = 128;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto holder =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          dim);
+  ailego::NumericalVector<float> row(dim);
+  for (size_t i = 0; i < 64; ++i) {
+    row[0] = static_cast<float>(i);
+    holder->emplace(i, row);
+  }
+  ailego::Params level, params;
+  level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+  params.set(core::STRATIFIED_TRAINER_CLUSTER_COUNT, "2");
+  params.set(core::STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "1", level);
+  auto trainer = core::IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+  ASSERT_EQ(0, trainer->init(meta, params));
+  ASSERT_EQ(0, trainer->train(nullptr, holder));
+  const auto live = pool.external_used();
+  ASSERT_GT(live, baseline);
+  core::IVFBuilder builder;
+  ailego::Params build;
+  build.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "2");
+  ASSERT_EQ(0, builder.init(meta, build));
+  {
+    ailego::MemoryReservation filler;
+    filler.add(pool.available() - 128);
+    ASSERT_EQ(core::IndexError_NoMemory, builder.train(trainer));
+    EXPECT_EQ(nullptr, builder.centroid_index());
+  }
+  ASSERT_EQ(live, pool.external_used());
+  ASSERT_EQ(0, builder.train(trainer));
+  auto index = builder.centroid_index();
+  ASSERT_NE(nullptr, index);
+  ASSERT_GT(index->size(), 0u);
+  // MemoryReadStorage also retains the unpacked segment directory.
+  const auto retained = pool.external_used() - live;
+  EXPECT_GE(retained, index->size());
+  ASSERT_EQ(0, trainer->cleanup());
+  ASSERT_EQ(0, builder.cleanup());
+  EXPECT_EQ(baseline + retained, pool.external_used());
+  index.reset();
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
 TEST(IVFTraining, WideBufferedInputWithExplicitAndDefaultOptKmeans) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();

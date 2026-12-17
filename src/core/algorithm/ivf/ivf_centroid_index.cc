@@ -353,8 +353,7 @@ uint32_t IVFCentroidIndex::transform_and_search_nearest_centroid(
   return static_cast<uint32_t>(ctx->result()[0].key());
 }
 
-IndexHolder::Pointer IVFCentroidIndex::quantize_holder(
-    const IndexHolder::Pointer &holder) {
+int IVFCentroidIndex::quantize_holder(IndexHolder::Pointer &holder) {
   auto input = holder;
   if (meta_.reformer_name() == kMipsReformerName &&
       meta_.metric_name() == kL2MetricName &&
@@ -364,7 +363,7 @@ IndexHolder::Pointer IVFCentroidIndex::quantize_holder(
     auto reverse = IndexFactory::CreateConverter(kMipsRevConverterName);
     if (!reverse) {
       LOG_ERROR("Failed to create converter %s", kMipsRevConverterName);
-      return nullptr;
+      return IndexError_NoExist;
     }
     ailego::Params params;
     auto p = meta_.reformer_params();
@@ -379,12 +378,12 @@ IndexHolder::Pointer IVFCentroidIndex::quantize_holder(
     int ret = reverse->init(meta_, params);
     if (ret != 0) {
       LOG_ERROR("Fail to init converter %s", kMipsRevConverterName);
-      return nullptr;
+      return ret;
     }
     ret = IndexConverter::TrainAndTransform(reverse, holder);
     if (ret != 0) {
       LOG_ERROR("Fail to transform converter %s", kMipsRevConverterName);
-      return nullptr;
+      return ret;
     }
     input = reverse->result();
     meta_ = reverse->meta();
@@ -395,27 +394,28 @@ IndexHolder::Pointer IVFCentroidIndex::quantize_holder(
   auto converter = IndexFactory::CreateConverter(quantizer_class_);
   if (!converter) {
     LOG_ERROR("Failed to create converter %s", quantizer_class_.c_str());
-    return nullptr;
+    return IndexError_NoExist;
   }
   int ret = converter->init(meta_, quantizer_params_);
   if (ret != 0) {
     LOG_ERROR("Fail to init converter %s", quantizer_class_.c_str());
-    return nullptr;
+    return ret;
   }
 
   ret = IndexConverter::TrainAndTransform(converter, input);
   if (ret != 0) {
     LOG_ERROR("Fail to tranform converter %s", quantizer_class_.c_str());
-    return nullptr;
+    return ret;
   }
 
   meta_ = converter->meta();
-  return converter->result();
+  holder = converter->result();
+  return holder ? 0 : IndexError_Runtime;
 }
 
 int IVFCentroidIndex::build_index(
     const IndexCluster::CentroidList &centroid_list,
-    const IndexDumper::Pointer &dumper) {
+    const IndexDumper::Pointer &dumper, bool budgeted) {
   IndexBuilder::Pointer builder = IndexFactory::CreateBuilder(builder_class_);
   if (!builder) {
     LOG_ERROR("Failed to create builder %s", builder_class_.c_str());
@@ -423,7 +423,7 @@ int IVFCentroidIndex::build_index(
   }
 
   IndexHolder::Pointer holder =
-      std::make_shared<CentroidsIndexHolder>(meta_, centroid_list);
+      std::make_shared<CentroidsIndexHolder>(meta_, centroid_list, budgeted);
   if (!holder) {
     return IndexError_NoMemory;
   }
@@ -444,10 +444,7 @@ int IVFCentroidIndex::build_index(
   //   builder_params_.set(hc::PARAM_GC_BUILDER_CENTROID_COUNT, count);
   // }
   if (!quantizer_class_.empty()) {
-    holder = this->quantize_holder(holder);
-    if (!holder) {
-      return IndexError_Runtime;
-    }
+    if (int ret = quantize_holder(holder)) return ret;
   }
 
   const auto name = builder_class_.c_str();
@@ -464,6 +461,10 @@ int IVFCentroidIndex::build_index(
   ret = builder->train(holder);
   ivf_check_with_msg(ret, "%s train failed, ret=%d", name, ret);
 
+  // Admit the leaf payload before the dumper writes it. The finished index
+  // remains live after the trainer and the temporary pointer table go away.
+  if (budgeted)
+    index_memory_.add_array(holder->count(), holder->element_size());
   ret = builder->build(holder);
   ivf_check_with_msg(ret, "%s build failed, ret=%d", name, ret);
 
@@ -476,7 +477,8 @@ int IVFCentroidIndex::build_index(
   return 0;
 }
 
-int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list) {
+int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list,
+                            bool budgeted) {
   index_building_ = true;
   //! Build and dump the index
   IndexDumper::Pointer dumper = IndexFactory::CreateDumper("MemoryDumper");
@@ -490,20 +492,25 @@ int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list) {
     LOG_ERROR("IndexDumper create path %s failed", path_.c_str());
     return ret;
   }
-  ret = this->build_index(centroid_list, dumper);
+  ret = this->build_index(centroid_list, dumper, budgeted);
   ivf_check_error_code(ret);
 
   auto rope = IndexMemory::Instance()->open(path_);
   if (!rope) {
     LOG_ERROR("Open memory path %s failed.", path_.c_str());
-    return ret;
+    return IndexError_NoExist;
   }
   if (rope->count() != 1) {
     LOG_ERROR("Graph Rope block count not equal with 1.");
-    return ret;
+    return IndexError_Mismatch;
   }
   (*rope)[0].read(0, &data_, 0);
   size_ = (*rope)[0].size();
+  if (budgeted) {
+    if (size_ > index_memory_.bytes())
+      index_memory_.add(size_ - index_memory_.bytes());
+    index_memory_.retain_at_most(size_);
+  }
 
   //! Load the index
   IndexStorage::Pointer container =
