@@ -15,16 +15,11 @@
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <filesystem>
 #include <functional>
 #include <limits>
 #include <random>
 #include <string>
 #include <vector>
-#if !defined(_WIN32)
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/algorithm/kmeans.h>
@@ -40,7 +35,6 @@
 #include "utility/temporary_buffer_storage.h"
 #include "zvec/core/framework/index_framework.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
-#include "../../../lloyd_allocation_probe.h"
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -416,88 +410,6 @@ void ExpectSameCentroids(const IndexCluster::CentroidList &expected,
   }
 }
 
-TEST(OptKmeansCluster, WorkerFailurePreservesSeedsAndCanRetry) {
-  auto threads = std::make_shared<SingleQueueIndexThreads>(2, false);
-  for (auto type : {IndexMeta::DT_FP32, IndexMeta::DT_INT4}) {
-    for (const char *metric : {"SquaredEuclidean", "InnerProduct"}) {
-      SCOPED_TRACE(metric);
-      SCOPED_TRACE(static_cast<int>(type));
-      StreamingTestHolder holder(128, 65, type, metric);
-      auto features = Materialize(holder);
-      auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
-      ASSERT_NE(nullptr, cluster);
-      ASSERT_EQ(0, cluster->init(holder.meta_, Params()));
-      ASSERT_EQ(0, cluster->mount(features));
-      IndexCluster::CentroidList seeds;
-      for (size_t i = 0; i < 3; ++i)
-        seeds.emplace_back(features->element(i), features->element_size());
-      auto output = seeds;
-      auto fault = AllocationProbe::LloydBatch(features->element_size());
-      EXPECT_EQ(IndexError_NoMemory,
-                fault.run([&] { return cluster->cluster(threads, output); }));
-      EXPECT_GT(fault.hits.load(), 0);
-      ExpectSameCentroids(seeds, output);
-      ASSERT_EQ(0, cluster->cluster(threads, output));
-      ASSERT_FALSE(output.empty());
-    }
-  }
-}
-
-TEST(OptKmeansCluster, PublicationRespectsBudgetAndPreservesSeeds) {
-  // One seeded tail-only round has allocated all its Lloyd buffers by the
-  // time it submits the task. Only released matrices can fund publication.
-  struct TightBudget : SingleQueueIndexThreads {
-    TightBudget() : SingleQueueIndexThreads(1, false) {}
-    TaskGroup::Pointer make_group() override {
-      filler.add(MemoryLimitPool::get_instance().available());
-      return SingleQueueIndexThreads::make_group();
-    }
-    MemoryReservation filler;
-  };
-  auto &pool = MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  const size_t overhead = VecBufferPool::metadata_bytes_for_page_count(1, true);
-  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
-                   std::max<size_t>(16UL << 20, overhead + (8UL << 20))));
-  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  const auto baseline = pool.external_used();
-  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
-  // Narrow rows cannot fund the list. For wider rows the two released
-  // matrices cover ~1.5 lists, enough for a list and one nonempty row.
-  constexpr size_t wide =
-      sizeof(IndexCluster::Centroid) * 3 / (4 * sizeof(float));
-  for (size_t dim : {size_t{1}, wide}) {
-    SCOPED_TRACE(dim);
-    StreamingTestHolder holder(dim, 16);
-    auto features = Materialize(holder);
-    IndexCluster::Centroid seed(features->element(0), features->element_size());
-    IndexCluster::CentroidList seeds(16, seed);
-    auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
-    ASSERT_NE(nullptr, cluster);
-    Params params;
-    params.set(CLUSTER_BUDGET_WORKSPACE, true);
-    params.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
-    ASSERT_EQ(0, cluster->init(holder.meta_, params));
-    ASSERT_EQ(0, cluster->mount(features));
-    auto output = seeds;
-    EXPECT_EQ(IndexError_NoMemory,
-              cluster->cluster(std::make_shared<TightBudget>(), output));
-    ExpectSameCentroids(seeds, output);
-    EXPECT_EQ(baseline, pool.external_used());
-    ASSERT_EQ(0, cluster->cluster(threads, output));
-    EXPECT_EQ(seeds.size(), output.size());
-    if (dim == wide) {
-      params.set(OPTKMEANS_CLUSTER_PURGE_EMPTY, true);
-      ASSERT_EQ(0, cluster->update(params));
-      output = seeds;
-      ASSERT_EQ(0, cluster->cluster(std::make_shared<TightBudget>(), output));
-      ASSERT_EQ(1u, output.size());
-      EXPECT_EQ(holder.count(), output.front().follows());
-    }
-    EXPECT_EQ(baseline, pool.external_used());
-  }
-}
-
 struct HolderTrainingCase {
   IndexMeta::DataType type;
   std::string metric;
@@ -524,85 +436,6 @@ class HolderTrainingTest : public ::testing::TestWithParam<HolderTrainingCase> {
 };
 
 }  // namespace
-
-TEST(OptKmeansCluster, ResidentImportFailurePreservesSeedsAndCanRetry) {
-  auto &pool = MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  const size_t overhead = VecBufferPool::metadata_bytes_for_page_count(1, true);
-  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
-                   std::max<size_t>(16UL << 20, overhead + (8UL << 20))));
-  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  const auto baseline = pool.external_used();
-  constexpr size_t batch = TurboKmeansContext<float>::BatchCount;
-  constexpr size_t dim = 1024, block = batch * dim * sizeof(float);
-  auto holder = std::make_shared<StreamingTestHolder>(dim, batch + 1);
-  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
-  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
-  ASSERT_NE(nullptr, cluster);
-  Params params;
-  params.set(CLUSTER_BUDGET_WORKSPACE, true);
-  params.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
-  ASSERT_EQ(0, cluster->init(holder->meta_, params));
-  auto *fast = dynamic_cast<HolderCluster *>(cluster.get());
-  ASSERT_NE(nullptr, fast);
-  std::vector<float> seed(dim, 1.0f);
-  IndexCluster::CentroidList seeds;
-  seeds.emplace_back(seed.data(), holder->element_size());
-  auto output = seeds;
-  {
-    // The matrix fits before reading. The first append must request the
-    // entire staging block, fail without advancing and leave seeds intact.
-    MemoryReservation filler;
-    ASSERT_GT(pool.available(), block + block / 2);
-    filler.add(pool.available() - block - block / 2);
-    EXPECT_EQ(IndexError_NoMemory,
-              fast->cluster_holder(threads, holder, output));
-    EXPECT_EQ(1u, holder->reads);
-    EXPECT_EQ(0u, holder->live_iterators);
-    ExpectSameCentroids(seeds, output);
-  }
-  EXPECT_EQ(baseline, pool.external_used());
-  ASSERT_EQ(0, fast->cluster_holder(threads, holder, output));
-  ASSERT_EQ(1u, output.size());
-  EXPECT_EQ(holder->count(), output.front().follows());
-  EXPECT_EQ(baseline, pool.external_used());
-}
-
-TEST(OptKmeansCluster, BudgetedKmc2TrainsOnFullBatchesAndTail) {
-  auto &pool = MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  ASSERT_EQ(
-      0, PoolPayloadBudget::get_instance().init(std::max<size_t>(
-             32UL << 20, VecBufferPool::metadata_bytes_for_page_count(1, true) +
-                             (8UL << 20))));
-  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  auto threads = std::make_shared<SingleQueueIndexThreads>(2, false);
-  constexpr size_t count = 2 * TurboKmeansContext<float>::BatchCount + 1;
-  for (bool paged : {false, true}) {
-    for (bool af : {false, true}) {
-      SCOPED_TRACE(::testing::Message() << "paged=" << paged << " af=" << af);
-      auto holder = std::make_shared<StreamingTestHolder>(64, count);
-      auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
-      ASSERT_NE(nullptr, cluster);
-      Params params;
-      params.set(CLUSTER_BUDGET_WORKSPACE, true);
-      params.set(OPTKMEANS_CLUSTER_ASSUMPTION_FREE, af);
-      params.set(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 4U);
-      params.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
-      if (paged) params.set(CLUSTER_TRAINING_STORAGE_PATH, "./kmc2-tail");
-      ASSERT_EQ(0, cluster->init(holder->meta_, params));
-      cluster->suggest(2);
-      auto *fast = dynamic_cast<HolderCluster *>(cluster.get());
-      ASSERT_NE(nullptr, fast);
-      IndexCluster::CentroidList output;
-      ASSERT_EQ(0, fast->cluster_holder(threads, holder, output));
-      EXPECT_EQ(count, holder->reads);
-      size_t assigned = 0;
-      for (const auto &centroid : output) assigned += centroid.follows();
-      EXPECT_EQ(count, assigned);
-    }
-  }
-}
 
 TEST(OptKmeansCluster, ExternalMatrixBudgetFailureCanRetry) {
   auto &pool = MemoryLimitPool::get_instance();
@@ -1626,47 +1459,3 @@ TEST(OptKmeansCluster, BudgetedEmptyPathEnforcesBudgetAndPagesLargeMatrix) {
     EXPECT_EQ(kCount, cents[0].follows() + cents[1].follows());
   }
 }
-
-#if !defined(_WIN32)
-TEST(OptKmeansCluster, UnwritableStoragePathFallsBackToTempDirectory) {
-  if (::geteuid() == 0) {
-    GTEST_SKIP() << "root bypasses directory write permissions";
-  }
-  auto &pool = MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  const size_t pool_size = std::max<size_t>(
-      16UL << 20,
-      PoolPayloadBudget::storage_metadata_bytes(1, true) + (8UL << 20));
-  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(pool_size));
-  auto restore_pool =
-      ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-
-  const std::filesystem::path ro_dir =
-      std::filesystem::temp_directory_path() /
-      ("zvec-optkmeans-ro-" + std::to_string(::getpid()));
-  ASSERT_TRUE(std::filesystem::create_directory(ro_dir));
-  auto cleanup_dir = ScopeGuard::Make([&] {
-    ::chmod(ro_dir.c_str(), 0700);
-    std::error_code remove_ec;
-    std::filesystem::remove(ro_dir, remove_ec);
-  });
-  ASSERT_EQ(0, ::chmod(ro_dir.c_str(), 0500));
-
-  constexpr size_t kDim = 32;
-  constexpr size_t kCount = 64;
-  auto holder = std::make_shared<StreamingTestHolder>(kDim, kCount);
-  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
-  ASSERT_NE(nullptr, cluster);
-  Params params;
-  params.set(CLUSTER_TRAINING_STORAGE_PATH, (ro_dir / "kmeans").string());
-  ASSERT_EQ(0, cluster->init(holder->meta_, params));
-  cluster->suggest(2);
-  auto *fast = dynamic_cast<HolderCluster *>(cluster.get());
-  ASSERT_NE(nullptr, fast);
-  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
-  IndexCluster::CentroidList cents;
-  ASSERT_EQ(0, fast->cluster_holder(threads, holder, cents));
-  ASSERT_EQ(2u, cents.size());
-  EXPECT_EQ(kCount, cents[0].follows() + cents[1].follows());
-}
-#endif

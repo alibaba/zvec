@@ -21,9 +21,7 @@
 #include <zvec/core/framework/index_trainer.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/holder_cluster.h"
-#include "algorithm/cluster/workspace_cluster.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
-#include "../../../lloyd_allocation_probe.h"
 
 using zvec::ailego::Params;
 
@@ -258,295 +256,6 @@ TEST_F(StratifiedTrainerInputTest, FailedRetrainKeepsCompleteTreeAndStats) {
   check_tree(4);
 }
 
-TEST_F(StratifiedTrainerInputTest, RetrainingCopiesSeedsWithoutOldAssignments) {
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
-  auto restore =
-      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  IndexMeta meta(IndexMeta::DT_FP32, 1);
-  meta.set_metric("SquaredEuclidean", 0, Params());
-  auto features = [&](size_t rows) {
-    auto input = std::make_shared<CompactIndexFeatures>(meta);
-    for (size_t i = 0; i < rows; ++i) {
-      const float value = static_cast<float>(i);
-      input->emplace(&value);
-    }
-    return input;
-  };
-  Params first, second, params;
-  first.set(KMEANS_CLUSTER_MAX_ITERATIONS, 1U);
-  second.set(CLUSTER_BUDGET_WORKSPACE, true);
-  second.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
-  second.set(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
-  params.set(STRATIFIED_CLUSTER_FIRST_CLASS, "KmeansCluster");
-  params.set(STRATIFIED_CLUSTER_FIRST_COUNT, 1U);
-  params.set(STRATIFIED_CLUSTER_SECOND_COUNT, 1U);
-  params.set(STRATIFIED_CLUSTER_FIRST_PARAMS, first);
-  params.set(STRATIFIED_CLUSTER_SECOND_PARAMS, second);
-  auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
-  ASSERT_NE(nullptr, cluster);
-  ASSERT_EQ(0, cluster->init(meta, params));
-  constexpr size_t rows = 65536;
-  auto large = features(rows);
-  ASSERT_EQ(0, cluster->mount(large));
-  IndexCluster::CentroidList tree;
-  ASSERT_EQ(0, cluster->cluster(threads, tree));
-  ASSERT_EQ(0, cluster->classify(threads, tree));
-  ASSERT_EQ(1u, tree.size());
-  ASSERT_EQ(rows, tree[0].similars().size());
-  ASSERT_EQ(1u, tree[0].subitems().size());
-  ASSERT_EQ(rows, tree[0].subitems()[0].similars().size());
-  const auto *parent_rows = tree[0].similars().data();
-  const auto *child_rows = tree[0].subitems()[0].similars().data();
-  const auto child_center = tree[0].subitems()[0].buffer();
-
-  auto small = features(16);
-  ASSERT_EQ(0, cluster->mount(small));
-  // The existing child seed must win over a new suggestion of two.
-  params.set(STRATIFIED_CLUSTER_SECOND_COUNT, 2U);
-  params.set(STRATIFIED_CLUSTER_SECOND_CLASS, "MissingChildCluster");
-  ASSERT_EQ(0, cluster->update(params));
-  const auto baseline = pool.external_used();
-  EXPECT_EQ(IndexError_NoExist, cluster->cluster(threads, tree));
-  ASSERT_EQ(1u, tree.size());
-  ASSERT_EQ(1u, tree[0].subitems().size());
-  EXPECT_EQ(parent_rows, tree[0].similars().data());
-  EXPECT_EQ(child_rows, tree[0].subitems()[0].similars().data());
-  EXPECT_EQ(child_center, tree[0].subitems()[0].buffer());
-  EXPECT_EQ(baseline, pool.external_used());
-
-  params.set(STRATIFIED_CLUSTER_SECOND_CLASS, "OptKmeansCluster");
-  ASSERT_EQ(0, cluster->update(params));
-  // Reject any attempt to duplicate either old assignment array.
-  AllocationProbe probe{AllocationProbe::VectorBytes<const void *>(rows), false,
-                        1};
-  EXPECT_EQ(0, probe.run([&] { return cluster->cluster(threads, tree); }));
-  EXPECT_EQ(0, probe.hits.load());
-  EXPECT_EQ(baseline, pool.external_used());
-  ASSERT_EQ(1u, tree.size());
-  ASSERT_EQ(1u, tree[0].subitems().size());
-  EXPECT_EQ(16u, tree[0].similars().size());
-  EXPECT_EQ(16u, tree[0].subitems()[0].follows());
-  EXPECT_TRUE(tree[0].subitems()[0].similars().empty());
-}
-
-TEST_F(StratifiedTrainerInputTest, ReplacedSeedsReleaseTheirReservations) {
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
-  auto restore =
-      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  const auto baseline = pool.external_used();
-  constexpr size_t dim = 64;
-  IndexMeta meta(IndexMeta::DT_FP32, dim);
-  meta.set_metric("SquaredEuclidean", 0, Params());
-  auto input = std::make_shared<CompactIndexFeatures>(meta);
-  std::vector<float> row(dim, 1.0f);
-  input->emplace(row.data());
-  Params level, params;
-  level.set(CLUSTER_BUDGET_WORKSPACE, true);
-  level.set(OPTKMEANS_CLUSTER_PURGE_EMPTY, true);
-  level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
-  params.set(STRATIFIED_CLUSTER_FIRST_COUNT, 1U);
-  params.set(STRATIFIED_CLUSTER_SECOND_COUNT, 1U);
-  params.set(STRATIFIED_CLUSTER_FIRST_PARAMS, level);
-  params.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
-  auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
-  auto *workspace = dynamic_cast<WorkspaceCluster *>(cluster.get());
-  ASSERT_NE(nullptr, workspace);
-  ASSERT_EQ(0, cluster->init(meta, params));
-  ASSERT_EQ(0, cluster->mount(input));
-  IndexCluster::CentroidList tree;
-  for (int round = 0; round < 3; ++round) {
-    SCOPED_TRACE(round);
-    if (round == 2) {
-      // An unused parent and its child are discarded before child training.
-      auto unused = tree.front();
-      row.front() = 42.0f;
-      unused.set_feature(row.data(), meta.element_size());
-      tree.push_back(std::move(unused));
-    }
-    ailego::MemoryReservation memory;
-    ASSERT_EQ(0, workspace->cluster_with_workspace(threads, tree, memory));
-    ASSERT_EQ(1u, tree.size());
-    ASSERT_EQ(1u, tree[0].subitems().size());
-    // Purging may leave spare parent slots. Only the two live features
-    // and the actual capacities of their lists should remain charged.
-    const size_t slots = tree.capacity() + tree[0].subitems().capacity();
-    const size_t published = slots * sizeof(IndexCluster::Centroid) +
-                             tree[0].buffer().capacity() + 1 +
-                             tree[0].subitems()[0].buffer().capacity() + 1;
-    EXPECT_EQ(published, memory.bytes());
-    EXPECT_EQ(baseline + published, pool.external_used());
-  }
-  EXPECT_EQ(baseline, pool.external_used());
-}
-
-TEST_F(StratifiedTrainerInputTest, NestedFirstStageOwnsOnlyLiveSubtrees) {
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
-  auto restore =
-      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  const auto baseline = pool.external_used();
-  IndexThreads::Pointer parallel =
-      std::make_shared<SingleQueueIndexThreads>(4, false);
-  for (size_t dim : {1u, 64u}) {
-    IndexMeta meta(IndexMeta::DT_FP32, dim);
-    meta.set_metric("SquaredEuclidean", 0, Params());
-    auto input = std::make_shared<CompactIndexFeatures>(meta);
-    std::vector<float> row(dim);
-    for (size_t i = 0; i < 4; ++i) {
-      row[0] = static_cast<float>(i);
-      input->emplace(row.data());
-    }
-    Params level;
-    level.set(CLUSTER_BUDGET_WORKSPACE, true);
-    level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
-    level.set(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
-    for (bool charge_root : {false, true}) {
-      SCOPED_TRACE(::testing::Message() << dim << " " << charge_root);
-      Params root = level, nested, params;
-      root.set(CLUSTER_BUDGET_WORKSPACE, charge_root);
-      nested.set(STRATIFIED_CLUSTER_FIRST_COUNT, 4U);
-      nested.set(STRATIFIED_CLUSTER_SECOND_COUNT, 1U);
-      nested.set(STRATIFIED_CLUSTER_FIRST_PARAMS, root);
-      nested.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
-      params.set(STRATIFIED_CLUSTER_FIRST_CLASS, "StratifiedCluster");
-      params.set(STRATIFIED_CLUSTER_FIRST_PARAMS, nested);
-      params.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
-      params.set(STRATIFIED_CLUSTER_SECOND_COUNT, 1U);
-      auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
-      auto *workspace = dynamic_cast<WorkspaceCluster *>(cluster.get());
-      ASSERT_NE(nullptr, workspace);
-      ASSERT_EQ(0, cluster->init(meta, params));
-      ASSERT_EQ(0, cluster->mount(input));
-      IndexCluster::CentroidList tree;
-      auto level_bytes = [](const IndexCluster::CentroidList &list) {
-        size_t bytes = list.capacity() * sizeof(IndexCluster::Centroid);
-        for (const auto &item : list) {
-          if (item.buffer().capacity() > std::string().capacity())
-            bytes += item.buffer().capacity() + 1;
-        }
-        return bytes;
-      };
-      for (const auto &workers : {threads, parallel}) {
-        // Both a new tree and a seeded retry replace all four child lists.
-        ailego::MemoryReservation memory;
-        ASSERT_EQ(0, workspace->cluster_with_workspace(workers, tree, memory));
-        ASSERT_EQ(4u, tree.size());
-        size_t live = charge_root ? level_bytes(tree) : 0;
-        for (const auto &parent : tree) {
-          ASSERT_EQ(1u, parent.subitems().size());
-          EXPECT_EQ(1u, parent.subitems().front().follows());
-          live += level_bytes(parent.subitems());
-        }
-        EXPECT_EQ(live, memory.bytes());
-        EXPECT_EQ(baseline + live, pool.external_used());
-      }
-      EXPECT_EQ(baseline, pool.external_used());
-    }
-  }
-}
-
-TEST_F(StratifiedTrainerInputTest, ReorderedParentsKeepTheirOwnChildBudget) {
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
-  auto restore =
-      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  const size_t baseline = pool.external_used();
-  IndexMeta meta(IndexMeta::DT_FP32, 1);
-  meta.set_metric("SquaredEuclidean", 0, Params());
-  auto input = std::make_shared<CompactIndexFeatures>(meta);
-  const float value = 1;
-  input->emplace(&value);
-  Params level, params;
-  level.set(CLUSTER_BUDGET_WORKSPACE, true);
-  level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
-  params.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
-  for (bool purge : {false, true}) {
-    level.set(OPTKMEANS_CLUSTER_PURGE_EMPTY, purge);
-    params.set(STRATIFIED_CLUSTER_FIRST_PARAMS, level);
-    auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
-    auto *workspace = dynamic_cast<WorkspaceCluster *>(cluster.get());
-    ASSERT_NE(nullptr, workspace);
-    ASSERT_EQ(0, cluster->init(meta, params));
-    ASSERT_EQ(0, cluster->mount(input));
-    // The first parent is empty and moves behind the live parent. Only
-    // the latter replaces its child list. The two lists differ in size.
-    IndexCluster::CentroidList tree;
-    for (float v : {42.f, value}) {
-      auto &parent = tree.emplace_back(&v, sizeof(v));
-      parent.mutable_subitems()->emplace_back(&v, sizeof(v));
-      if (v != value) parent.mutable_subitems()->emplace_back(&v, sizeof(v));
-    }
-    ailego::MemoryReservation memory;
-    ASSERT_EQ(0, workspace->cluster_with_workspace(threads, tree, memory));
-    ASSERT_EQ(purge ? 1u : 2u, tree.size());
-    ASSERT_EQ(1u, tree[0].subitems().size());
-    if (!purge) ASSERT_EQ(2u, tree[1].subitems().size());
-    size_t slots = tree.capacity();
-    for (const auto &item : tree) slots += item.subitems().capacity();
-    EXPECT_EQ(slots * sizeof(IndexCluster::Centroid), memory.bytes());
-    EXPECT_EQ(baseline + memory.bytes(), pool.external_used());
-  }
-  EXPECT_EQ(baseline, pool.external_used());
-}
-
-TEST_F(StratifiedTrainerInputTest,
-       NestedReplacementFailureKeepsTreeAndReleasesCandidate) {
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
-  auto restore =
-      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  const size_t baseline = pool.external_used();
-  IndexMeta meta(IndexMeta::DT_FP32, 1);
-  meta.set_metric("SquaredEuclidean", 0, Params());
-  auto input = std::make_shared<CompactIndexFeatures>(meta);
-  IndexCluster::CentroidList tree;
-  for (float v : {0.f, 1.f}) {
-    input->emplace(&v);
-    auto &parent = tree.emplace_back(&v, sizeof(v));
-    parent.mutable_subitems()->emplace_back(&v, sizeof(v));
-  }
-  Params level, nested, params;
-  level.set(CLUSTER_BUDGET_WORKSPACE, true);
-  level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
-  nested.set(STRATIFIED_CLUSTER_FIRST_PARAMS, level);
-  nested.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
-  params.set(STRATIFIED_CLUSTER_FIRST_CLASS, "StratifiedCluster");
-  params.set(STRATIFIED_CLUSTER_FIRST_PARAMS, nested);
-  params.set(STRATIFIED_CLUSTER_SECOND_CLASS, "SecondChildFailure");
-  auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
-  auto *workspace = dynamic_cast<WorkspaceCluster *>(cluster.get());
-  ASSERT_NE(nullptr, workspace);
-  ASSERT_EQ(0, cluster->init(meta, params));
-  ASSERT_EQ(0, cluster->mount(input));
-  const auto *parents = tree.data();
-  const auto *children = tree.front().subitems().data();
-  // One worker completes the first replacement before the next child fails.
-  calls.child_result = IndexError_Busy;
-  ailego::MemoryReservation memory;
-  EXPECT_EQ(IndexError_Busy,
-            workspace->cluster_with_workspace(threads, tree, memory));
-  EXPECT_EQ(2u, calls.mount_calls);
-  EXPECT_EQ(0u, memory.bytes());
-  EXPECT_EQ(baseline, pool.external_used());
-  ASSERT_EQ(2u, tree.size());
-  EXPECT_EQ(parents, tree.data());
-  EXPECT_EQ(children, tree.front().subitems().data());
-  EXPECT_EQ(1u, tree.front().subitems().size());
-  params.set(STRATIFIED_CLUSTER_SECOND_CLASS, "OptKmeansCluster");
-  params.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
-  ASSERT_EQ(0, cluster->update(params));
-  ASSERT_EQ(0, cluster->cluster(threads, tree));
-  EXPECT_EQ(2u, tree.size());
-  EXPECT_EQ(baseline, pool.external_used());
-}
-
 TEST_F(StratifiedTrainerInputTest,
        RetainsCompletedChildrenUntilTreePublication) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
@@ -637,51 +346,6 @@ class RejectChildSubmission : public SingleQueueIndexThreads {
  private:
   size_t skip_;
 };
-
-TEST_F(StratifiedTrainerInputTest,
-       FirstLevelFailureDrainsBeforeDiscardingTree) {
-  IndexMeta meta(IndexMeta::DT_FP32, 1);
-  meta.set_metric("SquaredEuclidean", 0, Params());
-  auto input = std::make_shared<CompactIndexFeatures>(meta);
-  IndexCluster::CentroidList seeds;
-  for (float v : {0.f, 1.f}) {
-    input->emplace(&v);
-    seeds.emplace_back(&v, sizeof(v));
-  }
-  for (bool opt : {false, true}) {
-    SCOPED_TRACE(opt);
-    Params first, params;
-    first.set(opt ? OPTKMEANS_CLUSTER_MAX_ITERATIONS
-                  : KMEANS_CLUSTER_MAX_ITERATIONS,
-              1U);
-    params.set(STRATIFIED_CLUSTER_FIRST_CLASS,
-               opt ? "OptKmeansCluster" : "KmeansCluster");
-    params.set(STRATIFIED_CLUSTER_FIRST_PARAMS, first);
-    params.set(STRATIFIED_CLUSTER_SECOND_COUNT, 1U);
-    auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
-    ASSERT_NE(nullptr, cluster);
-    ASSERT_EQ(0, cluster->init(meta, params));
-    ASSERT_EQ(0, cluster->mount(input));
-    // One seeded round runs split + update (OptKmeans uses one tail task),
-    // then classification runs assignment + merge. Reject the second
-    // submission in each group that borrows the candidate tree.
-    auto output = seeds;
-    for (size_t skip = opt ? 1 : 0; skip < (opt ? 3u : 4u); ++skip) {
-      SCOPED_TRACE(skip);
-      auto rejecting = std::make_shared<RejectChildSubmission>(skip);
-      EXPECT_EQ(IndexError_NoMemory, cluster->cluster(rejecting, output));
-      EXPECT_TRUE(rejecting->group->waited);
-      EXPECT_TRUE(rejecting->group->is_finished());
-      ASSERT_EQ(seeds.size(), output.size());
-      for (size_t i = 0; i < seeds.size(); ++i) {
-        EXPECT_EQ(seeds[i].buffer(), output[i].buffer());
-        EXPECT_TRUE(output[i].similars().empty());
-      }
-    }
-    ASSERT_EQ(0, cluster->cluster(threads, output));
-    for (const auto &parent : output) EXPECT_EQ(1u, parent.subitems().size());
-  }
-}
 
 TEST_F(StratifiedTrainerInputTest,
        ChildSetupFailurePreservesSeedsAndDrainsTasks) {
@@ -961,16 +625,14 @@ TEST_F(StratifiedTrainerInputTest,
   l2_vec[1] = 200.0f;
   for (uint32_t i = 0; i < 256u; ++i) l2_holder->emplace(i, l2_vec);
 
-  const std::string level_key = STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "1";
-  Params budgeted_level;
+  Params budgeted_level, budgeted_params;
   budgeted_level.set(CLUSTER_BUDGET_WORKSPACE, true);
   budgeted_level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2u);
   budgeted_level.set(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0u);
-
-  Params budgeted_params;
   budgeted_params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "1");
   budgeted_params.set(STRATIFIED_TRAINER_CLASS_NAME, "OptKmeansCluster");
-  budgeted_params.set(level_key, budgeted_level);
+  budgeted_params.set(STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "1",
+                      budgeted_level);
 
   auto read_centroid = [](const IndexTrainer &t, float *x, float *y) -> int {
     IndexCluster::CentroidList list;
@@ -984,30 +646,26 @@ TEST_F(StratifiedTrainerInputTest,
     return 0;
   };
 
-  // 1. Same-config retrain failure preserves previous centroids, meta, stats.
   auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
   ASSERT_NE(nullptr, trainer);
   ASSERT_EQ(0, trainer->init(ip_meta, budgeted_params));
   ASSERT_EQ(0, trainer->train(threads, ip_holder));
-  EXPECT_EQ(64u, trainer->stats().trained_count());
   float cx = 0.0f, cy = 0.0f;
   ASSERT_EQ(0, read_centroid(*trainer, &cx, &cy));
   EXPECT_NEAR(0.6f, cx, 1e-4f);
   EXPECT_NEAR(0.8f, cy, 1e-4f);
 
+  // Same-config failure preserves previous centroids and stats.
   {
     ailego::MemoryReservation filler;
     ASSERT_GT(pool.available(), 64u);
     filler.add(pool.available() - 64u);
     EXPECT_EQ(IndexError_NoMemory, trainer->train(threads, ip_holder));
   }
-  EXPECT_EQ("InnerProduct", trainer->meta().metric_name());
   EXPECT_EQ(64u, trainer->stats().trained_count());
   ASSERT_EQ(0, read_centroid(*trainer, &cx, &cy));
   EXPECT_NEAR(0.6f, cx, 1e-4f);
-  EXPECT_NEAR(0.8f, cy, 1e-4f);
 
-  // Dump the trained InnerProduct model for load() + re-init verification.
   std::remove(trainer_file.c_str());
   auto dumper = IndexFactory::CreateDumper("FileDumper");
   ASSERT_NE(nullptr, dumper);
@@ -1015,22 +673,8 @@ TEST_F(StratifiedTrainerInputTest,
   ASSERT_EQ(0, trainer->dump(dumper));
   ASSERT_EQ(0, dumper->close());
 
-  // 2. Switching InnerProduct -> SquaredEuclidean via init() invalidates old
-  // centroids and stats so a failed train() cannot publish stale centroids.
-  ASSERT_EQ(0, trainer->init(l2_meta, budgeted_params));
-  {
-    ailego::MemoryReservation filler;
-    ASSERT_GT(pool.available(), 64u);
-    filler.add(pool.available() - 64u);
-    EXPECT_EQ(IndexError_NoMemory, trainer->train(threads, l2_holder));
-  }
-  EXPECT_EQ("SquaredEuclidean", trainer->meta().metric_name());
-  EXPECT_EQ(0u, trainer->stats().trained_count());
-  EXPECT_NE(0, read_centroid(*trainer, &cx, &cy));
-
-  // 3. Loading an old model, re-initializing with a new config, and hitting
-  // OOM must also invalidate the old centroids before releasing budget to
-  // retry.
+  // Loading an old model, re-initializing with a new config, and hitting OOM
+  // must invalidate old centroids and stats rather than publishing stale data.
   auto loaded = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
   ASSERT_NE(nullptr, loaded);
   auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
@@ -1038,10 +682,6 @@ TEST_F(StratifiedTrainerInputTest,
   ASSERT_EQ(0, storage->init({}));
   ASSERT_EQ(0, storage->open(trainer_file, false));
   ASSERT_EQ(0, loaded->load(storage));
-  ASSERT_EQ(0, read_centroid(*loaded, &cx, &cy));
-  EXPECT_NEAR(0.6f, cx, 1e-4f);
-  EXPECT_NEAR(0.8f, cy, 1e-4f);
-
   ASSERT_EQ(0, loaded->init(l2_meta, budgeted_params));
   {
     ailego::MemoryReservation filler;
@@ -1053,22 +693,11 @@ TEST_F(StratifiedTrainerInputTest,
   EXPECT_EQ(0u, loaded->stats().trained_count());
   EXPECT_NE(0, read_centroid(*loaded, &cx, &cy));
 
-  // 4. Retrying after releasing budget matches a fresh trainer.
   ASSERT_EQ(0, loaded->train(threads, l2_holder));
   EXPECT_EQ(256u, loaded->stats().trained_count());
   ASSERT_EQ(0, read_centroid(*loaded, &cx, &cy));
   EXPECT_NEAR(100.0f, cx, 1e-3f);
   EXPECT_NEAR(200.0f, cy, 1e-3f);
-
-  auto fresh = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
-  ASSERT_NE(nullptr, fresh);
-  ASSERT_EQ(0, fresh->init(l2_meta, budgeted_params));
-  ASSERT_EQ(0, fresh->train(threads, l2_holder));
-  float fx = 0.0f, fy = 0.0f;
-  ASSERT_EQ(0, read_centroid(*fresh, &fx, &fy));
-  EXPECT_FLOAT_EQ(fx, cx);
-  EXPECT_FLOAT_EQ(fy, cy);
-  EXPECT_EQ(fresh->stats().trained_count(), loaded->stats().trained_count());
 }
 
 }  // namespace

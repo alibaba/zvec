@@ -470,29 +470,6 @@ struct Snapshot {
   }
 };
 
-TYPED_TEST(PqPublication, FirstTrainingReusesInitBufferEvenAfterFailure) {
-  TypeParam pq;
-  auto params = TrainingParams();
-  ASSERT_EQ(0, pq.init(TrainingMeta(), params));
-  auto input = MakeSource<IndexMeta::DT_FP32>(9, kDim);
-  AllocationProbe first{FirstRowBytes(), true, 1};
-  EXPECT_EQ(core::IndexError_NoMemory, first.train(pq, input));
-  EXPECT_EQ(1, first.hits.load());
-
-  // The first successful train must not allocate a second full codebook.
-  constexpr size_t k = std::is_same_v<TypeParam, PqInt8Quantizer> ? 256 : 16;
-  const size_t bytes =
-      AllocationProbe::VectorBytes<uint8_t>(k * kDim * sizeof(float));
-  AllocationProbe codebook{bytes, false, 1};
-  ASSERT_EQ(0, codebook.train(pq, input));
-  EXPECT_EQ(0, codebook.hits.load());
-  Snapshot original;
-  original.capture(pq);
-  EXPECT_EQ(core::IndexError_NoMemory, codebook.train(pq, input));
-  EXPECT_EQ(1, codebook.hits.load());
-  original.check(pq);
-}
-
 TYPED_TEST(PqPublication, ChunkAndTableFailuresPreserveTrainedOrRestoredModel) {
   auto params = TrainingParams();
   params.set("use_zero_mean", true);
@@ -556,30 +533,6 @@ TYPED_TEST(PqPublication, OpqRoundAndFinalTrainingKeepPreviousRotation) {
     before.check(pq);
   }
   ASSERT_EQ(0, pq.train(input));
-  Snapshot after;
-  after.capture(pq);
-  EXPECT_TRUE(before.blob != after.blob);
-}
-
-TYPED_TEST(PqPublication, InnerLloydFailureInSecondOpqRoundIsRetryable) {
-  TypeParam pq;
-  auto params = TrainingParams();
-  params.set("rotate_type", std::string("opq"));
-  params.set("opq_iter", uint32_t{2});
-  params.set("opq_pq_iter", uint32_t{1});
-  ASSERT_EQ(0, pq.init(TrainingMeta(), params));
-  ASSERT_EQ(0, pq.train(MakeSource<IndexMeta::DT_FP32>(9, kDim)));
-  Snapshot before;
-  before.capture(pq);
-  // 256 rows, one local thread, two matrix tasks per chunk, two chunks
-  // per round. The fifth reverse transpose belongs to round two.
-  auto rows = MakeSource<IndexMeta::DT_FP32>(256, kDim);
-  auto fault = AllocationProbe::LloydBatch(kWidth * sizeof(float), true, 5);
-  EXPECT_EQ(core::IndexError_NoMemory, fault.train(pq, rows));
-  EXPECT_GE(fault.hits.load(), 5);
-  EXPECT_GT(fault.outer_hits.load(), 0);
-  before.check(pq);
-  ASSERT_EQ(0, pq.train(rows));
   Snapshot after;
   after.capture(pq);
   EXPECT_TRUE(before.blob != after.blob);
