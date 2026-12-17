@@ -56,7 +56,7 @@ class PqOpq {
   }
 
   //! Start from the current rotation without sharing writable matrix storage.
-  PqOpq make_training_copy() const;
+  PqOpq make_training_copy(ailego::AllocationBudget budget) const;
 
   //! Operates on packed fp32 data, leaving it rotated by the final matrix.
   //! train_codebook must refresh its centroid pointer cache each round.

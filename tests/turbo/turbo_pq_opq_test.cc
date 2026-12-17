@@ -144,7 +144,8 @@ TEST(PqOpq, FailedCodebookStopsBeforeReconstructionAndPreservesRotation) {
   ASSERT_EQ(0, live.init(2, DataType::kFp32, opq_params()));
   std::string before, after;
   ASSERT_EQ(0, live.serialize(&before));
-  auto candidate = live.make_training_copy();
+  auto candidate =
+      live.make_training_copy(zvec::ailego::AllocationBudget::kHeap);
   float data[] = {1, 0, 0, 1};
   const float target[] = {0, 1, -1, 0};
   int rounds = 0, reconstructions = 0;

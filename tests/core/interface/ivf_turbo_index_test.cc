@@ -2169,6 +2169,98 @@ uint32_t PagedPqSampleCount(uint32_t dim) {
   return 0;
 }
 
+TEST(IVFPqStorage, PreservesSuppliedTrainingOptionsAndDefersPq4Sdc) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr uint32_t dim = 24, chunks = 6;
+  core::IndexQueryMeta qmeta(core::IndexMeta::DT_FP32, dim);
+  auto heap =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          dim);
+  auto buffered = std::make_shared<BufferedInput>(qmeta, "ivf_options.input");
+  std::mt19937 rng(963);
+  std::normal_distribution<float> value;
+  ailego::NumericalVector<float> row(dim);
+  for (uint32_t i = 0; i < kPqCount; ++i) {
+    for (uint32_t j = 0; j < dim; ++j) row[j] = value(rng);
+    heap->emplace(i, row);
+    ASSERT_EQ(0, buffered->add(i, row.data()));
+  }
+  ASSERT_EQ(0, buffered->prepare());
+
+  ailego::Params descriptor;
+  descriptor.set("num_chunk", chunks);
+  auto training = descriptor;
+  training.set("use_zero_mean", true);
+  training.set("rotate_type", std::string("opq"));
+  training.set("opq_iter", 1U);
+  training.set("opq_pq_iter", 1U);
+  training.set("thread_count", 2U);
+  ailego::Params options;
+  options.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
+  const size_t table = AllocationProbe::Measure<turbo::PqModel::Vector<float>>(
+      [](auto &v) { v.resize(chunks * 16 * 16); });
+
+  for (const auto *name :
+       {"PqInt4Quantizer", "PqInt8Quantizer", "PqFastQuantizer"}) {
+    SCOPED_TRACE(name);
+    core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+    meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+    meta.set_quantizer(name, 0, descriptor);
+    for (bool pooled : {false, true}) {
+      SCOPED_TRACE(pooled);
+      core::IndexHolder::Pointer input = heap;
+      if (pooled) input = buffered;
+      auto pq = core::IndexFactory::CreateQuantizer(name);
+      ASSERT_TRUE(pq);
+      ASSERT_EQ(0, pq->init(meta, training));
+      // init already includes the rotation. Training adds the global mean.
+      const size_t expected = pq->serialized_size() + dim * sizeof(float);
+      auto builder = core::IndexFactory::CreateBuilder("IVFBuilder");
+      ASSERT_TRUE(builder);
+      ASSERT_EQ(0, builder->init(meta, options, pq));
+      ASSERT_EQ(0, builder->train(input));
+      auto *pq4 = dynamic_cast<turbo::PqInt4Quantizer *>(pq.get());
+      AllocationProbe sdc{table, false, 1};
+      sdc.aligned = true;
+      if (pq4) {
+        ASSERT_EQ(0, sdc.run([&] { return builder->build(input); }));
+        EXPECT_EQ(0, sdc.hits.load());
+      } else {
+        ASSERT_EQ(0, builder->build(input));
+      }
+      std::string model;
+      ASSERT_EQ(0, pq->serialize(&model));
+      ASSERT_EQ(expected, model.size());
+      auto loaded = core::IndexFactory::CreateQuantizer(name);
+      ASSERT_TRUE(loaded);
+      ASSERT_EQ(0, loaded->configure(meta, descriptor));
+      ASSERT_EQ(0, loaded->deserialize(model));
+      std::string saved;
+      ASSERT_EQ(0, loaded->serialize(&saved));
+      EXPECT_TRUE(model == saved);
+
+      if (!pq4) continue;
+      // Explicit graph preparation is the first request for a resident table.
+      EXPECT_EQ(core::IndexError_NoMemory,
+                sdc.run([&] { return pq4->prepare_build(); }));
+      EXPECT_EQ(1, sdc.hits.load());
+      const uint8_t a[] = {0x10, 0x32, 0x54}, b[] = {0x67, 0x89, 0xab};
+      const float direct = pq4->calc_distance_dp_dp(a, b);
+      auto sym = pq4->sym_distance(a, qmeta);
+      ASSERT_TRUE(sym.valid());
+      ASSERT_EQ(0, pq4->prepare_build());
+      const float prepared = pq4->calc_distance_dp_dp(a, b);
+      EXPECT_NEAR(prepared, direct, 1e-5f * std::max(1.0f, prepared));
+      EXPECT_FLOAT_EQ(prepared, sym(b));
+    }
+  }
+}
+
 TEST(IVFPqStorage, BufferedRebuildPublishesOnlyOnSuccess) {
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   const auto previous = pool.capacity();

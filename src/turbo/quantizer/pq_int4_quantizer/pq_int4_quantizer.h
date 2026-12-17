@@ -74,7 +74,7 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   // Read-only ADC queries use their own LUT and do not need this table.
   int prepare_build() override try {
     if (!model_.dist_table || model_.dist_table->empty()) {
-      compute_dist_table(model_);
+      model_.dist_table = compute_dist_table(model_);
     }
     return 0;
   } catch (const std::bad_alloc &) {
@@ -188,7 +188,8 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   void subtract_center(T *vec) const;
 
   //! Compute the centroid-to-centroid distance table for SDC.
-  void compute_dist_table(PqModel &model) const;
+  std::shared_ptr<const PqModel::Vector<float>> compute_dist_table(
+      const PqModel &model) const;
 
   //! Compute ||c_m[j]||^2 for every sub-centroid, consumed by
   //! build_centroid_distance_table().  Built in train() and deserialize().
