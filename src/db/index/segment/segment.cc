@@ -1180,7 +1180,14 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
   // write FTS index
   if (legacy) {
     for (const auto &[column, tokens] : *legacy) {
-      auto result = column->insert_tokens(doc_ids_.size(), tokens);
+      if (!tokens) {
+        const auto &name = column->field_schema()->name();
+        s = fts_indexer_->insert(name, doc_ids_.size(),
+                                 doc.get_ref<std::string>(name));
+        CHECK_RETURN_STATUS(s);
+        continue;
+      }
+      auto result = column->insert_tokens(doc_ids_.size(), *tokens);
       if (!result) {
         return result.error();
       }
@@ -1262,6 +1269,7 @@ Status SegmentImpl::apply_logged(Doc &doc, PublicationLock *segment,
       doc, {reinterpret_cast<const char *>(bytes.data()), bytes.size()});
   CHECK_RETURN_STATUS(status);
   logged = true;
+  std::vector<uint8_t>().swap(bytes);
   switch (doc.get_operator()) {
     case Operator::INSERT:
     case Operator::UPDATE:

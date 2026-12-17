@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/core/framework/index_factory.h>
+#include <zvec/db/doc.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/index/column/fts_column/fts_ast_rewriter.h"
@@ -239,6 +240,29 @@ TEST_F(FtsReaderTest, RepeatedPhraseTermsShareStorageAndAdvanceIndependently) {
   EXPECT_EQ(0u, (*first)->next().value());
   EXPECT_EQ(2u, (*first)->next().value());
   EXPECT_EQ(0u, (*last)->next().value());
+}
+
+TEST_F(FtsReaderTest, WideLegacyRowBoundsCachedTokensBeforeWal) {
+  auto params = std::make_shared<zvec::FtsIndexParams>("whitespace");
+  FieldSchema second("other", DataType::STRING, true, params);
+  ASSERT_TRUE(legacy_->create_field_indexer(second).ok());
+  std::string large;
+  for (size_t i = 0; i < 40000; ++i) {
+    large += "word ";
+  }
+  Doc doc;
+  doc.set_operator(Operator::INSERT);
+  doc.set("text", large);
+  doc.set("other", std::string("small"));
+  FtsIndexer::PreparedWrite pending;
+  ASSERT_TRUE(legacy_->prepare_write(doc, &pending).ok());
+  ASSERT_EQ(2u, pending.size());
+  for (const auto &[column, tokens] : pending) {
+    EXPECT_EQ(column->field_schema()->name() == "other", tokens.has_value());
+  }
+  doc.set("text", large + std::string(kMaxTokenBytes + 1, 'x'));
+  pending.clear();
+  EXPECT_FALSE(legacy_->prepare_write(doc, &pending).ok());
 }
 
 TEST_F(FtsReaderTest, LongLegacyKeysRetainTheirPrefixAcrossPositionReads) {

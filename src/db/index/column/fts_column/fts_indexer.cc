@@ -14,6 +14,7 @@
 
 #include "fts_indexer.h"
 #include <filesystem>
+#include <stdexcept>
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/doc.h>
@@ -364,13 +365,21 @@ Result<std::vector<fts::Token>> AnalyzeNewText(
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
                                     "Cannot prepare legacy FTS tokens"});
+} catch (const std::length_error &) {
+  return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                    "Legacy FTS tokens exceed capacity"});
 }
 }  // namespace
 
-Status FtsIndexer::prepare_write(const Doc &doc, PreparedWrite *pending) const {
+Status FtsIndexer::prepare_write(const Doc &doc, PreparedWrite *pending) const
+    try {
   if (doc.get_operator() == Operator::DELETE) {
     return Status::OK();
   }
+  // A single column can reuse its token vector without growing the peak.
+  // Bound the retained vectors for wide rows and reanalyze uncached fields
+  // individually after WAL admission.
+  size_t remaining = 1u << 20;
   for (const auto &[name, indexer] : indexers_) {
     if (!doc.has_value(name)) {
       continue;
@@ -387,9 +396,28 @@ Status FtsIndexer::prepare_write(const Doc &doc, PreparedWrite *pending) const {
     if (!tokens) {
       return tokens.error();
     }
-    pending->emplace_back(indexer, std::move(*tokens));
+    if (indexers_.size() > 1) {
+      size_t bytes = tokens->capacity() * sizeof(fts::Token);
+      for (const auto &token : *tokens) {
+        if (bytes > remaining || token.text.capacity() >= remaining - bytes) {
+          bytes = remaining + 1;
+          break;
+        }
+        bytes += token.text.capacity() + 1;
+      }
+      if (bytes > remaining) {
+        pending->push_back({indexer, std::nullopt});
+        continue;
+      }
+      remaining -= bytes;
+    }
+    pending->push_back({indexer, std::move(*tokens)});
   }
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, "Cannot prepare legacy FTS fields"};
+} catch (const std::length_error &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, "Legacy FTS fields exceed capacity"};
 }
 
 Status FtsIndexer::insert(const std::string &field_name, uint32_t seg_doc_id,
