@@ -28,6 +28,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/interface/index_factory.h>
 #include "algorithm/cluster/vector_mean.h"
+#include "turbo/quantizer/common/pq_training.h"
 #include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/owned_vector_holder.h"
@@ -435,20 +436,16 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
   // Graph construction uses raw vectors; encoding and ADC search do not need
   // the num_chunk * 256 * 256 SDC table.
   qp.set("precompute_sdc", false);
-  if (ShouldBudgetWorkspace(holder_.get()))
-    quantizer_->set_memory_policy(ailego::AllocationBudget::kWorkspace,
-                                  CreatePqScratch);
-  int ret = quantizer_->init(build_meta_, qp);
-  if (ret != 0) {
-    LOG_ERROR("PqInt8Quantizer init failed, ret=%d", ret);
-    return ret;
-  }
-
   // Keep the legacy prefix and sample order without materializing a second
   // training holder. The quantizer copies only its selected training rows.
   IndexHolder::Pointer training_holder = std::make_shared<PrefixIndexHolder>(
       holder_, max_train_sample_count_, build_meta_);
-  ret = quantizer_->train(std::move(training_holder));
+  const bool budgeted = ShouldBudgetWorkspace(holder_.get());
+  int ret = turbo::PqTraining::TrainForBuild(
+      *quantizer_, build_meta_, qp, std::move(training_holder), pq_thread_count,
+      budgeted ? ailego::AllocationBudget::kWorkspace
+               : ailego::AllocationBudget::kHeap,
+      CreatePqScratch);
   if (ret != 0) {
     LOG_ERROR("PqInt8Quantizer train failed, ret=%d", ret);
     return ret;

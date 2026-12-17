@@ -610,14 +610,16 @@ TYPED_TEST(PqPublication, PagedWorkerFailureAndBudgetRefusalPreserveModel) {
   fail = false;
   {
     TypeParam pq;
-    pq.set_memory_policy(ailego::AllocationBudget::kWorkspace,
-                         [](size_t bytes, auto *out) {
-                           *out = std::make_shared<PqTestStorage>(bytes, fail);
-                           return 0;
-                         });
+    pq.set_memory_policy(ailego::AllocationBudget::kWorkspace);
+    auto train = [&] {
+      return PqTraining::Train(pq, input, 2, [](size_t bytes, auto *out) {
+        *out = std::make_shared<PqTestStorage>(bytes, fail);
+        return 0;
+      });
+    };
     ASSERT_EQ(0, pq.init(TrainingMeta(), params));
     ASSERT_GT(pool.external_used(), baseline);
-    ASSERT_EQ(0, pq.train(input));
+    ASSERT_EQ(0, train());
     Snapshot before;
     before.capture(pq);
     const size_t resident = pool.external_used();
@@ -633,7 +635,7 @@ TYPED_TEST(PqPublication, PagedWorkerFailureAndBudgetRefusalPreserveModel) {
                 return core::IndexError_WriteData;
               }));
     fail = true;
-    EXPECT_EQ(core::IndexError_WriteData, pq.train(input));
+    EXPECT_EQ(core::IndexError_WriteData, train());
     EXPECT_EQ(resident, pool.external_used());
     before.check(pq);
     fail = false;
@@ -644,13 +646,13 @@ TYPED_TEST(PqPublication, PagedWorkerFailureAndBudgetRefusalPreserveModel) {
       EXPECT_EQ(core::IndexError_NoMemory, pq.serialize(&output));
       EXPECT_EQ("unchanged", output);
       EXPECT_EQ(core::IndexError_NoMemory, pq.deserialize(streamed));
-      EXPECT_EQ(core::IndexError_NoMemory, pq.train(input));
+      EXPECT_EQ(core::IndexError_NoMemory, train());
     }
     EXPECT_EQ(resident, pool.external_used());
     before.check(pq);
     ASSERT_EQ(0, pq.deserialize(streamed));
     before.check(pq);
-    ASSERT_EQ(0, pq.train(input));
+    ASSERT_EQ(0, train());
     TypeParam heap;
     ASSERT_EQ(0, heap.init(TrainingMeta(), params));
     ASSERT_EQ(0, heap.deserialize(streamed));
@@ -695,13 +697,13 @@ TEST_F(PqTrainingBudgetTest, PagedOpqReloadsOnHeap) {
   params.set("opq_pq_iter", 1U);
   params.set("num_chunk", 3U);
   params.set("use_zero_mean", true);
-  pq.set_memory_policy(ailego::AllocationBudget::kWorkspace,
-                       [](size_t bytes, auto *out) {
-                         *out = std::make_shared<PqTestStorage>(bytes, false);
-                         return 0;
-                       });
+  pq.set_memory_policy(ailego::AllocationBudget::kWorkspace);
   ASSERT_EQ(0, pq.init(TrainingMeta(), params));
-  ASSERT_EQ(0, pq.train(MakeSource<IndexMeta::DT_FP32>(257, kDim)));
+  auto input = MakeSource<IndexMeta::DT_FP32>(257, kDim);
+  ASSERT_EQ(0, PqTraining::Train(pq, input, 2, [](size_t bytes, auto *out) {
+              *out = std::make_shared<PqTestStorage>(bytes, false);
+              return 0;
+            }));
   Snapshot snapshot;
   snapshot.capture(pq);
   PqInt8Quantizer heap;
@@ -743,7 +745,7 @@ TYPED_TEST(PqPublication, ChunkAndTableFailuresPreserveTrainedOrRestoredModel) {
             ? AllocationProbe::Measure<PqModel::Vector<uint8_t>>(
                   [](auto &v) { v.resize(kWidth * sizeof(float)); })
             : AllocationProbe::Measure<PqModel::Vector<float>>(
-                  [](auto &v) { v.resize(2 * k * k); });
+                  [&](auto &v) { v.resize(2 * k * k); });
     AllocationProbe table{bytes, false, 1};
     table.aligned = true;
     EXPECT_EQ(core::IndexError_NoMemory, table.train(*pq, input));

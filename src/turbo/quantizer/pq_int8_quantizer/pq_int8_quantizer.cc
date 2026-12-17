@@ -184,12 +184,17 @@ void PqInt8Quantizer::setup_chunk_offsets() {
   }
 }
 
+int PqTraining::Train(PqInt8Quantizer &pq, core::IndexHolder::Pointer holder,
+                      uint32_t workers, ScratchFactory scratch) {
+  return TrainImpl(pq, std::move(holder), workers, scratch, "PqInt8Quantizer",
+                   [&](PqModel &candidate) {
+                     if (pq.precompute_sdc_) pq.compute_dist_table(candidate);
+                     pq.compute_sub_centroid_norms(candidate);
+                   });
+}
+
 int PqInt8Quantizer::train(IndexHolder::Pointer holder) {
-  return PqTraining::Train(*this, std::move(holder), thread_count_,
-                           "PqInt8Quantizer", [this](PqModel &candidate) {
-                             if (precompute_sdc_) compute_dist_table(candidate);
-                             compute_sub_centroid_norms(candidate);
-                           });
+  return PqTraining::Train(*this, std::move(holder), thread_count_);
 }
 
 void PqInt8Quantizer::build_centroid_ptrs_cache(PqModel &model) const {

@@ -101,6 +101,8 @@ class PqOpq {
 
  private:
   void rotate_batch(const float *input, size_t num, float *output) const;
+  bool converged(const char *name, uint32_t iteration, float mse,
+                 float previous) const;
 
   static constexpr float kMinImprovement = 1e-4f;
   std::shared_ptr<OpqRotator> preprocessor_;

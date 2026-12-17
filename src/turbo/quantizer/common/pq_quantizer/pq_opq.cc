@@ -51,6 +51,14 @@ PqOpq PqOpq::make_training_copy() const {
   return result;
 }
 
+bool PqOpq::converged(const char *name, uint32_t iteration, float mse,
+                      float previous) const {
+  LOG_INFO("%s OPQ round %u/%u: reconstruction mse=%f", name, iteration + 1,
+           opq_iter_, mse);
+  return iteration > 0 &&
+         (mse >= previous || previous - mse <= previous * kMinImprovement);
+}
+
 int PqOpq::train(void *data, size_t num, const char *name,
                  const TrainCodebook &train_codebook,
                  const Reconstruct &reconstruct) {
@@ -66,12 +74,7 @@ int PqOpq::train(void *data, size_t num, const char *name,
     rotate_batch(x.data(), num, rotated);
     if (int ret = train_codebook(opq_pq_iter_); ret != 0) return ret;
     float mse = reconstruct(rotated, num, x_hat.data());
-    LOG_INFO("%s OPQ round %u/%u: reconstruction mse=%f", name, it + 1,
-             opq_iter_, mse);
-    if (it > 0 &&
-        (mse >= prev_mse || (prev_mse - mse) <= prev_mse * kMinImprovement)) {
-      break;
-    }
+    if (converged(name, it, mse, prev_mse)) break;
     prev_mse = mse;
     if (int ret = preprocessor_->fit(x.data(), x_hat.data(), num); ret != 0)
       return ret;
@@ -143,11 +146,7 @@ int PqOpq::train_rows(size_t num, const char *name,
       }
     }
     const float mse = static_cast<float>(error / num);
-    LOG_INFO("%s OPQ round %u/%u: reconstruction mse=%f", name, iter + 1,
-             opq_iter_, mse);
-    if (iter > 0 &&
-        (mse >= previous || previous - mse <= previous * kMinImprovement))
-      break;
+    if (converged(name, iter, mse, previous)) break;
     previous = mse;
     ret = preprocessor_->fit_rows(num, [&](size_t first, size_t count, float *x,
                                            float *x_hat) {

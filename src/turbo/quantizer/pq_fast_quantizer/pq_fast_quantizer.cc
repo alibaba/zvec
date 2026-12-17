@@ -184,15 +184,20 @@ void PqFastQuantizer::build_centroid_ptrs_cache(PqModel &model) const {
   }
 }
 
+int PqTraining::Train(PqFastQuantizer &pq, core::IndexHolder::Pointer holder,
+                      uint32_t workers, ScratchFactory scratch) {
+  return TrainImpl(
+      pq, std::move(holder), workers, scratch, "PqFastQuantizer",
+      [&](PqModel &candidate) { pq.compute_sub_centroid_norms(candidate); });
+}
+
 int PqFastQuantizer::train(IndexHolder::Pointer holder) {
   return train(holder, static_cast<int>(thread_count_));
 }
 
 int PqFastQuantizer::train(IndexHolder::Pointer holder, int thread_count) {
-  return PqTraining::Train(
-      *this, std::move(holder), static_cast<uint32_t>(thread_count),
-      "PqFastQuantizer",
-      [this](PqModel &candidate) { compute_sub_centroid_norms(candidate); });
+  return PqTraining::Train(*this, std::move(holder),
+                           static_cast<uint32_t>(thread_count));
 }
 
 // ---------------------------------------------------------------------------
