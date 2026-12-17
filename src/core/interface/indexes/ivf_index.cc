@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstring>
 #include <memory>
 #include <new>
 #include <string>
 #include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
@@ -462,15 +464,34 @@ int IVFIndex::dump_and_open() {
 int IVFIndex::_dense_fetch(const uint32_t doc_id,
                            VectorDataBuffer *vector_data_buffer) try {
   if (is_trained_) {
-    if (!proxima_index_meta_.quantizer_name().empty()) {
-      auto provider = streamer_->create_provider();
+    const auto &streamer = static_cast<const core::IVFStreamer &>(*streamer_);
+    const size_t input_size = input_vector_meta_.element_size();
+    // Legacy postings can be narrower than the input even without a Turbo
+    // quantizer. The provider knows whether original vectors were stored.
+    if (streamer.quantizer() ||
+        (!reformer_ && streamer.posting_meta().element_size() != input_size)) {
+      auto provider = streamer.create_provider();
       if (!provider) return core::IndexError_NoReady;
       core::IndexStorage::MemoryBlock vector;
       int ret = provider->get_vector(doc_id, vector);
       if (ret != 0) return ret;
       DenseVectorBuffer buffer;
-      buffer.data.assign(static_cast<const char *>(vector.data()),
-                         input_vector_meta_.element_size());
+      const auto *bytes = static_cast<const char *>(vector.data());
+      if (provider->element_size() == input_size) {
+        buffer.data.assign(bytes, input_size);
+      } else if (provider->data_type() == IndexMeta::DT_FP16 &&
+                 input_vector_meta_.data_type() == IndexMeta::DT_FP32 &&
+                 provider->dimension() == input_vector_meta_.dimension()) {
+        buffer.data.resize(input_size);
+        for (size_t i = 0; i < input_vector_meta_.dimension(); ++i) {
+          uint16_t half;
+          std::memcpy(&half, bytes + i * sizeof(half), sizeof(half));
+          const float value = ailego::FloatHelper::ToFP32(half);
+          std::memcpy(&buffer.data[i * sizeof(value)], &value, sizeof(value));
+        }
+      } else {
+        return core::IndexError_Mismatch;
+      }
       vector_data_buffer->vector_buffer = std::move(buffer);
       return 0;
     }
@@ -509,12 +530,12 @@ int IVFIndex::_collect_dense_result(
     core::IndexContext::Pointer &context) {
   int ret = Index::_collect_dense_result(query, query_meta, search_param,
                                          result, context);
-  if (ret != 0 || proxima_index_meta_.quantizer_name().empty() ||
-      !context->fetch_vector())
-    return ret;
+  // Legacy indexes may have a quantizer descriptor but no Turbo codes.
+  const auto &streamer = static_cast<const core::IVFStreamer &>(*streamer_);
+  if (ret != 0 || !context->fetch_vector() || !streamer.quantizer()) return ret;
   result->reverted_vector_list_.clear();
   if (result->doc_list_.empty()) return 0;
-  auto provider = streamer_->create_provider();
+  auto provider = streamer.create_provider();
   if (!provider) return core::IndexError_NoReady;
   result->reverted_vector_list_.reserve(result->doc_list_.size());
   for (const auto &doc : result->doc_list_) {
