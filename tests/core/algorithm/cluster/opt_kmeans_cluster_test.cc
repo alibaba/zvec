@@ -148,13 +148,31 @@ TEST(OptKmeansCluster, CosineRecordsKeepNormSeparateFromLloydCoordinates) {
       ASSERT_EQ(0, cluster->classify(threads, centroids));
       for (const auto &c : centroids) EXPECT_EQ(32u, c.similars().size());
 
-      // Lloyd returns only the coordinates. Both groups contain identical rows.
+      // Lloyd trains on coordinates only, then emits full records matching
+      // `meta` (coordinates + trailing unit norm) so centroids can be
+      // serialized, labeled, classified, and reused as seeds.
       ASSERT_EQ(0, cluster->cluster(threads, centroids));
       ASSERT_EQ(seeds.size(), centroids.size());
       const size_t bytes = meta.element_size() - meta.extra_meta_size();
       for (size_t i = 0; i < seeds.size(); ++i) {
-        EXPECT_EQ(seeds[i].buffer().substr(0, bytes), centroids[i].buffer());
+        ASSERT_EQ(meta.element_size(), centroids[i].size());
+        EXPECT_TRUE(centroids[i].is_matched(meta));
+        EXPECT_EQ(seeds[i].buffer().substr(0, bytes),
+                  centroids[i].buffer().substr(0, bytes));
+        float norm = 0.0f;
+        std::memcpy(&norm, centroids[i].buffer().data() + bytes, sizeof(norm));
+        EXPECT_FLOAT_EQ(1.0f, norm);
       }
+      IndexBundle::Pointer bundle;
+      ASSERT_EQ(0, IndexCluster::Serialize(meta, centroids, &bundle));
+      IndexCluster::CentroidList restored;
+      ASSERT_EQ(0, IndexCluster::Deserialize(meta, bundle, &restored));
+      ASSERT_EQ(seeds.size(), restored.size());
+      ASSERT_EQ(0, cluster->label(threads, centroids, &labels));
+      for (size_t i = 0; i < labels.size(); ++i) EXPECT_EQ(i % 2, labels[i]);
+      ASSERT_EQ(0, cluster->classify(threads, centroids));
+      for (const auto &c : centroids) EXPECT_EQ(32u, c.similars().size());
+      ASSERT_EQ(0, cluster->cluster(threads, centroids));
     }
   }
 }
@@ -232,7 +250,14 @@ TEST(OptKmeansCluster, CosineAutoPagingIgnoresTrailingNorm) {
   }
   ASSERT_EQ(1u, centroids.size());
   EXPECT_EQ(count, centroids.front().follows());
-  EXPECT_EQ(record.substr(0, coord_bytes), centroids.front().buffer());
+  ASSERT_EQ(meta.element_size(), centroids.front().size());
+  EXPECT_TRUE(centroids.front().is_matched(meta));
+  EXPECT_EQ(record.substr(0, coord_bytes),
+            centroids.front().buffer().substr(0, coord_bytes));
+  float norm = 0.0f;
+  std::memcpy(&norm, centroids.front().buffer().data() + coord_bytes,
+              sizeof(norm));
+  EXPECT_FLOAT_EQ(1.0f, norm);
 }
 
 TEST(OptKmeansCluster, RotatedIntegerCentroidsUseDecodedCoordinates) {

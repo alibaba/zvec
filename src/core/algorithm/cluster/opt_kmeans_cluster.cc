@@ -137,8 +137,19 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
         return;
       }
     }
-    centroid.mutable_buffer()->assign(reinterpret_cast<const char *>(data),
-                                      bytes);
+    const size_t coord_bytes =
+        IndexMeta::ElementSizeof(meta_.data_type(), meta_.dimension());
+    std::string &record = *centroid.mutable_buffer();
+    record.resize(bytes);
+    std::memcpy(record.data(), data, coord_bytes);
+    if (bytes > coord_bytes) {
+      std::memset(record.data() + coord_bytes, 0, bytes - coord_bytes);
+      if (meta_.metric_name() == "Cosine" &&
+          meta_.extra_meta_size() == sizeof(float)) {
+        const float norm = 1.0f;
+        std::memcpy(record.data() + bytes - sizeof(norm), &norm, sizeof(norm));
+      }
+    }
   }
 
   class TrainingMatrix final : public ailego::LloydClusterMatrixStorage {
@@ -836,10 +847,7 @@ class TypedOptKmeansAlgorithm final : public OptKmeansAlgorithm {
                                     algorithm.centroids().count());
     }
     candidate.resize(algorithm.centroids().count());
-    const size_t bytes =
-        record_dimension_
-            ? meta_.element_size()
-            : IndexMeta::ElementSizeof(meta_.data_type(), meta_.dimension());
+    const size_t bytes = meta_.element_size();
     typename Algorithm::template Vector<float> zero;
     for (size_t i = 0; i < candidate.size(); ++i) {
       const auto &item = algorithm.context().clusters()[i];
