@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#if defined(__linux__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -81,6 +84,56 @@ TEST(OpqRotator, FromSerializedRestoresStoredMatrix) {
 TEST(OpqRotator, FromSerializedRejectsEmptyInput) {
   EXPECT_EQ(nullptr, zvec::turbo::OpqRotator::from_serialized(nullptr, 0));
 }
+
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__SANITIZE_ADDRESS__)
+TEST(OpqRotator, BudgetedProductsFitMuslThreadStack) {
+  using zvec::turbo::OpqRotator;
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  pthread_attr_t attr;
+  ASSERT_EQ(0, pthread_attr_init(&attr));
+  auto destroy = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pthread_attr_destroy(&attr)); });
+  ASSERT_EQ(0, pthread_attr_setstacksize(&attr, 128 * 1024));
+
+  // Exercise both covariance and rotation writeback at sizes where Eigen
+  // used to pack large panels on the worker's stack.
+  for (size_t dim : {192U, 384U}) {
+    SCOPED_TRACE(dim);
+    OpqRotator::Pointer rotator;
+    ASSERT_EQ(
+        0, OpqRotator::create_for_training(
+               dim, &rotator, 42, zvec::ailego::AllocationBudget::kWorkspace));
+    std::vector<float> x(dim * dim);
+    for (size_t i = 0; i < dim; ++i) x[i * dim + i] = 1.0f;
+    int status = -1;
+    auto fit = [&] {
+      status = rotator->fit(x.data(), x.data(), dim);
+      if (status != 0) return;
+      status = rotator->fit_rows(
+          dim, [&](size_t first, size_t count, float *a, float *b) {
+            std::copy_n(x.data() + first * dim, count * dim, a);
+            std::copy_n(a, count * dim, b);
+            return 0;
+          });
+    };
+    pthread_t thread;
+    auto run = [](void *job) -> void * {
+      (*static_cast<decltype(fit) *>(job))();
+      return nullptr;
+    };
+    ASSERT_EQ(0, pthread_create(&thread, &attr, run, &fit));
+    ASSERT_EQ(0, pthread_join(thread, nullptr));
+    ASSERT_EQ(0, status);
+    std::vector<float> out(dim);
+    rotator->apply(x.data(), out.data());
+    EXPECT_NEAR(1.0f, out[0], 1e-5f);
+  }
+}
+#endif
 
 TEST(OpqRotator, BudgetedTrainingIsAtomicAndRetriesWithSmallTiles) {
   using zvec::ailego::MemoryReservation;
