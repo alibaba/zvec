@@ -694,7 +694,35 @@ Result<void> FtsColumnIndexer::insert(uint64_t seg_doc_id,
     return tl::make_unexpected(pipeline.error());
   }
   // Tokenize
-  std::vector<Token> tokens = (*pipeline)->process(text);
+  return insert_tokens(seg_doc_id, (*pipeline)->process(text));
+}
+
+Status FtsColumnIndexer::check_migration_terms() const {
+  if (!ctx_) {
+    return Status::OK();  // Already in the native format.
+  }
+  auto options = ctx_->read_opts_;
+  options.fill_cache = false;
+  options.total_order_seek = true;
+  options.verify_checksums = true;
+  std::unique_ptr<rocksdb::Iterator> it(
+      ctx_->db_->NewIterator(options, postings_cf_));
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    if (it->key().size() > kMaxTokenBytes) {
+      return Status::NotSupported("Cannot migrate FTS field '", field_name_,
+                                  "': a legacy token exceeds ", kMaxTokenBytes,
+                                  " bytes");
+    }
+  }
+  if (!it->status().ok()) {
+    return Status::InternalError("Cannot check FTS dictionary for migration: ",
+                                 it->status().ToString());
+  }
+  return Status::OK();
+}
+
+Result<void> FtsColumnIndexer::insert_tokens(uint64_t seg_doc_id,
+                                             const std::vector<Token> &tokens) {
   const uint32_t doc_len = static_cast<uint32_t>(tokens.size());
 
   // Aggregate position lists by term

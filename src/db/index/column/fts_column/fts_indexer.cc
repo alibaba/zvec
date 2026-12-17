@@ -344,17 +344,50 @@ Status FtsIndexer::remove_field_indexer(const std::string &field_name) {
   return Status::OK();
 }
 
-Status FtsIndexer::prepare_write(const Doc &doc) const {
+namespace {
+// Apply the native dictionary limit only to new writes and DDL backfills.
+Result<std::vector<fts::Token>> AnalyzeNewText(
+    const fts::FtsColumnIndexerPtr &field, const std::string &text) try {
+  auto pipeline = field->write_pipeline();
+  if (!pipeline) {
+    return tl::make_unexpected(pipeline.error());
+  }
+  auto tokens = (*pipeline)->process(text);
+  for (const auto &token : tokens) {
+    if (token.text.size() > fts::kMaxTokenBytes) {
+      return tl::make_unexpected(Status::InvalidArgument(
+          "FTS token exceeds ", fts::kMaxTokenBytes, " bytes in field '",
+          field->field_schema()->name(), "'"));
+    }
+  }
+  return tokens;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                    "Cannot prepare legacy FTS tokens"});
+}
+}  // namespace
+
+Status FtsIndexer::prepare_write(const Doc &doc, PreparedWrite *pending) const {
   if (doc.get_operator() == Operator::DELETE) {
     return Status::OK();
   }
   for (const auto &[name, indexer] : indexers_) {
-    if (doc.has_value(name)) {
+    if (!doc.has_value(name)) {
+      continue;
+    }
+    // Replay must accept keys already acknowledged by an older writer.
+    if (!pending) {
       auto pipeline = indexer->write_pipeline();
       if (!pipeline) {
         return pipeline.error();
       }
+      continue;
     }
+    auto tokens = AnalyzeNewText(indexer, doc.get_ref<std::string>(name));
+    if (!tokens) {
+      return tokens.error();
+    }
+    pending->emplace_back(indexer, std::move(*tokens));
   }
   return Status::OK();
 }
@@ -366,7 +399,11 @@ Status FtsIndexer::insert(const std::string &field_name, uint32_t seg_doc_id,
     return Status::NotFound("FtsIndexer::insert: field not found: ",
                             field_name);
   }
-  auto ret = it->second->insert(seg_doc_id, text);
+  auto tokens = AnalyzeNewText(it->second, text);
+  if (!tokens) {
+    return tokens.error();
+  }
+  auto ret = it->second->insert_tokens(seg_doc_id, *tokens);
   if (!ret.has_value()) {
     return Status::InternalError("FtsIndexer::insert failed: ", field_name, " ",
                                  ret.error().message());

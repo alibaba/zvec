@@ -158,7 +158,9 @@ class FtsIndexer {
   Status remove_field_indexer(const std::string &field_name);
 
   // Resolve the pipelines this document needs before its write becomes durable.
-  Status prepare_write(const Doc &doc) const;
+  using PreparedWrite =
+      std::vector<std::pair<fts::FtsColumnIndexerPtr, std::vector<fts::Token>>>;
+  Status prepare_write(const Doc &doc, PreparedWrite *pending = nullptr) const;
 
   // Insert a document's text into a specific field's indexer.
   Status insert(const std::string &field_name, uint32_t seg_doc_id,

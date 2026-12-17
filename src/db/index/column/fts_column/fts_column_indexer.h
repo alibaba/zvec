@@ -143,6 +143,9 @@ class FtsColumnIndexer {
    *  \return Result<void> on success, or Status on failure
    */
   Result<void> insert(uint64_t seg_doc_id, const std::string &text);
+  Result<void> insert_tokens(uint64_t seg_doc_id,
+                             const std::vector<Token> &tokens);
+  Status check_migration_terms() const;
 
   /*! Flush in-memory statistics to RocksDB (called before segment dump)
    *  \return Result<void> on success, or Status on failure

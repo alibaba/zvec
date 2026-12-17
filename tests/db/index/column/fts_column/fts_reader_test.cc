@@ -243,10 +243,17 @@ TEST_F(FtsReaderTest, RepeatedPhraseTermsShareStorageAndAdvanceIndependently) {
 
 TEST_F(FtsReaderTest, LongLegacyKeysRetainTheirPrefixAcrossPositionReads) {
   const std::string long_key((1u << 20) + 1, 'q');
-  ASSERT_TRUE(legacy_->insert("text", 0, long_key + " word " + long_key).ok());
-  ASSERT_TRUE(legacy_->insert("text", 1, "word " + long_key).ok());
-  ASSERT_TRUE(legacy_->flush().ok());
+  // Current writes and backfills reject these keys. Seed the historical
+  // layout directly through the same raw column path used by WAL replay.
+  ASSERT_FALSE(legacy_->insert("text", 0, long_key).ok());
   auto column = legacy_->get("text");
+  ASSERT_TRUE(column->insert(0, long_key + " word " + long_key));
+  ASSERT_TRUE(column->insert(1, "word " + long_key));
+  ASSERT_TRUE(legacy_->flush().ok());
+  FtsQueryParams params;
+  params.topk = 2;
+  auto hits = column->search(TermNode(long_key), params);
+  ASSERT_TRUE(hits && hits->size() == 2);
   auto *ctx = column->ctx();
   auto reader = LegacyFtsReader::Create(
       {ctx, nullptr, column->postings_cf(), column->positions_cf(),

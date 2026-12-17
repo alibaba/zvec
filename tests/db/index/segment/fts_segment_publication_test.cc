@@ -20,6 +20,7 @@
 #include <zvec/db/collection.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/global_resource.h"
 #include "db/fts_writing_collection.h"
 #include "db/index/column/fts_column/fts_types.h"
 #include "db/index/common/scalar_index_directory.h"
@@ -531,6 +532,85 @@ TEST_P(FtsSegmentPublicationTest, CollectionOptimizeCommitsCustomReplacement) {
     EXPECT_EQ((*after)[i]->score(), (*again)[i]->score());
   }
   ASSERT_TRUE((*reopened)->close().ok());
+}
+
+TEST_P(FtsSegmentPublicationTest,
+       LegacyLongTermSurvivesReplayAndRefusedUpgrade) {
+  // Initialize collection defaults before the first query pins cache pages.
+  GlobalResource::Instance().initialize();
+  ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(64u << 20));
+  const auto dir = path_ + "/long";
+  auto schema = schema_;
+  schema.set_max_doc_count_per_segment(1000);
+  const CollectionOptions options{false, GetParam()};
+  auto collection = internal::CreateLegacyFtsCollection(dir, schema, options);
+  ASSERT_TRUE(collection);
+  const std::string term(fts::kMaxTokenBytes + 1, 'z');
+  Doc doc;
+  doc.set_pk("archived");
+  doc.set("text", term);
+  std::vector<Doc> rejected{doc};
+  auto result = (*collection)->insert(rejected);
+  ASSERT_TRUE(result && !result->front().ok());
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+
+  // Simulate a historical writer that acknowledged this row before crashing.
+  {
+    auto manifest = VersionManager::Recovery(dir);
+    ASSERT_TRUE(manifest);
+    auto writing = (*manifest)->get_current_version().writing_segment_meta();
+    ASSERT_EQ(0u, writing->doc_count());
+    auto wal_path = FileHelper::MakeWalPath(
+        dir, writing->id(), writing->writing_forward_block()->id());
+    WalFilePtr wal;
+    ASSERT_EQ(0, WalFile::CreateAndOpen(wal_path, WalOptions{0, true}, &wal));
+    doc.set_operator(Operator::INSERT);
+    auto bytes = doc.serialize();
+    ASSERT_EQ(0, wal->append(std::string(bytes.begin(), bytes.end())));
+    ASSERT_EQ(0, wal->close());
+  }
+  collection = Collection::Open(dir, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  SearchQuery query;
+  query.target_.field_name_ = "text";
+  query.target_.clause_ = FtsClause{"", term};
+  query.topk_ = 1;
+  auto check = [&] {
+    auto hits = (*collection)->query(query);
+    ASSERT_TRUE(hits) << hits.error().message();
+    ASSERT_EQ(1u, hits->size());
+    EXPECT_EQ("archived", hits->front()->pk());
+    auto status = (*collection)->optimize();
+    EXPECT_EQ(StatusCode::NOT_SUPPORTED, status.code()) << status.message();
+  };
+  ASSERT_NO_FATAL_FAILURE(check());
+  // Roll over the old writer so the incompatible key is in a sealed segment.
+  std::vector<Doc> rows(1000);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    rows[i].set_pk(std::to_string(i));
+    rows[i].set("text", std::string("short"));
+  }
+  auto inserted = (*collection)->insert(rows);
+  ASSERT_TRUE(inserted);
+  for (const auto &status : *inserted) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+  ASSERT_NO_FATAL_FAILURE(check());
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  {
+    auto manifest = VersionManager::Recovery(dir);
+    ASSERT_TRUE(manifest);
+    const auto version = (*manifest)->get_current_version();
+    EXPECT_FALSE(version.use_fts_runs());
+    EXPECT_EQ(1u, version.persisted_segment_metas().size());
+    EXPECT_EQ(1u, version.writing_segment_meta()->doc_count());
+  }
+  collection = Collection::Open(dir, options);
+  ASSERT_TRUE(collection);
+  ASSERT_NO_FATAL_FAILURE(check());
+  ASSERT_TRUE((*collection)->close().ok());
 }
 
 TEST_P(FtsSegmentPublicationTest,

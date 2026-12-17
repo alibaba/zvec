@@ -240,6 +240,7 @@ class CollectionImpl : public Collection {
 
   bool need_switch_to_new_segment() const;
 
+  Status check_legacy_fts_terms() const;
   Status migrate_legacy_fts_writer();
   bool use_fts_runs_after_schema_change(const CollectionSchema &schema) const;
   Status admit_fts_schema(const FieldSchemaPtrList &fields,
@@ -522,7 +523,24 @@ Status CollectionImpl::check_legacy_fts_index_change(
   return admit_fts_schema({candidate.get_field_ptr(column)}, &probe);
 }
 
+Status CollectionImpl::check_legacy_fts_terms() const {
+  // Validate every legacy dictionary before publishing the new writer. A
+  // later conversion failure must not make the upgrade irreversible.
+  const auto fields = schema_->fts_fields();
+  for (const auto &segment : get_all_segments_unsafe()) {
+    for (const auto &field : fields) {
+      auto column = segment->get_fts_indexer(field->name());
+      if (column) {
+        auto status = column->check_migration_terms();
+        CHECK_RETURN_STATUS(status);
+      }
+    }
+  }
+  return Status::OK();
+}
+
 Status CollectionImpl::migrate_legacy_fts_writer() {
+  CHECK_RETURN_STATUS(check_legacy_fts_terms());
   fts::FtsWritingSchema::Ptr analysis;
   auto admission = admit_fts_schema(schema_->fts_fields(), &analysis);
   CHECK_RETURN_STATUS(admission);
@@ -2454,6 +2472,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   CHECK_RETURN_STATUS(check_write_state());
   fts::FtsWritingSchema::Ptr analysis;
   if (upgrade_fts) {
+    CHECK_RETURN_STATUS(check_legacy_fts_terms());
     auto admission = admit_fts_schema(schema_->fts_fields(), &analysis);
     CHECK_RETURN_STATUS(admission);
   }

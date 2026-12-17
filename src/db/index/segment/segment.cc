@@ -409,7 +409,8 @@ class SegmentImpl : public Segment,
   void publish_fts_checkpoint();
   void preserve_fts_checkpoint();
   Status insert_vector_indexer(Doc &doc);
-  Status internal_insert(Doc &doc, uint64_t previous_id = INVALID_DOC_ID);
+  Status internal_insert(Doc &doc, uint64_t previous_id = INVALID_DOC_ID,
+                         const FtsIndexer::PreparedWrite *legacy = nullptr);
   Status internal_update(Doc &doc);
   Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id,
                                      size_t sequence, size_t row) const;
@@ -1154,7 +1155,8 @@ Status SegmentImpl::prepare_append(Doc &doc, bool replay,
   return prepare([&] { return prepare_fts_document(doc); });
 }
 
-Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id) {
+Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
+                                    const FtsIndexer::PreparedWrite *legacy) {
   uint64_t g_doc_id = doc_id_allocator_.fetch_add(1);
   doc.set_doc_id(g_doc_id);
 
@@ -1175,8 +1177,17 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id) {
     return s;
   }
   // write FTS index
-  s = insert_fts_indexer(doc);
-  CHECK_RETURN_STATUS(s);
+  if (legacy) {
+    for (const auto &[column, tokens] : *legacy) {
+      auto result = column->insert_tokens(doc_ids_.size(), tokens);
+      if (!result) {
+        return result.error();
+      }
+    }
+  } else {
+    s = insert_fts_indexer(doc);
+    CHECK_RETURN_STATUS(s);
+  }
   // write vector index
   s = insert_vector_indexer(doc);
   if (!s.ok() && s != Status::AlreadyExists()) {
@@ -1212,6 +1223,11 @@ Status SegmentImpl::apply_logged(Doc &doc) {
     auto status = flush_unsafe();
     CHECK_RETURN_STATUS(status);
   }
+  FtsIndexer::PreparedWrite legacy;
+  if (fts_indexer_) {
+    auto s = fts_indexer_->prepare_write(doc, &legacy);
+    CHECK_RETURN_STATUS(s);
+  }
   auto status = append_wal(doc);
   if (!status.ok()) {
     if (prepared_fts_) {
@@ -1221,10 +1237,12 @@ Status SegmentImpl::apply_logged(Doc &doc) {
   }
   switch (doc.get_operator()) {
     case Operator::INSERT:
-      status = internal_insert(doc);
-      break;
     case Operator::UPDATE:
-      status = internal_update(doc);
+      status = internal_insert(doc,
+                               doc.get_operator() == Operator::INSERT
+                                   ? INVALID_DOC_ID
+                                   : doc.doc_id(),
+                               fts_indexer_ ? &legacy : nullptr);
       break;
     case Operator::DELETE:
       status = internal_delete(doc);
@@ -6293,10 +6311,6 @@ Status SegmentImpl::append_wal(const Doc &doc) {
     auto status = flush_checkpoint(true);
     CHECK_RETURN_STATUS(status);
   }
-  if (fts_indexer_) {
-    auto s = fts_indexer_->prepare_write(doc);
-    CHECK_RETURN_STATUS(s);
-  }
   std::vector<uint8_t> bytes;
   try {
     bytes = doc.serialize();
@@ -6986,13 +7000,16 @@ Status SegmentImpl::insert_fts_indexer(Doc &doc) {
     return Status::OK();
   }
   for (const auto &field : collection_schema_->fts_fields()) {
-    auto value = doc.get<std::string>(field->name());
-    if (value.has_value()) {
-      auto segment_doc_id = doc_ids_.size();
-      auto s =
-          fts_indexer_->insert(field->name(), segment_doc_id, value.value());
-      if (!s.ok()) {
-        return s;
+    // Only replay lacks a prepared legacy row. Preserve historical long keys.
+    if (doc.has_value(field->name())) {
+      auto column = fts_indexer_->get(field->name());
+      if (!column) {
+        return Status::InternalError("Missing legacy FTS replay field");
+      }
+      auto s = column->insert(doc_ids_.size(),
+                              doc.get_ref<std::string>(field->name()));
+      if (!s) {
+        return s.error();
       }
     }
   }
