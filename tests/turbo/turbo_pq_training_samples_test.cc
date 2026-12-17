@@ -13,14 +13,24 @@
 // limitations under the License.
 
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <future>
+#include <new>
 #include <random>
+#include <thread>
 #include <type_traits>
 #include <gtest/gtest.h>
 #include "core/utility/prefix_index_holder.h"
+#include "distance/common/fast_scan_common.h"
+#include "quantizer/common/pq_training.h"
 #include "quantizer/common/pq_training_samples.h"
+#include "quantizer/pq_fast_quantizer/pq_fast_quantizer.h"
+#include "quantizer/pq_int4_quantizer/pq_int4_quantizer.h"
 #include "quantizer/pq_int8_quantizer/pq_int8_quantizer.h"
+#include "../lloyd_allocation_probe.h"
 
 namespace zvec::turbo {
 namespace {
@@ -393,6 +403,253 @@ TEST(PqTrainingSamples, TrainingReleasesBorrowedSourceAfterWorkersFinish) {
   ASSERT_EQ(0, quantizer.init(meta, params));
   ASSERT_EQ(0, quantizer.train(std::move(stable)));
   EXPECT_TRUE(weak.expired());
+}
+
+// Pick a row width above the string inline capacity. NumericalVectorArray
+// appends the first row to a fresh string once per chunk.
+constexpr size_t kWidth = 43;
+constexpr size_t kDim = 2 * kWidth;
+size_t FirstRowBytes() {
+  return AllocationProbe::FirstRowBytes(kWidth * sizeof(float));
+}
+
+IndexMeta TrainingMeta() {
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  return meta;
+}
+
+ailego::Params TrainingParams() {
+  ailego::Params params;
+  params.set("num_chunk", uint32_t{2});
+  params.set("thread_count", uint32_t{1});
+  // With fewer than k rows this selects every row without replacement.
+  params.set("markov_chain_length", uint32_t{0});
+  return params;
+}
+
+template <class Pq>
+class PqPublication : public ::testing::Test {};
+using Codecs =
+    ::testing::Types<PqInt4Quantizer, PqInt8Quantizer, PqFastQuantizer>;
+TYPED_TEST_SUITE(PqPublication, Codecs);
+
+struct Snapshot {
+  std::string blob;
+  std::vector<uint8_t> code;
+  std::vector<uint8_t> query;
+  float distance = 0;
+
+  template <class Pq>
+  void capture(Pq &pq) {
+    ASSERT_EQ(0, pq.serialize(&blob));
+    code.resize(pq.quantized_datapoint_vector_length());
+    query.resize(pq.quantized_query_vector_length());
+    std::vector<float> row(kDim, 0.25f);
+    pq.quantize_data(row.data(), code.data());
+    row[0] = 2.0f;
+    pq.quantize_query(row.data(), query.data());
+    if constexpr (std::is_same_v<Pq, PqFastQuantizer>) {
+      std::vector<uint8_t> packed(fast_scan_packed_block_size(2));
+      ASSERT_EQ(0, pq.pack_codes(code.data(), 1, code.size(), packed.data()));
+      pq.calc_distance_packed_block(packed.data(), 1, query.data(), &distance);
+    } else {
+      distance = pq.calc_distance_dp_query(code.data(), query.data());
+    }
+    EXPECT_TRUE(std::isfinite(distance));
+  }
+
+  template <class Pq>
+  void check(Pq &pq) const {
+    Snapshot current;
+    ASSERT_NO_FATAL_FAILURE(current.capture(pq));
+    EXPECT_TRUE(blob == current.blob);
+    EXPECT_EQ(code, current.code);
+    EXPECT_EQ(query, current.query);
+    EXPECT_EQ(distance, current.distance);
+  }
+};
+
+TYPED_TEST(PqPublication, ChunkAndTableFailuresPreserveTrainedOrRestoredModel) {
+  auto params = TrainingParams();
+  params.set("use_zero_mean", true);
+  TypeParam trained;
+  ASSERT_EQ(0, trained.init(TrainingMeta(), params));
+  ASSERT_EQ(0, trained.train(MakeSource<IndexMeta::DT_FP32>(9, kDim)));
+  std::string blob;
+  ASSERT_EQ(0, trained.serialize(&blob));
+  TypeParam restored;
+  ASSERT_EQ(0, restored.init(TrainingMeta(), params));
+  ASSERT_EQ(0, restored.deserialize(blob));
+  auto input = MakeSource<IndexMeta::DT_FP32>(13, kDim);
+  for (auto *pq : {&trained, &restored}) {
+    SCOPED_TRACE(pq == &trained ? "trained" : "restored");
+    Snapshot before;
+    before.capture(*pq);
+    auto bad = std::make_shared<FailingHolder>(input);
+    EXPECT_EQ(core::IndexError_ReadData, pq->train(bad));
+    before.check(*pq);
+
+    AllocationProbe second{FirstRowBytes(), true, 2};
+    EXPECT_EQ(core::IndexError_NoMemory, second.train(*pq, input));
+    EXPECT_EQ(2, second.hits.load());
+    before.check(*pq);
+
+    // The SDC table (FastScan uses a zero vector for the norms) is built
+    // after both chunks have finished writing the new codebook.
+    constexpr size_t k = std::is_same_v<TypeParam, PqInt8Quantizer> ? 256 : 16;
+    const size_t bytes =
+        std::is_same_v<TypeParam, PqFastQuantizer>
+            ? AllocationProbe::VectorBytes<uint8_t>(kWidth * sizeof(float))
+            : AllocationProbe::VectorBytes<float>(2 * k * k);
+    AllocationProbe table{bytes, false, 1};
+    EXPECT_EQ(core::IndexError_NoMemory, table.train(*pq, input));
+    EXPECT_EQ(1, table.hits.load());
+    before.check(*pq);
+    core::IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
+    DistanceImpl old_sym;
+    std::vector<uint8_t> other_code;
+    float expected_sym = 0.0f;
+    if constexpr (!std::is_same_v<TypeParam, PqFastQuantizer>) {
+      if (pq == &trained) {
+        other_code.resize(pq->quantized_datapoint_vector_length());
+        std::vector<float> other_row(kDim, 1.5f);
+        pq->quantize_data(other_row.data(), other_code.data());
+        old_sym = pq->sym_distance(before.code.data(), qmeta);
+        ASSERT_TRUE(old_sym.valid());
+        expected_sym = old_sym(other_code.data());
+      }
+    }
+    ASSERT_EQ(0, pq->train(input));
+    if (old_sym.valid()) {
+      EXPECT_FLOAT_EQ(expected_sym, old_sym(other_code.data()));
+      if (old_sym.batch_valid()) {
+        const void *ptr = other_code.data();
+        float batch_out = 0.0f;
+        old_sym.batch(&ptr, 1, &batch_out);
+        EXPECT_FLOAT_EQ(expected_sym, batch_out);
+      }
+    }
+    Snapshot after;
+    after.capture(*pq);
+    EXPECT_TRUE(before.blob != after.blob);
+  }
+}
+
+TYPED_TEST(PqPublication, OpqRoundAndFinalTrainingKeepPreviousRotation) {
+  auto params = TrainingParams();
+  params.set("rotate_type", std::string("opq"));
+  params.set("opq_iter", uint32_t{2});
+  params.set("opq_pq_iter", uint32_t{1});
+  TypeParam pq;
+  ASSERT_EQ(0, pq.init(TrainingMeta(), params));
+  auto input = MakeSource<IndexMeta::DT_FP32>(13, kDim);
+  ASSERT_EQ(0, pq.train(MakeSource<IndexMeta::DT_FP32>(9, kDim)));
+  Snapshot before;
+  before.capture(pq);
+  // Two chunks per round. Fail at the start of round two, then at the
+  // start of the final full training after the OPQ loop.
+  for (int occurrence : {3, 5}) {
+    AllocationProbe fault{FirstRowBytes(), true, occurrence};
+    EXPECT_EQ(core::IndexError_NoMemory, fault.train(pq, input));
+    EXPECT_EQ(occurrence, fault.hits.load());
+    before.check(pq);
+  }
+  ASSERT_EQ(0, pq.train(input));
+  Snapshot after;
+  after.capture(pq);
+  EXPECT_TRUE(before.blob != after.blob);
+}
+
+TEST(PqPublicationBorrowed, ImportSurvivesFailureAndRowsOutliveWorker) {
+  PqInt8Quantizer pq;
+  auto params = TrainingParams();
+  ASSERT_EQ(0, pq.init(TrainingMeta(), params));
+  std::vector<float> codebook(kDim * 256, 0.5f);
+  ASSERT_EQ(
+      0, pq.import_codebook(codebook.data(), codebook.size() * sizeof(float)));
+  Snapshot before;
+  before.capture(pq);
+  auto stable =
+      std::make_shared<StableHolder>(MakeSource<IndexMeta::DT_FP32>(13, kDim));
+  std::weak_ptr<IndexHolder> wrapper = stable;
+  std::shared_ptr<const void> owner;
+  ASSERT_EQ(0, stable->retain_stable_data(&owner));
+  std::weak_ptr<const void> rows = owner;
+  owner.reset();
+  AllocationProbe fault{FirstRowBytes(), true, 2};
+  fault.source = &rows;
+  ASSERT_EQ(core::IndexError_NoMemory, fault.train(pq, std::move(stable)));
+  EXPECT_EQ(2, fault.hits.load());
+  EXPECT_TRUE(fault.retained);
+  EXPECT_TRUE(wrapper.expired());
+  EXPECT_TRUE(rows.expired());
+  before.check(pq);
+  auto retry =
+      std::make_shared<StableHolder>(MakeSource<IndexMeta::DT_FP32>(256, kDim));
+  auto inner = AllocationProbe::LloydBatch(kWidth * sizeof(float), true);
+  EXPECT_EQ(core::IndexError_NoMemory, inner.train(pq, retry));
+  EXPECT_GT(inner.hits.load(), 0);
+  EXPECT_GT(inner.outer_hits.load(), 0);
+  EXPECT_EQ(1u, retry->retain_calls);
+  before.check(pq);
+  ASSERT_EQ(0, pq.train(retry));
+  EXPECT_EQ(2u, retry->retain_calls);
+  Snapshot after;
+  after.capture(pq);
+  EXPECT_TRUE(before.blob != after.blob);
+}
+
+TEST(PqChunkGroup, JoinsRunningWorkerWhenSecondSubmissionFails) {
+  struct RejectSecond : core::IndexThreads::TaskGroup {
+    core::SingleQueueIndexThreads pool{1, false};
+    Pointer group = pool.make_group();
+    std::promise<void> started, release;
+    int submitted = 0;
+    std::atomic<bool> completed{false};
+    void submit(ailego::ClosureHandler &&task) override {
+      if (++submitted == 2) {
+        started.get_future().wait();
+        throw std::bad_alloc();
+      }
+      group->submit(std::move(task));
+    }
+    void wait_finish() override {
+      release.set_value();
+      group->wait_finish();
+    }
+    bool is_finished() const override {
+      return group->is_finished();
+    }
+  } group;
+  int ret = PqTraining::ForEachChunk(group, 2, 4, [&](size_t m) {
+    group.started.set_value();
+    group.release.get_future().wait();
+    group.completed = true;
+    return core::IndexError_Busy;
+  });
+  EXPECT_EQ(core::IndexError_NoMemory, ret);
+  EXPECT_EQ(2, group.submitted);
+  EXPECT_TRUE(group.completed);
+  EXPECT_TRUE(group.is_finished());
+}
+
+TEST(PqChunkGroup, PreservesWorkerStatusAndStopsRemainingChunks) {
+  core::SingleQueueIndexThreads pool(1, false);
+  for (int error : {core::IndexError_ReadData, core::IndexError_Busy,
+                    core::IndexError_Runtime}) {
+    auto group = pool.make_group();
+    int calls = 0;
+    int ret = PqTraining::ForEachChunk(*group, 1, 4, [&](size_t m) {
+      ++calls;
+      if (m == 0) return 0;
+      if (error == core::IndexError_Runtime) throw std::runtime_error("chunk");
+      return error;
+    });
+    EXPECT_EQ(error, ret);
+    EXPECT_EQ(2, calls);
+    EXPECT_TRUE(group->is_finished());
+  }
 }
 
 }  // namespace

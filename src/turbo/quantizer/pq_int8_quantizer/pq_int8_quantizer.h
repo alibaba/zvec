@@ -21,7 +21,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_meta.h>
 // Rooted at src/ so this header stays includable from core (ivf_entity).
-#include <turbo/quantizer/common/pq_quantizer/pq_opq.h>
+#include <turbo/quantizer/common/pq_model.h>
 #include <turbo/quantizer/common/pq_quantizer/precompute_table_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 
@@ -70,7 +70,9 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   // Rebuild the centroid-pair table for SDC before graph inserts.
   // Read-only ADC queries use their own LUT and do not need this table.
   int prepare_build() override {
-    if (dist_table_.empty()) compute_dist_table();
+    if (!model_.dist_table || model_.dist_table->empty()) {
+      compute_dist_table(model_);
+    }
     return 0;
   }
 
@@ -172,54 +174,36 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
     return chunk_offsets_[m + 1] - chunk_offsets_[m];
   }
 
-  //! Train a single chunk (KMeans, k=256) on the sub-vectors.
-  //! Templated on the data type T (float or ailego::Float16) so that
-  //! NumericalKmeans<T> operates natively in the input precision.
-  //! sub_idx selects which chunk to train, max_iters caps the Lloyd
-  //! iterations (the OPQ loop trains with a smaller cap per round).
-  template <typename T>
-  void train_chunk(const T *data, size_t num, size_t stride, size_t sub_idx,
-                   uint32_t max_iters, const void *const *rows);
+  friend struct PqTraining;
 
-  //! Train every chunk of \p data in parallel (one KMeans per chunk).
-  //! This is OPQ step 2: fix the rotation matrix, train the codebook.
-  void train_all_chunks(const void *data, size_t num, size_t stride,
-                        uint32_t max_iters, const void *const *rows = nullptr);
-
-  //! Encode \p rotated with the current codebook and write the reconstruction
-  //! back into \p x_hat (num * original_dim floats, rotated space).  Returns
-  //! the mean squared reconstruction error per vector.  fp32-only, used by the
-  //! OPQ loop to feed the preprocessor's two-input train().
-  float encode_reconstruct_batch(const float *rotated, size_t num,
-                                 float *x_hat) const;
 
   //! L2-normalize a batch of vectors in-place (train-time use).
   template <typename T>
-  void normalize(T *data, size_t num) const;
+  void normalize_batch(T *data, size_t num) const;
 
   //! Compute the per-dimension mean (accumulated in float to avoid FP16
   //! overflow) and subtract it from all training vectors in-place.
   template <typename T>
-  void compute_and_subtract_center(T *data, size_t num);
+  void compute_and_subtract_center(T *data, size_t num, PqModel &model) const;
 
   //! L2-normalize a single vector in-place; optionally writes the norm out.
   template <typename T>
   void normalize(T *vec, float *norm_out = nullptr) const;
 
-  //! Subtract the pre-computed centroid_ from a single vector.
+  //! Subtract the pre-computed global mean from a single vector.
   template <typename T>
   void subtract_center(T *vec) const;
 
   //! Compute the centroid-to-centroid distance table for SDC.
-  void compute_dist_table();
+  void compute_dist_table(PqModel &model) const;
 
   //! Compute the squared norms of all sub-centroids ([num_chunk * 256]).
   //! Called after train() and deserialize() when centroids are available.
-  void compute_sub_centroid_norms();
+  void compute_sub_centroid_norms(PqModel &model) const;
 
-  //! Build centroid_ptrs_cache_ from current centroids_.
+  //! Build a pointer cache for this codebook.
   //! Called after train() and deserialize() when centroids are available.
-  void build_centroid_ptrs_cache();
+  void build_centroid_ptrs_cache(PqModel &model) const;
 
   //! Re-dispatch kernels and batch distance functions (init/deserialize).
   //! Yields kErrUnsupported if any of them is unavailable for the configured
@@ -271,31 +255,7 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   uint32_t num_chunk_{0};
   std::vector<uint32_t> chunk_offsets_;
 
-  //! Centroids stored as raw bytes in the original data type:
-  //! consecutive [kNumCentroids][chunk_dim(m)] blocks, totaling
-  //! kNumCentroids * original_dim_ * sizeof(T) bytes.
-  //! T = float for kFp32, ailego::Float16 for kFp16.
-  std::vector<uint8_t> centroids_;
-
-  //! Global centroid (per-dimension mean) for zero-mean centering.
-  //! Size: original_dim_ floats.  Only populated when use_zero_mean_ = true.
-  std::vector<float> centroid_;
-
-  //! Centroid-to-centroid distance table for SDC:
-  //! [num_chunk * kNumCentroids * kNumCentroids]
-  std::vector<float> dist_table_;
-
-  //! Squared norms of the sub-centroids: [num_chunk * kNumCentroids],
-  //! entry [m * 256 + j] = ||c_m[j]||^2.  Used by the precomputed
-  //! residual distance table (build_centroid_distance_table /
-  //! quantize_precomputed_query).
-  std::vector<float> sub_centroid_norms_;
-
-  //! Pre-built centroid pointer arrays for each chunk.
-  //! Layout: centroid_ptrs_cache_[sub_idx][centroid_idx] = pointer to centroid.
-  //! Built once during init/deserialize, reused by compute_dist_table
-  //! and quantize_query to avoid repeated allocations.
-  std::vector<std::vector<const void *>> centroid_ptrs_cache_;
+  PqModel model_;
 
   //! ISA-dispatched kernel function pointers (ADC / SDC / Batch ADC).
   CodebookAsymmetricDistanceFunc adc_fn_{nullptr};
@@ -317,9 +277,6 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   //! tables (build_centroid_distance_table / quantize_precomputed_query).
   //! Independent of the configured metric; returns -<a, b> per element.
   BatchDistanceFunc ip_batch_fn_{};
-
-  //! Shared OPQ training, rotation and persistence.
-  PqOpq opq_;
 };
 
 }  // namespace turbo

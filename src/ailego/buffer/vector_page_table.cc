@@ -49,8 +49,15 @@
 #endif
 #include <Windows.h>
 static ssize_t zvec_pread(int fd, void *buf, size_t count, size_t offset) {
+  if (fd < 0) {
+    errno = EBADF;
+    return -1;
+  }
   HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-  if (handle == INVALID_HANDLE_VALUE) return -1;
+  if (handle == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return -1;
+  }
   OVERLAPPED ov = {};
   ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
   ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
@@ -62,8 +69,15 @@ static ssize_t zvec_pread(int fd, void *buf, size_t count, size_t offset) {
 }
 static ssize_t zvec_pwrite(int fd, const void *buf, size_t count,
                            size_t offset) {
+  if (fd < 0) {
+    errno = EBADF;
+    return -1;
+  }
   HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-  if (handle == INVALID_HANDLE_VALUE) return -1;
+  if (handle == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return -1;
+  }
   OVERLAPPED ov = {};
   ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
   ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
@@ -1306,10 +1320,23 @@ int VecBufferPool::init() {
     try {
       page_table_.set_flush_callback(
           [this](block_id_t /*block_id*/, char *buf, size_t sz, size_t off) {
-            return writeback_page(off, sz, buf);
+            const int error = writeback_page(off, sz, buf);
+            if (error == 0) {
+              writeback_pages_.fetch_add(1, std::memory_order_relaxed);
+              return 0;
+            }
+            writeback_failures_.fetch_add(1, std::memory_order_relaxed);
+            int expected = 0;
+            (void)writeback_error_.compare_exchange_strong(
+                expected, error, std::memory_order_release,
+                std::memory_order_relaxed);
+            return error;
           });
-      page_table_.set_writeback_callback(
-          [this](block_id_t block_id) { return enqueue_writeback(block_id); });
+      if (!discard_on_close_) {
+        page_table_.set_writeback_callback([this](block_id_t block_id) {
+          return enqueue_writeback(block_id);
+        });
+      }
     } catch (const std::bad_alloc &) {
       LOG_ERROR(
           "VecBufferPool::init: failed to allocate flush callback for file[%s]",
@@ -1409,10 +1436,15 @@ int VecBufferPool::init() {
   writeback_staging_size_ = staging_charge;
   writeback_staging_projection_ = staging_projection;
 #if defined(__linux__) && !defined(__ANDROID__)
-  // An optional io_uring stage owns its reservation. Leave enough room for
-  // the initial data page and slab header before trying the optional path.
+  // An optional io_uring stage owns its reservation. Skip it for temporary
+  // discard-on-close scratch files so optional writeback staging cannot
+  // preempt mandatory training workspace; temporary files still coalesce
+  // contiguous dirty pages through the mandatory writeback_staging_ buffer.
+  // Leave enough room for the initial data page and slab header before trying
+  // the optional path.
   const size_t io_staging_charge = kBlockingAioBatchSize * kVectorPageSize;
-  if (writable_ && io_backend_type_ == IOBackendType::kIoUring &&
+  if (writable_ && !discard_on_close_ &&
+      io_backend_type_ == IOBackendType::kIoUring &&
       !pool.under_process_rss_pressure() &&
       pool.available() >= io_staging_charge + 2 * kVectorPageSize) {
     try {
@@ -1432,8 +1464,9 @@ int VecBufferPool::init() {
   LOG_DEBUG("entry num: %zu, file_size: %zu", page_table_.entry_num(),
             physical_end);
 
+  writeback_error_.store(0, std::memory_order_release);
   initialized_ = true;
-  if (writable_) {
+  if (writable_ && !discard_on_close_) {
     try {
       start_writeback();
     } catch (const std::exception &e) {
