@@ -20,9 +20,17 @@
 #include "db/common/file_helper.h"
 
 namespace zvec {
+
+class DurableFileTest : public ::testing::Test {
+ protected:
+  static constexpr auto Sync = DurableFile::Sync;
+  static constexpr auto SyncDirectory = DurableFile::SyncDirectory;
+  static constexpr auto Publish = DurableFile::Publish;
+};
+
 namespace {
 
-TEST(DurableFileTest, RenameNoReplaceRejectsEmptyAndExistingDestination) {
+TEST_F(DurableFileTest, RenameNoReplaceRejectsEmptyAndExistingDestination) {
   if (!ailego::StagedPath::supported()) {
     GTEST_SKIP() << "Native no-replace rename is unavailable";
   }
@@ -44,29 +52,68 @@ TEST(DurableFileTest, RenameNoReplaceRejectsEmptyAndExistingDestination) {
   EXPECT_TRUE(FileHelper::RemoveDirectory(root));
 }
 
-TEST(DurableFileTest, SyncDirectoryAcceptsDirectoryAndRejectsRegularFile) {
-  auto synced = DurableFile::SyncDirectory(".");
-  ASSERT_TRUE(synced.ok()) << synced.message();
+TEST_F(DurableFileTest, SyncDirectoryAcceptsDirectoryAndRejectsRegularFile) {
+  auto synced = SyncDirectory(".");
+  ASSERT_TRUE(synced.ok() || synced.code() == StatusCode::NOT_SUPPORTED)
+      << synced.message();
   const std::string path = "directory-sync.fixture";
   auto file = DurableFile::Replace(path, "data");
   ASSERT_TRUE(file.status.ok()) << file.status.message();
-  EXPECT_FALSE(DurableFile::SyncDirectory(path).ok());
+  EXPECT_FALSE(SyncDirectory(path).ok());
   EXPECT_TRUE(FileHelper::RemoveFile(path));
 }
 
+TEST_F(DurableFileTest, OnlyUnsupportedDirectorySyncIsBestEffort) {
+  const std::string path = "best-effort.fixture";
+  using Stage = DurableFile::Stage;
+  auto unsupported = [](Stage stage) {
+    return [stage](Stage current, const std::string &) {
+      return stage == current ? Status::NotSupported("injected") : Status::OK();
+    };
+  };
+  for (auto stage :
+       {Stage::kWrite, Stage::kFileSync, Stage::kClose, Stage::kRename}) {
+    auto result = DurableFile::CreateNew(path, "data", unsupported(stage));
+    EXPECT_EQ(result.status.code(), StatusCode::NOT_SUPPORTED);
+    EXPECT_FALSE(result.renamed);
+    EXPECT_FALSE(FileHelper::FileExists(path));
+  }
+  auto hook = unsupported(Stage::kDirectorySync);
+  auto initial = DurableFile::CreateNew(path, "first", hook);
+  ASSERT_TRUE(initial.status.ok()) << initial.status.message();
+  EXPECT_TRUE(initial.renamed);
+  EXPECT_EQ(std::filesystem::file_size(path), 5u);
+  auto replaced = DurableFile::Replace(path, "second", hook);
+  ASSERT_TRUE(replaced.status.ok()) << replaced.status.message();
+  EXPECT_TRUE(replaced.renamed);
+  EXPECT_EQ(std::filesystem::file_size(path), 6u);
+  EXPECT_TRUE(FileHelper::RemoveFile(path));
+}
+
+TEST_F(DurableFileTest, PublishesInUtf8Directory) {
+  const std::string root = "snapshot-目录.fixture";
+  const auto dir = ailego::FileHelper::PathFromUtf8(root);
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  const auto path = root + "/del.0";
+  ASSERT_TRUE(DurableFile::CreateNew(path, "first").status.ok());
+  ASSERT_TRUE(DurableFile::Replace(path, "second").status.ok());
+  EXPECT_EQ(std::filesystem::file_size(dir / "del.0"), 6u);
+  EXPECT_TRUE(FileHelper::RemoveDirectory(root));
+}
+
 #if !defined(_WIN32) && !defined(_WIN64)
-TEST(DurableFileTest, SyncsReadOnlyFiles) {
+TEST_F(DurableFileTest, SyncsReadOnlyFiles) {
   const std::string name = "readonly.fixture";
   ASSERT_TRUE(DurableFile::Replace(name, "data").status.ok());
   std::filesystem::permissions(name, std::filesystem::perms::owner_read);
   ailego::File reader;
   ASSERT_TRUE(reader.open(name, true));
-  EXPECT_TRUE(DurableFile::Sync(reader, name).ok());
+  EXPECT_TRUE(Sync(reader, name).ok());
   EXPECT_TRUE(reader.close_checked());
   EXPECT_TRUE(FileHelper::RemoveFile(name));
 }
 
-TEST(DurableFileTest, DoesNotReopenWriterToSync) {
+TEST_F(DurableFileTest, DoesNotReopenWriterToSync) {
   const std::string path = "writer-sync.fixture";
   auto restrict_access = [&](DurableFile::Stage stage, const std::string &) {
     if (stage == DurableFile::Stage::kFileSync) {
@@ -84,7 +131,7 @@ TEST(DurableFileTest, DoesNotReopenWriterToSync) {
 }
 #endif
 
-TEST(DurableFileTest, PublishNewNeverReplacesAnotherGeneration) {
+TEST_F(DurableFileTest, PublishNewNeverReplacesAnotherGeneration) {
   const std::string root = "publish-new.fixture";
   const auto scratch = root + "/scratch";
   std::filesystem::create_directories(scratch);
@@ -93,8 +140,7 @@ TEST(DurableFileTest, PublishNewNeverReplacesAnotherGeneration) {
   ailego::File first;
   ASSERT_TRUE(first.create_exclusive(source.c_str()));
   ASSERT_EQ(first.write("first", 5), 5u);
-  ASSERT_TRUE(
-      DurableFile::PublishNew(std::move(first), source, target).status.ok());
+  ASSERT_TRUE(Publish(std::move(first), source, target, {}, false).status.ok());
   // Hard-link publication leaves the private name owned by the caller.
   if (FileHelper::FileExists(source)) {
     ASSERT_TRUE(FileHelper::RemoveFile(source));
@@ -102,7 +148,7 @@ TEST(DurableFileTest, PublishNewNeverReplacesAnotherGeneration) {
   ailego::File second;
   ASSERT_TRUE(second.create_exclusive(source.c_str()));
   ASSERT_EQ(second.write("second", 6), 6u);
-  auto collision = DurableFile::PublishNew(std::move(second), source, target);
+  auto collision = Publish(std::move(second), source, target, {}, false);
   EXPECT_EQ(collision.status.code(), StatusCode::ALREADY_EXISTS);
   EXPECT_FALSE(collision.renamed);
   EXPECT_EQ(std::filesystem::file_size(target), 5u);
@@ -110,24 +156,22 @@ TEST(DurableFileTest, PublishNewNeverReplacesAnotherGeneration) {
   EXPECT_TRUE(FileHelper::RemoveDirectory(root));
 }
 
-TEST(DurableFileTest, RejectsInvalidPublicationPathsWithoutMovingSource) {
+TEST_F(DurableFileTest, RejectsInvalidPublicationPathsWithoutMovingSource) {
   const std::string root = "prepared.fixture";
   const auto source = root + "/source";
   std::filesystem::create_directories(root);
   ailego::File writer;
   ASSERT_TRUE(writer.create_exclusive(source.c_str()));
   ASSERT_EQ(writer.write("data", 4), 4u);
-  EXPECT_EQ(DurableFile::PublishPrepared(std::move(writer), source, "other")
-                .status.code(),
+  EXPECT_EQ(Publish(std::move(writer), source, "other", {}, true).status.code(),
             StatusCode::INVALID_ARGUMENT);
   ASSERT_TRUE(writer.open(source, false));
-  EXPECT_EQ(
-      DurableFile::PublishNew(std::move(writer), source, source).status.code(),
-      StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(Publish(std::move(writer), source, source, {}, false).status.code(),
+            StatusCode::INVALID_ARGUMENT);
   ASSERT_TRUE(writer.open(source, false));
   const auto other = root + "/other";
   ASSERT_TRUE(DurableFile::Replace(other, "unrelated").status.ok());
-  EXPECT_EQ(DurableFile::PublishNew(std::move(writer), other, root + "/target")
+  EXPECT_EQ(Publish(std::move(writer), other, root + "/target", {}, false)
                 .status.code(),
             StatusCode::INVALID_ARGUMENT);
   EXPECT_TRUE(FileHelper::FileExists(other));
@@ -136,7 +180,7 @@ TEST(DurableFileTest, RejectsInvalidPublicationPathsWithoutMovingSource) {
   EXPECT_TRUE(FileHelper::RemoveDirectory(root));
 }
 
-TEST(DurableFileTest, FailureBeforeRenamePreservesOldAndAfterIsUncertain) {
+TEST_F(DurableFileTest, FailureBeforeRenamePreservesOldAndAfterIsUncertain) {
   const std::string path = "durable.fixture";
   for (auto failure :
        {DurableFile::Stage::kWrite, DurableFile::Stage::kFileSync,
@@ -153,7 +197,7 @@ TEST(DurableFileTest, FailureBeforeRenamePreservesOldAndAfterIsUncertain) {
                               : Status::OK();
     };
     auto outcome = DurableFile::Replace(path, "new", hook);
-    ASSERT_FALSE(outcome.status.ok());
+    ASSERT_EQ(outcome.status.code(), StatusCode::INTERNAL_ERROR);
     const bool uncertain = failure == DurableFile::Stage::kDirectorySync;
     EXPECT_EQ(uncertain, outcome.renamed);
     EXPECT_GT(calls, 0u);

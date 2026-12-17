@@ -175,12 +175,18 @@ class ConcurrentRoaringBitmap64 {
 
   /*****  Serialization and Deserialization - Start  *****/
  public:
-  Status serialize(const std::string &file_path, bool overwrite,
-                   const DurableFile::Hook &hook = {});
+  Status serialize(const std::string &file_path, bool overwrite) {
+    return serialize_impl(file_path, overwrite, {});
+  }
 
   Status deserialize(const std::string &file_path);
 
  private:
+  friend class DeleteSnapshotTest;
+
+  Status serialize_impl(const std::string &file_path, bool overwrite,
+                        const DurableFile::Hook &hook);
+
   static const uint64_t roaring_magic_number{0x362DDA444AC1B99A};
 
   struct BitmapMetaHeader {

@@ -48,9 +48,9 @@ Status ConcurrentRoaringBitmap32::deserialize(const std::string &in) {
 }
 
 
-Status ConcurrentRoaringBitmap64::serialize(const std::string &file_path,
-                                            bool overwrite,
-                                            const DurableFile::Hook &hook) {
+Status ConcurrentRoaringBitmap64::serialize_impl(
+    const std::string &file_path, bool overwrite,
+    const DurableFile::Hook &hook) {
   std::unique_lock<std::shared_mutex> lock(mutex_);
   if (FILE::IsExist(file_path)) {
     if (!FILE::IsRegular(file_path)) {

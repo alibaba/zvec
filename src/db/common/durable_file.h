@@ -46,32 +46,24 @@ class DurableFile {
   static Outcome CreateNew(const std::string &destination,
                            std::string_view contents, const Hook &hook = {});
 
-  // Consume the original writer, sync and close it, then publish in the SAME
-  // directory. The caller owns unique naming and cleanup of any leftover.
-  static Outcome PublishPrepared(ailego::File writer,
-                                 const std::string &prepared,
-                                 const std::string &destination,
-                                 const Hook &hook = {});
-
-  // Consume the original writer and publish a fresh immutable file from a
-  // private workspace on the same filesystem. The caller owns any leftovers.
-  static Outcome PublishNew(ailego::File writer, const std::string &prepared,
-                            const std::string &destination,
-                            const Hook &hook = {});
+ private:
+  friend class DurableFileTest;
 
   static Status Sync(ailego::File &file, const std::string &path);
 
   // Sync the directory entry before a manifest can reference the file.
-  // Platforms without a verified directory-sync primitive fail closed here.
+  // An unsupported directory flush is distinct from a failed write.
   static Status SyncDirectory(const std::string &path);
 
- private:
   // Claim a fresh filename for a closed private file. The caller owns
   // source cleanup and chooses the file and directory sync boundary.
   static Status InstallNew(const std::string &prepared,
                            const std::string &destination);
 
-  static Outcome Publish(ailego::File &writer, const std::string &prepared,
+  // Sync and close the original writer. Replacements must be siblings.
+  // New files can come from a private workspace on the same filesystem.
+  // The caller owns unique naming and cleanup of any leftover.
+  static Outcome Publish(ailego::File writer, const std::string &prepared,
                          const std::string &destination, const Hook &hook,
                          bool replace);
 };

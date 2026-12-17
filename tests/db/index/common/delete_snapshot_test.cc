@@ -24,10 +24,14 @@
 #include "db/index/common/delete_store.h"
 
 namespace zvec {
-namespace {
 
 class DeleteSnapshotTest : public ::testing::Test {
  protected:
+  Status serialize_with_hook(ConcurrentRoaringBitmap64 &bitmap, bool overwrite,
+                             const DurableFile::Hook &hook) {
+    return bitmap.serialize_impl(path, overwrite, hook);
+  }
+
   void SetUp() override {
     std::filesystem::remove_all(root);
     ASSERT_TRUE(std::filesystem::create_directory(root));
@@ -39,6 +43,8 @@ class DeleteSnapshotTest : public ::testing::Test {
   const std::string root{"delete-snapshot.fixture"};
   const std::string path{root + "/del.0"};
 };
+
+namespace {
 
 TEST_F(DeleteSnapshotTest, InitialSnapshotNeverOverwritesAnExistingFile) {
   DeleteStore store("collection");
@@ -127,7 +133,7 @@ TEST_F(DeleteSnapshotTest, ConcurrentCreatorsPublishExactlyOneSnapshot) {
   auto publish = [&](size_t i) {
     ConcurrentRoaringBitmap64 bitmap;
     bitmap.add(i);
-    results[i] = bitmap.serialize(path, false, before_rename);
+    results[i] = serialize_with_hook(bitmap, false, before_rename);
   };
   std::thread first(publish, 0);
   std::thread second(publish, 1);
@@ -156,7 +162,7 @@ TEST_F(DeleteSnapshotTest, FailedCreateCleansOnlyPrivateFiles) {
       return current == stage ? Status::InternalError("injected")
                               : Status::OK();
     };
-    EXPECT_FALSE(bitmap.serialize(path, false, fail).ok());
+    EXPECT_FALSE(serialize_with_hook(bitmap, false, fail).ok());
     if (stage == DurableFile::Stage::kDirectorySync) {
       ConcurrentRoaringBitmap64 reader;
       ASSERT_TRUE(reader.deserialize(path).ok());
@@ -165,6 +171,17 @@ TEST_F(DeleteSnapshotTest, FailedCreateCleansOnlyPrivateFiles) {
     }
     EXPECT_TRUE(std::filesystem::is_empty(root));
   }
+}
+
+TEST_F(DeleteSnapshotTest, PreservesDiskErrorAndConflictStatusCodes) {
+  ConcurrentRoaringBitmap64 bitmap;
+  auto missing = root + "/missing/del.1";
+  auto failed = bitmap.serialize(missing, true);
+  EXPECT_EQ(failed.code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_NE(failed.message().find(missing), std::string::npos);
+  EXPECT_EQ(bitmap.serialize(root, true).code(), StatusCode::INVALID_ARGUMENT);
+  ASSERT_TRUE(bitmap.serialize(path, false).ok());
+  EXPECT_EQ(bitmap.serialize(path, false).code(), StatusCode::ALREADY_EXISTS);
 }
 
 TEST_F(DeleteSnapshotTest, ReplacesStalePendingFileOnRetry) {
@@ -190,7 +207,7 @@ TEST_F(DeleteSnapshotTest, FailedPublicationPreservesSnapshotAndCanRetry) {
       return current == stage ? Status::InternalError("injected")
                               : Status::OK();
     };
-    EXPECT_FALSE(bitmap.serialize(path, true, fail).ok());
+    EXPECT_FALSE(serialize_with_hook(bitmap, true, fail).ok());
     ConcurrentRoaringBitmap64 reader;
     ASSERT_TRUE(reader.deserialize(path).ok());
     EXPECT_TRUE(reader.contains(1));

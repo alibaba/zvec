@@ -14,9 +14,11 @@
 
 #include "durable_file.h"
 #include <filesystem>
+#include <mutex>
 #include <system_error>
 #include <utility>
 #include <zvec/ailego/io/file.h>
+#include <zvec/ailego/logger/logger.h>
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
@@ -39,8 +41,8 @@ std::error_code LastIoError() {
 
 Status IoError(const char *operation, const std::string &path,
                std::error_code error = LastIoError()) {
-  return {StatusCode::UNAVAILABLE, std::string(operation) + " failed for " +
-                                       path + ": " + error.message()};
+  return Status::InternalError(operation, " failed for ", path, ": ",
+                               error.message());
 }
 
 Status Before(const DurableFile::Hook &hook, DurableFile::Stage stage,
@@ -103,7 +105,7 @@ DurableFile::Outcome DurableFile::Replace(const std::string &destination,
   if (!status.ok()) {
     return {status, false};
   }
-  auto outcome = PublishPrepared(std::move(writer), pending, destination, hook);
+  auto outcome = Publish(std::move(writer), pending, destination, hook, true);
   if (!outcome.status.ok() && !outcome.renamed) {
     ailego::File::Delete(pending);
   }
@@ -128,20 +130,7 @@ DurableFile::Outcome DurableFile::CreateNew(const std::string &destination,
   if (!status.ok()) {
     return {status, false};
   }
-  return PublishNew(std::move(writer), staged.path(), destination, hook);
-}
-
-DurableFile::Outcome DurableFile::PublishPrepared(
-    ailego::File writer, const std::string &prepared,
-    const std::string &destination, const Hook &hook) {
-  return Publish(writer, prepared, destination, hook, true);
-}
-
-DurableFile::Outcome DurableFile::PublishNew(ailego::File writer,
-                                             const std::string &prepared,
-                                             const std::string &destination,
-                                             const Hook &hook) {
-  return Publish(writer, prepared, destination, hook, false);
+  return Publish(std::move(writer), staged.path(), destination, hook, false);
 }
 
 Status DurableFile::InstallNew(const std::string &prepared,
@@ -168,7 +157,7 @@ Status DurableFile::InstallNew(const std::string &prepared,
   return IoError("Publish new file", destination, error);
 }
 
-DurableFile::Outcome DurableFile::Publish(ailego::File &writer,
+DurableFile::Outcome DurableFile::Publish(ailego::File writer,
                                           const std::string &prepared,
                                           const std::string &destination,
                                           const Hook &hook, bool replace) {
@@ -222,16 +211,24 @@ DurableFile::Outcome DurableFile::Publish(ailego::File &writer,
 #endif
   }
   status = Before(hook, Stage::kDirectorySync, destination);
-  if (!status.ok()) {
-    return {status, true};
+  if (status.ok()) {
+    const auto parent = target.has_parent_path() ? target.parent_path()
+                                                 : std::filesystem::path(".");
+    status = SyncDirectory(ailego::FileHelper::PathToUtf8(parent));
   }
-  const auto parent = target.has_parent_path() ? target.parent_path()
-                                               : std::filesystem::path(".");
-  status = SyncDirectory(parent.u8string());
-  if (!status.ok()) {
-    return {status, true};
+  if (status.code() == StatusCode::NOT_SUPPORTED) {
+    // The file has been synced and published. Only directory sync may be
+    // unavailable, so keep the snapshot usable and warn once per process.
+    static std::once_flag warned;
+    std::call_once(warned, [&] {
+      LOG_WARN(
+          "Directory sync unsupported for [%s], continuing with best-effort "
+          "directory durability: %s",
+          destination.c_str(), status.message().c_str());
+    });
+    return {Status::OK(), true};
   }
-  return {Status::OK(), true};
+  return {status, true};
 }
 
 Status DurableFile::SyncDirectory(const std::string &path) {
@@ -245,19 +242,22 @@ Status DurableFile::SyncDirectory(const std::string &path) {
     return IoError("Open directory", path);
   }
   BY_HANDLE_FILE_INFORMATION info{};
-  wchar_t filesystem[MAX_PATH]{};
   Status status;
-  if (!::GetFileInformationByHandle(directory, &info) ||
-      !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-      !::GetVolumeInformationByHandleW(directory, nullptr, 0, nullptr, nullptr,
-                                       nullptr, filesystem, MAX_PATH)) {
+  if (!::GetFileInformationByHandle(directory, &info)) {
     status = IoError("Inspect directory", path);
-  } else if (::CompareStringOrdinal(filesystem, -1, L"NTFS", -1, TRUE) !=
-             CSTR_EQUAL) {
-    // MS-FSA 2.1.5.7 specifies persistence of directory entries on NTFS.
-    status = Status::NotSupported("Directory synchronization requires NTFS");
+  } else if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    status = Status::InvalidArgument("Expected directory: ", path);
   } else if (!::FlushFileBuffers(directory)) {
-    status = IoError("Directory sync", path);
+    // Probe the operation on the validated directory instead of assuming
+    // support from the volume name. Keep permission and device errors fatal.
+    const auto error = LastIoError();
+    if (error.value() == ERROR_INVALID_FUNCTION ||
+        error.value() == ERROR_NOT_SUPPORTED ||
+        error.value() == ERROR_INVALID_PARAMETER) {
+      status = Status::NotSupported(error.message());
+    } else {
+      status = IoError("Directory sync", path, error);
+    }
   }
   ::CloseHandle(directory);
   return status;

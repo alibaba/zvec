@@ -86,7 +86,12 @@ fs::path FileHelper::PathFromUtf8(const std::string &s) {
 }
 
 std::string FileHelper::PathToUtf8(const fs::path &p) {
+#if defined(__cpp_lib_char8_t)
+  const auto bytes = p.u8string();
+  return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+#else
   return p.u8string();
+#endif
 }
 
 #if defined(_WIN32) || defined(_WIN64)
