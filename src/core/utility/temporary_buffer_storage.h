@@ -18,8 +18,11 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
@@ -33,16 +36,97 @@
 
 namespace zvec::core {
 
-// An exclusively owned Buffer Pool file for build inputs that append
-// segments as data arrives. On POSIX the file and its private directory are
-// unlinked immediately after open so the OS reclaims them even on abnormal
-// process exit; on Windows they are removed when the storage is destroyed.
+// An exclusively owned Buffer Pool file for fixed or appendable build scratch.
+// On POSIX the file and its private directory are unlinked immediately after
+// open so the OS reclaims them even on abnormal process exit; on Windows they
+// are removed when the storage is destroyed.
 class TemporaryBufferStorage {
  public:
   using Pointer = std::shared_ptr<TemporaryBufferStorage>;
 
   TemporaryBufferStorage(const TemporaryBufferStorage &) = delete;
   TemporaryBufferStorage &operator=(const TemporaryBufferStorage &) = delete;
+
+  // Minimum Buffer Pool overhead for a single-segment temporary workspace:
+  // file header + segment page table + mandatory writeback staging + one
+  // resident page + conservative page-aligned cold-start overhead (storage
+  // descriptors, eviction queue, and page allocator structures). Temporary
+  // discard-on-close pools skip optional Linux io_uring writeback staging.
+  static size_t EstimatedOverheadBytes(size_t payload_bytes) {
+    if (payload_bytes == 0) return 0;
+    auto sat_add = [](size_t a, size_t b) {
+      return a <= std::numeric_limits<size_t>::max() - b
+                 ? a + b
+                 : std::numeric_limits<size_t>::max();
+    };
+    constexpr size_t kHeaderBytes = 4096UL;
+    const size_t file_bytes = sat_add(payload_bytes, kHeaderBytes);
+    const size_t page_count = (file_bytes - 1) / ailego::kVectorPageSize + 1;
+    const size_t metadata =
+        ailego::VecBufferPool::metadata_bytes_for_page_count(page_count, true);
+    const size_t page = ailego::MemoryLimitPool::page_buffer_size();
+    constexpr size_t kColdStartMinBytes = 192UL << 10;
+    const size_t cold_start =
+        page != 0 ? ((kColdStartMinBytes + page - 1) / page) * page
+                  : kColdStartMinBytes;
+    return sat_add(metadata, sat_add(page, cold_start));
+  }
+
+  static int CreateEmptyWithDefault(const std::string &prefix,
+                                    const std::string &default_name,
+                                    Pointer *out, bool allow_current_dir) try {
+    if (!out || default_name.empty()) return IndexError_InvalidArgument;
+    bool directory_unwritable = false;
+    if (!prefix.empty()) {
+      const int ret = CreateEmpty(prefix, out, &directory_unwritable);
+      if (ret != IndexError_OpenFile || !directory_unwritable) {
+        return ret;
+      }
+    }
+    std::error_code error;
+    const auto temp_dir = std::filesystem::temp_directory_path(error);
+    if (!error) {
+      const int ret =
+          CreateEmpty(ailego::FileHelper::PathToUtf8(temp_dir / default_name),
+                      out, &directory_unwritable);
+      if (ret != IndexError_OpenFile || !directory_unwritable) {
+        return ret;
+      }
+    }
+    if (!allow_current_dir) return IndexError_OpenFile;
+    return CreateEmpty(ailego::FileHelper::PathToUtf8(
+                           std::filesystem::path(".") / default_name),
+                       out);
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  } catch (const std::exception &) {
+    return IndexError_Runtime;
+  }
+
+  static int CreateWithDefault(const std::string &prefix,
+                               const std::string &default_name, size_t bytes,
+                               Pointer *out) try {
+    if (!out || bytes == 0 ||
+        bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+      return IndexError_InvalidArgument;
+    }
+    Pointer candidate;
+    int ret = CreateEmptyWithDefault(prefix, default_name, &candidate,
+                                     /*allow_current_dir=*/true);
+    if (ret != 0) return ret;
+    constexpr const char *kWorkspace = "workspace";
+    ret = candidate->storage_->append(kWorkspace, bytes);
+    if (ret != 0) return ret;
+    candidate->segment_ = candidate->storage_->get(kWorkspace);
+    if (!candidate->segment_) return IndexError_ReadData;
+    candidate->size_ = bytes;
+    *out = std::move(candidate);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  } catch (const std::exception &) {
+    return IndexError_Runtime;
+  }
 
   static int CreateEmpty(const std::string &prefix, Pointer *out,
                          bool *directory_unwritable = nullptr) {
@@ -77,6 +161,7 @@ class TemporaryBufferStorage {
 #endif
 
   ~TemporaryBufferStorage() {
+    segment_.reset();
     if (storage_) storage_->close();
     storage_.reset();
     // Only remove the file we created and our empty, exclusively owned
@@ -88,6 +173,22 @@ class TemporaryBufferStorage {
 #else
     unlink_posix(/*final_attempt=*/true);
 #endif
+  }
+
+  int read(size_t offset, void *out, size_t bytes) const {
+    if (offset > size_ || bytes > size_ - offset || (!out && bytes)) {
+      return IndexError_InvalidArgument;
+    }
+    if (bytes == 0 || segment_->fetch(offset, out, bytes) == bytes) return 0;
+    return segment_->read_error();
+  }
+
+  int write(size_t offset, const void *data, size_t bytes) {
+    if (offset > size_ || bytes > size_ - offset || (!data && bytes)) {
+      return IndexError_InvalidArgument;
+    }
+    if (bytes == 0 || segment_->write(offset, data, bytes) == bytes) return 0;
+    return segment_->write_error();
   }
 
   int flush() {
@@ -281,6 +382,8 @@ class TemporaryBufferStorage {
   std::string relative_path_;
 #endif
   IndexStorage::Pointer storage_;
+  IndexStorage::Segment::Pointer segment_;
+  size_t size_{0};
 };
 
 }  // namespace zvec::core

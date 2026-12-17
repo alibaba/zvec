@@ -21,6 +21,7 @@
 #include "utility/ordinal_access_holder.h"
 #include "cluster_params.h"
 #include "holder_cluster.h"
+#include "workspace_cluster.h"
 
 namespace zvec {
 namespace core {
@@ -30,6 +31,16 @@ const std::string StratifiedClusterTrainer::DEFAULT_CLUSTER_CLASS =
     "OptKmeansCluster";
 
 int StratifiedClusterTrainer::init_params(const ailego::Params &params) {
+  sample_count_ = 0u;
+  sample_ratio_ = 0.0f;
+  thread_count_ = 0u;
+  cluster_auto_tuning_ = false;
+  suggest_centriod_cnt_ = 0u;
+  class_name_.clear();
+  cluster_class_.clear();
+  centroid_num_vec_.clear();
+  cluster_params_.clear();
+
   params.get(STRATIFIED_TRAINER_SAMPLE_COUNT, &sample_count_);
   params.get(STRATIFIED_TRAINER_SAMPLE_RATIO, &sample_ratio_);
   params.get(STRATIFIED_TRAINER_THREAD_COUNT, &thread_count_);
@@ -76,6 +87,15 @@ int StratifiedClusterTrainer::init_params(const ailego::Params &params) {
 
 int StratifiedClusterTrainer::init(const IndexMeta &index_meta,
                                    const ailego::Params &params) {
+  // Invalidate any previous configuration's published model before installing
+  // a new configuration so a failed train() cannot publish stale centroids
+  // under the new metadata.
+  cluster_ = nullptr;
+  centroids_.clear();
+  stats_.set_trained_count(0u);
+  stats_.set_discarded_count(0u);
+  stats_.set_trained_costtime(0u);
+
   int err = init_params(params);
   if (err != 0) {
     LOG_ERROR("init params failed, errno:%d,%s", err, IndexError::What(err));
@@ -137,6 +157,19 @@ int StratifiedClusterTrainer::init(const IndexMeta &index_meta,
 int StratifiedClusterTrainer::cleanup() {
   cluster_ = nullptr;
   centroids_.clear();
+  meta_.clear();
+  sample_count_ = 0u;
+  sample_ratio_ = 0.0f;
+  thread_count_ = 0u;
+  cluster_auto_tuning_ = false;
+  suggest_centriod_cnt_ = 0u;
+  class_name_.clear();
+  cluster_class_.clear();
+  centroid_num_vec_.clear();
+  cluster_params_.clear();
+  stats_.set_trained_count(0u);
+  stats_.set_discarded_count(0u);
+  stats_.set_trained_costtime(0u);
   return 0;
 }
 
@@ -176,7 +209,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
     train_sample_count = std::max(train_sample_count, ratio_sample_count);
   }
 
-  centroids_.clear();
+  IndexCluster::CentroidList candidate;
+  size_t trained_count = holder_count;
   int result = IndexError_NotImplemented;
   // Reservoir sampling preserves every row in input order when its capacity
   // covers the known corpus. Such a request is full training, too.
@@ -190,9 +224,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
       if (result != 0) {
         return result;
       }
-      result = streaming_cluster->cluster_holder(threads, holder, centroids_);
+      result = streaming_cluster->cluster_holder(threads, holder, candidate);
       if (result == 0) {
-        stats_.set_trained_count(holder_count);
         LOG_INFO("Trained directly from holder, HolderCount=%lu", holder_count);
       }
     }
@@ -254,7 +287,7 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
 
     // A requested sample may exceed the corpus, and an iterator's size may be
     // unknown until it has been consumed. Report the actual training input.
-    stats_.set_trained_count(features->count());
+    trained_count = features->count();
     holder.reset();
     result = cluster_->mount(features);
     if (result != 0) {
@@ -262,7 +295,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
                 class_name_.c_str(), result, IndexError::What(result));
       return result;
     }
-    result = cluster_->cluster(std::move(threads), centroids_);
+    candidate.clear();
+    result = cluster_->cluster(std::move(threads), candidate);
   }
 
   holder.reset();
@@ -271,7 +305,6 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
               class_name_.c_str(), result, IndexError::What(result));
     return result;
   }
-  stats_.set_discarded_count(0);
 
   // check build result
   std::vector<size_t> level_size;
@@ -289,7 +322,7 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
               }
             }
           };
-  cal_centroid_cnt(centroids_, 1);
+  cal_centroid_cnt(candidate, 1);
 
   size_t centroids_num = level_size[level_size.size() - 1];
   if (centroids_num > suggest_centriod_cnt_) {
@@ -302,6 +335,14 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
              level_size.size(), centroids_num, suggest_centriod_cnt_);
   }
 
+  // Only the tree is serialized. Drop borrowed row pointers before the
+  // next train can replace the mounted features.
+  for (auto &centroid : candidate) {
+    centroid.set_similars(std::vector<const void *>{});
+  }
+  centroids_.swap(candidate);
+  stats_.set_trained_count(trained_count);
+  stats_.set_discarded_count(0);
   stats_.set_trained_costtime(timer.milli_seconds());
 
   return 0;
@@ -337,29 +378,38 @@ int StratifiedClusterTrainer::load(IndexStorage::Pointer cntr) {
     bundle->set(it.first, data.data(), data_size);
   }
 
-  int result = IndexHelper::DeserializeFromStorage(cntr.get(), &meta_);
+  IndexMeta loaded_meta;
+  int result = IndexHelper::DeserializeFromStorage(cntr.get(), &loaded_meta);
   if (result != 0) {
     LOG_ERROR("Failed to deserialize meta from container");
     return result;
   }
 
-  result = IndexCluster::Deserialize(meta_, std::move(bundle), &centroids_);
+  IndexCluster::CentroidList loaded_centroids;
+  result = IndexCluster::Deserialize(loaded_meta, std::move(bundle),
+                                     &loaded_centroids);
   if (result != 0) {
     LOG_ERROR("Failed to deserialize index: %d", result);
     return result;
   }
+  meta_ = std::move(loaded_meta);
+  centroids_.swap(loaded_centroids);
+  stats_.set_trained_count(0u);
+  stats_.set_discarded_count(0u);
+  stats_.set_trained_costtime(0u);
   return 0;
 }
 
 int StratifiedClusterTrainer::dump(const IndexDumper::Pointer &dumper) {
+  const IndexMeta saved_meta = StripTrainingWorkspace(meta_);
   IndexBundle::Pointer bundle;
-  int result = IndexCluster::Serialize(meta_, centroids_, &bundle);
+  int result = IndexCluster::Serialize(saved_meta, centroids_, &bundle);
   if (result != 0) {
     LOG_ERROR("IndexCluster Serialize failed with ret %d.", result);
     return result;
   }
 
-  result = IndexHelper::SerializeToDumper(meta_, dumper.get());
+  result = IndexHelper::SerializeToDumper(saved_meta, dumper.get());
   if (result != 0) {
     LOG_ERROR("Failed to serialize meta into dumper.");
     return result;

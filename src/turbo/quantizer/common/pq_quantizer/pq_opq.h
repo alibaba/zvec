@@ -19,6 +19,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 #include <turbo/preprocessor/preprocessor.h>
@@ -27,11 +28,13 @@
 namespace zvec {
 namespace turbo {
 
+class OpqRotator;
+
 //! Shared OPQ state and alternating training for all PQ code formats.
 //! The caller owns the codebook and performs normalization/centering first.
 class PqOpq {
  public:
-  using TrainCodebook = std::function<void(uint32_t max_iters)>;
+  using TrainCodebook = std::function<int(uint32_t max_iters)>;
   using Reconstruct =
       std::function<float(const float *rotated, size_t num, float *x_hat)>;
 
@@ -45,12 +48,15 @@ class PqOpq {
     return enabled() ? static_cast<uint8_t>(RotateType::kOpq) : uint8_t{0};
   }
 
+  //! Start from the current rotation without sharing writable matrix storage.
+  PqOpq make_training_copy() const;
+
   //! Operates on packed fp32 data, leaving it rotated by the final matrix.
   //! train_codebook must refresh its centroid pointer cache each round.
   //! The caller performs the final full PQ training after this returns.
-  void train(void *data, size_t num, const char *name,
-             const TrainCodebook &train_codebook,
-             const Reconstruct &reconstruct);
+  int train(void *data, size_t num, const char *name,
+            const TrainCodebook &train_codebook,
+            const Reconstruct &reconstruct);
 
   //! Returns input unchanged when disabled, otherwise rotates into buffer.
   const void *apply(const void *input, std::vector<float> *buffer) const;
@@ -68,7 +74,7 @@ class PqOpq {
   void rotate_batch(const float *input, size_t num, float *output) const;
 
   static constexpr float kMinImprovement = 1e-4f;
-  Preprocessor::Pointer preprocessor_;
+  std::shared_ptr<OpqRotator> preprocessor_;
   uint32_t opq_iter_{5};
   uint32_t opq_pq_iter_{4};
 };

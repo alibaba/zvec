@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <filesystem>
 #include <future>
 #include <mutex>
 #include <set>
@@ -470,6 +471,77 @@ TEST_P(ForwardFilterCollectionTest, AppendAfterPreparationIsEvaluatedLive) {
   EXPECT_GT(probe_->locked.load(), 0);
   EXPECT_EQ(probe_->views.load(), 0);
 }
+
+class BufferedReadFailureTest : public ForwardFilterCollectionTest {};
+
+TEST_P(BufferedReadFailureTest, ReadFailureIsNotAMissingKeyOrEmptyResult) {
+  ASSERT_NO_FATAL_FAILURE(create(10000));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  // Warm the primary keys so a failure in the filter or grouping callback
+  // cannot be masked by another failure while materializing the winners.
+  auto control = query("");
+  control.output_fields_ = std::vector<std::string>{};
+  const auto expected = keys(collection_->query(control));
+  ASSERT_EQ(expected.size(), 8u);
+
+  // Keep the open reader and its metadata, but make cold column reads fail.
+  // This fixture only uses buffered Parquet files in its private test
+  // directory.
+  size_t files = 0;
+  for (const auto &entry :
+       std::filesystem::recursive_directory_iterator(path_)) {
+    if (entry.path().extension() != ".parquet") continue;
+    std::filesystem::resize_file(entry.path(), 0);
+    ++files;
+  }
+  ASSERT_GT(files, 0u);
+  ASSERT_EQ(keys(collection_->query(control)), expected);
+  auto missing = collection_->fetch({"missing"});
+  ASSERT_TRUE(missing.has_value());
+  EXPECT_EQ(missing->at("missing"), nullptr);
+  auto expect_error = [](const char *step, const auto &result) {
+    SCOPED_TRACE(step);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR)
+        << result.error().message();
+  };
+
+  const std::vector<std::string> fields{"label"};
+  expect_error("default fetch", collection_->fetch({"pk_1"}, fields, true));
+  expect_error("direct fetch", collection_->fetch({"pk_1"}, fields, false));
+  expect_error("batch fetch",
+               collection_->fetch({"pk_1", "pk_2"}, fields, false));
+
+  auto projection = control;
+  projection.output_fields_ = fields;
+  expect_error("projection", collection_->query(projection));
+  auto q = query("label >= 'a' AND label < 'm'");
+  q.output_fields_ = std::vector<std::string>{};
+  expect_error("vector filter", collection_->query(q));
+  EXPECT_GT(probe_->locked.load(), 0);
+  auto fts = q;
+  fts.target_.field_name_ = "text";
+  fts.target_.clause_ = FtsClause{"common", ""};
+  fts.target_.query_params_.reset();
+  expect_error("FTS filter", collection_->query(fts));
+  GroupByVectorQuery group;
+  group.target_ = q.target_;
+  group.output_fields_ = q.output_fields_;
+  group.group_by_field_name_ = "label";
+  group.group_count_ = 4;
+  group.topk_per_group_ = 2;
+  expect_error("group key", collection_->group_by_query(group));
+
+  auto iterator = collection_->create_iterator();
+  ASSERT_TRUE(iterator.has_value()) << iterator.error().message();
+  expect_error("iteration", (*iterator)->next());
+  expect_error("sticky iterator error", (*iterator)->next());
+}
+
+INSTANTIATE_TEST_SUITE_P(Parquet, BufferedReadFailureTest,
+                         testing::Values(false));
 
 INSTANTIATE_TEST_SUITE_P(PersistedStores, ForwardFilterCollectionTest,
                          testing::Bool());

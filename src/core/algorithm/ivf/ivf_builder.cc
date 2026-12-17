@@ -17,6 +17,7 @@
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/cluster/workspace_cluster.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
 #include "ivf_dumper.h"
@@ -313,15 +314,25 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
     return IndexError_Mismatch;
   }
 
+  IndexConverter::Pointer candidate_converter;
+  IndexMeta candidate_meta = converted_meta_;
   if (converter_) {
-    int ret = IndexConverter::TrainAndTransform(converter_, std::move(holder));
+    ailego::Params converter_params;
+    params_.get(PARAM_IVF_BUILDER_CONVERTER_PARAMS, &converter_params);
+    int converter_ret = 0;
+    candidate_converter = CreateAndInitConverter(
+        meta_, converter_class_, converter_params, &converter_ret);
+    ivf_assert(candidate_converter,
+               converter_ret != 0 ? converter_ret : IndexError_NoMemory);
+    int ret = IndexConverter::TrainAndTransform(candidate_converter,
+                                                std::move(holder));
     ivf_check_with_msg(ret, "Failed to train or transform by converter %s",
-                       converter_->name().c_str());
-    converted_meta_ = converter_->meta();
-    holder = converter_->result();
+                       candidate_converter->name().c_str());
+    candidate_meta = candidate_converter->meta();
+    holder = candidate_converter->result();
   }
   if (turbo_quantizer_) {
-    converted_meta_.set_quantizer(std::string(), 0, ailego::Params());
+    candidate_meta.set_quantizer(std::string(), 0, ailego::Params());
   }
 
   ailego::Params train_params;
@@ -332,11 +343,24 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
       IndexFactory::CreateTrainer("StratifiedClusterTrainer");
   ivf_assert_with_msg(trainer, IndexError_NoExist, "Failed to create trainer");
 
-  ret = trainer->init(converted_meta_, train_params);
+  ret = trainer->init(candidate_meta, train_params);
   ivf_check_with_msg(ret, "Trainer init failed with ret %d", ret);
 
   ret = trainer->train(std::move(threads), std::move(holder));
   ivf_check_with_msg(ret, "Trainer train failed with ret %d", ret);
+
+  IndexConverter::Pointer previous_converter = converter_;
+  IndexMeta previous_meta = converted_meta_;
+  if (candidate_converter) {
+    converter_ = std::move(candidate_converter);
+  }
+  converted_meta_ = std::move(candidate_meta);
+  AILEGO_DEFER([&] {
+    if (state_ != TRAINED) {
+      converter_ = std::move(previous_converter);
+      converted_meta_ = std::move(previous_meta);
+    }
+  });
 
   ret = this->train(trainer);
   ivf_check_error_code(ret);
@@ -368,6 +392,15 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
   int ret = IndexCluster::Deserialize(trainer->meta(), boundle, &centroid_list);
   ivf_check_with_msg(ret, "Failed to deserialize index");
 
+  IndexConverter::Pointer previous_converter = converter_;
+  IndexMeta previous_meta = converted_meta_;
+  AILEGO_DEFER([&] {
+    if (state_ != TRAINED) {
+      converter_ = std::move(previous_converter);
+      converted_meta_ = std::move(previous_meta);
+    }
+  });
+
   const IndexMeta &meta = trainer->meta();
   if (meta.data_type() != converted_meta_.data_type() ||
       meta.metric_name().compare(converted_meta_.metric_name()) != 0 ||
@@ -378,9 +411,11 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
     }
     //! Create converter from trainer params
     LOG_INFO("Train IVFBuilder by trainer with converter");
-    converter_ = CreateAndInitConverter(meta_, meta.converter_name(),
-                                        meta.converter_params());
-    ivf_assert(converter_, IndexError_Runtime);
+    int converter_ret = 0;
+    converter_ = CreateAndInitConverter(
+        meta_, meta.converter_name(), meta.converter_params(), &converter_ret);
+    ivf_assert(converter_,
+               converter_ret != 0 ? converter_ret : IndexError_Runtime);
     converted_meta_ = meta;
   }
 
@@ -391,7 +426,8 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
   if (!centroid_index_) {
     return IndexError_NoMemory;
   }
-  ret = centroid_index_->init(converted_meta_, params_);
+  const IndexMeta centroid_meta = StripTrainingWorkspace(converted_meta_);
+  ret = centroid_index_->init(centroid_meta, params_);
   ivf_check_error_code(ret);
 
   ret = centroid_index_->build(centroid_list);
@@ -408,7 +444,7 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
     searcher_centroid_index_->set_quantizer(
         params_.get_as_string(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_CLASS),
         params);
-    ret = searcher_centroid_index_->init(converted_meta_, params_);
+    ret = searcher_centroid_index_->init(centroid_meta, params_);
     ivf_check_error_code(ret);
 
     ret = searcher_centroid_index_->build(centroid_list);
@@ -604,11 +640,13 @@ int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   ailego::Params params;
   params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, scan_ratio);
   meta_.set_searcher("IVFSearcher", 0, std::move(params));
-  // Copy params_ so retrying dump() after a publish failure preserves the
-  // serialized builder parameters.
-  meta_.set_builder("IVFBuilder", 0, params_);
+  // Keep live options for nested IVF training and retries. Only the copy
+  // published with the index should lose build-local workspace settings.
+  IndexMeta saved_meta = meta_;
+  saved_meta.set_builder("IVFBuilder", 0, params_);
+  saved_meta = StripTrainingWorkspace(std::move(saved_meta));
 
-  ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
+  ret = IndexHelper::SerializeToDumper(saved_meta, dumper.get());
   if (ret != 0) {
     LOG_ERROR("Failed to serialize meta into dumper.");
     return ret;
@@ -672,6 +710,8 @@ int IVFBuilder::check_and_update_major_order(IndexMeta &meta) {
   return 0;
 }
 
+static constexpr size_t kMaxClusterLevels = 2;
+
 int IVFBuilder::parse_centroids_num(const ailego::Params &params) {
   std::string centroids_num =
       params.get_as_string(PARAM_IVF_BUILDER_CENTROID_COUNT);
@@ -684,7 +724,7 @@ int IVFBuilder::parse_centroids_num(const ailego::Params &params) {
   ailego::StringHelper::Split(centroids_num, CENTROID_SEPERATOR,
                               &centroid_str_vec);
   size_t level_cnt = centroid_str_vec.size();
-  if ((level_cnt <= 0) || (level_cnt > 2)) {
+  if ((level_cnt <= 0) || (level_cnt > kMaxClusterLevels)) {
     LOG_ERROR("Centroids level count must be [1,2]");
     return IndexError_InvalidArgument;
   }
@@ -714,11 +754,10 @@ int IVFBuilder::parse_clustering_params(const ailego::Params &params) {
     LOG_INFO("Using [%s] as default cluster class", cluster_class_.c_str());
   }
   for (size_t i = 1; i <= centroid_num_vec_.size(); ++i) {
-    std::string level_params_key =
+    const std::string level_params_key =
         PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i);
-    ailego::Params level_params;
-    params.get<ailego::Params>(level_params_key, &level_params);
-    cluster_params_.push_back(level_params);
+    auto &level = cluster_params_.emplace_back();
+    params.get(level_params_key, &level);
   }
 
   return 0;
@@ -747,9 +786,11 @@ int IVFBuilder::parse_general_params(const ailego::Params &params) {
   if (!converter_class_.empty()) {
     ailego::Params converter_params;
     params_.get(PARAM_IVF_BUILDER_CONVERTER_PARAMS, &converter_params);
-    converter_ =
-        CreateAndInitConverter(meta_, converter_class_, converter_params);
-    ivf_assert(converter_, IndexError_NoExist);
+    int converter_ret = 0;
+    converter_ = CreateAndInitConverter(meta_, converter_class_,
+                                        converter_params, &converter_ret);
+    ivf_assert(converter_,
+               converter_ret != 0 ? converter_ret : IndexError_NoExist);
     if (turbo_quantizer_ && meta_.metric_name() == "Cosine") {
       // Validate externally supplied trainers against the centroid layout,
       // rather than accepting a trainer fitted to unnormalized raw vectors.
@@ -933,7 +974,7 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
     ivf_check_error_code(ret);
   }
 
-  IndexMeta posting_meta = quantized_meta_;
+  IndexMeta posting_meta = StripTrainingWorkspace(quantized_meta_);
   posting_meta.mutable_attributes()->erase(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE);
   if (turbo_quantizer_) {
     posting_meta.mutable_attributes()->set(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE,

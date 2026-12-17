@@ -51,6 +51,9 @@ Status FromArrowError(const arrow::Status &status, const char *context) {
   if (detail) {
     return detail->status;
   }
+  if (status.IsOutOfMemory()) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED, status.message());
+  }
   return Status::InternalError(context, status.ToString());
 }
 

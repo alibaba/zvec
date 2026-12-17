@@ -38,6 +38,10 @@ class FtsRecallNode : public std::enable_shared_from_this<FtsRecallNode> {
   FtsRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
                 DocFilter::Ptr doc_filter, int batch_size);
 
+  const arrow::Status &schema_status() const {
+    return schema_status_;
+  }
+
   //! get schema
   std::shared_ptr<arrow::Schema> schema() const {
     return schema_;
@@ -59,6 +63,7 @@ class FtsRecallNode : public std::enable_shared_from_this<FtsRecallNode> {
   DocFilter::Ptr doc_filter_;
   const std::vector<std::string> &fetched_columns_;
   int batch_size_;
+  arrow::Status schema_status_;
   std::shared_ptr<arrow::Schema> schema_;
 };
 

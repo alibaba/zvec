@@ -154,7 +154,8 @@ TEST_P(AddColumnBatchBoundariesTest,
   segment = std::move(open_result).value();
   ASSERT_TRUE(segment != nullptr);
 
-  auto fetched_before_add = segment->fetch({"id"}, {0, doc_count - 1});
+  auto fetched_before_add =
+      segment->fetch({"id"}, {0, doc_count - 1}).ValueOrDie();
   ASSERT_TRUE(fetched_before_add != nullptr);
   ASSERT_EQ(fetched_before_add->num_rows(), 2);
 
@@ -203,7 +204,7 @@ TEST_P(AddColumnBatchBoundariesTest,
   const auto first_batch_length = base_batch_lengths.ValueOrDie().front();
   std::vector<int> row_ids = {static_cast<int>(first_batch_length - 1),
                               static_cast<int>(first_batch_length)};
-  auto fetched = segment->fetch({"id", added_column}, row_ids);
+  auto fetched = segment->fetch({"id", added_column}, row_ids).ValueOrDie();
   ASSERT_TRUE(fetched != nullptr);
   ASSERT_EQ(fetched->num_rows(), row_ids.size());
   auto fetched_added_column = fetched->GetColumnByName(added_column);
@@ -211,10 +212,11 @@ TEST_P(AddColumnBatchBoundariesTest,
   EXPECT_EQ(fetched_added_column->null_count(), row_ids.size());
 
   // Each layout remains independently eligible for the mmap fetch fast path.
-  auto fetched_base_only = segment->fetch({"id"}, row_ids);
+  auto fetched_base_only = segment->fetch({"id"}, row_ids).ValueOrDie();
   ASSERT_TRUE(fetched_base_only != nullptr);
   ASSERT_EQ(fetched_base_only->num_rows(), row_ids.size());
-  auto fetched_added_only = segment->fetch({added_column}, row_ids);
+  auto fetched_added_only =
+      segment->fetch({added_column}, row_ids).ValueOrDie();
   ASSERT_TRUE(fetched_added_only != nullptr);
   ASSERT_EQ(fetched_added_only->num_rows(), row_ids.size());
   auto fetched_added_only_column =
