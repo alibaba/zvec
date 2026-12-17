@@ -49,8 +49,15 @@
 #endif
 #include <Windows.h>
 static ssize_t zvec_pread(int fd, void *buf, size_t count, size_t offset) {
+  if (fd < 0) {
+    errno = EBADF;
+    return -1;
+  }
   HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-  if (handle == INVALID_HANDLE_VALUE) return -1;
+  if (handle == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return -1;
+  }
   OVERLAPPED ov = {};
   ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
   ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
@@ -62,8 +69,15 @@ static ssize_t zvec_pread(int fd, void *buf, size_t count, size_t offset) {
 }
 static ssize_t zvec_pwrite(int fd, const void *buf, size_t count,
                            size_t offset) {
+  if (fd < 0) {
+    errno = EBADF;
+    return -1;
+  }
   HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-  if (handle == INVALID_HANDLE_VALUE) return -1;
+  if (handle == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return -1;
+  }
   OVERLAPPED ov = {};
   ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
   ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
