@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 #include <ailego/io/file_lock.h>
+#include <ailego/pattern/defer.h>
 #include <arrow/api.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
@@ -215,8 +216,8 @@ class CollectionImpl : public Collection {
 
   Status commit_schema_change_with_new_writing_segment(
       const CollectionSchema::Ptr &new_schema,
-      const Segment::Ptr &old_writing_segment, const Version &old_version,
-      Version *new_version, uint64_t writing_min_doc_id,
+      const Segment::Ptr &old_writing_segment, Version new_version,
+      uint64_t writing_min_doc_id,
       const std::function<void()> &on_committed = nullptr);
 
   Result<WriteResults> write_impl(std::vector<Doc> &docs, WriteMode mode);
@@ -695,8 +696,7 @@ Status CollectionImpl::create_index(const std::string &column_name,
   }
 
   auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
+  Version new_version = version_manager_->get_current_version();
   auto writing_min_doc_id = old_writing_segment->meta()->min_doc_id();
 
   // DDL tasks only run on persisted segments. Non-empty writing segment has
@@ -749,7 +749,7 @@ Status CollectionImpl::create_index(const std::string &column_name,
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version,
+      new_schema, old_writing_segment, std::move(new_version),
       writing_min_doc_id, [&]() {
         for (auto &task : tasks) {
           task->disarm_unpublished_artifacts();
@@ -876,8 +876,7 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   }
 
   auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
+  Version new_version = version_manager_->get_current_version();
   auto writing_min_doc_id = old_writing_segment->meta()->min_doc_id();
 
   auto persist_segments = get_all_persist_segments();
@@ -925,7 +924,7 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version,
+      new_schema, old_writing_segment, std::move(new_version),
       writing_min_doc_id, [&]() {
         for (auto &task : tasks) {
           task->disarm_unpublished_artifacts();
@@ -1070,8 +1069,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     std::unique_lock schema_lock(schema_handle_mtx_);
     std::lock_guard write_lock(write_mtx_);
 
-    const Version old_version = version_manager_->get_current_version();
-    Version new_version = old_version;
+    Version new_version = version_manager_->get_current_version();
 
     for (auto &task : tasks) {
       auto task_info = task->task_info();
@@ -1098,18 +1096,8 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
       }
     }
 
-    s = version_manager_->apply(new_version);
+    s = version_manager_->commit(std::move(new_version));
     CHECK_RETURN_STATUS(s);
-
-    s = version_manager_->flush();
-    if (!s.ok()) {
-      auto rollback_status = version_manager_->apply(old_version);
-      if (!rollback_status.ok()) {
-        LOG_ERROR("Failed to rollback version after optimize flush error: %s",
-                  rollback_status.message().c_str());
-      }
-      return s;
-    }
 
     // Disarm all new artifacts immediately after manifest persistence succeeds.
     moved_artifacts.disarm();
@@ -1418,8 +1406,7 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   }
 
   auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
+  Version new_version = version_manager_->get_current_version();
 
   // Prepare column across all persisted segments without mutating live state.
   SegmentManager::PreparedColumnBatch prepared_batch;
@@ -1439,7 +1426,7 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id,
+      new_schema, old_writing_segment, std::move(new_version), min_doc_id,
       [&]() { prepared_batch.disarm_all(); });
   CHECK_RETURN_STATUS(s);
 
@@ -1475,8 +1462,7 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
   }
 
   auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
+  Version new_version = version_manager_->get_current_version();
 
   SegmentManager::PreparedColumnBatch prepared_batch;
   s = segment_manager_->prepare_drop_column(column_name, &prepared_batch);
@@ -1494,7 +1480,7 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id,
+      new_schema, old_writing_segment, std::move(new_version), min_doc_id,
       [&]() { prepared_batch.disarm_all(); });
   CHECK_RETURN_STATUS(s);
 
@@ -1541,8 +1527,7 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   }
 
   auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
+  Version new_version = version_manager_->get_current_version();
 
   // Prepare column across all persisted segments without mutating live state.
   SegmentManager::PreparedColumnBatch prepared_batch;
@@ -1562,7 +1547,7 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id,
+      new_schema, old_writing_segment, std::move(new_version), min_doc_id,
       [&]() { prepared_batch.disarm_all(); });
   CHECK_RETURN_STATUS(s);
 
@@ -1685,13 +1670,8 @@ bool CollectionImpl::need_switch_to_new_segment() const {
 
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     const CollectionSchema::Ptr &new_schema,
-    const Segment::Ptr &old_writing_segment, const Version &old_version,
-    Version *new_version, uint64_t writing_min_doc_id,
-    const std::function<void()> &on_committed) {
-  if (new_version == nullptr) {
-    return Status::InvalidArgument("new_version is null");
-  }
-
+    const Segment::Ptr &old_writing_segment, Version new_version,
+    uint64_t writing_min_doc_id, const std::function<void()> &on_committed) {
   auto seg_options =
       SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_,
                      options_.wal_sync_interval_ms_};
@@ -1701,23 +1681,18 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   if (!new_writing_segment) {
     return new_writing_segment.error();
   }
-  new_version->reset_writing_segment_meta(new_writing_segment.value()->meta());
-  new_version->set_next_segment_id(segment_id_allocator_.load());
+  bool committed = false;
+  AILEGO_DEFER([&]() {
+    if (!committed) {
+      new_writing_segment.value()->destroy();
+    }
+  });
+  new_version.reset_writing_segment_meta(new_writing_segment.value()->meta());
+  new_version.set_next_segment_id(segment_id_allocator_.load());
 
-  auto s = version_manager_->apply(*new_version);
-  if (!s.ok()) {
-    new_writing_segment.value()->destroy();
-    return s;
-  }
-
-  s = version_manager_->flush();
-  if (!s.ok()) {
-    new_writing_segment.value()->destroy();
-    auto rollback_status = version_manager_->apply(old_version);
-    CHECK_RETURN_STATUS(rollback_status);
-    return s;
-  }
-
+  auto s = version_manager_->commit(std::move(new_version));
+  CHECK_RETURN_STATUS(s);
+  committed = true;
   if (on_committed) {
     on_committed();
   }

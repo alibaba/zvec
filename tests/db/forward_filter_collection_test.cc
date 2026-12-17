@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <future>
 #include <mutex>
+#include <new>
 #include <set>
 #include <thread>
 #include <gtest/gtest.h>
@@ -27,6 +28,7 @@
 #include <zvec/db/config.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/index/common/version_manager.h"
 
 namespace zvec::test {
 namespace {
@@ -512,8 +514,15 @@ TEST_P(ForwardFilterCollectionTest, FlushRetryPreservesDeleteSnapshot) {
 
 #endif
 
-TEST_P(ForwardFilterCollectionTest,
-       CrossSegmentDdlFailurePreservesPublishedFiles) {
+class ManifestFailureTest : public ForwardFilterCollectionTest {
+ protected:
+  void SetUp() override;
+  std::set<std::string> files() const;
+  void check_save_exception(bool compact);
+};
+
+void ManifestFailureTest::SetUp() {
+  ASSERT_NO_FATAL_FAILURE(ForwardFilterCollectionTest::SetUp());
   CollectionSchema schema("ddl_failure");
   schema.set_max_doc_count_per_segment(1000);
   for (const auto *name : {"value", "other"}) {
@@ -541,19 +550,70 @@ TEST_P(ForwardFilterCollectionTest,
   auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
   auto added = collection_->add_column(extra, "value * 2", {1});
   ASSERT_TRUE(added.ok()) << added.message();
+}
 
+std::set<std::string> ManifestFailureTest::files() const {
   namespace fs = std::filesystem;
-  auto files = [&]() {
-    std::set<std::string> names;
-    for (const auto &entry : fs::directory_iterator(path_)) {
-      if (!entry.is_directory() || entry.path().stem() == "idmap") continue;
-      names.insert(entry.path().string());
-      for (const auto &file : fs::directory_iterator(entry.path())) {
-        names.insert(file.path().string());
-      }
+  std::set<std::string> names;
+  for (const auto &entry : fs::directory_iterator(path_)) {
+    if (!entry.is_directory() || entry.path().stem() == "idmap") continue;
+    names.insert(entry.path().string());
+    for (const auto &file : fs::directory_iterator(entry.path())) {
+      names.insert(file.path().string());
     }
-    return names;
+  }
+  return names;
+}
+
+void ManifestFailureTest::check_save_exception(bool compact) {
+  const auto before = files();
+  Version::before_save_for_test = [] {
+    Version::before_save_for_test = nullptr;
+    throw std::bad_alloc();
   };
+  EXPECT_THROW(compact ? collection_->optimize(OptimizeOptions{1})
+                       : collection_->drop_index("value"),
+               std::bad_alloc);
+  Version::before_save_for_test = nullptr;
+  ASSERT_EQ(files(), before);
+
+  // A subsequent checkpoint must not reference the discarded artifacts.
+  std::vector<Doc> docs(1);
+  docs[0].set_pk("after");
+  docs[0].set<int32_t>("value", 7);
+  docs[0].set<int32_t>("other", 9);
+  docs[0].set<int32_t>("extra", 14);
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_TRUE(inserted->at(0).ok());
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto schema = collection_->schema();
+  ASSERT_TRUE(schema.has_value());
+  ASSERT_NE(schema->get_field("value"), nullptr);
+  EXPECT_TRUE(schema->get_field("value")->has_invert_index());
+  auto rows = collection_->fetch({"p1", "p1003", "after"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  for (const auto *pk : {"p1", "p1003", "after"}) {
+    ASSERT_NE(rows->at(pk), nullptr);
+  }
+  EXPECT_EQ(rows->at("p1")->get<int32_t>("value"), 1);
+  EXPECT_EQ(rows->at("p1003")->get<int32_t>("value"), 1003);
+  EXPECT_EQ(rows->at("after")->get<int32_t>("value"), 7);
+}
+
+TEST_P(ManifestFailureTest, OptimizeSaveException) {
+  check_save_exception(true);
+}
+
+TEST_P(ManifestFailureTest, DropIndexSaveException) {
+  check_save_exception(false);
+}
+
+INSTANTIATE_TEST_SUITE_P(PersistedStores, ManifestFailureTest, testing::Bool());
+
+TEST_P(ManifestFailureTest, CrossSegmentDdlFailurePreservesPublishedFiles) {
+  namespace fs = std::filesystem;
   const auto before = files();
   uint32_t next = 0;
   for (const auto &entry : fs::directory_iterator(path_)) {

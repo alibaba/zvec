@@ -23,6 +23,8 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/ailego/utility/string_helper.h>
@@ -77,6 +79,9 @@ Status Version::Load(const std::string &path, Version *version) {
 }
 
 Status Version::Save(const std::string &path, const Version &version) {
+  if (before_save_for_test) {
+    before_save_for_test();
+  }
   std::ofstream ofs;
   ailego::FileHelper::OpenOfstream(ofs, path, std::ios::binary);
   if (!ofs.is_open()) {
@@ -276,7 +281,15 @@ Status VersionManager::remove_persisted_segment_meta(SegmentID id) {
 
 Status VersionManager::flush() {
   std::lock_guard lock(mtx_);
+  return flush_locked(nullptr);
+}
 
+Status VersionManager::commit(Version candidate) {
+  std::lock_guard lock(mtx_);
+  return flush_locked(&candidate);
+}
+
+Status VersionManager::flush_locked(Version *candidate) {
   std::string current_path;
   if (version_id_ != 0) {
     current_path =
@@ -285,11 +298,22 @@ Status VersionManager::flush() {
 
   auto s = Version::Save(
       FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_++),
-      current_version_);
+      candidate ? *candidate : current_version_);
   CHECK_RETURN_STATUS(s);
 
+  // Callers still own cleanup guards for the newly committed artifacts.
+  // Nothing after Save may unwind through those guards.
+  if (candidate) {
+    static_assert(std::is_nothrow_move_assignable_v<Version>);
+    current_version_ = std::move(*candidate);
+  }
   if (!current_path.empty()) {
-    FileHelper::RemoveFile(current_path);
+    try {
+      FileHelper::RemoveFile(current_path);
+    } catch (...) {
+      // Retiring the previous manifest is best effort, even if path
+      // conversion fails. Recovery selects the newest manifest.
+    }
   }
 
   return Status::OK();
