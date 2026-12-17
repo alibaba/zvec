@@ -35,7 +35,7 @@ std::atomic<uint64_t> LocalWalFile::total_sync_count_{0};
 
 namespace {
 
-constexpr size_t kEpochRecordLimit = 64ULL << 20;
+constexpr size_t kEpochRecordLimit = WalOperation::kRecordLimit;
 constexpr size_t kEpochFrameHeader = 12;
 // Stored after the payload in version 2 epoch frames.
 constexpr std::string_view kFrameEnd = "WEND";

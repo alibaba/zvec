@@ -2154,7 +2154,8 @@ TEST_P(FtsSegmentPublicationTest, SuccessorFailureAndRepeatedSwitch) {
 INSTANTIATE_TEST_SUITE_P(BothBackends, FtsSegmentPublicationTest,
                          testing::Values(false, true));
 
-TEST_P(FtsSegmentPublicationTest, RejectedWalRecordReleasesPreparedDocument) {
+TEST_P(FtsSegmentPublicationTest,
+       OversizedWalRecordIsRejectedBeforePreparation) {
   auto schema = schema_;
   ASSERT_TRUE(schema
                   .add_field(std::make_shared<FieldSchema>(
@@ -2183,7 +2184,16 @@ TEST_P(FtsSegmentPublicationTest, RejectedWalRecordReleasesPreparedDocument) {
   docs.front().set("payload", std::string(64u << 20, 'x'));
   auto rejected = (*db)->insert(docs);
   ASSERT_TRUE(rejected && rejected->size() == 1);
-  ASSERT_NE(rejected->front().message().find("Invalid WAL operation"),
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT, rejected->front().code());
+  EXPECT_NE(rejected->front().message().find("epoch WAL payload limit"),
+            std::string::npos);
+  // The serialized row limit takes precedence over an invalid token and
+  // must not freeze the current buffer or emit a direct run.
+  docs.front().set("payload", std::string("small"));
+  docs.front().set("text", std::string(WalOperation::kPayloadLimit, 'z'));
+  rejected = (*db)->insert(docs);
+  ASSERT_TRUE(rejected && rejected->size() == 1);
+  EXPECT_NE(rejected->front().message().find("epoch WAL payload limit"),
             std::string::npos);
   ASSERT_TRUE((*db)->flush().ok());
   ASSERT_TRUE((*db)->close().ok());
@@ -2191,7 +2201,6 @@ TEST_P(FtsSegmentPublicationTest, RejectedWalRecordReleasesPreparedDocument) {
   db = Collection::Open(path, options);
   ASSERT_TRUE(db) << db.error().message();
   docs.front().set_pk("fourth");
-  docs.front().set("payload", std::string("small"));
   docs.front().set("text", std::string("fourth"));
   auto retried = (*db)->insert(docs);
   ASSERT_TRUE(retried && retried->size() == 1 && retried->front().ok());

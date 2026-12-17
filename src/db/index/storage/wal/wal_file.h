@@ -39,6 +39,11 @@ struct WalOptions {
 // The serialized Doc is borrowed while encoding/decoding. UINT64_MAX and
 // UINT32_MAX mark absent IDs. The enclosing epoch frame checksums all bytes.
 struct WalOperation {
+  static constexpr size_t kRecordLimit = 64u << 20;
+  static constexpr size_t kHeaderBytes = 84;
+  static constexpr size_t kPayloadLimit = kRecordLimit - kHeaderBytes;
+  static Status CheckPayloadSize(size_t bytes);
+
   enum class Kind : uint32_t { kInsert = 1, kReplace = 2, kDelete = 3 };
   Kind kind{Kind::kInsert};
   uint64_t epoch{0};

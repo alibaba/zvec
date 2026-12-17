@@ -419,12 +419,13 @@ class SegmentImpl : public Segment,
   Status prepare_append(Doc &doc, bool replay,
                         PublicationLock *segment = nullptr,
                         PublicationLock *collection = nullptr);
-  Status apply_logged(Doc &doc);
+  Status apply_logged(Doc &doc, PublicationLock *segment = nullptr,
+                      PublicationLock *collection = nullptr);
 
   Status recover(const WalReplayHooks &hooks);
   Status open_wal_file();
   Status check_writable() const;
-  Status append_wal(const Doc &doc);
+  Status append_wal(const Doc &doc, std::string_view payload);
   Status update_version(uint32_t delete_snapshot_path_suffix,
                         std::optional<FtsWritingDescriptor> next_checkpoint);
   Status flush_checkpoint_indexes();
@@ -1217,9 +1218,38 @@ Status SegmentImpl::internal_delete(const Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::apply_logged(Doc &doc) {
-  if (doc.get_operator() == Operator::DELETE && writing_fts_ && wal_file_ &&
-      writing_fts_->needs_checkpoint(wal_file_->size_bytes())) {
+Status SegmentImpl::apply_logged(Doc &doc, PublicationLock *segment,
+                                 PublicationLock *collection) {
+  // Size the complete row before rollover, tokenization or direct-run I/O.
+  // Bind the epoch and sequence only after a possible checkpoint.
+  std::vector<uint8_t> bytes;
+  try {
+    bytes = doc.serialize();
+  } catch (const std::length_error &) {
+    return Status::InvalidArgument("Document exceeds WAL length limit");
+  } catch (const std::bad_alloc &) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED,
+                  "Unable to serialize WAL document");
+  }
+  if (bytes.size() > std::numeric_limits<uint32_t>::max()) {
+    return Status::InvalidArgument("Document exceeds WAL length limit");
+  }
+
+  if (writing_fts_) {
+    auto size_status = WalOperation::CheckPayloadSize(bytes.size());
+    CHECK_RETURN_STATUS(size_status);
+  }
+  bool logged = false;
+  AILEGO_DEFER([&] {
+    if (!logged && prepared_fts_) {
+      writing_fts_->cancel(std::move(prepared_fts_));
+    }
+  });
+  if (doc.get_operator() != Operator::DELETE) {
+    auto s = prepare_append(doc, false, segment, collection);
+    CHECK_RETURN_STATUS(s);
+  } else if (writing_fts_ && wal_file_ &&
+             writing_fts_->needs_checkpoint(wal_file_->size_bytes())) {
     auto status = flush_unsafe();
     CHECK_RETURN_STATUS(status);
   }
@@ -1228,13 +1258,10 @@ Status SegmentImpl::apply_logged(Doc &doc) {
     auto s = fts_indexer_->prepare_write(doc, &legacy);
     CHECK_RETURN_STATUS(s);
   }
-  auto status = append_wal(doc);
-  if (!status.ok()) {
-    if (prepared_fts_) {
-      writing_fts_->cancel(std::move(prepared_fts_));
-    }
-    return status;
-  }
+  auto status = append_wal(
+      doc, {reinterpret_cast<const char *>(bytes.data()), bytes.size()});
+  CHECK_RETURN_STATUS(status);
+  logged = true;
   switch (doc.get_operator()) {
     case Operator::INSERT:
     case Operator::UPDATE:
@@ -1271,9 +1298,7 @@ Status SegmentImpl::insert(Doc &doc, PublicationLock *publication) {
   doc.set_operator(Operator::INSERT);
 
   // append WAL
-  s = prepare_append(doc, false, &lock, publication);
-  CHECK_RETURN_STATUS(s);
-  return apply_logged(doc);
+  return apply_logged(doc, &lock, publication);
 }
 
 Status SegmentImpl::update(Doc &doc, uint64_t previous_id,
@@ -1292,9 +1317,7 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id,
   doc.set_operator(Operator::UPDATE);
 
   // append WAL
-  auto s = prepare_append(doc, false, &lock, publication);
-  CHECK_RETURN_STATUS(s);
-  return apply_logged(doc);
+  return apply_logged(doc, &lock, publication);
 }
 
 Status SegmentImpl::upsert(Doc &doc, PublicationLock *publication) {
@@ -1312,10 +1335,7 @@ Status SegmentImpl::upsert(Doc &doc, PublicationLock *publication) {
     doc.set_doc_id(previous_id);
   }
   doc.set_operator(replacing ? Operator::UPDATE : Operator::INSERT);
-  s = prepare_append(doc, false, &lock, publication);
-  if (s.ok()) {
-    s = apply_logged(doc);
-  }
+  s = apply_logged(doc, &lock, publication);
   doc.set_operator(Operator::UPSERT);
   if (!s.ok()) {
     doc.set_doc_id(input_id);
@@ -6305,28 +6325,13 @@ Status SegmentImpl::check_writable() const {
   return Status::OK();
 }
 
-Status SegmentImpl::append_wal(const Doc &doc) {
+Status SegmentImpl::append_wal(const Doc &doc, std::string_view payload) {
   CHECK_RETURN_STATUS(check_writable());
   if (finishing_memory_block_) {
     auto status = flush_checkpoint(true);
     CHECK_RETURN_STATUS(status);
   }
-  std::vector<uint8_t> bytes;
-  try {
-    bytes = doc.serialize();
-  } catch (const std::length_error &) {
-    return Status::InvalidArgument("Document exceeds WAL length limit");
-  } catch (const std::bad_alloc &) {
-    return Status(StatusCode::RESOURCE_EXHAUSTED,
-                  "Unable to serialize WAL document");
-  }
-  if (bytes.size() > std::numeric_limits<uint32_t>::max()) {
-    return Status::InvalidArgument("Document exceeds WAL length limit");
-  }
-
   const auto *root = segment_meta_->writing_fts_checkpoint();
-  std::string_view payload(reinterpret_cast<const char *>(bytes.data()),
-                           bytes.size());
   std::string buf;
   if (root) {
     WalOperation op;

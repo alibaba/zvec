@@ -433,6 +433,13 @@ TEST_F(WalFileTest, ShortEpochAppendRollsBackAndStopsFurtherWrites) {
 }
 #endif
 
+TEST_F(WalFileTest, SerializedPayloadLeavesSpaceForTheOperationHeader) {
+  EXPECT_TRUE(WalOperation::CheckPayloadSize((64u << 20) - 84).ok());
+  auto too_large = WalOperation::CheckPayloadSize((64u << 20) - 83);
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT, too_large.code());
+  EXPECT_NE(std::string::npos, too_large.message().find("67108780"));
+}
+
 TEST_F(WalFileTest, EpochOperationChecksIdentityAndWireLayout) {
   WalOperation op;
   op.epoch = 0x102;

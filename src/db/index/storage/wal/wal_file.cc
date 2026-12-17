@@ -14,13 +14,13 @@
 
 #include "wal_file.h"
 #include <algorithm>
+#include <stdexcept>
 #include "db/index/column/fts_column/fts_format.h"
 #include "local_wal_file.h"
 
 namespace zvec {
 namespace {
 constexpr std::string_view kOperationMagic = "ZVWALOP1";
-constexpr size_t kOperationHeader = 84;
 
 bool Valid(const WalOperation &op) {
   using Kind = WalOperation::Kind;
@@ -33,17 +33,30 @@ bool Valid(const WalOperation &op) {
          (op.parent_row != UINT32_MAX) == (op.kind != Kind::kDelete) &&
          (op.kind != Kind::kReplace || op.old_id < op.new_id) &&
          !op.payload.empty() &&
-         op.payload.size() <= (64u << 20) - kOperationHeader;
+         op.payload.size() <= WalOperation::kPayloadLimit;
 }
 }  // namespace
 
-Result<std::string> WalOperation::encode() const {
+Status WalOperation::CheckPayloadSize(size_t bytes) {
+  if (bytes > kPayloadLimit) {
+    return Status::InvalidArgument("Serialized document size ", bytes,
+                                   " bytes exceeds epoch WAL payload limit of ",
+                                   kPayloadLimit, " bytes");
+  }
+  return Status::OK();
+}
+
+Result<std::string> WalOperation::encode() const try {
+  auto status = CheckPayloadSize(payload.size());
+  if (!status.ok()) {
+    return tl::make_unexpected(status);
+  }
   if (!Valid(*this)) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid WAL operation"));
   }
   std::string bytes;
-  bytes.reserve(kOperationHeader + payload.size());
+  bytes.reserve(kHeaderBytes + payload.size());
   bytes.append(kOperationMagic);
   fts::format::AppendU64(epoch, &bytes);
   fts::format::AppendU64(sequence, &bytes);
@@ -56,6 +69,12 @@ Result<std::string> WalOperation::encode() const {
   fts::format::AppendU32(static_cast<uint32_t>(payload.size()), &bytes);
   bytes.append(payload);
   return bytes;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                    "Unable to allocate WAL operation"});
+} catch (const std::length_error &) {
+  return tl::make_unexpected(
+      Status::InvalidArgument("Encoded WAL operation exceeds string capacity"));
 }
 
 Result<WalOperation> WalOperation::Decode(std::string_view bytes) {

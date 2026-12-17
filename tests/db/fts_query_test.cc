@@ -783,6 +783,41 @@ TEST_F(FtsQueryTest, ExplicitMigrationIncludesPersistedLegacySegments) {
   EXPECT_NE(hits->at(0)->pk_ref(), hits->at(1)->pk_ref());
 }
 
+TEST_F(FtsQueryTest, LegacyWideRowsRemainReadableAfterWriterUpgrade) {
+  auto schema = CreateFtsSchema();
+  auto collection = internal::CreateLegacyFtsCollection(kTestPath, *schema, {});
+  ASSERT_TRUE(collection);
+  {
+    std::vector<Doc> docs{
+        MakeDoc(0, std::string(WalOperation::kPayloadLimit, 'x'), "original")};
+    auto result = (*collection)->insert(docs);
+    ASSERT_TRUE(result && result->front().ok());
+  }
+  ASSERT_TRUE((*collection)->optimize().ok());
+  ASSERT_TRUE((*collection)->close().ok());
+  collection = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(collection);
+  // A partial update inherits the large ordinary column from the old row.
+  std::vector<Doc> patch(1);
+  patch[0].set_pk("pk_0");
+  patch[0].set("content", std::string("replacement"));
+  auto result = (*collection)->update(patch);
+  ASSERT_TRUE(result && !result->front().ok());
+  EXPECT_NE(std::string::npos,
+            result->front().message().find("epoch WAL payload limit"));
+  SearchQuery query;
+  query.target_.field_name_ = "content";
+  query.target_.clause_ = FtsClause{"", "original"};
+  query.topk_ = 1;
+  auto hits = (*collection)->query(query);
+  ASSERT_TRUE(hits && hits->size() == 1);
+  EXPECT_EQ("pk_0", hits->front()->pk());
+  patch[0].set("title", std::string("small"));
+  result = (*collection)->update(patch);
+  ASSERT_TRUE(result && result->front().ok());
+  ASSERT_TRUE((*collection)->flush().ok());
+}
+
 TEST_F(FtsQueryTest, LegacyMigrationAndIndependentSnapshot) {
   for (bool mmap : {true, false}) {
     SCOPED_TRACE(mmap);
