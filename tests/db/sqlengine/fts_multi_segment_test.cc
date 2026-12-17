@@ -216,6 +216,18 @@ TEST_F(FtsMultiSegmentTest, TopkPicksGloballyHighestScore) {
   EXPECT_EQ((*result)[0]->pk(), "s0_0");
 }
 
+TEST_F(FtsMultiSegmentTest, RewrittenTermsUseEachSegmentsOwnStatistics) {
+  auto original = fts_search("apple");
+  auto repeated = fts_search("apple OR apple");
+  ASSERT_TRUE(original && repeated);
+  ASSERT_EQ(5u, original->size());
+  ASSERT_EQ(original->size(), repeated->size());
+  for (size_t i = 0; i < original->size(); ++i) {
+    EXPECT_EQ((*original)[i]->pk(), (*repeated)[i]->pk());
+    EXPECT_EQ(2.0f * (*original)[i]->score(), (*repeated)[i]->score());
+  }
+}
+
 // Sanity: a cross-segment OR query still returns the union of matches and
 // stays descending across the segment boundary.
 TEST_F(FtsMultiSegmentTest, CrossSegmentUnionDescending) {

@@ -59,6 +59,10 @@ class SQLEngineImpl : public SQLEngine {
   }
 
  private:
+  Result<QueryInfo::Ptr> build_segment_query_info(
+      CollectionSchema::Ptr collection, const SearchQuery &request,
+      std::shared_ptr<GroupBy> group_by, FtsCondInfo::Ptr fts_cond_info);
+
   Result<DocPtrList> fill_result(
       const std::vector<FieldAndSchema> &output_fields,
       arrow::RecordBatchReader *reader);

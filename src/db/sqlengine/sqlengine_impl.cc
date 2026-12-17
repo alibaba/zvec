@@ -126,9 +126,12 @@ Result<DocPtrList> SQLEngineImpl::execute(
   // independently.  Reuse first_query_info for segment 0.
   std::vector<QueryInfo::Ptr> query_infos;
   query_infos.reserve(segments.size());
+  // The analyzed FTS tree is read-only during planning and recall. Share it
+  // so tokenization, budget checks and rewriting run only once per request.
+  const auto fts = first_query_info.value()->fts_cond_info();
   query_infos.emplace_back(std::move(first_query_info.value()));
   for (size_t i = 1; i < segments.size(); ++i) {
-    auto query_info = build_query_info(collection, query, nullptr);
+    auto query_info = build_segment_query_info(collection, query, nullptr, fts);
     if (!query_info) {
       return tl::make_unexpected(query_info.error());
     }
@@ -361,6 +364,13 @@ Result<QueryInfo::Ptr> SQLEngineImpl::parse_sql_info(
 Result<QueryInfo::Ptr> SQLEngineImpl::build_query_info(
     CollectionSchema::Ptr collection, const SearchQuery &request,
     std::shared_ptr<GroupBy> group_by) {
+  return build_segment_query_info(collection, request, std::move(group_by),
+                                  nullptr);
+}
+
+Result<QueryInfo::Ptr> SQLEngineImpl::build_segment_query_info(
+    CollectionSchema::Ptr collection, const SearchQuery &request,
+    std::shared_ptr<GroupBy> group_by, FtsCondInfo::Ptr fts_cond_info) {
   ScopedProfilerStage stage_guard(profiler_, "build_sql_info");
   Node::Ptr filter_node;
   if (!request.filter_.empty()) {
@@ -373,8 +383,8 @@ Result<QueryInfo::Ptr> SQLEngineImpl::build_query_info(
           "Invalid filter [", request.filter_, "]: ", parser->err_msg()));
     }
   }
-  FtsCondInfo::Ptr fts_cond_info;
-  if (const auto *fts_clause = request.target_.get_fts_clause()) {
+  if (const auto *fts_clause = request.target_.get_fts_clause();
+      fts_clause && !fts_cond_info) {
     auto fts_result =
         parse_fts_query(collection, request.target_.field_name_, *fts_clause,
                         request.target_.query_params_);
