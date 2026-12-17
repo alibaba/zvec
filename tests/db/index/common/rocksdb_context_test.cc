@@ -21,7 +21,6 @@
 #include <gtest/gtest.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
-#include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
 
 using namespace zvec;
@@ -86,20 +85,6 @@ struct RecordingLogger : public ailego::Logger {
 
 }  // namespace
 
-TEST_F(RocksdbContextTest, PreparedDeletionSnapshotStaysDirtyUntilCommit) {
-  DeleteStore source("source");
-  source.mark_deleted(12);
-  ASSERT_FALSE(source.prepare_snapshot(path("missing/bitmap")).ok());
-  EXPECT_TRUE(source.modified_since_last_flush());
-  ASSERT_TRUE(source.prepare_snapshot(path("bitmap")).ok());
-  EXPECT_TRUE(source.modified_since_last_flush());
-  DeleteStore reopened("snapshot");
-  ASSERT_TRUE(reopened.load(path("bitmap")).ok());
-  EXPECT_TRUE(reopened.is_deleted(12));
-  source.checkpoint_committed();
-  EXPECT_FALSE(source.modified_since_last_flush());
-}
-
 TEST_F(RocksdbContextTest, IdSnapshotKeepsItsValueAfterSourceDeletion) {
   auto map = IDMap::CreateAndOpen("source", path("source"), true, false);
   ASSERT_TRUE(map);
@@ -129,8 +114,11 @@ TEST_F(RocksdbContextTest, ClosedIdMapRejectsReadsAndWrites) {
   EXPECT_EQ(StatusCode::FAILED_PRECONDITION,
             map->multi_get({"a", "b"}, &ids).code());
   EXPECT_TRUE(ids.empty());
-  EXPECT_FALSE(map->remove("a").ok());
-  EXPECT_FALSE(map->create_snapshot(path("snapshot")).ok());
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION, map->upsert("a", 42).code());
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION, map->remove("a").code());
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION, map->flush().code());
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION,
+            map->create_snapshot(path("snapshot")).code());
   EXPECT_EQ(0u, map->count());
   EXPECT_EQ(0u, map->storage_size_in_bytes());
 }

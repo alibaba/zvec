@@ -104,7 +104,7 @@ Status IDMap::close() {
 
 Status IDMap::flush() {
   if (!opened_) {
-    return Status::InternalError();
+    return Status::FailedPrecondition("Cannot flush a closed ID map");
   }
 
   auto s = rocksdb_context_.flush();
@@ -127,7 +127,7 @@ Status IDMap::create_snapshot(const std::string &snapshot_dir) {
 
 Status IDMap::upsert(const std::string &key, uint64_t doc_id) {
   if (!opened_) {
-    return Status::InternalError();
+    return Status::FailedPrecondition("Cannot write to a closed ID map");
   }
 
   rocksdb::Slice value((const char *)&doc_id, sizeof(uint64_t));
