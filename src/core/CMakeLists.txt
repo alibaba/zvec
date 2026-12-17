@@ -30,7 +30,7 @@ cc_directory(utility)
 cc_directory(interface)
 cc_directory(mixed_reducer)
 
-file(GLOB_RECURSE ALL_CORE_SRCS *.cc *.c *.h)
+file(GLOB_RECURSE ALL_CORE_SRCS CONFIGURE_DEPENDS *.cc *.c *.h)
 
 # Remove algorithm/hnsw_rabitq implementation files if not supported.
 # interface/indexes/hnsw_rabitq_index.cc is kept because it provides the vtable
