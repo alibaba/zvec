@@ -449,23 +449,29 @@ TEST(KmeansCluster, MultiThreadRequestFallsBackToSingleWorkerUnderTightBudget) {
   EXPECT_FLOAT_EQ(4.5f, expected[0].vector<float>()[0]);
   EXPECT_EQ(baseline, pool.external_used());
 
-  // Across tight budgets where a single-worker layout fits but multi-worker
-  // shards do not, a 4-thread request must degrade to 1 worker instead of OOM.
-  for (const size_t room : {44UL << 10, 48UL << 10, 52UL << 10}) {
+  auto check_budget = [&](size_t room) {
     SCOPED_TRACE(room);
     for (const auto &threads : {one_thread, four_threads}) {
+      SCOPED_TRACE(threads->count());
       MemoryReservation filler;
       ASSERT_GT(pool.available(), room);
       filler.add(pool.available() - room);
       IndexCluster::CentroidList cents;
+      const auto timeouts = pool.stats().capacity_wait_timeouts;
       ASSERT_EQ(0, cluster->cluster(threads, cents));
+      EXPECT_EQ(timeouts, pool.stats().capacity_wait_timeouts);
       ASSERT_EQ(1u, cents.size());
       EXPECT_EQ(expected[0].follows(), cents[0].follows());
-      EXPECT_FLOAT_EQ(expected[0].vector<float>()[0],
-                      cents[0].vector<float>()[0]);
+      EXPECT_EQ(expected[0].buffer(), cents[0].buffer());
     }
     EXPECT_EQ(baseline, pool.external_used());
-  }
+  };
+  // Only the mandatory worker fits at these budgets.
+  for (size_t room : {44UL << 10, 48UL << 10, 52UL << 10}) check_budget(room);
+  // Sweep the first optional worker's admission boundary in steps smaller
+  // than a lane descriptor, allowing for allocator and ABI differences.
+  for (size_t room = 60UL << 10; room < (62UL << 10); room += 80)
+    check_budget(room);
 
   // Sequential one-pass holder under a tight budget also commits the shrunk
   // layout before consuming the holder once.

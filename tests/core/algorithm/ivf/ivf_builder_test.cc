@@ -27,6 +27,7 @@
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "algorithm/cluster/cluster_params.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec::core;
@@ -1113,6 +1114,57 @@ TEST_F(IVFBuilderTest, TestTrainWithHolder1Level) {
 
   auto centroid_index = builder.centroid_index();
   EXPECT_GT(centroid_index->centroids_count(), 0u);
+}
+
+TEST_F(IVFBuilderTest, StagedKmeansAdmitsOptionalWorkersWithoutWaiting) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(16UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+
+  constexpr uint32_t kRows = 80;
+  dimension_ = 512;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  prepare_index_holder(0, kRows);
+  Params level;
+  level.set(CLUSTER_BUDGET_WORKSPACE, true);
+  level.set(KMEANS_CLUSTER_MAX_ITERATIONS, 2U);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  params_.set(PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1", level);
+
+  // Row i contains i in every dimension. Its mean must match the sole center.
+  const std::vector<float> mean(dimension_, (kRows - 1) / 2.0f);
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dimension_);
+  for (uint32_t n : {1U, 4U}) {
+    SCOPED_TRACE(n);
+    auto threads = std::make_shared<SingleQueueIndexThreads>(n, false);
+    // The staged rows occupy 160 KiB. Sweep across the first extra worker
+    // in small steps to catch waits caused by even a few hundred bytes.
+    for (size_t room = 198000; room < 201000; room += 80) {
+      SCOPED_TRACE(room);
+      {
+        IVFBuilder builder;
+        ASSERT_EQ(0, builder.init(index_meta_, params_));
+        MemoryReservation filler;
+        ASSERT_GT(pool.available(), room);
+        filler.add(pool.available() - room);
+        const auto timeouts = pool.stats().capacity_wait_timeouts;
+        ASSERT_EQ(0, builder.train(threads, holder_));
+        EXPECT_EQ(timeouts, pool.stats().capacity_wait_timeouts);
+        auto index = builder.centroid_index();
+        ASSERT_NE(nullptr, index);
+        ASSERT_EQ(1u, index->centroids_count());
+        auto ctx = index->create_context();
+        ASSERT_NE(nullptr, ctx);
+        ctx->set_topk(1);
+        ASSERT_EQ(0, index->search(mean.data(), query_meta, 1, ctx));
+        ASSERT_EQ(1u, ctx->result().size());
+        EXPECT_FLOAT_EQ(0.0f, ctx->result()[0].score());
+      }
+      EXPECT_EQ(baseline, pool.external_used());
+    }
+  }
 }
 
 TEST_F(IVFBuilderTest, TestTrainWithHolder2Level) {

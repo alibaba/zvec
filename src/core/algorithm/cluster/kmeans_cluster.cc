@@ -700,6 +700,10 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
   // 4. Admit optional workers strictly from remaining headroom without
   // waiting for reclaim or jeopardizing the already-viable single worker.
   ailego::OptionalBudgetedVector<Lane> extra_lanes;
+  auto drop_optional_lanes = [&] {
+    ailego::OptionalBudgetedVector<Lane>().swap(extra_lanes);
+    pages.drop_optional_shards();
+  };
   if (workers > 1) {
     const size_t page_size = ailego::MemoryLimitPool::page_buffer_size();
     const size_t mapped_row = ailego::BudgetedMappedBuffer::mapping_size(width);
@@ -765,30 +769,22 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
       if (ret == 0) break;
       if (ret != IndexError_NoMemory) return ret;
       extra_lanes.resize(extra_lanes.size() / 2);
+      if (extra_lanes.empty()) drop_optional_lanes();
     }
   }
 
-  ailego::BudgetedVector<Lane> lanes;
-  if (!extra_lanes.empty()) {
-    try {
-      lanes.reserve(1 + extra_lanes.size());
-    } catch (const std::bad_alloc &) {
-      extra_lanes.clear();
-      extra_lanes.shrink_to_fit();
-      pages.drop_optional_shards();
-    }
-  }
-  if (lanes.capacity() == 0) lanes.reserve(1);
-  lanes.emplace_back(std::move(first_lane));
-  for (auto &lane : extra_lanes) lanes.emplace_back(std::move(lane));
-  extra_lanes.clear();
-  extra_lanes.shrink_to_fit();
+  // Use the admitted lanes in place. Allocating a combined vector here
+  // could wait for capacity held by the optional workers themselves.
+  auto lane_count = [&] { return 1 + extra_lanes.size(); };
+  auto lane_at = [&](size_t id) -> Lane & {
+    return id == 0 ? first_lane : extra_lanes[id - 1];
+  };
 
   auto assign = [&](size_t id) -> int {
-    Lane &lane = lanes[id];
-    const size_t begin = id * (count / lanes.size());
-    const size_t end =
-        id + 1 == lanes.size() ? count : begin + count / lanes.size();
+    Lane &lane = lane_at(id);
+    const size_t chunk = count / lane_count();
+    const size_t begin = id * chunk;
+    const size_t end = id + 1 == lane_count() ? count : begin + chunk;
     std::fill(lane.scores.begin(), lane.scores.end(), 0);
     size_t current = SIZE_MAX;
     auto flush = [&] {
@@ -822,15 +818,14 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
     ret = build_seeker(candidate);
     if (ret) return ret;
     ret = pages.clear_shards();
-    if (ret == IndexError_NoMemory && lanes.size() > 1) {
-      lanes.resize(1);
-      pages.drop_optional_shards();
+    if (ret == IndexError_NoMemory && !extra_lanes.empty()) {
+      drop_optional_lanes();
       continue;
     }
     if (ret) return ret;
     std::atomic<int> error{0};
     ailego::LloydTasks tasks(*threads);
-    for (size_t id = 0; id < lanes.size(); ++id) {
+    for (size_t id = 0; id < lane_count(); ++id) {
       tasks.submit([&, id] {
         if (int status = assign(id)) {
           int expected = 0;
@@ -840,16 +835,15 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
     }
     ret = LloydIndexStatus(tasks.wait());
     const int iter_err = ret ? ret : error.load();
-    if (iter_err == IndexError_NoMemory && lanes.size() > 1) {
+    if (iter_err == IndexError_NoMemory && !extra_lanes.empty()) {
       // Input is repeatable at this point (ordinal, staged, or mounted) and
       // candidate has not been mutated. Drop optional workers and retry.
-      lanes.resize(1);
-      pages.drop_optional_shards();
+      drop_optional_lanes();
       continue;
     }
     if (iter_err) return iter_err;
 
-    auto &reduce = lanes.front();
+    auto &reduce = first_lane;
     for (size_t i = 0; i < k; ++i) {
       double score = 0;
       reduce.total->reset();
@@ -858,11 +852,11 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
         if (ret) return ret;
         score = prior_scores[i];
       }
-      for (size_t j = 0; j < lanes.size(); ++j) {
+      for (size_t j = 0; j < lane_count(); ++j) {
         ret = pages.read(pages.shard(j * k + i), *reduce.mean, reduce.scratch);
         if (ret) return ret;
         reduce.total->merge(*reduce.mean);
-        score += lanes[j].scores[i];
+        score += lane_at(j).scores[i];
       }
       candidate[i].set_score(score);
       candidate[i].set_follows(reduce.total->count());
