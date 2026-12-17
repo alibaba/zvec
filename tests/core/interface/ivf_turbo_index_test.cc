@@ -2169,7 +2169,7 @@ uint32_t PagedPqSampleCount(uint32_t dim) {
   return 0;
 }
 
-TEST(IVFPqStorage, PreservesSuppliedTrainingOptionsAndDefersPq4Sdc) {
+TEST(IVFPqStorage, PreservesSuppliedTrainingOptionsAndDefersSdc) {
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   const auto previous = pool.capacity();
   ASSERT_EQ(0, pool.init(32UL << 20));
@@ -2202,8 +2202,6 @@ TEST(IVFPqStorage, PreservesSuppliedTrainingOptionsAndDefersPq4Sdc) {
   training.set("thread_count", 2U);
   ailego::Params options;
   options.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
-  const size_t table = AllocationProbe::Measure<turbo::PqModel::Vector<float>>(
-      [](auto &v) { v.resize(chunks * 16 * 16); });
 
   for (const auto *name :
        {"PqInt4Quantizer", "PqInt8Quantizer", "PqFastQuantizer"}) {
@@ -2224,15 +2222,15 @@ TEST(IVFPqStorage, PreservesSuppliedTrainingOptionsAndDefersPq4Sdc) {
       ASSERT_TRUE(builder);
       ASSERT_EQ(0, builder->init(meta, options, pq));
       ASSERT_EQ(0, builder->train(input));
-      auto *pq4 = dynamic_cast<turbo::PqInt4Quantizer *>(pq.get());
-      AllocationProbe sdc{table, false, 1};
+      const size_t k =
+          dynamic_cast<turbo::PqInt8Quantizer *>(pq.get()) ? 256 : 16;
+      const size_t table =
+          AllocationProbe::Measure<turbo::PqModel::Vector<float>>(
+              [&](auto &v) { v.resize(chunks * k * k); });
+      AllocationProbe sdc{table, false, 0};
       sdc.aligned = true;
-      if (pq4) {
-        ASSERT_EQ(0, sdc.run([&] { return builder->build(input); }));
-        EXPECT_EQ(0, sdc.hits.load());
-      } else {
-        ASSERT_EQ(0, builder->build(input));
-      }
+      ASSERT_EQ(0, sdc.run([&] { return builder->build(input); }));
+      EXPECT_EQ(0, sdc.hits.load());
       std::string model;
       ASSERT_EQ(0, pq->serialize(&model));
       ASSERT_EQ(expected, model.size());
@@ -2244,21 +2242,121 @@ TEST(IVFPqStorage, PreservesSuppliedTrainingOptionsAndDefersPq4Sdc) {
       ASSERT_EQ(0, loaded->serialize(&saved));
       EXPECT_TRUE(model == saved);
 
-      if (!pq4) continue;
-      // Explicit graph preparation is the first request for a resident table.
-      EXPECT_EQ(core::IndexError_NoMemory,
-                sdc.run([&] { return pq4->prepare_build(); }));
-      EXPECT_EQ(1, sdc.hits.load());
-      const uint8_t a[] = {0x10, 0x32, 0x54}, b[] = {0x67, 0x89, 0xab};
-      const float direct = pq4->calc_distance_dp_dp(a, b);
-      auto sym = pq4->sym_distance(a, qmeta);
-      ASSERT_TRUE(sym.valid());
-      ASSERT_EQ(0, pq4->prepare_build());
-      const float prepared = pq4->calc_distance_dp_dp(a, b);
-      EXPECT_NEAR(prepared, direct, 1e-5f * std::max(1.0f, prepared));
-      EXPECT_FLOAT_EQ(prepared, sym(b));
+      if (pq->type() == turbo::QuantizeType::kPQ) {
+        // Only explicit graph preparation should allocate the pair table.
+        ASSERT_EQ(0, sdc.run([&] { return pq->prepare_build(); }));
+        EXPECT_EQ(1, sdc.hits.load());
+      }
     }
   }
+}
+
+template <typename Pq>
+void CheckBufferedSymmetricHandles(const char *name, uint32_t dim, size_t k) {
+  SCOPED_TRACE(name);
+  constexpr uint32_t chunks = 5;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", chunks);
+  params.set("thread_count", 2U);
+  meta.set_quantizer(name, 0, params);
+  core::IndexQueryMeta qmeta(core::IndexMeta::DT_FP32, dim);
+  auto input = std::make_shared<BufferedInput>(qmeta, "ivf_sdc.input");
+  auto other =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          dim);
+  std::mt19937 rng(963);
+  std::normal_distribution<float> value;
+  ailego::NumericalVector<float> row(dim), first(dim), last(dim);
+  for (uint32_t i = 0; i < kPqCount; ++i) {
+    for (uint32_t j = 0; j < dim; ++j) row[j] = value(rng);
+    if (i == 0) first = row;
+    if (i == kPqCount - 1) last = row;
+    ASSERT_EQ(0, input->add(i, row.data()));
+    for (uint32_t j = 0; j < dim; ++j) row[j] *= 0.01f;
+    other->emplace(i, row);
+  }
+  ASSERT_EQ(0, input->prepare());
+  auto pq = std::make_shared<Pq>();
+  ASSERT_EQ(0, pq->init(meta, params));
+  auto builder = core::IndexFactory::CreateBuilder("IVFBuilder");
+  ailego::Params options;
+  options.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
+  ASSERT_TRUE(builder);
+  ASSERT_EQ(0, builder->init(meta, options, pq));
+  ASSERT_EQ(0, builder->train(input));
+  ASSERT_EQ(0, builder->build(input));
+  builder.reset();
+
+  std::vector<uint8_t> a(pq->quantized_datapoint_vector_length()), b(a.size());
+  pq->quantize_data(first.data(), a.data());
+  pq->quantize_data(last.data(), b.data());
+  const float expected = pq->calc_distance_dp_dp(a.data(), b.data());
+  ASSERT_GT(expected, 0.0f);
+  const size_t table = AllocationProbe::Measure<turbo::PqModel::Vector<float>>(
+      [&](auto &v) { v.resize(chunks * k * k); });
+  AllocationProbe allocations{table, false, 0};
+  allocations.aligned = true;
+  const size_t before = pool.external_used();
+  std::vector<turbo::DistanceImpl> handles;
+  allocations.run([&] {
+    for (int i = 0; i < 16; ++i)
+      handles.push_back(pq->sym_distance(a.data(), qmeta));
+    return 0;
+  });
+  EXPECT_EQ(0, allocations.hits.load());
+  // Handles share one book. Each owns only its query bytes.
+  EXPECT_LT(pool.external_used(), before + dim * k * sizeof(float));
+  auto check = [&](const turbo::DistanceImpl &h) {
+    ASSERT_TRUE(h.valid());
+    EXPECT_FLOAT_EQ(expected, h(b.data()));
+    const void *ptr = b.data();
+    float result;
+    h.batch(&ptr, 1, &result);
+    EXPECT_FLOAT_EQ(expected, result);
+  };
+  check(handles.front());
+  AllocationProbe fail{table, false, 1};
+  fail.aligned = true;
+  EXPECT_EQ(core::IndexError_NoMemory,
+            fail.run([&] { return pq->prepare_build(); }));
+  EXPECT_FLOAT_EQ(expected, pq->calc_distance_dp_dp(a.data(), b.data()));
+  check(handles.front());
+  ASSERT_EQ(0, allocations.run([&] { return pq->prepare_build(); }));
+  ASSERT_EQ(0, allocations.run([&] { return pq->prepare_build(); }));
+  EXPECT_EQ(1, allocations.hits.load());
+  auto prepared = pq->sym_distance(a.data(), qmeta);
+  const float from_table = prepared(b.data());
+  EXPECT_NEAR(expected, from_table, 1e-5f * std::max(1.0f, expected));
+
+  ASSERT_EQ(0, pq->train(other));
+  ASSERT_FLOAT_EQ(expected, handles.front()(b.data()));
+  std::string replacement;
+  ASSERT_EQ(0, pq->serialize(&replacement));
+  ASSERT_EQ(0, pq->deserialize(replacement));
+  check(handles.back());
+  pq.reset();
+  for (const auto &handle : handles) check(handle);
+  EXPECT_FLOAT_EQ(from_table, prepared(b.data()));
+  const size_t retained = pool.external_used();
+  handles.clear();
+  EXPECT_GE(retained, pool.external_used() + dim * k * sizeof(float));
+}
+
+TEST(IVFPqStorage, SymmetricHandlesRetainCodebookWithoutBuildingTables) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  // Odd packed code length for PQ4 and non-uniform chunk widths for PQ8.
+  CheckBufferedSymmetricHandles<turbo::PqInt4Quantizer>("PqInt4Quantizer", 40,
+                                                        16);
+  CheckBufferedSymmetricHandles<turbo::PqInt8Quantizer>("PqInt8Quantizer", 43,
+                                                        256);
 }
 
 TEST(IVFPqStorage, BufferedRebuildPublishesOnlyOnSuccess) {

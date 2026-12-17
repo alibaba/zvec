@@ -158,7 +158,7 @@ int PqInt4Quantizer::configure(const IndexMeta &meta,
 void PqInt4Quantizer::build_centroid_ptrs_cache(PqModel &model) const {
   const size_t k = kNumCentroids;
   const size_t d = sub_dim_;
-  const uint8_t *base = model.centroids.data();
+  const uint8_t *base = model.centroids->data();
   const size_t type_size = element_size();
   model.resize_cache(num_chunk_);
   for (uint32_t m = 0; m < num_chunk_; ++m) {
@@ -177,43 +177,13 @@ int PqTraining::TrainConfigured(PqInt4Quantizer &pq,
                                 bool precompute_sdc) {
   return TrainImpl(pq, std::move(holder), workers, scratch, budget,
                    "PqInt4Quantizer", [&](PqModel &candidate) {
-                     if (precompute_sdc)
-                       candidate.dist_table = pq.compute_dist_table(candidate);
+                     if (precompute_sdc) PqSdc::BuildTable(pq, candidate);
                      pq.compute_sub_centroid_norms(candidate);
                    });
 }
 
 int PqInt4Quantizer::train(IndexHolder::Pointer holder) {
   return PqTraining::Train(*this, std::move(holder), thread_count_);
-}
-
-std::shared_ptr<const PqModel::Vector<float>>
-PqInt4Quantizer::compute_dist_table(const PqModel &model) const {
-  const size_t k = kNumCentroids;
-  const size_t d = sub_dim_;
-  auto table = std::make_shared<PqModel::Vector<float>>(
-      static_cast<size_t>(num_chunk_) * k * k, 0.0f, model.allocator<float>());
-
-  // Centroid-to-centroid distances via the metric-aware batch_fn_:
-  // L2:  dist_table[m][i][j] = ||c_m[i] - c_m[j]||^2
-  // IP:  dist_table[m][i][j] = -dot(c_m[i], c_m[j])
-  // Cosine: centroids trained on normalized data, uses L2.
-  for (uint32_t m = 0; m < num_chunk_; ++m) {
-    float *table_m = table->data() + m * k * k;
-
-    // Use pre-built centroid pointer cache.
-    // const_cast: .data() returns const void* const* but batch_fn_
-    // expects const void**.  The kernel never modifies the pointer array.
-    const auto &centroid_ptrs = model.centroid_ptrs_cache[m];
-    const void *centroid_i = centroid_ptrs[0];
-    for (uint32_t i = 0; i < k; ++i) {
-      batch_fn_(const_cast<const void **>(centroid_ptrs.data()),
-                reinterpret_cast<const uint8_t *>(centroid_i) +
-                    static_cast<size_t>(i) * d * element_size(),
-                k, d, table_m + i * k, nullptr);
-    }
-  }
-  return table;
 }
 
 void PqInt4Quantizer::compute_sub_centroid_norms(PqModel &model) const {
@@ -226,7 +196,7 @@ void PqInt4Quantizer::compute_sub_centroid_norms(PqModel &model) const {
                                 0, model.allocator<uint8_t>());
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const auto &centroid_ptrs = model.centroid_ptrs_cache[m];
-    // const_cast: see compute_dist_table for rationale.
+    // The batch kernel does not modify the pointer array.
     l2_batch_fn_(const_cast<const void **>(centroid_ptrs.data()), zero.data(),
                  k, sub_dim_, model.sub_centroid_norms.data() + m * k, nullptr);
   }
@@ -379,7 +349,7 @@ void PqInt4Quantizer::quantize_query(const void *input, void *output) const {
 
   // LUT[m][j] = distance(q_m, c_m[j]) via the metric-aware batch_fn_:
   // L2/Cosine: ||q_m - c_m[j]||^2   IP: -dot(q_m, c_m[j]).
-  // const_cast: see compute_dist_table for rationale.
+  // The batch kernel does not modify the pointer array.
   const uint8_t *query_bytes = reinterpret_cast<const uint8_t *>(query);
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const auto &centroid_ptrs = model_.centroid_ptrs_cache[m];
@@ -449,24 +419,7 @@ void PqInt4Quantizer::calc_distance_dp_query_batch_unquantized(
 
 float PqInt4Quantizer::calc_distance_dp_dp(const void *dp1,
                                            const void *dp2) const {
-  const auto *a = static_cast<const uint8_t *>(dp1);
-  const auto *b = static_cast<const uint8_t *>(dp2);
-  float d = 0.0f;
-  if (!model_.dist_table) {
-    // An IVF model can still compare individual codes without a full table.
-    for (uint32_t m = 0; m < num_chunk_; ++m) {
-      const auto &centroids = model_.centroid_ptrs_cache[m];
-      const auto shift = (m & 1) * 4;
-      const void *candidate = centroids[(b[m / 2] >> shift) & 15];
-      float part = 0.0f;
-      batch_fn_(&candidate, centroids[(a[m / 2] >> shift) & 15], 1, sub_dim_,
-                &part, nullptr);
-      d += part;
-    }
-    return d;
-  }
-  sdc_fn_(a, b, model_.dist_table->data(), num_chunk_, &d);
-  return d;
+  return PqSdc::Distance(*this, dp1, dp2);
 }
 
 int PqInt4Quantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
@@ -516,7 +469,7 @@ int PqInt4Quantizer::build_centroid_distance_table(const void *centroids,
     return kErrUnsupported;
   }
   if (centroids == nullptr || centroid_num == 0 || table == nullptr ||
-      num_chunk_ == 0 || model_.centroids.empty() ||
+      num_chunk_ == 0 || !model_.centroids ||
       model_.sub_centroid_norms.empty()) {
     return kErrInvalidArgument;
   }
@@ -558,7 +511,7 @@ int PqInt4Quantizer::build_centroid_distance_table(const void *centroids,
         //! term2 = ||c_m[j]||^2 + 2<c_i^m, c_m[j]>.  The IP kernel returns
         //! the negated inner product, i.e. dists[j] = -<c_i^m, c_m[j]>.
         const auto &centroid_ptrs = model_.centroid_ptrs_cache[m];
-        // const_cast: see compute_dist_table for rationale.
+        // The batch kernel does not modify the pointer array.
         ip_batch_fn_(const_cast<const void **>(centroid_ptrs.data()),
                      buf_bytes + static_cast<size_t>(m) * sub_dim_ * elem_size,
                      kNumCentroids, sub_dim_, dists, nullptr);
@@ -610,7 +563,7 @@ int PqInt4Quantizer::quantize_precomputed_query(const void *query,
       break;
   }
   if (query == nullptr || out == nullptr ||
-      qmeta.unit_size() != expected_unit || model_.centroids.empty()) {
+      qmeta.unit_size() != expected_unit || !model_.centroids) {
     return kErrInvalidArgument;
   }
 
@@ -674,7 +627,7 @@ int PqInt4Quantizer::quantize_precomputed_query(const void *query,
     const uint8_t *sub =
         prep_bytes + static_cast<size_t>(m) * sub_dim_ * elem_size;
     const auto &centroid_ptrs = model_.centroid_ptrs_cache[m];
-    // const_cast: see compute_dist_table for rationale.
+    // The batch kernel does not modify the pointer array.
     ip_batch_fn_(const_cast<const void **>(centroid_ptrs.data()), sub,
                  kNumCentroids, sub_dim_, dists, nullptr);
     float *lut_m = lut + m * kNumCentroids;
@@ -726,7 +679,7 @@ int PqInt4Quantizer::dequantize(const void *in, const IndexQueryMeta &qmeta,
   const uint32_t elem_size = element_size();
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const uint8_t *centroids_m =
-        model_.centroids.data() + static_cast<size_t>(m) * k * d * elem_size;
+        model_.centroids->data() + static_cast<size_t>(m) * k * d * elem_size;
     // Unpack the 4-bit code: low nibble for even m, high nibble for odd m.
     uint8_t c = static_cast<uint8_t>((code[m >> 1] >> ((m & 1) * 4)) & 0x0F);
     const uint8_t *centroid =
@@ -795,36 +748,8 @@ DistanceImpl PqInt4Quantizer::distance(const void *query,
 }
 
 DistanceImpl PqInt4Quantizer::sym_distance(const void *query,
-                                           const IndexQueryMeta &qmeta) const {
-  (void)qmeta;
-
-  // SDC kernel needs a lambda: 5 parameters (extra dist_table pointer)
-  // vs DistanceFunc's 4. Retain shared ownership of the table so handles
-  // remain valid if the quantizer is retrained or reloaded.
-  auto sdc = sdc_fn_;
-  auto dist_table = model_.dist_table;
-  if (!dist_table) dist_table = compute_dist_table(model_);
-  const void *dt = dist_table->data();
-  DistanceFunc sdc_func = [sdc, dist_table, dt](const void *a, const void *b,
-                                                size_t dim, float *out) {
-    sdc(a, b, dt, dim, out);
-  };
-
-  // The query is a packed PQ code, NOT a LUT: SDC compares two PQ codes via
-  // the centroid-to-centroid model_.dist_table.
-  size_t code_bytes = quantized_datapoint_vector_length();
-
-  BatchDistanceFunc batch_func;
-  if (batch_sdc_fn_) {
-    batch_func = [batch_sdc = batch_sdc_fn_, dist_table = std::move(dist_table),
-                  dt](const void *const *vectors, const void *query_code,
-                      size_t count, size_t chunks, float *out,
-                      const void *const *) {
-      batch_sdc(vectors, query_code, dt, count, chunks, out);
-    };
-  }
-  return DistanceImpl(std::move(sdc_func), std::move(batch_func), query,
-                      code_bytes, num_chunk_, budget_);
+                                           const IndexQueryMeta &) const {
+  return PqSdc::Bind(*this, query);
 }
 
 // ---------------------------------------------------------------------------
@@ -839,16 +764,15 @@ int PqInt4Quantizer::serialize(std::string *out) const {
 }
 
 size_t PqInt4Quantizer::serialized_size() const {
-  if (!initialized_ || model_.centroids.empty()) return 0;
+  if (!initialized_ || !model_.centroids) return 0;
   return sizeof(QuantizerSerHeader) + sizeof(PqInt4SerPayload) +
-         model_.centroids.size() +
+         model_.centroids->size() +
          (use_zero_mean_ ? model_.centroid.size() * sizeof(float) : 0) +
          model_.opq.serialized_size();
 }
 
 int PqInt4Quantizer::serialize_to(const SerializationSink &sink) const {
-  if (!sink || !initialized_ || model_.centroids.empty())
-    return kErrUnsupported;
+  if (!sink || !initialized_ || !model_.centroids) return kErrUnsupported;
   QuantizerSerHeader hdr{};
   hdr.magic = kQuantizerMagic;
   hdr.version = kQuantizerSerVersion;
@@ -866,7 +790,7 @@ int PqInt4Quantizer::serialize_to(const SerializationSink &sink) const {
   payload.input_data_type = static_cast<uint8_t>(input_data_type_);
   payload.rotate_type = model_.opq.rotate_type();
 
-  const size_t centroids_bytes = model_.centroids.size();
+  const size_t centroids_bytes = model_.centroids->size();
   const size_t centroid_bytes =
       use_zero_mean_ ? model_.centroid.size() * sizeof(float) : 0;
   const uint64_t payload_bytes = uint64_t{sizeof(payload)} + centroids_bytes +
@@ -877,7 +801,7 @@ int PqInt4Quantizer::serialize_to(const SerializationSink &sink) const {
   int ret = sink(&hdr, sizeof(hdr));
   if (ret == 0) ret = sink(&payload, sizeof(payload));
   if (ret == 0)
-    ret = WriteSerialized(sink, model_.centroids.data(), centroids_bytes);
+    ret = WriteSerialized(sink, model_.centroids->data(), centroids_bytes);
   if (ret == 0 && centroid_bytes)
     ret = WriteSerialized(sink, model_.centroid.data(), centroid_bytes);
   if (ret == 0) ret = model_.opq.serialize_to(sink);
@@ -949,8 +873,8 @@ int PqInt4Quantizer::load_model(const void *data, size_t len) {
       centroids_bytes + centroid_bytes) {
     return kErrUnsupported;
   }
-  model_.centroids.resize(centroids_bytes);
-  std::memcpy(model_.centroids.data(), ptr, centroids_bytes);
+  model_.allocate_centroids(centroids_bytes);
+  std::memcpy(model_.centroids->data(), ptr, centroids_bytes);
   ptr += centroids_bytes;
 
   // Restore zero-mean centroid if centering was enabled.
@@ -964,10 +888,6 @@ int PqInt4Quantizer::load_model(const void *data, size_t len) {
       payload.rotate_type, original_dim_, ptr,
       len - static_cast<size_t>(ptr - reinterpret_cast<const char *>(data)));
   if (opq_ret != 0) return opq_ret;
-  // ADC search only needs the codebook and a query LUT. Leave the SDC table
-  // empty; prepare_build() restores it before graph construction or inserts
-  // into a reopened index.
-  model_.dist_table.reset();
 
   // Re-dispatch kernels and batch distance functions.
   if (setup_functions() != 0) {

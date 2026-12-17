@@ -235,7 +235,7 @@ struct PqBufferedTraining {
         PqInlineExecutor local;
         return FitPqChunk<T>(algorithm, local, num, offsets[m], width,
                              centroid_count, iters, chain_length, epsilon,
-                             model.centroids.data());
+                             model.centroids->data());
       });
     };
     if (opq.enabled()) {
