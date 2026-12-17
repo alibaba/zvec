@@ -1697,7 +1697,7 @@ TEST_F(FtsFieldTest, VerifyDisablesUnderestimatedPersistedBounds) {
 }
 
 TEST_F(FtsFieldTest, OrTopKUsesPersistedBoundsAndMatchesBatch) {
-  build({{"a", 600, 1}, {"b", 300, 2}, {"c", 150, 1}}, 1, 1300);
+  build({{"a", 600, 1}, {"b", 300, 2}, {"c", 282, 1}}, 1, 1300);
   for (bool mmap : {false, true}) {
     auto file = FtsContainerReader::Open(path_, mmap);
     ASSERT_TRUE(file);
@@ -1735,12 +1735,15 @@ TEST_F(FtsFieldTest, OrTopKUsesPersistedBoundsAndMatchesBatch) {
       for (int pass = 0; pass < 2; ++pass) {
         FtsQueryParams params;
         params.topk = topk_limit;
+        const auto &pool = ailego::MemoryLimitPool::get_instance();
+        const auto before = pool.external_used();
         auto actual = query.search(ast, params);
         ASSERT_TRUE(actual);
+        EXPECT_EQ(before, pool.external_used());
         ASSERT_EQ(expected.size(), actual->size());
         for (size_t i = 0; i < expected.size(); ++i) {
           EXPECT_EQ(expected[i].doc_id, (*actual)[i].doc_id);
-          EXPECT_FLOAT_EQ(expected[i].score, (*actual)[i].score);
+          EXPECT_EQ(expected[i].score, (*actual)[i].score);
         }
       }
     }
@@ -1909,17 +1912,17 @@ TEST_F(FtsFieldTest, OrTopKCrossWindowStraddlingBlockMatchesBatch) {
 }
 
 TEST_F(FtsFieldTest, OrTopKManyTermsOver32EssentialMatchesBatch) {
-  // 40 packed terms all matching in window 0 exercises > 32 essential clauses
-  // (verifies no shift UB when track_ess_mask is disabled).
+  // Exercise the ordered fallback beyond the 32-bit match mask, including
+  // a second window with a nonzero TopK threshold.
   constexpr uint32_t kTermCount = 40;
   std::vector<TermInput> terms;
   terms.reserve(kTermCount);
   for (uint32_t i = 0; i < kTermCount; ++i) {
     char buf[16];
     std::snprintf(buf, sizeof(buf), "t%02u", i);
-    terms.push_back({buf, 200u - i, 1u + (i % 3u)});
+    terms.push_back({buf, 320u - i, 1u + (i % 3u)});
   }
-  build(terms, 1, 500);
+  build(terms, 1, 650);
 
   for (bool mmap : {false, true}) {
     // 40 simultaneous posting+skip windows exceed the 1 MiB default test cap.

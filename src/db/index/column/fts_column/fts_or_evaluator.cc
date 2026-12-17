@@ -22,6 +22,7 @@
 #include <memory>
 #include <new>
 #include <vector>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/internal/platform.h>
 #include "fts_field.h"
 #include "fts_reader.h"
@@ -302,6 +303,14 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         postings_pin_(reader->postings_),
         norm_lut_flat_(norm_lut_flat) {}
 
+  ~OrRunner() {
+    if (contributions_) {
+      contributions_.reset();
+      ailego::MemoryLimitPool::get_instance().release_external(
+          clause_count_ * kOrWindowSize * sizeof(float));
+    }
+  }
+
   Status run(
       const std::vector<std::pair<const FtsDictionaryEntry *, float>> &terms,
       const FtsDictionaryReader *dict, FtsTopK &topk) {
@@ -480,10 +489,50 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   // Hot scoring, extraction, intersection, and compaction kernels.
   // --------------------------------------------------------------------------
 
+  bool enable_replay() {
+    if (!attempted_replay_) {
+      attempted_replay_ = true;
+      using Allocation = ailego::MemoryLimitPool::PendingAllocation;
+      Allocation charge(ailego::MemoryLimitPool::get_instance(),
+                        Allocation::Kind::kExternal);
+      const size_t count = clause_count_ * kOrWindowSize;
+      if (charge.reserve(count * sizeof(float))) {
+        contributions_.reset(new (std::nothrow) float[count]);
+        if (contributions_) {
+          charge.commit();
+        }
+      }
+    }
+    return contributions_ != nullptr;
+  }
+
+  ZVEC_FTS_ALWAYS_INLINE void remember(uint32_t rel, const OrClause &clause,
+                                       float score) {
+    if (replay_) {
+      ws_->matches[rel] |= uint32_t{1} << clause.orig_idx;
+      contributions_[clause.orig_idx * kOrWindowSize + rel] = score;
+    }
+  }
+
+  float ordered_score(const Survivor &hit) const {
+    if (!replay_) {
+      return hit.acc;
+    }
+    uint32_t mask = ws_->matches[hit.rel];
+    float score = 0.0f;
+    while (mask) {
+      const auto index = static_cast<uint32_t>(ailego_ctz64(mask));
+      score += contributions_[index * kOrWindowSize + hit.rel];
+      mask &= mask - 1;
+    }
+    return score;
+  }
+
   template <bool IsU8, bool UnitTf>
   ZVEC_FTS_NOINLINE Status scatter_flat(const uint32_t *ZVEC_FTS_RESTRICT docs,
                                         const uint32_t *ZVEC_FTS_RESTRICT tfs,
-                                        uint32_t cnt, uint32_t base, float w) {
+                                        uint32_t cnt, uint32_t base,
+                                        const OrClause &clause) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -520,7 +569,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
                         ? lut[(tf - 1u) * kOrNormLutSize + dl]
                         : BM25Scorer::score_tf_norm(tf, dl, params_, avg_dl_));
       const uint32_t rel = doc - base;
-      float sc = w * norm;
+      float sc = clause.weight * norm;
 #if !defined(__clang__) && defined(__GNUC__)
 #if defined(__x86_64__) || defined(__i386__)
       asm("" : "+x"(sc));
@@ -528,6 +577,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       asm("" : "+w"(sc));
 #endif
 #endif
+      remember(rel, clause, sc);
       ess_scores[rel] += sc;
       touched[rel >> 6] |= uint64_t{1} << (rel & 63);
     }
@@ -785,7 +835,9 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       } else if (tf > dl) {
         return Corrupt();
       }
-      surv[s].acc += score_one_fast(cw, tf, dl);
+      const float sc = score_one_fast(cw, tf, dl);
+      remember(surv[s].rel, c, sc);
+      surv[s].acc += sc;
     }
     return Status::OK();
   }
@@ -1449,7 +1501,9 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
           if (tf > dl) {
             return Corrupt();
           }
-          acc_double += static_cast<double>(score_one_fast(c.weight, tf, dl));
+          const float sc = score_one_fast(c.weight, tf, dl);
+          remember(ws_->survivors[s].rel, c, sc);
+          acc_double += static_cast<double>(sc);
         }
       } else {
         c.pos = 0;
@@ -1547,10 +1601,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       return Status::OK();
     }
 
-    // A deferred term can change FP32 addition order and displace a tied
-    // hit. Score three or more terms in query order, retaining global,
-    // window and block pruning. Two contributions commute exactly.
-    if (win_count > 2) {
+    replay_ = false;
+    if (clause_count_ > 32 || !finite_bounds_ || thr_d_ <= 0) {
       win_prefix_[win_count - 1] = total_win_upper;
       *out_wc = win_count;
       *out_ess_begin = 0;
@@ -1579,10 +1631,21 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     }
 
     size_t w_ess_begin = 0;
-    if (finite_bounds_ && thr_d_ > 0.0) {
-      while (w_ess_begin < win_count &&
-             win_prefix_[w_ess_begin] * safety_mul_ <= thr_d_) {
-        ++w_ess_begin;
+    while (w_ess_begin < win_count &&
+           win_prefix_[w_ess_begin] * safety_mul_ <= thr_d_) {
+      ++w_ess_begin;
+    }
+    // MaxScore may visit terms out of order. Use provisional scores for
+    // conservative pruning only. Replay surviving contributions in query
+    // order before admitting a hit. Two contributions commute exactly.
+    replay_ = w_ess_begin != 0 && win_count > 2;
+    if (replay_) {
+      if (!enable_replay()) {
+        // Fall back to ordered batch scoring under memory pressure.
+        w_ess_begin = 0;
+        replay_ = false;
+      } else {
+        std::fill_n(ws_->matches.data(), end - base, 0u);
       }
     }
     *out_wc = win_count;
@@ -1664,6 +1727,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
           const uint32_t dl = batch_lengths_[k];
           const uint32_t r = docs[k] - base;
           const uint16_t s = static_cast<uint16_t>(surv_count++);
+          remember(r, ess, es);
           ws_->survivors[s] = {
               es, static_cast<uint16_t>(r),
               dl < UINT16_MAX ? static_cast<uint16_t>(dl) : uint16_t{0}};
@@ -1755,18 +1819,18 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         const bool unit_tf = c.loaded_tf_width == 0;
         const uint32_t *tfs_slice = c.block.tfs.data() + start;
         if (use_lut_ && flat_u8_ != nullptr) {
-          status = unit_tf ? scatter_flat<true, true>(docs, tfs_slice, cnt,
-                                                      base, c.weight)
-                           : scatter_flat<true, false>(docs, tfs_slice, cnt,
-                                                       base, c.weight);
+          status =
+              unit_tf
+                  ? scatter_flat<true, true>(docs, tfs_slice, cnt, base, c)
+                  : scatter_flat<true, false>(docs, tfs_slice, cnt, base, c);
           if (!status.ok()) {
             return status;
           }
         } else if (use_lut_ && flat_u16_bytes_ != nullptr) {
-          status = unit_tf ? scatter_flat<false, true>(docs, tfs_slice, cnt,
-                                                       base, c.weight)
-                           : scatter_flat<false, false>(docs, tfs_slice, cnt,
-                                                        base, c.weight);
+          status =
+              unit_tf
+                  ? scatter_flat<false, true>(docs, tfs_slice, cnt, base, c)
+                  : scatter_flat<false, false>(docs, tfs_slice, cnt, base, c);
           if (!status.ok()) {
             return status;
           }
@@ -1779,6 +1843,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
           }
           for (uint32_t k = 0; k < cnt; ++k) {
             const uint32_t rel = docs[k] - base;
+            remember(rel, c, batch_scores_[k]);
             ws_->ess_scores[rel] += batch_scores_[k];
             if (w_ess_begin > 0) {
               const uint32_t dl = batch_lengths_[k];
@@ -1992,7 +2057,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
 
     for (uint32_t i = 0; i < alive; ++i) {
       const Survivor &sh = ws_->survivors[i];
-      if (sh.acc > threshold_ && topk.add(base + sh.rel, sh.acc)) {
+      const float score = ordered_score(sh);
+      if (score > threshold_ && topk.add(base + sh.rel, score)) {
         threshold_ = topk.threshold();
         thr_d_ = static_cast<double>(threshold_);
         if (finite_bounds_ &&
@@ -2201,7 +2267,13 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   std::vector<WinClause> ess_order_;
   std::vector<double> win_prefix_;
 
+  // At most 32 terms x 4,096 rows, allocated only for reordered windows.
+  std::unique_ptr<float[]> contributions_;
+  bool attempted_replay_{false};
+  bool replay_{false};
+
   struct WindowWorkspace {
+    alignas(64) std::array<uint32_t, kOrWindowSize> matches;
     alignas(64) std::array<float, kOrWindowSize> ess_scores;
     alignas(64) std::array<uint16_t, kOrWindowSize> win_dl;
     alignas(64) std::array<uint64_t, kOrWindowWords> touched_bits;
