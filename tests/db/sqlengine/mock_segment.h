@@ -485,11 +485,11 @@ class MockSegment : public Segment {
     return true;
   }
 
-  Status create_scalar_index(
-      const std::vector<std::string> &columns,
-      const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer,
-      UnpublishedArtifactGuard * = nullptr) override {
+  Status create_scalar_index(const std::vector<std::string> &columns,
+                             const IndexParams::Ptr &index_params,
+                             SegmentMeta::Ptr *new_segment_meta,
+                             InvertedIndexer::Ptr *new_scalar_indexer,
+                             UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 

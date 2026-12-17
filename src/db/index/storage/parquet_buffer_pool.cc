@@ -97,8 +97,8 @@ ParquetBufferID::open_reader() const {
   if (!file) return arrow::Status::IOError("Parquet file is no longer open");
   // Share parsed footers through the evictable cache so cold files can release
   // their footer reservation under pressure while active readers stay pinned.
-  ARROW_ASSIGN_OR_RAISE(auto metadata,
-                        ParquetBufferPool::get_instance().acquire_footer(*this));
+  ARROW_ASSIGN_OR_RAISE(
+      auto metadata, ParquetBufferPool::get_instance().acquire_footer(*this));
   return detail::open_managed_parquet_reader(file, std::move(metadata));
 }
 

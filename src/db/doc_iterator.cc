@@ -192,11 +192,11 @@ Result<Doc::Ptr> DocIterator::next() {
         std::shared_ptr<arrow::RecordBatch> batch;
         auto status = impl_->current_reader->ReadNext(&batch);
         if (!status.ok()) {
-          return fail(status.IsOutOfMemory()
-                          ? Status(StatusCode::RESOURCE_EXHAUSTED,
-                                   status.message())
-                          : Status::InternalError("ReadNext failed: ",
-                                                  status.ToString()));
+          return fail(
+              status.IsOutOfMemory()
+                  ? Status(StatusCode::RESOURCE_EXHAUSTED, status.message())
+                  : Status::InternalError("ReadNext failed: ",
+                                          status.ToString()));
         }
         if (batch && batch->num_rows() > 0) {
           impl_->current_batch = std::move(batch);

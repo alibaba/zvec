@@ -218,8 +218,8 @@ Status SegmentManager::alter_column(const std::string &column_name,
                                     const FieldSchema::Ptr &new_column_schema,
                                     int concurrency) {
   PreparedColumnBatch batch;
-  auto s = prepare_alter_column(column_name, new_column_schema, concurrency,
-                                &batch);
+  auto s =
+      prepare_alter_column(column_name, new_column_schema, concurrency, &batch);
   CHECK_RETURN_STATUS(s);
   batch.disarm_all();
   batch.publish_and_retire();

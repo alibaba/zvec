@@ -42,10 +42,10 @@
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
-#include "db/common/unpublished_artifact_guard.h"
 #include "db/common/global_resource.h"
 #include "db/common/profiler.h"
 #include "db/common/typedef.h"
+#include "db/common/unpublished_artifact_guard.h"
 #include "db/common/utils.h"
 #include "db/doc_iterator_internal.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
@@ -1423,9 +1423,8 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
 
   // Prepare column across all persisted segments without mutating live state.
   SegmentManager::PreparedColumnBatch prepared_batch;
-  s = segment_manager_->prepare_add_column(field_copy, expression,
-                                           options.concurrency_,
-                                           &prepared_batch);
+  s = segment_manager_->prepare_add_column(
+      field_copy, expression, options.concurrency_, &prepared_batch);
   CHECK_RETURN_STATUS(s);
 
   auto min_doc_id = writing_segment_->meta()->min_doc_id();
@@ -1545,9 +1544,8 @@ Status CollectionImpl::alter_column(const std::string &column_name,
 
   // Prepare column across all persisted segments without mutating live state.
   SegmentManager::PreparedColumnBatch prepared_batch;
-  s = segment_manager_->prepare_alter_column(column_name, field_copy,
-                                             options.concurrency_,
-                                             &prepared_batch);
+  s = segment_manager_->prepare_alter_column(
+      column_name, field_copy, options.concurrency_, &prepared_batch);
   CHECK_RETURN_STATUS(s);
 
   auto min_doc_id = writing_segment_->meta()->min_doc_id();

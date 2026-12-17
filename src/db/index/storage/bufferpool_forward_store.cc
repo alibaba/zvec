@@ -736,8 +736,8 @@ arrow::Result<std::shared_ptr<arrow::Array>> GatherColumnArray(
   } else {
     return arrow::Status::ExecutionError("Failed to gather Parquet column");
   }
-  ARROW_ASSIGN_OR_RAISE(
-      auto selected, bp.read_selected(context, column, group, plan.rows()));
+  ARROW_ASSIGN_OR_RAISE(auto selected,
+                        bp.read_selected(context, column, group, plan.rows()));
   // Ordered unique rows in a single row group already match the requested
   // order and are allocated in parquet_memory_pool(); transfer directly without
   // duplicating the full column into a second builder.
@@ -746,10 +746,8 @@ arrow::Result<std::shared_ptr<arrow::Array>> GatherColumnArray(
   }
   ARROW_ASSIGN_OR_RAISE(auto builder, arrow::MakeBuilder(type, pool));
   ARROW_RETURN_NOT_OK(builder->Reserve(selected.request_to_unique.size()));
-  if (auto *bin_builder =
-          dynamic_cast<arrow::BinaryBuilder *>(builder.get())) {
-    const auto &src =
-        static_cast<const arrow::BinaryArray &>(*selected.values);
+  if (auto *bin_builder = dynamic_cast<arrow::BinaryBuilder *>(builder.get())) {
+    const auto &src = static_cast<const arrow::BinaryArray &>(*selected.values);
     int64_t data_bytes = 0;
     for (const size_t pos : selected.request_to_unique) {
       const int64_t idx = static_cast<int64_t>(pos);
@@ -973,10 +971,9 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_blocks_result(
     }
     const arrow::ChunkedArray source(std::move(chunks), fields[i]->type());
     auto builder = arrow::MakeBuilder(
-        fields[i]->type(),
-        allow_copy_oom_stream_retry
-            ? detail::parquet_memory_pool()
-            : detail::parquet_non_evicting_memory_pool());
+        fields[i]->type(), allow_copy_oom_stream_retry
+                               ? detail::parquet_memory_pool()
+                               : detail::parquet_non_evicting_memory_pool());
     if (!builder.ok() || !(*builder)->Reserve(row_count).ok() ||
         !AppendSelectedRows(source, plan, builder->get()).ok())
       return nullptr;
@@ -1039,9 +1036,8 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_blocks_result(
             allow_copy_oom_stream_retry
                 ? mem_pool
                 : detail::parquet_non_evicting_memory_pool();
-        ARROW_ASSIGN_OR_RAISE(auto builder,
-                              arrow::MakeBuilder(fields[i]->type(),
-                                                 builder_pool));
+        ARROW_ASSIGN_OR_RAISE(
+            auto builder, arrow::MakeBuilder(fields[i]->type(), builder_pool));
         ARROW_RETURN_NOT_OK(builder->Reserve(row_count));
         for (size_t g = 0; g < starts.size(); ++g) {
           const auto &key = rows[starts[g]];
@@ -1273,31 +1269,32 @@ arrow::Result<ExecBatchPtr> BufferPoolForwardStore::fetch_result(
     arrow::Status copy_status;
     ARROW_ASSIGN_OR_RAISE(
         const bool copied,
-        ReadRow(*file_context_, column, rg_id, row_group_row_nums_[rg_id],
-                index - offset, /*allow_inline=*/false,
-                [&](const arrow::Array &chunk, int64_t row) {
-                  copy_status = arrow::Status::OK();
-                  auto scalar = ReadOwnedScalar(chunk, row);
-                  if (!scalar) {
-                    // Nested scalars can alias child buffers. Copy just this
-                    // row using the budgeted Parquet pool.
-                    auto owned = arrow::Concatenate(
-                        {chunk.Slice(row, 1)}, detail::parquet_memory_pool());
-                    if (!owned.ok()) {
-                      copy_status = owned.status();
-                      return false;
-                    }
-                    auto result = (*owned)->GetScalar(0);
-                    if (!result.ok()) {
-                      copy_status = result.status();
-                      return false;
-                    }
-                    scalar = std::move(*result);
-                  }
-                  scalars.emplace_back(std::move(scalar));
-                  return true;
-                },
-                &copy_status));
+        ReadRow(
+            *file_context_, column, rg_id, row_group_row_nums_[rg_id],
+            index - offset, /*allow_inline=*/false,
+            [&](const arrow::Array &chunk, int64_t row) {
+              copy_status = arrow::Status::OK();
+              auto scalar = ReadOwnedScalar(chunk, row);
+              if (!scalar) {
+                // Nested scalars can alias child buffers. Copy just this
+                // row using the budgeted Parquet pool.
+                auto owned = arrow::Concatenate({chunk.Slice(row, 1)},
+                                                detail::parquet_memory_pool());
+                if (!owned.ok()) {
+                  copy_status = owned.status();
+                  return false;
+                }
+                auto result = (*owned)->GetScalar(0);
+                if (!result.ok()) {
+                  copy_status = result.status();
+                  return false;
+                }
+                scalar = std::move(*result);
+              }
+              scalars.emplace_back(std::move(scalar));
+              return true;
+            },
+            &copy_status));
     if (!copied) {
       if (!copy_status.ok()) return copy_status;
       return arrow::Status::ExecutionError("Failed to read Parquet row");

@@ -29,8 +29,8 @@
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <arrow/result.h>
-#include <zvec/ailego/buffer/external_cache.h>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
+#include <zvec/ailego/buffer/external_cache.h>
 #include "parquet_cache_mutex.h"
 
 namespace arrow {
