@@ -258,6 +258,8 @@ TEST_P(QueryContextOomTest, DiskAnnReadersReleaseFailedContexts) {
   ASSERT_TRUE(segment);
   ASSERT_GT(segment->data_size(), sizeof(core::DiskAnnPqMeta));
   const size_t bytes = segment->data_size() - sizeof(core::DiskAnnPqMeta);
+  // Windows DiskANN rejects loads with retained FileReadStorage segments.
+  segment.reset();
   const size_t allocation = std::string(bytes, '\0').capacity() + 1;
   auto check_load = [&](auto load) {
     AllocationProbe attempt{allocation, 0};
