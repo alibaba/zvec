@@ -1170,25 +1170,35 @@ arrow::Result<ExecBatchPtr> BufferPoolForwardStore::fetch_result(
   std::vector<arrow::Datum> scalars;
   scalars.reserve(col_indices.size());
   for (int column : col_indices) {
+    arrow::Status copy_status;
     ARROW_ASSIGN_OR_RAISE(
         const bool copied,
         ReadRow(*file_context_, column, rg_id, row_group_row_nums_[rg_id],
                 index - offset, /*allow_inline=*/false,
                 [&](const arrow::Array &chunk, int64_t row) {
+                  copy_status = arrow::Status::OK();
                   auto scalar = ReadOwnedScalar(chunk, row);
                   if (!scalar) {
                     // Nested scalars can alias child buffers. Copy just this
-                    // row.
-                    auto owned = arrow::Concatenate({chunk.Slice(row, 1)});
-                    if (!owned.ok()) return false;
+                    // row using the budgeted Parquet pool.
+                    auto owned = arrow::Concatenate(
+                        {chunk.Slice(row, 1)}, detail::parquet_memory_pool());
+                    if (!owned.ok()) {
+                      copy_status = owned.status();
+                      return false;
+                    }
                     auto result = (*owned)->GetScalar(0);
-                    if (!result.ok()) return false;
+                    if (!result.ok()) {
+                      copy_status = result.status();
+                      return false;
+                    }
                     scalar = std::move(*result);
                   }
                   scalars.emplace_back(std::move(scalar));
                   return true;
                 }));
     if (!copied) {
+      if (!copy_status.ok()) return copy_status;
       return arrow::Status::ExecutionError("Failed to read Parquet row");
     }
   }
@@ -1204,44 +1214,45 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
       .ValueOr(nullptr);
 }
 
-arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
+arrow::Result<bool> BufferPoolForwardStore::fetch_doc_fields_result(
     const std::vector<std::string> &columns,
-    const std::shared_ptr<arrow::Schema> &schema, int index,
-    std::optional<uint64_t> known_doc_id) {
-  if (index < 0 || index >= num_rows_ || columns.size() < 2 || !schema ||
-      schema->num_fields() != static_cast<int>(columns.size()) ||
-      columns[0] != GLOBAL_DOC_ID || columns[1] != USER_ID) {
-    return std::shared_ptr<Doc>(nullptr);
+    const std::vector<std::shared_ptr<arrow::Field>> &fields, int index,
+    std::optional<uint64_t> known_doc_id, Doc *doc) {
+  if (!doc || index < 0 || index >= num_rows_ || columns.empty() ||
+      fields.size() != columns.size()) {
+    return false;
   }
   std::vector<int> selected(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
-    const int column = physic_schema_->GetFieldIndex(columns[i]);
-    if (column < 0 || schema->field(i)->name() != columns[i] ||
-        !schema->field(i)->type()->Equals(
-            physic_schema_->field(column)->type())) {
-      return std::shared_ptr<Doc>(nullptr);
+    if (!fields[i] || fields[i]->name() != columns[i]) {
+      return false;
     }
-    const auto &field_type = schema->field(i)->type();
+    const int column = physic_schema_->GetFieldIndex(columns[i]);
+    if (column < 0 ||
+        !fields[i]->type()->Equals(physic_schema_->field(column)->type())) {
+      return false;
+    }
+    const auto &field_type = fields[i]->type();
     const auto type = field_type->id();
-    if ((i == 0 && type != arrow::Type::UINT64) ||
-        (i == 1 && type != arrow::Type::STRING)) {
-      return std::shared_ptr<Doc>(nullptr);
+    if ((columns[i] == GLOBAL_DOC_ID && type != arrow::Type::UINT64) ||
+        (columns[i] == USER_ID && type != arrow::Type::STRING)) {
+      return false;
     }
     if (type == arrow::Type::LIST) {
       const auto &list_type = static_cast<const arrow::ListType &>(*field_type);
-      if (!SupportsDirectDocValues(list_type.value_type()->id()))
-        return std::shared_ptr<Doc>(nullptr);
+      if (!SupportsDirectDocValues(list_type.value_type()->id())) return false;
     } else if (!SupportsDirectDocValues(type)) {
-      return std::shared_ptr<Doc>(nullptr);
+      return false;
     }
     selected[i] = column;
   }
   const int group = find_row_group_for_row(index);
   const int64_t local_row = index - get_row_group_offset(group);
-  auto doc = std::make_shared<Doc>();
   char scratch[ParquetBufferPool::kMaxInlineValueBytes];
   for (size_t i = 0; i < selected.size(); ++i) {
-    if (i == 0 && known_doc_id) {
+    const bool is_doc_id = (columns[i] == GLOBAL_DOC_ID);
+    const bool is_uid = (columns[i] == USER_ID);
+    if (is_doc_id && known_doc_id) {
       doc->set_doc_id(*known_doc_id);
       continue;
     }
@@ -1249,13 +1260,13 @@ arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
     ARROW_ASSIGN_OR_RAISE(
         const bool read,
         ReadRow(*file_context_, selected[i], group, row_group_row_nums_[group],
-                local_row, schema->fields()[i]->type()->id() != arrow::Type::LIST,
+                local_row, fields[i]->type()->id() != arrow::Type::LIST,
                 [&](const arrow::Array &chunk, int64_t row) {
-                  if (chunk.IsNull(row)) return i >= 2;
+                  if (chunk.IsNull(row)) return !is_doc_id && !is_uid;
                   return ReadDocFieldValue(chunk, row, scratch, sizeof(scratch),
                                            columns[i], *doc, value);
                 }));
-    if (!read) return std::shared_ptr<Doc>(nullptr);
+    if (!read) return false;
 
     // String allocation and the Doc's field map stay outside the shard lock.
     std::visit(
@@ -1264,12 +1275,12 @@ arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
           if constexpr (std::is_same_v<T, std::string_view> ||
                         std::is_same_v<T, std::string>) {
             std::string owned(std::move(v));
-            if (i == 1)
+            if (is_uid)
               doc->set_pk(std::move(owned));
             else
               doc->set(columns[i], std::move(owned));
           } else if constexpr (std::is_same_v<T, uint64_t>) {
-            if (i == 0)
+            if (is_doc_id)
               doc->set_doc_id(v);
             else
               doc->set(columns[i], v);
@@ -1279,7 +1290,23 @@ arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
         },
         std::move(value));
   }
-  return doc;
+  return true;
+}
+
+arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
+    const std::vector<std::string> &columns,
+    const std::shared_ptr<arrow::Schema> &schema, int index,
+    std::optional<uint64_t> known_doc_id) {
+  if (index < 0 || index >= num_rows_ || columns.size() < 2 || !schema ||
+      schema->num_fields() != static_cast<int>(columns.size()) ||
+      columns[0] != GLOBAL_DOC_ID || columns[1] != USER_ID) {
+    return std::shared_ptr<Doc>(nullptr);
+  }
+  auto doc = std::make_shared<Doc>();
+  ARROW_ASSIGN_OR_RAISE(
+      const bool ok, fetch_doc_fields_result(columns, schema->fields(), index,
+                                             known_doc_id, doc.get()));
+  return ok ? std::move(doc) : std::shared_ptr<Doc>(nullptr);
 }
 
 RecordBatchReaderPtr BufferPoolForwardStore::scan(

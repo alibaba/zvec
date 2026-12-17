@@ -3666,9 +3666,9 @@ TEST_P(ParquetReadBudgetTest,
           verify_doc(it->second, pk, pk == "p" ? 0 : 1, expect_extra);
         }
       }
-      // Single-row fallback must not escape a full multi-column table into
+      // Single-row fallback must not escape any Arrow buffers into
       // arrow::default_memory_pool().
-      EXPECT_LT(def_delta, 64LL << 10);
+      EXPECT_EQ(def_delta, 0);
     }
 
     // Fixed footer refusal (< 8 KiB) must still fail immediately on 1 attempt
@@ -3688,13 +3688,129 @@ TEST_P(ParquetReadBudgetTest,
   // 1. Single-file layout (exercises fetch_direct_doc_unsafe + vector fill).
   ASSERT_NO_FATAL_FAILURE(check_all_patterns(/*expect_extra=*/false));
 
-  // 2. Multi-file layout after add_column (exercises fetch_exec_unsafe fallback
-  //    + vector fill under the exact same 256 KiB headroom).
+  // 2. Multi-file layout after add_column (exercises multi-file direct-to-Doc
+  //    fetch_doc_fields_result + vector fill under 160/256 KiB headroom).
   ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
   auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
   ASSERT_TRUE(collection_->add_column(extra, "id * 3").ok());
   ASSERT_NO_FATAL_FAILURE(reopen());
   ASSERT_NO_FATAL_FAILURE(check_all_patterns(/*expect_extra=*/true));
+}
+
+TEST_P(ParquetReadBudgetTest,
+       MultiFileArrayAndStringSingleRowFallbackZeroDefaultPool) {
+  // Reproduces R9-F6: 2 rows x 12 ARRAY_INT32 (4096 elems = 16 KiB each =>
+  // 192 KiB/row) + ARRAY_STRING + STRING, before and after add_column. Both
+  // single-file and post-add_column multi-file layouts must materialize
+  // column-by-column directly into Doc with 0 bytes allocated in
+  // arrow::default_memory_pool() under 160 KiB, 256 KiB, and 1024 KiB.
+  constexpr int kArrayCols = 12;
+  constexpr int kElems = 4096;
+  CollectionSchema schema("multi_file_array_fallback");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(std::make_shared<FieldSchema>("id", DataType::INT32, false));
+  for (int c = 0; c < kArrayCols; ++c) {
+    schema.add_field(std::make_shared<FieldSchema>("a" + std::to_string(c),
+                                                   DataType::ARRAY_INT32,
+                                                   false));
+  }
+  schema.add_field(
+      std::make_shared<FieldSchema>("tags", DataType::ARRAY_STRING, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("note", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  const std::vector<std::string> base_pks = {"p", "q"};
+  std::vector<Doc> docs(2);
+  for (int r = 0; r < 2; ++r) {
+    docs[r].set_pk(base_pks[r]);
+    docs[r].set<int32_t>("id", r + 100);
+    for (int c = 0; c < kArrayCols; ++c) {
+      std::vector<int32_t> vals(kElems);
+      for (int e = 0; e < kElems; ++e) {
+        vals[e] = r * 1000 + c * 100 + (e % 17);
+      }
+      docs[r].set<std::vector<int32_t>>("a" + std::to_string(c),
+                                        std::move(vals));
+    }
+    docs[r].set<std::vector<std::string>>("tags",
+                                          {base_pks[r] + "_t0", base_pks[r] + "_t1"});
+    docs[r].set<std::string>("note", base_pks[r] + "_note");
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto *default_pool = arrow::default_memory_pool();
+  auto verify_all = [&](bool expect_extra) {
+    for (size_t headroom :
+         {size_t{160u << 10}, size_t{256u << 10}, size_t{1024u << 10}}) {
+      for (const std::vector<std::string> &req :
+           std::vector<std::vector<std::string>>{
+               {"p"}, {"p", "q"}, {"q", "p"}, {"p", "q", "p"}}) {
+        SCOPED_TRACE("extra=" + std::to_string(expect_extra) +
+                     " headroom=" + std::to_string(headroom) +
+                     " req_size=" + std::to_string(req.size()));
+        Pressure pressure(headroom);
+        ASSERT_TRUE(pressure.active());
+        const int64_t def_total_before = default_pool->total_bytes_allocated();
+        const int64_t def_live_before = default_pool->bytes_allocated();
+        auto res = collection_->fetch(req);
+        const int64_t def_total_delta =
+            default_pool->total_bytes_allocated() - def_total_before;
+        const int64_t def_live_delta =
+            default_pool->bytes_allocated() - def_live_before;
+        ASSERT_TRUE(res.has_value()) << res.error().message();
+        EXPECT_EQ(def_total_delta, 0);
+        EXPECT_EQ(def_live_delta, 0);
+        for (const auto &pk : req) {
+          const int r = (pk == "p") ? 0 : 1;
+          auto it = res->find(pk);
+          ASSERT_NE(it, res->end());
+          ASSERT_NE(it->second, nullptr);
+          EXPECT_EQ(it->second->get<int32_t>("id"), r + 100);
+          for (int c = 0; c < kArrayCols; ++c) {
+            auto arr =
+                it->second->get<std::vector<int32_t>>("a" + std::to_string(c));
+            ASSERT_TRUE(arr.has_value());
+            ASSERT_EQ(arr->size(), static_cast<size_t>(kElems));
+            EXPECT_EQ((*arr)[0], r * 1000 + c * 100);
+            EXPECT_EQ((*arr)[kElems - 1],
+                      r * 1000 + c * 100 + ((kElems - 1) % 17));
+          }
+          auto tags = it->second->get<std::vector<std::string>>("tags");
+          ASSERT_TRUE(tags.has_value());
+          ASSERT_EQ(tags->size(), 2u);
+          EXPECT_EQ((*tags)[0], pk + "_t0");
+          EXPECT_EQ((*tags)[1], pk + "_t1");
+          auto note = it->second->get<std::string>("note");
+          ASSERT_TRUE(note.has_value());
+          EXPECT_EQ(*note, pk + "_note");
+          if (expect_extra) {
+            EXPECT_EQ(it->second->get<int32_t>("extra"), (r + 100) * 2);
+          }
+        }
+      }
+    }
+    // Fixed footer refusal (< 8 KiB) must still fail on 1 attempt.
+    {
+      Pressure pressure(4u << 10);
+      ASSERT_TRUE(pressure.active());
+      probe_->footer_refusals.store(0, std::memory_order_relaxed);
+      auto res = collection_->fetch({"p", "q"});
+      ASSERT_FALSE(res.has_value());
+      EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+          << res.error().message();
+      EXPECT_EQ(probe_->footer_refusals.load(), 1);
+    }
+  };
+
+  ASSERT_NO_FATAL_FAILURE(verify_all(/*expect_extra=*/false));
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  ASSERT_TRUE(collection_->add_column(extra, "id * 2").ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(verify_all(/*expect_extra=*/true));
 }
 
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,

@@ -1335,27 +1335,106 @@ arrow::Result<Doc::Ptr> SegmentImpl::fetch_direct_doc_unsafe(
     const std::shared_ptr<arrow::Schema> &schema, int row) const {
   const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
   const auto &offsets = get_persist_block_offsets(BlockType::SCALAR);
-  if (row < 0 || blocks.empty() || blocks.size() != offsets.size() ||
-      blocks.size() != persist_stores_.size())
+  if (row < 0 || static_cast<size_t>(row) >= doc_ids_.size() ||
+      blocks.empty() || blocks.size() != persist_stores_.size()) {
     return Doc::Ptr(nullptr);
-  // calculate_block_offsets() builds cumulative scalar offsets. The size
-  // check above excludes layouts where blocks without the anchor column were
-  // skipped. A single-row Fetch only needs to validate its selected block.
-  const auto end = std::upper_bound(offsets.begin(), offsets.end(), row);
-  if (end == offsets.begin()) return Doc::Ptr(nullptr);
-  const size_t i = end - offsets.begin() - 1;
-  if (static_cast<uint64_t>(row - offsets[i]) >= blocks[i].doc_count_)
-    return Doc::Ptr(nullptr);
-  // Keep this metadata check: a dropped/re-added column can still be present
-  // in an old physical file while being absent from this block logically.
-  for (const auto &column : columns) {
-    if (!blocks[i].contain_column(column)) return Doc::Ptr(nullptr);
   }
-  auto *store =
-      dynamic_cast<BufferPoolForwardStore *>(persist_stores_[i].get());
-  return store ? store->fetch_doc_result(columns, schema, row - offsets[i],
-                                         doc_ids_[row])
-               : arrow::Result<Doc::Ptr>(Doc::Ptr(nullptr));
+
+  // Fast path: when all persisted blocks share the anchor layout, check
+  // whether the single owning block contains every requested column.
+  if (blocks.size() == offsets.size()) {
+    const auto end = std::upper_bound(offsets.begin(), offsets.end(), row);
+    if (end != offsets.begin()) {
+      const size_t i = end - offsets.begin() - 1;
+      if (static_cast<uint64_t>(row - offsets[i]) < blocks[i].doc_count_) {
+        bool all_in_block = true;
+        // Keep this metadata check: a dropped/re-added column can still be
+        // present in an old physical file while absent logically.
+        for (const auto &column : columns) {
+          if (!blocks[i].contain_column(column)) {
+            all_in_block = false;
+            break;
+          }
+        }
+        if (all_in_block) {
+          auto *store =
+              dynamic_cast<BufferPoolForwardStore *>(persist_stores_[i].get());
+          return store ? store->fetch_doc_result(columns, schema,
+                                                 row - offsets[i], doc_ids_[row])
+                       : arrow::Result<Doc::Ptr>(Doc::Ptr(nullptr));
+        }
+      }
+    }
+  }
+
+  // Multi-file persisted path (e.g. post-add_column): route each column to its
+  // owning BufferPoolForwardStore and materialize directly into the final Doc
+  // one column at a time without accumulating row-wide Arrow Scalars.
+  if (columns.size() < 2 || !schema ||
+      schema->num_fields() != static_cast<int>(columns.size()) ||
+      columns[0] != GLOBAL_DOC_ID || columns[1] != USER_ID) {
+    return Doc::Ptr(nullptr);
+  }
+
+  struct DirectStoreGroup {
+    BufferPoolForwardStore *store{nullptr};
+    int block_row{-1};
+    std::vector<std::string> cols;
+    std::vector<std::shared_ptr<arrow::Field>> fields;
+  };
+  std::vector<DirectStoreGroup> groups;
+  const std::string anchor_col =
+      !blocks[0].columns().empty() ? blocks[0].columns()[0] : std::string{};
+  for (size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
+    const std::string &col = columns[col_idx];
+    const std::string &filter_col =
+        ((col == GLOBAL_DOC_ID || col == USER_ID) && !anchor_col.empty())
+            ? anchor_col
+            : col;
+    BufferPoolForwardStore *target_store = nullptr;
+    int block_row = -1;
+    int current_offset = 0;
+    for (size_t b = 0; b < blocks.size(); ++b) {
+      if (!blocks[b].contain_column(filter_col)) continue;
+      const int doc_count = static_cast<int>(blocks[b].doc_count_);
+      if (row >= current_offset && row < current_offset + doc_count) {
+        if (blocks[b].contain_column(col)) {
+          target_store =
+              dynamic_cast<BufferPoolForwardStore *>(persist_stores_[b].get());
+          block_row = row - current_offset;
+        }
+        break;
+      }
+      current_offset += doc_count;
+    }
+    if (!target_store || block_row < 0) {
+      return Doc::Ptr(nullptr);
+    }
+    auto it = std::find_if(groups.begin(), groups.end(),
+                           [&](const DirectStoreGroup &g) {
+                             return g.store == target_store &&
+                                    g.block_row == block_row;
+                           });
+    if (it == groups.end()) {
+      groups.push_back(
+          {target_store, block_row, {col}, {schema->field(col_idx)}});
+    } else {
+      it->cols.push_back(col);
+      it->fields.push_back(schema->field(col_idx));
+    }
+  }
+
+  auto doc = std::make_shared<Doc>();
+  for (const auto &group : groups) {
+    ARROW_ASSIGN_OR_RAISE(
+        const bool ok, group.store->fetch_doc_fields_result(
+                           group.cols, group.fields, group.block_row,
+                           doc_ids_[row], doc.get()));
+    if (!ok) {
+      return Doc::Ptr(nullptr);
+    }
+  }
+  return doc;
 }
 
 Doc::Ptr SegmentImpl::fetch(
@@ -4126,102 +4205,6 @@ arrow::Result<ExecBatchPtr> SegmentImpl::fetch_exec_unsafe(
       }
     }
   } else {
-    // In buffered mode, fetch each store's column subset via the single-row
-    // ExecBatch path (which reads one column at a time via ReadRow and releases
-    // each column's Arrow buffers before the next), avoiding a full multi-column
-    // Arrow Table staging spike when add_column splits columns across files.
-    if (!options_.enable_mmap_) {
-      struct StoreRowGroup {
-        BaseForwardStore *store{nullptr};
-        int block_row{-1};
-        std::vector<std::string> cols;
-        std::vector<size_t> out_indices;
-      };
-      std::vector<StoreRowGroup> groups;
-      bool can_group = true;
-      for (size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
-        const std::string &col = columns[col_idx];
-        if (col == LOCAL_ROW_ID) {
-          can_group = false;
-          break;
-        }
-        BaseForwardStore *target_store = nullptr;
-        int block_row = -1;
-        int current_offset = 0;
-        if (!block_metas.empty()) {
-          const std::string &filter_col =
-              ((col == GLOBAL_DOC_ID || col == USER_ID) &&
-               !block_metas[0].columns().empty())
-                  ? block_metas[0].columns()[0]
-                  : col;
-          for (size_t b = 0; b < block_metas.size(); ++b) {
-            if (!block_metas[b].contain_column(filter_col)) continue;
-            const int doc_count = static_cast<int>(block_metas[b].doc_count_);
-            if (segment_doc_id >= current_offset &&
-                segment_doc_id < current_offset + doc_count) {
-              if (b < persist_stores_.size() && persist_stores_[b]) {
-                target_store = persist_stores_[b].get();
-                block_row = segment_doc_id - current_offset;
-              }
-              break;
-            }
-            current_offset += doc_count;
-          }
-        }
-        if (!target_store && segment_meta_->has_writing_forward_block() &&
-            memory_store_) {
-          const auto &mem_block =
-              segment_meta_->writing_forward_block().value();
-          if (current_offset <= segment_doc_id &&
-              segment_doc_id <
-                  current_offset + static_cast<int>(mem_block.doc_count_)) {
-            target_store = memory_store_.get();
-            block_row = segment_doc_id - current_offset;
-          }
-        }
-        if (!target_store || block_row < 0) {
-          can_group = false;
-          break;
-        }
-        auto it = std::find_if(groups.begin(), groups.end(),
-                               [&](const StoreRowGroup &g) {
-                                 return g.store == target_store &&
-                                        g.block_row == block_row;
-                               });
-        if (it == groups.end()) {
-          groups.push_back({target_store, block_row, {col}, {col_idx}});
-        } else {
-          it->cols.push_back(col);
-          it->out_indices.push_back(col_idx);
-        }
-      }
-      if (can_group && !groups.empty()) {
-        std::vector<arrow::Datum> datums(columns.size());
-        bool ok = true;
-        for (const auto &group : groups) {
-          ARROW_ASSIGN_OR_RAISE(
-              auto sub_batch,
-              group.store->fetch_result(group.cols, group.block_row));
-          if (!sub_batch || sub_batch->length != 1 ||
-              sub_batch->num_values() != static_cast<int>(group.cols.size())) {
-            ok = false;
-            break;
-          }
-          for (size_t i = 0; i < group.out_indices.size(); ++i) {
-            datums[group.out_indices[i]] = (*sub_batch)[static_cast<int>(i)];
-          }
-        }
-        if (ok) {
-          auto exec_batch_result =
-              arrow::compute::ExecBatch::Make(std::move(datums), 1);
-          if (exec_batch_result.ok()) {
-            return std::make_shared<arrow::compute::ExecBatch>(
-                std::move(*exec_batch_result));
-          }
-        }
-      }
-    }
-
     ARROW_ASSIGN_OR_RAISE(
         auto table, fetch_unsafe(columns, std::vector<int>{segment_doc_id}));
     if (table) {
