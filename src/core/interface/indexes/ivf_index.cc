@@ -119,6 +119,8 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
     LOG_ERROR("Failed to init streamer");
     return core::IndexError_Runtime;
   }
+  // The builder and streamer now own the model until dump or close.
+  ivf_quantizer_.reset();
   return 0;
 }
 
@@ -132,7 +134,7 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
   IVFIndex loaded;
   loaded.streamer_vector_meta_ = input_vector_meta_;
   if (persisted.quantizer_name().empty()) {
-    if (!ivf_quantizer_) {
+    if (proxima_index_meta_.quantizer_name().empty()) {
       // A legacy builder can supply a trained converter and reformer.
       loaded.proxima_index_meta_ = proxima_index_meta_;
       loaded.streamer_vector_meta_ = streamer_vector_meta_;
@@ -181,8 +183,6 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
     ret = loaded.reformer_->load(storage);
     if (ret != 0) return ret;
   }
-  ivf_quantizer_ =
-      std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
   streamer_vector_meta_ = loaded.streamer_vector_meta_;
@@ -266,7 +266,6 @@ int IVFIndex::open(const std::string &file_path,
       proxima_index_meta_ = std::move(fresh.proxima_index_meta_);
       proxima_index_params_ = std::move(fresh.proxima_index_params_);
       streamer_vector_meta_ = fresh.streamer_vector_meta_;
-      ivf_quantizer_ = std::move(fresh.ivf_quantizer_);
     }
     build_stage_ = BuildStage::kCollecting;
     is_trained_ = false;
@@ -379,9 +378,11 @@ int IVFIndex::reset_builder() {
   if (!next_builder) {
     return core::IndexError_NoExist;
   }
+  const auto &quantizer =
+      std::static_pointer_cast<core::IVFStreamer>(streamer_)->quantizer();
   int ret =
       next_builder->init(converter_ ? converter_->meta() : proxima_index_meta_,
-                         proxima_index_params_, ivf_quantizer_);
+                         proxima_index_params_, quantizer);
   if (ret != 0) {
     return ret;
   }
@@ -420,11 +421,12 @@ int IVFIndex::dump_and_open() {
     dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
     builder_.reset();
-    // Both objects retain the trained codebook. A retry from kDumped reads
-    // the published model and no longer needs either build-time reference.
-    if (ivf_quantizer_ && ivf_quantizer_->budget_memory()) {
+    // Drop the build-time codebook before admitting the reader.
+    const auto quantizer =
+        std::static_pointer_cast<core::IVFStreamer>(streamer_)->quantizer();
+    if (quantizer &&
+        quantizer->budget_memory()) {
       streamer_.reset();
-      ivf_quantizer_.reset();
     }
     converter_.reset();
     holder_.reset();
@@ -456,13 +458,14 @@ int IVFIndex::dump_and_open() {
 int IVFIndex::_dense_fetch(const uint32_t doc_id,
                            VectorDataBuffer *vector_data_buffer) try {
   if (is_trained_) {
-    if (ivf_quantizer_) {
+    if (!proxima_index_meta_.quantizer_name().empty()) {
       auto provider = streamer_->create_provider();
       if (!provider) return core::IndexError_NoReady;
-      const void *vector = provider->get_vector(doc_id);
-      if (!vector) return core::IndexError_NoExist;
+      core::IndexStorage::MemoryBlock vector;
+      int ret = provider->get_vector(doc_id, vector);
+      if (ret != 0) return ret;
       DenseVectorBuffer buffer;
-      buffer.data.assign(static_cast<const char *>(vector),
+      buffer.data.assign(static_cast<const char *>(vector.data()),
                          input_vector_meta_.element_size());
       vector_data_buffer->vector_buffer = std::move(buffer);
       return 0;
@@ -502,16 +505,20 @@ int IVFIndex::_collect_dense_result(
     core::IndexContext::Pointer &context) {
   int ret = Index::_collect_dense_result(query, query_meta, search_param,
                                          result, context);
-  if (ret != 0 || !ivf_quantizer_ || !context->fetch_vector()) return ret;
+  if (ret != 0 || proxima_index_meta_.quantizer_name().empty() ||
+      !context->fetch_vector())
+    return ret;
   auto provider = streamer_->create_provider();
   if (!provider) return core::IndexError_NoReady;
   result->reverted_vector_list_.clear();
   result->reverted_vector_list_.reserve(result->doc_list_.size());
   for (const auto &doc : result->doc_list_) {
-    const void *vector = provider->get_vector(doc.key());
-    if (!vector) return core::IndexError_ReadData;
+    core::IndexStorage::MemoryBlock vector;
+    ret = provider->get_vector(doc.key(), vector);
+    if (ret != 0) return ret;
     result->reverted_vector_list_.emplace_back(
-        static_cast<const char *>(vector), input_vector_meta_.element_size());
+        static_cast<const char *>(vector.data()),
+        input_vector_meta_.element_size());
   }
   return 0;
 }

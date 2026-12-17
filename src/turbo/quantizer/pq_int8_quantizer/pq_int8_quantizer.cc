@@ -824,7 +824,7 @@ int PqInt8Quantizer::merge_query_distance_table(
 }
 
 int PqInt8Quantizer::dequantize(const void *in, const IndexQueryMeta &qmeta,
-                                std::string *out) const {
+                                std::string *out) const try {
   (void)qmeta;
   const uint8_t *code = reinterpret_cast<const uint8_t *>(in);
   size_t byte_size = static_cast<size_t>(original_dim_) * sizeof(float);
@@ -886,6 +886,8 @@ int PqInt8Quantizer::dequantize(const void *in, const IndexQueryMeta &qmeta,
     }
   }
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 DistanceImpl PqInt8Quantizer::distance(const void *query,

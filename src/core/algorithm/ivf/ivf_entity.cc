@@ -1569,7 +1569,7 @@ int IVFEntity::get_vector_by_key(uint64_t key,
   if (id != std::numeric_limits<uint32_t>::max()) {
     return get_vector(id, block);
   } else {
-    return IndexError_Runtime;
+    return IndexError_NoExist;
   }
 }
 
