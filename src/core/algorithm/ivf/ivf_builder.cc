@@ -19,6 +19,7 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/workspace_cluster.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
+#include "turbo/quantizer/common/pq_training.h"
 #include "turbo/quantizer/quantizer.h"
 #include "utility/budgeted_input_policy.h"
 #include "utility/pq_scratch.h"
@@ -507,22 +508,8 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   });
 
-  // The input owns the build policy. Capture it before adapting the holder
-  // for ordinal access. The interface initializes PQ before storage is known.
-  if (turbo_quantizer_ && ShouldBudgetWorkspace(holder.get()) &&
-      turbo_quantizer_->memory_policy() == ailego::AllocationBudget::kHeap &&
-      (turbo_quantizer_->type() == turbo::QuantizeType::kPQ ||
-       turbo_quantizer_->type() == turbo::QuantizeType::kPQFast)) {
-    auto params = meta_.quantizer_params();
-    params.set("precompute_sdc", false);
-    turbo_quantizer_->set_memory_policy(ailego::AllocationBudget::kWorkspace,
-                                        CreatePqScratch);
-    int status = turbo_quantizer_->configure(meta_, params);
-    if (status != 0) {
-      turbo_quantizer_->set_memory_policy(ailego::AllocationBudget::kHeap);
-      return status;
-    }
-  }
+  // Adapting the input for ordinal access can lose its storage policy.
+  const bool budgeted = ShouldBudgetWorkspace(holder.get());
 
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
   // iterator pointers may be transient, so merely retaining them is unsafe.
@@ -627,7 +614,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   }
 
-  ret = this->prepare_quantizer(threads.get());
+  ret = this->prepare_quantizer(threads.get(), budgeted);
   ivf_check_error_code(ret);
 
   stats_.set_built_costtime(timer.milli_seconds());
@@ -1121,11 +1108,23 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
   return IndexError_NoMemory;
 }
 
-int IVFBuilder::prepare_quantizer(IndexThreads *threads) {
+int IVFBuilder::prepare_quantizer(IndexThreads *threads, bool budgeted) {
   if (turbo_quantizer_) {
     if (turbo_quantizer_->require_train()) {
-      int ret = turbo_quantizer_->train(
-          source_holder_ ? source_holder_ : holder_, thread_count_);
+      auto input = source_holder_ ? source_holder_ : holder_;
+      int ret;
+      if (turbo_quantizer_->type() == turbo::QuantizeType::kPQ ||
+          turbo_quantizer_->type() == turbo::QuantizeType::kPQFast) {
+        auto params = meta_.quantizer_params();
+        if (budgeted) params.set("precompute_sdc", false);
+        ret = turbo::PqTraining::TrainForBuild(
+            *turbo_quantizer_, meta_, params, std::move(input), thread_count_,
+            budgeted ? ailego::AllocationBudget::kWorkspace
+                     : ailego::AllocationBudget::kHeap,
+            CreatePqScratch);
+      } else {
+        ret = turbo_quantizer_->train(std::move(input), thread_count_);
+      }
       ivf_check_with_msg(ret, "Failed to train Turbo IVF posting quantizer");
     }
     quantized_meta_ = turbo_quantizer_->meta();

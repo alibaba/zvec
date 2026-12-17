@@ -114,12 +114,11 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
     LOG_ERROR("Failed to init builder");
     return core::IndexError_Runtime;
   }
-  if (ailego_unlikely(streamer_->init(real_meta, proxima_index_params_,
-                                      ivf_quantizer_) != 0)) {
+  if (ailego_unlikely(streamer_->init(real_meta, proxima_index_params_) != 0)) {
     LOG_ERROR("Failed to init streamer");
     return core::IndexError_Runtime;
   }
-  // The builder and streamer now own the model until dump or close.
+  // Only the builder owns the training model. Readers load the published one.
   ivf_quantizer_.reset();
   return 0;
 }
@@ -183,6 +182,12 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
     ret = loaded.reformer_->load(storage);
     if (ret != 0) return ret;
   }
+  // Keep buffered PQ contexts with the reader so close can release the
+  // codebook even when query threads outlive the index.
+  const auto &quantizer =
+      std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
+  reset_query_contexts(quantizer && quantizer->memory_policy() ==
+                                        ailego::AllocationBudget::kWorkspace);
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
   streamer_vector_meta_ = loaded.streamer_vector_meta_;
@@ -258,6 +263,7 @@ int IVFIndex::open(const std::string &file_path,
       IVFIndex fresh;
       ret = fresh.init(param_);
       if (ret != 0) return ret;
+      reset_query_contexts(false);
       builder_ = std::move(fresh.builder_);
       streamer_ = std::move(fresh.streamer_);
       converter_ = std::move(fresh.converter_);
@@ -378,11 +384,15 @@ int IVFIndex::reset_builder() {
   if (!next_builder) {
     return core::IndexError_NoExist;
   }
-  const auto &quantizer =
-      std::static_pointer_cast<core::IVFStreamer>(streamer_)->quantizer();
-  int ret =
-      next_builder->init(converter_ ? converter_->meta() : proxima_index_meta_,
-                         proxima_index_params_, quantizer);
+  const auto &meta = converter_ ? converter_->meta() : proxima_index_meta_;
+  turbo::Quantizer::Pointer quantizer;
+  if (!meta.quantizer_name().empty()) {
+    quantizer = core::IndexFactory::CreateQuantizer(meta.quantizer_name());
+    if (!quantizer) return core::IndexError_NoExist;
+    int ret = quantizer->configure(meta, meta.quantizer_params());
+    if (ret != 0) return ret;
+  }
+  int ret = next_builder->init(meta, proxima_index_params_, quantizer);
   if (ret != 0) {
     return ret;
   }
@@ -421,13 +431,7 @@ int IVFIndex::dump_and_open() {
     dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
     builder_.reset();
-    // Drop the build-time codebook before admitting the reader.
-    const auto quantizer =
-        std::static_pointer_cast<core::IVFStreamer>(streamer_)->quantizer();
-    if (quantizer &&
-        quantizer->memory_policy() == ailego::AllocationBudget::kWorkspace) {
-      streamer_.reset();
-    }
+    streamer_.reset();
     converter_.reset();
     holder_.reset();
     buffered_input_.reset();

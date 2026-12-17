@@ -26,6 +26,9 @@
 #include <utility>
 #include <ailego/pattern/scope_guard.h>
 #include <turbo/algorithm/kmeans.h>
+#include <turbo/quantizer/pq_fast_quantizer/pq_fast_quantizer.h>
+#include <turbo/quantizer/pq_int4_quantizer/pq_int4_quantizer.h>
+#include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <zvec/core/framework/index_threads.h>
 #include "core/utility/lloyd_status.h"
 #include "pq_buffered_training.h"
@@ -34,9 +37,42 @@
 
 namespace zvec::turbo {
 
-class PqInt8Quantizer;
-
 struct PqTraining {
+  using ScratchFactory =
+      int (*)(size_t, std::shared_ptr<ailego::LloydClusterMatrixStorage> *);
+
+  static int Train(PqInt8Quantizer &pq, core::IndexHolder::Pointer holder,
+                   uint32_t workers, ScratchFactory scratch = nullptr);
+  static int Train(PqInt4Quantizer &pq, core::IndexHolder::Pointer holder,
+                   uint32_t workers, ScratchFactory scratch = nullptr);
+  static int Train(PqFastQuantizer &pq, core::IndexHolder::Pointer holder,
+                   uint32_t workers, ScratchFactory scratch = nullptr);
+
+  // Configure and train off to the side. Callers may already be using the
+  // supplied quantizer, including a model restored under a different budget.
+  static int TrainForBuild(Quantizer &target, const core::IndexMeta &meta,
+                           const ailego::Params &params,
+                           core::IndexHolder::Pointer input, uint32_t workers,
+                           ailego::AllocationBudget budget,
+                           ScratchFactory scratch) {
+    auto train = [&](auto &pq) -> int {
+      using Pq = std::decay_t<decltype(pq)>;
+      Pq candidate;
+      candidate.set_memory_policy(budget);
+      int ret = candidate.configure(meta, params);
+      if (ret != 0) return ret;
+      if constexpr (!std::is_same_v<Pq, PqFastQuantizer>)
+        workers = candidate.thread_count_;
+      ret = Train(candidate, std::move(input), workers, scratch);
+      if (ret == 0) pq = std::move(candidate);
+      return ret;
+    };
+    if (auto *pq = dynamic_cast<PqInt8Quantizer *>(&target)) return train(*pq);
+    if (auto *pq = dynamic_cast<PqInt4Quantizer *>(&target)) return train(*pq);
+    if (auto *pq = dynamic_cast<PqFastQuantizer *>(&target)) return train(*pq);
+    return kErrUnsupported;
+  }
+
   template <class Pq>
   static int Allocate(const Pq &pq, PqModel &model) {
     model.centroids.resize(static_cast<size_t>(pq.original_dim_) *
@@ -66,7 +102,7 @@ struct PqTraining {
     if (!pq.initialized_ || !data) return kErrUnsupported;
     return Status([&]() -> int {
       Pq candidate;
-      candidate.set_memory_policy(pq.budget_, pq.scratch_);
+      candidate.set_memory_policy(pq.budget_);
       candidate.model_ = PqModel(pq.budget_);
       candidate.model_.opq = pq.model_.opq;
       candidate.meta_ = pq.meta_;
@@ -84,8 +120,9 @@ struct PqTraining {
   }
 
   template <class Pq, class Finish>
-  static int Train(Pq &pq, core::IndexHolder::Pointer holder, uint32_t workers,
-                   const char *name, Finish finish) {
+  static int TrainImpl(Pq &pq, core::IndexHolder::Pointer holder,
+                       uint32_t workers, ScratchFactory scratch,
+                       const char *name, Finish finish) {
     if (!pq.initialized_ || !holder) return kErrUnsupported;
     return Status([&]() -> int {
       auto &live = pq.model_;
@@ -107,7 +144,8 @@ struct PqTraining {
         }
       });
       if (borrowed) live.centroids.swap(candidate.centroids);
-      int ret = TrainSamples(pq, candidate, std::move(holder), workers, name);
+      int ret = TrainSamples(pq, candidate, std::move(holder), workers, scratch,
+                             name);
       if (ret != 0) return ret;
       // Finish all allocations, including derived tables, before publication.
       finish(candidate);
@@ -196,7 +234,7 @@ struct PqTraining {
   template <class Pq>
   static int TrainSamples(Pq &pq, PqModel &model,
                           core::IndexHolder::Pointer holder, uint32_t workers,
-                          const char *name) {
+                          ScratchFactory scratch, const char *name) {
     const size_t count = holder->count();
     const size_t num = std::min(count, Pq::kMaxTrainVectors);
     const size_t stride =
@@ -220,12 +258,12 @@ struct PqTraining {
                                       : core::IndexMeta::DataType::DT_FP32))
         return kErrUnsupported;
 
-      if (budgeted && pq.scratch_) {
+      if (budgeted && scratch) {
         const size_t regions = model.opq.enabled() ? 4 : 3;
         if (num * stride > std::numeric_limits<size_t>::max() / regions)
           return core::IndexError_Overflow;
         std::shared_ptr<ailego::LloydClusterMatrixStorage> file;
-        int ret = pq.scratch_(regions * num * stride, &file);
+        int ret = scratch(regions * num * stride, &file);
         if (ret != 0) return ret;
         // Small matrices stay resident under the same budget.
         if (file) {

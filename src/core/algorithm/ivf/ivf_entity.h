@@ -49,6 +49,13 @@ class IVFEntity {
   //! Prepare the posting distance once per query, after centroid selection.
   int bind_query(const void *query, const IndexQueryMeta &qmeta);
 
+  //! Drop the query LUT or packed encoding before the context goes idle.
+  void reset_query() {
+    query_distance_ = {};
+    packed_query_ = {};
+    query_encoding_ = {};
+  }
+
   const turbo::DistanceImpl &query_distance() const {
     return query_distance_;
   }

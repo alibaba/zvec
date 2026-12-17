@@ -25,10 +25,6 @@
 #include "distance.h"
 
 namespace zvec {
-namespace ailego {
-class LloydClusterMatrixStorage;
-}  // namespace ailego
-
 namespace turbo {
 
 using namespace zvec::core;
@@ -98,13 +94,8 @@ class Quantizer {
 
   // Runtime policy supplied by the owning index before init(). Never persist
   // the storage backend in a codebook or infer it from a process-wide limit.
-  using ScratchFactory = int (*)(
-      size_t bytes, std::shared_ptr<ailego::LloydClusterMatrixStorage> *out);
-
-  void set_memory_policy(ailego::AllocationBudget budget,
-                         ScratchFactory scratch = nullptr) {
+  void set_memory_policy(ailego::AllocationBudget budget) {
     budget_ = budget;
-    scratch_ = scratch;
   }
 
   ailego::AllocationBudget memory_policy() const {
@@ -326,7 +317,6 @@ class Quantizer {
   }
 
   ailego::AllocationBudget budget_{ailego::AllocationBudget::kHeap};
-  ScratchFactory scratch_{nullptr};
   QuantizeType type_;
   uint32_t extra_meta_size_{0};
 };

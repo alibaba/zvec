@@ -179,6 +179,17 @@ class IVFSearcherContext : public IndexSearcher::Context {
     return fetch_vector_;
   }
 
+  void reset() override {
+    const auto &quantizer = entity_->quantizer();
+    if (!quantizer ||
+        quantizer->memory_policy() != ailego::AllocationBudget::kWorkspace)
+      return;
+    entity_->reset_query();
+    reset_filter();
+    reset_group_by();
+    for (auto &result : results_) result.clear();
+  }
+
   //! Reset all the query results
   void reset_results(size_t qnum) {
     results_.resize(qnum);
