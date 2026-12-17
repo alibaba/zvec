@@ -419,6 +419,12 @@ class SegmentImpl : public Segment,
 
   Result<BlockID> try_allocate_block_id();
   Result<BlockID> try_allocate_block_ids(size_t count);
+  size_t count_writing_vector_block_ids() const;
+  size_t needed_writing_lifecycle_block_ids() const;
+  bool has_block_id_headroom(size_t count) const;
+  Status ensure_writing_block_id_headroom() const;
+  Status scan_max_block_id_from_meta_and_disk(BlockID *out_max) const;
+  Status reclaim_unpublished_vector_artifacts_for_recovery();
 
   bool validate(const std::vector<std::string> &columns) const;
 
@@ -553,6 +559,9 @@ class SegmentImpl : public Segment,
 
   std::atomic<uint64_t> doc_id_allocator_{0};
   std::atomic<uint64_t> block_id_allocator_{0};
+  // Reserved alongside writing vector block IDs so the flush/close that ends
+  // this writing batch cannot fail due to block ID exhaustion.
+  std::optional<BlockID> reserved_next_writing_block_id_;
 
   // WAL
   WalFilePtr wal_file_{nullptr};
@@ -669,40 +678,13 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
         "No writing block found when in writing mode.");
   }
 
-  BlockID max_block_id{0};
   if (writing_block.has_value()) {
-    // init doc_id_allocator and block_id_allocator
     doc_id_allocator_ = writing_block.value().min_doc_id();
-    max_block_id = writing_block.value().id();
-    for (auto &block : segment_meta_->persisted_blocks()) {
-      max_block_id = std::max(max_block_id, block.id());
-    }
-  } else {
-    auto &persist_blocks = segment_meta_->persisted_blocks();
-    for (const auto &block : persist_blocks) {
-      max_block_id = std::max(max_block_id, block.id());
-    }
   }
 
-  // Advance block_id_allocator_ past any legal Zvec block artifacts left on disk
-  // by an interrupted prepare before manifest commit. Scan unconditionally
-  // because persisted segments are opened with read_only_=true even when the
-  // owning Collection is writable and will later execute DDL on them.
-  {
-    const std::string seg_dir = FileHelper::MakeSegmentPath(path_, id());
-    if (FileHelper::DirectoryExists(seg_dir)) {
-      std::error_code ec;
-      std::filesystem::directory_iterator it(
-          ailego::FileHelper::PathFromUtf8(seg_dir), ec);
-      auto scan_status = segment_detail::ScanMaxZvecBlockIdFromIterator(
-          it, std::filesystem::directory_iterator{}, ec, &max_block_id);
-      if (!scan_status.ok()) {
-        LOG_ERROR("Segment %u directory scan failed (%s): %s", id(),
-                  seg_dir.c_str(), scan_status.message().c_str());
-        return scan_status;
-      }
-    }
-  }
+  BlockID max_block_id{0};
+  s = scan_max_block_id_from_meta_and_disk(&max_block_id);
+  CHECK_RETURN_STATUS(s);
   block_id_allocator_.store(static_cast<uint64_t>(max_block_id) + 1ULL);
 
   if (writing_block.has_value()) {
@@ -1156,6 +1138,11 @@ Status SegmentImpl::insert(Doc &doc) {
                                  "' already exists");
   }
 
+  // Verify writing lifecycle block ID headroom before appending to WAL so
+  // block ID exhaustion cannot leave an unreplayable WAL record on disk.
+  s = ensure_writing_block_id_headroom();
+  CHECK_RETURN_STATUS(s);
+
   doc.set_operator(Operator::INSERT);
 
   // append WAL
@@ -1175,11 +1162,14 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
     }
   }
 
+  auto s = ensure_writing_block_id_headroom();
+  CHECK_RETURN_STATUS(s);
+
   doc.set_doc_id(previous_id);
   doc.set_operator(Operator::UPDATE);
 
   // append WAL
-  auto s = append_wal(doc);
+  s = append_wal(doc);
   CHECK_RETURN_STATUS(s);
 
   return internal_update(doc);
@@ -1190,6 +1180,9 @@ Status SegmentImpl::upsert(Doc &doc) {
 
   uint64_t previous_id;
   auto s = id_map_->get(doc.pk_ref(), &previous_id);
+  CHECK_RETURN_STATUS(s);
+
+  s = ensure_writing_block_id_headroom();
   CHECK_RETURN_STATUS(s);
 
   // The ID map may already contain the new ID when this WAL is replayed.
@@ -3014,6 +3007,7 @@ void SegmentImpl::remove_writing_forward_block() {
   // between the two steps below.
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   segment_meta_->remove_writing_forward_block();
+  reserved_next_writing_block_id_.reset();
   publish_persisted_read_state();
 }
 
@@ -3109,18 +3103,22 @@ Status SegmentImpl::flush_unsafe() {
     CHECK_RETURN_STATUS(s);
   }
 
-  // Pre-allocate the next writing block ID before flushing the delete store or
-  // mutating segment_meta_ so block ID exhaustion cannot leave partial state.
+  // Consume the pre-reserved next writing block ID (or allocate one if none
+  // was reserved) before flushing the delete store or mutating segment_meta_
+  // so block ID exhaustion cannot leave partial state.
   // Failed writes can consume IDs too. Start replay at the same ID the
   // writer will use for the first row after this checkpoint.
   const auto next_doc_id = doc_id_allocator_.load();
   std::optional<BlockID> next_writing_block_id;
   if (next_doc_id != block.min_doc_id_) {
-    auto block_id_res = try_allocate_block_id();
-    if (!block_id_res.has_value()) {
-      return block_id_res.error();
+    if (!reserved_next_writing_block_id_.has_value()) {
+      auto block_id_res = try_allocate_block_id();
+      if (!block_id_res.has_value()) {
+        return block_id_res.error();
+      }
+      reserved_next_writing_block_id_ = block_id_res.value();
     }
-    next_writing_block_id = block_id_res.value();
+    next_writing_block_id = reserved_next_writing_block_id_;
   }
 
   uint32_t delete_snapshot_path_suffix = UINT32_MAX;
@@ -3148,6 +3146,7 @@ Status SegmentImpl::flush_unsafe() {
     segment_meta_->set_writing_forward_block(
         {*next_writing_block_id, BlockType::SCALAR, next_doc_id, 0, 0,
          block.columns_});
+    reserved_next_writing_block_id_.reset();
   }
 
   // update version and flush
@@ -6095,31 +6094,32 @@ Status SegmentImpl::init_memory_components() {
       memory_store_.reset();
       memory_vector_indexers_.clear();
       quant_memory_vector_indexers_.clear();
+      memory_vector_block_ids_.clear();
+      quant_memory_vector_block_ids_.clear();
     }
   });
-  // Pre-allocate all vector/quantizer block IDs atomically before opening
-  // memory_store_ or creating any on-disk index files so exhaustion leaves
-  // zero partial files or mutated block-ID maps.
-  size_t needed_vector_ids = 0;
-  for (const auto &field : collection_schema_->vector_fields()) {
-    auto index_params =
-        std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
-    ++needed_vector_ids;
-    if (index_params->quantize_type() != QuantizeType::UNDEFINED &&
-        index_params->quantize_type() != QuantizeType::UNIFORM_UINT7 &&
-        index_params->quantize_type() != QuantizeType::UNIFORM_UINT8 &&
-        index_params->quantize_type() != QuantizeType::UNIFORM_UINT4 &&
-        index_params->quantize_type() != QuantizeType::PQ) {
-      ++needed_vector_ids;
-    }
+  if (!segment_meta_->has_writing_forward_block()) {
+    return Status::NotSupported("Segment has no writing forward block");
   }
-  BlockID next_vector_block_id = 0;
-  if (needed_vector_ids > 0) {
-    auto base_id_res = try_allocate_block_ids(needed_vector_ids);
+  // Pre-allocate all vector/quantizer block IDs and the next writing forward
+  // block ID atomically before opening memory_store_ or creating any on-disk
+  // index files so exhaustion leaves zero partial files and a subsequent
+  // flush/close cannot fail for lack of a writing block ID.
+  const size_t needed_vector_ids = count_writing_vector_block_ids();
+  const size_t needed_next_writing =
+      reserved_next_writing_block_id_.has_value() ? 0 : 1;
+  const size_t total_needed = needed_vector_ids + needed_next_writing;
+  uint64_t next_vector_block_id = 0;
+  if (total_needed > 0) {
+    auto base_id_res = try_allocate_block_ids(total_needed);
     if (!base_id_res.has_value()) {
       return base_id_res.error();
     }
     next_vector_block_id = base_id_res.value();
+    if (needed_next_writing > 0) {
+      reserved_next_writing_block_id_ =
+          static_cast<BlockID>(next_vector_block_id + needed_vector_ids);
+    }
   }
 
   // init memory block id
@@ -6155,7 +6155,7 @@ Status SegmentImpl::init_memory_components() {
           index_params->use_flat_contiguous_memory(),
           segment_detail::FlatStorageDataTypeForField(
               field->data_type(), index_params->flat_data_type())));
-      const BlockID block_id = next_vector_block_id++;
+      const BlockID block_id = static_cast<BlockID>(next_vector_block_id++);
       auto vector_indexer =
           create_vector_indexer(field->name(), normal_field, block_id);
       if (!vector_indexer) {
@@ -6171,7 +6171,7 @@ Status SegmentImpl::init_memory_components() {
           index_params->use_flat_contiguous_memory(),
           segment_detail::FlatStorageDataTypeForField(
               field->data_type(), index_params->flat_data_type())));
-      const BlockID block_id = next_vector_block_id++;
+      const BlockID block_id = static_cast<BlockID>(next_vector_block_id++);
       auto vector_indexer =
           create_vector_indexer(field->name(), normal_field, block_id);
       if (!vector_indexer) {
@@ -6190,7 +6190,8 @@ Status SegmentImpl::init_memory_components() {
       }
 
       // second create quantize vector indexer
-      const BlockID quant_block_id = next_vector_block_id++;
+      const BlockID quant_block_id =
+          static_cast<BlockID>(next_vector_block_id++);
       FieldSchema normal_quant_field(*field);
       normal_quant_field.set_index_params(MakeDefaultQuantVectorIndexParams(
           index_params->metric_type(), index_params->quantize_type(),
@@ -6264,10 +6265,23 @@ Status SegmentImpl::recover() {
   // With two passes we can detect corruption before updating the collection.
   // The first pass must be read-only because earlier updates could persist even
   // if a later record is corrupt and opening the collection fails.
+  bool wal_has_write = false;
   for (bool replay : {false, true}) {
-    if (replay && wal->prepare_for_read() != 0) {
-      return Status::InternalError("Cannot rewind WAL file '", wal_file_path,
-                                   "' to replay segment ", id());
+    if (replay) {
+      if (wal_has_write && !memory_store_ &&
+          !has_block_id_headroom(needed_writing_lifecycle_block_ids())) {
+        // A crash between writing-vector creation and flush can leave
+        // unpublished .proxima files near UINT32_MAX that pushed
+        // block_id_allocator_ past the headroom needed to replay this WAL.
+        auto reclaim_s = reclaim_unpublished_vector_artifacts_for_recovery();
+        if (!reclaim_s.ok()) {
+          return recovery_error(0, reclaim_s);
+        }
+      }
+      if (wal->prepare_for_read() != 0) {
+        return Status::InternalError("Cannot rewind WAL file '", wal_file_path,
+                                     "' to replay segment ", id());
+      }
     }
     uint64_t next_doc_id = first_replay_id;
     record_number = 0;
@@ -6278,6 +6292,9 @@ Status SegmentImpl::recover() {
       if (!doc) break;
       ++record_number;
       if (!replay) {
+        if (doc->get_operator() != Operator::DELETE) {
+          wal_has_write = true;
+        }
         if (fts_indexer_) {
           auto s = fts_indexer_->prepare_write(*doc);
           if (!s.ok()) return recovery_error(record_number, s);
@@ -6532,6 +6549,150 @@ Result<BlockID> SegmentImpl::try_allocate_block_ids(size_t count) {
 
 Result<BlockID> SegmentImpl::try_allocate_block_id() {
   return try_allocate_block_ids(1);
+}
+
+size_t SegmentImpl::count_writing_vector_block_ids() const {
+  size_t needed_vector_ids = 0;
+  for (const auto &field : collection_schema_->vector_fields()) {
+    auto index_params =
+        std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
+    ++needed_vector_ids;
+    if (index_params->quantize_type() != QuantizeType::UNDEFINED &&
+        index_params->quantize_type() != QuantizeType::UNIFORM_UINT7 &&
+        index_params->quantize_type() != QuantizeType::UNIFORM_UINT8 &&
+        index_params->quantize_type() != QuantizeType::UNIFORM_UINT4 &&
+        index_params->quantize_type() != QuantizeType::PQ) {
+      ++needed_vector_ids;
+    }
+  }
+  return needed_vector_ids;
+}
+
+size_t SegmentImpl::needed_writing_lifecycle_block_ids() const {
+  size_t needed = reserved_next_writing_block_id_.has_value() ? 0 : 1;
+  if (!memory_store_) {
+    needed += count_writing_vector_block_ids();
+  }
+  return needed;
+}
+
+bool SegmentImpl::has_block_id_headroom(size_t count) const {
+  if (count == 0) {
+    return true;
+  }
+  const uint64_t max_id = std::numeric_limits<BlockID>::max();
+  const uint64_t next = block_id_allocator_.load(std::memory_order_relaxed);
+  return next <= max_id && static_cast<uint64_t>(count - 1) <= max_id - next;
+}
+
+Status SegmentImpl::ensure_writing_block_id_headroom() const {
+  if (!segment_meta_->has_writing_forward_block()) {
+    return Status::NotSupported("Segment has no writing forward block");
+  }
+  const size_t needed = needed_writing_lifecycle_block_ids();
+  if (!has_block_id_headroom(needed)) {
+    LOG_ERROR("Segment %u block ID space exhausted (need %zu, next=%llu)", id(),
+              needed,
+              static_cast<unsigned long long>(
+                  block_id_allocator_.load(std::memory_order_relaxed)));
+    return Status::InternalError("Segment block ID exhausted");
+  }
+  return Status::OK();
+}
+
+Status SegmentImpl::scan_max_block_id_from_meta_and_disk(
+    BlockID *out_max) const {
+  BlockID max_block_id{0};
+  const auto writing_block = segment_meta_->writing_forward_block();
+  if (writing_block.has_value()) {
+    max_block_id = writing_block.value().id();
+  }
+  for (const auto &block : segment_meta_->persisted_blocks()) {
+    max_block_id = std::max(max_block_id, block.id());
+  }
+
+  // Advance block_id_allocator_ past any legal Zvec block artifacts left on disk
+  // by an interrupted prepare before manifest commit. Scan unconditionally
+  // because persisted segments are opened with read_only_=true even when the
+  // owning Collection is writable and will later execute DDL on them.
+  const std::string seg_dir = FileHelper::MakeSegmentPath(path_, id());
+  if (FileHelper::DirectoryExists(seg_dir)) {
+    std::error_code ec;
+    std::filesystem::directory_iterator it(
+        ailego::FileHelper::PathFromUtf8(seg_dir), ec);
+    auto scan_status = segment_detail::ScanMaxZvecBlockIdFromIterator(
+        it, std::filesystem::directory_iterator{}, ec, &max_block_id);
+    if (!scan_status.ok()) {
+      LOG_ERROR("Segment %u directory scan failed (%s): %s", id(),
+                seg_dir.c_str(), scan_status.message().c_str());
+      return scan_status;
+    }
+  }
+  *out_max = max_block_id;
+  return Status::OK();
+}
+
+Status SegmentImpl::reclaim_unpublished_vector_artifacts_for_recovery() {
+  std::unordered_set<BlockID> committed_vector_ids;
+  for (const auto &block : segment_meta_->persisted_blocks()) {
+    if (block.type() == BlockType::VECTOR_INDEX ||
+        block.type() == BlockType::VECTOR_INDEX_QUANTIZE) {
+      committed_vector_ids.insert(block.id());
+    }
+  }
+
+  const std::string seg_dir = FileHelper::MakeSegmentPath(path_, id());
+  if (FileHelper::DirectoryExists(seg_dir)) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> stale_files;
+    std::filesystem::directory_iterator it(
+        ailego::FileHelper::PathFromUtf8(seg_dir), ec);
+    if (ec) {
+      return Status::InternalError("Failed to enumerate segment directory: ",
+                                   ec.message());
+    }
+    const std::filesystem::directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+      const std::string filename =
+          ailego::FileHelper::PathToUtf8(it->path().filename());
+      if (filename.size() <= 8 ||
+          filename.compare(filename.size() - 8, 8, ".proxima") != 0) {
+        continue;
+      }
+      BlockID disk_id = 0;
+      if (!segment_detail::ParseZvecBlockId(filename, &disk_id)) {
+        continue;
+      }
+      if (committed_vector_ids.count(disk_id) > 0) {
+        continue;
+      }
+      std::error_code type_ec;
+      if (it->is_regular_file(type_ec) && !type_ec) {
+        stale_files.push_back(it->path());
+      }
+    }
+    if (ec) {
+      return Status::InternalError("Failed to iterate segment directory: ",
+                                   ec.message());
+    }
+    for (const auto &stale_path : stale_files) {
+      std::error_code remove_ec;
+      std::filesystem::remove(stale_path, remove_ec);
+      if (remove_ec) {
+        LOG_WARN(
+            "Failed to remove unpublished vector artifact '%s' during WAL "
+            "recovery: %s",
+            ailego::FileHelper::PathToUtf8(stale_path).c_str(),
+            remove_ec.message().c_str());
+      }
+    }
+  }
+
+  BlockID max_block_id{0};
+  auto s = scan_max_block_id_from_meta_and_disk(&max_block_id);
+  CHECK_RETURN_STATUS(s);
+  block_id_allocator_.store(static_cast<uint64_t>(max_block_id) + 1ULL);
+  return Status::OK();
 }
 
 Status SegmentImpl::get_global_doc_ids(std::vector<int64_t> &doc_ids) const {

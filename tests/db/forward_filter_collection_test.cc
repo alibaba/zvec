@@ -3813,6 +3813,441 @@ TEST_P(ParquetReadBudgetTest,
   ASSERT_NO_FATAL_FAILURE(verify_all(/*expect_extra=*/true));
 }
 
+TEST_P(ParquetReadBudgetTest, WritingSegmentBlockIdExhaustionPreservesWalRecovery) {
+  // Reproduces R9-F7 across all writing-segment block ID exhaustion boundaries:
+  // 1. UINT32_MAX on disk (0 IDs left) with vector schema: insert/update/upsert
+  //    fail cleanly BEFORE appending WAL, leaving flush/close/reopen intact.
+  // 2. UINT32_MAX - 1 on disk (1 ID left) with Flat vector schema (needs 2:
+  //    1 vector + 1 next writing block): insert/update/upsert fail cleanly
+  //    BEFORE WAL so flush/close/reopen never breaks.
+  // 3. UINT32_MAX - 2 on disk (2 IDs left) with quantized HNSW+FP16 schema
+  //    (needs 3: 1 raw vector + 1 quant vector + 1 next writing block):
+  //    insert/update/upsert fail cleanly BEFORE WAL.
+  // 4. Scalar-only schema at UINT32_MAX - 1 (1 ID left == 1 needed): insert +
+  //    flush + close succeed, then next insert at UINT32_MAX fails cleanly
+  //    before WAL while reopens stay healthy.
+  // 5. Real crash-before-flush (std::_Exit(0) without flush/close) at the exact
+  //    last valid writing batch (UINT32_MAX - 2 for Flat, UINT32_MAX - 3 for
+  //    HNSW+FP16): read-only open requires WAL recovery (FAILED_PRECONDITION),
+  //    writable open reclaims unpublished .proxima crash residue, replays WAL,
+  //    and flushes cleanly using the reserved next writing block ID.
+  enum class SchemaKind { kScalarOnly, kFlatVector, kQuantizedHnsw };
+
+  auto make_schema = [](SchemaKind kind, const std::string &name) {
+    CollectionSchema schema(name);
+    schema.set_max_doc_count_per_segment(4096);
+    schema.add_field(
+        std::make_shared<FieldSchema>("value", DataType::INT32, false));
+    if (kind == SchemaKind::kFlatVector) {
+      schema.add_field(std::make_shared<FieldSchema>(
+          "vec", DataType::VECTOR_FP32, 4, false,
+          std::make_shared<FlatIndexParams>(MetricType::L2)));
+    } else if (kind == SchemaKind::kQuantizedHnsw) {
+      schema.add_field(std::make_shared<FieldSchema>(
+          "vec", DataType::VECTOR_FP32, 4, false,
+          std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100,
+                                            QuantizeType::FP16)));
+    }
+    return schema;
+  };
+
+  auto make_doc = [](SchemaKind kind, const std::string &pk, int32_t value) {
+    Doc doc;
+    doc.set_pk(pk);
+    doc.set<int32_t>("value", value);
+    if (kind != SchemaKind::kScalarOnly) {
+      doc.set<std::vector<float>>(
+          "vec", {static_cast<float>(value), 1.0f, 2.0f, 3.0f});
+    }
+    return doc;
+  };
+
+  auto verify_docs = [](const Collection::Ptr &col, SchemaKind kind,
+                        const std::vector<std::pair<std::string, int32_t>> &exp) {
+    std::vector<std::string> pks;
+    pks.reserve(exp.size());
+    for (const auto &[pk, _] : exp) pks.push_back(pk);
+    auto fetched = col->fetch(pks);
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    ASSERT_EQ(fetched->size(), exp.size());
+    for (const auto &[pk, val] : exp) {
+      auto it = fetched->find(pk);
+      ASSERT_NE(it, fetched->end());
+      ASSERT_NE(it->second, nullptr);
+      EXPECT_EQ(it->second->get<int32_t>("value"), val);
+      if (kind != SchemaKind::kScalarOnly) {
+        auto vec = it->second->get<std::vector<float>>("vec");
+        ASSERT_TRUE(vec.has_value());
+        ASSERT_EQ(vec->size(), 4u);
+        EXPECT_FLOAT_EQ((*vec)[0], static_cast<float>(val));
+      }
+    }
+  };
+
+  auto verify_reopens = [&](const std::string &dir, SchemaKind kind,
+                            const std::vector<std::pair<std::string, int32_t>> &exp) {
+    for (int i = 0; i < 2; ++i) {
+      auto rw = Collection::Open(dir, CollectionOptions{false, false});
+      ASSERT_TRUE(rw.has_value()) << "rw reopen " << i << ": "
+                                  << rw.error().message();
+      ASSERT_NO_FATAL_FAILURE(verify_docs(rw.value(), kind, exp));
+      ASSERT_TRUE(rw.value()->close().ok());
+    }
+    auto ro = Collection::Open(dir, CollectionOptions{true, false});
+    ASSERT_TRUE(ro.has_value()) << "ro reopen: " << ro.error().message();
+    ASSERT_NO_FATAL_FAILURE(verify_docs(ro.value(), kind, exp));
+    ASSERT_TRUE(ro.value()->close().ok());
+  };
+
+  auto expect_write_exhausted_preserves_recovery =
+      [&](const std::string &sub_name, SchemaKind kind, uint32_t marker_id) {
+        SCOPED_TRACE(sub_name + " marker=" + std::to_string(marker_id));
+        const std::string dir = path_ + "_" + sub_name;
+        FileHelper::RemoveDirectory(dir);
+        AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+        {
+          auto created = Collection::CreateAndOpen(
+              dir, make_schema(kind, sub_name), CollectionOptions{false, false});
+          ASSERT_TRUE(created.has_value()) << created.error().message();
+          std::vector<Doc> seed{make_doc(kind, "pk_0", 10)};
+          auto ins = created.value()->insert(seed);
+          ASSERT_TRUE(ins.has_value()) << ins.error().message();
+          ASSERT_EQ(ins->size(), 1u);
+          ASSERT_TRUE((*ins)[0].ok()) << (*ins)[0].message();
+          ASSERT_TRUE(created.value()->flush().ok());
+          ASSERT_TRUE(created.value()->close().ok());
+        }
+
+        const std::string marker =
+            dir + "/0/scalar.index." + std::to_string(marker_id) + ".rocksdb";
+        ASSERT_TRUE(FileHelper::CreateDirectory(marker));
+
+        {
+          auto opened = Collection::Open(dir, CollectionOptions{false, false});
+          ASSERT_TRUE(opened.has_value()) << opened.error().message();
+          auto col = opened.value();
+          ASSERT_NO_FATAL_FAILURE(verify_docs(col, kind, {{"pk_0", 10}}));
+
+          std::vector<Doc> ins_docs{make_doc(kind, "pk_ins", 20)};
+          auto ins = col->insert(ins_docs);
+          ASSERT_TRUE(ins.has_value()) << ins.error().message();
+          ASSERT_EQ(ins->size(), 1u);
+          EXPECT_EQ((*ins)[0].code(), StatusCode::INTERNAL_ERROR)
+              << (*ins)[0].message();
+
+          std::vector<Doc> upd_docs{make_doc(kind, "pk_0", 99)};
+          auto upd = col->update(upd_docs);
+          ASSERT_TRUE(upd.has_value()) << upd.error().message();
+          ASSERT_EQ(upd->size(), 1u);
+          EXPECT_EQ((*upd)[0].code(), StatusCode::INTERNAL_ERROR)
+              << (*upd)[0].message();
+
+          std::vector<Doc> ups_new{make_doc(kind, "pk_ups", 30)};
+          auto ups = col->upsert(ups_new);
+          ASSERT_TRUE(ups.has_value()) << ups.error().message();
+          ASSERT_EQ(ups->size(), 1u);
+          EXPECT_EQ((*ups)[0].code(), StatusCode::INTERNAL_ERROR)
+              << (*ups)[0].message();
+
+          std::vector<Doc> ups_existing{make_doc(kind, "pk_0", 88)};
+          auto ups2 = col->upsert(ups_existing);
+          ASSERT_TRUE(ups2.has_value()) << ups2.error().message();
+          ASSERT_EQ(ups2->size(), 1u);
+          EXPECT_EQ((*ups2)[0].code(), StatusCode::INTERNAL_ERROR)
+              << (*ups2)[0].message();
+
+          ASSERT_TRUE(col->flush().ok());
+          ASSERT_TRUE(col->close().ok());
+        }
+
+        ASSERT_NO_FATAL_FAILURE(verify_reopens(dir, kind, {{"pk_0", 10}}));
+      };
+
+  // Cases 1, 2, 3: insufficient headroom for writing lifecycle -> rejected
+  // before WAL append, keeping flush/close/reopen completely healthy.
+  ASSERT_NO_FATAL_FAILURE(expect_write_exhausted_preserves_recovery(
+      "flat_at_max", SchemaKind::kFlatVector,
+      std::numeric_limits<uint32_t>::max()));
+  ASSERT_NO_FATAL_FAILURE(expect_write_exhausted_preserves_recovery(
+      "flat_at_max_minus_1", SchemaKind::kFlatVector,
+      std::numeric_limits<uint32_t>::max() - 1));
+  ASSERT_NO_FATAL_FAILURE(expect_write_exhausted_preserves_recovery(
+      "quant_at_max_minus_2", SchemaKind::kQuantizedHnsw,
+      std::numeric_limits<uint32_t>::max() - 2));
+
+  // Case 4: Scalar-only schema at UINT32_MAX - 1 (exact 1 ID left == 1 needed).
+  {
+    const std::string dir = path_ + "_scalar_exact";
+    FileHelper::RemoveDirectory(dir);
+    AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+    {
+      auto created = Collection::CreateAndOpen(
+          dir, make_schema(SchemaKind::kScalarOnly, "scalar_exact"),
+          CollectionOptions{false, false});
+      ASSERT_TRUE(created.has_value()) << created.error().message();
+      std::vector<Doc> seed{make_doc(SchemaKind::kScalarOnly, "pk_0", 10)};
+      auto ins = created.value()->insert(seed);
+      ASSERT_TRUE(ins.has_value()) << ins.error().message();
+      ASSERT_TRUE((*ins)[0].ok());
+      ASSERT_TRUE(created.value()->flush().ok());
+      ASSERT_TRUE(created.value()->close().ok());
+    }
+    const std::string marker =
+        dir + "/0/scalar.index." +
+        std::to_string(std::numeric_limits<uint32_t>::max() - 1) + ".rocksdb";
+    ASSERT_TRUE(FileHelper::CreateDirectory(marker));
+    {
+      auto opened = Collection::Open(dir, CollectionOptions{false, false});
+      ASSERT_TRUE(opened.has_value()) << opened.error().message();
+      auto col = opened.value();
+      std::vector<Doc> batch1{make_doc(SchemaKind::kScalarOnly, "pk_1", 20)};
+      auto ins1 = col->insert(batch1);
+      ASSERT_TRUE(ins1.has_value()) << ins1.error().message();
+      ASSERT_TRUE((*ins1)[0].ok()) << (*ins1)[0].message();
+      ASSERT_TRUE(col->flush().ok());
+      // Now writing block ID is UINT32_MAX; next write must fail cleanly
+      // before WAL.
+      std::vector<Doc> batch2{make_doc(SchemaKind::kScalarOnly, "pk_2", 30)};
+      auto ins2 = col->insert(batch2);
+      ASSERT_TRUE(ins2.has_value()) << ins2.error().message();
+      EXPECT_EQ((*ins2)[0].code(), StatusCode::INTERNAL_ERROR)
+          << (*ins2)[0].message();
+      ASSERT_TRUE(col->flush().ok());
+      ASSERT_TRUE(col->close().ok());
+    }
+    ASSERT_NO_FATAL_FAILURE(verify_reopens(
+        dir, SchemaKind::kScalarOnly, {{"pk_0", 10}, {"pk_1", 20}}));
+  }
+
+  // Case 5a: Real crash-before-flush (Flat vector, UINT32_MAX - 2).
+  // Kept in its own scope right before a dedicated quantized death test below
+  // because GTest threadsafe death tests re-execute from the start of the test.
+  const auto run_crash_recovery_at_boundary =
+      [&](const std::string &sub_name, SchemaKind kind, uint32_t marker_id) {
+        SCOPED_TRACE("crash_" + sub_name);
+        const std::string dir = path_ + "_crash_" + sub_name;
+        FileHelper::RemoveDirectory(dir);
+        AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+        ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+        ASSERT_EXIT(
+            {
+              FileHelper::RemoveDirectory(dir);
+              auto created = Collection::CreateAndOpen(
+                  dir, make_schema(kind, sub_name),
+                  CollectionOptions{false, false});
+              if (!created.has_value()) std::_Exit(11);
+              std::vector<Doc> seed{make_doc(kind, "pk_0", 10)};
+              auto ins0 = created.value()->insert(seed);
+              if (!ins0.has_value() || ins0->size() != 1 || !(*ins0)[0].ok()) {
+                std::_Exit(12);
+              }
+              if (!created.value()->flush().ok()) std::_Exit(13);
+              if (!created.value()->close().ok()) std::_Exit(14);
+              const std::string marker = dir + "/0/scalar.index." +
+                                         std::to_string(marker_id) + ".rocksdb";
+              if (!FileHelper::CreateDirectory(marker)) std::_Exit(15);
+              auto reopened =
+                  Collection::Open(dir, CollectionOptions{false, false});
+              if (!reopened.has_value()) std::_Exit(16);
+              std::vector<Doc> pending{make_doc(kind, "pk_1", 20)};
+              auto ins1 = reopened.value()->insert(pending);
+              if (!ins1.has_value() || ins1->size() != 1 || !(*ins1)[0].ok()) {
+                std::_Exit(17);
+              }
+              // Crash intentionally before flush/close so WAL + unpublished
+              // .proxima files near UINT32_MAX remain on disk.
+              std::_Exit(0);
+            },
+            ::testing::ExitedWithCode(0), "");
+
+        // Confirm read-only open requires genuine WAL recovery.
+        auto ro_before = Collection::Open(dir, CollectionOptions{true, false});
+        ASSERT_FALSE(ro_before.has_value());
+        EXPECT_EQ(ro_before.error().code(), StatusCode::FAILED_PRECONDITION)
+            << ro_before.error().message();
+
+        // Confirm unpublished .proxima crash residue at UINT32_MAX - 1 exists
+        // on disk before recovery.
+        bool saw_near_max_proxima = false;
+        const std::string target_suffix =
+            std::to_string(std::numeric_limits<uint32_t>::max() - 1) +
+            ".proxima";
+        for (const auto &entry :
+             std::filesystem::directory_iterator(dir + "/0")) {
+          const std::string fname = entry.path().filename().string();
+          if (fname.size() >= target_suffix.size() &&
+              fname.compare(fname.size() - target_suffix.size(),
+                            target_suffix.size(), target_suffix) == 0) {
+            saw_near_max_proxima = true;
+            break;
+          }
+        }
+        EXPECT_TRUE(saw_near_max_proxima);
+
+        // Writable open must reclaim unpublished .proxima residue, replay WAL,
+        // serve both committed and recovered docs, and flush cleanly using the
+        // reserved UINT32_MAX writing block ID.
+        {
+          auto recovered =
+              Collection::Open(dir, CollectionOptions{false, false});
+          ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+          auto col = recovered.value();
+          ASSERT_NO_FATAL_FAILURE(
+              verify_docs(col, kind, {{"pk_0", 10}, {"pk_1", 20}}));
+          ASSERT_TRUE(col->flush().ok());
+
+          // Writing block ID is now UINT32_MAX; further writes must fail
+          // cleanly before WAL without breaking future reopens.
+          std::vector<Doc> extra{make_doc(kind, "pk_2", 30)};
+          auto ins2 = col->insert(extra);
+          ASSERT_TRUE(ins2.has_value()) << ins2.error().message();
+          EXPECT_EQ((*ins2)[0].code(), StatusCode::INTERNAL_ERROR)
+              << (*ins2)[0].message();
+          ASSERT_TRUE(col->flush().ok());
+          ASSERT_TRUE(col->close().ok());
+        }
+
+        ASSERT_NO_FATAL_FAILURE(
+            verify_reopens(dir, kind, {{"pk_0", 10}, {"pk_1", 20}}));
+      };
+
+  ASSERT_NO_FATAL_FAILURE(run_crash_recovery_at_boundary(
+      "flat", SchemaKind::kFlatVector,
+      std::numeric_limits<uint32_t>::max() - 2));
+}
+
+TEST_P(ParquetReadBudgetTest,
+       WritingSegmentQuantizedCrashRecoveryAtBlockIdBoundary) {
+  // Reproduces R9-F7 crash-before-flush for quantized HNSW+FP16 (needs 3 IDs:
+  // raw vector + quant vector + next writing block) at UINT32_MAX - 3.
+  const std::string dir = path_ + "_crash_quant";
+  FileHelper::RemoveDirectory(dir);
+  AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+
+  auto make_schema = []() {
+    CollectionSchema schema("crash_quant");
+    schema.set_max_doc_count_per_segment(4096);
+    schema.add_field(
+        std::make_shared<FieldSchema>("value", DataType::INT32, false));
+    schema.add_field(std::make_shared<FieldSchema>(
+        "vec", DataType::VECTOR_FP32, 4, false,
+        std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100,
+                                          QuantizeType::FP16)));
+    return schema;
+  };
+  auto make_doc = [](const std::string &pk, int32_t value) {
+    Doc doc;
+    doc.set_pk(pk);
+    doc.set<int32_t>("value", value);
+    doc.set<std::vector<float>>(
+        "vec", {static_cast<float>(value), 1.0f, 2.0f, 3.0f});
+    return doc;
+  };
+
+  constexpr uint32_t kMarkerId = std::numeric_limits<uint32_t>::max() - 3;
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        FileHelper::RemoveDirectory(dir);
+        auto created = Collection::CreateAndOpen(
+            dir, make_schema(), CollectionOptions{false, false});
+        if (!created.has_value()) std::_Exit(11);
+        std::vector<Doc> seed{make_doc("pk_0", 10)};
+        auto ins0 = created.value()->insert(seed);
+        if (!ins0.has_value() || ins0->size() != 1 || !(*ins0)[0].ok()) {
+          std::_Exit(12);
+        }
+        if (!created.value()->flush().ok()) std::_Exit(13);
+        if (!created.value()->close().ok()) std::_Exit(14);
+        const std::string marker = dir + "/0/scalar.index." +
+                                   std::to_string(kMarkerId) + ".rocksdb";
+        if (!FileHelper::CreateDirectory(marker)) std::_Exit(15);
+        auto reopened = Collection::Open(dir, CollectionOptions{false, false});
+        if (!reopened.has_value()) std::_Exit(16);
+        std::vector<Doc> pending{make_doc("pk_1", 20)};
+        auto ins1 = reopened.value()->insert(pending);
+        if (!ins1.has_value() || ins1->size() != 1 || !(*ins1)[0].ok()) {
+          std::_Exit(17);
+        }
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  auto ro_before = Collection::Open(dir, CollectionOptions{true, false});
+  ASSERT_FALSE(ro_before.has_value());
+  EXPECT_EQ(ro_before.error().code(), StatusCode::FAILED_PRECONDITION)
+      << ro_before.error().message();
+
+  bool saw_raw_proxima = false;
+  bool saw_quant_proxima = false;
+  const std::string raw_suffix =
+      ".index." + std::to_string(std::numeric_limits<uint32_t>::max() - 2) +
+      ".proxima";
+  const std::string quant_suffix =
+      ".qindex." + std::to_string(std::numeric_limits<uint32_t>::max() - 1) +
+      ".proxima";
+  for (const auto &entry : std::filesystem::directory_iterator(dir + "/0")) {
+    const std::string fname = entry.path().filename().string();
+    if (fname.size() >= raw_suffix.size() &&
+        fname.compare(fname.size() - raw_suffix.size(), raw_suffix.size(),
+                      raw_suffix) == 0) {
+      saw_raw_proxima = true;
+    }
+    if (fname.size() >= quant_suffix.size() &&
+        fname.compare(fname.size() - quant_suffix.size(), quant_suffix.size(),
+                      quant_suffix) == 0) {
+      saw_quant_proxima = true;
+    }
+  }
+  EXPECT_TRUE(saw_raw_proxima);
+  EXPECT_TRUE(saw_quant_proxima);
+
+  auto verify_both = [](const Collection::Ptr &col) {
+    auto fetched = col->fetch({"pk_0", "pk_1"});
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    ASSERT_EQ(fetched->size(), 2u);
+    for (const auto &[pk, val] :
+         std::vector<std::pair<std::string, int32_t>>{{"pk_0", 10},
+                                                      {"pk_1", 20}}) {
+      auto it = fetched->find(pk);
+      ASSERT_NE(it, fetched->end());
+      ASSERT_NE(it->second, nullptr);
+      EXPECT_EQ(it->second->get<int32_t>("value"), val);
+      auto vec = it->second->get<std::vector<float>>("vec");
+      ASSERT_TRUE(vec.has_value());
+      ASSERT_EQ(vec->size(), 4u);
+      EXPECT_FLOAT_EQ((*vec)[0], static_cast<float>(val));
+    }
+  };
+
+  {
+    auto recovered = Collection::Open(dir, CollectionOptions{false, false});
+    ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+    auto col = recovered.value();
+    ASSERT_NO_FATAL_FAILURE(verify_both(col));
+    ASSERT_TRUE(col->flush().ok());
+
+    std::vector<Doc> extra{make_doc("pk_2", 30)};
+    auto ins2 = col->insert(extra);
+    ASSERT_TRUE(ins2.has_value()) << ins2.error().message();
+    EXPECT_EQ((*ins2)[0].code(), StatusCode::INTERNAL_ERROR)
+        << (*ins2)[0].message();
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  for (int i = 0; i < 2; ++i) {
+    auto rw = Collection::Open(dir, CollectionOptions{false, false});
+    ASSERT_TRUE(rw.has_value()) << rw.error().message();
+    ASSERT_NO_FATAL_FAILURE(verify_both(rw.value()));
+    ASSERT_TRUE(rw.value()->close().ok());
+  }
+  auto ro = Collection::Open(dir, CollectionOptions{true, false});
+  ASSERT_TRUE(ro.has_value()) << ro.error().message();
+  ASSERT_NO_FATAL_FAILURE(verify_both(ro.value()));
+  ASSERT_TRUE(ro.value()->close().ok());
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 
