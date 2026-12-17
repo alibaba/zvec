@@ -11,7 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <atomic>
 #include <ailego/container/reservoir.h>
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_cluster.h>
@@ -19,15 +21,18 @@
 #include <zvec/core/framework/index_factory.h>
 #include "utility/lloyd_status.h"
 #include "cluster_params.h"
+#include "holder_cluster.h"
 #include "linear_seeker.h"
+#include "paged_kmeans_workspace.h"
 #include "vector_mean.h"
+#include "workspace_cluster.h"
 
 namespace zvec {
 namespace core {
 
 /*! Kmeans Cluster
  */
-class KmeansCluster : public IndexCluster {
+class KmeansCluster : public WorkspaceCluster, public HolderCluster {
  public:
   //! Constructor
   KmeansCluster() = default;
@@ -61,8 +66,11 @@ class KmeansCluster : public IndexCluster {
   int mount(IndexFeatures::Pointer feats) override;
 
   //! Cluster
-  int cluster(IndexThreads::Pointer threads,
-              IndexCluster::CentroidList &cents) override;
+  int cluster_with_workspace(IndexThreads::Pointer threads, CentroidList &cents,
+                             ailego::MemoryReservation &memory) override;
+
+  int cluster_holder(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
+                     CentroidList &cents) override;
 
   //! Classify
   int classify(IndexThreads::Pointer threads,
@@ -74,6 +82,17 @@ class KmeansCluster : public IndexCluster {
             std::vector<uint32_t> *out) override;
 
  protected:
+  int check_dimension(size_t dimension) const;
+
+  bool budgeted() const {
+    return !training_path_.empty() ||
+           (budget_workspace_ &&
+            ailego::MemoryLimitPool::get_instance().capacity() != 0);
+  }
+
+  int train_budgeted(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
+                     CentroidList &cents, ailego::MemoryReservation &memory);
+
   //! Test if it is valid
   bool is_valid() const;
 
@@ -153,6 +172,8 @@ class KmeansCluster : public IndexCluster {
   uint32_t max_iterations_{20u};
   uint32_t cluster_count_{0u};
   uint32_t thread_count_{0u};
+  bool budget_workspace_{false};
+  std::string training_path_;
   bool batch_{false};
   bool purge_empty_{false};
 };
@@ -384,6 +405,8 @@ static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
 
 int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
   meta_ = meta;
+  budget_workspace_ = false;
+  training_path_.clear();
   this->update_params(params);
 
   return this->init_seeker();
@@ -404,8 +427,8 @@ int KmeansCluster::reset() {
   features_.reset();
   shard_cluster_scores_.clear();
   shard_cluster_features_.clear();
-  shard_cluster_means_->clear();
-  batch_means_->clear();
+  if (shard_cluster_means_) shard_cluster_means_->clear();
+  if (batch_means_) batch_means_->clear();
   batch_scores_.clear();
   seeker_->reset();
   return 0;
@@ -428,33 +451,38 @@ int KmeansCluster::mount(IndexFeatures::Pointer feats) {
     return IndexError_Mismatch;
   }
 
-  // Check dimension
+  int ret = check_dimension(feats->dimension());
+  if (ret == 0) features_ = std::move(feats);
+  return ret;
+}
+
+int KmeansCluster::check_dimension(size_t dimension) const {
   auto data_type = meta_.data_type();
   switch (data_type) {
     case IndexMeta::DataType::DT_INT4:
-      if (feats->dimension() % 2 != 0) {
+      if (dimension % 2 != 0) {
         LOG_ERROR(
             "Unsupported feature dimension %zu (dimension of int4 "
             "must be an integer multiple of 2).",
-            feats->dimension());
+            dimension);
         return IndexError_Mismatch;
       }
       break;
     case IndexMeta::DataType::DT_BINARY32:
-      if (feats->dimension() % 32 != 0) {
+      if (dimension % 32 != 0) {
         LOG_ERROR(
             "Unsupported feature dimension %zu (dimension of binary32 "
             "must be an integer multiple of 32).",
-            feats->dimension());
+            dimension);
         return IndexError_Mismatch;
       }
       break;
     case IndexMeta::DataType::DT_BINARY64:
-      if (feats->dimension() % 64 != 0) {
+      if (dimension % 64 != 0) {
         LOG_ERROR(
             "Unsupported feature dimension %zu (dimension of binary64 "
             "must be an integer multiple of 64).",
-            feats->dimension());
+            dimension);
         return IndexError_Mismatch;
       }
       break;
@@ -462,12 +490,297 @@ int KmeansCluster::mount(IndexFeatures::Pointer feats) {
       break;
   }
 
-  features_ = std::move(feats);
   return 0;
 }
 
-int KmeansCluster::cluster(IndexThreads::Pointer threads,
-                           IndexCluster::CentroidList &cents) {
+int KmeansCluster::cluster_holder(IndexThreads::Pointer threads,
+                                  IndexHolder::Pointer holder,
+                                  CentroidList &cents) {
+  if (!holder || !holder->count()) return IndexError_InvalidArgument;
+  if (!budgeted() || holder->count() == SIZE_MAX)
+    return IndexError_NotImplemented;
+  if (!holder->is_matched(meta_) || check_dimension(holder->dimension()) != 0)
+    return IndexError_Mismatch;
+  ailego::MemoryReservation memory;
+  return train_budgeted(std::move(threads), std::move(holder), cents, memory);
+}
+
+int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
+                                  IndexHolder::Pointer holder,
+                                  CentroidList &cents,
+                                  ailego::MemoryReservation &memory) try {
+  if (!holder && !is_valid()) return IndexError_NoReady;
+  if (!check_centroids(cents)) return IndexError_InvalidArgument;
+  const size_t count = holder ? holder->count() : features_->count();
+  const size_t width = meta_.element_size();
+  const size_t k =
+      cents.empty() ? std::min<size_t>(cluster_count_, count) : cents.size();
+  if (!k || !width || !seeker_) return IndexError_NoReady;
+  if (!threads)
+    threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
+  size_t workers = std::min(threads->count(), count);
+  if (!workers || k > UINT32_MAX || k > SIZE_MAX / sizeof(double) ||
+      k > SIZE_MAX / workers)
+    return IndexError_Overflow;
+
+  const bool binary = meta_.data_type() == IndexMeta::DT_BINARY32 ||
+                      meta_.data_type() == IndexMeta::DT_BINARY64;
+  const size_t unit = binary ? sizeof(size_t) : sizeof(double);
+  if (meta_.dimension() > SIZE_MAX / unit) return IndexError_Overflow;
+  const size_t sums = meta_.dimension() * unit;
+
+  // Query capabilities before consuming any sequential input.
+  auto *ordinal = dynamic_cast<OrdinalAccessHolder *>(holder.get());
+  OrdinalAccessHolder::Reader::Pointer first;
+  if (ordinal) {
+    int ret = ordinal->create_ordinal_reader(&first);
+    if (ret == IndexError_NotImplemented)
+      ordinal = nullptr;
+    else if (ret)
+      return ret;
+    else if (!first)
+      return IndexError_Runtime;
+  }
+  const size_t staged = holder && !ordinal ? count : 0;
+  if (staged > SIZE_MAX / width || sums > SIZE_MAX - sizeof(size_t))
+    return IndexError_Overflow;
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  if (workers > 1 && training_path_.empty() && pool.capacity()) {
+    // Decide how many accumulator shards to provision before consuming a
+    // one-pass source. Keep at least half the remaining space for centers,
+    // the reduction and reader scratch. A single lane may reclaim pages.
+    const size_t input = staged * width;
+    const size_t room = pool.prefetch_available();
+    const size_t staging =
+        std::min(input, TemporaryBufferStorage::EstimatedOverheadBytes(input));
+    const size_t slots =
+        (room - std::min(room, staging)) / 2 / k / (sums + sizeof(size_t));
+    workers = std::min(workers, std::max<size_t>(slots, 1));
+  }
+  PagedKmeansWorkspace pages;
+  int ret = pages.init(training_path_, staged, width, batch_ ? k : 0,
+                       workers * k, sums);
+  if (ret) return ret;
+  if (ordinal) {
+    ret = pages.bind_ordinal_input(std::move(holder), ordinal, count);
+    if (ret) return ret;
+  } else if (holder) {
+    ret = pages.stage(holder.get());
+    if (ret) return ret;
+    holder.reset();
+  }
+
+  struct Lane {
+    ailego::MemoryReservation memory;
+    OrdinalAccessHolder::Reader::Pointer reader;
+    ailego::BudgetedAlignedBuffer row;
+    PagedKmeansWorkspace::Scratch scratch;
+    std::shared_ptr<VectorMean> mean, total;
+    std::vector<double> scores;
+  };
+  ailego::BudgetedVector<Lane> lanes;
+  lanes.reserve(workers);
+  auto make_lane = [&](bool optional) {
+    Lane lane;
+    if (sums > (SIZE_MAX - k * sizeof(double)) / 2) throw std::bad_alloc();
+    auto allocate = [&] {
+      lane.mean = NewVectorMean(meta_);
+      if (!optional) lane.total = NewVectorMean(meta_);
+      lane.scores.resize(k);
+    };
+    const size_t bytes = (optional ? sums : 2 * sums) + k * sizeof(double);
+    if (optional)
+      lane.memory.add_for_allocation<false>(bytes, allocate);
+    else
+      lane.memory.add_for_allocation(bytes, allocate);
+    lane.scratch.resize(sums + sizeof(size_t));
+    if (pages.feature_count()) {
+      if (optional)
+        lane.row.resize_optional(width, 64);
+      else
+        lane.row.resize(width, 64);
+    }
+    return lane;
+  };
+  lanes.emplace_back(make_lane(false));
+  lanes.front().reader = std::move(first);
+  auto read = [&](Lane &lane, size_t i, const void **row) -> int {
+    if (pages.feature_count())
+      return pages.read_feature(i, lane.reader.get(), &lane.row, row);
+    *row = features_->element(i);
+    return *row ? 0 : IndexError_ReadData;
+  };
+
+  // Retain the caller's original centers (and any child trees) until success.
+  ailego::MemoryReservation pending;
+  CentroidList candidate;
+  ailego::ReserveVectorCapacity(candidate, pending, k);
+  candidate.resize(k);
+  {
+    ailego::Reservoir<size_t, ailego::BudgetedAllocator<size_t>> sampler(
+        cents.empty() ? k : 0);
+    if (cents.empty()) {
+      for (size_t i = 0; i < count; ++i) sampler.fill(i);
+    }
+    for (size_t i = 0; i < k; ++i) {
+      auto &center = candidate[i];
+      ailego::MemoryReservation feature;
+      ailego::ReserveStringCapacity(*center.mutable_buffer(), feature, width);
+      pending.absorb(std::move(feature));
+      const void *row = nullptr;
+      if (cents.empty()) {
+        ret = read(lanes.front(), sampler.pool()[i], &row);
+        if (ret) return ret;
+      } else {
+        row = cents[i].feature();
+        center.set_follows(cents[i].follows());
+        center.set_score(cents[i].score());
+      }
+      center.mutable_buffer()->assign(static_cast<const char *>(row), width);
+      if (batch_) {
+        // Preserve the type-specific conversion of prior means and counts.
+        ailego::MemoryReservation prior;
+        prior.add(sums);
+        prior.add(width);
+        CentroidList prior_center;
+        prior_center.push_back(center);
+        auto seed = NewVectorMeanArray(meta_, prior_center);
+        ret = pages.write(i, seed->at(0), lanes.front().scratch);
+        if (ret) return ret;
+      }
+    }
+  }
+  ailego::BudgetedVector<double> prior_scores;
+  if (batch_) {
+    prior_scores.reserve(k);
+    for (const auto &seed : candidate) prior_scores.push_back(seed.score());
+  }
+  for (size_t i = 1; i < workers; ++i) {
+    // Ordinal readers can allocate their own row lazily. Leave room for
+    // those rows and for concurrent page reads before adding another lane.
+    if (pool.capacity()) {
+      size_t room = pool.prefetch_available();
+      const size_t scores = k * sizeof(double);
+      if (room < scores || (room - scores) / 2 < sums) break;
+      room -= scores + 2 * sums;
+      if (room < width ||
+          (room - width) / (i + 1) <
+              std::max(width, ailego::MemoryLimitPool::page_buffer_size()))
+        break;
+    }
+    try {
+      Lane lane = make_lane(true);
+      ret = pages.create_feature_reader(&lane.reader);
+      if (ret == IndexError_NoMemory) break;
+      if (ret) return ret;
+      lanes.emplace_back(std::move(lane));
+    } catch (const std::bad_alloc &) {
+      break;
+    }
+  }
+
+  auto assign = [&](size_t id) -> int {
+    Lane &lane = lanes[id];
+    const size_t begin = id * (count / lanes.size());
+    const size_t end =
+        id + 1 == lanes.size() ? count : begin + count / lanes.size();
+    std::fill(lane.scores.begin(), lane.scores.end(), 0);
+    size_t current = SIZE_MAX;
+    auto flush = [&] {
+      return current == SIZE_MAX
+                 ? 0
+                 : pages.write(current, *lane.mean, lane.scratch);
+    };
+    for (size_t i = begin; i < end; ++i) {
+      const void *row = nullptr;
+      int status = read(lane, i, &row);
+      if (status) return status;
+      LinearSeeker::Document match(0, std::numeric_limits<float>::max());
+      status = seeker_->seek(row, width, &match);
+      if (status) return status;
+      const size_t slot = pages.shard(id * k + match.index);
+      if (slot != current) {
+        status = flush();
+        if (status) return status;
+        status = pages.read(slot, *lane.mean, lane.scratch);
+        if (status) return status;
+        current = slot;
+      }
+      lane.scores[match.index] += match.score;
+      if (!lane.mean->plus(row, width)) return IndexError_Mismatch;
+    }
+    return flush();
+  };
+
+  AILEGO_DEFER([&] { seeker_->reset(); });
+  double cost = 0;
+  for (uint32_t iter = 0; iter < max_iterations_; ++iter) {
+    ret = build_seeker(candidate);
+    if (ret) return ret;
+    ret = pages.clear_shards();
+    if (ret) return ret;
+    std::atomic<int> error{0};
+    ailego::LloydTasks tasks(*threads);
+    for (size_t id = 0; id < lanes.size(); ++id) {
+      tasks.submit([&, id] {
+        if (int status = assign(id)) {
+          int expected = 0;
+          error.compare_exchange_strong(expected, status);
+        }
+      });
+    }
+    ret = LloydIndexStatus(tasks.wait());
+    if (ret) return ret;
+    if (error.load()) return error.load();
+
+    auto &reduce = lanes.front();
+    for (size_t i = 0; i < k; ++i) {
+      double score = 0;
+      reduce.total->reset();
+      if (batch_) {
+        ret = pages.read(i, *reduce.total, reduce.scratch);
+        if (ret) return ret;
+        score = prior_scores[i];
+      }
+      for (size_t j = 0; j < lanes.size(); ++j) {
+        ret = pages.read(pages.shard(j * k + i), *reduce.mean, reduce.scratch);
+        if (ret) return ret;
+        reduce.total->merge(*reduce.mean);
+        score += lanes[j].scores[i];
+      }
+      candidate[i].set_score(score);
+      candidate[i].set_follows(reduce.total->count());
+      reduce.total->mean(candidate[i].mutable_buffer());
+    }
+    const double next = CalculateSSE(candidate);
+    if (std::abs(next - cost) < epsilon_) break;
+    cost = next;
+  }
+  for (size_t i = 0; i < cents.size(); ++i) {
+    candidate[i].mutable_similars()->swap(*cents[i].mutable_similars());
+    candidate[i].mutable_subitems()->swap(*cents[i].mutable_subitems());
+  }
+  PurgeCentroids(candidate, purge_empty_);
+  size_t retained = candidate.capacity() * sizeof(Centroid);
+  for (const auto &item : candidate) {
+    if (item.buffer().capacity() > std::string().capacity())
+      retained += item.buffer().capacity() + 1;
+  }
+  pending.retain_at_most(retained);
+  cents.swap(candidate);
+  memory.swap(pending);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::exception &) {
+  return IndexError_Runtime;
+}
+
+int KmeansCluster::cluster_with_workspace(IndexThreads::Pointer threads,
+                                          CentroidList &cents,
+                                          ailego::MemoryReservation &memory) {
+  if (budgeted())
+    return train_budgeted(std::move(threads), nullptr, cents, memory);
   ailego::ElapsedTime stamp;
 
   if (!threads) {
@@ -632,6 +945,8 @@ void KmeansCluster::update_params(const ailego::Params &params) {
   params.get(KMEANS_CLUSTER_SHARD_FACTOR, &shard_factor_);
   params.get(KMEANS_CLUSTER_EPSILON, &epsilon_);
   params.get(KMEANS_CLUSTER_MAX_ITERATIONS, &max_iterations_);
+  params.get(CLUSTER_BUDGET_WORKSPACE, &budget_workspace_);
+  params.get(CLUSTER_TRAINING_STORAGE_PATH, &training_path_);
   params.get(KMEANS_CLUSTER_BATCH, &batch_);
   params.get(KMEANS_CLUSTER_PURGE_EMPTY, &purge_empty_);
 }
