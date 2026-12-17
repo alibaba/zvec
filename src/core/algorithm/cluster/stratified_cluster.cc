@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdint>
 #include <new>
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_cluster.h>
@@ -50,13 +51,24 @@ int AssignRows(IndexCluster &cluster, const IndexThreads::Pointer &threads,
   for (size_t i = 0; i < cents.size(); ++i) {
     ailego::MemoryReservation memory;
     auto &rows = *cents[i].mutable_similars();
-    rows.clear();
+    std::vector<const void *>().swap(rows);
     ailego::ReserveVectorCapacity(rows, memory, counts[i]);
     assignments.absorb(std::move(memory));
   }
   for (size_t i = 0; i < labels.size(); ++i)
     cents[labels[i]].mutable_similars()->push_back(features.element(i));
   return 0;
+}
+
+// Release temporary row-pointer assignments and their vector capacity across
+// every level of a centroid tree before releasing the reservation or features.
+void ClearTreeSimilars(CentroidList &cents) {
+  for (auto &centroid : cents) {
+    std::vector<const void *>().swap(*centroid.mutable_similars());
+    if (!centroid.subitems().empty()) {
+      ClearTreeSimilars(*centroid.mutable_subitems());
+    }
+  }
 }
 
 // A list owns its slots and feature buffers. Keep child reservations separate
@@ -268,8 +280,8 @@ class StratifiedCluster : public WorkspaceCluster {
   }
 
   int cluster_candidate(IndexThreads::Pointer threads, CentroidList &candidate,
-                        TreeBudget &budget,
-                        const CentroidList *seeds = nullptr);
+                        TreeBudget &budget, const CentroidList *seeds = nullptr,
+                        bool nested = false);
 
   //! Members
   IndexMeta meta_{};
@@ -311,7 +323,8 @@ int StratifiedCluster::cluster_with_workspace(
 int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
                                          CentroidList &candidate,
                                          TreeBudget &budget,
-                                         const CentroidList *seeds) {
+                                         const CentroidList *seeds,
+                                         bool nested) {
   if (!threads) {
     threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
     if (!threads) {
@@ -353,8 +366,9 @@ int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
   // replacement retires the previous list, leaving surviving children intact.
   auto train = [](IndexCluster &cluster, const IndexThreads::Pointer &pool,
                   CentroidList &output, TreeBudget &owner) {
-    if (auto *nested = dynamic_cast<StratifiedCluster *>(&cluster))
-      return nested->cluster_candidate(pool, output, owner);
+    if (auto *nested_cluster = dynamic_cast<StratifiedCluster *>(&cluster))
+      return nested_cluster->cluster_candidate(pool, output, owner, nullptr,
+                                               /*nested=*/true);
     if (auto *child = dynamic_cast<WorkspaceCluster *>(&cluster)) {
       ailego::MemoryReservation replacement;
       int ret = child->cluster_with_workspace(pool, output, replacement);
@@ -380,8 +394,15 @@ int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
   }
 
   ailego::MemoryReservation assignments;
-  if (charge && dynamic_cast<WorkspaceCluster *>(first_cluster.get()) &&
-      dynamic_cast<HolderCluster *>(first_cluster.get())) {
+  // Clear temporary row-pointer vectors before their MemoryReservation is
+  // released (and always release nested assignments before returning to the
+  // parent). Standalone unbudgeted IndexCluster::cluster() keeps its contract.
+  AILEGO_DEFER([&] {
+    if (charge || nested) {
+      ClearTreeSimilars(candidate);
+    }
+  });
+  if (charge && dynamic_cast<WorkspaceCluster *>(first_cluster.get())) {
     result =
         AssignRows(*first_cluster, threads, *features_, candidate, assignments);
   } else {
@@ -451,6 +472,12 @@ int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
       if (candidate[i].similars().empty()) continue;
       int ret = cluster_child(i, threads);
       if (ret != 0) return ret;
+      const size_t freed =
+          candidate[i].similars().capacity() * sizeof(const void *);
+      std::vector<const void *>().swap(*candidate[i].mutable_similars());
+      if (assignments.bytes()) {
+        (void)assignments.take(freed);
+      }
     }
     return 0;
   }

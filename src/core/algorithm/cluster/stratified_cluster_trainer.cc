@@ -53,6 +53,17 @@ class TrainingFeatures : public CoherentIndexFeatures {
  private:
   ailego::BudgetedVector<uint8_t> rows_;
 };
+
+// Recursively release temporary row-pointer vectors and their capacity before
+// mounted features are released or the trained centroid tree is published.
+void ClearTreeSimilars(IndexCluster::CentroidList &cents) {
+  for (auto &centroid : cents) {
+    std::vector<const void *>().swap(*centroid.mutable_similars());
+    if (!centroid.subitems().empty()) {
+      ClearTreeSimilars(*centroid.mutable_subitems());
+    }
+  }
+}
 }  // namespace
 
 const std::string StratifiedClusterTrainer::SEP_TOKEN = "*";
@@ -326,6 +337,7 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
     candidate.clear();
     if (auto *workspace = dynamic_cast<WorkspaceCluster *>(cluster_.get())) {
       AILEGO_DEFER([&] {
+        ClearTreeSimilars(candidate);
         if (budgeted) cluster_->reset();
       });
       result = workspace->cluster_with_workspace(std::move(threads), candidate,
@@ -371,11 +383,9 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
              level_size.size(), centroids_num, suggest_centriod_cnt_);
   }
 
-  // Only the tree is serialized. Drop borrowed row pointers before the
-  // next train can replace the mounted features.
-  for (auto &centroid : candidate) {
-    centroid.set_similars(std::vector<const void *>{});
-  }
+  // Only the tree is serialized. Drop borrowed row pointers across all levels
+  // before publication so no dangling pointers or uncharged buffers escape.
+  ClearTreeSimilars(candidate);
   centroids_.swap(candidate);
   centroid_memory_.swap(candidate_memory);
   stats_.set_trained_count(trained_count);

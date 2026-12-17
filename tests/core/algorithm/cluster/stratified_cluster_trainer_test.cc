@@ -502,8 +502,25 @@ TEST_F(StratifiedTrainerInputTest,
       const auto *published = tree->centroids().data();
       const auto live = pool.external_used();
       EXPECT_GT(live, baseline);
+      auto check_tree = [&](const auto &self,
+                            const IndexCluster::CentroidList &list,
+                            size_t *bytes) -> void {
+        *bytes += list.capacity() * sizeof(IndexCluster::Centroid);
+        for (const auto &c : list) {
+          EXPECT_TRUE(c.similars().empty());
+          EXPECT_EQ(0u, c.similars().capacity());
+          if (c.buffer().capacity() > std::string().capacity()) {
+            *bytes += c.buffer().capacity() + 1;
+          }
+          if (!c.subitems().empty()) {
+            self(self, c.subitems(), bytes);
+          }
+        }
+      };
+      size_t measured_bytes = 0;
+      check_tree(check_tree, tree->centroids(), &measured_bytes);
+      EXPECT_EQ(measured_bytes, live - baseline);
       for (const auto &c : tree->centroids()) {
-        EXPECT_TRUE(c.similars().empty());
         if (nested && c.follows()) EXPECT_FALSE(c.subitems().empty());
       }
       {
@@ -523,6 +540,111 @@ TEST_F(StratifiedTrainerInputTest,
       ASSERT_EQ(0, trainer->cleanup());
       EXPECT_EQ(baseline, pool.external_used());
     }
+  }
+
+  // Nested StratifiedCluster combinations (both KmeansCluster*StratifiedCluster
+  // and StratifiedCluster*KmeansCluster) must recursively release all subtree
+  // similars vectors and match exact tree capacity accounting before release.
+  auto large_input =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(1);
+  for (uint32_t i = 0; i < 8192u; ++i) {
+    ailego::NumericalVector<float> val(1);
+    val[0] = static_cast<float>(i % 17);
+    large_input->emplace(i, std::move(val));
+  }
+  for (const char *combo :
+       {"KmeansCluster*StratifiedCluster", "StratifiedCluster*KmeansCluster"}) {
+    SCOPED_TRACE(combo);
+    Params level, nested_level, params;
+    level.set(CLUSTER_BUDGET_WORKSPACE, true);
+    level.set(KMEANS_CLUSTER_MAX_ITERATIONS, 2u);
+    level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2u);
+    nested_level.set(CLUSTER_BUDGET_WORKSPACE, true);
+    nested_level.set(STRATIFIED_CLUSTER_FIRST_CLASS, "KmeansCluster");
+    nested_level.set(STRATIFIED_CLUSTER_SECOND_CLASS, "KmeansCluster");
+    nested_level.set(STRATIFIED_CLUSTER_FIRST_COUNT, 1u);
+    nested_level.set(STRATIFIED_CLUSTER_SECOND_COUNT, 1u);
+    nested_level.set(STRATIFIED_CLUSTER_FIRST_PARAMS, level);
+    nested_level.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
+
+    params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "1*1");
+    params.set(STRATIFIED_TRAINER_CLASS_NAME, combo);
+    const bool first_nested =
+        std::string(combo).rfind("StratifiedCluster", 0) == 0;
+    params.set(STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "1",
+               first_nested ? nested_level : level);
+    params.set(STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "2",
+               first_nested ? level : nested_level);
+
+    auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+    ASSERT_EQ(0, trainer->init(meta, params));
+    ASSERT_EQ(0, trainer->train(threads, large_input));
+    auto *tree = dynamic_cast<StratifiedClusterTrainer *>(trainer.get());
+    ASSERT_NE(nullptr, tree);
+    ASSERT_FALSE(tree->centroids().empty());
+
+    auto check_tree = [&](const auto &self,
+                          const IndexCluster::CentroidList &list,
+                          size_t *bytes) -> void {
+      *bytes += list.capacity() * sizeof(IndexCluster::Centroid);
+      for (const auto &c : list) {
+        EXPECT_TRUE(c.similars().empty());
+        EXPECT_EQ(0u, c.similars().capacity());
+        if (c.buffer().capacity() > std::string().capacity()) {
+          *bytes += c.buffer().capacity() + 1;
+        }
+        if (!c.subitems().empty()) {
+          self(self, c.subitems(), bytes);
+        }
+      }
+    };
+    size_t measured_bytes = 0;
+    check_tree(check_tree, tree->centroids(), &measured_bytes);
+    const size_t live = pool.external_used();
+    EXPECT_EQ(measured_bytes, live - baseline);
+
+    // Failed retrain preserves published tree and exact charge.
+    const auto *published = tree->centroids().data();
+    {
+      ailego::MemoryReservation filler;
+      filler.add(pool.available() - 8);
+      ASSERT_EQ(IndexError_NoMemory, trainer->train(threads, large_input));
+    }
+    EXPECT_EQ(published, tree->centroids().data());
+    EXPECT_EQ(live, pool.external_used());
+
+    // Successful retrain keeps every subtree clear and charge exact.
+    ASSERT_EQ(0, trainer->train(threads, large_input));
+    measured_bytes = 0;
+    check_tree(check_tree, tree->centroids(), &measured_bytes);
+    EXPECT_EQ(measured_bytes, pool.external_used() - baseline);
+
+    // Dump and load into a fresh trainer releases budgeted reservation cleanly.
+    const std::string dump_path =
+        std::string("nested_tree_") + (first_nested ? "sk" : "ks") + ".idx";
+    auto rm_dump = ailego::ScopeGuard::Make(
+        [&] { ailego::File::RemovePath(dump_path); });
+    {
+      auto dumper = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_NE(nullptr, dumper);
+      ASSERT_EQ(0, dumper->create(dump_path));
+      ASSERT_EQ(0, trainer->dump(dumper));
+      ASSERT_EQ(0, dumper->close());
+    }
+    {
+      auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+      ASSERT_NE(nullptr, storage);
+      ASSERT_EQ(0, storage->init({}));
+      ASSERT_EQ(0, storage->open(dump_path, false));
+      ASSERT_EQ(0, trainer->load(storage));
+    }
+    EXPECT_EQ(baseline, pool.external_used());
+    measured_bytes = 0;
+    check_tree(check_tree, tree->centroids(), &measured_bytes);
+    EXPECT_GT(measured_bytes, 0u);
+
+    ASSERT_EQ(0, trainer->cleanup());
+    EXPECT_EQ(baseline, pool.external_used());
   }
 }
 

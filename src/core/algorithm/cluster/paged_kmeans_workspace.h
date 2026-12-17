@@ -53,13 +53,58 @@ class PagedKmeansWorkspace {
     }
     source_holder_.reset();
     ordinal_source_ = nullptr;
+    extra_resident_.clear();
+    extra_resident_.shrink_to_fit();
+    extra_segment_.reset();
     width_ = width;
     staged_count_ = staged_count;
     logical_count_ = staged_count;
     stride_ = stride;
     priors_ = priors;
+    base_shards_ = shards;
     shards_ = shards;
+    extra_generation_ = 0;
     return 0;
+  }
+
+  // Provision additional worker shards without disturbing already-staged input
+  // or the minimum single-worker layout. Uses non-reclaiming admission in
+  // resident mode so optional parallelism never triggers capacity waits.
+  int add_optional_shards(size_t extra_shards) {
+    if (extra_shards == 0) return 0;
+    if (extra_shards > SIZE_MAX - base_shards_ ||
+        priors_ > SIZE_MAX - (base_shards_ + extra_shards) ||
+        extra_shards > SIZE_MAX / stride_)
+      return IndexError_Overflow;
+    const size_t extra_bytes = extra_shards * stride_;
+    if (extra_bytes > static_cast<size_t>(INT64_MAX))
+      return IndexError_Overflow;
+    drop_optional_shards();
+    if (storage_) {
+      const std::string seg_id =
+          "extra_shards_" + std::to_string(extra_generation_++);
+      int ret = storage_->storage()->append(seg_id, extra_bytes);
+      if (ret != 0) return ret;
+      extra_segment_ = storage_->storage()->get(seg_id);
+      if (!extra_segment_) return IndexError_ReadData;
+    } else {
+      try {
+        extra_resident_.resize(extra_bytes);
+      } catch (const std::bad_alloc &) {
+        extra_resident_.clear();
+        extra_resident_.shrink_to_fit();
+        return IndexError_NoMemory;
+      }
+    }
+    shards_ = base_shards_ + extra_shards;
+    return 0;
+  }
+
+  void drop_optional_shards() {
+    extra_resident_.clear();
+    extra_resident_.shrink_to_fit();
+    extra_segment_.reset();
+    shards_ = base_shards_;
   }
 
   // Bind an ordinal-readable source directly without staging input_bytes into
@@ -151,45 +196,59 @@ class PagedKmeansWorkspace {
   // Workers own disjoint (worker, centroid) rows until the reduction.
   // Batch priors remain unchanged across iterations.
   int clear_shards() {
-    size_t pos = offset(priors_);
-    size_t left = shards_ * stride_;
     // Extra worker lanes may already have used the remaining headroom.
     // The zero page is read-only and shared across workspaces.
     static constexpr uint8_t zeros[4096]{};
-    while (left != 0) {
-      const size_t len = std::min(sizeof(zeros), left);
-      int ret = store(pos, zeros, len);
-      if (ret != 0) return ret;
-      pos += len;
-      left -= len;
+    auto zero_range = [&](size_t pos, size_t left, bool extra) -> int {
+      while (left != 0) {
+        const size_t len = std::min(sizeof(zeros), left);
+        int ret = extra ? store_extra(pos, zeros, len) : store(pos, zeros, len);
+        if (ret != 0) return ret;
+        pos += len;
+        left -= len;
+      }
+      return 0;
+    };
+    int ret = zero_range(offset(priors_), base_shards_ * stride_, false);
+    if (ret != 0) return ret;
+    if (shards_ > base_shards_) {
+      ret = zero_range(0, (shards_ - base_shards_) * stride_, true);
     }
-    return 0;
+    return ret;
   }
 
   size_t shard(size_t i) const {
     return priors_ + i;
   }
 
-  int read(size_t row, VectorMean &mean, Scratch &scratch) const {
+  template <typename Buffer>
+  int read(size_t row, VectorMean &mean, Buffer &scratch) const {
     auto state = mean.state();
     if (row >= priors_ + shards_ || state.bytes != stride_ - sizeof(size_t))
       return IndexError_InvalidArgument;
     scratch.resize(stride_);
-    int ret = load(offset(row), scratch.data(), stride_);
+    int ret = row < priors_ + base_shards_
+                  ? load(offset(row), scratch.data(), stride_)
+                  : load_extra((row - priors_ - base_shards_) * stride_,
+                               scratch.data(), stride_);
     if (ret != 0) return ret;
     std::memcpy(&state.count, scratch.data(), sizeof(size_t));
     std::memcpy(state.data, scratch.data() + sizeof(size_t), state.bytes);
     return 0;
   }
 
-  int write(size_t row, VectorMean &mean, Scratch &scratch) {
+  template <typename Buffer>
+  int write(size_t row, VectorMean &mean, Buffer &scratch) {
     auto state = mean.state();
     if (row >= priors_ + shards_ || state.bytes != stride_ - sizeof(size_t))
       return IndexError_InvalidArgument;
     scratch.resize(stride_);
     std::memcpy(scratch.data(), &state.count, sizeof(size_t));
     std::memcpy(scratch.data() + sizeof(size_t), state.data, state.bytes);
-    return store(offset(row), scratch.data(), stride_);
+    return row < priors_ + base_shards_
+               ? store(offset(row), scratch.data(), stride_)
+               : store_extra((row - priors_ - base_shards_) * stride_,
+                             scratch.data(), stride_);
   }
 
  private:
@@ -205,6 +264,24 @@ class PagedKmeansWorkspace {
     return 0;
   }
 
+  int load_extra(size_t pos, void *out, size_t len) const {
+    if (extra_segment_) {
+      if (len == 0 || extra_segment_->fetch(pos, out, len) == len) return 0;
+      return extra_segment_->read_error();
+    }
+    std::memcpy(out, extra_resident_.data() + pos, len);
+    return 0;
+  }
+
+  int store_extra(size_t pos, const void *data, size_t len) {
+    if (extra_segment_) {
+      if (len == 0 || extra_segment_->write(pos, data, len) == len) return 0;
+      return extra_segment_->write_error();
+    }
+    std::memcpy(extra_resident_.data() + pos, data, len);
+    return 0;
+  }
+
   size_t offset(size_t row) const {
     return staged_count_ * width_ + row * stride_;
   }
@@ -212,13 +289,17 @@ class PagedKmeansWorkspace {
   IndexHolder::Pointer source_holder_;
   OrdinalAccessHolder *ordinal_source_{nullptr};
   Scratch resident_;
+  ailego::OptionalBudgetedVector<uint8_t> extra_resident_;
   TemporaryBufferStorage::Pointer storage_;
+  IndexStorage::Segment::Pointer extra_segment_;
   size_t width_{0};
   size_t staged_count_{0};
   size_t logical_count_{0};
   size_t stride_{0};
   size_t priors_{0};
+  size_t base_shards_{0};
   size_t shards_{0};
+  size_t extra_generation_{0};
 };
 
 }  // namespace zvec::core
