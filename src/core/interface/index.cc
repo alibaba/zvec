@@ -1185,7 +1185,8 @@ int Index::search(const VectorData &vector_data,
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
-  if (!is_diskann()) throw;
+  // Buffered IVF PQ can also exhaust the budget while collecting vectors.
+  if (!query_contexts_) throw;
   return core::IndexError_NoMemory;
 }
 

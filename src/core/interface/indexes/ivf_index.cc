@@ -512,9 +512,10 @@ int IVFIndex::_collect_dense_result(
   if (ret != 0 || proxima_index_meta_.quantizer_name().empty() ||
       !context->fetch_vector())
     return ret;
+  result->reverted_vector_list_.clear();
+  if (result->doc_list_.empty()) return 0;
   auto provider = streamer_->create_provider();
   if (!provider) return core::IndexError_NoReady;
-  result->reverted_vector_list_.clear();
   result->reverted_vector_list_.reserve(result->doc_list_.size());
   for (const auto &doc : result->doc_list_) {
     core::IndexStorage::MemoryBlock vector;

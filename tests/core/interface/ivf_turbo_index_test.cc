@@ -1557,6 +1557,7 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   // Observe the actual search context without keeping it alive.
   struct ObservedIndex : IVFIndex {
     using Index::init;
+    using Index::storage_;
     std::weak_ptr<core::IVFEntity> last_entity;
 
     int _collect_dense_result(const VectorData &query,
@@ -1658,6 +1659,45 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     ASSERT_EQ(0, index->open(path, {storage, false}));
     EXPECT_EQ(loaded, pool.external_used());
   }
+
+  // Measure the budgeted scratch token allocated by each provider segment
+  // clone. Warm the query context first so its own clones are out of scope.
+  auto segment = observed->storage_->get(core::IVF_INVERTED_BODY_SEG_ID);
+  ASSERT_TRUE(segment);
+  const auto before = pool.external_used();
+  auto clone = segment->clone();
+  ASSERT_TRUE(clone);
+  const auto scratch = pool.external_used() - before;
+  ASSERT_GT(scratch, 0u);
+  clone.reset();
+  segment.reset();
+
+  auto query = IVFQueryParamBuilder()
+                   .with_nprobe(3)
+                   .with_topk(1)
+                   .with_fetch_vector(true)
+                   .build();
+  query->bf_pks = std::make_shared<std::vector<uint64_t>>(1, 1);
+  const VectorData input{DenseVector{row.data()}};
+  SearchResult result;
+  auto search = [&] { return index->search(input, query, &result); };
+  ASSERT_EQ(0, search());
+  ASSERT_EQ(1u, result.reverted_vector_list_.size());
+  query->filter = std::make_shared<IndexFilter>();
+  query->filter->set([](uint64_t) { return true; });
+  AllocationProbe fault{scratch, false, 1};
+  fault.aligned = true;
+  ASSERT_EQ(0, fault.run(search));
+  EXPECT_EQ(0, fault.hits.load());
+  EXPECT_TRUE(result.doc_list_.empty());
+  EXPECT_TRUE(result.reverted_vector_list_.empty());
+
+  query->filter.reset();
+  EXPECT_EQ(core::IndexError_NoMemory, fault.run(search));
+  EXPECT_EQ(1, fault.hits.load());
+  EXPECT_TRUE(observed->last_entity.expired());
+  ASSERT_EQ(0, search());
+  ASSERT_EQ(1u, result.reverted_vector_list_.size());
   ASSERT_EQ(0, index->close());
 }
 
