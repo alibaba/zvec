@@ -652,9 +652,7 @@ TEST_P(SegmentTest, DeleteDoc) {
 }
 
 TEST_P(SegmentTest, DeletePropagatesIdMapFailureAndRetriesOnReplay) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
-      col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
-      options_, 0, 2);
+  auto segment = create_segment_with_docs(2);
   ASSERT_NE(segment, nullptr);
   ASSERT_TRUE(segment->flush().ok());
   const auto meta = segment->meta();
@@ -811,9 +809,7 @@ TEST_P(SegmentTest, Flush) {
 }
 
 TEST_P(SegmentTest, RetryDeletionSnapshotAfterManifestFailure) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
-      col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
-      options_, 0, 2);
+  auto segment = create_segment_with_docs(2);
   ASSERT_NE(segment, nullptr);
   ASSERT_TRUE(segment->Delete("pk_0").ok());
   ASSERT_TRUE(segment->flush().ok());
@@ -823,11 +819,19 @@ TEST_P(SegmentTest, RetryDeletionSnapshotAfterManifestFailure) {
       FileHelper::MakeFilePath(col_path_, FileID::MANIFEST_FILE, 1);
   const auto bitmap =
       FileHelper::MakeFilePath(col_path_, FileID::DELETE_FILE, 2);
-  ASSERT_TRUE(segment->Delete("pk_1").ok());
+  auto writing_meta = [&] {
+    return version_manager_->get_current_version().writing_segment_meta();
+  };
+  ASSERT_TRUE(writing_meta());
+  const auto committed = *writing_meta();
+  auto replacement = test::TestHelper::CreateDoc(1, *schema_);
+  ASSERT_TRUE(segment->upsert(replacement).ok());
+  EXPECT_EQ(committed, *writing_meta());
   ASSERT_TRUE(FileHelper::CreateDirectory(manifest));
   ASSERT_FALSE(segment->flush().ok());
   EXPECT_TRUE(delete_store_->modified_since_last_flush());
   EXPECT_EQ(1u, version_manager_->delete_snapshot_path_suffix());
+  EXPECT_EQ(committed, *writing_meta());
 
   // Discard the uncommitted file so the retry must recreate it.
   ASSERT_TRUE(FileHelper::RemoveFile(bitmap));
@@ -838,6 +842,9 @@ TEST_P(SegmentTest, RetryDeletionSnapshotAfterManifestFailure) {
   auto recovered = VersionManager::Recovery(col_path_);
   ASSERT_TRUE(recovered.has_value());
   ASSERT_EQ(2u, (*recovered)->delete_snapshot_path_suffix());
+  const auto version = (*recovered)->get_current_version();
+  ASSERT_TRUE(version.writing_segment_meta());
+  EXPECT_EQ(*segment->meta(), *version.writing_segment_meta());
   auto reopened = DeleteStore::CreateAndLoad(col_name_, bitmap);
   ASSERT_NE(reopened, nullptr);
   EXPECT_TRUE(reopened->is_deleted(0));

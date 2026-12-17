@@ -347,7 +347,6 @@ class SegmentImpl : public Segment,
   Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id) const;
   Status append_wal(const Doc &doc);
   Status remove_retired_wal();
-  Status update_version(std::optional<uint32_t> delete_snapshot_path_suffix);
 
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
 
@@ -2563,13 +2562,10 @@ Status SegmentImpl::flush_unsafe() {
         {block_id, BlockType::SCALAR, next_doc_id, 0, 0, block.columns_});
   }
 
-  // update version and flush
-  s = update_version(next_delete_suffix);
-  if (!s.ok()) {
-    if (next_delete_suffix) {
-      version_manager_->set_delete_snapshot_path_suffix(previous_delete_suffix);
-    }
-    return s;
+  // Flush the new version before acknowledging the bitmap or retiring the WAL.
+  if (version_manager_) {
+    s = version_manager_->commit_checkpoint(segment_meta_, next_delete_suffix);
+    CHECK_RETURN_STATUS(s);
   }
   if (next_delete_suffix) {
     delete_store_->checkpoint_committed();
@@ -5286,21 +5282,6 @@ Status SegmentImpl::finish_memory_components() {
   quant_memory_vector_block_ids_.clear();
 
   fresh_persist_block_offset();
-  return Status::OK();
-}
-
-Status SegmentImpl::update_version(
-    std::optional<uint32_t> delete_snapshot_path_suffix) {
-  if (version_manager_) {
-    if (delete_snapshot_path_suffix) {
-      version_manager_->set_delete_snapshot_path_suffix(
-          *delete_snapshot_path_suffix);
-    }
-    auto s = version_manager_->reset_writing_segment_meta(segment_meta_);
-    CHECK_RETURN_STATUS(s);
-    s = version_manager_->flush();
-    CHECK_RETURN_STATUS(s);
-  }
   return Status::OK();
 }
 

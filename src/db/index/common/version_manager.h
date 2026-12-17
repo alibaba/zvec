@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <zvec/db/schema.h>
@@ -107,8 +108,10 @@ class Version {
     return segment_metas;
   }
 
-  void reset_writing_segment_meta(SegmentMeta::Ptr segment_meta) {
-    writing_segment_meta_ = segment_meta;
+  void reset_writing_segment_meta(const SegmentMeta::Ptr &segment_meta) {
+    // The writer continues to mutate its blocks between checkpoints.
+    writing_segment_meta_ =
+        segment_meta ? std::make_shared<SegmentMeta>(*segment_meta) : nullptr;
   }
 
   SegmentMeta::Ptr writing_segment_meta() const {
@@ -204,6 +207,9 @@ class VersionManager {
 
   Status flush();
 
+  Status commit_checkpoint(const SegmentMeta::Ptr &writing_meta,
+                           std::optional<uint32_t> delete_snapshot_suffix);
+
   void set_id_map_path_suffix(uint32_t suffix) {
     std::lock_guard lock(mtx_);
     current_version_.set_id_map_path_suffix(suffix);
@@ -230,6 +236,8 @@ class VersionManager {
   }
 
  private:
+  Status save_locked(const Version &version);
+
   const std::string path_;
   Version current_version_;
   mutable std::mutex mtx_;
