@@ -2456,6 +2456,126 @@ INSTANTIATE_TEST_SUITE_P(Posting, IVFLloydStatusTest,
                                           testing::Values(true),
                                           testing::Bool()));
 
+TEST(IVFTraining, MipsRetryAfterOverwriteMatchesFreshBuild) {
+  constexpr uint32_t kDim = 129U, kCount = 4096U;
+  // MipsConverter appends m_values[129 % 4] = 3 dimensions.
+  constexpr uint32_t kMipsDim = kDim + 3U;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  const std::string retry_path = "ivf_mips_retry_overwrite.index";
+  const std::string fresh_path = "ivf_mips_fresh_baseline.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(retry_path);
+    test_util::RemoveTestFiles(fresh_path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+
+  auto param = IVFIndexParamBuilder()
+                   .with_dimension(kDim)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_metric_type(MetricType::kInnerProduct)
+                   .with_n_list(2)
+                   .with_n_iters(2)
+                   .build();
+  std::vector<float> pos(kDim, 0.0f), neg(kDim, 0.0f), huge(kDim, 0.0f);
+  pos[0] = 1.0f;
+  neg[0] = -1.0f;
+  huge[0] = 1e10f;
+
+  for (const auto storage : {StorageOptions::StorageType::kMMAP,
+                             StorageOptions::StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    test_util::RemoveTestFiles(retry_path);
+    test_util::RemoveTestFiles(fresh_path);
+
+    auto retried = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, retried);
+    ASSERT_EQ(0, retried->open(retry_path, {storage, true}));
+    for (uint32_t i = 0; i < kCount; ++i) {
+      const auto &vec = i == 0 ? huge : (i < kCount / 2 ? pos : neg);
+      ASSERT_EQ(0, retried->add(VectorData{DenseVector{vec.data()}}, i));
+    }
+
+    auto fault = AllocationProbe::LloydBatch(kMipsDim * sizeof(float), false);
+    EXPECT_EQ(core::IndexError_NoMemory,
+              fault.run([&] { return retried->train(); }));
+    ASSERT_GT(fault.hits.load(), 0);
+
+    // Overwrite the 1e10 outlier with a unit vector, then retry training.
+    ASSERT_EQ(0, retried->add(VectorData{DenseVector{pos.data()}}, 0));
+    ASSERT_EQ(0, retried->train());
+    ASSERT_EQ(kCount, retried->get_doc_count());
+
+    // Build a fresh index directly from the post-overwrite vectors.
+    auto fresh = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, fresh);
+    ASSERT_EQ(0, fresh->open(fresh_path, {storage, true}));
+    for (uint32_t i = 0; i < kCount; ++i) {
+      const auto &vec = i < kCount / 2 ? pos : neg;
+      ASSERT_EQ(0, fresh->add(VectorData{DenseVector{vec.data()}}, i));
+    }
+    ASSERT_EQ(0, fresh->train());
+    ASSERT_EQ(kCount, fresh->get_doc_count());
+
+    // Persisted centroid MIPS l2_norm must reflect the overwritten vectors
+    // (~1.0), not the failed first training attempt's 1e10 outlier.
+    auto read_l2_norm = [](const std::string &file_path) {
+      auto st = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+      EXPECT_NE(nullptr, st);
+      EXPECT_EQ(0, st->init({}));
+      EXPECT_EQ(0, st->open(file_path, false));
+      auto seg = st->get("ivf.centroid", 0);
+      if (!seg) return 0.0f;
+      const std::string centroid_file = file_path + ".centroid";
+      auto remove_centroid = ailego::ScopeGuard::Make(
+          [&] { test_util::RemoveTestFiles(centroid_file); });
+      std::vector<char> raw(seg->data_size());
+      EXPECT_EQ(raw.size(), seg->fetch(0, raw.data(), raw.size()));
+      std::ofstream out(centroid_file, std::ios::binary | std::ios::trunc);
+      out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+      out.close();
+      auto cst = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+      EXPECT_NE(nullptr, cst);
+      EXPECT_EQ(0, cst->init({}));
+      EXPECT_EQ(0, cst->open(centroid_file, false));
+      core::IndexMeta saved;
+      EXPECT_EQ(0,
+                core::IndexHelper::DeserializeFromStorage(cst.get(), &saved));
+      return saved.reformer_params().get_as_float("mips.reformer.l2_norm");
+    };
+    const float retried_norm = read_l2_norm(retry_path);
+    const float fresh_norm = read_l2_norm(fresh_path);
+    EXPECT_NEAR(1.0f, fresh_norm, 1e-3f);
+    EXPECT_NEAR(fresh_norm, retried_norm, 1e-3f);
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(retry_path, {storage, false}));
+    auto query = IVFQueryParamBuilder().with_nprobe(1).with_topk(1).build();
+    for (const auto *q : {&pos, &neg}) {
+      SearchResult retried_res, reopened_res, fresh_res;
+      ASSERT_EQ(0, retried->search(VectorData{DenseVector{q->data()}}, query,
+                                   &retried_res));
+      ASSERT_EQ(0, reopened->search(VectorData{DenseVector{q->data()}}, query,
+                                    &reopened_res));
+      ASSERT_EQ(0, fresh->search(VectorData{DenseVector{q->data()}}, query,
+                                 &fresh_res));
+      ASSERT_EQ(1U, retried_res.doc_list_.size());
+      ASSERT_EQ(1U, reopened_res.doc_list_.size());
+      ASSERT_EQ(1U, fresh_res.doc_list_.size());
+      EXPECT_NEAR(1.0f, fresh_res.doc_list_[0].score(), 1e-2f);
+      EXPECT_NEAR(fresh_res.doc_list_[0].score(),
+                  retried_res.doc_list_[0].score(), 1e-2f);
+      EXPECT_NEAR(fresh_res.doc_list_[0].score(),
+                  reopened_res.doc_list_[0].score(), 1e-2f);
+    }
+    ASSERT_EQ(0, reopened->close());
+    ASSERT_EQ(0, retried->close());
+    ASSERT_EQ(0, fresh->close());
+  }
+}
+
 TEST(IVFPqStorage, PackedBlocksAcrossPages) {
   const std::string path = "ivf_pq_cross_page.index";
   struct Cleanup {

@@ -314,15 +314,23 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
     return IndexError_Mismatch;
   }
 
+  IndexConverter::Pointer candidate_converter;
+  IndexMeta candidate_meta = converted_meta_;
   if (converter_) {
-    int ret = IndexConverter::TrainAndTransform(converter_, std::move(holder));
+    ailego::Params converter_params;
+    params_.get(PARAM_IVF_BUILDER_CONVERTER_PARAMS, &converter_params);
+    candidate_converter =
+        CreateAndInitConverter(meta_, converter_class_, converter_params);
+    ivf_assert(candidate_converter, IndexError_NoExist);
+    int ret = IndexConverter::TrainAndTransform(candidate_converter,
+                                                std::move(holder));
     ivf_check_with_msg(ret, "Failed to train or transform by converter %s",
-                       converter_->name().c_str());
-    converted_meta_ = converter_->meta();
-    holder = converter_->result();
+                       candidate_converter->name().c_str());
+    candidate_meta = candidate_converter->meta();
+    holder = candidate_converter->result();
   }
   if (turbo_quantizer_) {
-    converted_meta_.set_quantizer(std::string(), 0, ailego::Params());
+    candidate_meta.set_quantizer(std::string(), 0, ailego::Params());
   }
 
   ailego::Params train_params;
@@ -333,11 +341,24 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
       IndexFactory::CreateTrainer("StratifiedClusterTrainer");
   ivf_assert_with_msg(trainer, IndexError_NoExist, "Failed to create trainer");
 
-  ret = trainer->init(converted_meta_, train_params);
+  ret = trainer->init(candidate_meta, train_params);
   ivf_check_with_msg(ret, "Trainer init failed with ret %d", ret);
 
   ret = trainer->train(std::move(threads), std::move(holder));
   ivf_check_with_msg(ret, "Trainer train failed with ret %d", ret);
+
+  IndexConverter::Pointer previous_converter = converter_;
+  IndexMeta previous_meta = converted_meta_;
+  if (candidate_converter) {
+    converter_ = std::move(candidate_converter);
+  }
+  converted_meta_ = std::move(candidate_meta);
+  AILEGO_DEFER([&] {
+    if (state_ != TRAINED) {
+      converter_ = std::move(previous_converter);
+      converted_meta_ = std::move(previous_meta);
+    }
+  });
 
   ret = this->train(trainer);
   ivf_check_error_code(ret);
@@ -368,6 +389,15 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
   IndexBundle::Pointer boundle = trainer->indexes();
   int ret = IndexCluster::Deserialize(trainer->meta(), boundle, &centroid_list);
   ivf_check_with_msg(ret, "Failed to deserialize index");
+
+  IndexConverter::Pointer previous_converter = converter_;
+  IndexMeta previous_meta = converted_meta_;
+  AILEGO_DEFER([&] {
+    if (state_ != TRAINED) {
+      converter_ = std::move(previous_converter);
+      converted_meta_ = std::move(previous_meta);
+    }
+  });
 
   const IndexMeta &meta = trainer->meta();
   if (meta.data_type() != converted_meta_.data_type() ||
