@@ -171,9 +171,9 @@ struct SectionMetadata {
 };
 
 constexpr uint64_t kRunLocalDocids = 1;
-// Container v7 caps token lengths to fit dictionary blocks and uses a flat
+// Container v1 caps token lengths to fit dictionary blocks and uses a flat
 // single-level dictionary index without per-term SHA-256 fingerprinting.
-constexpr uint32_t kContainerVersion = 7;
+constexpr uint32_t kContainerVersion = 1;
 
 // Container-local metadata, NOT a collection manifest or commit marker.
 // Sealed fields use parent-segment-local DocIDs, legacy_compatible statistics,

@@ -236,7 +236,7 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
       golden.update(std::string_view(*encoded).substr(0, encoded->size() - 32))
           .ok());
   EXPECT_EQ(Hex(golden.digest()),
-            "41ed5041b9d42d36cc84342d421797f523c3998741eb8f34878f33e0c2d53d37");
+            "dee1b01b4b2f1edfc9dd869407ad635bb6ce3cc3d299bea4ea31f27e24520532");
 
   auto rehash = [](std::string bytes) {
     Sha256 hash;
@@ -246,12 +246,11 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
     return bytes;
   };
   const auto body = encoded->substr(0, 140);
-  auto old_header = body;
-  // These development layouts have different checksums, posting codecs or
-  // term/position directories. Never interpret them as the current format.
-  for (char old_version : {1, 2, 3, 4, 5, 6}) {
-    old_header[8] = old_header[32] = old_version;
-    EXPECT_EQ(DecodeMetadata(rehash(old_header)).error().code(),
+  // Unknown major versions and minimum reader requirements must fail closed.
+  for (size_t offset : {8, 32}) {
+    auto unsupported = body;
+    unsupported[offset] = 2;
+    EXPECT_EQ(DecodeMetadata(rehash(unsupported)).error().code(),
               StatusCode::NOT_SUPPORTED);
   }
   auto extended_header = body;
@@ -606,7 +605,7 @@ TEST(FtsFormatTest, MetadataAndFullBlockGoldenBytes) {
   std::copy(encoded->end() - 32, encoded->end(), checksum.begin());
   // Independently generated with Python struct.pack and hashlib.
   EXPECT_EQ(Hex(checksum),
-            "3aed23c503ded002ddc57bb5389c2eba4cb570080eafcb0eeb71faec37f87455");
+            "32c5b9410182322c1b90f3eb9e2617c1713ff8e2fc4bf6b6d82815ccc12c4c5d");
 
   PostingBlock block;
   block.count = 128;
@@ -665,16 +664,19 @@ TEST(FtsFormatTest, PostingSkipGoldenAndInvalidScoreOrRange) {
   skip.positions_end = UINT32_MAX;
   EXPECT_TRUE(EncodePostingSkip(skip));
   ++skip.positions_end;
-  EXPECT_FALSE(EncodePostingSkip(skip));
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
+            EncodePostingSkip(skip).error().code());
   skip.positions_end = 1;
   skip.postings_end = uint64_t{UINT32_MAX} + 1;
-  EXPECT_FALSE(EncodePostingSkip(skip));
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
+            EncodePostingSkip(skip).error().code());
   skip.postings_end = 1;
   skip.max_score = std::numeric_limits<float>::quiet_NaN();
   EXPECT_FALSE(EncodePostingSkip(skip));
   skip.max_score = 1;
   skip.last_doc = UINT32_MAX;
-  EXPECT_FALSE(EncodePostingSkip(skip));
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT,
+            EncodePostingSkip(skip).error().code());
 }
 
 }  // namespace

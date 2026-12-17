@@ -347,8 +347,12 @@ Result<TermMetadata> DecodeTermMetadata(std::string_view bytes) {
 }
 
 Result<std::string> EncodePostingSkip(const PostingSkipEnd &skip) {
-  if (!ValidPostingSkip(skip) || skip.postings_end > UINT32_MAX ||
-      skip.positions_end > UINT32_MAX) {
+  if (skip.postings_end > UINT32_MAX || skip.positions_end > UINT32_MAX) {
+    return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                      "FTS posting or position stream exceeds "
+                                      "the 4 GiB per-term limit in one field"});
+  }
+  if (!ValidPostingSkip(skip)) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS posting skip"));
   }

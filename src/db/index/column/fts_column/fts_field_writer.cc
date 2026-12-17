@@ -418,7 +418,9 @@ Status FtsFieldWriter::end_term() {
             (i & (format::kPositionCheckpointInterval - 1)) == 0) {
           const uint64_t relative = offset - raw[0].positions.offset;
           if (relative > UINT32_MAX) {
-            return status_ = Invalid();
+            return status_ = Status{StatusCode::RESOURCE_EXHAUSTED,
+                                    "FTS position checkpoint exceeds the 4 GiB "
+                                    "per-term limit in one field"};
           }
           format::AppendU32(static_cast<uint32_t>(relative), &checkpoints);
         }
