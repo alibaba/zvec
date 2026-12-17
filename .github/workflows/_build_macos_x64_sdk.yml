@@ -73,6 +73,7 @@ jobs:
             -DBUILD_ZVEC_CORE_SHARED=ON \
             -DBUILD_ZVEC_AILEGO_SHARED=ON \
             -DENABLE_WERROR=OFF \
+            -DZVEC_STATIC_LINK_CHECK=ON \
             $ZVEC_VERSION_DEFINE
 
       - name: Build and install SDK
@@ -89,6 +90,20 @@ jobs:
             echo "===== $log ====="
             tail -80 "$log"
           done
+
+      - name: Link and run a consumer of the merged archive
+        shell: bash
+        run: |
+          # The installed libzvec.a is merged from all four components; only an
+          # actual link shows whether a consumer can use it, which a check on
+          # the file's presence does not.  ZVEC_STATIC_LINK_CHECK links the
+          # archive *file* rather than the component targets, so no component
+          # can quietly supply an object the merge lost.
+          cmake --build build --target zvec_static_link_check --parallel 2
+          # Empty ZVEC_JIEBA_DICT_DIR selects the embedded default dictionary, as
+          # the staged-package smoke test does, so Chinese FTS exercises the
+          # statically registered analyzers instead of a source-tree path.
+          ZVEC_JIEBA_DICT_DIR= build/bin/zvec_static_link_check
 
       - name: Stage package contents
         shell: bash
