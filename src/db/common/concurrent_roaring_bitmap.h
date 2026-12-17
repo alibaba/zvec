@@ -23,6 +23,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/status.h>
+#include "durable_file.h"
 
 
 namespace zvec {
@@ -174,11 +175,18 @@ class ConcurrentRoaringBitmap64 {
 
   /*****  Serialization and Deserialization - Start  *****/
  public:
-  Status serialize(const std::string &file_path, bool overwrite);
+  Status serialize(const std::string &file_path, bool overwrite) {
+    return serialize_impl(file_path, overwrite, {});
+  }
 
   Status deserialize(const std::string &file_path);
 
  private:
+  friend class DeleteSnapshotTest;
+
+  Status serialize_impl(const std::string &file_path, bool overwrite,
+                        const DurableFile::Hook &hook);
+
   static const uint64_t roaring_magic_number{0x362DDA444AC1B99A};
 
   struct BitmapMetaHeader {
@@ -316,6 +324,8 @@ class ConcurrentRoaringBitmap64 {
   std::string identifier_;
   std::unique_ptr<roaring::Roaring> bitmap32_{nullptr};
   std::unique_ptr<roaring::Roaring64Map> bitmap64_{nullptr};
+  // Serialize snapshot I/O separately so readers can use the in-memory bitmap.
+  std::mutex snapshot_mutex_;
   mutable std::shared_mutex mutex_;
 };
 

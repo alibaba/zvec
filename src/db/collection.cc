@@ -2661,10 +2661,8 @@ Status CollectionImpl::create_idmap_and_delete_store() {
   std::string delete_store_path =
       FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, 0);
   delete_store_ = std::make_shared<DeleteStore>(schema_->name());
-  // when first create collection, delete store will flush a empty snapshot
-  delete_store_->flush(delete_store_path);
-
-  return Status::OK();
+  // Publish the empty snapshot before the initial manifest can reference it.
+  return delete_store_->create_initial_snapshot(delete_store_path);
 }
 
 Status CollectionImpl::init_version_manager() {

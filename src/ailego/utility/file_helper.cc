@@ -86,7 +86,12 @@ fs::path FileHelper::PathFromUtf8(const std::string &s) {
 }
 
 std::string FileHelper::PathToUtf8(const fs::path &p) {
+#if defined(__cpp_lib_char8_t)
+  const auto bytes = p.u8string();
+  return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+#else
   return p.u8string();
+#endif
 }
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -478,7 +483,9 @@ bool CreatePrivateStagingDirectory(const fs::path &parent,
 
 bool StagedPath::prepare(const std::string &destination) {
   ClearFsError();
-  if (!directory_.empty() || !supported()) return false;
+  // A private workspace also supports callers that publish via a hard link
+  // on systems without native no-replace rename.
+  if (!directory_.empty()) return false;
   std::error_code absolute_error;
   auto target =
       fs::absolute(FileHelper::PathFromUtf8(destination), absolute_error);
@@ -511,21 +518,47 @@ bool StagedPath::prepare(const std::string &destination) {
 }
 
 bool StagedPath::publish() {
+  return FileHelper::RenameNoReplace(path_, destination_);
+}
+
+bool FileHelper::RenameNoReplace(const std::string &path,
+                                 const std::string &destination) {
   ClearFsError();
-  if (path_.empty() || destination_.empty()) return false;
 #if defined(_WIN32) || defined(_WIN64)
-  const auto source = FileHelper::PathFromUtf8(path_);
-  const auto target = FileHelper::PathFromUtf8(destination_);
-  return ::MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH);
-#elif defined(__APPLE__)
-  return ::renamex_np(path_.c_str(), destination_.c_str(), RENAME_EXCL) == 0;
-#elif defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
-  return ::syscall(SYS_renameat2, AT_FDCWD, path_.c_str(), AT_FDCWD,
-                   destination_.c_str(), RENAME_NOREPLACE) == 0;
+  DWORD error = ERROR_INVALID_PARAMETER;
+  if (!path.empty() && !destination.empty()) {
+    const auto source = PathFromUtf8(path);
+    const auto target = PathFromUtf8(destination);
+    if (::MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
+      return true;
+    }
+    error = ::GetLastError();
+  }
+  // Restore the native error after the temporary wide paths are destroyed.
+  SetFsError({static_cast<int>(error), std::system_category()});
+  ::SetLastError(error);
 #else
-  SetFsError(std::make_error_code(std::errc::operation_not_supported));
-  return false;
+  int error = EINVAL;
+  if (!path.empty() && !destination.empty()) {
+#if defined(__APPLE__)
+    if (::renamex_np(path.c_str(), destination.c_str(), RENAME_EXCL) == 0) {
+      return true;
+    }
+    error = errno;
+#elif defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+    if (::syscall(SYS_renameat2, AT_FDCWD, path.c_str(), AT_FDCWD,
+                  destination.c_str(), RENAME_NOREPLACE) == 0) {
+      return true;
+    }
+    error = errno;
+#else
+    error = ENOTSUP;
 #endif
+  }
+  SetFsError({error, std::generic_category()});
+  errno = error;
+#endif
+  return false;
 }
 
 bool FileHelper::RemoveDirectory(const char *path) {
