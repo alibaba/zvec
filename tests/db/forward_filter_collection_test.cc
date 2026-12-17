@@ -5017,6 +5017,101 @@ TEST_P(ParquetReadBudgetTest,
   ASSERT_TRUE(reopened.value()->close().ok());
 }
 
+TEST_P(ParquetReadBudgetTest,
+       MultiBlockStringReserveOomPreservesCompletedPrefix) {
+  CollectionSchema schema("string_reserve_prefix");
+  schema.set_max_doc_count_per_segment(10000);
+  schema.add_field(std::make_shared<FieldSchema>(
+      "id", DataType::INT32, false, std::make_shared<InvertIndexParams>(true)));
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  auto payload = [](int row) {
+    const int bucket = row < 16 ? row : row % 4;
+    const size_t bytes = row < 16 ? 64u << 10 : 2u << 10;
+    return std::to_string(100000 + bucket) +
+           std::string(bytes - 6, static_cast<char>('a' + row % 4));
+  };
+  int row = 0;
+  for (int count : {16, 512}) {
+    std::vector<Doc> docs(count);
+    for (auto &doc : docs) {
+      doc.set_pk("p" + std::to_string(row));
+      doc.set<int32_t>("id", row);
+      doc.set<std::string>("payload", payload(row));
+      ++row;
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  SearchQuery q;
+  q.topk_ = 10;
+  q.include_vector_ = false;
+  q.output_fields_ = std::vector<std::string>{"payload"};
+
+  // Six warm rows occupy 384 KiB. Growing the data buffer for four more
+  // rows can fail while block 1 is pinned. Streaming just those four rows
+  // fits, but decoding block 0 again would exceed the same total budget.
+  auto &mem = ailego::MemoryLimitPool::get_instance();
+  auto check_query = [&](size_t kib) {
+    SCOPED_TRACE(kib);
+    SCOPED_TRACE(q.filter_);
+    for (int i = 0; i < 5; ++i) {
+      ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+    }
+    const size_t available = mem.available();
+    ASSERT_GT(available, kib << 10);
+    auto warm = collection_->fetch({"p0"});
+    ASSERT_TRUE(warm.has_value()) << warm.error().message();
+    ASSERT_NE(warm->at("p0"), nullptr);
+    ASSERT_EQ(warm->at("p0")->get<std::string>("payload"), payload(0));
+
+    // Include the warm column in the budget without evicting it.
+    const size_t charge = available - (kib << 10);
+    ASSERT_TRUE(mem.try_charge_external(charge));
+    AILEGO_DEFER([&]() { mem.release_external(charge); });
+
+    probe_->fetch_shared_block_scans = 0;
+    auto result = collection_->query(q);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(result->size(), 10u);
+    std::set<std::string> seen;
+    for (const auto &doc : *result) {
+      ASSERT_NE(doc, nullptr);
+      ASSERT_TRUE(seen.insert(doc->pk()).second);
+      const int id = std::stoi(doc->pk().substr(1));
+      ASSERT_GE(id, 10);
+      ASSERT_LT(id, 20);
+      EXPECT_EQ(doc->pk(), "p" + std::to_string(id));
+      auto value = doc->get<std::string>("payload");
+      ASSERT_TRUE(value.has_value());
+      const auto expected = payload(id);
+      ASSERT_EQ(value->size(), expected.size());
+      EXPECT_EQ(*value, expected);
+    }
+  };
+
+  for (size_t kib : {2048u, 2080u, 2112u, 2144u}) {
+    q.filter_ = "id >= 10 AND id < 20";
+    ASSERT_NO_FATAL_FAILURE(check_query(kib));
+    // This fixture can convert range predicates to forward scans. IN keeps
+    // the same rows on the inverted index path through fetch_blocks_result.
+    q.filter_ = "id IN (10,11,12,13,14,15,16,17,18,19)";
+    ASSERT_NO_FATAL_FAILURE(check_query(kib));
+    EXPECT_GT(probe_->fetch_shared_block_scans.load(), 0);
+  }
+
+  // The selected strings alone require 392 KiB.
+  Pressure tight(256u << 10);
+  ASSERT_TRUE(tight.active());
+  auto result = collection_->query(q);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+}
+
 TEST_P(ParquetReadBudgetTest, MultiBlockListCopyOomNeverPublishesPartialRows) {
   // Reproduces R12-F6: when copying a cached multi-block nested list column
   // hits OOM mid-row (Arrow ListBuilder advances parent length_ before child

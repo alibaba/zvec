@@ -546,7 +546,9 @@ arrow::Status ReserveSelectedBytes(const arrow::ChunkedArray &column,
 
 arrow::Status AppendSelectedRows(const arrow::ChunkedArray &column,
                                  detail::SelectedRowsPlan &plan,
-                                 arrow::ArrayBuilder *builder) {
+                                 arrow::ArrayBuilder *builder,
+                                 bool *builder_untouched = nullptr) {
+  if (builder_untouched) *builder_untouched = false;
   ARROW_RETURN_NOT_OK(plan.prepare(column));
   arrow::Status status;
   const bool handled =
@@ -558,7 +560,11 @@ arrow::Status AppendSelectedRows(const arrow::ChunkedArray &column,
           status = ReserveSelectedBytes<typename Traits::Array,
                                         typename Traits::Builder>(column, plan,
                                                                   builder);
-          if (!status.ok()) return;
+          if (!status.ok()) {
+            // No row from this group has been appended yet.
+            if (builder_untouched) *builder_untouched = true;
+            return;
+          }
         }
         status =
             AppendTypedRows<typename Traits::Array, typename Traits::Builder>(
@@ -619,19 +625,21 @@ enum class GatherFailureKind {
 arrow::Status GatherColumn(const ParquetFileContext &context, int column,
                            int group, int64_t expected_rows,
                            detail::SelectedRowsPlan &plan,
-                           arrow::ArrayBuilder *builder,
-                           bool allow_cached_copy,
+                           arrow::ArrayBuilder *builder, bool allow_cached_copy,
+                           bool allow_copy_oom_stream_retry,
                            GatherFailureKind *failure_kind) {
   if (failure_kind) *failure_kind = GatherFailureKind::kNone;
   auto &pool = ParquetBufferPool::get_instance();
   if (allow_cached_copy) {
     arrow::Status failure;
     arrow::Status append_status;
+    bool builder_untouched = false;
     const bool ok = pool.read_owned_column(
         context, column, group,
         [&](const arrow::ChunkedArray &data) {
           if (data.length() != expected_rows) return false;
-          append_status = AppendSelectedRows(data, plan, builder);
+          append_status =
+              AppendSelectedRows(data, plan, builder, &builder_untouched);
           if (!append_status.ok() && !append_status.IsOutOfMemory())
             LOG_ERROR("Append forward row failed: %s",
                       append_status.ToString().c_str());
@@ -647,15 +655,16 @@ arrow::Status GatherColumn(const ParquetFileContext &context, int column,
         return failure;
       }
     } else if (!append_status.ok()) {
-      // Copy-phase failure while the cached full column was pinned. Arrow
-      // builders (e.g. ListBuilder) can advance length before a child OOM, so
-      // never resume on this builder; let the caller discard and rebuild.
-      if (append_status.IsOutOfMemory() &&
-          detail::parquet_footer_refusal_bytes(append_status) == 0 &&
-          failure_kind) {
-        *failure_kind = GatherFailureKind::kCopyOom;
+      if (!allow_copy_oom_stream_retry || !append_status.IsOutOfMemory() ||
+          detail::parquet_footer_refusal_bytes(append_status) > 0) {
+        return append_status;
       }
-      return append_status;
+      // Only a failed byte reservation can reuse the completed prefix.
+      // A ListBuilder may advance its parent before a child append fails.
+      if (!builder_untouched) {
+        if (failure_kind) *failure_kind = GatherFailureKind::kCopyOom;
+        return append_status;
+      }
     } else {
       return arrow::Status::ExecutionError("Failed to gather Parquet column");
     }
@@ -1022,14 +1031,14 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_blocks_result(
                               allow_copy_oom_stream_retry));
         continue;
       }
-      auto build_column = [&](bool allow_cached_copy,
+      size_t failed_group = starts.size();
+      auto build_column = [&](size_t cache_until,
                               GatherFailureKind *failure_kind)
           -> arrow::Result<std::shared_ptr<arrow::Array>> {
-        if (failure_kind) *failure_kind = GatherFailureKind::kNone;
         arrow::MemoryPool *builder_pool =
-            (allow_cached_copy && !allow_copy_oom_stream_retry)
-                ? detail::parquet_non_evicting_memory_pool()
-                : mem_pool;
+            allow_copy_oom_stream_retry
+                ? mem_pool
+                : detail::parquet_non_evicting_memory_pool();
         ARROW_ASSIGN_OR_RAISE(auto builder,
                               arrow::MakeBuilder(fields[i]->type(),
                                                  builder_pool));
@@ -1038,10 +1047,14 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_blocks_result(
           const auto &key = rows[starts[g]];
           const auto &store = *blocks[key.block].store;
           detail::SelectedRowsPlan row_plan(local[g]);
-          ARROW_RETURN_NOT_OK(GatherColumn(
+          auto status = GatherColumn(
               *store.file_context_, column_ids[key.block], key.group,
               store.row_group_row_nums_[key.group], row_plan, builder.get(),
-              allow_cached_copy, failure_kind));
+              g < cache_until, allow_copy_oom_stream_retry, failure_kind);
+          if (!status.ok()) {
+            failed_group = g;
+            return status;
+          }
         }
         ARROW_ASSIGN_OR_RAISE(auto result, builder->Finish());
         if (needs_reordering) {
@@ -1054,10 +1067,11 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_blocks_result(
         return result;
       };
       GatherFailureKind failure_kind = GatherFailureKind::kNone;
-      auto array_res = build_column(/*allow_cached_copy=*/true, &failure_kind);
+      auto array_res = build_column(starts.size(), &failure_kind);
       if (!array_res.ok() && allow_copy_oom_stream_retry &&
           failure_kind == GatherFailureKind::kCopyOom) {
-        array_res = build_column(/*allow_cached_copy=*/false, nullptr);
+        // Rebuild once. Earlier groups can still use their cached columns.
+        array_res = build_column(failed_group, nullptr);
       }
       ARROW_ASSIGN_OR_RAISE(arrays[i], std::move(array_res));
     }
@@ -1186,32 +1200,35 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_result(
   }
 
   for (size_t i = 0; i < columns.size(); ++i) {
-    auto build_column = [&](bool allow_cached_copy,
-                            GatherFailureKind *failure_kind)
+    size_t failed_group = groups.size();
+    auto build_column = [&](size_t cache_until, GatherFailureKind *failure_kind)
         -> arrow::Result<std::shared_ptr<arrow::Array>> {
-      if (failure_kind) *failure_kind = GatherFailureKind::kNone;
       arrow::MemoryPool *builder_pool =
-          (allow_cached_copy && !allow_copy_oom_stream_retry)
-              ? detail::parquet_non_evicting_memory_pool()
-              : mem_pool;
+          allow_copy_oom_stream_retry
+              ? mem_pool
+              : detail::parquet_non_evicting_memory_pool();
       ARROW_ASSIGN_OR_RAISE(
           auto builder, arrow::MakeBuilder(fields[i]->type(), builder_pool));
       ARROW_RETURN_NOT_OK(builder->Reserve(indices.size()));
-      for (const auto &group : groups) {
+      for (size_t g = 0; g < groups.size(); ++g) {
+        const auto &group = groups[g];
         detail::SelectedRowsPlan plan(group.rows);
-        ARROW_RETURN_NOT_OK(GatherColumn(*file_context_, column_ids[i],
-                                         group.id,
-                                         row_group_row_nums_[group.id], plan,
-                                         builder.get(), allow_cached_copy,
-                                         failure_kind));
+        auto status = GatherColumn(*file_context_, column_ids[i], group.id,
+                                   row_group_row_nums_[group.id], plan,
+                                   builder.get(), g < cache_until,
+                                   allow_copy_oom_stream_retry, failure_kind);
+        if (!status.ok()) {
+          failed_group = g;
+          return status;
+        }
       }
       return builder->Finish();
     };
     GatherFailureKind failure_kind = GatherFailureKind::kNone;
-    auto array_res = build_column(/*allow_cached_copy=*/true, &failure_kind);
+    auto array_res = build_column(groups.size(), &failure_kind);
     if (!array_res.ok() && allow_copy_oom_stream_retry &&
         failure_kind == GatherFailureKind::kCopyOom) {
-      array_res = build_column(/*allow_cached_copy=*/false, nullptr);
+      array_res = build_column(failed_group, nullptr);
     }
     ARROW_ASSIGN_OR_RAISE(auto array, std::move(array_res));
     arrays.push_back(std::move(array));
