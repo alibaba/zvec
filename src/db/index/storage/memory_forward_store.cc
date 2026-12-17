@@ -290,7 +290,8 @@ Status MemForwardStore::flush() {
 }
 
 Status MemForwardStore::flush_locked() {
-  if (cache_.empty() && batches_.empty()) {
+  if (cache_.empty() &&
+      (batches_.empty() || flushed_batches_ == batches_.size())) {
     return Status::OK();
   }
 
@@ -385,7 +386,7 @@ Status MemForwardStore::flush_locked() {
   return Status::OK();
 }
 
-Status MemForwardStore::close() {
+Status MemForwardStore::close(bool keep_batches) {
   // Exclusive: flush_locked() and the clears below rewrite cache_/batches_.
   std::lock_guard lock(cache_mtx_);
   if (!cache_.empty() || !batches_.empty()) {
@@ -403,8 +404,10 @@ Status MemForwardStore::close() {
     }
     writer_.reset();
   }
-  batches_.clear();
-  cache_.clear();
+  if (!keep_batches) {
+    batches_.clear();
+    cache_.clear();
+  }
   return Status::OK();
 }
 

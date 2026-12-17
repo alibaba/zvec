@@ -45,6 +45,7 @@
 #include "db/common/global_resource.h"
 #include "db/common/profiler.h"
 #include "db/common/typedef.h"
+#include "db/common/unpublished_artifact_guard.h"
 #include "db/common/utils.h"
 #include "db/doc_iterator_internal.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
@@ -215,7 +216,8 @@ class CollectionImpl : public Collection {
   Status commit_schema_change_with_new_writing_segment(
       const CollectionSchema::Ptr &new_schema,
       const Segment::Ptr &old_writing_segment, const Version &old_version,
-      Version *new_version, uint64_t writing_min_doc_id);
+      Version *new_version, uint64_t writing_min_doc_id,
+      const std::function<void()> &on_committed = nullptr);
 
   Result<WriteResults> write_impl(std::vector<Doc> &docs, WriteMode mode);
 
@@ -748,7 +750,11 @@ Status CollectionImpl::create_index(const std::string &column_name,
 
   s = commit_schema_change_with_new_writing_segment(
       new_schema, old_writing_segment, old_version, &new_version,
-      writing_min_doc_id);
+      writing_min_doc_id, [&]() {
+        for (auto &task : tasks) {
+          task->disarm_unpublished_artifacts();
+        }
+      });
   CHECK_RETURN_STATUS(s);
 
   // 4. remove old segments or block
@@ -920,7 +926,11 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
 
   s = commit_schema_change_with_new_writing_segment(
       new_schema, old_writing_segment, old_version, &new_version,
-      writing_min_doc_id);
+      writing_min_doc_id, [&]() {
+        for (auto &task : tasks) {
+          task->disarm_unpublished_artifacts();
+        }
+      });
   CHECK_RETURN_STATUS(s);
 
   // 4. remove old segments or block
@@ -1014,13 +1024,10 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
   // End of phase 2 (still lock-free): move built tmp segments to their
   // final paths and open them before the manifest is persisted, so a
   // failure aborts cleanly without a version/disk mismatch.
+  // Declare moved_artifacts before opened_segments so open handles close
+  // before any cleanup removes the moved directories.
+  UnpublishedArtifactGuard moved_artifacts;
   std::vector<Segment::Ptr> opened_segments;
-  std::vector<std::string> moved_dirs;
-  auto cleanup_moved_dirs = [&]() {
-    for (auto &dir : moved_dirs) {
-      FileHelper::RemoveDirectory(dir);
-    }
-  };
   for (auto &task : tasks) {
     auto task_info = task->task_info();
     if (!std::holds_alternative<CompactTask>(task_info)) {
@@ -1037,10 +1044,10 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     auto new_segment_path = FileHelper::MakeSegmentPath(path_, new_segment_id);
 
     if (!FileHelper::MoveDirectory(tmp_segment_path, new_segment_path)) {
-      cleanup_moved_dirs();
       return Status::InternalError("move segment directory failed");
     }
-    moved_dirs.push_back(new_segment_path);
+    task->disarm_unpublished_artifacts();
+    moved_artifacts.add_directory(new_segment_path);
     compact_task.output_segment_meta_->set_id(new_segment_id);
 
     auto new_segment =
@@ -1048,9 +1055,6 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
                       id_map_, delete_store_, version_manager_,
                       SegmentOptions{true, options_.enable_mmap_});
     if (!new_segment.has_value()) {
-      // best-effort cleanup: these directories are not referenced by any
-      // manifest yet, so remove them rather than leaking them on disk
-      cleanup_moved_dirs();
       return new_segment.error();
     }
     opened_segments.push_back(new_segment.value());
@@ -1066,7 +1070,8 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     std::unique_lock schema_lock(schema_handle_mtx_);
     std::lock_guard write_lock(write_mtx_);
 
-    Version new_version = version_manager_->get_current_version();
+    const Version old_version = version_manager_->get_current_version();
+    Version new_version = old_version;
 
     for (auto &task : tasks) {
       auto task_info = task->task_info();
@@ -1097,7 +1102,20 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     CHECK_RETURN_STATUS(s);
 
     s = version_manager_->flush();
-    CHECK_RETURN_STATUS(s);
+    if (!s.ok()) {
+      auto rollback_status = version_manager_->apply(old_version);
+      if (!rollback_status.ok()) {
+        LOG_ERROR("Failed to rollback version after optimize flush error: %s",
+                  rollback_status.message().c_str());
+      }
+      return s;
+    }
+
+    // Disarm all new artifacts immediately after manifest persistence succeeds.
+    moved_artifacts.disarm();
+    for (auto &task : tasks) {
+      task->disarm_unpublished_artifacts();
+    }
 
     // publish new segments, retire compacted inputs and reload rebuilt
     // vector indexes
@@ -1403,9 +1421,10 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   Version old_version = version_manager_->get_current_version();
   Version new_version = old_version;
 
-  // add column on segment manager
-  s = segment_manager_->add_column(field_copy, expression,
-                                   options.concurrency_);
+  // Prepare column across all persisted segments without mutating live state.
+  SegmentManager::PreparedColumnBatch prepared_batch;
+  s = segment_manager_->prepare_add_column(
+      field_copy, expression, options.concurrency_, &prepared_batch);
   CHECK_RETURN_STATUS(s);
 
   auto min_doc_id = writing_segment_->meta()->min_doc_id();
@@ -1413,16 +1432,18 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   // update new version
   new_version.set_schema(*new_schema);
 
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
+  auto new_segment_metas = prepared_batch.segment_metas();
+  for (auto &meta : new_segment_metas) {
     s = new_version.update_persisted_segment_meta(meta);
     CHECK_RETURN_STATUS(s);
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
+      new_schema, old_writing_segment, old_version, &new_version, min_doc_id,
+      [&]() { prepared_batch.disarm_all(); });
   CHECK_RETURN_STATUS(s);
 
+  prepared_batch.publish_and_retire();
   return Status::OK();
 }
 
@@ -1457,8 +1478,8 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
   Version old_version = version_manager_->get_current_version();
   Version new_version = old_version;
 
-  // drop column on segment manager
-  s = segment_manager_->drop_column(column_name);
+  SegmentManager::PreparedColumnBatch prepared_batch;
+  s = segment_manager_->prepare_drop_column(column_name, &prepared_batch);
   CHECK_RETURN_STATUS(s);
 
   auto min_doc_id = writing_segment_->meta()->min_doc_id();
@@ -1466,16 +1487,18 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
   // update new version
   new_version.set_schema(*new_schema);
 
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
+  auto new_segment_metas = prepared_batch.segment_metas();
+  for (auto &meta : new_segment_metas) {
     s = new_version.update_persisted_segment_meta(meta);
     CHECK_RETURN_STATUS(s);
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
+      new_schema, old_writing_segment, old_version, &new_version, min_doc_id,
+      [&]() { prepared_batch.disarm_all(); });
   CHECK_RETURN_STATUS(s);
 
+  prepared_batch.publish_and_retire();
   return Status::OK();
 }
 
@@ -1521,9 +1544,10 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   Version old_version = version_manager_->get_current_version();
   Version new_version = old_version;
 
-  // alter column on segment manager
-  s = segment_manager_->alter_column(column_name, field_copy,
-                                     options.concurrency_);
+  // Prepare column across all persisted segments without mutating live state.
+  SegmentManager::PreparedColumnBatch prepared_batch;
+  s = segment_manager_->prepare_alter_column(
+      column_name, field_copy, options.concurrency_, &prepared_batch);
   CHECK_RETURN_STATUS(s);
 
   auto min_doc_id = writing_segment_->meta()->min_doc_id();
@@ -1531,16 +1555,18 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   // update new version
   new_version.set_schema(*new_schema);
 
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
+  auto new_segment_metas = prepared_batch.segment_metas();
+  for (auto &meta : new_segment_metas) {
     s = new_version.update_persisted_segment_meta(meta);
     CHECK_RETURN_STATUS(s);
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
+      new_schema, old_writing_segment, old_version, &new_version, min_doc_id,
+      [&]() { prepared_batch.disarm_all(); });
   CHECK_RETURN_STATUS(s);
 
+  prepared_batch.publish_and_retire();
   return Status::OK();
 }
 
@@ -1660,7 +1686,8 @@ bool CollectionImpl::need_switch_to_new_segment() const {
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     const CollectionSchema::Ptr &new_schema,
     const Segment::Ptr &old_writing_segment, const Version &old_version,
-    Version *new_version, uint64_t writing_min_doc_id) {
+    Version *new_version, uint64_t writing_min_doc_id,
+    const std::function<void()> &on_committed) {
   if (new_version == nullptr) {
     return Status::InvalidArgument("new_version is null");
   }
@@ -1689,6 +1716,10 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     auto rollback_status = version_manager_->apply(old_version);
     CHECK_RETURN_STATUS(rollback_status);
     return s;
+  }
+
+  if (on_committed) {
+    on_committed();
   }
 
   schema_ = new_schema;

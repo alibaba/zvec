@@ -472,6 +472,160 @@ TEST_P(ForwardFilterCollectionTest, AppendAfterPreparationIsEvaluatedLive) {
   EXPECT_EQ(probe_->views.load(), 0);
 }
 
+#ifndef _WIN32
+TEST_P(ForwardFilterCollectionTest, FlushRetryPreservesDeleteSnapshot) {
+  ASSERT_NO_FATAL_FAILURE(create(10000));
+  // Hide the open writer's path. The write and close succeed, but the
+  // persisted reader cannot open it until the original name is restored.
+  namespace fs = std::filesystem;
+  fs::path file;
+  for (const auto &entry : fs::directory_iterator(path_ + "/0")) {
+    if (entry.path().extension() == (GetParam() ? ".ipc" : ".parquet")) {
+      file = entry.path();
+    }
+  }
+  ASSERT_FALSE(file.empty());
+  const auto hidden = file.string() + ".hidden";
+  fs::rename(file, hidden);
+  const auto failed = collection_->flush();
+  fs::rename(hidden, file);
+  ASSERT_FALSE(failed.ok());
+  auto pending = collection_->fetch({"pk_60", "pk_61"});
+  ASSERT_TRUE(pending.has_value()) << pending.error().message();
+  ASSERT_NE(pending->at("pk_61"), nullptr);
+  EXPECT_EQ(pending->at("pk_61")->get<int32_t>("value"), -1);
+  EXPECT_TRUE(!pending->count("pk_60") || !pending->at("pk_60"));
+  ASSERT_TRUE(collection_->flush().ok());
+  auto before = keys(collection_->query(query("")));
+  ASSERT_EQ(before.size(), 8u);
+  ASSERT_EQ(before.count("pk_60"), 0u);
+  ASSERT_EQ(before.count("pk_61"), 1u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto after = collection_->query(query(""));
+  ASSERT_TRUE(after.has_value()) << after.error().message();
+  EXPECT_EQ(keys(after), before);
+  for (const auto &row : *after) {
+    EXPECT_NE(row->pk(), "pk_60");
+    if (row->pk() == "pk_61") EXPECT_EQ(row->get<int32_t>("value"), -1);
+  }
+}
+
+#endif
+
+TEST_P(ForwardFilterCollectionTest,
+       CrossSegmentDdlFailurePreservesPublishedFiles) {
+  CollectionSchema schema("ddl_failure");
+  schema.set_max_doc_count_per_segment(1000);
+  for (const auto *name : {"value", "other"}) {
+    schema.add_field(std::make_shared<FieldSchema>(
+        name, DataType::INT32, false,
+        std::make_shared<InvertIndexParams>(true)));
+  }
+  auto created = Collection::CreateAndOpen(
+      path_, schema, CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  collection_ = std::move(*created);
+  std::vector<Doc> docs(1004);
+  for (int i = 0; i < 1004; ++i) {
+    docs[i].set_pk("p" + std::to_string(i));
+    docs[i].set<int32_t>("value", i);
+    docs[i].set<int32_t>("other", i - 1000);
+  }
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  for (const auto &s : *inserted) ASSERT_TRUE(s.ok()) << s.message();
+  // Force a real compaction even though the first segment was full.
+  std::vector<std::string> deleted;
+  for (int i = 100; i < 600; ++i) deleted.push_back("p" + std::to_string(i));
+  ASSERT_TRUE(collection_->delete_(deleted).has_value());
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  auto added = collection_->add_column(extra, "value * 2", {1});
+  ASSERT_TRUE(added.ok()) << added.message();
+
+  namespace fs = std::filesystem;
+  auto files = [&]() {
+    std::set<std::string> names;
+    for (const auto &entry : fs::directory_iterator(path_)) {
+      if (!entry.is_directory() || entry.path().stem() == "idmap") continue;
+      names.insert(entry.path().string());
+      for (const auto &file : fs::directory_iterator(entry.path())) {
+        names.insert(file.path().string());
+      }
+    }
+    return names;
+  };
+  const auto before = files();
+  uint32_t next = 0;
+  for (const auto &entry : fs::directory_iterator(path_)) {
+    if (entry.path().stem() == "manifest") {
+      next = std::max(
+          next,
+          static_cast<uint32_t>(
+              std::stoul(entry.path().extension().string().substr(1)) + 1));
+    }
+  }
+  ASSERT_GT(next, 0u);
+  auto check_rows = [&]() {
+    auto rows = collection_->fetch({"p1", "p1003"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    for (int i : {1, 1003}) {
+      const auto &doc = rows->at("p" + std::to_string(i));
+      ASSERT_NE(doc, nullptr);
+      EXPECT_EQ(doc->get<int32_t>("value"), i);
+      EXPECT_EQ(doc->get<int32_t>("extra"), i * 2);
+      EXPECT_EQ(doc->get<int32_t>("other"), i - 1000);
+    }
+  };
+  // Only the second segment divides by zero. With one worker the first
+  // segment has already finished staging its column and index snapshot.
+  auto another =
+      std::make_shared<FieldSchema>("another", DataType::INT32, true,
+                                    std::make_shared<InvertIndexParams>(true));
+  const auto failed = collection_->add_column(another, "100 / other", {1});
+  ASSERT_FALSE(failed.ok());
+  ASSERT_NE(failed.message().find("evaluate expression failed"),
+            std::string::npos)
+      << failed.message();
+  ASSERT_EQ(files(), before);
+  ASSERT_NO_FATAL_FAILURE(check_rows());
+
+  auto fail_commit = [&](auto operation) {
+    // A directory in place of the next manifest rejects publication only
+    // after all segments and index snapshots have been prepared.
+    const auto path =
+        FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, next++);
+    ASSERT_TRUE(fs::create_directory(path));
+    const auto s = operation();
+    ASSERT_TRUE(fs::remove(path));
+    ASSERT_FALSE(s.ok());
+    ASSERT_NE(s.message().find(path), std::string::npos) << s.message();
+    ASSERT_EQ(files(), before);
+    ASSERT_NO_FATAL_FAILURE(check_rows());
+  };
+  ASSERT_NO_FATAL_FAILURE(
+      fail_commit([&]() { return collection_->optimize(OptimizeOptions{1}); }));
+  ASSERT_NO_FATAL_FAILURE(
+      fail_commit([&]() { return collection_->drop_index("value"); }));
+  ASSERT_NO_FATAL_FAILURE(fail_commit([&]() {
+    return collection_->alter_column(
+        "extra", "",
+        std::make_shared<FieldSchema>("extra", DataType::INT64, true), {1});
+  }));
+  ASSERT_NO_FATAL_FAILURE(
+      fail_commit([&]() { return collection_->drop_column("extra"); }));
+  ASSERT_NO_FATAL_FAILURE(fail_commit(
+      [&]() { return collection_->add_column(another, "value + 1", {2}); }));
+  auto retried = collection_->add_column(another, "value + 1", {2});
+  ASSERT_TRUE(retried.ok()) << retried.message();
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_rows());
+  auto rows = collection_->fetch({"p1003"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("p1003"), nullptr);
+  EXPECT_EQ(rows->at("p1003")->get<int32_t>("another"), 1004);
+}
+
 class BufferedReadFailureTest : public ForwardFilterCollectionTest {};
 
 TEST_P(BufferedReadFailureTest, ReadFailureIsNotAMissingKeyOrEmptyResult) {

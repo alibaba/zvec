@@ -22,6 +22,7 @@
 #include <arrow/record_batch.h>
 #include <arrow/status.h>
 #include <zvec/db/index_params.h>
+#include "db/common/unpublished_artifact_guard.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/common/meta.h"
@@ -245,7 +246,17 @@ class SegmentTask {
     return task_info_;
   }
 
+  UnpublishedArtifactGuard &unpublished_artifacts() {
+    return unpublished_artifacts_;
+  }
+
+  void disarm_unpublished_artifacts() noexcept {
+    unpublished_artifacts_.disarm();
+  }
+
  private:
+  // Destroyed after task_info_, so open indexer handles close before cleanup.
+  UnpublishedArtifactGuard unpublished_artifacts_;
   TaskInfo task_info_;
 };
 
@@ -254,15 +265,24 @@ class SegmentHelper {
   static Status Execute(SegmentTask::Ptr &task);
 
  private:
-  static Status ExecuteCompactTask(CompactTask &task);
+  static Status ExecuteCompactTask(
+      CompactTask &task, UnpublishedArtifactGuard *unpublished_artifacts);
 
-  static Status ExecuteCreateVectorIndexTask(CreateVectorIndexTask &task);
+  static Status ExecuteCreateVectorIndexTask(
+      CreateVectorIndexTask &task,
+      UnpublishedArtifactGuard *unpublished_artifacts);
 
-  static Status ExecuteCreateScalarIndexTask(CreateScalarIndexTask &task);
+  static Status ExecuteCreateScalarIndexTask(
+      CreateScalarIndexTask &task,
+      UnpublishedArtifactGuard *unpublished_artifacts);
 
-  static Status ExecuteDropVectorIndexTask(DropVectorIndexTask &task);
+  static Status ExecuteDropVectorIndexTask(
+      DropVectorIndexTask &task,
+      UnpublishedArtifactGuard *unpublished_artifacts);
 
-  static Status ExecuteDropScalarIndexTask(DropScalarIndexTask &task);
+  static Status ExecuteDropScalarIndexTask(
+      DropScalarIndexTask &task,
+      UnpublishedArtifactGuard *unpublished_artifacts);
 
  public:
   static Status ReduceScalar(const CollectionSchema::Ptr schema,

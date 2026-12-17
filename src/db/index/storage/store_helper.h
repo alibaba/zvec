@@ -32,6 +32,7 @@
 #include <zvec/db/schema.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/unpublished_artifact_guard.h"
 #include "db/index/common/meta.h"
 #include "chunked_file_writer.h"
 
@@ -910,7 +911,8 @@ inline arrow::Status WriteColumnInBlocks(
     const std::shared_ptr<arrow::ChunkedArray> &data,
     const std::vector<BlockMeta> &blocks, const std::string &base_path,
     uint32_t segment_id, std::function<BlockID()> allocate_block_id,
-    bool use_parquet, std::vector<BlockMeta> *out) {
+    bool use_parquet, std::vector<BlockMeta> *out,
+    UnpublishedArtifactGuard *artifacts) {
   int offset = 0;
   for (const auto &block : blocks) {
     auto slice = data->Slice(offset, block.doc_count_);
@@ -921,9 +923,15 @@ inline arrow::Status WriteColumnInBlocks(
     BlockID block_id = allocate_block_id();
     std::string path = FileHelper::MakeForwardBlockPath(base_path, segment_id,
                                                         block_id, use_parquet);
+    if (!FileHelper::FileExists(path)) {
+      artifacts->add_file(path);
+    }
     auto writer = ChunkedFileWriter::Open(
         path, physic_schema,
         use_parquet ? FileFormat::PARQUET : FileFormat::IPC);
+    if (!writer) {
+      return arrow::Status::IOError("Failed to open column writer: ", path);
+    }
     ARROW_RETURN_NOT_OK(writer->write(*table));
     ARROW_RETURN_NOT_OK(writer->close());
 
