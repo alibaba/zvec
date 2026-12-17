@@ -265,14 +265,20 @@ INSTANTIATE_TEST_SUITE_P(
         testing::Values(MetricType::kL2sq, MetricType::kInnerProduct,
                         MetricType::kCosine)));
 
-TEST(IVFTurboCompatibility, ReopensLegacyFp32File) {
-  const std::string path = "ivf_turbo_legacy_fp32.index";
+void CheckLegacyFp32File(bool half_postings) {
+  const std::string path = half_postings ? "ivf_legacy_half_postings.index"
+                                         : "ivf_turbo_legacy_fp32.index";
   test_util::RemoveTestFiles(path);
   core::IndexMeta meta;
   meta.set_meta(core::IndexMeta::DT_FP32, kDimension);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params());
   ailego::Params params;
   params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  if (half_postings) {
+    // The legacy builder preserves this descriptor without writing Turbo codes.
+    meta.set_quantizer("Fp32Quantizer", 0, ailego::Params());
+    params.set(core::PARAM_IVF_BUILDER_QUANTIZER_CLASS, "HalfFloatConverter");
+  }
   auto holder =
       std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
           kDimension);
@@ -301,13 +307,18 @@ TEST(IVFTurboCompatibility, ReopensLegacyFp32File) {
   ASSERT_NE(nullptr, index);
   ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, false}));
   SearchResult result;
-  ASSERT_EQ(0, index->search(
-                   VectorData{DenseVector{vector.data()}},
-                   IVFQueryParamBuilder().with_topk(1).with_nprobe(1).build(),
-                   &result));
+  auto query = IVFQueryParamBuilder()
+                   .with_topk(1)
+                   .with_nprobe(1)
+                   .with_fetch_vector(true)
+                   .build();
+  ASSERT_EQ(
+      0, index->search(VectorData{DenseVector{vector.data()}}, query, &result));
   ASSERT_EQ(1U, result.doc_list_.size());
   EXPECT_EQ(29U, result.doc_list_[0].key());
   EXPECT_FLOAT_EQ(0.0f, result.doc_list_[0].score());
+  EXPECT_NE(nullptr, result.doc_list_[0].vector());
+  EXPECT_TRUE(result.reverted_vector_list_.empty());
   VectorDataBuffer fetched;
   ASSERT_EQ(0, index->fetch(29, &fetched));
   EXPECT_EQ(std::string(reinterpret_cast<const char *>(vector.data()),
@@ -315,6 +326,14 @@ TEST(IVFTurboCompatibility, ReopensLegacyFp32File) {
             std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
   ASSERT_EQ(0, index->close());
   test_util::RemoveTestFiles(path);
+}
+
+TEST(IVFTurboCompatibility, ReopensLegacyFp32File) {
+  CheckLegacyFp32File(false);
+}
+
+TEST(IVFTurboCompatibility, LegacyDescriptorDoesNotSelectTurboDecoding) {
+  CheckLegacyFp32File(true);
 }
 
 TEST(IVFTurboCompatibility, RotatedInt8TrainsAndSearchesThroughCentroids) {
