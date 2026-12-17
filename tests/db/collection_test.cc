@@ -17,20 +17,24 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <random>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <arrow/acero/api.h>
 #include <arrow/compute/initialize.h>
 #ifdef _WIN32
@@ -673,6 +677,88 @@ TEST_F(CollectionTest, UpsertsRecoverWhenIdMapIsAheadOfManifest) {
   auto stale = collection_->query(query);
   ASSERT_TRUE(stale.has_value()) << stale.error().message();
   EXPECT_TRUE(stale.value().empty());
+}
+
+TEST_F(CollectionTest, OptimizeKeepsReplayBlockAfterFailedUpsertFlush) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial{make_doc("existing", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1));
+  ASSERT_TRUE(collection_->optimize().ok());
+  std::vector<Doc> second{make_doc("other", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(second), 1));
+
+  // Pause the second optimize after it has compacted both input segments,
+  // while concurrent writes are allowed and before it publishes its version.
+  struct CompactBarrier final : ailego::Logger {
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (std::string_view(format) == "Compacted scalar and scalar index") {
+        compacted.set_value();
+        EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(30)),
+                  std::future_status::ready);
+      }
+    }
+    std::promise<void> compacted;
+    std::promise<void> resume;
+  };
+  auto barrier = std::make_shared<CompactBarrier>();
+  auto previous = ailego::LoggerBroker::Register(barrier);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  auto optimizer =
+      std::async(std::launch::async, [&] { return collection_->optimize(); });
+  uint32_t manifest_id = 0;
+  auto manifest_path = [&] {
+    return FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE,
+                                    manifest_id);
+  };
+  {
+    auto release = ailego::ScopeGuard::Make([&] {
+      barrier->resume.set_value();
+      auto status = optimizer.get();
+      ailego::LoggerBroker::Register(previous);
+      ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
+      EXPECT_TRUE(status.ok()) << status.message();
+    });
+    ASSERT_EQ(
+        barrier->compacted.get_future().wait_for(std::chrono::seconds(10)),
+        std::future_status::ready);
+    for (const auto &entry : std::filesystem::directory_iterator(col_path)) {
+      if (entry.path().stem() == GetFileName(FileID::MANIFEST_FILE)) {
+        manifest_id =
+            std::stoul(entry.path().extension().string().substr(1)) + 1;
+      }
+    }
+    ASSERT_GT(manifest_id, 0u);
+    std::vector<Doc> updates{make_doc("existing", 3)};
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->upsert(updates), 1));
+    ASSERT_TRUE(FileHelper::CreateDirectory(manifest_path()));
+    auto status = collection_->flush();
+    ASSERT_FALSE(status.ok());
+    ASSERT_NE(status.message().find(manifest_path()), std::string::npos);
+    ASSERT_TRUE(FileHelper::RemoveDirectory(manifest_path()));
+  }
+
+  // Block the close-time retry to reopen with exactly the manifest that
+  // optimize published and the WAL left by the failed flush.
+  ASSERT_TRUE(FileHelper::FileExists(manifest_path()));
+  ++manifest_id;
+  ASSERT_TRUE(FileHelper::CreateDirectory(manifest_path()));
+  ASSERT_FALSE(collection_->close().ok());
+  ASSERT_TRUE(FileHelper::RemoveDirectory(manifest_path()));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("existing", 3));
+  ASSERT_NO_FATAL_FAILURE(expect_value("other", 2));
+  SearchQuery query;
+  query.topk_ = 10;
+  query.filter_ = "value = 1";
+  auto stale = collection_->query(query);
+  ASSERT_TRUE(stale.has_value()) << stale.error().message();
+  EXPECT_TRUE(stale->empty());
 }
 
 TEST_F(CollectionTest, Feature_Write_InvalidIdRejectsWholeBatch) {

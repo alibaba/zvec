@@ -23,6 +23,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/ailego/utility/string_helper.h>
@@ -276,7 +277,27 @@ Status VersionManager::remove_persisted_segment_meta(SegmentID id) {
 
 Status VersionManager::flush() {
   std::lock_guard lock(mtx_);
+  return save_locked(current_version_);
+}
 
+Status VersionManager::commit_checkpoint(
+    const SegmentMeta::Ptr &writing_meta,
+    std::optional<uint32_t> delete_snapshot_suffix) {
+  std::lock_guard lock(mtx_);
+  // An optimize commit must always see the WAL replay block and deletion
+  // snapshot from the same successful checkpoint.
+  Version next = current_version_;
+  next.reset_writing_segment_meta(writing_meta);
+  if (delete_snapshot_suffix) {
+    next.set_delete_snapshot_path_suffix(*delete_snapshot_suffix);
+  }
+  auto s = save_locked(next);
+  CHECK_RETURN_STATUS(s);
+  current_version_ = std::move(next);
+  return Status::OK();
+}
+
+Status VersionManager::save_locked(const Version &version) {
   std::string current_path;
   if (version_id_ != 0) {
     current_path =
@@ -284,9 +305,10 @@ Status VersionManager::flush() {
   }
 
   auto s = Version::Save(
-      FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_++),
-      current_version_);
+      FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_),
+      version);
   CHECK_RETURN_STATUS(s);
+  ++version_id_;
 
   if (!current_path.empty()) {
     FileHelper::RemoveFile(current_path);
