@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <list>
 #include <string>
 #include <utility>
-#include <vector>
 #include "db/common/file_helper.h"
 
 namespace zvec {
@@ -12,19 +12,27 @@ namespace zvec {
 // RAII guard for files and directories created before manifest
 // publication. Declare before any open handles (indexers, writers, stores,
 // segments) so handles close before cleanup removes the paths.
-class UnpublishedArtifactGuard {
+template <typename FileOps>
+class BasicUnpublishedArtifactGuard {
  public:
-  UnpublishedArtifactGuard() = default;
-  UnpublishedArtifactGuard(const UnpublishedArtifactGuard &) = delete;
-  UnpublishedArtifactGuard &operator=(const UnpublishedArtifactGuard &) =
-      delete;
+  BasicUnpublishedArtifactGuard() = default;
+  BasicUnpublishedArtifactGuard(const BasicUnpublishedArtifactGuard &) = delete;
+  BasicUnpublishedArtifactGuard &operator=(
+      const BasicUnpublishedArtifactGuard &) = delete;
 
-  ~UnpublishedArtifactGuard() {
+  ~BasicUnpublishedArtifactGuard() noexcept {
+    // Path conversion can allocate. Keep cleaning up even during unwinding.
     for (auto it = files_.rbegin(); it != files_.rend(); ++it) {
-      FileHelper::RemoveFile(*it);
+      try {
+        FileOps::RemoveFile(*it);
+      } catch (...) {
+      }
     }
     for (auto it = dirs_.rbegin(); it != dirs_.rend(); ++it) {
-      FileHelper::RemoveDirectory(*it);
+      try {
+        FileOps::RemoveDirectory(*it);
+      } catch (...) {
+      }
     }
   }
 
@@ -39,19 +47,22 @@ class UnpublishedArtifactGuard {
   // Snapshot creation may leave a partial directory on failure. Never
   // assume ownership of a path that was already there.
   void track_new_directory(const std::string &path) {
-    if (!FileHelper::DirectoryExists(path)) {
+    if (!FileOps::DirectoryExists(path)) {
       add_directory(path);
     }
   }
 
   // A successful build belongs to its enclosing task until publication.
   // Direct segment callers without a task take ownership immediately.
-  void release_to(UnpublishedArtifactGuard *parent) {
-    if (parent) {
-      for (auto &file : files_) parent->add_file(std::move(file));
-      for (auto &dir : dirs_) parent->add_directory(std::move(dir));
+  void release_to(BasicUnpublishedArtifactGuard *parent) noexcept {
+    if (!parent) {
+      disarm();
+      return;
     }
-    disarm();
+    if (parent == this) return;
+    // Transfer existing nodes without allocating or moving individual paths.
+    parent->files_.splice(parent->files_.end(), files_);
+    parent->dirs_.splice(parent->dirs_.end(), dirs_);
   }
 
   void disarm() noexcept {
@@ -60,8 +71,10 @@ class UnpublishedArtifactGuard {
   }
 
  private:
-  std::vector<std::string> files_;
-  std::vector<std::string> dirs_;
+  std::list<std::string> files_;
+  std::list<std::string> dirs_;
 };
+
+using UnpublishedArtifactGuard = BasicUnpublishedArtifactGuard<FileHelper>;
 
 }  // namespace zvec

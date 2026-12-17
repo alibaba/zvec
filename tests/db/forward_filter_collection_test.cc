@@ -28,6 +28,7 @@
 #include <zvec/db/config.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/unpublished_artifact_guard.h"
 #include "db/index/common/version_manager.h"
 
 namespace zvec::test {
@@ -472,6 +473,43 @@ TEST_P(ForwardFilterCollectionTest, AppendAfterPreparationIsEvaluatedLive) {
   EXPECT_EQ(after.count("pk_10001"), 0u);
   EXPECT_GT(probe_->locked.load(), 0);
   EXPECT_EQ(probe_->views.load(), 0);
+}
+
+namespace {
+struct ThrowingFileOps {
+  inline static thread_local std::vector<std::string> removed;
+
+  static void RemoveFile(const std::string &path) {
+    removed.push_back(path);
+    if (path == "bad_file") throw std::bad_alloc();
+  }
+
+  static void RemoveDirectory(const std::string &path) {
+    removed.push_back(path);
+    if (path == "bad_dir") throw std::bad_alloc();
+  }
+};
+}  // namespace
+
+TEST(UnpublishedArtifactGuardTest, CleanupContinuesAfterAllocationFailure) {
+  using Guard = BasicUnpublishedArtifactGuard<ThrowingFileOps>;
+  ThrowingFileOps::removed.clear();
+  {
+    Guard parent;
+    parent.add_file("good_file");
+    parent.add_directory("good_dir");
+    {
+      Guard child;
+      child.add_file("bad_file");
+      child.add_directory("bad_dir");
+      static_assert(noexcept(child.release_to(&parent)));
+      child.release_to(&parent);
+    }
+    EXPECT_TRUE(ThrowingFileOps::removed.empty());
+  }
+  EXPECT_EQ(ThrowingFileOps::removed,
+            (std::vector<std::string>{"bad_file", "good_file", "bad_dir",
+                                      "good_dir"}));
 }
 
 #ifndef _WIN32
