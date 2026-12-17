@@ -345,6 +345,9 @@ int LocalWalFile::append(std::string_view data) {
                             ailego::Crc32c::Hash(data.data(), data.size(), 0)};
 
   std::unique_lock lock(file_mutex_);
+  if (sync_failed_) {
+    return kRejectedAfterSyncFailure;
+  }
   if (!file_.is_valid() || read_only_ || stopping_ || state_ == State::FAILED) {
     return -1;
   }

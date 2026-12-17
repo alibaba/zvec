@@ -176,7 +176,9 @@ TEST_F(WalFileTest, BackgroundFailureStopsWritesAndExplicitSync) {
   ASSERT_EQ(0, wal.append("record"));
   ASSERT_TRUE(wal.wait_for_sync());
   EXPECT_NE(0, wal.flush());
-  EXPECT_NE(0, wal.append("after failure"));
+  const auto before = wal.last_sequence();
+  EXPECT_EQ(WalFile::kRejectedAfterSyncFailure, wal.append("after failure"));
+  EXPECT_EQ(before, wal.last_sequence());
   EXPECT_EQ(1u, wal.calls.load());
 }
 
@@ -286,7 +288,9 @@ TEST_F(WalFileTest, PinnedWalAcknowledgesOnlySuccessfullySyncedRecords) {
   ObservedWal failed("./data.wal.retire_failure");
   ASSERT_EQ(0, failed.open(WalOptions{1, true}));
   failed.fail = true;
-  EXPECT_NE(0, failed.append("threshold sync fails"));
+  const auto result = failed.append("threshold sync fails");
+  EXPECT_NE(0, result);
+  EXPECT_NE(WalFile::kRejectedAfterSyncFailure, result);
   const auto failed_target = failed.last_sequence();
   EXPECT_NE(0, failed.remove());
   EXPECT_NE(0, failed.sync(failed_target));

@@ -6262,6 +6262,13 @@ Status SegmentImpl::append_wal(const Doc &doc) {
   }
 
   auto ret = wal_file_->append(payload);
+  if (ret == WalFile::kRejectedAfterSyncFailure) {
+    // The WAL stays failed and flush must report the original sync error.
+    // This operation did not reach disk and is safe to reject per document.
+    return Status::InternalError("Failed to append WAL: segment[", id(),
+                                 "], pk[", doc.pk_ref(), "], operator[",
+                                 static_cast<int>(doc.get_operator()), "]");
+  }
   if (ret != 0) {
     if (version_manager_) {
       version_manager_->mark_requires_recovery();

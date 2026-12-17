@@ -69,6 +69,10 @@ class WalFile {
                            const WalOptions &wal_options, WalFilePtr *wal_file);
 
  public:
+  // A prior sync failed and this append never started. Other nonzero
+  // returns may follow a partial write or a failed sync of this record.
+  static constexpr int kRejectedAfterSyncFailure = -2;
+
   // The caller owns the bytes. No reference is retained after append returns.
   virtual int append(std::string_view data) = 0;
 
