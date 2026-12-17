@@ -24,6 +24,12 @@ namespace zvec::detail {
 // Arrow buffers can outlive the reader and its cache entry.
 arrow::MemoryPool *parquet_memory_pool();
 
+// Same budgeted backing and accounting as parquet_memory_pool(), but refuses
+// immediately instead of evicting cached Parquet columns/footers. Used for
+// speculative warm-cache copies when the caller can fall back to direct
+// zero-copy doc materialization without destroying cache residency.
+arrow::MemoryPool *parquet_non_evicting_memory_pool();
+
 // Best-effort synchronous eviction in bounded passes until `needed` bytes are
 // available or a pass makes no progress. Callers remain responsible for the
 // real allocation and RSS admission check.

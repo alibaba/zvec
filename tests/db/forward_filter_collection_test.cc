@@ -5017,6 +5017,327 @@ TEST_P(ParquetReadBudgetTest,
   ASSERT_TRUE(reopened.value()->close().ok());
 }
 
+TEST_P(ParquetReadBudgetTest, MultiBlockListCopyOomNeverPublishesPartialRows) {
+  // Reproduces R12-F6: when copying a cached multi-block nested list column
+  // hits OOM mid-row (Arrow ListBuilder advances parent length_ before child
+  // OOM), GatherColumn must discard the dirty builder and rebuild cleanly
+  // rather than skipping the partially written row and publishing an empty
+  // array. Covers ARRAY_INT32 & ARRAY_STRING, middle & last row OOM budgets,
+  // cold & warm cache, and ordered (invert) & unordered (vector) queries.
+  auto &mem = ailego::MemoryLimitPool::get_instance();
+  ASSERT_GT(mem.capacity(), 0u);
+
+  auto hold_headroom = [&](size_t target_headroom, size_t *held_out) {
+    *held_out = 0;
+    const size_t avail = mem.available();
+    if (avail <= target_headroom) return false;
+    const size_t charge = avail - target_headroom;
+    if (!mem.try_charge_external(charge)) return false;
+    *held_out = charge;
+    return true;
+  };
+
+  auto run_case = [&](bool use_string_array) {
+    const std::string tag = use_string_array ? "arr_str" : "arr_i32";
+    SCOPED_TRACE(tag);
+    const std::string dir = path_ + "_f6_" + tag;
+    FileHelper::RemoveDirectory(dir);
+    AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+
+    CollectionSchema schema("f6_" + tag);
+    schema.set_max_doc_count_per_segment(4096);
+    schema.add_field(std::make_shared<FieldSchema>(
+        "id", DataType::INT32, false,
+        std::make_shared<InvertIndexParams>(true)));
+    schema.add_field(std::make_shared<FieldSchema>(
+        "payload",
+        use_string_array ? DataType::ARRAY_STRING : DataType::ARRAY_INT32,
+        false));
+    schema.add_field(std::make_shared<FieldSchema>(
+        "vec", DataType::VECTOR_FP32, 2, false,
+        std::make_shared<FlatIndexParams>(MetricType::L2)));
+
+    constexpr int kBlock0Rows = 1;
+    constexpr int kBlock1Rows = 128;
+    constexpr int kTotalRows = kBlock0Rows + kBlock1Rows;
+    constexpr size_t kIntElems = 8192;   // 32 KiB per row
+    constexpr size_t kStrElems = 512;    // 512 * 64 B = 32 KiB per row
+    constexpr int kQueryRows = 33;       // 1 row from block 0 + 32 from block 1
+
+    auto make_str_elem = [](int row, size_t j) {
+      std::string s(64, static_cast<char>('a' + ((row + j) % 26)));
+      s[0] = static_cast<char>('0' + (row % 10));
+      s[1] = static_cast<char>('0' + ((row / 10) % 10));
+      return s;
+    };
+
+    auto make_doc = [&](int row) {
+      Doc d;
+      d.set_pk("p" + std::to_string(row));
+      d.set<int32_t>("id", row);
+      // Reverse distance order so top-33 vector query visits rows out of order
+      // across both flush blocks (p32 closest, p0 farthest among id < 33).
+      d.set<std::vector<float>>("vec", {static_cast<float>(row), 0.0f});
+      if (use_string_array) {
+        std::vector<std::string> vals;
+        vals.reserve(kStrElems);
+        for (size_t j = 0; j < kStrElems; ++j) {
+          vals.push_back(make_str_elem(row, j));
+        }
+        d.set<std::vector<std::string>>("payload", std::move(vals));
+      } else {
+        std::vector<int32_t> vals(kIntElems);
+        for (size_t j = 0; j < kIntElems; ++j) {
+          vals[j] = row * 100000 + static_cast<int32_t>(j);
+        }
+        d.set<std::vector<int32_t>>("payload", std::move(vals));
+      }
+      return d;
+    };
+
+    {
+      auto created = Collection::CreateAndOpen(
+          dir, schema, CollectionOptions{false, false});
+      ASSERT_TRUE(created.has_value()) << created.error().message();
+      auto col = created.value();
+      std::vector<Doc> b0;
+      b0.push_back(make_doc(0));
+      auto ins0 = col->insert(b0);
+      ASSERT_TRUE(ins0.has_value()) << ins0.error().message();
+      for (const auto &st : *ins0) ASSERT_TRUE(st.ok()) << st.message();
+      ASSERT_TRUE(col->flush().ok());
+
+      std::vector<Doc> b1;
+      b1.reserve(kBlock1Rows);
+      for (int i = kBlock0Rows; i < kTotalRows; ++i) {
+        b1.push_back(make_doc(i));
+      }
+      auto ins1 = col->insert(b1);
+      ASSERT_TRUE(ins1.has_value()) << ins1.error().message();
+      for (const auto &st : *ins1) ASSERT_TRUE(st.ok()) << st.message();
+      ASSERT_TRUE(col->flush().ok());
+      ASSERT_TRUE(col->close().ok());
+    }
+
+    auto opened = Collection::Open(dir, CollectionOptions{true, false});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto col = opened.value();
+    AILEGO_DEFER([&]() { col->close(); });
+
+    auto verify_docs = [&](const DocPtrList &docs) {
+      ASSERT_EQ(docs.size(), static_cast<size_t>(kQueryRows));
+      std::set<std::string> seen;
+      for (const auto &doc : docs) {
+        ASSERT_NE(doc, nullptr);
+        ASSERT_TRUE(seen.insert(doc->pk()).second)
+            << "Duplicate pk: " << doc->pk();
+        const int row = std::stoi(doc->pk().substr(1));
+        ASSERT_GE(row, 0);
+        ASSERT_LT(row, kQueryRows);
+        if (use_string_array) {
+          auto got = doc->get<std::vector<std::string>>("payload");
+          ASSERT_TRUE(got.has_value()) << "Missing payload for " << doc->pk();
+          ASSERT_EQ(got->size(), kStrElems)
+              << "Truncated/empty payload for " << doc->pk();
+          for (size_t j = 0; j < kStrElems; ++j) {
+            ASSERT_EQ((*got)[j], make_str_elem(row, j))
+                << "Corrupted elem " << j << " for " << doc->pk();
+          }
+        } else {
+          auto got = doc->get<std::vector<int32_t>>("payload");
+          ASSERT_TRUE(got.has_value()) << "Missing payload for " << doc->pk();
+          ASSERT_EQ(got->size(), kIntElems)
+              << "Truncated/empty payload for " << doc->pk();
+          for (size_t j = 0; j < kIntElems; ++j) {
+            ASSERT_EQ((*got)[j], row * 100000 + static_cast<int32_t>(j))
+                << "Corrupted elem " << j << " for " << doc->pk();
+          }
+        }
+      }
+    };
+
+    const std::vector<size_t> headrooms = {
+        256u << 10, 512u << 10, 1u << 20, 2u << 20, 5000u << 10};
+    for (bool warm : {false, true}) {
+      for (bool unordered : {false, true}) {
+        for (const size_t headroom : headrooms) {
+          SCOPED_TRACE("warm=" + std::to_string(warm) +
+                       " unordered=" + std::to_string(unordered) +
+                       " headroom=" + std::to_string(headroom));
+          // Start from a clean cache state before each trial.
+          for (int i = 0; i < 8; ++i) {
+            ailego::BlockEvictionQueue::get_instance().batch_recycle(4u << 20);
+          }
+          if (warm) {
+            auto w = col->fetch({"p1"});
+            ASSERT_TRUE(w.has_value()) << w.error().message();
+            ASSERT_NE(w->at("p1"), nullptr);
+          }
+
+          size_t held = 0;
+          ASSERT_TRUE(hold_headroom(headroom, &held));
+          AILEGO_DEFER([&]() {
+            if (held > 0) mem.release_external(held);
+          });
+
+          SearchQuery q;
+          q.topk_ = kQueryRows;
+          q.filter_ = "id < 33";
+          q.output_fields_ = std::vector<std::string>{"payload"};
+          if (unordered) {
+            q.target_.field_name_ = "vec";
+            std::vector<float> qv = {32.0f, 0.0f};
+            q.target_.set_vector(
+                std::string(reinterpret_cast<const char *>(qv.data()),
+                            qv.size() * sizeof(float)));
+          }
+          auto res = col->query(q);
+          if (res.has_value()) {
+            ASSERT_NO_FATAL_FAILURE(verify_docs(res.value()));
+          } else {
+            EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+                << res.error().message();
+          }
+        }
+      }
+    }
+
+    // Genuine unrecoverable OOM (only 16 KiB total headroom, cold cache):
+    // must fail cleanly with RESOURCE_EXHAUSTED rather than publishing
+    // truncated/empty rows.
+    for (int i = 0; i < 8; ++i) {
+      ailego::BlockEvictionQueue::get_instance().batch_recycle(4u << 20);
+    }
+    size_t held = 0;
+    ASSERT_TRUE(hold_headroom(16u << 10, &held));
+    AILEGO_DEFER([&]() {
+      if (held > 0) mem.release_external(held);
+    });
+    SearchQuery q;
+    q.topk_ = kQueryRows;
+    q.filter_ = "id < 33";
+    q.output_fields_ = std::vector<std::string>{"payload"};
+    auto tight = col->query(q);
+    ASSERT_FALSE(tight.has_value());
+    EXPECT_EQ(tight.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+        << tight.error().message();
+  };
+
+  ASSERT_NO_FATAL_FAILURE(run_case(/*use_string_array=*/false));
+  ASSERT_NO_FATAL_FAILURE(run_case(/*use_string_array=*/true));
+}
+
+TEST_P(ParquetReadBudgetTest, WarmBatchCopyOomPreservesDirectDocFallback) {
+  // Reproduces R12-F7: after warming a 4 x 16 KiB string column via single-key
+  // fetch, multi-key Collection::fetch under 4/8/16/24 KiB headroom must not
+  // prematurely evict the warm cached column via read_selected() on copy-phase
+  // OOM. Both batch fetch and subsequent single-key reads must succeed (for
+  // single-file and post-add_column multi-file layouts).
+  auto &mem = ailego::MemoryLimitPool::get_instance();
+  ASSERT_GT(mem.capacity(), 0u);
+
+  const std::string dir = path_ + "_f7_warm_batch";
+  FileHelper::RemoveDirectory(dir);
+  AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+
+  CollectionSchema schema("f7_warm_batch");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(
+      std::make_shared<FieldSchema>("id", DataType::INT32, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+
+  const std::string val_even(16u << 10, 'a');
+  const std::string val_odd(16u << 10, 'b');
+
+  {
+    auto created = Collection::CreateAndOpen(
+        dir, schema, CollectionOptions{false, false});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = created.value();
+    std::vector<Doc> docs(4);
+    for (int i = 0; i < 4; ++i) {
+      docs[i].set_pk("p" + std::to_string(i));
+      docs[i].set<int32_t>("id", i);
+      docs[i].set<std::string>("payload", (i % 2 == 0) ? val_even : val_odd);
+    }
+    auto ins = col->insert(docs);
+    ASSERT_TRUE(ins.has_value()) << ins.error().message();
+    for (const auto &st : *ins) ASSERT_TRUE(st.ok()) << st.message();
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  auto verify_layout = [&](bool expect_extra) {
+    SCOPED_TRACE("expect_extra=" + std::to_string(expect_extra));
+    auto opened = Collection::Open(dir, CollectionOptions{true, false});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto col = opened.value();
+    AILEGO_DEFER([&]() { col->close(); });
+
+    const std::vector<size_t> headrooms = {
+        4u << 10, 8u << 10, 16u << 10, 24u << 10};
+    for (const size_t headroom : headrooms) {
+      SCOPED_TRACE("headroom=" + std::to_string(headroom));
+      // Warm USER_ID + payload (+ extra) columns via single-key fetch.
+      auto warm = col->fetch({"p0"});
+      ASSERT_TRUE(warm.has_value()) << warm.error().message();
+      ASSERT_NE(warm->at("p0"), nullptr);
+      ASSERT_EQ(warm->at("p0")->get<std::string>("payload"), val_even);
+
+      const size_t avail = mem.available();
+      ASSERT_GT(avail, headroom);
+      const size_t charge = avail - headroom;
+      ASSERT_TRUE(mem.try_charge_external(charge));
+      AILEGO_DEFER([&]() { mem.release_external(charge); });
+
+      // Single-key reads succeed from warm cache.
+      auto s0 = col->fetch({"p0"});
+      ASSERT_TRUE(s0.has_value()) << s0.error().message();
+      ASSERT_EQ(s0->at("p0")->get<std::string>("payload"), val_even);
+
+      auto s1 = col->fetch({"p1"});
+      ASSERT_TRUE(s1.has_value()) << s1.error().message();
+      ASSERT_EQ(s1->at("p1")->get<std::string>("payload"), val_odd);
+
+      // Multi-key batch fetch must succeed and preserve warm cache for both
+      // include_vector=true (default) and include_vector=false.
+      for (bool include_vector : {true, false}) {
+        auto batch = col->fetch({"p0", "p1"}, std::nullopt, include_vector);
+        ASSERT_TRUE(batch.has_value())
+            << "include_vector=" << include_vector << " "
+            << batch.error().message();
+        ASSERT_NE(batch->at("p0"), nullptr);
+        ASSERT_NE(batch->at("p1"), nullptr);
+        EXPECT_EQ(batch->at("p0")->get<std::string>("payload"), val_even);
+        EXPECT_EQ(batch->at("p1")->get<std::string>("payload"), val_odd);
+        if (expect_extra) {
+          EXPECT_EQ(batch->at("p0")->get<int32_t>("extra"), 0);
+          EXPECT_EQ(batch->at("p1")->get<int32_t>("extra"), 2);
+        }
+      }
+
+      // Subsequent single-key fetch under the exact same external pressure must
+      // still succeed because the warm cache was not evicted.
+      auto after = col->fetch({"p0"});
+      ASSERT_TRUE(after.has_value()) << after.error().message();
+      EXPECT_EQ(after->at("p0")->get<std::string>("payload"), val_even);
+    }
+  };
+
+  ASSERT_NO_FATAL_FAILURE(verify_layout(/*expect_extra=*/false));
+
+  // Verify post-add_column multi-file layout preserves the same behavior.
+  {
+    auto writable = Collection::Open(dir, CollectionOptions{false, false});
+    ASSERT_TRUE(writable.has_value()) << writable.error().message();
+    auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+    ASSERT_TRUE(writable.value()->add_column(extra, "id * 2").ok());
+    ASSERT_TRUE(writable.value()->close().ok());
+  }
+  ASSERT_NO_FATAL_FAILURE(verify_layout(/*expect_extra=*/true));
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 

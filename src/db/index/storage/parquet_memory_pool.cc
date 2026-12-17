@@ -21,10 +21,12 @@ namespace {
 using Budget = ailego::MemoryLimitPool;
 // The reader can already hold buffers needed for this decode. Reclaim
 // idle entries, but do not wait for the reader's own reservations.
+template <bool AllowEvict>
 struct Heap : ailego::BudgetedAllocator<uint8_t> {
   uint8_t *allocate(size_t bytes) {
-    return allocate_with_policy(bytes,
-                                Budget::PendingAllocation::Kind::kExternal);
+    return allocate_with_policy(
+        bytes, AllowEvict ? Budget::PendingAllocation::Kind::kExternal
+                          : Budget::PendingAllocation::Kind::kLockedExternal);
   }
 };
 
@@ -39,6 +41,12 @@ struct Allocation {
 
 thread_local size_t g_last_refused_bytes = 0;
 
+arrow::internal::MemoryPoolStats &shared_parquet_pool_stats() {
+  static auto *stats = new arrow::internal::MemoryPoolStats();
+  return *stats;
+}
+
+template <bool AllowEvict>
 class ParquetMemoryPool final : public arrow::MemoryPool {
  public:
   arrow::Status Allocate(int64_t size, int64_t alignment,
@@ -62,18 +70,20 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     try {
       if (bytes >= kMapThreshold && budget.capacity()) {
         mapping = budget.try_acquire_workspace_buffer(bytes, false);
-        if (!mapping) {
-          const size_t needed = Budget::workspace_buffer_charge(bytes);
-          auto &queue = ailego::BlockEvictionQueue::get_instance();
-          constexpr int kMaxReclaimPasses = 512;
-          for (int pass = 0; pass < kMaxReclaimPasses && !mapping; ++pass) {
-            const size_t before = budget.available();
-            const size_t shortfall =
-                needed > before ? (needed - before) : needed;
-            const size_t evicted = queue.reclaim_for_allocation(shortfall);
-            mapping = budget.try_acquire_workspace_buffer(bytes, false);
-            if (!mapping && evicted == 0 && budget.available() <= before) {
-              break;
+        if constexpr (AllowEvict) {
+          if (!mapping) {
+            const size_t needed = Budget::workspace_buffer_charge(bytes);
+            auto &queue = ailego::BlockEvictionQueue::get_instance();
+            constexpr int kMaxReclaimPasses = 512;
+            for (int pass = 0; pass < kMaxReclaimPasses && !mapping; ++pass) {
+              const size_t before = budget.available();
+              const size_t shortfall =
+                  needed > before ? (needed - before) : needed;
+              const size_t evicted = queue.reclaim_for_allocation(shortfall);
+              mapping = budget.try_acquire_workspace_buffer(bytes, false);
+              if (!mapping && evicted == 0 && budget.available() <= before) {
+                break;
+              }
             }
           }
         }
@@ -83,10 +93,10 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
         }
         base = mapping->data;
       } else {
-        base = Heap().allocate(bytes);
+        base = Heap<AllowEvict>().allocate(bytes);
       }
     } catch (const std::bad_alloc &) {
-      g_last_refused_bytes = Heap::charge_bytes(bytes);
+      g_last_refused_bytes = Heap<AllowEvict>::charge_bytes(bytes);
       return arrow::Status::OutOfMemory("Parquet allocation refused: ", size);
     }
     // The prefix always leaves room for the header and alignment padding.
@@ -132,7 +142,7 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     if (allocation.mapping) {
       Budget::get_instance().release_workspace_buffer(allocation.mapping);
     } else {
-      Heap().deallocate(allocation.base, 0);
+      Heap<AllowEvict>().deallocate(allocation.base, 0);
     }
     stats_.DidFreeBytes(size);
   }
@@ -150,14 +160,14 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     return stats_.num_allocations();
   }
   std::string backend_name() const override {
-    return "zvec-parquet";
+    return AllowEvict ? "zvec-parquet" : "zvec-parquet-non-evicting";
   }
 
  private:
   static Allocation *header(uint8_t *ptr) {
     return reinterpret_cast<Allocation *>(ptr - sizeof(Allocation));
   }
-  arrow::internal::MemoryPoolStats stats_;
+  arrow::internal::MemoryPoolStats &stats_ = shared_parquet_pool_stats();
 };
 
 class ParquetFooterBudgetDetail final : public arrow::StatusDetail {
@@ -189,7 +199,12 @@ class ParquetFooterBudgetDetail final : public arrow::StatusDetail {
 arrow::MemoryPool *parquet_memory_pool() {
   // Arrow stores a raw pool pointer. Cached arrays may be destroyed during
   // static teardown, after the first reader has gone away.
-  static auto *pool = new ParquetMemoryPool();
+  static auto *pool = new ParquetMemoryPool<true>();
+  return pool;
+}
+
+arrow::MemoryPool *parquet_non_evicting_memory_pool() {
+  static auto *pool = new ParquetMemoryPool<false>();
   return pool;
 }
 

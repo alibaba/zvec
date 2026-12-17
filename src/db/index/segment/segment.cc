@@ -476,19 +476,33 @@ class SegmentImpl : public Segment,
 
   // Require seg_mtx_; the public fetch() overloads take it before entering, so
   // a nested fetch never locks it twice.
+  static arrow::Result<TablePtr> fetch_store_result(
+      BaseForwardStore *store, const std::vector<std::string> &columns,
+      const std::vector<int> &indices, bool allow_copy_oom_stream_retry) {
+    if (!allow_copy_oom_stream_retry) {
+      if (auto *buffered = dynamic_cast<BufferPoolForwardStore *>(store)) {
+        return buffered->fetch_result(columns, indices, false);
+      }
+    }
+    return store->fetch_result(columns, indices);
+  }
+
   arrow::Result<TablePtr> fetch_unsafe(
       const std::vector<std::string> &columns,
-      const std::vector<int> &segment_doc_ids) const;
+      const std::vector<int> &segment_doc_ids,
+      bool allow_copy_oom_stream_retry = true) const;
   arrow::Result<ExecBatchPtr> fetch_exec_unsafe(
       const std::vector<std::string> &columns, int segment_doc_id) const;
   arrow::Result<TablePtr> fetch_normal(
       const std::vector<std::string> &columns,
       const std::shared_ptr<arrow::Schema> &result_schema,
-      const std::vector<int> &segment_doc_ids) const;
+      const std::vector<int> &segment_doc_ids,
+      bool allow_copy_oom_stream_retry = true) const;
   arrow::Result<TablePtr> fetch_shared_block(
       const std::vector<std::string> &columns,
       const std::shared_ptr<arrow::Schema> &result_schema,
-      const std::vector<int> &segment_doc_ids) const;
+      const std::vector<int> &segment_doc_ids,
+      bool allow_copy_oom_stream_retry = true) const;
 
   // For performance tuning
   TablePtr fetch_perf(const std::vector<std::string> &columns,
@@ -2057,7 +2071,8 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
         for (size_t i = 0; i < count; ++i) {
           chunk_rows[i] = targets[start + i].row - block_row_begin;
         }
-        table_res = direct_store->fetch_result(store_columns, chunk_rows);
+        table_res = fetch_store_result(direct_store, store_columns, chunk_rows,
+                                       /*allow_copy_oom_stream_retry=*/false);
         if (table_res.ok()) {
           if (table_matches_schema(*table_res, count)) {
             table_validated = true;
@@ -2072,7 +2087,8 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
         for (size_t i = 0; i < count; ++i) {
           chunk_rows[i] = targets[start + i].row;
         }
-        table_res = fetch_unsafe(store_columns, chunk_rows);
+        table_res = fetch_unsafe(store_columns, chunk_rows,
+                                 /*allow_copy_oom_stream_retry=*/false);
       }
 
       if (!table_res.ok()) {
@@ -3426,7 +3442,8 @@ const std::vector<uint64_t> *SegmentImpl::get_fetch_perf_chunk_offsets(
 arrow::Result<TablePtr> SegmentImpl::fetch_shared_block(
     const std::vector<std::string> &columns,
     const std::shared_ptr<arrow::Schema> &result_schema,
-    const std::vector<int> &segment_doc_ids) const {
+    const std::vector<int> &segment_doc_ids,
+    bool allow_copy_oom_stream_retry) const {
   if (columns.empty() || segment_doc_ids.empty()) return TablePtr(nullptr);
   size_t row_id_column = columns.size();
   for (size_t i = 0; i < columns.size(); ++i) {
@@ -3538,13 +3555,15 @@ arrow::Result<TablePtr> SegmentImpl::fetch_shared_block(
                   [&](int row) { return row >= begin && row < end; })) {
     arrow::Result<TablePtr> gathered;
     if (begin == 0) {
-      gathered = store->fetch_result(stored_columns, segment_doc_ids);
+      gathered = fetch_store_result(store, stored_columns, segment_doc_ids,
+                                    allow_copy_oom_stream_retry);
     } else {
       std::vector<int> rows;
       rows.reserve(segment_doc_ids.size());
       for (int row : segment_doc_ids)
         rows.push_back(static_cast<int>(row - begin));
-      gathered = store->fetch_result(stored_columns, rows);
+      gathered = fetch_store_result(store, stored_columns, rows,
+                                    allow_copy_oom_stream_retry);
     }
     if (!gathered.ok()) {
       if (gathered.status().IsOutOfMemory()) return gathered.status();
@@ -3625,7 +3644,7 @@ arrow::Result<TablePtr> SegmentImpl::fetch_shared_block(
           selected.emplace_back(output++, run.group->rows[run.offset + row]);
       }
       auto table = BufferPoolForwardStore::fetch_blocks_result(
-          stored_columns, requests, output);
+          stored_columns, requests, output, allow_copy_oom_stream_retry);
       if (!table.ok()) {
         if (table.status().IsOutOfMemory()) return table.status();
       } else if (*table) {
@@ -3636,7 +3655,8 @@ arrow::Result<TablePtr> SegmentImpl::fetch_shared_block(
 
   for (auto &entry : groups) {
     auto &group = entry.second;
-    auto res = group.store->fetch_result(stored_columns, group.rows);
+    auto res = fetch_store_result(group.store, stored_columns, group.rows,
+                                  allow_copy_oom_stream_retry);
     if (!res.ok()) {
       if (res.status().IsOutOfMemory()) return res.status();
       return TablePtr(nullptr);
@@ -3665,9 +3685,12 @@ arrow::Result<TablePtr> SegmentImpl::fetch_shared_block(
 arrow::Result<TablePtr> SegmentImpl::fetch_normal(
     const std::vector<std::string> &columns,
     const std::shared_ptr<arrow::Schema> &result_schema,
-    const std::vector<int> &segment_doc_ids) const {
+    const std::vector<int> &segment_doc_ids,
+    bool allow_copy_oom_stream_retry) const {
   ARROW_ASSIGN_OR_RAISE(
-      auto shared, fetch_shared_block(columns, result_schema, segment_doc_ids));
+      auto shared,
+      fetch_shared_block(columns, result_schema, segment_doc_ids,
+                         allow_copy_oom_stream_retry));
   if (shared) {
     return shared;
   }
@@ -3793,8 +3816,9 @@ arrow::Result<TablePtr> SegmentImpl::fetch_normal(
     if (block_index >= 0 &&
         block_index < static_cast<int>(persist_stores_.size())) {
       ARROW_ASSIGN_OR_RAISE(
-          block_table, persist_stores_[block_index]->fetch_result(
-                           fetch_columns, fetch_block_rows));
+          block_table,
+          fetch_store_result(persist_stores_[block_index].get(), fetch_columns,
+                             fetch_block_rows, allow_copy_oom_stream_retry));
     } else if (block_index == -1 && memory_store_) {
       ARROW_ASSIGN_OR_RAISE(
           block_table,
@@ -4096,7 +4120,8 @@ arrow::Result<arrow::FieldVector> SegmentImpl::forward_fields_unsafe(
 
 arrow::Result<TablePtr> SegmentImpl::fetch_unsafe(
     const std::vector<std::string> &columns,
-    const std::vector<int> &segment_doc_ids) const {
+    const std::vector<int> &segment_doc_ids,
+    bool allow_copy_oom_stream_retry) const {
   if (!validate(columns)) {
     return arrow::Status::Invalid("Invalid fetch columns");
   }
@@ -4133,7 +4158,8 @@ arrow::Result<TablePtr> SegmentImpl::fetch_unsafe(
     }
     return table;
   }
-  return fetch_normal(columns, result_schema, segment_doc_ids);
+  return fetch_normal(columns, result_schema, segment_doc_ids,
+                      allow_copy_oom_stream_retry);
 }
 
 namespace {

@@ -61,6 +61,10 @@ class BufferPoolForwardStore
       const std::vector<std::string> &columns,
       const std::vector<int> &indices) override;
 
+  arrow::Result<TablePtr> fetch_result(const std::vector<std::string> &columns,
+                                       const std::vector<int> &indices,
+                                       bool allow_copy_oom_stream_retry);
+
   struct FetchBlock {
     BufferPoolForwardStore *store;
     // (request output position, block-local row)
@@ -75,7 +79,8 @@ class BufferPoolForwardStore
 
   static arrow::Result<TablePtr> fetch_blocks_result(
       const std::vector<std::string> &columns,
-      const std::vector<FetchBlock> &blocks, int row_count);
+      const std::vector<FetchBlock> &blocks, int row_count,
+      bool allow_copy_oom_stream_retry = true);
 
   /// Fetch specific columns and row indices from the data source
   /// \param columns The list of column names to fetch
