@@ -106,6 +106,8 @@ struct FtsQueryParams {
   // Stable bitmap membership may be checked at TopK admission. Other
   // predicates are evaluated by the iterator before scoring.
   bool bitmap_filter{false};
+  // The planner validates its shared AST before dispatching to segments.
+  bool budget_checked{false};
 };
 
 /*! Per-segment statistics needed by the FTS reducer for doc_id remapping.

@@ -326,6 +326,9 @@ Result<FtsCondInfo::Ptr> SQLEngineImpl::parse_fts_query(
     }
   }
 
+  auto budget = fts::CheckQueryBudget(*ast);
+  CHECK_RETURN_STATUS_EXPECTED(budget);
+
   // Structural rewrite: dedup repeated terms (collapsed into a single node
   // with summed boost), flatten same-type composites for better WAND pruning,
   // propagate EmptyNode, and detect must/must_not contradictions. The pre-
@@ -334,6 +337,9 @@ Result<FtsCondInfo::Ptr> SQLEngineImpl::parse_fts_query(
   // debug logging is enabled.
   LOG_DEBUG("FTS AST before rewrite: %s", ast ? ast->text().c_str() : "<null>");
   fts::simplify(ast);
+  // Summing otherwise valid boosts can overflow during deduplication.
+  budget = fts::CheckQueryBudget(*ast);
+  CHECK_RETURN_STATUS_EXPECTED(budget);
   LOG_DEBUG("FTS AST after rewrite : %s", ast ? ast->text().c_str() : "<null>");
 
   return std::make_shared<FtsCondInfo>(field_name, std::move(ast));

@@ -358,6 +358,39 @@ TEST_F(FtsQueryTest, ReopenRecoversZeroFilledEpochTailAfterLength) {
   EXPECT_EQ((std::set<std::string>{"pk_0", "pk_1"}), keys);
 }
 
+TEST_F(FtsQueryTest, QueryLimitsApplyBeforeDedupAndEmptyPlans) {
+  auto collection =
+      Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});
+  ASSERT_TRUE(collection);
+  std::string repeated, unique;
+  for (size_t i = 0; i <= fts::kMaxQueryTerms; ++i) {
+    repeated += "red ";
+    unique += "word" + std::to_string(i) + " ";
+  }
+  SearchQuery query;
+  query.target_.field_name_ = "content";
+  query.topk_ = 1;
+  for (const char *filter : {"", "title = 'absent'"}) {
+    query.filter_ = filter;
+    for (const auto &clause : {FtsClause{"", repeated}, FtsClause{"", unique},
+                               FtsClause{repeated, ""}}) {
+      query.target_.clause_ = clause;
+      auto hits = (*collection)->query(query);
+      ASSERT_FALSE(hits);
+      EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, hits.error().code());
+    }
+    std::vector<Doc> docs{MakeDoc(0, "one", "red")};
+    if (query.filter_.empty()) {
+      ASSERT_TRUE((*collection)->insert(docs)->front().ok());
+    }
+  }
+  query.filter_.clear();
+  repeated.resize(repeated.size() - 4);
+  query.target_.clause_ = FtsClause{"", repeated};
+  auto hits = (*collection)->query(query);
+  ASSERT_TRUE(hits && hits->size() == 1);
+}
+
 TEST_F(FtsQueryTest, GroupByRejectsFtsTargetOnWritingSegment) {
   auto collection =
       Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});

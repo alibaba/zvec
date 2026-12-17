@@ -136,6 +136,7 @@ Result<IndexResults::Ptr> FtsRecallNode::Recall(
 
   fts::FtsQueryParams params;
   params.topk = query_info->query_topn();
+  params.budget_checked = true;
   // Brute-force path: get_bf_by_keys_and_update also clears invert_filter_
   // when it returns ids, so the filter set below won't double-check them.
   if (auto bf_keys = doc_filter->get_bf_by_keys_and_update(

@@ -14,9 +14,13 @@
 
 #pragma once
 
+#include <zvec/db/status.h>
 #include "fts_query_ast.h"
 
 namespace zvec::fts {
+
+// Charge analyzed occurrences before simplification merges repeated terms.
+Status CheckQueryBudget(const FtsAstNode &ast);
 
 /*! Structural simplification of an FTS AST.
  *

@@ -30,69 +30,12 @@
 #include "iterator/fts_phrase_iterator.h"
 #include "iterator/fts_term_iterator.h"
 #include "posting/bitpacked_posting_list.h"
+#include "fts_ast_rewriter.h"
 #include "fts_doc_term_scan.h"
 #include "fts_pipeline.h"
 #include "fts_utils.h"
 
 namespace zvec::fts {
-namespace {
-
-struct QueryBudget {
-  size_t nodes{0};
-  size_t terms{0};
-  size_t bytes{0};
-
-  Status term(std::string_view value) {
-    // A single lookup borrows its key from the AST. Accept the same uint32
-    // token length as the writing path; compound lookups share a byte budget.
-    constexpr size_t kCompoundBytes = 1024 * 1024;
-    if (++terms > kMaxQueryTerms || value.size() > kMaxTokenBytes ||
-        (terms > 1 && (value.size() > kCompoundBytes ||
-                       bytes > kCompoundBytes - value.size()))) {
-      return {StatusCode::RESOURCE_EXHAUSTED, "FTS query term budget exceeded"};
-    }
-    bytes += value.size();
-    return {};
-  }
-
-  Status check(const FtsAstNode &node, size_t depth = 0) {
-    if (++nodes > 4096 || depth > 128) {
-      return {StatusCode::RESOURCE_EXHAUSTED, "FTS query tree budget exceeded"};
-    }
-    if (!std::isfinite(node.boost) || node.boost < 0) {
-      return Status::InvalidArgument("Invalid FTS scoring weight");
-    }
-    if (node.type() == FtsNodeType::TERM) {
-      return term(static_cast<const TermNode &>(node).term);
-    }
-    if (node.type() == FtsNodeType::PHRASE) {
-      for (const auto &value : static_cast<const PhraseNode &>(node).terms) {
-        auto status = term(value);
-        if (!status.ok()) {
-          return status;
-        }
-      }
-    }
-    if (node.type() == FtsNodeType::AND || node.type() == FtsNodeType::OR) {
-      const auto &children = node.type() == FtsNodeType::AND
-                                 ? static_cast<const AndNode &>(node).children
-                                 : static_cast<const OrNode &>(node).children;
-      for (const auto &child : children) {
-        if (!child) {
-          return Status::InvalidArgument("Null FTS query child");
-        }
-        auto status = check(*child, depth + 1);
-        if (!status.ok()) {
-          return status;
-        }
-      }
-    }
-    return {};
-  }
-};
-
-}  // namespace
-
 // ============================================================
 // Lifecycle
 // ============================================================
@@ -295,9 +238,9 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
         field_name_));
   }
 
-  QueryBudget budget;
-  if (auto status = budget.check(ast); !status.ok()) {
-    return tl::make_unexpected(status);
+  if (!query_params.budget_checked) {
+    auto status = CheckQueryBudget(ast);
+    CHECK_RETURN_STATUS_EXPECTED(status);
   }
   const auto *filter = query_params.filter.get();
   const bool pushdown = filter && !query_params.bitmap_filter;
