@@ -40,7 +40,10 @@ VectorRecallNode::VectorRecallNode(Segment::Ptr segment,
       batch_size_(batch_size),
       fetched_columns_(query_info_->get_selected_scalar_field_names()) {
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
-  if (!table.ok()) return;
+  if (!table.ok()) {
+    schema_status_ = table.status();
+    return;
+  }
   schema_ = (*table)->schema();
   schema_ = Util::append_field(*schema_, FIELD_SCORE, arrow::float32());
   schema_ =

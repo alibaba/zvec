@@ -135,6 +135,9 @@ Result<DocPtrList> SQLEngineImpl::execute(
   }
   auto reader = search_by_query_info(collection, segments, &query_infos);
   if (!reader) {
+    if (reader.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+      return tl::make_unexpected(reader.error());
+    }
     return tl::make_unexpected(Status::InternalError(
         "Execute plan failed (query): ", reader.error().c_str()));
   }
@@ -206,6 +209,9 @@ Result<GroupResults> SQLEngineImpl::execute_group_by(
   }
   auto reader = search_by_query_info(collection, segments, &query_infos);
   if (!reader) {
+    if (reader.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+      return tl::make_unexpected(reader.error());
+    }
     return tl::make_unexpected(Status::InternalError(
         "Execute plan failed (group_by): ", reader.error().c_str()));
   }

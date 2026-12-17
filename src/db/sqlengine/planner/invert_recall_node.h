@@ -35,8 +35,15 @@ class InvertRecallNode : public std::enable_shared_from_this<InvertRecallNode> {
         seg_filter_(segment_->get_filter()),
         batch_size_(batch_size) {
     auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
-    if (!table.ok()) return;
+    if (!table.ok()) {
+      schema_status_ = table.status();
+      return;
+    }
     schema_ = (*table)->schema();
+  }
+
+  const arrow::Status &schema_status() const {
+    return schema_status_;
   }
 
   //! get schema
@@ -60,6 +67,7 @@ class InvertRecallNode : public std::enable_shared_from_this<InvertRecallNode> {
   const std::vector<std::string> &fetched_columns_;
   IndexFilter::Ptr seg_filter_;
   int batch_size_;
+  arrow::Status schema_status_;
   std::shared_ptr<arrow::Schema> schema_;
 };
 

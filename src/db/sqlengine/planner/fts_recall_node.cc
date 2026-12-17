@@ -31,7 +31,10 @@ FtsRecallNode::FtsRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
       fetched_columns_(query_info_->get_selected_scalar_field_names()),
       batch_size_(batch_size) {
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
-  if (!table.ok()) return;
+  if (!table.ok()) {
+    schema_status_ = table.status();
+    return;
+  }
   // Append BM25 score column so downstream fill_doc_score() surfaces it to
   // the Python Doc.score, matching the vector-recall path.
   schema_ =

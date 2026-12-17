@@ -44,6 +44,13 @@ namespace zvec::sqlengine {
 namespace cp = ::arrow::compute;
 namespace ac = ::arrow::acero;
 
+static Status RecallSchemaError(const arrow::Status &status) {
+  if (status.IsOutOfMemory()) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED, status.message());
+  }
+  return Status::InternalError("Cannot build recall schema");
+}
+
 QueryPlanner::QueryPlanner(CollectionSchema *schema) : schema_(schema) {}
 
 template <typename T>
@@ -712,8 +719,7 @@ Result<PlanInfo::Ptr> QueryPlanner::vector_scan(
   auto recall_node = std::make_shared<VectorRecallNode>(
       std::move(seg), std::move(query_info), std::move(doc_filter), batch_size);
   if (!recall_node->schema()) {
-    return tl::make_unexpected(
-        Status::InternalError("Cannot build recall schema"));
+    return tl::make_unexpected(RecallSchemaError(recall_node->schema_status()));
   }
 
   auto source_node_options =
@@ -738,8 +744,7 @@ Result<PlanInfo::Ptr> QueryPlanner::invert_scan(
   auto recall_node = std::make_shared<InvertRecallNode>(
       seg, query_info, batch_size, need_extra_columns);
   if (!recall_node->schema()) {
-    return tl::make_unexpected(
-        Status::InternalError("Cannot build recall schema"));
+    return tl::make_unexpected(RecallSchemaError(recall_node->schema_status()));
   }
 
   auto source_node_options =
@@ -779,8 +784,7 @@ Result<PlanInfo::Ptr> QueryPlanner::fts_scan(
   auto recall_node = std::make_shared<FtsRecallNode>(
       std::move(seg), std::move(query_info), std::move(doc_filter), batch_size);
   if (!recall_node->schema()) {
-    return tl::make_unexpected(
-        Status::InternalError("Cannot build recall schema"));
+    return tl::make_unexpected(RecallSchemaError(recall_node->schema_status()));
   }
 
   auto source_node_options =

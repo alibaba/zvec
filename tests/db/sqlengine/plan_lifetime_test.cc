@@ -19,16 +19,20 @@ class FailingSchemaSegment : public MockSegment {
  public:
   using MockSegment::fetch;
   bool fail{true};
+  bool return_oom{false};
 
   arrow::Result<TablePtr> fetch(
       const std::vector<std::string> &columns,
       const std::vector<int> &indices) const override {
+    if (return_oom && indices.empty()) {
+      return arrow::Status::OutOfMemory("schema read refused");
+    }
     if (fail && indices.empty()) throw std::bad_alloc();
     return MockSegment::fetch(columns, indices);
   }
 };
 
-TEST(PlanLifetimeTest, TopKMergeAllocationFailureReturnsInternalError) {
+TEST(PlanLifetimeTest, SchemaReadPreservesAllocationFailureCodes) {
   auto schema = std::make_shared<CollectionSchema>("topk_allocation");
   auto id_field = std::make_shared<FieldSchema>("id", DataType::INT32, false);
   ASSERT_TRUE(schema->add_field(id_field).ok());
@@ -51,6 +55,28 @@ TEST(PlanLifetimeTest, TopKMergeAllocationFailureReturnsInternalError) {
   EXPECT_TRUE(result.error().message().empty());
 
   segment->fail = false;
+  segment->return_oom = true;
+  for (size_t count : {1u, 2u}) {
+    SCOPED_TRACE(count);
+    std::vector<Segment::Ptr> inputs(segments.begin(), segments.begin() + count);
+    auto refused = engine->execute(schema, query, inputs);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(refused.error().message(), "schema read refused");
+  }
+  GroupByVectorQuery group;
+  group.target_ = query.target_;
+  group.output_fields_ = query.output_fields_;
+  group.include_vector_ = false;
+  group.group_by_field_name_ = "id";
+  group.group_count_ = 2;
+  group.topk_per_group_ = 1;
+  auto grouped = engine->execute_group_by(schema, group, segments);
+  ASSERT_FALSE(grouped);
+  EXPECT_EQ(grouped.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(grouped.error().message(), "schema read refused");
+
+  segment->return_oom = false;
   auto retry = engine->execute(schema, query, segments);
   ASSERT_TRUE(retry) << retry.error().message();
   EXPECT_EQ(retry->size(), 2u);
