@@ -85,6 +85,18 @@ class FtsSegmentPublicationTest : public fts::FtsWorkspaceTest,
   Segment::Ptr segment_;
 };
 
+TEST_P(FtsSegmentPublicationTest, StableFilterOnlyChecksLocalDeletions) {
+  deletes_->mark_deleted(99);
+  deletes_->mark_deleted(102);
+  EXPECT_EQ(nullptr, segment_->get_filter(true));
+  EXPECT_NE(nullptr, segment_->get_filter());
+  ASSERT_TRUE(segment_->Delete("b").ok());
+  auto filter = segment_->get_filter(true);
+  ASSERT_TRUE(filter);
+  EXPECT_FALSE(filter->is_filtered(0));
+  EXPECT_TRUE(filter->is_filtered(1));
+}
+
 TEST_P(FtsSegmentPublicationTest, DeleteCheckpointSkipsAnOccupiedSuffix) {
   const auto previous = versions_->delete_snapshot_path_suffix();
   const auto occupied =

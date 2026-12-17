@@ -172,6 +172,57 @@ TEST_F(FtsQueryTest, WalSyncFollowsRunWriterAcrossCheckpointsAndReopen) {
   ASSERT_TRUE((*collection)->close().ok());
 }
 
+TEST_F(FtsQueryTest, DeletedAndReplacedHitsDoNotConsumeFilteredTopK) {
+  auto schema = CreateFtsSchema();
+  ASSERT_TRUE(schema
+                  ->add_field(std::make_shared<FieldSchema>(
+                      "bucket", DataType::INT32, false,
+                      std::make_shared<InvertIndexParams>()))
+                  .ok());
+  auto collection = Collection::CreateAndOpen(kTestPath, *schema, {});
+  ASSERT_TRUE(collection);
+  auto make = [](int id, const std::string &text, int bucket) {
+    auto doc = MakeDoc(id, "title", text);
+    doc.set<int32_t>("bucket", bucket);
+    return doc;
+  };
+  std::vector<Doc> docs{make(0, "red fox red fox", 1), make(1, "red fox", 1),
+                        make(2, "red", 1), make(3, "red fox", 0)};
+  auto inserted = (*collection)->insert(docs);
+  ASSERT_TRUE(inserted);
+  for (const auto &status : *inserted) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+  ASSERT_TRUE((*collection)->optimize().ok());
+  auto removed = (*collection)->delete_({"pk_0"});
+  ASSERT_TRUE(removed && removed->front().ok());
+  std::vector<Doc> updates{make(1, "unrelated", 1), make(4, "red", 1)};
+  auto replaced = (*collection)->upsert(updates);
+  ASSERT_TRUE(replaced && replaced->front().ok() && replaced->back().ok());
+  for (const auto *text : {"red", "red fox"}) {
+    SearchQuery query;
+    query.target_.field_name_ = "content";
+    query.target_.clause_ = FtsClause{"", text};
+    query.topk_ = 3;
+    auto remaining = (*collection)->query(query);
+    ASSERT_TRUE(remaining) << remaining.error().message();
+    ASSERT_EQ(3u, remaining->size());
+    for (const auto &hit : *remaining) {
+      EXPECT_NE("pk_0", hit->pk());
+      EXPECT_NE("pk_1", hit->pk());
+    }
+    query.filter_ = "bucket = 1";
+    query.topk_ = 2;
+    auto filtered = (*collection)->query(query);
+    ASSERT_TRUE(filtered) << filtered.error().message();
+    ASSERT_EQ(2u, filtered->size());
+    EXPECT_NE(filtered->front()->pk(), filtered->back()->pk());
+    for (const auto &hit : *filtered) {
+      EXPECT_TRUE(hit->pk() == "pk_2" || hit->pk() == "pk_4");
+    }
+  }
+}
+
 TEST_F(FtsQueryTest, HybridRerankerCanWaitForInsertAndFlush) {
   auto collection =
       Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});

@@ -43,20 +43,30 @@ struct FtsResult {
 // threshold for equal scores so they retain and return the same hits.
 class FtsTopK {
  public:
-  explicit FtsTopK(uint32_t limit) : limit_(limit), heap_(limit) {}
+  explicit FtsTopK(uint32_t limit, const IndexFilter *filter = nullptr)
+      : limit_(limit), heap_(limit), filter_(filter) {}
 
   bool add(uint32_t doc, float score) {
     if (limit_ == 0 || !(score > 0.0f)) {
       return false;
     }
+    if (heap_.size() == limit_ && score <= heap_.top().score) {
+      return false;
+    }
+    // Only competitive candidates need a bitmap lookup. A rejected document
+    // must never evict a live hit or raise the block pruning threshold.
+    if (filter_ && filter_->is_filtered(doc)) {
+      return false;
+    }
     if (heap_.size() == limit_) {
-      if (score <= heap_.top().score) {
-        return false;
-      }
       heap_.pop();
     }
     heap_.push({doc, score});
     return heap_.size() == limit_;
+  }
+
+  bool filtered() const {
+    return filter_ != nullptr;
   }
 
   float threshold() const {
@@ -82,6 +92,7 @@ class FtsTopK {
 
   uint32_t limit_;
   ResultHeap heap_;
+  const IndexFilter *filter_;
 };
 
 /*! FTS query parameters passed to FtsColumnIndexer::search(). */
@@ -96,6 +107,9 @@ struct FtsQueryParams {
   // DocFilter::get_bf_by_keys_and_update when an invert result is highly
   // selective.
   std::optional<std::vector<uint64_t>> candidate_ids;
+  // Stable bitmap membership may be checked at TopK admission. Other
+  // predicates are evaluated by the iterator before scoring.
+  bool bitmap_filter{false};
 };
 
 /*! Per-segment statistics needed by the FTS reducer for doc_id remapping.

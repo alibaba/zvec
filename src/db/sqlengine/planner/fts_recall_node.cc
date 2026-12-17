@@ -141,6 +141,7 @@ Result<IndexResults::Ptr> FtsRecallNode::Recall(
   // Push down remaining filters (delete / forward) so filtered docs are
   // skipped during scoring and we still return up to topk results.
   params.filter = doc_filter->empty() ? nullptr : doc_filter;
+  params.bitmap_filter = doc_filter->bitmap_only();
 
   auto results =
       segment->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);

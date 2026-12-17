@@ -62,6 +62,8 @@
 #include "db/index/column/fts_column/fts_utils.h"
 #include "db/index/column/fts_column/fts_writing_index.h"
 #include "db/index/column/fts_column/posting/bitpacked_posting_list.h"
+#include "db/index/column/inverted_column/inverted_search_result.h"
+#include "db/index/common/delete_store.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/storage/wal/wal_file.h"
 #include "fts_bench_input.h"
@@ -157,6 +159,13 @@ DEFINE_bool(index_mmap, false, "Custom index benchmark read mode");
 DEFINE_bool(index_phrase, false,
             "Index search: match all query tokens as one ordered phrase");
 DEFINE_int32(index_passes, 1, "Index benchmark query passes in one process");
+DEFINE_uint32(index_delete_every, 0,
+              "Exclude every Nth row starting at zero using the delete bitmap");
+DEFINE_uint32(
+    index_filter_every, 0,
+    "Include every Nth row starting at zero using an inverted bitmap");
+DEFINE_bool(index_filter_pushdown, false,
+            "Force iterator filtering for bitmap comparisons");
 DEFINE_int32(index_cache_mb, 64, "Custom buffer pool budget in MiB");
 DEFINE_string(result_file, "",
               "Index mode exact query results (TSV, score bits)");
@@ -2424,6 +2433,38 @@ static Status index_query_passes(const FieldSchema &field,
   }
   fts::FtsQueryParams params;
   params.topk = FLAGS_topk;
+  // Index mode has a single dense row domain. Build the same masks for both
+  // backends before timing, without rewriting postings or BM25 statistics.
+  if (FLAGS_index_delete_every || FLAGS_index_filter_every) {
+    if (FLAGS_index_delete_every && FLAGS_index_filter_every) {
+      return Status::InvalidArgument("Select one index filter at a time");
+    }
+    auto column = open_column();
+    if (!column) {
+      return column.error();
+    }
+    const uint64_t rows = (*column)->total_docs();
+    if (FLAGS_index_delete_every) {
+      auto deletes = std::make_shared<DeleteStore>("fts_bench");
+      for (uint64_t i = 0; i < rows; i += FLAGS_index_delete_every) {
+        deletes->mark_deleted(i);
+      }
+      params.filter = deletes->make_filter();
+    } else {
+      auto allowed = std::make_shared<InvertedSearchResult>();
+      auto *bitmap = roaring_bitmap_create();
+      if (!bitmap) {
+        return {StatusCode::RESOURCE_EXHAUSTED,
+                "Cannot allocate filter bitmap"};
+      }
+      allowed->set_and_own_bitmap(bitmap);
+      for (uint64_t i = 0; i < rows; i += FLAGS_index_filter_every) {
+        roaring_bitmap_add(bitmap, static_cast<uint32_t>(i));
+      }
+      params.filter = allowed->make_filter();
+    }
+    params.bitmap_filter = !FLAGS_index_filter_pushdown;
+  }
   for (int pass = 0; pass < FLAGS_index_passes; ++pass) {
     std::vector<std::vector<FtsResult>> results(queries.size());
     std::vector<uint64_t> latency(queries.size());

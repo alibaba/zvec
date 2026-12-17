@@ -299,9 +299,11 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
   if (auto status = budget.check(ast); !status.ok()) {
     return tl::make_unexpected(status);
   }
-  FtsTopK topk(query_params.topk);
+  const auto *filter = query_params.filter.get();
+  const bool pushdown = filter && !query_params.bitmap_filter;
   if (ast.type() == FtsNodeType::TERM && !query_params.candidate_ids &&
-      reader_->supports_term_scan(query_params.filter != nullptr)) {
+      reader_->supports_term_scan(pushdown)) {
+    FtsTopK topk(query_params.topk, pushdown ? nullptr : filter);
     const auto &node = static_cast<const TermNode &>(ast);
     const auto stats = scorer_->stats();
     if (node.boost == 0 || stats.total_docs == 0) {
@@ -316,7 +318,7 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
       if (!(weight > 0)) {
         return topk.drain();
       }
-      FtsTermTopK out{topk, query_params.filter.get(), weight,
+      FtsTermTopK out{topk, pushdown ? filter : nullptr, weight,
                       scorer_->params(), stats.avg_doc_len()};
       auto status = (*term)->collect_topk(out, 0, UINT32_MAX);
       CHECK_RETURN_STATUS_EXPECTED(status);
@@ -337,8 +339,8 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
         }
         return true;
       }();
-  if (is_plain_or &&
-      reader_->supports_or_topk(query_params.filter != nullptr)) {
+  if (is_plain_or && reader_->supports_or_topk(pushdown)) {
+    FtsTopK topk(query_params.topk, filter);
     const auto &or_node = static_cast<const OrNode &>(ast);
     std::vector<std::string_view> keys;
     keys.reserve(or_node.children.size());
@@ -364,8 +366,7 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
     CHECK_RETURN_STATUS_EXPECTED(status);
     return topk.drain();
   }
-  const bool batch_or =
-      is_plain_or && reader_->supports_batches(query_params.filter != nullptr);
+  const bool batch_or = is_plain_or && reader_->supports_batches(pushdown);
   auto iter_result =
       batch_or ? build_batch_or_iterator(static_cast<const OrNode &>(ast))
                : build_iterator(ast);
@@ -396,19 +397,18 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
         std::move(musts), std::vector<DocIteratorPtr>{});
   }
 
-  const zvec::IndexFilter *filter_ptr = query_params.filter.get();
+  FtsTopK topk(query_params.topk);
 
   // Filter pushdown: when a filter is present, use the filter-aware next_doc
   // overload so composite iterators skip filtered docs before paying for
   // block-max binary search, do_next alignment, or phase-2 position checks.
   uint32_t doc_id =
-      filter_ptr ? root_iter->next_doc(filter_ptr) : root_iter->next_doc();
+      filter ? root_iter->next_doc(filter) : root_iter->next_doc();
   while (doc_id != DocIterator::NO_MORE_DOCS) {
     if (root_iter->matches() && topk.add(doc_id, root_iter->score())) {
       root_iter->set_min_competitive_score(topk.threshold());
     }
-    doc_id =
-        filter_ptr ? root_iter->next_doc(filter_ptr) : root_iter->next_doc();
+    doc_id = filter ? root_iter->next_doc(filter) : root_iter->next_doc();
   }
 
   if (auto status = root_iter->status(); !status.ok()) {

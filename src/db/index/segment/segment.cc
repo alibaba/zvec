@@ -212,7 +212,7 @@ class SegmentImpl : public Segment,
       const std::string &field_name, const fts::FtsAstNode &ast,
       const fts::FtsQueryParams &params) override;
 
-  const IndexFilter::Ptr get_filter() override;
+  const IndexFilter::Ptr get_filter(bool stable_rows) override;
 
   Status create_all_vector_indexes(
       int concurrency, SegmentMeta::Ptr *new_segment_meta,
@@ -1947,8 +1947,20 @@ InvertedColumnIndexer::Ptr SegmentImpl::get_scalar_indexer(
   return nullptr;
 }
 
-const IndexFilter::Ptr SegmentImpl::get_filter() {
-  return delete_store_->empty() ? nullptr : filter_;
+const IndexFilter::Ptr SegmentImpl::get_filter(bool stable_rows) {
+  if (delete_store_->empty()) {
+    return nullptr;
+  }
+  if (stable_rows) {
+    std::shared_lock lock(seg_mtx_);
+    // Global IDs remain ordered after compaction, but can have gaps. A
+    // positive count still requires the local-to-global mapping.
+    if (doc_ids_.empty() ||
+        delete_store_->range_count(doc_ids_.front(), doc_ids_.back()) == 0) {
+      return nullptr;
+    }
+  }
+  return filter_;
 }
 
 Status SegmentImpl::create_all_vector_indexes(

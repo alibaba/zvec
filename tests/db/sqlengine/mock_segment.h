@@ -380,7 +380,7 @@ class MockSegment : public Segment {
     return std::make_shared<arrow::TableBatchReader>(table.ValueOrDie());
   }
 
-  const IndexFilter::Ptr get_filter() override {
+  const IndexFilter::Ptr get_filter(bool /*stable_rows*/ = false) override {
     return std::make_shared<MockIndexFilter>();
   }
 

@@ -273,7 +273,9 @@ class Segment {
 
   // Returned filter is evaluated with segment-local row IDs. It translates the
   // local row ID to a global doc ID before consulting the delete store.
-  virtual const IndexFilter::Ptr get_filter() = 0;
+  // With the collection write barrier held, the current row range and deletes
+  // are stable and segments with no local deletions can omit this filter.
+  virtual const IndexFilter::Ptr get_filter(bool stable_rows = false) = 0;
 
   // ---- Persistence and lifecycle -----------------------------------------
   virtual Status flush() = 0;

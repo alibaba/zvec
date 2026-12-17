@@ -20,6 +20,15 @@
 
 namespace zvec {
 
+TEST(DeleteStoreTest, RangeChecksDoNotWrapWithA32BitBitmap) {
+  DeleteStore store("deletes");
+  store.mark_deleted(5);
+  constexpr uint64_t high = uint64_t{1} << 32;
+  EXPECT_EQ(1u, store.range_count(5, high));
+  EXPECT_EQ(0u, store.range_count(high, high + 5));
+  EXPECT_FALSE(store.is_deleted(high + 5));
+}
+
 TEST(DeleteStoreTest, PreparedDeletionSnapshotStaysDirtyUntilCommit) {
   const std::string path = "./delete_store_test.bitmap";
   auto cleanup =

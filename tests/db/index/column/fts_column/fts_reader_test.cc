@@ -379,7 +379,7 @@ TEST_F(FtsReaderTest, DifferentialQueriesPreserveResultsScoresAndTies) {
   auto legacy = legacy_->get("text");
   for (const auto &query : queries) {
     for (uint32_t topk : {1u, 7u, 500u}) {
-      for (int selection = 0; selection < 3; ++selection) {
+      for (int selection = 0; selection < 4; ++selection) {
         FtsQueryParser parser;
         auto ast = parser.parse(query, pipeline_);
         ASSERT_TRUE(ast) << query;
@@ -390,6 +390,7 @@ TEST_F(FtsReaderTest, DifferentialQueriesPreserveResultsScoresAndTies) {
           params.filter = EasyIndexFilter::Create(
               [](uint64_t row) { return row % 3 == 0; });
         }
+        params.bitmap_filter = selection == 3;
         if (selection == 2) {
           params.candidate_ids.emplace();
           for (uint64_t row = 0; row < 300; row += 5) {
@@ -511,6 +512,38 @@ TEST_F(FtsReaderTest,
           EXPECT_EQ(expected[i].doc_id, (*actual)[i].doc_id);
           EXPECT_EQ(expected[i].score, (*actual)[i].score);
         }
+      }
+    }
+  }
+}
+
+TEST_F(FtsReaderTest, BitmapTopKPreservesFilteredScoresAcrossWindows) {
+  build(8449, 13);
+  OrNode query;
+  for (const auto *name : {"alpha", "unique", "beta", "delta", "gamma"}) {
+    query.children.push_back(std::make_unique<TermNode>(name));
+  }
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(custom_path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    FtsColumnIndexer reader;
+    ASSERT_TRUE(reader.open_reader(*field));
+    for (uint64_t divisor : {1u, 5u, 13u}) {
+      FtsQueryParams params;
+      params.topk = 100;
+      params.filter = EasyIndexFilter::Create(
+          [divisor](uint64_t row) { return row % divisor == 0; });
+      auto expected = reader.search(query, params);
+      ASSERT_TRUE(expected);
+      params.bitmap_filter = true;
+      auto actual = reader.search(query, params);
+      ASSERT_TRUE(actual);
+      ASSERT_EQ(expected->size(), actual->size());
+      for (size_t i = 0; i < expected->size(); ++i) {
+        ASSERT_EQ((*expected)[i].doc_id, (*actual)[i].doc_id);
+        ASSERT_EQ((*expected)[i].score, (*actual)[i].score);
       }
     }
   }
