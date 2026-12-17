@@ -30,6 +30,8 @@
 #include "algorithm/cluster/vector_mean.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/owned_vector_holder.h"
+#include "utility/budgeted_input_policy.h"
+#include "utility/pq_scratch.h"
 #include "utility/prefix_index_holder.h"
 #include "utility/stable_vector_holder.h"
 #include "diskann_context.h"
@@ -433,6 +435,8 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
   // Graph construction uses raw vectors; encoding and ADC search do not need
   // the num_chunk * 256 * 256 SDC table.
   qp.set("precompute_sdc", false);
+  quantizer_->set_memory_policy(ShouldBudgetWorkspace(holder_.get()),
+                                CreatePqScratch);
   int ret = quantizer_->init(build_meta_, qp);
   if (ret != 0) {
     LOG_ERROR("PqInt8Quantizer init failed, ret=%d", ret);
@@ -449,8 +453,20 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
     return ret;
   }
 
-  std::string &quantizer_meta_buffer = entity_.pq_quantizer_meta_buffer();
-  ret = quantizer_->serialize(&quantizer_meta_buffer);
+  auto &quantizer_meta_buffer = entity_.pq_quantizer_meta_buffer();
+  try {
+    ailego::ConditionalBudgetedString serialized{
+        ailego::ConditionalBudgetedAllocator<char>(
+            quantizer_->budget_memory())};
+    serialized.reserve(quantizer_->serialized_size());
+    ret = quantizer_->serialize_to([&](const void *data, size_t n) {
+      serialized.append(static_cast<const char *>(data), n);
+      return 0;
+    });
+    if (ret == 0) quantizer_meta_buffer.swap(serialized);
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
   if (ret != 0) {
     LOG_ERROR("PqInt8Quantizer serialize failed, ret=%d", ret);
     return ret;

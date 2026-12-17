@@ -16,6 +16,7 @@
 #include <atomic>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/core/framework/index_holder.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include "diskann_entity.h"
 #include "diskann_neighbor_buffer.h"
 
@@ -82,7 +83,7 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
     return neighbor_pool_.memory_size();
   }
 
-  std::string &pq_quantizer_meta_buffer() {
+  ailego::ConditionalBudgetedString &pq_quantizer_meta_buffer() {
     return pq_quantizer_meta_buffer_;
   }
 
@@ -113,7 +114,7 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
 
   IndexMeta meta_;
 
-  std::string pq_quantizer_meta_buffer_{};
+  ailego::ConditionalBudgetedString pq_quantizer_meta_buffer_;
   std::vector<uint8_t> block_compressed_data_;
 };
 

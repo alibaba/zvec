@@ -156,13 +156,13 @@ int DiskAnnStreamer::open(IndexStorage::Pointer storage) {
     LOG_ERROR("Read quantizer meta buffer failed, ret=%d", ret);
     return ret;
   }
-  auto quantizer = DiskAnnUtil::create_quantizer_from_meta_buffer(
+  turbo::Quantizer::Pointer quantizer;
+  ret = DiskAnnUtil::load_quantizer(
       quantizer_meta_buffer.bytes, meta_,
-      static_cast<uint32_t>(entity_.pq_chunk_num()),
-      entity_.legacy_pq_layout());
-  if (!quantizer) {
-    return IndexError_NoExist;
-  }
+      static_cast<uint32_t>(entity_.pq_chunk_num()), entity_.legacy_pq_layout(),
+      entity_.uses_buffer_pool(), &quantizer);
+  if (ret != 0) return ret == IndexError_NoMemory ? ret : IndexError_NoExist;
+  quantizer_meta_buffer = {};
 
   diskann_indexer_ = std::make_shared<DiskAnnIndexer>(meta_);
 

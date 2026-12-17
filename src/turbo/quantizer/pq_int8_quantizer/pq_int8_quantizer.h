@@ -41,8 +41,6 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
  public:
   PqInt8Quantizer() : Quantizer(QuantizeType::kPQ) {}
 
-  ~PqInt8Quantizer() override = default;
-
   int init(const IndexMeta &meta, const ailego::Params &params) override;
 
   const IndexMeta &meta() const override {
@@ -69,11 +67,13 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   // Rebuild the centroid-pair table for SDC before graph inserts.
   // Read-only ADC queries use their own LUT and do not need this table.
-  int prepare_build() override {
+  int prepare_build() override try {
     if (!model_.dist_table || model_.dist_table->empty()) {
       compute_dist_table(model_);
     }
     return 0;
+  } catch (const std::bad_alloc &) {
+    return core::IndexError_NoMemory;
   }
 
   size_t quantized_datapoint_vector_length() const override {
@@ -154,6 +154,8 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   }
 
   int serialize(std::string *out) const override;
+  size_t serialized_size() const override;
+  int serialize_to(const SerializationSink &sink) const override;
 
   int deserialize(std::string &in) override;
 
@@ -175,6 +177,7 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   }
 
   friend struct PqTraining;
+  int load_model(const void *data, size_t len);
 
 
   //! L2-normalize a batch of vectors in-place (train-time use).
@@ -253,7 +256,7 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   IndexMeta meta_{};
   uint32_t original_dim_{0};
   uint32_t num_chunk_{0};
-  std::vector<uint32_t> chunk_offsets_;
+  PqModel::Vector<uint32_t> chunk_offsets_;
 
   PqModel model_;
 

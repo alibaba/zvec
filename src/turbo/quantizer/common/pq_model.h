@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <vector>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include "pq_quantizer/pq_opq.h"
 
 namespace zvec::turbo {
@@ -24,17 +25,39 @@ namespace zvec::turbo {
 // Pointers in the cache point into centroids. Move the two together and
 // never copy the pointers into a different codebook.
 struct PqModel {
-  PqModel() = default;
+  template <class T>
+  using Vector = ailego::ConditionalBudgetedVector<T>;
+  using Chunk = Vector<const void *>;
+
+  explicit PqModel(
+      ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap)
+      : centroids(ailego::ConditionalBudgetedAllocator<uint8_t>(budget)),
+        centroid(ailego::ConditionalBudgetedAllocator<float>(budget)),
+        opq(budget == ailego::AllocationBudget::kWorkspace),
+        centroid_ptrs_cache(
+            ailego::ConditionalBudgetedAllocator<Chunk>(budget)),
+        sub_centroid_norms(
+            ailego::ConditionalBudgetedAllocator<float>(budget)) {}
+
+  void resize_cache(size_t chunks) {
+    centroid_ptrs_cache.resize(chunks, Chunk(allocator<const void *>()));
+  }
+
+  template <class T>
+  ailego::ConditionalBudgetedAllocator<T> allocator() const {
+    return ailego::ConditionalBudgetedAllocator<T>(centroids.get_allocator());
+  }
+
   PqModel(PqModel &&) = default;
   PqModel &operator=(PqModel &&) = default;
 
   // Consecutive [kNumCentroids][chunk_dim(m)] blocks of fp32 or fp16.
-  std::vector<uint8_t> centroids;
-  std::vector<float> centroid;  // Optional global mean.
+  Vector<uint8_t> centroids;
+  Vector<float> centroid;  // Optional global mean.
   PqOpq opq;
-  std::vector<std::vector<const void *>> centroid_ptrs_cache;
-  std::vector<float> sub_centroid_norms;
-  std::shared_ptr<const std::vector<float>>
+  Vector<Chunk> centroid_ptrs_cache;
+  Vector<float> sub_centroid_norms;
+  std::shared_ptr<const Vector<float>>
       dist_table;  // Only populated for SDC; shared with sym_distance handles.
 };
 

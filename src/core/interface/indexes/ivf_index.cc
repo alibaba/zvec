@@ -420,6 +420,12 @@ int IVFIndex::dump_and_open() {
     dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
     builder_.reset();
+    // Both objects retain the trained codebook. A retry from kDumped reads
+    // the published model and no longer needs either build-time reference.
+    if (ivf_quantizer_ && ivf_quantizer_->budget_memory()) {
+      streamer_.reset();
+      ivf_quantizer_.reset();
+    }
     converter_.reset();
     holder_.reset();
     buffered_input_.reset();

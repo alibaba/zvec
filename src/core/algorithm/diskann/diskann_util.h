@@ -22,6 +22,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_framework.h>
 #include "diskann_entity.h"
+#include "diskann_read_memory.h"
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <malloc.h>
@@ -251,7 +252,8 @@ class DiskAnnUtil {
   static int legacy_pq_codebook_to_centroids(const std::string &meta_buffer,
                                              const IndexMeta &quantizer_meta,
                                              uint32_t chunk_num,
-                                             std::string *centroids) {
+                                             std::string *centroids,
+                                             bool budgeted = false) {
     constexpr size_t kClusterNum = 256;
 
     const size_t dim = quantizer_meta.dimension();
@@ -281,7 +283,11 @@ class DiskAnnUtil {
     const char *mean = pivots + pivot_bytes;
     // Copied out instead of cast in place: the offsets are not guaranteed to be
     // aligned inside the buffer.
-    std::vector<uint32_t> offsets(offset_count, 0);
+    ailego::ConditionalBudgetedVector<uint32_t> offsets(
+        offset_count, 0,
+        ailego::ConditionalBudgetedAllocator<uint32_t>(
+            budgeted ? ailego::AllocationBudget::kProcess
+                     : ailego::AllocationBudget::kHeap));
     std::memcpy(offsets.data(), mean + mean_bytes, offset_bytes);
     for (size_t m = 0; m <= chunk_num; ++m) {
       if (offsets[m] != m * sub_dim + std::min(m, remainder)) {
@@ -323,46 +329,56 @@ class DiskAnnUtil {
   //! `index_meta` before deserialize(), so the metric policy comes from the
   //! meta instead of the default-constructed one. The layout comes from the
   //! DiskAnn header; legacy codebooks are adopted after repacking.
-  static turbo::Quantizer::Pointer create_quantizer_from_meta_buffer(
-      std::string &meta_buffer, const IndexMeta &index_meta, uint32_t chunk_num,
-      bool legacy) {
+  static int load_quantizer(std::string &meta_buffer,
+                            const IndexMeta &index_meta, uint32_t chunk_num,
+                            bool legacy, bool budgeted,
+                            turbo::Quantizer::Pointer *out) try {
+    if (!out) return IndexError_InvalidArgument;
     const char *name = legacy ? "PqInt8Quantizer"
                               : quantizer_name_from_meta_buffer(meta_buffer);
     if (name == nullptr) {
       LOG_ERROR("Unsupported or corrupted quantizer meta buffer");
-      return turbo::Quantizer::Pointer();
+      return IndexError_NoExist;
     }
     auto quantizer = IndexFactory::CreateQuantizer(name);
     if (!quantizer) {
       LOG_ERROR("Create quantizer %s failed", name);
-      return turbo::Quantizer::Pointer();
+      return IndexError_NoExist;
     }
     IndexMeta init_meta;
     if (quantizer_init_meta(index_meta, &init_meta) != 0) {
-      return turbo::Quantizer::Pointer();
+      return IndexError_NoExist;
     }
     ailego::Params params;
     params.set("num_chunk", chunk_num);
-    if (quantizer->init(init_meta, params) != 0) {
-      LOG_ERROR("Quantizer %s init failed", name);
-      return turbo::Quantizer::Pointer();
-    }
+    if (budgeted)
+      quantizer->set_memory_policy(ailego::AllocationBudget::kProcess);
+    int ret = quantizer->init(init_meta, params);
+    if (ret != 0) return ret;
     if (legacy) {
+      DiskAnnReadReservation reservation;
       std::string centroids;
-      if (legacy_pq_codebook_to_centroids(meta_buffer, init_meta, chunk_num,
-                                          &centroids) != 0) {
-        return turbo::Quantizer::Pointer();
-      }
-      if (quantizer->import_codebook(centroids.data(), centroids.size()) != 0) {
-        LOG_ERROR("Quantizer %s legacy codebook import failed", name);
-        return turbo::Quantizer::Pointer();
-      }
-      return quantizer;
+      if (budgeted) reservation.resize(centroids, meta_buffer.size());
+      ret = legacy_pq_codebook_to_centroids(meta_buffer, init_meta, chunk_num,
+                                            &centroids, budgeted);
+      if (ret != 0) return ret;
+      ret = quantizer->import_codebook(centroids.data(), centroids.size());
+    } else {
+      ret = quantizer->deserialize(meta_buffer);
     }
-    if (quantizer->deserialize(meta_buffer) != 0) {
-      LOG_ERROR("Quantizer %s deserialize failed", name);
-      return turbo::Quantizer::Pointer();
-    }
+    if (ret != 0) return ret;
+    *out = std::move(quantizer);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
+  static turbo::Quantizer::Pointer create_quantizer_from_meta_buffer(
+      std::string &meta_buffer, const IndexMeta &index_meta, uint32_t chunk_num,
+      bool legacy) {
+    turbo::Quantizer::Pointer quantizer;
+    load_quantizer(meta_buffer, index_meta, chunk_num, legacy, false,
+                   &quantizer);
     return quantizer;
   }
 };

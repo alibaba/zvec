@@ -38,6 +38,7 @@
 #include "interface/indexes/buffered_input.h"
 #include "tests/ailego/buffer/pool_payload_budget.h"
 #include "tests/lloyd_allocation_probe.h"
+#include "utility/pq_scratch.h"
 #include "tests/test_util.h"
 
 namespace zvec::core_interface {
@@ -1788,15 +1789,26 @@ TEST_P(IVFLloydStatusTest, AllocationFailureCanRetry) {
     for (auto &v : row) v = value(random);
     ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
   }
-  // Coarse Lloyd consumes full rows. Each posting quantizer trains on
-  // one third of a row in a separate pool owned by a chunk worker.
-  auto fault = AllocationProbe::LloydBatch(
-      (pq_stage ? width : dim) * sizeof(float), pq_stage);
   if (pooled && !pq_stage) {
+    // Coarse training must retry without a worker-local heap batch.
     ASSERT_NO_FATAL_FAILURE(RejectCoarseTraining(index, 64UL << 10));
+    auto fault = AllocationProbe::LloydBatch(dim * sizeof(float));
     ASSERT_EQ(0, fault.run([&] { return index->train(); }));
     EXPECT_EQ(0, fault.hits.load());
+  } else if (pooled) {
+    // Pooled PQ reserves the first transposition batch on the chunk worker.
+    const size_t bytes = AllocationProbe::Measure<ailego::BudgetedString>(
+        [](auto &batch) { batch.reserve(32 * width * sizeof(float)); });
+    AllocationProbe fault{bytes, true, 1};
+    fault.aligned = true;
+    EXPECT_EQ(core::IndexError_NoMemory,
+              fault.run([&] { return index->train(); }));
+    ASSERT_GT(fault.hits.load(), 0);
+    ASSERT_EQ(0, index->train());
   } else {
+    // Heap PQ dispatches Lloyd to a nested worker.
+    auto fault = AllocationProbe::LloydBatch(
+        (pq_stage ? width : dim) * sizeof(float), pq_stage);
     EXPECT_EQ(core::IndexError_NoMemory,
               fault.run([&] { return index->train(); }));
     ASSERT_GT(fault.hits.load(), 0);
@@ -1936,6 +1948,69 @@ TEST(IVFTraining, MipsRetryAfterOverwriteMatchesFreshBuild) {
   }
   ASSERT_EQ(0, retried->close());
   ASSERT_EQ(0, fresh->close());
+}
+
+TEST(IVFPqStorage, BufferedTrainingAndHeapReloadShareCodebookFormat) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+  constexpr uint32_t dim = 129;
+  // File metadata includes platform-specific writeback staging. Select a
+  // payload large enough to cross the production paging threshold.
+  uint32_t count = 1025;
+  for (;;) {
+    const size_t bytes = 3UL * count * dim * sizeof(float);
+    if (bytes > core::TemporaryBufferStorage::EstimatedOverheadBytes(bytes))
+      break;
+    ASSERT_LT(count, 32768U);
+    count = 2 * count - 1;
+  }
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", 4U);
+  params.set("thread_count", 2U);
+  params.set("precompute_sdc", false);
+  std::vector<float> row(dim);
+  std::string blob, expected(4, '\0');
+  {
+    auto input = std::make_shared<BufferedInput>(
+        core::IndexQueryMeta(core::IndexMeta::DT_FP32, dim),
+        "ivf_pq_scratch.input");
+    std::mt19937 rng(963);
+    std::normal_distribution<float> values;
+    for (uint32_t i = 0; i < count; ++i) {
+      for (auto &v : row) v = values(rng);
+      ASSERT_EQ(0, input->add(i, row.data()));
+    }
+    ASSERT_EQ(0, input->prepare());
+    auto pq = core::IndexFactory::CreateQuantizer("PqInt8Quantizer");
+    ASSERT_NE(nullptr, pq);
+    static bool paged;
+    paged = false;
+    pq->set_memory_policy(true, [](size_t bytes, auto *out) {
+      const int ret = core::CreatePqScratch(bytes, out);
+      paged = *out != nullptr;
+      return ret;
+    });
+    ASSERT_EQ(0, pq->init(meta, params));
+    ASSERT_EQ(0, pq->train(input));
+    ASSERT_TRUE(paged);
+    ASSERT_EQ(0, pq->serialize(&blob));
+    pq->quantize_data(row.data(), expected.data());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+  auto heap = core::IndexFactory::CreateQuantizer("PqInt8Quantizer");
+  ASSERT_NE(nullptr, heap);
+  ASSERT_EQ(0, heap->init(meta, params));
+  ASSERT_EQ(0, heap->deserialize(blob));
+  std::string actual(4, '\0');
+  heap->quantize_data(row.data(), actual.data());
+  EXPECT_EQ(expected, actual);
+  EXPECT_EQ(baseline, pool.external_used());
 }
 
 TEST(IVFPqStorage, PackedBlocksAcrossPages) {
