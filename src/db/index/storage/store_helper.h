@@ -152,8 +152,8 @@ inline arrow::Status ConvertScalarVectorToArray(
       ARROW_RETURN_NOT_OK(builder.AppendNull());
       continue;
     }
-    auto status =
-        builder.Append(dynamic_cast<const ScalarType &>(*scalar).value);
+    ARROW_RETURN_NOT_OK(
+        builder.Append(dynamic_cast<const ScalarType &>(*scalar).value));
   }
   ARROW_RETURN_NOT_OK(builder.Finish(&arr));
   *out = arr;
