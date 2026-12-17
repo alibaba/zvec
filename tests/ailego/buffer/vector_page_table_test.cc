@@ -1089,11 +1089,16 @@ TEST_F(BufferPoolTest, SynchronousEvictionWriteFailureRecordsErrorAndRecovers) {
   const char page1_val = 'Y';
   ASSERT_EQ(0, pool.write_range(kVectorPageSize, 1, &page1_val));
   ASSERT_EQ(0, pool.flush_all());
-  char check0 = 0, check1 = 0;
-  ASSERT_TRUE(pool.read_range_bypass(0, 1, &check0));
-  ASSERT_TRUE(pool.read_range_bypass(kVectorPageSize, 1, &check1));
-  EXPECT_EQ(page0_val, check0);
-  EXPECT_EQ(page1_val, check1);
+
+  // Check the backing file directly. A one-byte O_DIRECT read of an evicted
+  // page would require extra alignment scratch from the constrained pool.
+  std::unique_ptr<FILE, decltype(&std::fclose)> file(
+      std::fopen(path.c_str(), "rb"), &std::fclose);
+  ASSERT_NE(nullptr, file);
+  EXPECT_EQ(page0_val, std::fgetc(file.get()));
+  ASSERT_EQ(0, std::fseek(file.get(), static_cast<long>(kVectorPageSize),
+                          SEEK_SET));
+  EXPECT_EQ(page1_val, std::fgetc(file.get()));
 }
 
 TEST_F(BufferPoolTest, WritablePoolCanFlushWithoutOptionalIoUringStaging) {
