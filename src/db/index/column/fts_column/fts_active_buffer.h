@@ -46,7 +46,8 @@ class FtsActiveBuffer : public std::enable_shared_from_this<FtsActiveBuffer> {
       std::shared_ptr<FtsReadBudget> read_budget = {});
   ~FtsActiveBuffer();
   Result<std::unique_ptr<PreparedFtsDocument>> prepare(
-      const std::vector<std::optional<std::string_view>> &fields);
+      const std::vector<std::optional<std::string_view>> &fields,
+      size_t spill_bytes = 0);
   void apply(PreparedFtsDocument &document) noexcept;
   uint32_t rows() const;
   bool preparing() const;

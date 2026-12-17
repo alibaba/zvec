@@ -86,8 +86,11 @@ class FtsWriteBudget : public std::enable_shared_from_this<FtsWriteBudget> {
     size_t bytes_{0};
   };
 
+  // Normal documents reserve the smaller active preparation workspace.
+  // Direct one-row runs can use this larger, mutually exclusive reservation.
+  static constexpr size_t kMaxDocumentBytes = 128u << 20;
   FtsWriteBudget(size_t arena_bytes = 64u << 20,
-                 size_t prepare_bytes = 32u << 20)
+                 size_t prepare_bytes = kMaxDocumentBytes)
       // One reader can pin both inputs of a rotation (active and frozen).
       // Leave a third frozen arena for the encoder while that snapshot lives.
       : limits_{arena_bytes,

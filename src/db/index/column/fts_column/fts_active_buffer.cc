@@ -715,9 +715,10 @@ FtsActiveBuffer::~FtsActiveBuffer() = default;
 
 Result<std::vector<Token>> FtsWritingAnalyzer::analyze(
     std::string_view text) const {
-  if (text.size() > UINT32_MAX) {
+  if (text.size() > FtsWriteBudget::kMaxDocumentBytes) {
     return tl::make_unexpected(
-        Status::InvalidArgument("FTS field exceeds the token offset range"));
+        Status{StatusCode::RESOURCE_EXHAUSTED,
+               "FTS field exceeds the analyzer input byte limit"});
   }
   try {
     const auto &ready = pipeline.get();
@@ -879,15 +880,16 @@ bool FtsActiveBuffer::discard(PreparedFtsDocument &document) noexcept {
 }
 
 Result<std::unique_ptr<PreparedFtsDocument>> FtsActiveBuffer::prepare(
-    const std::vector<std::optional<std::string_view>> &fields) {
+    const std::vector<std::optional<std::string_view>> &fields,
+    size_t spill_bytes) {
   auto &data = *impl_->data;
   if (data.preparing || data.frozen || data.rows == UINT32_MAX ||
       fields.size() != data.schema->fields().size()) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS prepare state or fields"));
   }
-  auto admission =
-      data.budget->reserve(FtsWriteBudget::Part::Prepare, data.prepare_limit);
+  auto admission = data.budget->reserve(
+      FtsWriteBudget::Part::Prepare, std::max(data.prepare_limit, spill_bytes));
   if (!admission) {
     return tl::make_unexpected(admission.error());
   }

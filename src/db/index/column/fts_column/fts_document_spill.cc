@@ -20,6 +20,7 @@ namespace {
 struct TermEntry {
   std::string key;
   std::vector<uint32_t> positions;
+  uint32_t auxiliary{0};
 };
 
 struct FieldData {
@@ -185,8 +186,7 @@ class FieldSource final : public FtsFieldSource {
 Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
     const FtsWritingSchema &schema,
     const std::vector<std::optional<std::string_view>> &text,
-    const std::string & /*segment_path*/, size_t /*prepare_bytes*/,
-    uint64_t budget_bytes) {
+    size_t budget_bytes) {
   const auto &fields = schema.fields();
   if (fields.size() != text.size() || fields.empty() ||
       fields.size() > format::kMaxFields) {
@@ -202,6 +202,10 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
     used_bytes += bytes;
     return Status::OK();
   };
+  auto status =
+      charge(schema.identity_bytes() +
+             fields.size() * (sizeof(FieldSource) + sizeof(FieldData) + 128));
+  CHECK_RETURN_STATUS_EXPECTED(status);
   std::vector<std::vector<FtsFieldSource::Ptr>> sources(fields.size());
   for (size_t i = 0; i < fields.size(); ++i) {
     auto data = std::make_shared<FieldData>();
@@ -215,29 +219,54 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
             Status{StatusCode::RESOURCE_EXHAUSTED,
                    "FTS document token count exceeds uint32"});
       }
-      std::unordered_map<std::string, size_t> index;
+      // The token vector stays alive until this field is complete. Borrow
+      // its keys for the lookup table and copy only distinct keys into data.
+      std::unordered_map<std::string_view, size_t> index;
+      uint64_t scratch = tokens->capacity() * sizeof(Token);
+      status = charge(scratch);
+      CHECK_RETURN_STATUS_EXPECTED(status);
       for (const auto &token : *tokens) {
         if (token.text.size() > kMaxTokenBytes) {
           return tl::make_unexpected(Status::InvalidArgument(
               "FTS token exceeds maximum supported length"));
         }
-        auto [it, inserted] = index.emplace(token.text, data->terms.size());
-        if (inserted) {
-          auto st = charge(token.text.size() + sizeof(TermEntry));
-          CHECK_RETURN_STATUS_EXPECTED(st);
+        status = charge(token.text.size() + 3 * sizeof(uint32_t));
+        CHECK_RETURN_STATUS_EXPECTED(status);
+        scratch += token.text.size();
+        auto it = index.find(token.text);
+        if (it == index.end()) {
+          // Include hash node links and buckets, and overlapping old/new
+          // vector allocations during geometric growth.
+          constexpr size_t node = sizeof(decltype(index)::value_type) + 48;
+          status = charge(node + token.text.size() + 3 * sizeof(TermEntry));
+          CHECK_RETURN_STATUS_EXPECTED(status);
+          scratch += node;
+          it = index.emplace(token.text, data->terms.size()).first;
           data->terms.push_back({token.text, {}});
         }
-        auto st = charge(sizeof(uint32_t));
-        CHECK_RETURN_STATUS_EXPECTED(st);
-        data->terms[it->second].positions.push_back(token.position);
+        auto &entry = data->terms[it->second];
+        // Match AppendPosition: preserve primary order and emit auxiliary
+        // occurrences after all primary positions for the same term.
+        if (token.position == UINT32_MAX) {
+          ++entry.auxiliary;
+        } else {
+          if (!entry.positions.empty() &&
+              token.position < entry.positions.back()) {
+            return tl::make_unexpected(Status::InvalidArgument(
+                "FTS term positions must be nondecreasing"));
+          }
+          entry.positions.push_back(token.position);
+        }
       }
+      used_bytes -= scratch;
       data->length = static_cast<uint32_t>(tokens->size());
       std::sort(data->terms.begin(), data->terms.end(),
                 [](const TermEntry &a, const TermEntry &b) {
                   return format::CompareTerms(a.key, b.key) < 0;
                 });
       for (auto &entry : data->terms) {
-        std::sort(entry.positions.begin(), entry.positions.end());
+        entry.positions.insert(entry.positions.end(), entry.auxiliary,
+                               UINT32_MAX);
       }
     }
     sources[i].push_back(std::make_shared<FieldSource>(

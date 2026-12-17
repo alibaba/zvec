@@ -79,8 +79,12 @@ TEST(ActiveBufferTest, CancellingASpilledRowReleasesItsDiskCharge) {
   }
   auto doc = (*writer)->prepare({input});
   ASSERT_TRUE(doc);
+  const auto prepare = static_cast<size_t>(FtsWriteBudget::Part::Prepare);
+  EXPECT_EQ(options.document_spill_bytes,
+            (*writer)->memory_usage().current[prepare]);
   ASSERT_GT(files->uncheckpointed_bytes(), 0u);
   (*writer)->cancel(std::move(*doc));
+  EXPECT_EQ(0u, (*writer)->memory_usage().current[prepare]);
   EXPECT_EQ(0u, files->pending());
   EXPECT_EQ(0u, files->uncheckpointed_bytes());
   EXPECT_EQ(0u, (*writer)->rows());
@@ -153,6 +157,32 @@ TEST(ActiveBufferTest, AuxiliaryPositionsFollowPrimaryAcrossInlinePromotion) {
     }
     EXPECT_FALSE(*(*positions)->next());
   }
+}
+
+TEST(ActiveBufferTest, SpillKeepsAuxiliaryPositionsAfterPrimaryPositions) {
+  auto params = std::make_shared<zvec::FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"code"});
+  auto field =
+      std::make_shared<FieldSchema>("body", DataType::STRING, true, params);
+  auto schema =
+      FtsWritingSchema::Open({field}, std::make_shared<FtsWriteBudget>());
+  ASSERT_TRUE(schema);
+  auto source =
+      PrepareSpilledFtsDocument(**schema, {"key_x key_x key key_x key"}, 65536);
+  ASSERT_TRUE(source);
+  auto terms = source->front().front()->terms();
+  ASSERT_TRUE(terms);
+  auto key = (*terms)->next();
+  ASSERT_TRUE(key && *key);
+  ASSERT_EQ("key", (**key).key);
+  auto positions = (**key).reader->positions(0);
+  ASSERT_TRUE(positions);
+  for (uint32_t expected : {2u, 4u, UINT32_MAX, UINT32_MAX, UINT32_MAX}) {
+    auto next = (*positions)->next();
+    ASSERT_TRUE(next && *next);
+    EXPECT_EQ(expected, **next);
+  }
+  EXPECT_FALSE(*(*positions)->next());
 }
 
 TEST(ActiveBufferTest, InlineAndChunkedPositionsPreserveLargeGaps) {
@@ -335,14 +365,11 @@ TEST(ActiveBufferTest, AnalyzerMetadataSurvivesWriterRotationAndPinnedReaders) {
   auto flushed = (*successor)->flush();
   EXPECT_TRUE(flushed.ok()) << flushed.message();
   {
-    // Spill needs the field identities and sort buffers. It reuses the
-    // admitted analyzers even when the prepare budget is smaller than the
-    // aggregate size of all repeated filter configurations.
-    const size_t prepare_bytes = 4u << 20;
+    // Spill charges field identities and sort buffers but reuses all
+    // previously admitted analyzers.
     auto analysis = FtsWritingSchema::Open(schema.fts_fields(), budget);
     ASSERT_TRUE(analysis);
-    auto spilled = PrepareSpilledFtsDocument(**analysis, values, path,
-                                             prepare_bytes, 1u << 20);
+    auto spilled = PrepareSpilledFtsDocument(**analysis, values, 1u << 20);
     ASSERT_TRUE(spilled) << spilled.error().message();
     EXPECT_EQ(1u, spilled->back().front()->statistics().total_tokens);
     EXPECT_EQ(schema_bytes, budget->usage().current[metadata]);
@@ -581,9 +608,6 @@ TEST(ActiveBufferTest, PostingBatchesCrossWritingPartsAndRetainCursorPosition) {
 }
 
 TEST(ActiveBufferTest, SpilledDocumentPreservesOrderAndPositions) {
-  const std::string path{"fts_active_spill.fixture"};
-  ASSERT_TRUE(FileHelper::CreateDirectory(path));
-  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
   auto params = std::make_shared<zvec::FtsIndexParams>(
       "whitespace", std::vector<std::string>{});
   auto schema =
@@ -598,8 +622,7 @@ TEST(ActiveBufferTest, SpilledDocumentPreservesOrderAndPositions) {
   auto analysis =
       FtsWritingSchema::Open({schema}, std::make_shared<FtsWriteBudget>());
   ASSERT_TRUE(analysis);
-  auto result = PrepareSpilledFtsDocument(**analysis, {input}, path, 192 * 1024,
-                                          1024 * 1024);
+  auto result = PrepareSpilledFtsDocument(**analysis, {input}, 1024 * 1024);
   ASSERT_TRUE(result) << result.error().message();
   auto source = result->front().front();
   EXPECT_EQ(source->statistics().total_tokens, 3000u);
@@ -619,8 +642,7 @@ TEST(ActiveBufferTest, SpilledDocumentPreservesOrderAndPositions) {
     }
   }
   EXPECT_FALSE(*(*terms)->next());
-  auto failed =
-      PrepareSpilledFtsDocument(**analysis, {input}, path, 192 * 1024, 100);
+  auto failed = PrepareSpilledFtsDocument(**analysis, {input}, 100);
   ASSERT_FALSE(failed);
   EXPECT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED);
 }

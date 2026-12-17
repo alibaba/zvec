@@ -22,7 +22,7 @@ struct FtsWritingOptions {
   size_t prepare_bytes{32u << 20};
   size_t soft_runs{8};
   size_t hard_runs{FtsWritingDescriptor::kMaxRuns};
-  uint64_t document_spill_bytes{UINT64_C(1) << 30};
+  size_t document_spill_bytes{FtsWriteBudget::kMaxDocumentBytes};
   uint64_t temporary_bytes_per_job{UINT64_C(4) << 30};
   uint64_t max_uncheckpointed_bytes{UINT64_C(4) << 30};
   uint64_t max_retired_bytes{UINT64_C(4) << 30};

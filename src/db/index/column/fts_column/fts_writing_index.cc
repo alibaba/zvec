@@ -100,8 +100,9 @@ Result<FtsWritingIndex::Ptr> FtsWritingIndex::Open(
         Status::InvalidArgument("Invalid FTS writing limits"));
   }
   if (!options.memory) {
-    options.memory = std::make_shared<FtsWriteBudget>(options.active_bytes,
-                                                      options.prepare_bytes);
+    options.memory = std::make_shared<FtsWriteBudget>(
+        options.active_bytes,
+        std::max(options.prepare_bytes, options.document_spill_bytes));
   }
   auto analysis = FtsWritingSchema::Open(fields, options.memory);
   if (!analysis) {
@@ -236,7 +237,12 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsWritingIndex::prepare(
     status = publish_merge();
     CHECK_RETURN_STATUS_EXPECTED(status);
   }
-  auto reservation = active_->prepare(Fields(fields_.size()));
+  // The empty row pins an exclusive Prepare lease through run encoding.
+  // Account for the spill in that lease instead of trying to reserve twice.
+  const size_t spill_bytes =
+      std::min(options_.document_spill_bytes,
+               options_.memory->limit(FtsWriteBudget::Part::Prepare));
+  auto reservation = active_->prepare(Fields(fields_.size()), spill_bytes);
   if (!reservation) {
     return reservation;
   }
@@ -244,9 +250,7 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsWritingIndex::prepare(
   if (!workspace) {
     return tl::make_unexpected(workspace.error());
   }
-  auto inputs = PrepareSpilledFtsDocument(*analysis_, values, directory_,
-                                          options_.prepare_bytes,
-                                          options_.document_spill_bytes);
+  auto inputs = PrepareSpilledFtsDocument(*analysis_, values, spill_bytes);
   if (!inputs) {
     return tl::make_unexpected(inputs.error());
   }
