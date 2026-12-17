@@ -33,7 +33,7 @@ struct PqModel {
       ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap)
       : centroids(ailego::ConditionalBudgetedAllocator<uint8_t>(budget)),
         centroid(ailego::ConditionalBudgetedAllocator<float>(budget)),
-        opq(budget == ailego::AllocationBudget::kWorkspace),
+        opq(budget),
         centroid_ptrs_cache(
             ailego::ConditionalBudgetedAllocator<Chunk>(budget)),
         sub_centroid_norms(

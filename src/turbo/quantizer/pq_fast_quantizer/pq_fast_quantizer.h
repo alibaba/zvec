@@ -55,6 +55,7 @@ class PqFastQuantizer : public Quantizer,
   PqFastQuantizer() : Quantizer(QuantizeType::kPQFast) {}
 
   int init(const IndexMeta &meta, const ailego::Params &params) override;
+  int configure(const IndexMeta &meta, const ailego::Params &params) override;
 
   const IndexMeta &meta() const override {
     return meta_;

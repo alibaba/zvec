@@ -44,8 +44,8 @@ constexpr Eigen::Index kAccumBlockRows = 1024;
 //! Random orthogonal dim x dim matrix (Q factor of a Gaussian Householder QR).
 //! Keep the original Eigen path for unbudgeted training.
 void random_orthogonal_matrix(float *out, int dim, uint64_t seed,
-                              bool budgeted) {
-  if (!budgeted) {
+                              ailego::AllocationBudget budget) {
+  if (budget == ailego::AllocationBudget::kHeap) {
     std::mt19937_64 gen(seed);
     std::normal_distribution<float> dist(0.0f, 1.0f);
 
@@ -60,11 +60,11 @@ void random_orthogonal_matrix(float *out, int dim, uint64_t seed,
   }
   const size_t width = static_cast<size_t>(dim);
   ailego::ConditionalBudgetedVector<float> qr_buf(
-      width * width, ailego::ConditionalBudgetedAllocator<float>(budgeted));
+      width * width, ailego::ConditionalBudgetedAllocator<float>(budget));
   ailego::ConditionalBudgetedVector<float> h_coeffs(
-      width, ailego::ConditionalBudgetedAllocator<float>(budgeted));
+      width, ailego::ConditionalBudgetedAllocator<float>(budget));
   ailego::ConditionalBudgetedVector<float> temp(
-      width, ailego::ConditionalBudgetedAllocator<float>(budgeted));
+      width, ailego::ConditionalBudgetedAllocator<float>(budget));
 
   GenerateRandomOrthogonalMatrixInPlace(out, qr_buf.data(), h_coeffs.data(),
                                         temp.data(), dim, seed);
@@ -74,21 +74,21 @@ void random_orthogonal_matrix(float *out, int dim, uint64_t seed,
 
 OpqRotator::Pointer OpqRotator::create(int dim, uint64_t seed) {
   Pointer rotator;
-  create_for_training(dim, &rotator, seed, false);
+  create_for_training(dim, &rotator, seed);
   return rotator;
 }
 
 int OpqRotator::create_for_training(int dim, Pointer *out, uint64_t seed,
-                                    bool budgeted) try {
+                                    ailego::AllocationBudget budget) try {
   if (dim <= 0 || !out) return kErrInvalidArgument;
   const size_t width = static_cast<size_t>(dim);
   if (width > std::numeric_limits<size_t>::max() / sizeof(float) / width)
     return kErrInvalidArgument;
 
-  Pointer r(new OpqRotator(budgeted));
+  Pointer r(new OpqRotator(budget));
   r->dim_ = dim;
   r->matrix_.resize(width * width);
-  random_orthogonal_matrix(r->matrix_.data(), dim, seed, budgeted);
+  random_orthogonal_matrix(r->matrix_.data(), dim, seed, budget);
   r->kernels_ = get_rotator_kernels(RotateType::kOpq);
   *out = std::move(r);
   return 0;
@@ -100,14 +100,14 @@ int OpqRotator::create_for_training(int dim, Pointer *out, uint64_t seed,
 
 OpqRotator::Pointer OpqRotator::from_serialized(const void *data, size_t len) {
   Pointer rotator;
-  from_serialized(data, len, &rotator, false);
+  from_serialized(data, len, &rotator);
   return rotator;
 }
 
 int OpqRotator::from_serialized(const void *data, size_t len, Pointer *out,
-                                bool budgeted) try {
+                                ailego::AllocationBudget budget) try {
   if (!out) return kErrInvalidArgument;
-  Pointer rotator(new OpqRotator(budgeted));
+  Pointer rotator(new OpqRotator(budget));
   const int ret = rotator->deserialize(data, len);
   if (ret == 0) *out = std::move(rotator);
   return ret;
@@ -242,10 +242,9 @@ void OpqRotator::solve_and_commit_rotation(
   std::memcpy(matrix_.data(), candidate.data(), width * width * sizeof(float));
 }
 
-int OpqRotator::fit(const float *x, const float *x_hat, size_t num,
-                    bool budgeted) try {
+int OpqRotator::fit(const float *x, const float *x_hat, size_t num) try {
   if (!x || !x_hat || num == 0 || dim_ <= 0) return kErrInvalidArgument;
-  if (!budgeted) {
+  if (!budget_memory()) {
     train(x, const_cast<float *>(x_hat), num, 0);
     return 0;
   }

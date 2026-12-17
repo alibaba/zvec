@@ -353,7 +353,7 @@ class DiskAnnUtil {
     params.set("num_chunk", chunk_num);
     if (budgeted)
       quantizer->set_memory_policy(ailego::AllocationBudget::kProcess);
-    int ret = quantizer->init(init_meta, params);
+    int ret = quantizer->configure(init_meta, params);
     if (ret != 0) return ret;
     if (legacy) {
       DiskAnnReadReservation reservation;

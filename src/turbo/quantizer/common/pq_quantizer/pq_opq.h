@@ -32,13 +32,20 @@ namespace turbo {
 //! The caller owns the codebook and performs normalization/centering first.
 class PqOpq {
  public:
-  explicit PqOpq(bool budgeted = false) : budgeted_(budgeted) {}
+  explicit PqOpq(
+      ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap)
+      : budget_(budget) {}
   using ReconstructSum = std::function<double(const float *, size_t, float *)>;
   using TrainCodebook = std::function<int(uint32_t max_iters)>;
   using Reconstruct =
       std::function<float(const float *rotated, size_t num, float *x_hat)>;
 
-  int init(uint32_t dim, DataType data_type, const ailego::Params &params);
+  int configure(uint32_t dim, DataType data_type, const ailego::Params &params);
+  int initialize_rotation();
+  int init(uint32_t dim, DataType data_type, const ailego::Params &params) {
+    int ret = configure(dim, data_type, params);
+    return ret != 0 ? ret : initialize_rotation();
+  }
 
   bool enabled() const {
     return preprocessor_ != nullptr;
@@ -97,7 +104,8 @@ class PqOpq {
 
   static constexpr float kMinImprovement = 1e-4f;
   std::shared_ptr<OpqRotator> preprocessor_;
-  bool budgeted_;
+  ailego::AllocationBudget budget_;
+  int rotation_dim_{0};
   uint32_t opq_iter_{5};
   uint32_t opq_pq_iter_{4};
 };

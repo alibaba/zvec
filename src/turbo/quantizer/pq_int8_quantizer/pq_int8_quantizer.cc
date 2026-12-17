@@ -99,8 +99,12 @@ int PqInt8Quantizer::setup_functions() {
   return 0;
 }
 
-int PqInt8Quantizer::init(const IndexMeta &meta,
-                          const ailego::Params &params) try {
+int PqInt8Quantizer::init(const IndexMeta &meta, const ailego::Params &params) {
+  return PqTraining::Init(*this, meta, params);
+}
+
+int PqInt8Quantizer::configure(const IndexMeta &meta,
+                               const ailego::Params &params) try {
   initialized_ = false;
   model_ = PqModel(budget_);
   meta_ = meta;
@@ -129,10 +133,6 @@ int PqInt8Quantizer::init(const IndexMeta &meta,
   num_chunk_ = nsq;
   setup_chunk_offsets();
 
-  // Pre-allocate centroids as raw bytes in the original data type.
-  model_.centroids.resize(static_cast<size_t>(original_dim_) * kNumCentroids *
-                          element_size());
-
   // Dispatch kernels and batch distance functions.
   if (setup_functions() != 0) {
     return kErrUnsupported;
@@ -149,7 +149,7 @@ int PqInt8Quantizer::init(const IndexMeta &meta,
   // capacity, before allocating training samples for the new codebook.
   model_.dist_table.reset();
 
-  int opq_ret = model_.opq.init(original_dim_, input_data_type_, params);
+  int opq_ret = model_.opq.configure(original_dim_, input_data_type_, params);
   if (opq_ret != 0) {
     model_ = PqModel(budget_);
     return opq_ret;
@@ -904,7 +904,7 @@ DistanceImpl PqInt8Quantizer::distance(const void *query,
   // The query is already quantized (LUT) by the caller; copy it directly.
   size_t lut_bytes = quantized_query_vector_length();
   return DistanceImpl(std::move(adc_func), std::move(batch_func), query,
-                      lut_bytes, num_chunk_, budget_memory());
+                      lut_bytes, num_chunk_, budget_);
 }
 
 DistanceImpl PqInt8Quantizer::sym_distance(const void *query,
@@ -918,7 +918,7 @@ DistanceImpl PqInt8Quantizer::sym_distance(const void *query,
     };
     return DistanceImpl(std::move(direct), {}, query,
                         quantized_datapoint_vector_length(), num_chunk_,
-                        budget_memory());
+                        budget_);
   }
 
   // SDC kernel needs a lambda: 5 parameters (extra dist_table pointer)
@@ -946,7 +946,7 @@ DistanceImpl PqInt8Quantizer::sym_distance(const void *query,
     };
   }
   return DistanceImpl(std::move(sdc_func), std::move(batch_func), query,
-                      code_bytes, num_chunk_, budget_memory());
+                      code_bytes, num_chunk_, budget_);
 }
 
 // ---------------------------------------------------------------------------
@@ -957,11 +957,11 @@ int PqInt8Quantizer::serialize(std::string *out) const {
   return SerializeString(
       serialized_size(),
       [this](const auto &sink) { return serialize_to(sink); }, out,
-      budget_memory());
+      budget_ == ailego::AllocationBudget::kWorkspace);
 }
 
 size_t PqInt8Quantizer::serialized_size() const {
-  if (!initialized_) return 0;
+  if (!initialized_ || model_.centroids.empty()) return 0;
   return sizeof(QuantizerSerHeader) + sizeof(PqInt8SerPayload) +
          model_.centroids.size() +
          (use_zero_mean_ ? model_.centroid.size() * sizeof(float) : 0) +
@@ -969,7 +969,8 @@ size_t PqInt8Quantizer::serialized_size() const {
 }
 
 int PqInt8Quantizer::serialize_to(const SerializationSink &sink) const {
-  if (!sink || !initialized_) return kErrUnsupported;
+  if (!sink || !initialized_ || model_.centroids.empty())
+    return kErrUnsupported;
   QuantizerSerHeader hdr{};
   hdr.magic = kQuantizerMagic;
   hdr.version = original_dim_ % num_chunk_ == 0 ? kQuantizerSerVersion
@@ -1167,7 +1168,9 @@ int PqInt8Quantizer::import_codebook(const void *data, size_t len) try {
   // init() owns the geometry, so the codebook size is fully determined; a
   // mismatch means the caller repacked against a different layout.
   if (!initialized_ || data == nullptr) return kErrUnsupported;
-  if (len != model_.centroids.size()) return kErrUnsupported;
+  if (len !=
+      static_cast<size_t>(original_dim_) * kNumCentroids * element_size())
+    return kErrUnsupported;
 
   PqModel candidate(budget_);
   candidate.centroids.resize(len);

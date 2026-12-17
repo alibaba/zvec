@@ -13,11 +13,10 @@
 // limitations under the License.
 #pragma once
 
-#include <zvec/ailego/buffer/budgeted_buffer.h>
-
 #include <string_view>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_framework.h>
 #include "ivf_distance_calculator.h"
 #include "ivf_index_format.h"

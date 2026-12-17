@@ -316,7 +316,9 @@ TEST_P(DiskAnnReadBudgetTest, PqModelAdmissionUsesProcessHeadroom) {
   const size_t before = Budget::available(pool);
   ASSERT_EQ(0, load());
   ASSERT_TRUE(pq);
-  EXPECT_EQ(buffered, pq->budget_memory());
+  EXPECT_EQ(buffered ? ailego::AllocationBudget::kProcess
+                     : ailego::AllocationBudget::kHeap,
+            pq->memory_policy());
   if (buffered) EXPECT_LT(Budget::available(pool), before);
   EXPECT_EQ(0u, pool.external_used());
 }

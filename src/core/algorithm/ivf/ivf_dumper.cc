@@ -243,7 +243,8 @@ int IVFDumper::dump_turbo_quantizer(
   if (!quantizer) {
     return IndexError_InvalidArgument;
   }
-  if (quantizer->budget_memory() && quantizer->serialized_size()) {
+  if (quantizer->memory_policy() == ailego::AllocationBudget::kWorkspace &&
+      quantizer->serialized_size()) {
     const size_t size = quantizer->serialized_size();
     size_t written = 0;
     uint32_t crc = 0;

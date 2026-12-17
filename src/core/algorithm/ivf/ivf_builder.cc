@@ -510,15 +510,16 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   // The input owns the build policy. Capture it before adapting the holder
   // for ordinal access. The interface initializes PQ before storage is known.
   if (turbo_quantizer_ && ShouldBudgetWorkspace(holder.get()) &&
-      !turbo_quantizer_->budget_memory() &&
+      turbo_quantizer_->memory_policy() == ailego::AllocationBudget::kHeap &&
       (turbo_quantizer_->type() == turbo::QuantizeType::kPQ ||
        turbo_quantizer_->type() == turbo::QuantizeType::kPQFast)) {
     auto params = meta_.quantizer_params();
     params.set("precompute_sdc", false);
-    turbo_quantizer_->set_memory_policy(true, CreatePqScratch);
-    int status = turbo_quantizer_->init(meta_, params);
+    turbo_quantizer_->set_memory_policy(ailego::AllocationBudget::kWorkspace,
+                                        CreatePqScratch);
+    int status = turbo_quantizer_->configure(meta_, params);
     if (status != 0) {
-      turbo_quantizer_->set_memory_policy(false);
+      turbo_quantizer_->set_memory_policy(ailego::AllocationBudget::kHeap);
       return status;
     }
   }
@@ -1017,7 +1018,7 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
     ailego::ConditionalBudgetedString code(
         turbo_quantizer_->quantized_datapoint_vector_length(), '\0',
         ailego::ConditionalBudgetedAllocator<char>(
-            turbo_quantizer_->budget_memory()));
+            turbo_quantizer_->memory_policy()));
     for (size_t i = 0; i < labels_.size(); ++i) {
       for (auto id : labels_[i]) {
         uint64_t key = 0;
