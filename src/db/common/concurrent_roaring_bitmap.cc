@@ -51,7 +51,8 @@ Status ConcurrentRoaringBitmap32::deserialize(const std::string &in) {
 Status ConcurrentRoaringBitmap64::serialize_impl(
     const std::string &file_path, bool overwrite,
     const DurableFile::Hook &hook) {
-  std::unique_lock<std::shared_mutex> lock(mutex_);
+  std::lock_guard snapshot_lock(snapshot_mutex_);
+  std::shared_lock lock(mutex_);
   if (FILE::IsExist(file_path)) {
     if (!FILE::IsRegular(file_path)) {
       return Status::InvalidArgument(
@@ -76,8 +77,13 @@ Status ConcurrentRoaringBitmap64::serialize_impl(
   }
   header.magic = roaring_magic_number;
   header.is_32bit = is_32bit_;
-  header.checksum = ailego::Crc32c::Hash(data, bitmap_size);
+  const auto identifier = identifier_;
   header.timestamp = time(nullptr);
+  lock.unlock();
+
+  // The buffer owns the captured state. Keep concurrent publications ordered
+  // without blocking readers during checksum calculation or disk sync.
+  header.checksum = ailego::Crc32c::Hash(data, bitmap_size);
 
   // Write the meta header and serialized bitmap as a single snapshot.
   std::memcpy(snapshot.data(), &header, sizeof(header));
@@ -86,19 +92,20 @@ Status ConcurrentRoaringBitmap64::serialize_impl(
   if (!outcome.status.ok()) {
     // A directory sync failure can leave a complete candidate on disk. Never
     // remove it here or let the caller commit a manifest referencing it.
-    LOG_ERROR("%s: failed to publish bitmap [%s]: %s", identifier_.c_str(),
+    LOG_ERROR("%s: failed to publish bitmap [%s]: %s", identifier.c_str(),
               file_path.c_str(), outcome.status.message().c_str());
     return outcome.status;
   }
 
   LOG_DEBUG("%s: serialized bitmap to file[%s], checksum[%u], timestamp[%zu]",
-            identifier_.c_str(), file_path.c_str(), header.checksum,
+            identifier.c_str(), file_path.c_str(), header.checksum,
             (size_t)header.timestamp);
   return Status::OK();
 }
 
 
 Status ConcurrentRoaringBitmap64::deserialize(const std::string &file_path) {
+  std::lock_guard snapshot_lock(snapshot_mutex_);
   std::unique_lock<std::shared_mutex> lock(mutex_);
   FILE file;
   const std::string file_str = "[" + file_path + "]";

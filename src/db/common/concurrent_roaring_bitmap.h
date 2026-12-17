@@ -324,6 +324,8 @@ class ConcurrentRoaringBitmap64 {
   std::string identifier_;
   std::unique_ptr<roaring::Roaring> bitmap32_{nullptr};
   std::unique_ptr<roaring::Roaring64Map> bitmap64_{nullptr};
+  // Serialize snapshot I/O separately so readers can use the in-memory bitmap.
+  std::mutex snapshot_mutex_;
   mutable std::shared_mutex mutex_;
 };
 

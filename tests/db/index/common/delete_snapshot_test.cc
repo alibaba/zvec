@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <gtest/gtest.h>
@@ -150,6 +151,28 @@ TEST_F(DeleteSnapshotTest, ConcurrentCreatorsPublishExactlyOneSnapshot) {
   for (const auto &entry : std::filesystem::directory_iterator(root)) {
     EXPECT_EQ(entry.path(), std::filesystem::path(path));
   }
+}
+
+TEST_F(DeleteSnapshotTest, ReadersCanAccessBitmapDuringFileSync) {
+  ConcurrentRoaringBitmap64 bitmap;
+  bitmap.add(42);
+  std::future<bool> reader;
+  auto during_sync = [&](DurableFile::Stage stage, const std::string &) {
+    if (stage == DurableFile::Stage::kFileSync) {
+      reader = std::async(std::launch::async, [&] {
+        return bitmap.contains(42) && bitmap.cardinality() == 1;
+      });
+      if (reader.wait_for(std::chrono::seconds(5)) !=
+          std::future_status::ready) {
+        return Status::InternalError("reader blocked by snapshot publication");
+      }
+    }
+    return Status::OK();
+  };
+  auto result = serialize_with_hook(bitmap, true, during_sync);
+  ASSERT_TRUE(result.ok()) << result.message();
+  ASSERT_TRUE(reader.valid());
+  EXPECT_TRUE(reader.get());
 }
 
 TEST_F(DeleteSnapshotTest, FailedCreateCleansOnlyPrivateFiles) {

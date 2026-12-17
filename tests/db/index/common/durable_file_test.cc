@@ -14,10 +14,18 @@
 
 #include "db/common/durable_file.h"
 #include <array>
+#include <cerrno>
 #include <filesystem>
 #include <utility>
 #include <gtest/gtest.h>
 #include "db/common/file_helper.h"
+
+#if defined(_WIN32) || defined(_WIN64)
+#include <windows.h>
+#ifdef RemoveDirectory
+#undef RemoveDirectory
+#endif
+#endif
 
 namespace zvec {
 
@@ -29,6 +37,22 @@ class DurableFileTest : public ::testing::Test {
 };
 
 namespace {
+
+TEST_F(DurableFileTest, EmptyRenameReplacesStaleError) {
+#if defined(_WIN32) || defined(_WIN64)
+  ::SetLastError(ERROR_ALREADY_EXISTS);
+  const bool renamed = ailego::FileHelper::RenameNoReplace("", "target");
+  const auto error = ::GetLastError();
+  EXPECT_EQ(error, ERROR_INVALID_PARAMETER);
+#else
+  errno = EEXIST;
+  const bool renamed = ailego::FileHelper::RenameNoReplace("", "target");
+  const int error = errno;
+  EXPECT_EQ(error, EINVAL);
+#endif
+  EXPECT_FALSE(renamed);
+  EXPECT_FALSE(ailego::FileHelper::GetLastErrorString().empty());
+}
 
 TEST_F(DurableFileTest, RenameNoReplaceRejectsEmptyAndExistingDestination) {
   if (!ailego::StagedPath::supported()) {
@@ -101,6 +125,58 @@ TEST_F(DurableFileTest, PublishesInUtf8Directory) {
   EXPECT_TRUE(FileHelper::RemoveDirectory(root));
 }
 
+TEST_F(DurableFileTest, RejectsInvalidNamesBeforeTouchingPendingFile) {
+  const std::string root = "invalid-target.fixture";
+  ASSERT_TRUE(std::filesystem::create_directory(root));
+  const auto pending = root + "/.pending";
+  ASSERT_TRUE(DurableFile::Replace(pending, "untouched").status.ok());
+  auto unexpected_write = [](DurableFile::Stage, const std::string &) {
+    ADD_FAILURE() << "unexpected publication attempt";
+    return Status::InternalError("unexpected write");
+  };
+  for (const auto &target : {std::string{}, root + "/", root + "/.",
+                             root + "/..", root + std::string("/x\0y", 4)}) {
+    EXPECT_EQ(
+        DurableFile::Replace(target, "data", unexpected_write).status.code(),
+        StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(
+        DurableFile::CreateNew(target, "data", unexpected_write).status.code(),
+        StatusCode::INVALID_ARGUMENT);
+  }
+  EXPECT_EQ(std::filesystem::file_size(pending), 9u);
+  EXPECT_TRUE(FileHelper::RemoveDirectory(root));
+}
+
+TEST_F(DurableFileTest, RenameOntoDirectoryCleansUnpublishedCandidate) {
+  const std::string path = "existing-directory.fixture";
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  auto result = DurableFile::Replace(path, "candidate");
+  EXPECT_FALSE(result.status.ok());
+  EXPECT_FALSE(result.renamed);
+  EXPECT_FALSE(FileHelper::FileExists(path + ".pending"));
+  EXPECT_TRUE(std::filesystem::is_directory(path));
+  EXPECT_TRUE(FileHelper::RemoveDirectory(path));
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+TEST_F(DurableFileTest, SharingViolationLeavesOldFileAndAllowsRetry) {
+  const std::string path = "sharing.fixture";
+  ASSERT_TRUE(DurableFile::Replace(path, "old").status.ok());
+  HANDLE reader = ::CreateFileW(ailego::FileHelper::PathFromUtf8(path).c_str(),
+                                GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_NE(reader, INVALID_HANDLE_VALUE);
+  auto result = DurableFile::Replace(path, "candidate");
+  ::CloseHandle(reader);
+  EXPECT_EQ(result.status.code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_FALSE(result.renamed);
+  EXPECT_FALSE(FileHelper::FileExists(path + ".pending"));
+  EXPECT_EQ(std::filesystem::file_size(path), 3u);
+  EXPECT_TRUE(DurableFile::Replace(path, "retry").status.ok());
+  EXPECT_TRUE(FileHelper::RemoveFile(path));
+}
+#endif
+
 #if !defined(_WIN32) && !defined(_WIN64)
 TEST_F(DurableFileTest, SyncsReadOnlyFiles) {
   const std::string name = "readonly.fixture";
@@ -141,10 +217,8 @@ TEST_F(DurableFileTest, PublishNewNeverReplacesAnotherGeneration) {
   ASSERT_TRUE(first.create_exclusive(source.c_str()));
   ASSERT_EQ(first.write("first", 5), 5u);
   ASSERT_TRUE(Publish(std::move(first), source, target, {}, false).status.ok());
-  // Hard-link publication leaves the private name owned by the caller.
-  if (FileHelper::FileExists(source)) {
-    ASSERT_TRUE(FileHelper::RemoveFile(source));
-  }
+  // A hard-link fallback also drops the private name before directory sync.
+  EXPECT_FALSE(FileHelper::FileExists(source));
   ailego::File second;
   ASSERT_TRUE(second.create_exclusive(source.c_str()));
   ASSERT_EQ(second.write("second", 6), 6u);

@@ -524,22 +524,41 @@ bool StagedPath::publish() {
 bool FileHelper::RenameNoReplace(const std::string &path,
                                  const std::string &destination) {
   ClearFsError();
-  if (path.empty() || destination.empty()) {
-    return false;
-  }
 #if defined(_WIN32) || defined(_WIN64)
-  const auto source = FileHelper::PathFromUtf8(path);
-  const auto target = FileHelper::PathFromUtf8(destination);
-  return ::MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH);
-#elif defined(__APPLE__)
-  return ::renamex_np(path.c_str(), destination.c_str(), RENAME_EXCL) == 0;
-#elif defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
-  return ::syscall(SYS_renameat2, AT_FDCWD, path.c_str(), AT_FDCWD,
-                   destination.c_str(), RENAME_NOREPLACE) == 0;
+  DWORD error = ERROR_INVALID_PARAMETER;
+  if (!path.empty() && !destination.empty()) {
+    const auto source = PathFromUtf8(path);
+    const auto target = PathFromUtf8(destination);
+    if (::MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
+      return true;
+    }
+    error = ::GetLastError();
+  }
+  // Restore the native error after the temporary wide paths are destroyed.
+  SetFsError({static_cast<int>(error), std::system_category()});
+  ::SetLastError(error);
 #else
-  SetFsError(std::make_error_code(std::errc::operation_not_supported));
-  return false;
+  int error = EINVAL;
+  if (!path.empty() && !destination.empty()) {
+#if defined(__APPLE__)
+    if (::renamex_np(path.c_str(), destination.c_str(), RENAME_EXCL) == 0) {
+      return true;
+    }
+    error = errno;
+#elif defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+    if (::syscall(SYS_renameat2, AT_FDCWD, path.c_str(), AT_FDCWD,
+                  destination.c_str(), RENAME_NOREPLACE) == 0) {
+      return true;
+    }
+    error = errno;
+#else
+    error = ENOTSUP;
 #endif
+  }
+  SetFsError({error, std::generic_category()});
+  errno = error;
+#endif
+  return false;
 }
 
 bool FileHelper::RemoveDirectory(const char *path) {

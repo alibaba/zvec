@@ -50,6 +50,19 @@ Status Before(const DurableFile::Hook &hook, DurableFile::Stage stage,
   return hook ? hook(stage, path) : Status::OK();
 }
 
+bool ValidDestination(const std::string &destination) {
+  if (destination.empty() || destination.find('\0') != std::string::npos) {
+    return false;
+  }
+  auto name = ailego::FileHelper::PathFromUtf8(destination).filename();
+  return !name.empty() && name != "." && name != "..";
+}
+
+std::filesystem::path ParentDirectory(const std::filesystem::path &path) {
+  return path.has_parent_path() ? path.parent_path()
+                                : std::filesystem::path(".");
+}
+
 Status WriteContents(ailego::File &file, const std::string &path,
                      std::string_view contents) {
   if (!file.create_exclusive(path.c_str())) {
@@ -89,6 +102,10 @@ Status SyncDirectoryPath(const std::string &path) {
 DurableFile::Outcome DurableFile::Replace(const std::string &destination,
                                           std::string_view contents,
                                           const Hook &hook) {
+  if (!ValidDestination(destination)) {
+    return {Status::InvalidArgument("Invalid destination: ", destination),
+            false};
+  }
   auto status = Before(hook, Stage::kWrite, destination);
   if (!status.ok()) {
     return {status, false};
@@ -115,6 +132,10 @@ DurableFile::Outcome DurableFile::Replace(const std::string &destination,
 DurableFile::Outcome DurableFile::CreateNew(const std::string &destination,
                                             std::string_view contents,
                                             const Hook &hook) {
+  if (!ValidDestination(destination)) {
+    return {Status::InvalidArgument("Invalid destination: ", destination),
+            false};
+  }
   auto status = Before(hook, Stage::kWrite, destination);
   if (!status.ok()) {
     return {status, false};
@@ -138,17 +159,21 @@ Status DurableFile::InstallNew(const std::string &prepared,
   if (ailego::FileHelper::RenameNoReplace(prepared, destination)) {
     return Status::OK();
   }
-#if defined(_WIN32) || defined(_WIN64)
   auto error = LastIoError();
-#else
+#if !defined(_WIN32) && !defined(_WIN64)
   // Some POSIX filesystems lack exclusive rename. Linking the inode installs
-  // a fresh name atomically; the private workspace still owns the source.
-  std::error_code error;
-  std::filesystem::create_hard_link(
-      ailego::FileHelper::PathFromUtf8(prepared),
-      ailego::FileHelper::PathFromUtf8(destination), error);
-  if (!error) {
-    return Status::OK();
+  // a fresh name atomically. Preserve collisions and other native errors.
+  if (error.value() == ENOSYS || error.value() == EINVAL ||
+      error.value() == ENOTSUP || error.value() == EOPNOTSUPP) {
+    std::filesystem::create_hard_link(
+        ailego::FileHelper::PathFromUtf8(prepared),
+        ailego::FileHelper::PathFromUtf8(destination), error);
+    if (!error) {
+      // Drop the extra link before the parent sync. The private workspace
+      // retries cleanup on destruction if unlink fails.
+      ::unlink(prepared.c_str());
+      return Status::OK();
+    }
   }
 #endif
   if (error == std::errc::file_exists) {
@@ -163,10 +188,14 @@ DurableFile::Outcome DurableFile::Publish(ailego::File writer,
                                           const Hook &hook, bool replace) {
   const auto source = ailego::FileHelper::PathFromUtf8(prepared);
   const auto target = ailego::FileHelper::PathFromUtf8(destination);
-  if (source == target || !writer.is_valid() ||
-      !(writer.identity() == ailego::File::IdentifyPath(prepared)) ||
-      (replace && source.parent_path() != target.parent_path())) {
+  if (!writer.is_valid() || source == target ||
+      (replace && ParentDirectory(source) != ParentDirectory(target))) {
     return {Status::InvalidArgument("Invalid publication paths"), false};
+  }
+  const auto writer_id = writer.identity();
+  if (!(writer_id == ailego::File::IdentifyPath(prepared))) {
+    return {Status::InvalidArgument("Writer does not match prepared file"),
+            false};
   }
   // Reopening by path can miss writeback errors recorded on the writer.
   // POSIX durability here is limited to the filesystem's fsync guarantees.
@@ -198,9 +227,13 @@ DurableFile::Outcome DurableFile::Publish(ailego::File writer,
     // Use write-through for the rename and flush the parent directory below.
     if (!::MoveFileExW(source.c_str(), target.c_str(),
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-      // Conservatively retain both versions when the combined rename/flush
-      // operation cannot confirm completion.
-      return {IoError("Rename", destination), true};
+      const auto error = LastIoError();
+      // A sharing violation can leave the writer at its original name.
+      // Retain both versions if the combined rename/flush is still uncertain.
+      const bool unpublished =
+          ailego::File::IdentifyPath(prepared) == writer_id &&
+          !(ailego::File::IdentifyPath(destination) == writer_id);
+      return {IoError("Rename", destination, error), !unpublished};
     }
 #else
     std::error_code error;
@@ -212,9 +245,8 @@ DurableFile::Outcome DurableFile::Publish(ailego::File writer,
   }
   status = Before(hook, Stage::kDirectorySync, destination);
   if (status.ok()) {
-    const auto parent = target.has_parent_path() ? target.parent_path()
-                                                 : std::filesystem::path(".");
-    status = SyncDirectory(ailego::FileHelper::PathToUtf8(parent));
+    status =
+        SyncDirectory(ailego::FileHelper::PathToUtf8(ParentDirectory(target)));
   }
   if (status.code() == StatusCode::NOT_SUPPORTED) {
     // The file has been synced and published. Only directory sync may be
