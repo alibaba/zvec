@@ -70,7 +70,9 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   // Rebuild the centroid-pair table for SDC before graph inserts.
   // Read-only ADC queries use their own LUT and do not need this table.
   int prepare_build() override {
-    if (model_.dist_table.empty()) compute_dist_table(model_);
+    if (!model_.dist_table || model_.dist_table->empty()) {
+      compute_dist_table(model_);
+    }
     return 0;
   }
 

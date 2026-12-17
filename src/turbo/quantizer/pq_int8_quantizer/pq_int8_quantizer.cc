@@ -146,7 +146,7 @@ int PqInt8Quantizer::init(const IndexMeta &meta, const ailego::Params &params) {
   params.get("precompute_sdc", &precompute_sdc_);
   // Reinitialization must release a previously trained table, including its
   // capacity, before allocating training samples for the new codebook.
-  std::vector<float>().swap(model_.dist_table);
+  model_.dist_table.reset();
 
   int opq_ret = model_.opq.init(original_dim_, input_data_type_, params);
   if (opq_ret != 0) return opq_ret;
@@ -202,7 +202,8 @@ void PqInt8Quantizer::build_centroid_ptrs_cache(PqModel &model) const {
 
 void PqInt8Quantizer::compute_dist_table(PqModel &model) const {
   const size_t k = kNumCentroids;
-  model.dist_table.resize(static_cast<size_t>(num_chunk_) * k * k, 0.0f);
+  auto table = std::make_shared<std::vector<float>>(
+      static_cast<size_t>(num_chunk_) * k * k, 0.0f);
 
   // Centroid-to-centroid distances via the metric-aware batch_fn_:
   // L2:  dist_table[m][i][j] = ||c_m[i] - c_m[j]||^2
@@ -210,7 +211,7 @@ void PqInt8Quantizer::compute_dist_table(PqModel &model) const {
   // Cosine: centroids trained on normalized data, uses L2.
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const size_t d = chunk_dim(m);
-    float *table_m = model.dist_table.data() + m * k * k;
+    float *table_m = table->data() + m * k * k;
 
     // Use pre-built centroid pointer cache.
     // const_cast: .data() returns const void* const* but batch_fn_
@@ -224,6 +225,7 @@ void PqInt8Quantizer::compute_dist_table(PqModel &model) const {
                 k, d, table_m + i * k, nullptr);
     }
   }
+  model.dist_table = std::move(table);
 }
 
 void PqInt8Quantizer::compute_sub_centroid_norms(PqModel &model) const {
@@ -546,7 +548,7 @@ void PqInt8Quantizer::calc_distance_dp_query_batch_unquantized(
 
 float PqInt8Quantizer::calc_distance_dp_dp(const void *dp1,
                                            const void *dp2) const {
-  if (model_.dist_table.empty()) {
+  if (!model_.dist_table || model_.dist_table->empty()) {
     const auto *a = static_cast<const uint8_t *>(dp1);
     const auto *b = static_cast<const uint8_t *>(dp2);
     float distance = 0.0f;
@@ -561,7 +563,7 @@ float PqInt8Quantizer::calc_distance_dp_dp(const void *dp1,
   }
   float d = 0.0f;
   sdc_fn_(reinterpret_cast<const uint8_t *>(dp1),
-          reinterpret_cast<const uint8_t *>(dp2), model_.dist_table.data(),
+          reinterpret_cast<const uint8_t *>(dp2), model_.dist_table->data(),
           num_chunk_, &d);
   return d;
 }
@@ -893,7 +895,7 @@ DistanceImpl PqInt8Quantizer::sym_distance(const void *query,
                                            const IndexQueryMeta &qmeta) const {
   (void)qmeta;
 
-  if (model_.dist_table.empty()) {
+  if (!model_.dist_table || model_.dist_table->empty()) {
     DistanceFunc direct = [this](const void *a, const void *b, size_t,
                                  float *out) {
       *out = calc_distance_dp_dp(a, b);
@@ -905,11 +907,15 @@ DistanceImpl PqInt8Quantizer::sym_distance(const void *query,
   }
 
   // SDC kernel needs a lambda: 5 parameters (extra dist_table pointer)
-  // vs DistanceFunc's 4.
+  // vs DistanceFunc's 4. Retain shared ownership of the table so handles
+  // remain valid if the quantizer is retrained or reloaded.
   auto sdc = sdc_fn_;
-  const void *dt = model_.dist_table.data();
-  DistanceFunc sdc_func = [sdc, dt](const void *a, const void *b, size_t dim,
-                                    float *out) { sdc(a, b, dt, dim, out); };
+  auto dist_table = model_.dist_table;
+  const void *dt = dist_table->data();
+  DistanceFunc sdc_func = [sdc, dist_table, dt](const void *a, const void *b,
+                                                size_t dim, float *out) {
+    sdc(a, b, dt, dim, out);
+  };
 
   // The query is a PQ code (uint8_t[num_chunk]), NOT a LUT: SDC compares two
   // PQ codes via the centroid-to-centroid model_.dist_table.
@@ -918,10 +924,10 @@ DistanceImpl PqInt8Quantizer::sym_distance(const void *query,
 
   BatchDistanceFunc batch_func;
   if (batch_sdc_fn_) {
-    batch_func = [batch_sdc = batch_sdc_fn_, dt](
-                     const void *const *vectors, const void *query_code,
-                     size_t count, size_t chunks, float *out,
-                     const void *const *) {
+    batch_func = [batch_sdc = batch_sdc_fn_, dist_table = std::move(dist_table),
+                  dt](const void *const *vectors, const void *query_code,
+                      size_t count, size_t chunks, float *out,
+                      const void *const *) {
       batch_sdc(vectors, query_code, dt, count, chunks, out);
     };
   }
@@ -1118,7 +1124,7 @@ int PqInt8Quantizer::deserialize(const void *data, size_t len) {
   // ADC search only needs the codebook and a query LUT. Release the SDC table;
   // prepare_build() restores it before graph construction or inserts into a
   // reopened writable index.
-  std::vector<float>().swap(model_.dist_table);
+  model_.dist_table.reset();
 
   // Re-dispatch kernels and batch distance functions.
   if (setup_functions() != 0) {
@@ -1149,7 +1155,7 @@ int PqInt8Quantizer::import_codebook(const void *data, size_t len) {
 
   // Discard derivatives of the old codebook, including an allocated SDC table.
   // SDC can compute directly from the newly imported centroids.
-  std::vector<float>().swap(model_.dist_table);
+  model_.dist_table.reset();
   build_centroid_ptrs_cache(model_);
   compute_sub_centroid_norms(model_);
 

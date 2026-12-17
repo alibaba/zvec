@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 #include "pq_quantizer/pq_opq.h"
 
@@ -33,7 +34,8 @@ struct PqModel {
   PqOpq opq;
   std::vector<std::vector<const void *>> centroid_ptrs_cache;
   std::vector<float> sub_centroid_norms;
-  std::vector<float> dist_table;  // Only populated for SDC.
+  std::shared_ptr<const std::vector<float>>
+      dist_table;  // Only populated for SDC; shared with sym_distance handles.
 };
 
 }  // namespace zvec::turbo

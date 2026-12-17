@@ -506,7 +506,30 @@ TYPED_TEST(PqPublication, ChunkAndTableFailuresPreserveTrainedOrRestoredModel) {
     EXPECT_EQ(core::IndexError_NoMemory, table.train(*pq, input));
     EXPECT_EQ(1, table.hits.load());
     before.check(*pq);
+    core::IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
+    DistanceImpl old_sym;
+    std::vector<uint8_t> other_code;
+    float expected_sym = 0.0f;
+    if constexpr (!std::is_same_v<TypeParam, PqFastQuantizer>) {
+      if (pq == &trained) {
+        other_code.resize(pq->quantized_datapoint_vector_length());
+        std::vector<float> other_row(kDim, 1.5f);
+        pq->quantize_data(other_row.data(), other_code.data());
+        old_sym = pq->sym_distance(before.code.data(), qmeta);
+        ASSERT_TRUE(old_sym.valid());
+        expected_sym = old_sym(other_code.data());
+      }
+    }
     ASSERT_EQ(0, pq->train(input));
+    if (old_sym.valid()) {
+      EXPECT_FLOAT_EQ(expected_sym, old_sym(other_code.data()));
+      if (old_sym.batch_valid()) {
+        const void *ptr = other_code.data();
+        float batch_out = 0.0f;
+        old_sym.batch(&ptr, 1, &batch_out);
+        EXPECT_FLOAT_EQ(expected_sym, batch_out);
+      }
+    }
     Snapshot after;
     after.capture(*pq);
     EXPECT_TRUE(before.blob != after.blob);
