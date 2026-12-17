@@ -603,6 +603,7 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   // A generic external reservation may itself contain a permanent allowance.
   size_t native_allocation_limit(size_t retained = 0,
                                  bool retained_may_be_permanent = false) const;
+  size_t rss_allocation_limit() const;
   // Metadata spends both budgets, including the backing this owner must keep.
   bool can_fit_metadata(size_t bytes, size_t retained = 0) const;
 
@@ -750,7 +751,6 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   size_t native_available() const;
   size_t admission_shortfall(AdmissionRequest request) const;
   size_t queue_lifetime_bytes() const;
-  size_t rss_allocation_limit() const;
   template <typename Admit>
   bool try_admit(AdmissionRequest request, Admit &&admit, bool wait);
   size_t page_admission_limit() const {

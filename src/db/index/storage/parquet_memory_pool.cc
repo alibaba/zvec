@@ -69,10 +69,11 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     constexpr size_t kMapThreshold = 256 * 1024;
     try {
       if (bytes >= kMapThreshold && budget.capacity()) {
+        const size_t needed = Budget::workspace_buffer_charge(bytes);
         mapping = budget.try_acquire_workspace_buffer(bytes, false);
         if constexpr (AllowEvict) {
-          if (!mapping) {
-            const size_t needed = Budget::workspace_buffer_charge(bytes);
+          if (!mapping && needed <= budget.native_allocation_limit() &&
+              needed <= budget.rss_allocation_limit()) {
             auto &queue = ailego::BlockEvictionQueue::get_instance();
             constexpr int kMaxReclaimPasses = 512;
             for (int pass = 0; pass < kMaxReclaimPasses && !mapping; ++pass) {
@@ -88,7 +89,7 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
           }
         }
         if (!mapping) {
-          g_last_refused_bytes = Budget::workspace_buffer_charge(bytes);
+          g_last_refused_bytes = needed;
           return arrow::Status::OutOfMemory("Parquet mapping refused: ", bytes);
         }
         base = mapping->data;
@@ -229,6 +230,10 @@ size_t parquet_footer_refusal_bytes(const arrow::Status &status) noexcept {
 void reclaim_parquet_budget(size_t needed) {
   auto &budget = Budget::get_instance();
   if (!needed || !budget.capacity()) return;
+  if (needed > budget.native_allocation_limit() ||
+      needed > budget.rss_allocation_limit()) {
+    return;
+  }
   auto &queue = ailego::BlockEvictionQueue::get_instance();
   constexpr int kMaxReclaimPasses = 512;
   for (int pass = 0; pass < kMaxReclaimPasses; ++pass) {

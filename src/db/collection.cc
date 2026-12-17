@@ -1584,7 +1584,7 @@ Status CollectionImpl::handle_upsert(Doc &doc) {
   return writing_segment_->upsert(doc);
 }
 
-Status CollectionImpl::handle_update(Doc &doc) try {
+Status CollectionImpl::handle_update(Doc &doc) {
   uint64_t doc_id;
   auto s = id_map_->get(doc.pk_ref(), &doc_id);
   CHECK_RETURN_STATUS(s);
@@ -1602,19 +1602,22 @@ Status CollectionImpl::handle_update(Doc &doc) try {
     return Status::InternalError("Segment not found");
   }
 
-  auto old_doc_res = segment->fetch_doc_result(doc_id, std::nullopt, true);
-  if (!old_doc_res.has_value()) {
-    return old_doc_res.error();
+  Doc::Ptr old_doc;
+  try {
+    auto old_doc_res = segment->fetch_doc_result(doc_id, std::nullopt, true);
+    if (!old_doc_res.has_value()) {
+      return old_doc_res.error();
+    }
+    old_doc = std::move(old_doc_res.value());
+    if (!old_doc) {
+      LOG_WARN("doc_id: %zu fetch doc failed", (size_t)doc_id);
+      return Status::InternalError("Fetch doc failed");
+    }
+    old_doc->merge(doc);
+  } catch (const std::bad_alloc &) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot read row for update");
   }
-  auto old_doc = std::move(old_doc_res.value());
-  if (!old_doc) {
-    LOG_WARN("doc_id: %zu fetch doc failed", (size_t)doc_id);
-    return Status::InternalError("Fetch doc failed");
-  }
-  old_doc->merge(doc);
   return writing_segment_->update(*old_doc, doc_id);
-} catch (const std::bad_alloc &) {
-  return Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot read row for update");
 }
 
 Status CollectionImpl::handle_insert(Doc &doc) {

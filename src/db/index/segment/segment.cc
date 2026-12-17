@@ -1960,17 +1960,6 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
     }
   }
 
-  BaseForwardStore *writing_direct_store = nullptr;
-  int writing_row_end = primary_row_end;
-  if (can_try_direct && segment_meta_->has_writing_forward_block() &&
-      memory_store_) {
-    const auto &writing_block = segment_meta_->writing_forward_block().value();
-    if (block_has_all_columns(writing_block)) {
-      writing_direct_store = memory_store_.get();
-      writing_row_end =
-          primary_row_end + static_cast<int>(writing_block.doc_count_);
-    }
-  }
   if (shared_persisted_layout && !primary_ranges.empty()) {
     LOG_DEBUG("Batch fetch shared layout validated once across %zu blocks",
               primary_ranges.size());
@@ -2011,8 +2000,21 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
       while (range_end < targets.size() && targets[range_end].row < block_end) {
         ++range_end;
       }
-    } else if (writing_direct_store && targets.back().row < writing_row_end) {
-      direct_store = writing_direct_store;
+    } else if (!store_columns.empty()) {
+      // Keep point reads for the writing MemForwardStore so cross-batch
+      // lookups hit MemForwardStore::locate_single_source() rather than
+      // triggering an unbudgeted Arrow Take concatenation across all batches.
+      for (size_t i = range_begin; i < range_end; ++i) {
+        auto single_res = fetch_doc_locked(
+            targets[i].row, doc_ids[targets[i].pos], columns, result_schema,
+            need_vectors);
+        if (!single_res.has_value()) {
+          return tl::make_unexpected(single_res.error());
+        }
+        result[targets[i].pos] = std::move(single_res.value());
+      }
+      range_begin = range_end;
+      continue;
     }
 
     size_t chunk_size = range_end - range_begin;
