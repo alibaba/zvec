@@ -319,9 +319,11 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
   if (converter_) {
     ailego::Params converter_params;
     params_.get(PARAM_IVF_BUILDER_CONVERTER_PARAMS, &converter_params);
-    candidate_converter =
-        CreateAndInitConverter(meta_, converter_class_, converter_params);
-    ivf_assert(candidate_converter, IndexError_NoExist);
+    int converter_ret = 0;
+    candidate_converter = CreateAndInitConverter(
+        meta_, converter_class_, converter_params, &converter_ret);
+    ivf_assert(candidate_converter,
+               converter_ret != 0 ? converter_ret : IndexError_NoMemory);
     int ret = IndexConverter::TrainAndTransform(candidate_converter,
                                                 std::move(holder));
     ivf_check_with_msg(ret, "Failed to train or transform by converter %s",
@@ -409,9 +411,11 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
     }
     //! Create converter from trainer params
     LOG_INFO("Train IVFBuilder by trainer with converter");
-    converter_ = CreateAndInitConverter(meta_, meta.converter_name(),
-                                        meta.converter_params());
-    ivf_assert(converter_, IndexError_Runtime);
+    int converter_ret = 0;
+    converter_ = CreateAndInitConverter(
+        meta_, meta.converter_name(), meta.converter_params(), &converter_ret);
+    ivf_assert(converter_,
+               converter_ret != 0 ? converter_ret : IndexError_Runtime);
     converted_meta_ = meta;
   }
 
@@ -782,9 +786,11 @@ int IVFBuilder::parse_general_params(const ailego::Params &params) {
   if (!converter_class_.empty()) {
     ailego::Params converter_params;
     params_.get(PARAM_IVF_BUILDER_CONVERTER_PARAMS, &converter_params);
-    converter_ =
-        CreateAndInitConverter(meta_, converter_class_, converter_params);
-    ivf_assert(converter_, IndexError_NoExist);
+    int converter_ret = 0;
+    converter_ = CreateAndInitConverter(meta_, converter_class_,
+                                        converter_params, &converter_ret);
+    ivf_assert(converter_,
+               converter_ret != 0 ? converter_ret : IndexError_NoExist);
     if (turbo_quantizer_ && meta_.metric_name() == "Cosine") {
       // Validate externally supplied trainers against the centroid layout,
       // rather than accepting a trainer fitted to unnormalized raw vectors.

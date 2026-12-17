@@ -2497,6 +2497,22 @@ TEST(IVFTraining, MipsRetryAfterOverwriteMatchesFreshBuild) {
       ASSERT_EQ(0, retried->add(VectorData{DenseVector{vec.data()}}, i));
     }
 
+    // Candidate MipsConverter allocation failure must report
+    // IndexError_NoMemory (not IndexError_NoExist) and leave the index
+    // retryable.
+    {
+      last_request_bytes = 0;
+      std::unique_ptr<core::IndexConverter> probe_conv(
+          ailego::Factory<core::IndexConverter>::Make("MipsConverter"));
+      ASSERT_NE(nullptr, probe_conv);
+      const size_t conv_bytes = last_request_bytes;
+      probe_conv.reset();
+      AllocationProbe conv_fault{conv_bytes, /*worker=*/false, /*reject=*/1};
+      EXPECT_EQ(core::IndexError_NoMemory,
+                conv_fault.run([&] { return retried->train(); }));
+      ASSERT_GT(conv_fault.hits.load(), 0);
+    }
+
     auto fault = AllocationProbe::LloydBatch(kMipsDim * sizeof(float), false);
     EXPECT_EQ(core::IndexError_NoMemory,
               fault.run([&] { return retried->train(); }));
@@ -2574,6 +2590,107 @@ TEST(IVFTraining, MipsRetryAfterOverwriteMatchesFreshBuild) {
     ASSERT_EQ(0, retried->close());
     ASSERT_EQ(0, fresh->close());
   }
+}
+
+TEST(IVFTraining, TrainerConfigSwitchFailureRejectedByBuilderAndRecovers) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  const std::string trainer_file = "ivf_trainer_switch_old.bin";
+  const std::string index_file = "ivf_trainer_switch_rebuilt.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(trainer_file);
+    test_util::RemoveTestFiles(index_file);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+
+  constexpr uint32_t kDim = 2U;
+  auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+
+  core::IndexMeta ip_meta(core::IndexMeta::DT_FP32, kDim);
+  ip_meta.set_metric("InnerProduct", 0, ailego::Params());
+  auto ip_holder =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          kDim);
+  ailego::NumericalVector<float> ip_vec(kDim);
+  ip_vec[0] = 3.0f;
+  ip_vec[1] = 4.0f;
+  for (uint32_t i = 0; i < 64U; ++i) ip_holder->emplace(i, ip_vec);
+
+  core::IndexMeta l2_meta(core::IndexMeta::DT_FP32, kDim);
+  l2_meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto l2_holder =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          kDim);
+  ailego::NumericalVector<float> l2_vec(kDim);
+  l2_vec[0] = 100.0f;
+  l2_vec[1] = 200.0f;
+  for (uint32_t i = 0; i < 256U; ++i) l2_holder->emplace(i, l2_vec);
+
+  const std::string level_key =
+      core::STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "1";
+  ailego::Params budgeted_level, trainer_params;
+  budgeted_level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+  budgeted_level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
+  budgeted_level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+  trainer_params.set(core::STRATIFIED_TRAINER_CLUSTER_COUNT, "1");
+  trainer_params.set(core::STRATIFIED_TRAINER_CLASS_NAME, "OptKmeansCluster");
+  trainer_params.set(level_key, budgeted_level);
+
+  // Train and dump the old InnerProduct trainer model.
+  {
+    auto old_trainer =
+        core::IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+    ASSERT_NE(nullptr, old_trainer);
+    ASSERT_EQ(0, old_trainer->init(ip_meta, trainer_params));
+    ASSERT_EQ(0, old_trainer->train(threads, ip_holder));
+    test_util::RemoveTestFiles(trainer_file);
+    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(trainer_file));
+    ASSERT_EQ(0, old_trainer->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+  }
+
+  // Load old InnerProduct model, re-init with SquaredEuclidean, and hit OOM.
+  auto trainer = core::IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+  ASSERT_NE(nullptr, trainer);
+  auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(trainer_file, false));
+  ASSERT_EQ(0, trainer->load(storage));
+  ASSERT_EQ(0, trainer->init(l2_meta, trainer_params));
+  {
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.available(), 64U);
+    filler.add(pool.available() - 64U);
+    EXPECT_EQ(core::IndexError_NoMemory, trainer->train(threads, l2_holder));
+  }
+
+  // Downstream IVFBuilder must reject the failed trainer rather than building
+  // an L2 index with stale InnerProduct centroids.
+  ailego::Params ivf_params;
+  ivf_params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  {
+    core::IVFBuilder rejected;
+    ASSERT_EQ(0, rejected.init(l2_meta, ivf_params));
+    EXPECT_NE(0, rejected.train(trainer));
+  }
+
+  // Releasing budget and retrying produces a valid L2 index.
+  ASSERT_EQ(0, trainer->train(threads, l2_holder));
+  core::IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(l2_meta, ivf_params));
+  ASSERT_EQ(0, builder.train(trainer));
+  ASSERT_EQ(0, builder.build(threads, l2_holder));
+  test_util::RemoveTestFiles(index_file);
+  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->create(index_file));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+  EXPECT_EQ(256U, builder.stats().dumped_count());
 }
 
 TEST(IVFPqStorage, PackedBlocksAcrossPages) {

@@ -185,15 +185,28 @@ TEST(OptKmeansCluster, CosineAutoPagingIgnoresTrailingNorm) {
       IndexMeta::ElementSizeof(meta.data_type(), meta.dimension());
   ASSERT_GT(meta.element_size(), coord_bytes);
 
-  // Choose a row count whose coordinate matrix stays below writable storage
-  // metadata (so auto-paging must stay resident), while counting the trailing
-  // norm would falsely exceed the paging threshold and OOM under `room`.
+  // Choose a row count whose coordinate matrix stays below the actual paging
+  // threshold (EstimatedOverheadBytes + 1 batch), while counting the trailing
+  // norm would exceed the threshold and OOM under `room`.
   const size_t batch_coord_bytes = 32U * coord_bytes;
-  const size_t full_batches = (meta_bytes * 9U / 10U) / batch_coord_bytes;
+  const size_t batch_record_bytes = 32U * meta.element_size();
+  const size_t base_overhead =
+      TemporaryBufferStorage::EstimatedOverheadBytes(meta_bytes);
+  const size_t full_batches = (base_overhead * 9U / 10U) / batch_coord_bytes;
   const size_t count = full_batches * 32U;
   const size_t coord_matrix = count * coord_bytes;
-  const size_t room = coord_matrix + (meta_bytes - coord_matrix) / 2U;
-  ASSERT_LT(room, meta_bytes);
+  const size_t record_matrix = count * meta.element_size();
+  const size_t coord_overhead =
+      TemporaryBufferStorage::EstimatedOverheadBytes(coord_matrix);
+  const size_t record_overhead =
+      TemporaryBufferStorage::EstimatedOverheadBytes(record_matrix);
+  ASSERT_LE(coord_matrix - batch_coord_bytes, coord_overhead);
+  ASSERT_GT(record_matrix - batch_record_bytes, record_overhead);
+  const size_t room = coord_matrix + (record_overhead - coord_matrix) / 2U;
+  ASSERT_GT(room, coord_matrix + batch_coord_bytes + (32UL << 10));
+  ASSERT_LT(room, record_overhead);
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(std::max<size_t>(
+                   16UL << 20, record_overhead + (8UL << 20))));
 
   std::array<float, 8> row{};
   row[0] = 2.0f;

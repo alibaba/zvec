@@ -931,6 +931,146 @@ TEST_F(StratifiedTrainerInputTest, CleanupResetsLevelParamsAcrossReinit) {
   EXPECT_EQ(0, train_under_4k());
 }
 
+TEST_F(StratifiedTrainerInputTest,
+       ReinitInvalidatesPreviousModelAcrossConfigs) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  const std::string trainer_file = "stratified_trainer_reinit_model.bin";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    std::remove(trainer_file.c_str());
+    EXPECT_EQ(0, pool.init(previous));
+  });
+
+  constexpr uint32_t kDim = 2u;
+  IndexMeta ip_meta(IndexMeta::DT_FP32, kDim);
+  ip_meta.set_metric("InnerProduct", 0, Params());
+  auto ip_holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+  ailego::NumericalVector<float> ip_vec(kDim);
+  ip_vec[0] = 3.0f;
+  ip_vec[1] = 4.0f;
+  for (uint32_t i = 0; i < 64u; ++i) ip_holder->emplace(i, ip_vec);
+
+  IndexMeta l2_meta(IndexMeta::DT_FP32, kDim);
+  l2_meta.set_metric("SquaredEuclidean", 0, Params());
+  auto l2_holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+  ailego::NumericalVector<float> l2_vec(kDim);
+  l2_vec[0] = 100.0f;
+  l2_vec[1] = 200.0f;
+  for (uint32_t i = 0; i < 256u; ++i) l2_holder->emplace(i, l2_vec);
+
+  const std::string level_key = STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "1";
+  Params budgeted_level;
+  budgeted_level.set(CLUSTER_BUDGET_WORKSPACE, true);
+  budgeted_level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2u);
+  budgeted_level.set(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0u);
+
+  Params budgeted_params;
+  budgeted_params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "1");
+  budgeted_params.set(STRATIFIED_TRAINER_CLASS_NAME, "OptKmeansCluster");
+  budgeted_params.set(level_key, budgeted_level);
+
+  auto read_centroid = [](const IndexTrainer &t, float *x, float *y) -> int {
+    IndexCluster::CentroidList list;
+    auto bundle = t.indexes();
+    if (!bundle) return IndexError_InvalidArgument;
+    int ret = IndexCluster::Deserialize(t.meta(), std::move(bundle), &list);
+    if (ret != 0 || list.empty()) return ret != 0 ? ret : IndexError_NoReady;
+    const auto *coords = static_cast<const float *>(list.front().feature());
+    *x = coords[0];
+    *y = coords[1];
+    return 0;
+  };
+
+  // 1. Same-config retrain failure preserves previous centroids, meta, stats.
+  auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+  ASSERT_NE(nullptr, trainer);
+  ASSERT_EQ(0, trainer->init(ip_meta, budgeted_params));
+  ASSERT_EQ(0, trainer->train(threads, ip_holder));
+  EXPECT_EQ(64u, trainer->stats().trained_count());
+  float cx = 0.0f, cy = 0.0f;
+  ASSERT_EQ(0, read_centroid(*trainer, &cx, &cy));
+  EXPECT_NEAR(0.6f, cx, 1e-4f);
+  EXPECT_NEAR(0.8f, cy, 1e-4f);
+
+  {
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.available(), 64u);
+    filler.add(pool.available() - 64u);
+    EXPECT_EQ(IndexError_NoMemory, trainer->train(threads, ip_holder));
+  }
+  EXPECT_EQ("InnerProduct", trainer->meta().metric_name());
+  EXPECT_EQ(64u, trainer->stats().trained_count());
+  ASSERT_EQ(0, read_centroid(*trainer, &cx, &cy));
+  EXPECT_NEAR(0.6f, cx, 1e-4f);
+  EXPECT_NEAR(0.8f, cy, 1e-4f);
+
+  // Dump the trained InnerProduct model for load() + re-init verification.
+  std::remove(trainer_file.c_str());
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->create(trainer_file));
+  ASSERT_EQ(0, trainer->dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+
+  // 2. Switching InnerProduct -> SquaredEuclidean via init() invalidates old
+  // centroids and stats so a failed train() cannot publish stale centroids.
+  ASSERT_EQ(0, trainer->init(l2_meta, budgeted_params));
+  {
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.available(), 64u);
+    filler.add(pool.available() - 64u);
+    EXPECT_EQ(IndexError_NoMemory, trainer->train(threads, l2_holder));
+  }
+  EXPECT_EQ("SquaredEuclidean", trainer->meta().metric_name());
+  EXPECT_EQ(0u, trainer->stats().trained_count());
+  EXPECT_NE(0, read_centroid(*trainer, &cx, &cy));
+
+  // 3. Loading an old model, re-initializing with a new config, and hitting
+  // OOM must also invalidate the old centroids before releasing budget to
+  // retry.
+  auto loaded = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+  ASSERT_NE(nullptr, loaded);
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(trainer_file, false));
+  ASSERT_EQ(0, loaded->load(storage));
+  ASSERT_EQ(0, read_centroid(*loaded, &cx, &cy));
+  EXPECT_NEAR(0.6f, cx, 1e-4f);
+  EXPECT_NEAR(0.8f, cy, 1e-4f);
+
+  ASSERT_EQ(0, loaded->init(l2_meta, budgeted_params));
+  {
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.available(), 64u);
+    filler.add(pool.available() - 64u);
+    EXPECT_EQ(IndexError_NoMemory, loaded->train(threads, l2_holder));
+  }
+  EXPECT_EQ("SquaredEuclidean", loaded->meta().metric_name());
+  EXPECT_EQ(0u, loaded->stats().trained_count());
+  EXPECT_NE(0, read_centroid(*loaded, &cx, &cy));
+
+  // 4. Retrying after releasing budget matches a fresh trainer.
+  ASSERT_EQ(0, loaded->train(threads, l2_holder));
+  EXPECT_EQ(256u, loaded->stats().trained_count());
+  ASSERT_EQ(0, read_centroid(*loaded, &cx, &cy));
+  EXPECT_NEAR(100.0f, cx, 1e-3f);
+  EXPECT_NEAR(200.0f, cy, 1e-3f);
+
+  auto fresh = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+  ASSERT_NE(nullptr, fresh);
+  ASSERT_EQ(0, fresh->init(l2_meta, budgeted_params));
+  ASSERT_EQ(0, fresh->train(threads, l2_holder));
+  float fx = 0.0f, fy = 0.0f;
+  ASSERT_EQ(0, read_centroid(*fresh, &fx, &fy));
+  EXPECT_FLOAT_EQ(fx, cx);
+  EXPECT_FLOAT_EQ(fy, cy);
+  EXPECT_EQ(fresh->stats().trained_count(), loaded->stats().trained_count());
+}
+
 }  // namespace
 }  // namespace core
 }  // namespace zvec

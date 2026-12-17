@@ -308,16 +308,34 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   //! Create converter and init with params
   static IndexConverter::Pointer CreateAndInitConverter(
       const IndexMeta &meta, const std::string &name,
-      const ailego::Params &params) {
-    auto converter = IndexFactory::CreateConverter(name);
-    if (!converter) {
-      LOG_ERROR("Failed to create converter %s", name.c_str());
+      const ailego::Params &params, int *error_code = nullptr) {
+    if (error_code) *error_code = 0;
+    if (!IndexFactory::HasConverter(name)) {
+      LOG_ERROR("Failed to create converter %s: not registered", name.c_str());
+      if (error_code) *error_code = IndexError_NoExist;
       return IndexConverter::Pointer();
     }
-    int ret = converter->init(meta, params);
+    IndexConverter::Pointer converter;
+    try {
+      converter = IndexFactory::CreateConverter(name);
+    } catch (const std::bad_alloc &) {
+      converter.reset();
+    }
+    if (!converter) {
+      LOG_ERROR("Failed to allocate converter %s", name.c_str());
+      if (error_code) *error_code = IndexError_NoMemory;
+      return IndexConverter::Pointer();
+    }
+    int ret = 0;
+    try {
+      ret = converter->init(meta, params);
+    } catch (const std::bad_alloc &) {
+      ret = IndexError_NoMemory;
+    }
     if (ret != 0) {
       LOG_ERROR("Failed to initialize converter %s for %s", name.c_str(),
                 IndexError::What(ret));
+      if (error_code) *error_code = ret;
       return IndexConverter::Pointer();
     }
     return converter;

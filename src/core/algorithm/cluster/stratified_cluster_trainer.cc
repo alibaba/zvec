@@ -87,6 +87,15 @@ int StratifiedClusterTrainer::init_params(const ailego::Params &params) {
 
 int StratifiedClusterTrainer::init(const IndexMeta &index_meta,
                                    const ailego::Params &params) {
+  // Invalidate any previous configuration's published model before installing
+  // a new configuration so a failed train() cannot publish stale centroids
+  // under the new metadata.
+  cluster_ = nullptr;
+  centroids_.clear();
+  stats_.set_trained_count(0u);
+  stats_.set_discarded_count(0u);
+  stats_.set_trained_costtime(0u);
+
   int err = init_params(params);
   if (err != 0) {
     LOG_ERROR("init params failed, errno:%d,%s", err, IndexError::What(err));
@@ -369,17 +378,25 @@ int StratifiedClusterTrainer::load(IndexStorage::Pointer cntr) {
     bundle->set(it.first, data.data(), data_size);
   }
 
-  int result = IndexHelper::DeserializeFromStorage(cntr.get(), &meta_);
+  IndexMeta loaded_meta;
+  int result = IndexHelper::DeserializeFromStorage(cntr.get(), &loaded_meta);
   if (result != 0) {
     LOG_ERROR("Failed to deserialize meta from container");
     return result;
   }
 
-  result = IndexCluster::Deserialize(meta_, std::move(bundle), &centroids_);
+  IndexCluster::CentroidList loaded_centroids;
+  result = IndexCluster::Deserialize(loaded_meta, std::move(bundle),
+                                     &loaded_centroids);
   if (result != 0) {
     LOG_ERROR("Failed to deserialize index: %d", result);
     return result;
   }
+  meta_ = std::move(loaded_meta);
+  centroids_.swap(loaded_centroids);
+  stats_.set_trained_count(0u);
+  stats_.set_discarded_count(0u);
+  stats_.set_trained_costtime(0u);
   return 0;
 }
 
