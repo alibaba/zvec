@@ -214,16 +214,37 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsWritingIndex::prepare(
     return tl::make_unexpected(
         Status{StatusCode::RESOURCE_EXHAUSTED, "FTS parent row domain full"});
   }
-  auto prepared = active_->prepare(values);
-  if (prepared || prepared.error().code() != StatusCode::RESOURCE_EXHAUSTED) {
+  const size_t spill_bytes =
+      std::min(options_.document_spill_bytes,
+               options_.memory->limit(FtsWriteBudget::Part::Prepare));
+  // Validate all fields before analyzing any of them. Only exhaustion of the
+  // active arena can be fixed by retrying in a fresh buffer.
+  size_t largest = 0;
+  for (const auto &value : values) {
+    if (value) {
+      largest = std::max(largest, value->size());
+    }
+  }
+  auto input = FtsWritingAnalyzer::CheckInputSize(
+      largest, std::max(options_.prepare_bytes, spill_bytes));
+  CHECK_RETURN_STATUS_EXPECTED(input);
+  using Retry = FtsActiveBuffer::Retry;
+  Retry retry;
+  auto prepared = active_->prepare(values, largest, &retry);
+  if (prepared || retry == Retry::kNone) {
+    return prepared;
+  }
+  if (largest > spill_bytes && (retry == Retry::kDirect || !active_->rows())) {
     return prepared;
   }
   if (active_->rows()) {
     auto status = freeze();
     CHECK_RETURN_STATUS_EXPECTED(status);
-    prepared = active_->prepare(values);
-    if (prepared || prepared.error().code() != StatusCode::RESOURCE_EXHAUSTED) {
-      return prepared;
+    if (retry == Retry::kRotate) {
+      prepared = active_->prepare(values, largest, &retry);
+      if (prepared || retry == Retry::kNone || largest > spill_bytes) {
+        return prepared;
+      }
     }
   }
   // Direct one-row runs follow any older frozen range. Reserve the root slot,
@@ -239,9 +260,6 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsWritingIndex::prepare(
   }
   // The empty row pins an exclusive Prepare lease through run encoding.
   // Account for the spill in that lease instead of trying to reserve twice.
-  const size_t spill_bytes =
-      std::min(options_.document_spill_bytes,
-               options_.memory->limit(FtsWriteBudget::Part::Prepare));
   auto reservation = active_->prepare(Fields(fields_.size()), spill_bytes);
   if (!reservation) {
     return reservation;

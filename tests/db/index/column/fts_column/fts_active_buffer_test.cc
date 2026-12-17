@@ -724,6 +724,59 @@ TEST(ActiveBufferTest, RefusedFlushAndMergeAreRetryableAtTheHardRunLimit) {
             0u);
 }
 
+TEST(ActiveBufferTest, RejectedInputsAndBusyLeaseDoNotRotateActiveRows) {
+  const std::string path{"fts_rejected_input.fixture"};
+  ASSERT_TRUE(FileHelper::CreateDirectory(path));
+  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
+  auto files = FtsRetirementQueue::Create();
+  CollectionSchema schema("input");
+  for (const char *name : {"first", "second"}) {
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        name, DataType::STRING, true,
+                        std::make_shared<zvec::FtsIndexParams>("whitespace")))
+                    .ok());
+  }
+  FtsWritingOptions options;
+  options.active_bytes = 64u << 10;
+  options.prepare_bytes = 8u << 10;
+  options.memory =
+      std::make_shared<FtsWriteBudget>(options.active_bytes, 16u << 10);
+  auto writer = FtsWritingIndex::Open(path, 1, 2, false, schema, files,
+                                      files->read_budget(), options);
+  ASSERT_TRUE(writer);
+  auto row = (*writer)->prepare({"a", "b"});
+  ASSERT_TRUE(row);
+  (*writer)->apply(**row);
+
+  // Check every input before analyzing even the first (invalid) token.
+  const std::string oversized((16u << 10) + 1, ' ');
+  auto rejected =
+      (*writer)->prepare({std::string(kMaxTokenBytes + 1, 'x'), oversized});
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, rejected.error().code());
+  EXPECT_NE(std::string::npos,
+            rejected.error().message().find("input byte limit"));
+  {
+    auto held = options.memory->reserve(FtsWriteBudget::Part::Prepare, 1);
+    ASSERT_TRUE(held);
+    auto busy = (*writer)->prepare({"c", "d"});
+    ASSERT_FALSE(busy);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, busy.error().code());
+  }
+  EXPECT_EQ(0u, (*writer)
+                    ->memory_usage()
+                    .peak[static_cast<size_t>(FtsWriteBudget::Part::Frozen)]);
+  EXPECT_EQ(0u, files->uncheckpointed_bytes());
+  row = (*writer)->prepare({"c", "d"});
+  ASSERT_TRUE(row);
+  (*writer)->apply(**row);
+  auto checkpoint = (*writer)->checkpoint(1);
+  ASSERT_TRUE(checkpoint);
+  ASSERT_EQ(1u, checkpoint->runs.size());
+  EXPECT_EQ(2u, checkpoint->runs[0].rows);
+}
+
 TEST(ActiveBufferTest, DirectRunIsOnlyVisibleAfterWholeDocumentApply) {
   const std::string path{"fts_active_direct.fixture"};
   ASSERT_TRUE(FileHelper::CreateDirectory(path));

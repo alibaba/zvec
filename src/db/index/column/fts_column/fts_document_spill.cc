@@ -210,7 +210,8 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
   for (size_t i = 0; i < fields.size(); ++i) {
     auto data = std::make_shared<FieldData>();
     if (text[i]) {
-      auto tokens = fields[i].analyzer->analyze(*text[i]);
+      auto tokens =
+          fields[i].analyzer->analyze(*text[i], budget_bytes - used_bytes);
       if (!tokens) {
         return tl::make_unexpected(tokens.error());
       }

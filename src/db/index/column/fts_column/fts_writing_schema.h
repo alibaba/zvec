@@ -15,7 +15,8 @@ struct FtsWritingAnalyzer {
   std::shared_ptr<const zvec::FtsIndexParams> params;
   std::string identity;
   PreparedTokenizerPipeline pipeline;
-  Result<std::vector<Token>> analyze(std::string_view text) const;
+  static Status CheckInputSize(size_t bytes, size_t limit);
+  Result<std::vector<Token>> analyze(std::string_view text, size_t limit) const;
 };
 
 // A collection shares the admitted pipelines and field bindings across writer

@@ -45,9 +45,10 @@ class FtsActiveBuffer : public std::enable_shared_from_this<FtsActiveBuffer> {
       size_t prepare_bytes, std::shared_ptr<FtsWriteBudget> budget = {},
       std::shared_ptr<FtsReadBudget> read_budget = {});
   ~FtsActiveBuffer();
+  enum class Retry { kNone, kRotate, kDirect };
   Result<std::unique_ptr<PreparedFtsDocument>> prepare(
       const std::vector<std::optional<std::string_view>> &fields,
-      size_t spill_bytes = 0);
+      size_t reservation_bytes = 0, Retry *retry = nullptr);
   void apply(PreparedFtsDocument &document) noexcept;
   uint32_t rows() const;
   bool preparing() const;

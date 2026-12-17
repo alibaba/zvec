@@ -626,6 +626,7 @@ struct PreparedFtsDocument::Impl {
   std::shared_ptr<Data> data;
   FtsWriteBudget::Lease prepare_lease;
   size_t mark, sort_mark;
+  bool exceeds_prepare_limit{false};
   std::vector<PendingField> fields;
   std::vector<PendingPosting> postings;
   std::vector<uint32_t> buckets;
@@ -657,6 +658,7 @@ Status PreparedFtsDocument::Impl::add(uint32_t field, std::string_view key,
           capacity >
               (data->prepare_limit - fields.capacity() * sizeof(PendingField)) /
                   (3 * (sizeof(PendingPosting) + sizeof(uint32_t)))) {
+        exceeds_prepare_limit = true;
         return Full();
       }
       postings.reserve(capacity);
@@ -713,13 +715,18 @@ FtsActiveBuffer::FtsActiveBuffer(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 FtsActiveBuffer::~FtsActiveBuffer() = default;
 
-Result<std::vector<Token>> FtsWritingAnalyzer::analyze(
-    std::string_view text) const {
-  if (text.size() > FtsWriteBudget::kMaxDocumentBytes) {
-    return tl::make_unexpected(
-        Status{StatusCode::RESOURCE_EXHAUSTED,
-               "FTS field exceeds the analyzer input byte limit"});
+Status FtsWritingAnalyzer::CheckInputSize(size_t bytes, size_t limit) {
+  if (bytes > std::min(limit, FtsWriteBudget::kMaxDocumentBytes)) {
+    return {StatusCode::RESOURCE_EXHAUSTED,
+            "FTS field exceeds the analyzer input byte limit"};
   }
+  return Status::OK();
+}
+
+Result<std::vector<Token>> FtsWritingAnalyzer::analyze(std::string_view text,
+                                                       size_t limit) const {
+  auto status = CheckInputSize(text.size(), limit);
+  CHECK_RETURN_STATUS_EXPECTED(status);
   try {
     const auto &ready = pipeline.get();
     if (!ready) {
@@ -881,15 +888,18 @@ bool FtsActiveBuffer::discard(PreparedFtsDocument &document) noexcept {
 
 Result<std::unique_ptr<PreparedFtsDocument>> FtsActiveBuffer::prepare(
     const std::vector<std::optional<std::string_view>> &fields,
-    size_t spill_bytes) {
+    size_t reservation_bytes, Retry *retry) {
+  if (retry) {
+    *retry = Retry::kNone;
+  }
   auto &data = *impl_->data;
   if (data.preparing || data.frozen || data.rows == UINT32_MAX ||
       fields.size() != data.schema->fields().size()) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS prepare state or fields"));
   }
-  auto admission = data.budget->reserve(
-      FtsWriteBudget::Part::Prepare, std::max(data.prepare_limit, spill_bytes));
+  const size_t limit = std::max(data.prepare_limit, reservation_bytes);
+  auto admission = data.budget->reserve(FtsWriteBudget::Part::Prepare, limit);
   if (!admission) {
     return tl::make_unexpected(admission.error());
   }
@@ -908,6 +918,9 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsActiveBuffer::prepare(
       const auto pages = std::max(1u, rows_in_block / RowLocation::kPageRows);
       pending.new_directory = data.arena.array<FtsDocumentLength *>(pages);
       if (!pending.new_directory) {
+        if (retry) {
+          *retry = Retry::kRotate;
+        }
         return tl::make_unexpected(Full());
       }
     }
@@ -915,18 +928,28 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsActiveBuffer::prepare(
       pending.new_page = data.arena.array<FtsDocumentLength>(
           std::min(rows_in_block, RowLocation::kPageRows));
       if (!pending.new_page) {
+        if (retry) {
+          *retry = Retry::kRotate;
+        }
         return tl::make_unexpected(Full());
       }
     }
     if (fields[i]) {
       pending.document.present = true;
-      auto tokens = data.schema->fields()[i].analyzer->analyze(*fields[i]);
+      auto tokens =
+          data.schema->fields()[i].analyzer->analyze(*fields[i], limit);
       if (!tokens) {
         return tl::make_unexpected(tokens.error());
       }
       for (const auto &token : *tokens) {
         status = doc->add(i, token.text, token.position);
-        CHECK_RETURN_STATUS_EXPECTED(status);
+        if (!status.ok()) {
+          if (retry && status.code() == StatusCode::RESOURCE_EXHAUSTED) {
+            *retry =
+                doc->exceeds_prepare_limit ? Retry::kDirect : Retry::kRotate;
+          }
+          return tl::make_unexpected(status);
+        }
       }
     }
   }
