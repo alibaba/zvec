@@ -440,12 +440,15 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
   // training holder. The quantizer copies only its selected training rows.
   IndexHolder::Pointer training_holder = std::make_shared<PrefixIndexHolder>(
       holder_, max_train_sample_count_, build_meta_);
-  const bool budgeted = ShouldBudgetWorkspace(holder_.get());
-  int ret = turbo::PqTraining::TrainForBuild(
-      *quantizer_, build_meta_, qp, std::move(training_holder), pq_thread_count,
-      budgeted ? ailego::AllocationBudget::kWorkspace
-               : ailego::AllocationBudget::kHeap,
-      CreatePqScratch);
+  const auto budget = ShouldBudgetWorkspace(holder_.get())
+                          ? ailego::AllocationBudget::kWorkspace
+                          : ailego::AllocationBudget::kHeap;
+  quantizer_->set_memory_policy(budget);
+  int ret = quantizer_->configure(build_meta_, qp);
+  if (ret == 0)
+    ret = turbo::PqTraining::TrainForBuild(
+        *quantizer_, std::move(training_holder), pq_thread_count, budget,
+        CreatePqScratch);
   if (ret != 0) {
     LOG_ERROR("PqInt8Quantizer train failed, ret=%d", ret);
     return ret;

@@ -170,11 +170,15 @@ void PqInt4Quantizer::build_centroid_ptrs_cache(PqModel &model) const {
   }
 }
 
-int PqTraining::Train(PqInt4Quantizer &pq, core::IndexHolder::Pointer holder,
-                      uint32_t workers, ScratchFactory scratch) {
-  return TrainImpl(pq, std::move(holder), workers, scratch, "PqInt4Quantizer",
-                   [&](PqModel &candidate) {
-                     pq.compute_dist_table(candidate);
+int PqTraining::TrainConfigured(PqInt4Quantizer &pq,
+                                core::IndexHolder::Pointer holder,
+                                uint32_t workers, ScratchFactory scratch,
+                                ailego::AllocationBudget budget,
+                                bool precompute_sdc) {
+  return TrainImpl(pq, std::move(holder), workers, scratch, budget,
+                   "PqInt4Quantizer", [&](PqModel &candidate) {
+                     if (precompute_sdc)
+                       candidate.dist_table = pq.compute_dist_table(candidate);
                      pq.compute_sub_centroid_norms(candidate);
                    });
 }
@@ -183,7 +187,8 @@ int PqInt4Quantizer::train(IndexHolder::Pointer holder) {
   return PqTraining::Train(*this, std::move(holder), thread_count_);
 }
 
-void PqInt4Quantizer::compute_dist_table(PqModel &model) const {
+std::shared_ptr<const PqModel::Vector<float>>
+PqInt4Quantizer::compute_dist_table(const PqModel &model) const {
   const size_t k = kNumCentroids;
   const size_t d = sub_dim_;
   auto table = std::make_shared<PqModel::Vector<float>>(
@@ -208,7 +213,7 @@ void PqInt4Quantizer::compute_dist_table(PqModel &model) const {
                 k, d, table_m + i * k, nullptr);
     }
   }
-  model.dist_table = std::move(table);
+  return table;
 }
 
 void PqInt4Quantizer::compute_sub_centroid_norms(PqModel &model) const {
@@ -444,10 +449,23 @@ void PqInt4Quantizer::calc_distance_dp_query_batch_unquantized(
 
 float PqInt4Quantizer::calc_distance_dp_dp(const void *dp1,
                                            const void *dp2) const {
+  const auto *a = static_cast<const uint8_t *>(dp1);
+  const auto *b = static_cast<const uint8_t *>(dp2);
   float d = 0.0f;
-  const float *dt = model_.dist_table ? model_.dist_table->data() : nullptr;
-  sdc_fn_(reinterpret_cast<const uint8_t *>(dp1),
-          reinterpret_cast<const uint8_t *>(dp2), dt, num_chunk_, &d);
+  if (!model_.dist_table) {
+    // An IVF model can still compare individual codes without a full table.
+    for (uint32_t m = 0; m < num_chunk_; ++m) {
+      const auto &centroids = model_.centroid_ptrs_cache[m];
+      const auto shift = (m & 1) * 4;
+      const void *candidate = centroids[(b[m / 2] >> shift) & 15];
+      float part = 0.0f;
+      batch_fn_(&candidate, centroids[(a[m / 2] >> shift) & 15], 1, sub_dim_,
+                &part, nullptr);
+      d += part;
+    }
+    return d;
+  }
+  sdc_fn_(a, b, model_.dist_table->data(), num_chunk_, &d);
   return d;
 }
 
@@ -785,7 +803,8 @@ DistanceImpl PqInt4Quantizer::sym_distance(const void *query,
   // remain valid if the quantizer is retrained or reloaded.
   auto sdc = sdc_fn_;
   auto dist_table = model_.dist_table;
-  const void *dt = dist_table ? dist_table->data() : nullptr;
+  if (!dist_table) dist_table = compute_dist_table(model_);
+  const void *dt = dist_table->data();
   DistanceFunc sdc_func = [sdc, dist_table, dt](const void *a, const void *b,
                                                 size_t dim, float *out) {
     sdc(a, b, dt, dim, out);

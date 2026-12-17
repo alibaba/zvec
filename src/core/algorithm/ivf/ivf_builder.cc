@@ -1115,10 +1115,8 @@ int IVFBuilder::prepare_quantizer(IndexThreads *threads, bool budgeted) {
       int ret;
       if (turbo_quantizer_->type() == turbo::QuantizeType::kPQ ||
           turbo_quantizer_->type() == turbo::QuantizeType::kPQFast) {
-        auto params = meta_.quantizer_params();
-        if (budgeted) params.set("precompute_sdc", false);
         ret = turbo::PqTraining::TrainForBuild(
-            *turbo_quantizer_, meta_, params, std::move(input), thread_count_,
+            *turbo_quantizer_, std::move(input), thread_count_,
             budgeted ? ailego::AllocationBudget::kWorkspace
                      : ailego::AllocationBudget::kHeap,
             CreatePqScratch);

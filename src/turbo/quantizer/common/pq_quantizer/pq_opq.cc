@@ -43,11 +43,10 @@ int PqOpq::initialize_rotation() {
                                          budget_);
 }
 
-PqOpq PqOpq::make_training_copy() const {
+PqOpq PqOpq::make_training_copy(ailego::AllocationBudget budget) const {
   PqOpq result = *this;
-  if (enabled()) {
-    result.preprocessor_ = std::make_shared<OpqRotator>(*preprocessor_);
-  }
+  result.budget_ = budget;
+  if (enabled()) result.preprocessor_ = preprocessor_->clone(budget);
   return result;
 }
 

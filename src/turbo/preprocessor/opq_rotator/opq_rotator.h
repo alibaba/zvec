@@ -48,6 +48,14 @@ class OpqRotator : public Preprocessor {
       const void *data, size_t len, Pointer *out,
       ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap);
 
+  Pointer clone(ailego::AllocationBudget budget) const {
+    Pointer copy(new OpqRotator(budget));
+    copy->dim_ = dim_;
+    copy->matrix_.assign(matrix_.begin(), matrix_.end());
+    copy->kernels_ = kernels_;
+    return copy;
+  }
+
   bool budget_memory() const {
     return matrix_.get_allocator().enabled();
   }
