@@ -138,7 +138,7 @@ struct PqBufferedTraining {
         [&](size_t slot, const void *row) {
           return file->write(slot * row_bytes, row, row_bytes);
         },
-        /*budget_samples=*/true);
+        ailego::AllocationBudget::kWorkspace);
     if (ret != 0) return ret;
 
     using Workspace = std::vector<T, ailego::BudgetedAllocator<T>>;

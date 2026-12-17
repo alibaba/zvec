@@ -101,20 +101,19 @@ class Quantizer {
   using ScratchFactory = int (*)(
       size_t bytes, std::shared_ptr<ailego::LloydClusterMatrixStorage> *out);
 
-  void set_memory_policy(bool budgeted, ScratchFactory scratch = nullptr) {
-    set_memory_policy(budgeted ? ailego::AllocationBudget::kWorkspace
-                               : ailego::AllocationBudget::kHeap,
-                      scratch);
-  }
-
   void set_memory_policy(ailego::AllocationBudget budget,
                          ScratchFactory scratch = nullptr) {
     budget_ = budget;
     scratch_ = scratch;
   }
 
-  bool budget_memory() const {
-    return budget_ != ailego::AllocationBudget::kHeap;
+  ailego::AllocationBudget memory_policy() const {
+    return budget_;
+  }
+
+  // Validate the descriptor without constructing a disposable PQ model.
+  virtual int configure(const IndexMeta &meta, const ailego::Params &params) {
+    return init(meta, params);
   }
 
   //! Initialize quantizer with index metadata and parameters
@@ -244,6 +243,12 @@ class Quantizer {
   virtual DistanceImpl distance(const void * /*query*/,
                                 const IndexQueryMeta & /*qmeta*/) const {
     return DistanceImpl{};
+  }
+
+  // Bind an already-owned LUT without copying its bytes.
+  virtual DistanceImpl distance_owned(DistanceImpl::Query query,
+                                      const IndexQueryMeta &qmeta) const {
+    return distance(query->data(), qmeta);
   }
 
   //! Optional many-to-many kernel for the same encoded layout and arithmetic

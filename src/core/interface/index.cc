@@ -529,8 +529,10 @@ int Index::init_pq_quantizer(const QuantizerParam &param,
   params.set("opq_pq_iter", pq->opq_pq_iter);
   proxima_index_meta_.set_quantizer(name, 0, params);
   *quantizer = core::IndexFactory::CreateQuantizer(name);
-  return *quantizer ? (*quantizer)->init(proxima_index_meta_, params)
-                    : core::IndexError_NoExist;
+  if (!*quantizer) return core::IndexError_NoExist;
+  if (index_param.index_type == IndexType::kIVF)
+    return (*quantizer)->configure(proxima_index_meta_, params);
+  return (*quantizer)->init(proxima_index_meta_, params);
 }
 
 int Index::init_converter_reformer(const std::string &converter_name,

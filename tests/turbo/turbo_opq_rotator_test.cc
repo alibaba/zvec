@@ -18,8 +18,8 @@
 #include <new>
 #include <random>
 #include <vector>
-#include <gtest/gtest.h>
 #include <ailego/pattern/scope_guard.h>
+#include <gtest/gtest.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_error.h>
 #include "preprocessor/opq_rotator/opq_rotator.h"
@@ -106,14 +106,18 @@ TEST(OpqRotator, BudgetedTrainingIsAtomicAndRetriesWithSmallTiles) {
   {
     MemoryReservation filler;
     leave(filler, kQrBytes - 512);
-    EXPECT_EQ(IndexError_NoMemory,
-              OpqRotator::create_for_training(kDim, &rotator, 42, true));
+    EXPECT_EQ(
+        IndexError_NoMemory,
+        OpqRotator::create_for_training(
+            kDim, &rotator, 42, zvec::ailego::AllocationBudget::kWorkspace));
     EXPECT_EQ(nullptr, rotator);
   }
   {
     MemoryReservation filler;
     leave(filler, kQrBytes + 512);
-    ASSERT_EQ(0, OpqRotator::create_for_training(kDim, &rotator, 42, true));
+    ASSERT_EQ(
+        0, OpqRotator::create_for_training(
+               kDim, &rotator, 42, zvec::ailego::AllocationBudget::kWorkspace));
   }
   const size_t resident = pool.external_used();
   EXPECT_GE(resident, before + kMatrixBytes);
@@ -139,8 +143,7 @@ TEST(OpqRotator, BudgetedTrainingIsAtomicAndRetriesWithSmallTiles) {
     leave(filler, kSolverBytes - 64);
     EXPECT_EQ(IndexError_NoMemory, rotator->fit_rows(kRows, read));
     EXPECT_EQ(0u, reads);
-    EXPECT_EQ(IndexError_NoMemory,
-              rotator->fit(x.data(), y.data(), kRows, true));
+    EXPECT_EQ(IndexError_NoMemory, rotator->fit(x.data(), y.data(), kRows));
   }
   ASSERT_EQ(0, rotator->serialize(&after));
   EXPECT_EQ(initial, after);
@@ -166,7 +169,7 @@ TEST(OpqRotator, BudgetedTrainingIsAtomicAndRetriesWithSmallTiles) {
     } else {
       // Require the second fit to replace the first rotation with identity.
       y = x;
-      ASSERT_EQ(0, rotator->fit(x.data(), y.data(), kRows, true));
+      ASSERT_EQ(0, rotator->fit(x.data(), y.data(), kRows));
     }
     std::vector<float> result(kDim);
     for (size_t row = 0; row < kDim; ++row) {

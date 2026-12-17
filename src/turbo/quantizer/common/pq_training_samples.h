@@ -33,10 +33,10 @@ namespace zvec::turbo {
 template <typename Ordinal>
 class PqSampleSlots {
  public:
-  PqSampleSlots(size_t count, size_t num, bool budgeted)
+  PqSampleSlots(size_t count, size_t num, ailego::AllocationBudget budget)
       : num_(num),
-        head_(ailego::ConditionalBudgetedAllocator<Ordinal>(budgeted)),
-        extra_(ailego::ConditionalBudgetedAllocator<Entry>(budgeted)) {
+        head_(ailego::ConditionalBudgetedAllocator<Ordinal>(budget)),
+        extra_(ailego::ConditionalBudgetedAllocator<Entry>(budget)) {
     if (count == num) return;
 
     // count <= 3 * num, without overflow. Both layouts use at most
@@ -91,9 +91,10 @@ class PqSampleSlots {
 
 template <typename Ordinal, class WriteSample>
 inline int VisitPqTrainingSamples(const core::IndexHolder::Pointer &holder,
-                                  size_t input_count, size_t num, bool budgeted,
+                                  size_t input_count, size_t num,
+                                  ailego::AllocationBudget budget,
                                   WriteSample &write_sample) {
-  PqSampleSlots<Ordinal> slots(input_count, num, budgeted);
+  PqSampleSlots<Ordinal> slots(input_count, num, budget);
   core::IndexHolder::Iterator::Pointer iter;
   if (const int ret = core::CreateHolderIterator(holder.get(), &iter);
       ret != 0) {
@@ -118,10 +119,10 @@ inline int VisitPqTrainingSamples(const core::IndexHolder::Pointer &holder,
 }
 
 template <class WriteSample>
-inline int CollectPqTrainingSamplesTo(const core::IndexHolder::Pointer &holder,
-                                      size_t limit, size_t vec_bytes,
-                                      WriteSample write_sample,
-                                      bool budget_samples = false) {
+inline int CollectPqTrainingSamplesTo(
+    const core::IndexHolder::Pointer &holder, size_t limit, size_t vec_bytes,
+    WriteSample write_sample,
+    ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap) {
   if (!holder || !limit || !vec_bytes || vec_bytes > holder->element_size())
     return core::IndexError_InvalidArgument;
   const size_t input_count = holder->count();
@@ -130,11 +131,10 @@ inline int CollectPqTrainingSamplesTo(const core::IndexHolder::Pointer &holder,
   const size_t num = std::min(input_count, limit);
   if (!num || num > std::numeric_limits<size_t>::max() / vec_bytes)
     return core::IndexError_InvalidArgument;
-  const bool budgeted = budget_samples;
   if (input_count <= std::numeric_limits<uint32_t>::max())
-    return VisitPqTrainingSamples<uint32_t>(holder, input_count, num, budgeted,
+    return VisitPqTrainingSamples<uint32_t>(holder, input_count, num, budget,
                                             write_sample);
-  return VisitPqTrainingSamples<size_t>(holder, input_count, num, budgeted,
+  return VisitPqTrainingSamples<size_t>(holder, input_count, num, budget,
                                         write_sample);
 }
 
@@ -144,7 +144,7 @@ template <typename Buffer, typename Store>
 inline int CollectPqTrainingSamplesImpl(
     const core::IndexHolder::Pointer &holder, size_t limit, size_t vec_bytes,
     size_t items_per_sample, Buffer *output, Store store,
-    bool budget_samples = false) try {
+    ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap) try {
   if (!holder || !output || !limit || !vec_bytes)
     return core::IndexError_InvalidArgument;
   if (vec_bytes > holder->element_size())
@@ -166,7 +166,7 @@ inline int CollectPqTrainingSamplesImpl(
         store(all_data, slot, row);
         return 0;
       },
-      budget_samples);
+      budget);
   if (ret == 0) *output = std::move(all_data);
   return ret;
 } catch (const std::bad_alloc &) {
@@ -176,17 +176,17 @@ inline int CollectPqTrainingSamplesImpl(
 // Preserve legacy sampling order with O(limit * vector_size) copied data.
 // Iterators may reuse their buffers. Leave output unchanged on read failure.
 template <typename Alloc>
-inline int ReadPqTrainingSamples(const core::IndexHolder::Pointer &holder,
-                                 size_t limit, size_t vec_bytes,
-                                 std::vector<uint8_t, Alloc> *output,
-                                 bool budget_samples = false) {
+inline int ReadPqTrainingSamples(
+    const core::IndexHolder::Pointer &holder, size_t limit, size_t vec_bytes,
+    std::vector<uint8_t, Alloc> *output,
+    ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap) {
   return CollectPqTrainingSamplesImpl(
       holder, limit, vec_bytes, vec_bytes, output,
       [vec_bytes](std::vector<uint8_t, Alloc> &data, size_t slot,
                   const void *row) {
         std::memcpy(data.data() + slot * vec_bytes, row, vec_bytes);
       },
-      budget_samples);
+      budget);
 }
 
 inline int CollectPqTrainingSamplesStatus(
@@ -205,11 +205,11 @@ inline bool CollectPqTrainingSamples(const core::IndexHolder::Pointer &holder,
 // NotImplemented permits the copying fallback; other errors must propagate.
 // On failure both outputs remain unchanged.
 template <typename Alloc>
-inline int BorrowPqTrainingSamples(const core::IndexHolder::Pointer &holder,
-                                   size_t limit, size_t vec_bytes,
-                                   std::vector<const void *, Alloc> *output,
-                                   std::shared_ptr<const void> *lifetime,
-                                   bool budget_samples = false) {
+inline int BorrowPqTrainingSamples(
+    const core::IndexHolder::Pointer &holder, size_t limit, size_t vec_bytes,
+    std::vector<const void *, Alloc> *output,
+    std::shared_ptr<const void> *lifetime,
+    ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap) {
   if (!holder || !output || !lifetime || !limit || !vec_bytes)
     return core::IndexError_InvalidArgument;
   auto *stable = dynamic_cast<core::StableVectorHolder *>(holder.get());
@@ -223,7 +223,7 @@ inline int BorrowPqTrainingSamples(const core::IndexHolder::Pointer &holder,
       [](std::vector<const void *, Alloc> &data, size_t slot, const void *row) {
         data[slot] = row;
       },
-      budget_samples);
+      budget);
   if (ret == 0) *lifetime = std::move(owner);
   return ret;
 }

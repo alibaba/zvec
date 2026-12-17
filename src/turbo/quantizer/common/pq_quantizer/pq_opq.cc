@@ -19,9 +19,10 @@
 namespace zvec {
 namespace turbo {
 
-int PqOpq::init(uint32_t dim, DataType data_type,
-                const ailego::Params &params) {
+int PqOpq::configure(uint32_t dim, DataType data_type,
+                     const ailego::Params &params) {
   preprocessor_.reset();
+  rotation_dim_ = 0;
   std::string type;
   params.get("rotate_type", &type);
   if (type.empty() || type == "none") return 0;
@@ -32,8 +33,14 @@ int PqOpq::init(uint32_t dim, DataType data_type,
   if (opq_iter_ == 0 || opq_pq_iter_ == 0) return kErrInvalidArgument;
   if (dim > static_cast<uint32_t>(std::numeric_limits<int>::max()))
     return kErrInvalidArgument;
-  return OpqRotator::create_for_training(static_cast<int>(dim), &preprocessor_,
-                                         42, budgeted_);
+  rotation_dim_ = static_cast<int>(dim);
+  return 0;
+}
+
+int PqOpq::initialize_rotation() {
+  if (!rotation_dim_) return 0;
+  return OpqRotator::create_for_training(rotation_dim_, &preprocessor_, 42,
+                                         budget_);
 }
 
 PqOpq PqOpq::make_training_copy() const {
@@ -50,7 +57,7 @@ int PqOpq::train(void *data, size_t num, const char *name,
   if (!enabled() || num == 0) return 0;
   float *rotated = reinterpret_cast<float *>(data);
   const size_t total = num * static_cast<size_t>(preprocessor_->in_dim());
-  ailego::ConditionalBudgetedAllocator<float> alloc(budgeted_);
+  ailego::ConditionalBudgetedAllocator<float> alloc(budget_);
   ailego::ConditionalBudgetedVector<float> x(rotated, rotated + total, alloc);
   ailego::ConditionalBudgetedVector<float> x_hat(total, alloc);
   float prev_mse = 0.0f;
@@ -66,8 +73,7 @@ int PqOpq::train(void *data, size_t num, const char *name,
       break;
     }
     prev_mse = mse;
-    if (int ret = preprocessor_->fit(x.data(), x_hat.data(), num, budgeted_);
-        ret != 0)
+    if (int ret = preprocessor_->fit(x.data(), x_hat.data(), num); ret != 0)
       return ret;
   }
 
@@ -179,7 +185,7 @@ int PqOpq::deserialize(uint8_t type, uint32_t dim, const void *data,
   }
   if (type != static_cast<uint8_t>(RotateType::kOpq)) return kErrUnsupported;
   if (len == 0) return kErrInvalidArgument;
-  int ret = OpqRotator::from_serialized(data, len, &preprocessor_, budgeted_);
+  int ret = OpqRotator::from_serialized(data, len, &preprocessor_, budget_);
   if (ret != 0) return ret;
   if (!preprocessor_ || preprocessor_->in_dim() != static_cast<int>(dim)) {
     preprocessor_.reset();

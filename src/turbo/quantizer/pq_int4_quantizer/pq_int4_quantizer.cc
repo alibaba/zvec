@@ -91,8 +91,12 @@ int PqInt4Quantizer::setup_functions() {
   return 0;
 }
 
-int PqInt4Quantizer::init(const IndexMeta &meta,
-                          const ailego::Params &params) try {
+int PqInt4Quantizer::init(const IndexMeta &meta, const ailego::Params &params) {
+  return PqTraining::Init(*this, meta, params);
+}
+
+int PqInt4Quantizer::configure(const IndexMeta &meta,
+                               const ailego::Params &params) try {
   initialized_ = false;
   model_ = PqModel(budget_);
   meta_ = meta;
@@ -121,10 +125,6 @@ int PqInt4Quantizer::init(const IndexMeta &meta,
   num_chunk_ = nsq;
   sub_dim_ = d / nsq;
 
-  // Pre-allocate centroids as byte buffer (filled by train()).
-  model_.centroids.resize(static_cast<size_t>(num_chunk_) * kNumCentroids *
-                          sub_dim_ * element_size());
-
   if (setup_functions() != 0) {
     return kErrUnsupported;
   }
@@ -135,7 +135,7 @@ int PqInt4Quantizer::init(const IndexMeta &meta,
   params.get("epsilon", &epsilon_);
   params.get("use_zero_mean", &use_zero_mean_);
 
-  int opq_ret = model_.opq.init(original_dim_, input_data_type_, params);
+  int opq_ret = model_.opq.configure(original_dim_, input_data_type_, params);
   if (opq_ret != 0) {
     model_ = PqModel(budget_);
     return opq_ret;
@@ -768,7 +768,7 @@ DistanceImpl PqInt4Quantizer::distance(const void *query,
   // The query is already quantized (LUT) by the caller; copy it directly.
   size_t lut_bytes = quantized_query_vector_length();
   return DistanceImpl(std::move(adc_func), std::move(batch_func), query,
-                      lut_bytes, num_chunk_, budget_memory());
+                      lut_bytes, num_chunk_, budget_);
 }
 
 DistanceImpl PqInt4Quantizer::sym_distance(const void *query,
@@ -800,7 +800,7 @@ DistanceImpl PqInt4Quantizer::sym_distance(const void *query,
     };
   }
   return DistanceImpl(std::move(sdc_func), std::move(batch_func), query,
-                      code_bytes, num_chunk_, budget_memory());
+                      code_bytes, num_chunk_, budget_);
 }
 
 // ---------------------------------------------------------------------------
@@ -811,11 +811,11 @@ int PqInt4Quantizer::serialize(std::string *out) const {
   return SerializeString(
       serialized_size(),
       [this](const auto &sink) { return serialize_to(sink); }, out,
-      budget_memory());
+      budget_ == ailego::AllocationBudget::kWorkspace);
 }
 
 size_t PqInt4Quantizer::serialized_size() const {
-  if (!initialized_) return 0;
+  if (!initialized_ || model_.centroids.empty()) return 0;
   return sizeof(QuantizerSerHeader) + sizeof(PqInt4SerPayload) +
          model_.centroids.size() +
          (use_zero_mean_ ? model_.centroid.size() * sizeof(float) : 0) +
@@ -823,7 +823,8 @@ size_t PqInt4Quantizer::serialized_size() const {
 }
 
 int PqInt4Quantizer::serialize_to(const SerializationSink &sink) const {
-  if (!sink || !initialized_) return kErrUnsupported;
+  if (!sink || !initialized_ || model_.centroids.empty())
+    return kErrUnsupported;
   QuantizerSerHeader hdr{};
   hdr.magic = kQuantizerMagic;
   hdr.version = kQuantizerSerVersion;

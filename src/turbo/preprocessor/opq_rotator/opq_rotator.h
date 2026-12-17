@@ -37,14 +37,16 @@ class OpqRotator : public Preprocessor {
   //! Matrix is initialized with a random orthogonal matrix (seeded), so
   //! apply() is valid even before the first fit().
   static Pointer create(int dim, uint64_t seed = 42);
-  static int create_for_training(int dim, Pointer *out, uint64_t seed = 42,
-                                 bool budgeted = false);
+  static int create_for_training(
+      int dim, Pointer *out, uint64_t seed = 42,
+      ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap);
 
   //! Restore a saved matrix without generating a random one first.
   //! Returns nullptr if the serialized rotator is invalid.
   static Pointer from_serialized(const void *data, size_t len);
-  static int from_serialized(const void *data, size_t len, Pointer *out,
-                             bool budgeted = false);
+  static int from_serialized(
+      const void *data, size_t len, Pointer *out,
+      ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap);
 
   bool budget_memory() const {
     return matrix_.get_allocator().enabled();
@@ -53,8 +55,7 @@ class OpqRotator : public Preprocessor {
   //! \p x      original-space training matrix, num x dim, packed.
   //! \p x_hat  codebook reconstruction of the same vectors in the ROTATED
   //!           space, num x dim, packed.
-  int fit(const float *x, const float *x_hat, size_t num,
-          bool budgeted = false);
+  int fit(const float *x, const float *x_hat, size_t num);
   using ReadPairs = std::function<int(size_t, size_t, float *, float *)>;
   // Read samples in bounded tiles for the resident cross-covariance solver.
   int fit_rows(size_t num, const ReadPairs &read);
@@ -90,8 +91,8 @@ class OpqRotator : public Preprocessor {
  private:
   friend class OpqRotatorTestAccess;
 
-  explicit OpqRotator(bool budgeted = false)
-      : matrix_(ailego::ConditionalBudgetedAllocator<float>(budgeted)) {}
+  explicit OpqRotator(ailego::AllocationBudget budget)
+      : matrix_(ailego::ConditionalBudgetedAllocator<float>(budget)) {}
 
   int fit_rows_impl(size_t num, const ReadPairs &read,
                     const std::function<void(size_t)> &on_writeback_block);

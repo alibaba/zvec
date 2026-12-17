@@ -46,6 +46,7 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   PqInt4Quantizer() : Quantizer(QuantizeType::kPQ) {}
 
   int init(const IndexMeta &meta, const ailego::Params &params) override;
+  int configure(const IndexMeta &meta, const ailego::Params &params) override;
 
   const IndexMeta &meta() const override {
     return meta_;
@@ -116,6 +117,11 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   DistanceImpl distance(const void *query,
                         const IndexQueryMeta &qmeta) const override;
+
+  DistanceImpl distance_owned(DistanceImpl::Query query,
+                              const IndexQueryMeta &) const override {
+    return DistanceImpl(adc_fn_, batch_adc_fn_, std::move(query), num_chunk_);
+  }
 
   DistanceImpl sym_distance(const void *query,
                             const IndexQueryMeta &qmeta) const;

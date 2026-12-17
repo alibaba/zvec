@@ -38,8 +38,8 @@
 #include "interface/indexes/buffered_input.h"
 #include "tests/ailego/buffer/pool_payload_budget.h"
 #include "tests/lloyd_allocation_probe.h"
-#include "utility/pq_scratch.h"
 #include "tests/test_util.h"
+#include "utility/pq_scratch.h"
 
 namespace zvec::core_interface {
 namespace {
@@ -1950,6 +1950,101 @@ TEST(IVFTraining, MipsRetryAfterOverwriteMatchesFreshBuild) {
   ASSERT_EQ(0, fresh->close());
 }
 
+TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+  constexpr auto storage = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t dim = 24;
+  for (int bits : {8, 4}) {
+    SCOPED_TRACE(bits);
+    const std::string path = "ivf_opq_retry_" + std::to_string(bits);
+    test_util::RemoveTestFiles(path);
+    auto cleanup =
+        ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+    PqQuantizerParam pq(6, bits, true);
+    pq.opq_iter = pq.opq_pq_iter = 1;
+    auto params = IVFIndexParamBuilder()
+                      .with_dimension(dim)
+                      .with_data_type(DataType::DT_FP32)
+                      .with_metric_type(MetricType::kL2sq)
+                      .with_n_list(3)
+                      .with_n_iters(2)
+                      .with_quantizer_param(pq)
+                      .build();
+    auto index = IndexFactory::CreateAndInitIndex(*params);
+    ASSERT_TRUE(index);
+    ASSERT_EQ(0, index->open(path, {storage, true}));
+    std::vector<float> row(dim);
+    std::mt19937 random(963);
+    std::normal_distribution<float> value;
+    for (uint32_t i = 0; i < kPqCount; ++i) {
+      for (auto &v : row) v = value(random);
+      ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
+    }
+    using Floats = ailego::ConditionalBudgetedVector<float>;
+    const auto book = AllocationProbe::Measure<Floats>(
+        [&](auto &v) { v.resize(dim * (1u << bits)); });
+    if (bits == 8) {
+      // The first codebook belongs to training, the second to the reader.
+      AllocationProbe fault{book, false, 2};
+      fault.aligned = true;
+      ASSERT_EQ(core::IndexError_NoMemory,
+                fault.run([&] { return index->train(); }));
+      EXPECT_EQ(kPqCount, index->get_doc_count());
+      EXPECT_EQ(core::IndexError_NoReady, index->flush());
+    }
+    ASSERT_EQ(0, index->train());
+    ASSERT_EQ(0, index->close());
+    EXPECT_EQ(baseline, pool.external_used());
+
+    // Loading a saved model needs one codebook and one rotation, no QR.
+    const auto matrix =
+        AllocationProbe::Measure<Floats>([](auto &v) { v.resize(dim * dim); });
+    for (size_t size : {book, matrix}) {
+      AllocationProbe load{size, false, 2};
+      load.aligned = true;
+      ASSERT_EQ(0,
+                load.run([&] { return index->open(path, {storage, false}); }));
+      EXPECT_EQ(1, load.hits.load());
+      if (size == book) ASSERT_EQ(0, index->close());
+    }
+    {
+      auto ctx = index->index_searcher()->create_context();
+      auto *ivf = dynamic_cast<core::IVFSearcherContext *>(ctx.get());
+      ASSERT_NE(nullptr, ivf);
+      const auto &entity = ivf->entity();
+      const size_t lut = entity->quantizer()->quantized_query_vector_length();
+      const size_t before = pool.external_used();
+      core::IndexQueryMeta meta(core::IndexMeta::DT_FP32, dim);
+      ASSERT_EQ(0, entity->bind_query(row.data(), meta));
+      EXPECT_GE(pool.external_used(), before + lut);
+      EXPECT_LT(pool.external_used(), before + 2 * lut);
+      auto first = entity->query_distance();
+      std::string saved(first.query_storage());
+      std::fill(row.begin(), row.end(), 0.0f);
+      ASSERT_EQ(0, entity->bind_query(row.data(), meta));
+      EXPECT_EQ(saved, first.query_storage());
+    }
+
+    VectorDataBuffer result;
+    ASSERT_EQ(0, index->fetch(7, &result));
+    const auto scratch =
+        AllocationProbe::Measure<Floats>([](auto &v) { v.resize(dim); });
+    AllocationProbe decode{scratch, false, 1};
+    decode.aligned = true;
+    EXPECT_EQ(core::IndexError_NoMemory,
+              decode.run([&] { return index->fetch(7, &result); }));
+    EXPECT_EQ(0, index->fetch(7, &result));
+    EXPECT_EQ(core::IndexError_NoExist, index->fetch(kPqCount, &result));
+    ASSERT_EQ(0, index->close());
+    EXPECT_EQ(baseline, pool.external_used());
+  }
+}
+
 TEST(IVFPqStorage, BufferedTrainingAndHeapReloadShareCodebookFormat) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();
@@ -1991,11 +2086,12 @@ TEST(IVFPqStorage, BufferedTrainingAndHeapReloadShareCodebookFormat) {
     ASSERT_NE(nullptr, pq);
     static bool paged;
     paged = false;
-    pq->set_memory_policy(true, [](size_t bytes, auto *out) {
-      const int ret = core::CreatePqScratch(bytes, out);
-      paged = *out != nullptr;
-      return ret;
-    });
+    pq->set_memory_policy(ailego::AllocationBudget::kWorkspace,
+                          [](size_t bytes, auto *out) {
+                            const int ret = core::CreatePqScratch(bytes, out);
+                            paged = *out != nullptr;
+                            return ret;
+                          });
     ASSERT_EQ(0, pq->init(meta, params));
     ASSERT_EQ(0, pq->train(input));
     ASSERT_TRUE(paged);

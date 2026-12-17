@@ -425,7 +425,7 @@ int IVFIndex::dump_and_open() {
     const auto quantizer =
         std::static_pointer_cast<core::IVFStreamer>(streamer_)->quantizer();
     if (quantizer &&
-        quantizer->budget_memory()) {
+        quantizer->memory_policy() == ailego::AllocationBudget::kWorkspace) {
       streamer_.reset();
     }
     converter_.reset();

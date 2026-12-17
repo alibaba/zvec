@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/turbo/turbo.h>
@@ -32,7 +33,15 @@ namespace turbo {
 //! expected to already be in the same quantized layout.
 class DistanceImpl {
  public:
+  using Query = std::shared_ptr<const ailego::ConditionalBudgetedString>;
   DistanceImpl() = default;
+
+  DistanceImpl(DistanceFunc func, BatchDistanceFunc batch_func, Query query,
+               size_t dim)
+      : func_(std::move(func)),
+        batch_func_(std::move(batch_func)),
+        budgeted_query_(std::move(query)),
+        dim_(dim) {}
 
   DistanceImpl(DistanceFunc func, std::string quantized_query, size_t dim)
       : func_(std::move(func)),
@@ -49,13 +58,13 @@ class DistanceImpl {
   // Keep the charge with the immutable query bytes, including across
   // copies of a handle and replacement of the quantizer's codebook.
   DistanceImpl(DistanceFunc func, BatchDistanceFunc batch_func,
-               const void *query, size_t bytes, size_t dim, bool budgeted)
+               const void *query, size_t bytes, size_t dim,
+               ailego::AllocationBudget budget)
       : func_(std::move(func)), batch_func_(std::move(batch_func)), dim_(dim) {
-    if (budgeted) {
-      auto buffer = std::make_shared<ailego::BudgetedStringBuffer>();
-      buffer->reserve(bytes);
-      buffer->data.assign(static_cast<const char *>(query), bytes);
-      budgeted_query_ = std::move(buffer);
+    if (budget != ailego::AllocationBudget::kHeap) {
+      budgeted_query_ = std::make_shared<ailego::ConditionalBudgetedString>(
+          static_cast<const char *>(query), bytes,
+          ailego::ConditionalBudgetedAllocator<char>(budget));
     } else {
       query_storage_.assign(static_cast<const char *>(query), bytes);
     }
@@ -93,8 +102,9 @@ class DistanceImpl {
   }
 
   //! Access the quantized query bytes (for pairwise helpers).
-  const std::string &query_storage() const {
-    return budgeted_query_ ? budgeted_query_->data : query_storage_;
+  std::string_view query_storage() const {
+    if (budgeted_query_) return *budgeted_query_;
+    return query_storage_;
   }
 
   size_t dim() const {
@@ -117,7 +127,7 @@ class DistanceImpl {
   DistanceFunc func_{};
   BatchDistanceFunc batch_func_{};
   std::string query_storage_{};
-  std::shared_ptr<const ailego::BudgetedStringBuffer> budgeted_query_;
+  Query budgeted_query_;
   size_t dim_{0};
 };
 

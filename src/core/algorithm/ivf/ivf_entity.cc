@@ -733,8 +733,8 @@ int IVFEntity::load_quantizer(const IndexStorage::Pointer &container) {
   if (container->vec_buffer_pool() &&
       (quantizer->type() == turbo::QuantizeType::kPQ ||
        quantizer->type() == turbo::QuantizeType::kPQFast))
-    quantizer->set_memory_policy(true);
-  ret = quantizer->init(raw_meta, meta_.quantizer_params());
+    quantizer->set_memory_policy(ailego::AllocationBudget::kWorkspace);
+  ret = quantizer->configure(raw_meta, meta_.quantizer_params());
   ivf_check_with_msg(ret, "Failed to initialize Turbo IVF quantizer");
   const bool matched_input =
       (raw_meta.data_type() == IndexMeta::DT_FP32 &&
@@ -802,7 +802,20 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) try {
   query_distance_ = turbo::DistanceImpl{};
   packed_query_ = {};
   const size_t bytes = quantizer_->quantized_query_vector_length();
-  if (quantizer_->budget_memory())
+  if (quantizer_->type() == turbo::QuantizeType::kPQ) {
+    const auto unit = quantizer_->input_data_type() == turbo::DataType::kFp16
+                          ? sizeof(ailego::Float16)
+                          : sizeof(float);
+    if (qmeta.unit_size() != unit) return IndexError_Unsupported;
+    auto lut = std::make_shared<ailego::ConditionalBudgetedString>(
+        bytes, '\0',
+        ailego::ConditionalBudgetedAllocator<char>(
+            quantizer_->memory_policy()));
+    quantizer_->quantize_query(query, lut->data());
+    query_distance_ = quantizer_->distance_owned(std::move(lut), qmeta);
+    return query_distance_.valid() ? 0 : IndexError_Unsupported;
+  }
+  if (quantizer_->memory_policy() == ailego::AllocationBudget::kWorkspace)
     query_encoding_.reserve(bytes);
   else
     query_encoding_.data.reserve(bytes);

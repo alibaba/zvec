@@ -460,7 +460,8 @@ TEST_F(PqTrainingBudgetTest, SampleSlotsMatchForwardShuffleAndBoundWorkspace) {
     expected.resize(num);
     const size_t before = pool.external_used();
     {
-      PqSampleSlots<uint32_t> slots(count, num, true);
+      PqSampleSlots<uint32_t> slots(count, num,
+                                    ailego::AllocationBudget::kWorkspace);
       const size_t charged = pool.external_used() - before;
       if (count == num) {
         EXPECT_EQ(0u, charged);
@@ -492,14 +493,14 @@ TEST_F(PqTrainingBudgetTest, SamplingFailurePreservesOutputAndCanRetry) {
       ASSERT_GT(pool.available(), room);
       ailego::MemoryReservation filler;
       filler.add(pool.available() - room);
-      EXPECT_EQ(
-          core::IndexError_NoMemory,
-          ReadPqTrainingSamples(source, kLimit, sizeof(float), &output, true));
+      EXPECT_EQ(core::IndexError_NoMemory,
+                ReadPqTrainingSamples(source, kLimit, sizeof(float), &output,
+                                      ailego::AllocationBudget::kWorkspace));
       EXPECT_EQ(std::vector<uint8_t>{0x5a}, output);
     }
     EXPECT_EQ(before, pool.external_used());
-    ASSERT_EQ(
-        0, ReadPqTrainingSamples(source, kLimit, sizeof(float), &output, true));
+    ASSERT_EQ(0, ReadPqTrainingSamples(source, kLimit, sizeof(float), &output,
+                                       ailego::AllocationBudget::kWorkspace));
     EXPECT_EQ(kLimit * sizeof(float), output.size());
     EXPECT_EQ(before, pool.external_used());
   }
@@ -609,10 +610,11 @@ TYPED_TEST(PqPublication, PagedWorkerFailureAndBudgetRefusalPreserveModel) {
   fail = false;
   {
     TypeParam pq;
-    pq.set_memory_policy(true, [](size_t bytes, auto *out) {
-      *out = std::make_shared<PqTestStorage>(bytes, fail);
-      return 0;
-    });
+    pq.set_memory_policy(ailego::AllocationBudget::kWorkspace,
+                         [](size_t bytes, auto *out) {
+                           *out = std::make_shared<PqTestStorage>(bytes, fail);
+                           return 0;
+                         });
     ASSERT_EQ(0, pq.init(TrainingMeta(), params));
     ASSERT_GT(pool.external_used(), baseline);
     ASSERT_EQ(0, pq.train(input));
@@ -663,7 +665,7 @@ TEST_F(PqTrainingBudgetTest, DistanceHandlesRetainTheirOwnBudget) {
   auto data = MakeSource<IndexMeta::DT_FP32>(11, kDim);
   {
     PqInt8Quantizer pq;
-    pq.set_memory_policy(true);
+    pq.set_memory_policy(ailego::AllocationBudget::kWorkspace);
     ASSERT_EQ(0, pq.init(TrainingMeta(), TrainingParams()));
     ASSERT_EQ(0, pq.train(data));
     Snapshot snapshot;
@@ -693,10 +695,11 @@ TEST_F(PqTrainingBudgetTest, PagedOpqReloadsOnHeap) {
   params.set("opq_pq_iter", 1U);
   params.set("num_chunk", 3U);
   params.set("use_zero_mean", true);
-  pq.set_memory_policy(true, [](size_t bytes, auto *out) {
-    *out = std::make_shared<PqTestStorage>(bytes, false);
-    return 0;
-  });
+  pq.set_memory_policy(ailego::AllocationBudget::kWorkspace,
+                       [](size_t bytes, auto *out) {
+                         *out = std::make_shared<PqTestStorage>(bytes, false);
+                         return 0;
+                       });
   ASSERT_EQ(0, pq.init(TrainingMeta(), params));
   ASSERT_EQ(0, pq.train(MakeSource<IndexMeta::DT_FP32>(257, kDim)));
   Snapshot snapshot;
