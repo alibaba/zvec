@@ -4617,6 +4617,406 @@ TEST_P(ParquetReadBudgetTest,
   EXPECT_TRUE(FileHelper::FileExists(unrelated_high));
 }
 
+TEST_P(ParquetReadBudgetTest,
+       BatchFetchReusesResolvedDocIdsWithoutFooterParse) {
+  // Reproduces R11-F1: single-key warm-up caches USER_ID and user columns
+  // while skipping GLOBAL_DOC_ID (known in memory). After evicting the footer
+  // entry and leaving only 4 KiB / 8 KiB headroom, both single-key and default
+  // multi-key fetch must succeed without re-reading GLOBAL_DOC_ID or parsing
+  // the Parquet footer.
+  CollectionSchema schema("batch_fetch_skip_doc_id");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(
+      std::make_shared<FieldSchema>("value", DataType::INT32, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  std::vector<Doc> docs(2);
+  for (int i = 0; i < 2; ++i) {
+    docs[i].set_pk("p" + std::to_string(i));
+    docs[i].set<int32_t>("value", 100 + i);
+    docs[i].set<std::string>("payload", "val_" + std::to_string(i));
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  // Warm USER_ID, value, payload via single-key fetch (GLOBAL_DOC_ID stays
+  // uncached; footer is the oldest LRU entry in MemoryLimitPool).
+  auto warm = collection_->fetch({"p0"});
+  ASSERT_TRUE(warm.has_value()) << warm.error().message();
+  ASSERT_NE(warm->at("p0"), nullptr);
+  const uint64_t expected_doc0 = warm->at("p0")->doc_id();
+
+  // Evict one cache entry (the footer) while keeping cached columns resident.
+  ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(1);
+
+  for (size_t headroom : {size_t{4u << 10}, size_t{8u << 10}}) {
+    SCOPED_TRACE("headroom=" + std::to_string(headroom));
+    // Charge external budget directly WITHOUT calling batch_recycle(), so the
+    // warmed data columns remain cached while the evicted footer cannot fit.
+    auto &mem = ailego::MemoryLimitPool::get_instance();
+    const size_t avail = mem.available();
+    ASSERT_GT(avail, headroom);
+    const size_t charge = avail - headroom;
+    ASSERT_TRUE(mem.try_charge_external(charge));
+    AILEGO_DEFER([&]() { mem.release_external(charge); });
+
+    auto s0 = collection_->fetch({"p0"});
+    ASSERT_TRUE(s0.has_value()) << s0.error().message();
+    auto s1 = collection_->fetch({"p1"});
+    ASSERT_TRUE(s1.has_value()) << s1.error().message();
+
+    for (bool include_vector : {true, false}) {
+      auto batch = collection_->fetch({"p0", "p1"}, std::nullopt,
+                                      include_vector);
+      ASSERT_TRUE(batch.has_value()) << batch.error().message();
+      ASSERT_EQ(batch->size(), 2u);
+      ASSERT_NE(batch->at("p0"), nullptr);
+      ASSERT_NE(batch->at("p1"), nullptr);
+      EXPECT_EQ(batch->at("p0")->doc_id(), expected_doc0);
+      EXPECT_EQ(batch->at("p1")->doc_id(), s1->at("p1")->doc_id());
+      EXPECT_EQ(batch->at("p0")->get<int32_t>("value"), 100);
+      EXPECT_EQ(batch->at("p1")->get<int32_t>("value"), 101);
+      EXPECT_EQ(batch->at("p0")->get<std::string>("payload"), "val_0");
+      EXPECT_EQ(batch->at("p1")->get<std::string>("payload"), "val_1");
+    }
+  }
+}
+
+TEST_P(ParquetReadBudgetTest,
+       CrossSegmentMmapDdlChecksBlockIdHeadroomBeforeMutation) {
+  // Reproduces R11-F2: cross-segment mmap alter_column/add_column must check
+  // block ID headroom across all participating segments BEFORE any mmap
+  // segment deletes old single-column IPC files or mutates metadata.
+  constexpr uint32_t kMaxId = std::numeric_limits<uint32_t>::max();
+  const std::string dir = path_ + "_mmap_cross_seg_ddl";
+  FileHelper::RemoveDirectory(dir);
+  AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+
+  CollectionSchema schema("mmap_cross_seg_ddl");
+  schema.set_max_doc_count_per_segment(1000);
+  schema.add_field(
+      std::make_shared<FieldSchema>("value", DataType::INT32, false));
+  constexpr int kDocs = 1004;
+  {
+    auto created = Collection::CreateAndOpen(
+        dir, schema, CollectionOptions{/*read_only=*/false, /*enable_mmap=*/true});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = created.value();
+    std::vector<Doc> docs(kDocs);
+    for (int i = 0; i < kDocs; ++i) {
+      docs[i].set_pk("pk_" + std::to_string(i));
+      docs[i].set<int32_t>("value", i + 1);
+    }
+    auto ins = col->insert(docs);
+    ASSERT_TRUE(ins.has_value()) << ins.error().message();
+    for (const auto &st : *ins) ASSERT_TRUE(st.ok()) << st.message();
+    ASSERT_TRUE(col->flush().ok());
+
+    // Add a standalone single-column IPC block (scalar.*.ipc) in both segments.
+    auto added = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+    ASSERT_TRUE(col->add_column(added, "value * 2", {1}).ok());
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  // Snapshot segment 0 files before the failing cross-segment DDL.
+  auto list_dir = [](const std::string &d) {
+    std::set<std::string> names;
+    for (const auto &entry : std::filesystem::directory_iterator(d)) {
+      names.insert(entry.path().filename().string());
+    }
+    return names;
+  };
+  const auto seg0_before = list_dir(dir + "/0");
+  ASSERT_TRUE(FileHelper::DirectoryExists(dir + "/1"));
+
+  // Exhaust block IDs on segment 1 with a UINT32_MAX residual directory.
+  const std::string max_dir =
+      dir + "/1/scalar.index." + std::to_string(kMaxId) + ".rocksdb";
+  ASSERT_TRUE(FileHelper::CreateDirectory(max_dir));
+
+  {
+    auto opened = Collection::Open(
+        dir, CollectionOptions{/*read_only=*/false, /*enable_mmap=*/true});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto col = opened.value();
+
+    auto altered = std::make_shared<FieldSchema>("extra", DataType::INT64, true);
+    auto alter_s = col->alter_column("extra", "", altered, {1});
+    EXPECT_EQ(alter_s.code(), StatusCode::INTERNAL_ERROR) << alter_s.message();
+    // Segment 0 must NOT have deleted its old single-column IPC file.
+    EXPECT_EQ(list_dir(dir + "/0"), seg0_before);
+
+    auto extra2 = std::make_shared<FieldSchema>("extra2", DataType::INT32, true);
+    auto add_s = col->add_column(extra2, "value + 1", {1});
+    EXPECT_EQ(add_s.code(), StatusCode::INTERNAL_ERROR) << add_s.message();
+    EXPECT_EQ(list_dir(dir + "/0"), seg0_before);
+
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  // Collection must reopen cleanly in both writable and read-only modes with
+  // committed docs and the original `extra` column intact.
+  for (bool read_only : {false, true}) {
+    auto reopened = Collection::Open(
+        dir, CollectionOptions{read_only, /*enable_mmap=*/true});
+    ASSERT_TRUE(reopened.has_value()) << "read_only=" << read_only << ": "
+                                      << reopened.error().message();
+    const std::vector<std::string> sample_pks = {"pk_0", "pk_999", "pk_1000",
+                                                 "pk_1003"};
+    auto fetched = reopened.value()->fetch(sample_pks);
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    ASSERT_EQ(fetched->size(), sample_pks.size());
+    for (int idx : {0, 999, 1000, 1003}) {
+      const std::string pk = "pk_" + std::to_string(idx);
+      EXPECT_EQ(fetched->at(pk)->get<int32_t>("value"), idx + 1);
+      EXPECT_EQ(fetched->at(pk)->get<int32_t>("extra"), (idx + 1) * 2);
+    }
+    ASSERT_TRUE(reopened.value()->close().ok());
+  }
+}
+
+TEST_P(ParquetReadBudgetTest,
+       BatchFetchRampsUpAfterLeadingWideRowWithinPhysicalBlock) {
+  // Reproduces R11-F3: within one physical block, a leading wide row triggers
+  // single-row fallback under 256 KiB headroom, followed by 128 narrow rows.
+  // The batch loop must ramp chunk_size back up instead of remaining trapped
+  // in 1-by-1 streaming decodes for all 128 narrow rows.
+  constexpr int kCols = 12;
+  constexpr size_t kWideLen = 16u << 10;
+  constexpr int kNarrowRows = 128;
+  CollectionSchema schema("batch_fetch_wide_then_narrow");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(
+      std::make_shared<FieldSchema>("id", DataType::INT32, false));
+  for (int c = 0; c < kCols; ++c) {
+    schema.add_field(std::make_shared<FieldSchema>("s" + std::to_string(c),
+                                                   DataType::STRING, false));
+  }
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  std::vector<Doc> docs(1 + kNarrowRows);
+  std::vector<std::string> all_pks;
+  all_pks.reserve(1 + kNarrowRows);
+  for (int r = 0; r <= kNarrowRows; ++r) {
+    const std::string pk = "pk_" + std::to_string(r);
+    all_pks.push_back(pk);
+    docs[r].set_pk(pk);
+    docs[r].set<int32_t>("id", r);
+    for (int c = 0; c < kCols; ++c) {
+      if (r == 0) {
+        std::string v = "wide_c" + std::to_string(c) + "_";
+        v.append(kWideLen - v.size(), static_cast<char>('a' + (c % 26)));
+        docs[r].set<std::string>("s" + std::to_string(c), std::move(v));
+      } else {
+        docs[r].set<std::string>(
+            "s" + std::to_string(c),
+            "n_" + std::to_string(r) + "_" + std::to_string(c));
+      }
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto *pq_pool = detail::parquet_memory_pool();
+  for (bool include_vector : {true, false}) {
+    SCOPED_TRACE("include_vector=" + std::to_string(include_vector));
+    Pressure pressure(256u << 10);
+    ASSERT_TRUE(pressure.active());
+    const int64_t alloc_before = pq_pool->total_bytes_allocated();
+    auto res = collection_->fetch(all_pks, std::nullopt, include_vector);
+    const int64_t alloc_delta = pq_pool->total_bytes_allocated() - alloc_before;
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), all_pks.size());
+    EXPECT_EQ(res->at("pk_0")->get<int32_t>("id"), 0);
+    EXPECT_EQ(res->at("pk_0")->get<std::string>("s0")->size(), kWideLen);
+    EXPECT_EQ(res->at("pk_128")->get<int32_t>("id"), 128);
+    EXPECT_EQ(res->at("pk_128")->get<std::string>("s11"), "n_128_11");
+    // Without ramp-up recovery, 128 single-row streaming decodes allocate
+    // > 300 MiB cumulatively; ramping back up keeps it well under 48 MiB.
+    EXPECT_LT(alloc_delta, 48LL << 20);
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, CachedColumnCopyPhaseOomFallsBackToStreaming) {
+  // Reproduces R11-F4: an inverted-filter query returning 384 rows under a
+  // 5 MiB budget succeeds cold, and must ALSO succeed when the full ~4 MiB
+  // payload column is already warm in cache (unpinning the cached column and
+  // retrying via streaming instead of returning Parquet mapping refused).
+  // 1024 rows x 1900 B with 16 distinct dictionary-encoded strings (~30 KiB on
+  // disk, ~1.86 MiB materialized full column): under a 3.2 MiB total budget,
+  // cold streaming returns all 768 rows (~1.40 MiB), single-key fetch caches
+  // the ~1.86 MiB full column, and re-running the query hits copy-phase OOM
+  // while the full column is pinned (1.86 + 1.40 > 3.2 MiB), unpins it, and
+  // succeeds via streaming.
+  constexpr int kRows = 1024;
+  constexpr int kMatchRows = 768;
+  constexpr size_t kPayloadLen = 1900;
+  CollectionSchema schema("cached_copy_oom_streaming");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(std::make_shared<FieldSchema>(
+      "tag", DataType::INT32, false,
+      std::make_shared<InvertIndexParams>(true)));
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  std::vector<Doc> docs(kRows);
+  for (int r = 0; r < kRows; ++r) {
+    docs[r].set_pk("pk_" + std::to_string(r));
+    docs[r].set<int32_t>("tag", r < kMatchRows ? 1 : 2);
+    const int bucket = r % 16;
+    std::string v = "b" + std::to_string(bucket) + "_";
+    v.append(kPayloadLen - v.size(), static_cast<char>('a' + bucket));
+    docs[r].set<std::string>("payload", std::move(v));
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  SearchQuery q;
+  q.topk_ = kMatchRows;
+  q.filter_ = "tag = 1";
+  q.output_fields_ = std::vector<std::string>{"tag", "payload"};
+
+  // Hold a fixed external charge leaving 3.2 MiB total for cache + read.
+  Pressure pressure(3276u << 10);
+  ASSERT_TRUE(pressure.active());
+
+  // 1. Cold query returns all matching rows.
+  auto cold_res = collection_->query(q);
+  ASSERT_TRUE(cold_res.has_value()) << cold_res.error().message();
+  ASSERT_EQ(cold_res->size(), static_cast<size_t>(kMatchRows));
+
+  // 2. Warm the full ~1.86 MiB payload column into cache via single-key fetch.
+  auto &mem = ailego::MemoryLimitPool::get_instance();
+  for (int i = 0; i < 4; ++i) {
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  }
+  const size_t used_before_warm = mem.used();
+  auto warm = collection_->fetch({"pk_0"});
+  ASSERT_TRUE(warm.has_value()) << warm.error().message();
+  EXPECT_GT(mem.used(), used_before_warm + (1500u << 10));
+
+  // 3. Re-running the same query must unpin the cached full column on
+  //    copy-phase OOM and succeed via streaming.
+  auto warm_res = collection_->query(q);
+  ASSERT_TRUE(warm_res.has_value()) << warm_res.error().message();
+  ASSERT_EQ(warm_res->size(), static_cast<size_t>(kMatchRows));
+  for (const auto &doc : *warm_res) {
+    ASSERT_NE(doc, nullptr);
+    EXPECT_EQ(doc->get<int32_t>("tag"), 1);
+    auto payload = doc->get<std::string>("payload");
+    ASSERT_TRUE(payload.has_value());
+    EXPECT_EQ(payload->size(), kPayloadLen);
+  }
+
+  // 4. Genuine budget exhaustion (< 1.5 MiB selected payload) must still return
+  //    RESOURCE_EXHAUSTED.
+  {
+    Pressure tight(256u << 10);
+    ASSERT_TRUE(tight.active());
+    auto oom_res = collection_->query(q);
+    ASSERT_FALSE(oom_res.has_value());
+    EXPECT_EQ(oom_res.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+        << oom_res.error().message();
+  }
+}
+
+TEST_P(ParquetReadBudgetTest,
+       CrossSegmentDropIndexCleansUpUnpublishedSnapshotsOnFailure) {
+  // Reproduces R11-F5: when a later segment fails drop_index (e.g. block ID
+  // exhaustion), earlier segments must clean up their unpublished snapshot
+  // directories / vector index files via UnpublishedArtifactGuard.
+  constexpr uint32_t kMaxId = std::numeric_limits<uint32_t>::max();
+  const std::string dir = path_ + "_drop_index_cleanup";
+  FileHelper::RemoveDirectory(dir);
+  AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+
+  CollectionSchema schema("drop_index_cleanup");
+  schema.set_max_doc_count_per_segment(1000);
+  schema.add_field(std::make_shared<FieldSchema>(
+      "c1", DataType::INT32, false,
+      std::make_shared<InvertIndexParams>(true)));
+  schema.add_field(std::make_shared<FieldSchema>(
+      "c2", DataType::INT32, false,
+      std::make_shared<InvertIndexParams>(true)));
+  schema.add_field(std::make_shared<FieldSchema>(
+      "vec", DataType::VECTOR_FP32, 4, false,
+      std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100)));
+  constexpr int kDocs = 1004;
+  {
+    auto created = Collection::CreateAndOpen(
+        dir, schema, CollectionOptions{false, false});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = created.value();
+    std::vector<Doc> docs(kDocs);
+    for (int i = 0; i < kDocs; ++i) {
+      docs[i].set_pk("pk_" + std::to_string(i));
+      docs[i].set<int32_t>("c1", i);
+      docs[i].set<int32_t>("c2", i * 10);
+      docs[i].set<std::vector<float>>(
+          "vec", {static_cast<float>(i), 1.0f, 2.0f, 3.0f});
+    }
+    auto ins = col->insert(docs);
+    ASSERT_TRUE(ins.has_value()) << ins.error().message();
+    for (const auto &st : *ins) ASSERT_TRUE(st.ok()) << st.message();
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->optimize(OptimizeOptions{1}).ok());
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  auto list_dir = [](const std::string &d) {
+    std::set<std::string> names;
+    for (const auto &entry : std::filesystem::directory_iterator(d)) {
+      names.insert(entry.path().filename().string());
+    }
+    return names;
+  };
+  const auto seg0_before = list_dir(dir + "/0");
+  ASSERT_TRUE(FileHelper::DirectoryExists(dir + "/1"));
+  const std::string max_dir =
+      dir + "/1/scalar.index." + std::to_string(kMaxId) + ".rocksdb";
+  ASSERT_TRUE(FileHelper::CreateDirectory(max_dir));
+
+  {
+    auto opened = Collection::Open(dir, CollectionOptions{false, false});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto col = opened.value();
+
+    // Three consecutive failed drop_index("c1") attempts must leave zero
+    // leaked scalar.index.*.rocksdb snapshot directories in segment 0.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      SCOPED_TRACE("drop_scalar_attempt=" + std::to_string(attempt));
+      auto s = col->drop_index("c1");
+      EXPECT_EQ(s.code(), StatusCode::INTERNAL_ERROR) << s.message();
+      EXPECT_EQ(list_dir(dir + "/0"), seg0_before);
+    }
+
+    // Two consecutive failed drop_index("vec") attempts must leave zero
+    // leaked .proxima files in segment 0.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      SCOPED_TRACE("drop_vector_attempt=" + std::to_string(attempt));
+      auto s = col->drop_index("vec");
+      EXPECT_EQ(s.code(), StatusCode::INTERNAL_ERROR) << s.message();
+      EXPECT_EQ(list_dir(dir + "/0"), seg0_before);
+    }
+
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  auto reopened = Collection::Open(dir, CollectionOptions{true, false});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  auto fetched = reopened.value()->fetch({"pk_0", "pk_1003"});
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  EXPECT_EQ(fetched->at("pk_0")->get<int32_t>("c1"), 0);
+  EXPECT_EQ(fetched->at("pk_1003")->get<int32_t>("c2"), 10030);
+  ASSERT_TRUE(reopened.value()->close().ok());
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 

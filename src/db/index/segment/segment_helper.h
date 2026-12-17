@@ -363,9 +363,13 @@ class SegmentHelper {
       CreateScalarIndexTask &task,
       UnpublishedArtifactGuard *unpublished_artifacts);
 
-  static Status ExecuteDropVectorIndexTask(DropVectorIndexTask &task);
+  static Status ExecuteDropVectorIndexTask(
+      DropVectorIndexTask &task,
+      UnpublishedArtifactGuard *unpublished_artifacts);
 
-  static Status ExecuteDropScalarIndexTask(DropScalarIndexTask &task);
+  static Status ExecuteDropScalarIndexTask(
+      DropScalarIndexTask &task,
+      UnpublishedArtifactGuard *unpublished_artifacts);
 
  public:
   static Status ReduceScalar(const CollectionSchema::Ptr schema,

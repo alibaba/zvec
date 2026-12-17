@@ -111,6 +111,17 @@ class Segment {
     std::function<void()> publish;
     std::function<void()> retire;
   };
+  virtual Status check_add_column_block_id_headroom(
+      const FieldSchema::Ptr & /*column_schema*/) const {
+    return Status::OK();
+  }
+
+  virtual Status check_alter_column_block_id_headroom(
+      const std::string & /*column_name*/,
+      const FieldSchema::Ptr & /*new_column_schema*/) const {
+    return Status::OK();
+  }
+
   virtual Status add_column(FieldSchema::Ptr column_schema,
                             const std::string &expression,
                             const AddColumnOptions &options,
@@ -143,7 +154,8 @@ class Segment {
   virtual Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *vector_indexers) = 0;
+          *vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status reload_vector_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
@@ -167,7 +179,8 @@ class Segment {
   virtual Status drop_scalar_index(
       const std::vector<std::string> &columns,
       SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status reload_scalar_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
@@ -178,9 +191,10 @@ class Segment {
       SegmentMeta::Ptr *new_segment_meta, FtsIndexer::Ptr *output_fts_indexer,
       UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
-  virtual Status drop_fts_index(const std::string &column,
-                                SegmentMeta::Ptr *new_segment_meta,
-                                FtsIndexer::Ptr *output_fts_indexer) = 0;
+  virtual Status drop_fts_index(
+      const std::string &column, SegmentMeta::Ptr *new_segment_meta,
+      FtsIndexer::Ptr *output_fts_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status reload_fts_index(const CollectionSchema &schema,
                                   const SegmentMeta::Ptr &segment_meta,

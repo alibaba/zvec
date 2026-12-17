@@ -578,7 +578,8 @@ arrow::Status AppendSelectedRows(const arrow::ChunkedArray &column,
 template <typename Read>
 arrow::Result<bool> ReadRow(const ParquetFileContext &context, int column,
                             int group, int64_t expected_rows, int64_t row,
-                            bool allow_inline, Read read) {
+                            bool allow_inline, Read read,
+                            arrow::Status *callback_status = nullptr) {
   auto &pool = ParquetBufferPool::get_instance();
   arrow::Status failure;
   const bool ok = pool.read_owned_column(
@@ -594,14 +595,19 @@ arrow::Result<bool> ReadRow(const ParquetFileContext &context, int column,
       },
       allow_inline ? row : -1, &failure);
   if (ok) return true;
-  if (!failure.IsOutOfMemory() ||
-      detail::parquet_footer_refusal_bytes(failure) > 0) {
+  const arrow::Status &oom_status =
+      !failure.ok()
+          ? failure
+          : (callback_status ? *callback_status : arrow::Status::OK());
+  if (!oom_status.IsOutOfMemory() ||
+      detail::parquet_footer_refusal_bytes(oom_status) > 0) {
     if (!failure.ok()) return failure;
     return false;
   }
   ARROW_ASSIGN_OR_RAISE(
       auto selected,
       pool.read_selected(context, column, group, {static_cast<uint64_t>(row)}));
+  if (callback_status) *callback_status = arrow::Status::OK();
   return read(*selected.values, 0);
 }
 
@@ -610,6 +616,7 @@ arrow::Status GatherColumn(const ParquetFileContext &context, int column,
                            detail::SelectedRowsPlan &plan,
                            arrow::ArrayBuilder *builder) {
   auto &pool = ParquetBufferPool::get_instance();
+  const int64_t initial_length = builder->length();
   arrow::Status failure;
   arrow::Status append_status;
   const bool ok = pool.read_owned_column(
@@ -617,21 +624,34 @@ arrow::Status GatherColumn(const ParquetFileContext &context, int column,
       [&](const arrow::ChunkedArray &data) {
         if (data.length() != expected_rows) return false;
         append_status = AppendSelectedRows(data, plan, builder);
-        if (!append_status.ok())
+        if (!append_status.ok() && !append_status.IsOutOfMemory())
           LOG_ERROR("Append forward row failed: %s",
                     append_status.ToString().c_str());
         return append_status.ok();
       },
       -1, &failure);
   if (ok) return arrow::Status::OK();
-  if (!failure.IsOutOfMemory() ||
-      detail::parquet_footer_refusal_bytes(failure) > 0) {
+  const arrow::Status &oom_status = !failure.ok() ? failure : append_status;
+  if (!oom_status.IsOutOfMemory() ||
+      detail::parquet_footer_refusal_bytes(oom_status) > 0) {
     if (!failure.ok()) return failure;
     if (!append_status.ok()) return append_status;
     return arrow::Status::ExecutionError("Failed to gather Parquet column");
   }
+  // The cached full column is now unpinned; stream only rows not yet appended.
+  const size_t appended = static_cast<size_t>(
+      std::max<int64_t>(0, builder->length() - initial_length));
+  if (appended >= plan.rows().size()) {
+    return arrow::Status::OK();
+  }
+  std::vector<uint64_t> remaining;
+  const std::vector<uint64_t> *target_rows = &plan.rows();
+  if (appended > 0) {
+    remaining.assign(plan.rows().begin() + appended, plan.rows().end());
+    target_rows = &remaining;
+  }
   ARROW_ASSIGN_OR_RAISE(
-      auto selected, pool.read_selected(context, column, group, plan.rows()));
+      auto selected, pool.read_selected(context, column, group, *target_rows));
   const arrow::ArraySpan span(*selected.values->data());
   if (selected.request_to_unique.empty()) {
     return builder->AppendArraySlice(span, 0, selected.values->length());
@@ -680,8 +700,9 @@ arrow::Result<std::shared_ptr<arrow::Array>> GatherColumnArray(
       },
       -1, &failure);
   if (ok) return result;
-  if (!failure.IsOutOfMemory() ||
-      detail::parquet_footer_refusal_bytes(failure) > 0) {
+  const arrow::Status &oom_status = !failure.ok() ? failure : append_status;
+  if (!oom_status.IsOutOfMemory() ||
+      detail::parquet_footer_refusal_bytes(oom_status) > 0) {
     if (!failure.ok()) return failure;
     if (!append_status.ok()) return append_status;
     return arrow::Status::ExecutionError("Failed to gather Parquet column");
@@ -1196,7 +1217,8 @@ arrow::Result<ExecBatchPtr> BufferPoolForwardStore::fetch_result(
                   }
                   scalars.emplace_back(std::move(scalar));
                   return true;
-                }));
+                },
+                &copy_status));
     if (!copied) {
       if (!copy_status.ok()) return copy_status;
       return arrow::Status::ExecutionError("Failed to read Parquet row");

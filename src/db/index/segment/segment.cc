@@ -229,7 +229,8 @@ class SegmentImpl : public Segment,
   Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *vector_indexers) override;
+          *vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
   Status reload_vector_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &new_segment_meta,
@@ -249,9 +250,11 @@ class SegmentImpl : public Segment,
       InvertedIndexer::Ptr *new_scalar_indexer,
       UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
-  Status drop_scalar_index(const std::vector<std::string> &columns,
-                           SegmentMeta::Ptr *new_segment_meta,
-                           InvertedIndexer::Ptr *new_scalar_indexer) override;
+  Status drop_scalar_index(
+      const std::vector<std::string> &columns,
+      SegmentMeta::Ptr *new_segment_meta,
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
   Status reload_scalar_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
@@ -262,9 +265,10 @@ class SegmentImpl : public Segment,
       SegmentMeta::Ptr *new_segment_meta, FtsIndexer::Ptr *output_fts_indexer,
       UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
-  Status drop_fts_index(const std::string &column,
-                        SegmentMeta::Ptr *new_segment_meta,
-                        FtsIndexer::Ptr *output_fts_indexer) override;
+  Status drop_fts_index(
+      const std::string &column, SegmentMeta::Ptr *new_segment_meta,
+      FtsIndexer::Ptr *output_fts_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
   Status reload_fts_index(const CollectionSchema &schema,
                           const SegmentMeta::Ptr &segment_meta,
@@ -298,6 +302,13 @@ class SegmentImpl : public Segment,
 
   RecordBatchReaderPtr scan(
       const std::vector<std::string> &columns) const override;
+
+  Status check_add_column_block_id_headroom(
+      const FieldSchema::Ptr &column_schema) const override;
+
+  Status check_alter_column_block_id_headroom(
+      const std::string &column_name,
+      const FieldSchema::Ptr &new_column_schema) const override;
 
   Status add_column(FieldSchema::Ptr column_schema,
                     const std::string &expression,
@@ -1834,15 +1845,34 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
       include_vector && !collection_schema_->vector_fields().empty();
 
   // Pre-resolve FieldSchema pointers once under seg_mtx_ to avoid O(B * C)
-  // schema lookups in the block loop.
-  std::vector<const FieldSchema *> col_fields(columns.size(), nullptr);
+  // schema lookups in the block loop. Exclude GLOBAL_DOC_ID from storage reads
+  // because doc_ids already carries the resolved global doc IDs in memory,
+  // avoiding unnecessary cold Parquet column/footer reads when all other
+  // columns are already cached.
+  std::vector<std::string> store_columns;
+  std::vector<const FieldSchema *> store_col_fields;
+  std::vector<std::shared_ptr<arrow::Field>> store_fields;
+  store_columns.reserve(columns.size());
+  store_col_fields.reserve(columns.size());
+  if (result_schema) {
+    store_fields.reserve(columns.size());
+  }
   for (size_t col = 0; col < columns.size(); ++col) {
     const auto &name = columns[col];
-    if (name != GLOBAL_DOC_ID && name != USER_ID) {
-      col_fields[col] = collection_schema_->get_field(name);
-      if (!col_fields[col]) return fallback();
+    if (name == GLOBAL_DOC_ID) continue;
+    const FieldSchema *field = nullptr;
+    if (name != USER_ID) {
+      field = collection_schema_->get_field(name);
+      if (!field) return fallback();
+    }
+    store_columns.push_back(name);
+    store_col_fields.push_back(field);
+    if (result_schema) {
+      store_fields.push_back(result_schema->field(static_cast<int>(col)));
     }
   }
+  const std::shared_ptr<arrow::Schema> store_schema =
+      result_schema ? arrow::schema(std::move(store_fields)) : nullptr;
 
   // Partition sorted targets by persisted primary data block (identified by
   // GLOBAL_DOC_ID so sibling files added by DDL do not split logical row
@@ -1859,19 +1889,19 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
   const auto &scalar_blocks = get_persist_block_metas(BlockType::SCALAR);
   const auto &scalar_offsets = get_persist_block_offsets(BlockType::SCALAR);
   const bool can_try_direct =
-      result_schema != nullptr && !columns.empty() &&
-      get_fetch_perf_chunk_offsets(columns) == nullptr &&
+      store_schema != nullptr && !store_columns.empty() &&
+      get_fetch_perf_chunk_offsets(store_columns) == nullptr &&
       scalar_blocks.size() == scalar_offsets.size() &&
       scalar_blocks.size() == persist_stores_.size();
 
   auto block_has_all_columns = [&](const BlockMeta &block) {
-    if (block.columns_.size() < columns.size()) return false;
+    if (block.columns_.size() < store_columns.size()) return false;
     std::unordered_set<std::string_view> block_cols;
     block_cols.reserve(block.columns_.size() * 2);
     for (const auto &col : block.columns_) {
       block_cols.emplace(col);
     }
-    for (const auto &col : columns) {
+    for (const auto &col : store_columns) {
       if (block_cols.find(col) == block_cols.end()) return false;
     }
     return true;
@@ -1935,15 +1965,15 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
 
   auto table_matches_schema = [&](const TablePtr &table, size_t expected_rows) {
     if (!table || table->num_rows() != static_cast<int64_t>(expected_rows) ||
-        table->num_columns() != static_cast<int>(columns.size()) ||
+        table->num_columns() != static_cast<int>(store_columns.size()) ||
         !table->Validate().ok()) {
       return false;
     }
-    if (result_schema) {
-      for (size_t col = 0; col < columns.size(); ++col) {
-        if (table->field(col)->name() != columns[col] ||
+    if (store_schema) {
+      for (size_t col = 0; col < store_columns.size(); ++col) {
+        if (table->field(col)->name() != store_columns[col] ||
             !table->column(col)->type()->Equals(
-                result_schema->field(static_cast<int>(col))->type())) {
+                store_schema->field(static_cast<int>(col))->type())) {
           return false;
         }
       }
@@ -1975,9 +2005,30 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
 
     size_t chunk_size = range_end - range_begin;
     size_t start = range_begin;
-    bool use_single_row_fallback = false;
+    size_t single_row_remaining = 0;
+    size_t single_row_backoff = 1;
+    size_t consecutive_batch_successes = 0;
+    size_t batch_probe_interval = 1;
+    bool recover_from_small_chunk = false;
+    bool last_was_upward_probe = false;
     while (start < range_end) {
-      if (use_single_row_fallback) {
+      if (store_columns.empty()) {
+        const size_t count = range_end - start;
+        for (size_t i = 0; i < count; ++i) {
+          auto doc = std::make_shared<Doc>();
+          doc->set_doc_id(doc_ids[targets[start + i].pos]);
+          if (need_vectors &&
+              !populate_doc_vectors_unsafe(targets[start + i].row,
+                                           doc_ids[targets[start + i].pos],
+                                           doc.get())) {
+            doc.reset();
+          }
+          result[targets[start + i].pos] = std::move(doc);
+        }
+        start = range_end;
+        continue;
+      }
+      if (single_row_remaining > 0) {
         if (!result_schema) return fallback();
         auto single_res = fetch_doc_locked(
             targets[start].row, doc_ids[targets[start].pos], columns,
@@ -1987,6 +2038,14 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
         }
         result[targets[start].pos] = std::move(single_res.value());
         ++start;
+        --single_row_remaining;
+        if (single_row_remaining == 0 && start < range_end) {
+          // After a bounded single-row streak, probe batched reads again so a
+          // leading wide row does not trap subsequent narrow rows in 1-by-1
+          // streaming decodes.
+          chunk_size = std::min<size_t>(2, range_end - start);
+          last_was_upward_probe = true;
+        }
         continue;
       }
       const size_t count = std::min(chunk_size, range_end - start);
@@ -1998,7 +2057,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
         for (size_t i = 0; i < count; ++i) {
           chunk_rows[i] = targets[start + i].row - block_row_begin;
         }
-        table_res = direct_store->fetch_result(columns, chunk_rows);
+        table_res = direct_store->fetch_result(store_columns, chunk_rows);
         if (table_res.ok()) {
           if (table_matches_schema(*table_res, count)) {
             table_validated = true;
@@ -2013,7 +2072,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
         for (size_t i = 0; i < count; ++i) {
           chunk_rows[i] = targets[start + i].row;
         }
-        table_res = fetch_unsafe(columns, chunk_rows);
+        table_res = fetch_unsafe(store_columns, chunk_rows);
       }
 
       if (!table_res.ok()) {
@@ -2031,6 +2090,12 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
                                                 table_res.status().message()));
             }
           }
+          consecutive_batch_successes = 0;
+          if (last_was_upward_probe) {
+            batch_probe_interval =
+                std::min<size_t>(64, batch_probe_interval * 2);
+            last_was_upward_probe = false;
+          }
           if (count == 1) {
             if (!result_schema) return fallback();
             // Single-row Arrow table staging did not fit, but column-by-column
@@ -2043,11 +2108,17 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
               return tl::make_unexpected(single_res.error());
             }
             result[targets[start].pos] = std::move(single_res.value());
-            use_single_row_fallback = true;
             ++start;
+            recover_from_small_chunk = true;
+            single_row_remaining =
+                std::min(single_row_backoff, range_end - start);
+            single_row_backoff = std::min<size_t>(64, single_row_backoff * 2);
             continue;
           }
           chunk_size = std::max<size_t>(1, count / 2);
+          if (chunk_size <= 16) {
+            recover_from_small_chunk = true;
+          }
           continue;
         }
         return fallback();
@@ -2057,26 +2128,24 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
         return fallback();
       }
       DocPtrList docs(count);
-      for (auto &doc : docs) doc = std::make_shared<Doc>();
-      for (size_t col = 0; col < columns.size(); ++col) {
-        const auto &name = columns[col];
+      for (size_t i = 0; i < count; ++i) {
+        docs[i] = std::make_shared<Doc>();
+        docs[i]->set_doc_id(doc_ids[targets[start + i].pos]);
+      }
+      for (size_t col = 0; col < store_columns.size(); ++col) {
+        const auto &name = store_columns[col];
         if (table->field(col)->name() != name) return fallback();
         size_t offset = 0;
         for (const auto &chunk : table->column(col)->chunks()) {
-          if (name == GLOBAL_DOC_ID) {
-            auto ids = std::dynamic_pointer_cast<arrow::UInt64Array>(chunk);
-            if (!ids || ids->null_count() != 0) return fallback();
-            for (int64_t row = 0; row < ids->length(); ++row) {
-              docs[offset + row]->set_doc_id(ids->Value(row));
-            }
-          } else if (name == USER_ID) {
+          if (name == USER_ID) {
             auto pks = std::dynamic_pointer_cast<arrow::StringArray>(chunk);
             if (!pks || pks->null_count() != 0) return fallback();
             for (int64_t row = 0; row < pks->length(); ++row) {
               docs[offset + row]->set_pk(std::string(pks->GetView(row)));
             }
           } else {
-            if (!ConvertArrowColumnToDocFields(chunk.get(), *col_fields[col],
+            if (!ConvertArrowColumnToDocFields(chunk.get(),
+                                               *store_col_fields[col],
                                                docs.begin() + offset)
                      .ok()) {
               return fallback();
@@ -2102,6 +2171,20 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
         result[targets[start + i].pos] = std::move(docs[i]);
       }
       start += count;
+      single_row_backoff = 1;
+      last_was_upward_probe = false;
+      if (recover_from_small_chunk && start < range_end &&
+          chunk_size < range_end - start) {
+        ++consecutive_batch_successes;
+        const size_t required_streak =
+            chunk_size <= 2 ? 1 : batch_probe_interval;
+        if (consecutive_batch_successes >= required_streak) {
+          chunk_size = std::min(range_end - start,
+                                std::max<size_t>(2, chunk_size * 2));
+          consecutive_batch_successes = 0;
+          last_was_upward_probe = true;
+        }
+      }
     }
     range_begin = range_end;
   }
@@ -2551,8 +2634,8 @@ Status SegmentImpl::create_vector_index(
 
 Status SegmentImpl::drop_vector_index(
     const std::string &column, SegmentMeta::Ptr *segment_meta,
-    std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-        *vector_indexers) {
+    std::unordered_map<std::string, VectorColumnIndexer::Ptr> *vector_indexers,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   auto field = collection_schema_->get_vector_field(column);
   auto new_segment_meta = std::make_shared<SegmentMeta>(*segment_meta_);
   new_segment_meta->remove_writing_forward_block();
@@ -2575,6 +2658,12 @@ Status SegmentImpl::drop_vector_index(
   std::string index_file_path = FileHelper::MakeVectorIndexPath(
       path_, column, segment_meta_->id(), block_id);
 
+  // Guard declared before new_vector_indexer so the indexer handle closes
+  // before removing index_file_path on any early error return.
+  UnpublishedArtifactGuard artifact_guard;
+  if (!FileHelper::FileExists(index_file_path)) {
+    artifact_guard.add_file(index_file_path);
+  }
   auto new_vector_indexer = std::make_shared<VectorColumnIndexer>(
       index_file_path, *field_with_default_index);
   vector_column_params::ReadOptions options{options_.enable_mmap_, true};
@@ -2599,6 +2688,11 @@ Status SegmentImpl::drop_vector_index(
   new_segment_meta->add_persisted_block(block);
 
   *segment_meta = new_segment_meta;
+  if (unpublished_artifacts) {
+    unpublished_artifacts->adopt(std::move(artifact_guard));
+  } else {
+    artifact_guard.disarm();
+  }
 
   return Status::OK();
 }
@@ -2841,9 +2935,10 @@ Status SegmentImpl::create_scalar_index(
   return Status::OK();
 }
 
-Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
-                                      SegmentMeta::Ptr *segment_meta,
-                                      InvertedIndexer::Ptr *scalar_indexer) {
+Status SegmentImpl::drop_scalar_index(
+    const std::vector<std::string> &columns, SegmentMeta::Ptr *segment_meta,
+    InvertedIndexer::Ptr *scalar_indexer,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   // validate
   for (const auto &column : columns) {
     auto field = collection_schema_->get_field(column);
@@ -2887,8 +2982,16 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
   const BlockID block_id = block_id_res.value();
   std::string new_invert_index_path =
       FileHelper::MakeInvertIndexPath(path_, id(), block_id);
+  UnpublishedArtifactGuard artifact_guard;
+  const bool existed = FileHelper::DirectoryExists(new_invert_index_path);
   auto s = invert_indexers_->create_snapshot(new_invert_index_path);
-  CHECK_RETURN_STATUS(s);
+  if (!s.ok()) {
+    if (!existed && FileHelper::DirectoryExists(new_invert_index_path)) {
+      FileHelper::RemoveDirectory(new_invert_index_path);
+    }
+    return s;
+  }
+  artifact_guard.add_directory(new_invert_index_path);
 
   // Mutate the snapshot copy to remove the dropped columns.
   auto new_scalar_indexer = InvertedIndexer::CreateAndOpen(
@@ -2924,6 +3027,11 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
 
   *segment_meta = new_segment_meta;
   *scalar_indexer = new_scalar_indexer;
+  if (unpublished_artifacts) {
+    unpublished_artifacts->adopt(std::move(artifact_guard));
+  } else {
+    artifact_guard.disarm();
+  }
 
   return Status::OK();
 }
@@ -4779,6 +4887,92 @@ void SegmentImpl::retire_prepared_column(PendingColumn &pending) {
   pending.retired_dirs.clear();
 }
 
+Status SegmentImpl::check_add_column_block_id_headroom(
+    const FieldSchema::Ptr &column_schema) const {
+  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+  if (memory_store_) {
+    return Status::NotSupported(
+        "Add column is not supported for segment with memory store");
+  }
+  const auto &scalar_blocks = get_persist_block_metas(BlockType::SCALAR);
+  if (scalar_blocks.empty()) {
+    return Status::NotSupported(
+        "Add column is not supported for empty scalar segment");
+  }
+  const std::string &filter_column = scalar_blocks[0].columns()[0];
+  size_t needed_ids = 0;
+  for (const auto &block : scalar_blocks) {
+    if (block.contain_column(filter_column)) {
+      ++needed_ids;
+    }
+  }
+  if (column_schema && column_schema->has_invert_index()) {
+    if (!options_.enable_mmap_ || !invert_indexers_) {
+      ++needed_ids;
+    }
+  }
+  if (!has_block_id_headroom(needed_ids)) {
+    LOG_ERROR("Segment %u block ID space exhausted (need %zu, next=%llu)", id(),
+              needed_ids,
+              static_cast<unsigned long long>(
+                  block_id_allocator_.load(std::memory_order_relaxed)));
+    return Status::InternalError("Segment block ID exhausted");
+  }
+  return Status::OK();
+}
+
+Status SegmentImpl::check_alter_column_block_id_headroom(
+    const std::string &column_name,
+    const FieldSchema::Ptr &new_column_schema) const {
+  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+  if (memory_store_) {
+    return Status::NotSupported(
+        "Add column is not supported for segment with memory store");
+  }
+  auto old_field_schema = collection_schema_->get_forward_field(column_name);
+  if (!old_field_schema) {
+    return Status::NotFound("Column not found: " + column_name);
+  }
+  const auto &scalar_blocks = get_persist_block_metas(BlockType::SCALAR);
+  if (scalar_blocks.empty()) {
+    return Status::NotSupported(
+        "Add column is not supported for empty scalar segment");
+  }
+  size_t needed_ids = 0;
+  for (const auto &block : scalar_blocks) {
+    if (block.contain_column(column_name)) {
+      ++needed_ids;
+    }
+  }
+  const bool want_new_index =
+      new_column_schema && new_column_schema->has_invert_index();
+  const bool had_old_index = old_field_schema->has_invert_index();
+  if (options_.enable_mmap_) {
+    if (want_new_index && !invert_indexers_) {
+      ++needed_ids;
+    }
+  } else {
+    if (want_new_index) {
+      ++needed_ids;
+    } else if (had_old_index && invert_indexers_) {
+      for (const auto &field : collection_schema_->invert_fields()) {
+        if (field->name() != column_name) {
+          ++needed_ids;
+          break;
+        }
+      }
+    }
+  }
+  if (!has_block_id_headroom(needed_ids)) {
+    LOG_ERROR("Segment %u block ID space exhausted (need %zu, next=%llu)", id(),
+              needed_ids,
+              static_cast<unsigned long long>(
+                  block_id_allocator_.load(std::memory_order_relaxed)));
+    return Status::InternalError("Segment block ID exhausted");
+  }
+  return Status::OK();
+}
+
 Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
                                const std::string &expression,
                                const AddColumnOptions & /*options*/,
@@ -4877,7 +5071,7 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
                                    !invert_indexers_;
   const size_t total_needed_ids =
       filter_column_blocks.size() + (need_mmap_invert_id ? 1 : 0);
-  BlockID next_prealloc_id = 0;
+  uint64_t next_prealloc_id = 0;
   size_t remaining_forward_ids = filter_column_blocks.size();
   std::optional<BlockID> preallocated_invert_id;
   if (total_needed_ids > 0) {
@@ -4887,8 +5081,8 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     }
     next_prealloc_id = base_id_res.value();
     if (need_mmap_invert_id) {
-      preallocated_invert_id =
-          next_prealloc_id + static_cast<BlockID>(filter_column_blocks.size());
+      preallocated_invert_id = static_cast<BlockID>(
+          next_prealloc_id + filter_column_blocks.size());
     }
   }
 
@@ -4902,7 +5096,7 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
           return arrow::Status::CapacityError("Segment block ID exhausted");
         }
         --remaining_forward_ids;
-        return next_prealloc_id++;
+        return static_cast<BlockID>(next_prealloc_id++);
       },
       !options_.enable_mmap_, &new_blocks);
   if (!options_.enable_mmap_) {
@@ -5102,7 +5296,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
                                    !invert_indexers_;
   const size_t total_needed_ids =
       filter_column_blocks.size() + (need_mmap_invert_id ? 1 : 0);
-  BlockID next_prealloc_id = 0;
+  uint64_t next_prealloc_id = 0;
   size_t remaining_forward_ids = filter_column_blocks.size();
   std::optional<BlockID> preallocated_invert_id;
   if (total_needed_ids > 0) {
@@ -5112,8 +5306,8 @@ Status SegmentImpl::alter_column(const std::string &column_name,
     }
     next_prealloc_id = base_id_res.value();
     if (need_mmap_invert_id) {
-      preallocated_invert_id =
-          next_prealloc_id + static_cast<BlockID>(filter_column_blocks.size());
+      preallocated_invert_id = static_cast<BlockID>(
+          next_prealloc_id + filter_column_blocks.size());
     }
   }
 
@@ -5127,7 +5321,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
           return arrow::Status::CapacityError("Segment block ID exhausted");
         }
         --remaining_forward_ids;
-        return next_prealloc_id++;
+        return static_cast<BlockID>(next_prealloc_id++);
       },
       !options_.enable_mmap_, &new_blocks);
   if (!options_.enable_mmap_) {
@@ -7089,9 +7283,10 @@ Status SegmentImpl::create_fts_index(
   return Status::OK();
 }
 
-Status SegmentImpl::drop_fts_index(const std::string &column,
-                                   SegmentMeta::Ptr *out_segment_meta,
-                                   FtsIndexer::Ptr *out_fts_indexer) {
+Status SegmentImpl::drop_fts_index(
+    const std::string &column, SegmentMeta::Ptr *out_segment_meta,
+    FtsIndexer::Ptr *out_fts_indexer,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   auto field = collection_schema_->get_field(column);
   if (!field) {
     return Status::NotFound("drop_fts_index: field not found: ", column);
@@ -7121,14 +7316,21 @@ Status SegmentImpl::drop_fts_index(const std::string &column,
     const BlockID block_id = block_id_res.value();
     auto new_fts_path = FileHelper::MakeFtsIndexPath(seg_path_, block_id);
 
+    UnpublishedArtifactGuard artifact_guard;
+    const bool existed = FileHelper::DirectoryExists(new_fts_path);
     // Snapshot and reopen without this field.
     auto s = fts_indexer_->create_snapshot(new_fts_path);
-    CHECK_RETURN_STATUS(s);
+    if (!s.ok()) {
+      if (!existed && FileHelper::DirectoryExists(new_fts_path)) {
+        FileHelper::RemoveDirectory(new_fts_path);
+      }
+      return s;
+    }
+    artifact_guard.add_directory(new_fts_path);
 
     auto new_fts_indexer = FtsIndexer::CreateAndOpen(
         new_fts_path, collection_schema_->fts_fields(), false);
     if (!new_fts_indexer) {
-      FileHelper::RemoveDirectory(new_fts_path);
       return Status::InternalError("drop_fts_index: failed to open snapshot");
     }
 
@@ -7144,6 +7346,11 @@ Status SegmentImpl::drop_fts_index(const std::string &column,
     new_segment_meta->add_persisted_block(block);
 
     *out_fts_indexer = new_fts_indexer;
+    if (unpublished_artifacts) {
+      unpublished_artifacts->adopt(std::move(artifact_guard));
+    } else {
+      artifact_guard.disarm();
+    }
   } else {
     // Last FTS field removed — no new indexer.
     *out_fts_indexer = nullptr;

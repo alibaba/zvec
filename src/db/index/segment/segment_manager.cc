@@ -173,8 +173,13 @@ Status SegmentManager::prepare_add_column(const FieldSchema::Ptr &column_schema,
                                           const std::string &expression,
                                           int concurrency,
                                           PreparedColumnBatch *batch) {
+  auto segments = get_segments();
+  for (const auto &segment : segments) {
+    auto s = segment->check_add_column_block_id_headroom(column_schema);
+    CHECK_RETURN_STATUS(s);
+  }
   return PrepareColumnBatch(
-      get_segments(), concurrency, &batch->changes_,
+      segments, concurrency, &batch->changes_,
       [&](Segment &segment, Segment::PreparedColumnChange *prepared) {
         return segment.add_column(column_schema, expression, {concurrency},
                                   prepared);
@@ -184,8 +189,14 @@ Status SegmentManager::prepare_add_column(const FieldSchema::Ptr &column_schema,
 Status SegmentManager::prepare_alter_column(
     const std::string &column_name, const FieldSchema::Ptr &new_column_schema,
     int concurrency, PreparedColumnBatch *batch) {
+  auto segments = get_segments();
+  for (const auto &segment : segments) {
+    auto s = segment->check_alter_column_block_id_headroom(column_name,
+                                                           new_column_schema);
+    CHECK_RETURN_STATUS(s);
+  }
   return PrepareColumnBatch(
-      get_segments(), concurrency, &batch->changes_,
+      segments, concurrency, &batch->changes_,
       [&](Segment &segment, Segment::PreparedColumnChange *prepared) {
         return segment.alter_column(column_name, new_column_schema,
                                     {concurrency}, prepared);
