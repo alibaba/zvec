@@ -147,9 +147,9 @@ TEST_F(DeleteSnapshotTest, ConcurrentCreatorsPublishExactlyOneSnapshot) {
 }
 
 TEST_F(DeleteSnapshotTest, FailedCreateCleansOnlyPrivateFiles) {
-  for (auto stage :
-       {DurableFile::Stage::kWrite, DurableFile::Stage::kFileSync,
-        DurableFile::Stage::kRename, DurableFile::Stage::kDirectorySync}) {
+  for (auto stage : {DurableFile::Stage::kWrite, DurableFile::Stage::kFileSync,
+                     DurableFile::Stage::kClose, DurableFile::Stage::kRename,
+                     DurableFile::Stage::kDirectorySync}) {
     ConcurrentRoaringBitmap64 bitmap;
     bitmap.add(42);
     auto fail = [stage](DurableFile::Stage current, const std::string &) {
@@ -179,9 +179,9 @@ TEST_F(DeleteSnapshotTest, ReplacesStalePendingFileOnRetry) {
 }
 
 TEST_F(DeleteSnapshotTest, FailedPublicationPreservesSnapshotAndCanRetry) {
-  for (auto stage :
-       {DurableFile::Stage::kWrite, DurableFile::Stage::kFileSync,
-        DurableFile::Stage::kRename, DurableFile::Stage::kDirectorySync}) {
+  for (auto stage : {DurableFile::Stage::kWrite, DurableFile::Stage::kFileSync,
+                     DurableFile::Stage::kClose, DurableFile::Stage::kRename,
+                     DurableFile::Stage::kDirectorySync}) {
     ConcurrentRoaringBitmap64 bitmap;
     bitmap.add(1);
     ASSERT_TRUE(bitmap.serialize(path, true).ok());

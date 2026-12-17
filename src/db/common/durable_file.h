@@ -17,6 +17,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <zvec/ailego/io/file.h>
 #include <zvec/db/status.h>
 
 namespace zvec {
@@ -27,7 +28,7 @@ namespace zvec {
 // No callback may start another publication to the same destination.
 class DurableFile {
  public:
-  enum class Stage { kWrite, kFileSync, kRename, kDirectorySync };
+  enum class Stage { kWrite, kFileSync, kClose, kRename, kDirectorySync };
   using Hook = std::function<Status(Stage, const std::string &)>;
   struct Outcome {
     Status status;
@@ -45,21 +46,22 @@ class DurableFile {
   static Outcome CreateNew(const std::string &destination,
                            std::string_view contents, const Hook &hook = {});
 
-  // Publishes an already completed, closed file in the SAME directory.
-  // The caller owns unique naming and cleanup; this never deletes a source.
-  static Outcome PublishPrepared(const std::string &prepared,
+  // Consume the original writer, sync and close it, then publish in the SAME
+  // directory. The caller owns unique naming and cleanup of any leftover.
+  static Outcome PublishPrepared(ailego::File writer,
+                                 const std::string &prepared,
                                  const std::string &destination,
                                  const Hook &hook = {});
 
-  // Publish a fresh immutable file from a private workspace on the same
-  // filesystem. Recovery may discard any leftovers in that workspace.
-  static Outcome PublishNew(const std::string &prepared,
+  // Consume the original writer and publish a fresh immutable file from a
+  // private workspace on the same filesystem. The caller owns any leftovers.
+  static Outcome PublishNew(ailego::File writer, const std::string &prepared,
                             const std::string &destination,
                             const Hook &hook = {});
 
-  static Status Sync(const std::string &path);
+  static Status Sync(ailego::File &file, const std::string &path);
 
-  // Used to finish a full-storage checkpoint before its manifest commit.
+  // Sync the directory entry before a manifest can reference the file.
   // Platforms without a verified directory-sync primitive fail closed here.
   static Status SyncDirectory(const std::string &path);
 
@@ -69,7 +71,7 @@ class DurableFile {
   static Status InstallNew(const std::string &prepared,
                            const std::string &destination);
 
-  static Outcome Publish(const std::string &prepared,
+  static Outcome Publish(ailego::File &writer, const std::string &prepared,
                          const std::string &destination, const Hook &hook,
                          bool replace);
 };

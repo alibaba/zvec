@@ -15,6 +15,7 @@
 #include "durable_file.h"
 #include <filesystem>
 #include <system_error>
+#include <utility>
 #include <zvec/ailego/io/file.h>
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -47,8 +48,8 @@ Status Before(const DurableFile::Hook &hook, DurableFile::Stage stage,
   return hook ? hook(stage, path) : Status::OK();
 }
 
-Status WriteContents(const std::string &path, std::string_view contents) {
-  ailego::File file;
+Status WriteContents(ailego::File &file, const std::string &path,
+                     std::string_view contents) {
   if (!file.create_exclusive(path.c_str())) {
     return IoError("Create", path);
   }
@@ -62,11 +63,11 @@ Status WriteContents(const std::string &path, std::string_view contents) {
 }
 
 #if !defined(_WIN32) && !defined(_WIN64)
-Status SyncPath(const std::string &path, int flags) {
+Status SyncDirectoryPath(const std::string &path) {
   const auto native = ailego::FileHelper::PathFromUtf8(path);
   int fd;
   do {
-    fd = ::open(native.c_str(), O_RDONLY | O_CLOEXEC | flags);
+    fd = ::open(native.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
   } while (fd < 0 && errno == EINTR);
   if (fd < 0) {
     return IoError("Open for sync", path);
@@ -97,11 +98,12 @@ DurableFile::Outcome DurableFile::Replace(const std::string &destination,
                                   ailego::FileHelper::GetLastErrorString()),
             false};
   }
-  status = WriteContents(pending, contents);
+  ailego::File writer;
+  status = WriteContents(writer, pending, contents);
   if (!status.ok()) {
     return {status, false};
   }
-  auto outcome = PublishPrepared(pending, destination, hook);
+  auto outcome = PublishPrepared(std::move(writer), pending, destination, hook);
   if (!outcome.status.ok() && !outcome.renamed) {
     ailego::File::Delete(pending);
   }
@@ -121,23 +123,25 @@ DurableFile::Outcome DurableFile::CreateNew(const std::string &destination,
                                   ailego::FileHelper::GetLastErrorString()),
             false};
   }
-  status = WriteContents(staged.path(), contents);
+  ailego::File writer;
+  status = WriteContents(writer, staged.path(), contents);
   if (!status.ok()) {
     return {status, false};
   }
-  return PublishNew(staged.path(), destination, hook);
+  return PublishNew(std::move(writer), staged.path(), destination, hook);
 }
 
 DurableFile::Outcome DurableFile::PublishPrepared(
-    const std::string &prepared, const std::string &destination,
-    const Hook &hook) {
-  return Publish(prepared, destination, hook, true);
+    ailego::File writer, const std::string &prepared,
+    const std::string &destination, const Hook &hook) {
+  return Publish(writer, prepared, destination, hook, true);
 }
 
-DurableFile::Outcome DurableFile::PublishNew(const std::string &prepared,
+DurableFile::Outcome DurableFile::PublishNew(ailego::File writer,
+                                             const std::string &prepared,
                                              const std::string &destination,
                                              const Hook &hook) {
-  return Publish(prepared, destination, hook, false);
+  return Publish(writer, prepared, destination, hook, false);
 }
 
 Status DurableFile::InstallNew(const std::string &prepared,
@@ -164,18 +168,28 @@ Status DurableFile::InstallNew(const std::string &prepared,
   return IoError("Publish new file", destination, error);
 }
 
-DurableFile::Outcome DurableFile::Publish(const std::string &prepared,
+DurableFile::Outcome DurableFile::Publish(ailego::File &writer,
+                                          const std::string &prepared,
                                           const std::string &destination,
                                           const Hook &hook, bool replace) {
   const auto source = ailego::FileHelper::PathFromUtf8(prepared);
   const auto target = ailego::FileHelper::PathFromUtf8(destination);
-  if (source == target ||
+  if (source == target || !writer.is_valid() ||
+      !(writer.identity() == ailego::File::IdentifyPath(prepared)) ||
       (replace && source.parent_path() != target.parent_path())) {
     return {Status::InvalidArgument("Invalid publication paths"), false};
   }
+  // Reopening by path can miss writeback errors recorded on the writer.
+  // POSIX durability here is limited to the filesystem's fsync guarantees.
   auto status = Before(hook, Stage::kFileSync, destination);
   if (status.ok()) {
-    status = Sync(prepared);
+    status = Sync(writer, prepared);
+  }
+  if (status.ok()) {
+    status = Before(hook, Stage::kClose, destination);
+  }
+  if (!writer.close_checked() && status.ok()) {
+    status = IoError("Close", prepared);
   }
   if (!status.ok()) {
     return {status, false};
@@ -248,20 +262,21 @@ Status DurableFile::SyncDirectory(const std::string &path) {
   ::CloseHandle(directory);
   return status;
 #else
-  return SyncPath(path, O_DIRECTORY);
+  return SyncDirectoryPath(path);
 #endif
 }
 
-Status DurableFile::Sync(const std::string &path) {
-#if defined(_WIN32) || defined(_WIN64)
-  ailego::File file;
-  if (!file.open(path, false) || !file.flush()) {
+Status DurableFile::Sync(ailego::File &file, const std::string &path) {
+  if (!file.is_valid()) {
+    return Status::InvalidArgument("Cannot sync a closed file: ", path);
+  }
+  while (!file.flush()) {
+#if !defined(_WIN32) && !defined(_WIN64)
+    if (errno == EINTR) continue;
+#endif
     return IoError("File sync", path);
   }
   return Status::OK();
-#else
-  return SyncPath(path, 0);
-#endif
 }
 
 }  // namespace zvec
