@@ -840,9 +840,6 @@ void CheckTrainedIVF(core::IVFBuilder &builder, const std::string &path,
   EXPECT_FLOAT_EQ(0.0f, matches[0].score());
 }
 
-// Exercise the real BufferPool holder through the builder's level-one
-// parameters. A full set of concurrent read + transpose batches alone
-// would need 12 or 14 MiB on top of both files and their metadata.
 TEST(IVFTraining, CentroidHandoffKeepsOnlyPublishedIndexCharged) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
@@ -895,6 +892,9 @@ TEST(IVFTraining, CentroidHandoffKeepsOnlyPublishedIndexCharged) {
   EXPECT_EQ(baseline, pool.external_used());
 }
 
+// Exercise the real BufferPool holder through the builder's level-one
+// parameters. A full set of concurrent read + transpose batches alone
+// would need 12 or 14 MiB on top of both files and their metadata.
 TEST(IVFTraining, WideBufferedInputWithExplicitAndDefaultOptKmeans) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();
@@ -942,7 +942,7 @@ TEST(IVFTraining, WideBufferedInputWithExplicitAndDefaultOptKmeans) {
       params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
       core::IVFBuilder builder;
       ASSERT_EQ(0, builder.init(meta, params));
-      if (paged) {
+      {
         ailego::MemoryReservation filler;
         // Input pages are evictable. Reserving only available() might still
         // leave enough reclaimable space for the whole training run.
@@ -957,6 +957,56 @@ TEST(IVFTraining, WideBufferedInputWithExplicitAndDefaultOptKmeans) {
       ASSERT_EQ(0, builder.build(nullptr, input));
       CheckTrainedIVF(builder, path, key, row.data(), query_meta, count - 1);
     }
+  }
+}
+
+TEST(IVFTraining, AutomaticSampleBudgetCoversOrdinalAndTwoLevelTraining) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  const std::string path = "ivf_budgeted_sample.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  constexpr uint32_t dim = 256, count = 256;
+  core::IndexQueryMeta qmeta(core::IndexMeta::DT_FP32, dim);
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto input = std::make_shared<BufferedInput>(qmeta, path + ".input");
+  std::vector<float> row(dim);
+  for (uint32_t i = 0; i < count; ++i) {
+    row[0] = static_cast<float>(i);
+    ASSERT_EQ(0, input->add(i, row.data()));
+  }
+  ASSERT_EQ(0, input->prepare());
+  const std::string key =
+      core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
+  for (bool nested : {false, true}) {
+    SCOPED_TRACE(nested);
+    ailego::Params params, level;
+    params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, nested ? "2*2" : "3");
+    params.set(core::PARAM_IVF_BUILDER_TRAIN_SAMPLE_RATIO, 0.5f);
+    level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
+    params.set(key, level);
+    core::IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(meta, params));
+    {
+      // 128 sampled rows need 128 KiB for either the first Lloyd matrix or
+      // the rows mounted for two-level clustering.
+      ailego::MemoryReservation filler;
+      const auto room =
+          pool.capacity() - pool.external_used() - pool.metadata_used();
+      ASSERT_GT(room, 64UL << 10);
+      filler.add(room - (64UL << 10));
+      EXPECT_EQ(core::IndexError_NoMemory, builder.train(nullptr, input));
+      EXPECT_EQ(nullptr, builder.centroid_index());
+      ASSERT_EQ(0, input->status());
+    }
+    ASSERT_EQ(0, builder.train(nullptr, input));
+    ASSERT_EQ(0, builder.build(nullptr, input));
+    test_util::RemoveTestFiles(path);
+    CheckTrainedIVF(builder, path, key, row.data(), qmeta, count - 1);
   }
 }
 
@@ -1307,11 +1357,79 @@ TEST(IVFTraining, InvertedHeaderStripsWorkspaceAndPreservesBuilderMeta) {
   EXPECT_EQ(0, rebuild.train(threads, input));
 }
 
+// Budgeted Lloyd admits complete batches on the calling thread before
+// dispatch. Leave room for the input ordinals and converter, but not a
+// resident training matrix. Retrying with the worker probe armed also checks
+// that the BP path never reverts to the legacy worker-local heap batch.
+void RejectCoarseTraining(const Index::Pointer &index, size_t room) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto headroom =
+      pool.capacity() - pool.external_used() - pool.metadata_used();
+  ASSERT_GT(headroom, room);
+  ailego::MemoryReservation filler;
+  filler.add(headroom - room);
+  ASSERT_EQ(core::IndexError_NoMemory, index->train());
+  EXPECT_FALSE(index->is_trained());
+}
+
+TEST(IVFTraining, CosineUsesAutomaticBudgetBeforePostingTraining) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  const std::string path = "ivf_cosine_coarse.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  constexpr uint32_t dim = 129;
+  auto options = IVFIndexParamBuilder()
+                     .with_dimension(dim)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_metric_type(MetricType::kCosine)
+                     .with_n_list(3)
+                     .with_n_iters(2);
+  for (bool pq : {false, true}) {
+    SCOPED_TRACE(pq);
+    test_util::RemoveTestFiles(path);
+    if (pq) options.with_quantizer_param(PqQuantizerParam(3, 4));
+    const auto param = options.build();
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, index);
+    constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+    ASSERT_EQ(0, index->open(path, {bp, true}));
+    std::mt19937 rng(273);
+    std::normal_distribution<float> value;
+    std::vector<float> row(dim);
+    for (uint32_t i = 0; i < kPqCount; ++i) {
+      for (float &v : row) v = value(rng);
+      ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
+    }
+    ASSERT_NO_FATAL_FAILURE(RejectCoarseTraining(index, 64UL << 10));
+    ASSERT_EQ(0, index->train());
+    auto query = IVFQueryParamBuilder().with_nprobe(3).with_topk(3).build();
+    SearchResult before, after;
+    ASSERT_EQ(
+        0, index->search(VectorData{DenseVector{row.data()}}, query, &before));
+    ASSERT_EQ(3U, before.doc_list_.size());
+    ASSERT_EQ(0, index->close());
+    auto reopened = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_EQ(0, reopened->open(path, {bp, false, true}));
+    ASSERT_EQ(0, reopened->search(VectorData{DenseVector{row.data()}}, query,
+                                  &after));
+    ASSERT_EQ(before.doc_list_.size(), after.doc_list_.size());
+    for (size_t i = 0; i < before.doc_list_.size(); ++i) {
+      EXPECT_EQ(before.doc_list_[i].key(), after.doc_list_[i].key());
+      EXPECT_FLOAT_EQ(before.doc_list_[i].score(), after.doc_list_[i].score());
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+}
+
 // Mode -1 is unquantized IVF. The bools select the PQ stage and BufferPool.
 class IVFLloydStatusTest
     : public testing::TestWithParam<std::tuple<int, bool, bool>> {};
 
-TEST_P(IVFLloydStatusTest, WorkerAllocationFailureCanRetry) {
+TEST_P(IVFLloydStatusTest, AllocationFailureCanRetry) {
   const auto [mode, pq_stage, pooled] = GetParam();
   constexpr uint32_t width = 43, dim = 3 * width;
   const auto storage = pooled ? StorageOptions::StorageType::kBufferPool
@@ -1352,11 +1470,17 @@ TEST_P(IVFLloydStatusTest, WorkerAllocationFailureCanRetry) {
   // one third of a row in a separate pool owned by a chunk worker.
   auto fault = AllocationProbe::LloydBatch(
       (pq_stage ? width : dim) * sizeof(float), pq_stage);
-  EXPECT_EQ(core::IndexError_NoMemory,
-            fault.run([&] { return index->train(); }));
-  ASSERT_GT(fault.hits.load(), 0);
-  if (pq_stage) ASSERT_GT(fault.outer_hits.load(), 0);
-  ASSERT_EQ(0, index->train());
+  if (pooled && !pq_stage) {
+    ASSERT_NO_FATAL_FAILURE(RejectCoarseTraining(index, 64UL << 10));
+    ASSERT_EQ(0, fault.run([&] { return index->train(); }));
+    EXPECT_EQ(0, fault.hits.load());
+  } else {
+    EXPECT_EQ(core::IndexError_NoMemory,
+              fault.run([&] { return index->train(); }));
+    ASSERT_GT(fault.hits.load(), 0);
+    if (pq_stage) ASSERT_GT(fault.outer_hits.load(), 0);
+    ASSERT_EQ(0, index->train());
+  }
   ASSERT_EQ(kPqCount, index->get_doc_count());
   auto query =
       IVFQueryParamBuilder().with_nprobe(3).with_topk(kPqCount).build();
@@ -1428,14 +1552,13 @@ TEST(IVFTraining, MipsRetryAfterOverwriteMatchesFreshBuild) {
     ASSERT_GT(conv_fault.hits.load(), 0);
   }
 
-  auto fault = AllocationProbe::LloydBatch(kMipsDim * sizeof(float), false);
-  EXPECT_EQ(core::IndexError_NoMemory,
-            fault.run([&] { return retried->train(); }));
-  ASSERT_GT(fault.hits.load(), 0);
+  ASSERT_NO_FATAL_FAILURE(RejectCoarseTraining(retried, 256UL << 10));
 
   // Overwrite the 1e10 outlier with a unit vector, then retry training.
   ASSERT_EQ(0, retried->add(VectorData{DenseVector{pos.data()}}, 0));
-  ASSERT_EQ(0, retried->train());
+  auto fault = AllocationProbe::LloydBatch(kMipsDim * sizeof(float), false);
+  ASSERT_EQ(0, fault.run([&] { return retried->train(); }));
+  EXPECT_EQ(0, fault.hits.load());
   ASSERT_EQ(kCount, retried->get_doc_count());
 
   auto fresh = IndexFactory::CreateAndInitIndex(*param);

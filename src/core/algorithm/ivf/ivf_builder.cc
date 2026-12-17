@@ -21,6 +21,7 @@
 #include "algorithm/cluster/workspace_cluster.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
+#include "utility/budgeted_input_policy.h"
 #include "ivf_dumper.h"
 
 namespace zvec {
@@ -315,6 +316,10 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
     return IndexError_Mismatch;
   }
 
+  // Capture the input policy before conversion can replace the holder. Keep
+  // it local to this attempt so retries can use a different input backend.
+  const bool budgeted = ShouldBudgetWorkspace(holder.get()) &&
+                        ailego::MemoryLimitPool::get_instance().capacity() != 0;
   IndexConverter::Pointer candidate_converter;
   IndexMeta candidate_meta = converted_meta_;
   if (converter_) {
@@ -337,7 +342,7 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
   }
 
   ailego::Params train_params;
-  int ret = prepare_trainer_params(train_params);
+  int ret = prepare_trainer_params(train_params, budgeted);
   ivf_check_with_msg(ret, "Failed to prepare trainer params, ret=%d", ret);
 
   IndexTrainer::Pointer trainer =
@@ -834,7 +839,7 @@ int IVFBuilder::parse_general_params(const ailego::Params &params) {
   return 0;
 }
 
-int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
+int IVFBuilder::prepare_trainer_params(ailego::Params &params, bool budgeted) {
   params.set(STRATIFIED_TRAINER_SAMPLE_COUNT, sample_count_);
   params.set(STRATIFIED_TRAINER_SAMPLE_RATIO, sample_ratio_);
   params.set(STRATIFIED_TRAINER_THREAD_COUNT, thread_count_);
@@ -853,7 +858,10 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
   for (size_t i = 1; i <= cluster_params_.size(); ++i) {
     std::string level_params_key =
         STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i);
-    params.set(level_params_key, cluster_params_[i - 1]);
+    auto level = cluster_params_[i - 1];
+    if (budgeted && !level.has(CLUSTER_BUDGET_WORKSPACE))
+      level.set(CLUSTER_BUDGET_WORKSPACE, true);
+    params.set(level_params_key, std::move(level));
   }
   params.set(STRATIFIED_TRAINER_CLASS_NAME, cluster_class_);
 
