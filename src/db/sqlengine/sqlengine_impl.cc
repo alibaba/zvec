@@ -135,6 +135,9 @@ Result<DocPtrList> SQLEngineImpl::execute(
   }
   auto reader = search_by_query_info(collection, segments, &query_infos);
   if (!reader) {
+    if (reader.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+      return tl::make_unexpected(reader.error());
+    }
     return tl::make_unexpected(Status::InternalError(
         "Execute plan failed (query): ", reader.error().c_str()));
   }
@@ -206,6 +209,9 @@ Result<GroupResults> SQLEngineImpl::execute_group_by(
   }
   auto reader = search_by_query_info(collection, segments, &query_infos);
   if (!reader) {
+    if (reader.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+      return tl::make_unexpected(reader.error());
+    }
     return tl::make_unexpected(Status::InternalError(
         "Execute plan failed (group_by): ", reader.error().c_str()));
   }
@@ -601,6 +607,10 @@ Result<DocPtrList> SQLEngineImpl::fill_result(
   while (true) {
     auto read_res = reader->ReadNext(&record_batch);
     if (!read_res.ok()) {
+      if (read_res.IsOutOfMemory()) {
+        return tl::make_unexpected(
+            Status(StatusCode::RESOURCE_EXHAUSTED, read_res.message()));
+      }
       return tl::make_unexpected(
           Status::InternalError("Read next record batch failed (fill_result): ",
                                 read_res.ToString()));
@@ -634,6 +644,10 @@ Result<GroupResults> SQLEngineImpl::fill_group_by_result(
   while (true) {
     auto read_res = reader->ReadNext(&record_batch);
     if (!read_res.ok()) {
+      if (read_res.IsOutOfMemory()) {
+        return tl::make_unexpected(
+            Status(StatusCode::RESOURCE_EXHAUSTED, read_res.message()));
+      }
       return tl::make_unexpected(Status::InternalError(
           "Read next record batch failed (group_by): ", read_res.ToString()));
     }

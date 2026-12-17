@@ -120,7 +120,7 @@ TEST_P(SegmentTest, FetchSingleRowWithLocalRowIDInRequestedPosition) {
   ASSERT_TRUE(segment != nullptr);
 
   for (const auto &projection : LocalRowIdProjections()) {
-    ExecBatchPtr batch = segment->fetch(projection.columns, 4);
+    ExecBatchPtr batch = segment->fetch(projection.columns, 4).ValueOrDie();
     ExpectSingleRowLocalRowID(batch, projection.row_id_column_index, 4);
   }
 }
@@ -137,7 +137,8 @@ TEST_P(SegmentTest, ScanAndFetchPreserveLocalRowIDColumnPosition) {
     auto reader = segment->scan(projection.columns);
     ExpectScanLocalRowIDColumn(reader, projection.row_id_column_index, 10);
 
-    auto table = segment->fetch(projection.columns, segment_doc_ids);
+    auto table =
+        segment->fetch(projection.columns, segment_doc_ids).ValueOrDie();
     ExpectFetchedLocalRowIDs(table, projection.row_id_column_index,
                              segment_doc_ids);
   }
@@ -150,7 +151,7 @@ TEST_P(SegmentTest, SharedBlockLocalRowIDsSurviveFlushAndNonzeroOffsets) {
   ASSERT_NE(segment, nullptr);
   auto check = [&](const std::vector<int> &rows) {
     for (const auto &projection : LocalRowIdProjections()) {
-      auto table = segment->fetch(projection.columns, rows);
+      auto table = segment->fetch(projection.columns, rows).ValueOrDie();
       ExpectFetchedLocalRowIDs(table, projection.row_id_column_index, rows);
       ASSERT_NE(table, nullptr);
       ASSERT_TRUE(table->ValidateFull().ok());
@@ -177,7 +178,8 @@ TEST_P(SegmentTest, SharedBlockLocalRowIDsSurviveFlushAndNonzeroOffsets) {
   ASSERT_TRUE(segment->dump().ok());
   check({12, 8, 15, 12});
   check({15, 0, 8, 3});
-  auto only_ids = segment->fetch({LOCAL_ROW_ID}, std::vector<int>{12, 8, 12});
+  auto only_ids =
+      segment->fetch({LOCAL_ROW_ID}, std::vector<int>{12, 8, 12}).ValueOrDie();
   ASSERT_NE(only_ids, nullptr);
   auto array = std::static_pointer_cast<arrow::UInt64Array>(
       only_ids->column(0)->chunk(0));
