@@ -129,9 +129,9 @@ TEST_P(FtsSegmentPublicationTest,
       FileHelper::MakeWalEpochPath(dir, original.wal_epoch)));
   EXPECT_FALSE(std::filesystem::exists(
       FileHelper::MakeWalEpochPath(dir, original.wal_epoch + 1)));
-  auto missing = ids_->lookup("next");
-  ASSERT_TRUE(missing);
-  EXPECT_EQ(INVALID_DOC_ID, *missing);
+  uint64_t missing;
+  ASSERT_TRUE(ids_->get("next", &missing).ok());
+  EXPECT_EQ(INVALID_DOC_ID, missing);
   auto row = segment_->fetch(102);
   ASSERT_TRUE(row);
   EXPECT_EQ("full", row->pk_ref());
@@ -1907,10 +1907,11 @@ TEST_P(FtsSegmentPublicationTest, WalReplayRepairsInterruptedCheckpointStats) {
   Doc doc;
   doc.set_pk("a");
   doc.set("text", std::string("beta"));
-  // An older UPSERT WAL has no predecessor ID. Its new ID is already
-  // durable, while the authoritative deletion snapshot still retains row 100.
+  // UPSERT records its predecessor as an UPDATE before the ID map advances.
+  // The authoritative deletion snapshot still retains row 100.
   ASSERT_TRUE(ids_->upsert("a", 102).ok());
-  doc.set_operator(Operator::UPSERT);
+  doc.set_doc_id(100);
+  doc.set_operator(Operator::UPDATE);
   auto bytes = doc.serialize();
   ASSERT_EQ(0, wal->append(std::string(bytes.begin(), bytes.end())));
   ASSERT_EQ(0, wal->close());
@@ -2184,9 +2185,9 @@ TEST(FtsWritingRecoveryTest, CorruptCompleteEpochLeavesCommittedStateIntact) {
       FileHelper::MakeFilePath(path, FileID::ID_FILE, v.id_map_path_suffix()),
       false, true);
   ASSERT_TRUE(id_map);
-  auto absent = id_map->lookup(doc.pk_ref());
-  ASSERT_TRUE(absent.has_value());
-  EXPECT_EQ(INVALID_DOC_ID, *absent);
+  uint64_t absent;
+  ASSERT_TRUE(id_map->get(doc.pk_ref(), &absent).ok());
+  EXPECT_EQ(INVALID_DOC_ID, absent);
 }
 
 #if GTEST_HAS_DEATH_TEST && !defined(_WIN32)

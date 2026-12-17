@@ -17,12 +17,18 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <numeric>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -34,6 +40,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/parallel/thread_queue.h>
+#include <zvec/ailego/utility/string_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/db/config.h>
 #include <zvec/db/doc.h>
@@ -287,6 +294,7 @@ class SegmentImpl : public Segment,
   void remove_writing_forward_block() override;
 
   Status flush() override;
+  Status sync_wal() override;
 
   Status destroy() override;
 
@@ -391,8 +399,9 @@ class SegmentImpl : public Segment,
   Status insert_vector_indexer(Doc &doc);
   Status internal_insert(Doc &doc, uint64_t previous_id = INVALID_DOC_ID);
   Status internal_update(Doc &doc);
-  Status retire_legacy_upsert_rows(const std::unordered_set<std::string> &keys,
-                                   uint64_t first_replayed_id);
+  Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id,
+                                     size_t sequence, size_t row) const;
+  Status remove_retired_wal();
   Status internal_delete(const Doc &doc);
   Status prepare_append(Doc &doc, bool replay,
                         PublicationLock *segment = nullptr,
@@ -416,6 +425,10 @@ class SegmentImpl : public Segment,
   BlockID allocate_block_id();
 
   bool validate(const std::vector<std::string> &columns) const;
+
+  Doc::Ptr fetch_direct_doc_unsafe(const std::vector<std::string> &columns,
+                                   const std::shared_ptr<arrow::Schema> &schema,
+                                   int row) const;
 
   std::vector<std::string> fetch_columns(
       const std::optional<std::vector<std::string>> &output_fields) const;
@@ -561,6 +574,8 @@ class SegmentImpl : public Segment,
 
   // WAL
   WalFilePtr wal_file_{nullptr};
+  // Once the checkpoint is published, only removal may be retried.
+  WalFilePtr retired_wal_{nullptr};
   uint64_t wal_sequence_{0};
   // Destruction is also used to release partially opened segments. Only a
   // fully initialized writer may checkpoint on close.
@@ -1167,8 +1182,13 @@ Status SegmentImpl::internal_update(Doc &doc) {
 }
 
 Status SegmentImpl::internal_delete(const Doc &doc) {
+  // Keep the row visible and retryable if removing its primary key fails.
+  if (!doc.pk_ref().empty()) {
+    auto s = id_map_->remove(doc.pk_ref());
+    CHECK_RETURN_STATUS(s);
+  }
   delete_store_->mark_deleted(doc.doc_id());
-  return doc.pk_ref().empty() ? Status::OK() : id_map_->remove(doc.pk_ref());
+  return Status::OK();
 }
 
 Status SegmentImpl::apply_logged(Doc &doc) {
@@ -1199,8 +1219,6 @@ Status SegmentImpl::apply_logged(Doc &doc) {
   }
   if (!status.ok() && version_manager_) {
     version_manager_->mark_requires_recovery();
-    return Status::FailedPrecondition("WAL apply failed; reopen required: ",
-                                      status.message());
   }
   return status;
 }
@@ -1388,6 +1406,34 @@ void SegmentImpl::invalidate_fetch_projection() {
                              std::memory_order_release);
 }
 
+Doc::Ptr SegmentImpl::fetch_direct_doc_unsafe(
+    const std::vector<std::string> &columns,
+    const std::shared_ptr<arrow::Schema> &schema, int row) const {
+  const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
+  const auto &offsets = get_persist_block_offsets(BlockType::SCALAR);
+  if (row < 0 || blocks.empty() || blocks.size() != offsets.size() ||
+      blocks.size() != persist_stores_.size())
+    return nullptr;
+  // calculate_block_offsets() builds cumulative scalar offsets. The size
+  // check above excludes layouts where blocks without the anchor column were
+  // skipped. A single-row Fetch only needs to validate its selected block.
+  const auto end = std::upper_bound(offsets.begin(), offsets.end(), row);
+  if (end == offsets.begin()) return nullptr;
+  const size_t i = end - offsets.begin() - 1;
+  if (static_cast<uint64_t>(row - offsets[i]) >= blocks[i].doc_count_)
+    return nullptr;
+  // Keep this metadata check: a dropped/re-added column can still be present
+  // in an old physical file while being absent from this block logically.
+  for (const auto &column : columns) {
+    if (!blocks[i].contain_column(column)) return nullptr;
+  }
+  auto *store =
+      dynamic_cast<BufferPoolForwardStore *>(persist_stores_[i].get());
+  return store ? store->fetch_doc(columns, schema, row - offsets[i],
+                                  doc_ids_[row])
+               : nullptr;
+}
+
 Doc::Ptr SegmentImpl::fetch(
     uint64_t g_doc_id,
     const std::optional<std::vector<std::string>> &output_fields,
@@ -1428,6 +1474,13 @@ Doc::Ptr SegmentImpl::fetch(
   }
   const auto &forward_columns = projection->columns;
   const auto &result_schema = projection->schema;
+
+  if (!include_vector && !options_.enable_mmap_) {
+    if (auto doc = fetch_direct_doc_unsafe(forward_columns, result_schema,
+                                           segment_doc_id)) {
+      return doc;
+    }
+  }
 
   // fetch forward columns
   auto exec_batch = fetch_exec_unsafe(forward_columns, segment_doc_id);
@@ -2237,7 +2290,7 @@ Status SegmentImpl::drop_vector_index(
         version_manager_->fts_retirement()->track(index_file_path, false, true);
     auto status = (*indexer)->close();
     CHECK_RETURN_STATUS(status);
-    status = DurableFile::Sync(index_file_path);
+    status = DurableFile::SyncPath(index_file_path);
     CHECK_RETURN_STATUS(status);
   } else {
     (*vector_indexers)[column] = std::move(*indexer);
@@ -2407,7 +2460,7 @@ Status SyncDirectoryTree(const std::filesystem::path &directory) {
     if (std::filesystem::is_directory(type)) {
       directories.push_back(it->path());
     } else if (std::filesystem::is_regular_file(type)) {
-      status = DurableFile::Sync(it->path().u8string());
+      status = DurableFile::SyncPath(it->path().u8string());
       CHECK_RETURN_STATUS(status);
     } else {
       return Status::NotSupported("Unexpected index dependency type");
@@ -3040,6 +3093,24 @@ Status SegmentImpl::flush() {
   return flush_unsafe();
 }
 
+Status SegmentImpl::sync_wal() {
+  CHECK_SEGMENT_READONLY_RETURN_STATUS;
+  WalFilePtr wal;
+  uint64_t target;
+  {
+    std::shared_lock lock(seg_mtx_);
+    wal = wal_file_;
+    if (!wal) {
+      return Status::OK();
+    }
+    target = wal->last_sequence();
+  }
+  if (wal->sync(target) != 0) {
+    return Status::InternalError("Failed to sync WAL for segment ", id());
+  }
+  return Status::OK();
+}
+
 Status SegmentImpl::flush_unsafe() {
   return flush_checkpoint(version_manager_ &&
                           version_manager_->uses_commit_record());
@@ -3070,6 +3141,9 @@ Status SegmentImpl::flush_checkpoint(bool durable,
     return Status::OK();
   }
 
+  if (retired_wal_) {
+    return remove_retired_wal();
+  }
   if (wal_file_ == nullptr || !wal_file_->has_record()) {
     if (durable) {
       auto status = flush_checkpoint_indexes();
@@ -3107,6 +3181,7 @@ Status SegmentImpl::flush_checkpoint(bool durable,
     }
     const auto path = FileHelper::MakeWalEpochPath(seg_path_, *next);
     WalOptions options;
+    options.sync_interval_ms = options_.wal_sync_interval_ms_;
     options.epoch = *next;
     options.create_new = true;
     if (WalFile::CreateAndOpen(path, options, &next_wal) != 0) {
@@ -3268,19 +3343,21 @@ Status SegmentImpl::flush_checkpoint(bool durable,
     wal_sequence_ = 0;
     old_owner->retire();
   } else if (wal_file_) {
-    auto ret = wal_file_->remove();
-    if (ret != 0) {
-      LOG_ERROR("WAL cleanup failed: unable to remove file, segment[%d]", id());
-      return Status::InternalError("Failed to remove WAL file: segment[", id(),
-                                   "]");
-    }
-    wal_file_.reset();
-    LOG_INFO("WAL cleanup completed: segment[%d]", id());
+    retired_wal_ = std::move(wal_file_);
+    return remove_retired_wal();
   }
 
   // Version publication retires the previous deletion snapshot. Its final
   // metadata owner controls removal, including before custom authority starts.
 
+  return Status::OK();
+}
+
+Status SegmentImpl::remove_retired_wal() {
+  if (retired_wal_->remove() != 0) {
+    return Status::InternalError("Failed to remove WAL for segment ", id());
+  }
+  retired_wal_.reset();
   return Status::OK();
 }
 
@@ -3483,7 +3560,7 @@ TablePtr SegmentImpl::fetch_shared_block(
     persisted_rows += blocks[i].doc_count_;
   }
 
-  BaseForwardStore::Ptr store;
+  BaseForwardStore *store = nullptr;
   int64_t begin = 0;
   int64_t end = 0;
   const int first = segment_doc_ids.front();
@@ -3492,7 +3569,7 @@ TablePtr SegmentImpl::fetch_shared_block(
     const size_t index = it - offsets.begin() - 1;
     begin = offsets[index];
     end = begin + blocks[index].doc_count_;
-    store = persist_stores_[index];
+    store = persist_stores_[index].get();
   } else if (segment_meta_->has_writing_forward_block() && memory_store_) {
     const auto &block = segment_meta_->writing_forward_block().value();
     for (const auto &column : stored_columns) {
@@ -3500,96 +3577,13 @@ TablePtr SegmentImpl::fetch_shared_block(
     }
     begin = persisted_rows;
     end = begin + block.doc_count_;
-    store = memory_store_;
+    store = memory_store_.get();
   }
   if (!store) return nullptr;
 
-  if (std::any_of(segment_doc_ids.begin(), segment_doc_ids.end(),
-                  [&](int row) { return row < begin || row >= end; })) {
-    struct BlockRows {
-      BaseForwardStore::Ptr store;
-      std::vector<int> rows;
-      TablePtr table;
-    };
-    struct OutputRun {
-      BlockRows *group;
-      int64_t offset;
-      int64_t length;
-    };
-    // Allocate bookkeeping only for blocks touched by this request.
-    std::map<size_t, BlockRows> groups;
-    std::vector<OutputRun> runs;
-    runs.reserve(segment_doc_ids.size());
-    for (int row : segment_doc_ids) {
-      if (row < 0) return nullptr;
-      size_t index;
-      int64_t block_begin;
-      BaseForwardStore::Ptr selected;
-      if (row < persisted_rows) {
-        auto it = std::upper_bound(offsets.begin(), offsets.end(), row);
-        index = it - offsets.begin() - 1;
-        block_begin = offsets[index];
-        selected = persist_stores_[index];
-      } else {
-        if (!segment_meta_->has_writing_forward_block() || !memory_store_) {
-          return nullptr;
-        }
-        const auto &block = segment_meta_->writing_forward_block().value();
-        if (row >= persisted_rows + block.doc_count_) return nullptr;
-        for (const auto &column : stored_columns) {
-          if (!block.contain_column(column)) return nullptr;
-        }
-        index = blocks.size();
-        block_begin = persisted_rows;
-        selected = memory_store_;
-      }
-      auto &group = groups[index];
-      group.store = std::move(selected);
-      const int64_t offset = group.rows.size();
-      group.rows.push_back(static_cast<int>(row - block_begin));
-      if (!runs.empty() && runs.back().group == &group &&
-          runs.back().offset + runs.back().length == offset) {
-        ++runs.back().length;
-      } else {
-        runs.push_back({&group, offset, 1});
-      }
-    }
-    for (auto &entry : groups) {
-      auto &group = entry.second;
-      if (group.rows.empty()) continue;
-      if (!group.store) return nullptr;
-      group.table = group.store->fetch(stored_columns, group.rows);
-      if (!group.table ||
-          group.table->num_rows() != static_cast<int64_t>(group.rows.size()) ||
-          group.table->num_columns() !=
-              static_cast<int>(stored_columns.size())) {
-        return nullptr;
-      }
-      for (size_t i = 0; i < stored_columns.size(); ++i) {
-        const size_t output = i + (has_row_id && i >= row_id_column);
-        if (group.table->field(i)->name() != stored_columns[i] ||
-            !group.table->column(i)->type()->Equals(
-                result_schema->field(output)->type())) {
-          return nullptr;
-        }
-      }
-    }
-    std::vector<std::shared_ptr<arrow::ChunkedArray>> arrays(columns.size());
-    for (size_t i = 0; i < stored_columns.size(); ++i) {
-      arrow::ArrayVector chunks;
-      chunks.reserve(runs.size());
-      for (const auto &run : runs) {
-        // Store gathers own their buffers. Slices keep that ownership and avoid
-        // the Array -> Scalar -> Array round trip in the general fallback.
-        auto slice = run.group->table->column(i)->Slice(run.offset, run.length);
-        chunks.insert(chunks.end(), slice->chunks().begin(),
-                      slice->chunks().end());
-      }
-      const size_t output = i + (has_row_id && i >= row_id_column);
-      arrays[output] = std::make_shared<arrow::ChunkedArray>(
-          std::move(chunks), result_schema->field(output)->type());
-    }
+  auto finish = [&](arrow::ChunkedArrayVector arrays) -> TablePtr {
     if (has_row_id) {
+      // The synthetic ID is segment-local, even for a single persisted block.
       arrow::UInt64Builder builder;
       if (!builder.Reserve(segment_doc_ids.size()).ok()) return nullptr;
       for (int row : segment_doc_ids) builder.UnsafeAppend(row);
@@ -3599,46 +3593,140 @@ TablePtr SegmentImpl::fetch_shared_block(
     }
     return arrow::Table::Make(result_schema, std::move(arrays),
                               segment_doc_ids.size());
+  };
+  auto matches = [&](const TablePtr &table, size_t rows) {
+    if (!table || table->num_rows() != static_cast<int64_t>(rows) ||
+        table->num_columns() != static_cast<int>(stored_columns.size()))
+      return false;
+    for (size_t i = 0; i < stored_columns.size(); ++i) {
+      const size_t output = i + (has_row_id && i >= row_id_column);
+      if (table->field(i)->name() != stored_columns[i] ||
+          !table->column(i)->type()->Equals(
+              result_schema->field(output)->type()))
+        return false;
+    }
+    return true;
+  };
+  auto finish_gather = [&](const TablePtr &table) -> TablePtr {
+    if (!matches(table, segment_doc_ids.size())) return nullptr;
+    for (const auto &array : table->columns()) {
+      if (array->num_chunks() != 1 || array->length() != table->num_rows())
+        return nullptr;
+    }
+    auto arrays = table->columns();
+    if (has_row_id) arrays.insert(arrays.begin() + row_id_column, nullptr);
+    return finish(std::move(arrays));
+  };
+
+  if (std::all_of(segment_doc_ids.begin(), segment_doc_ids.end(),
+                  [&](int row) { return row >= begin && row < end; })) {
+    if (begin == 0)
+      return finish_gather(store->fetch(stored_columns, segment_doc_ids));
+    std::vector<int> rows;
+    rows.reserve(segment_doc_ids.size());
+    for (int row : segment_doc_ids)
+      rows.push_back(static_cast<int>(row - begin));
+    return finish_gather(store->fetch(stored_columns, rows));
   }
 
-  std::vector<int> rows;
-  rows.reserve(segment_doc_ids.size());
+  // seg_mtx_ keeps stores alive throughout routing and synchronous copies.
+  struct BlockRows {
+    BaseForwardStore *store = nullptr;
+    size_t request_index = 0;
+    std::vector<int> rows;
+    TablePtr table;
+  };
+  struct OutputRun {
+    BlockRows *group;
+    int64_t offset;
+    int64_t length;
+  };
+  // Allocate bookkeeping only for blocks touched by this request.
+  std::map<size_t, BlockRows> groups;
+  std::vector<OutputRun> runs;
+  runs.reserve(segment_doc_ids.size());
   for (int row : segment_doc_ids) {
-    if (row < begin || row >= end) return nullptr;
-    rows.push_back(static_cast<int>(row - begin));
+    if (row < 0) return nullptr;
+    size_t index;
+    int64_t block_begin;
+    if (row < persisted_rows) {
+      auto it = std::upper_bound(offsets.begin(), offsets.end(), row);
+      index = it - offsets.begin() - 1;
+      block_begin = offsets[index];
+    } else {
+      if (!segment_meta_->has_writing_forward_block() || !memory_store_) {
+        return nullptr;
+      }
+      const auto &block = segment_meta_->writing_forward_block().value();
+      if (row >= persisted_rows + block.doc_count_) return nullptr;
+      for (const auto &column : stored_columns) {
+        if (!block.contain_column(column)) return nullptr;
+      }
+      index = blocks.size();
+      block_begin = persisted_rows;
+    }
+    auto &group = groups[index];
+    if (group.rows.empty()) {
+      group.store = index == blocks.size() ? memory_store_.get()
+                                           : persist_stores_[index].get();
+      if (!group.store) return nullptr;
+    }
+    const int64_t offset = group.rows.size();
+    group.rows.push_back(static_cast<int>(row - block_begin));
+    if (!runs.empty() && runs.back().group == &group &&
+        runs.back().offset + runs.back().length == offset) {
+      ++runs.back().length;
+    } else {
+      runs.push_back({&group, offset, 1});
+    }
   }
-  auto table = store->fetch(stored_columns, rows);
-  if (!table || table->num_rows() != static_cast<int64_t>(rows.size()) ||
-      table->num_columns() != static_cast<int>(stored_columns.size())) {
-    return nullptr;
+  // Only persisted BP blocks need the cross-store gather. Mixed layouts,
+  // mmap and memory rows share the grouped fallback below.
+  if (!options_.enable_mmap_ && groups.rbegin()->first < blocks.size() &&
+      segment_doc_ids.size() <= std::numeric_limits<int>::max()) {
+    std::vector<BufferPoolForwardStore::FetchBlock> requests;
+    requests.reserve(groups.size());
+    for (auto &[index, group] : groups) {
+      auto *buffered = dynamic_cast<BufferPoolForwardStore *>(group.store);
+      if (!buffered) break;
+      group.request_index = requests.size();
+      requests.push_back({buffered, {}});
+      requests.back().rows.reserve(group.rows.size());
+    }
+    if (requests.size() == groups.size()) {
+      int output = 0;
+      for (const auto &run : runs) {
+        auto &selected = requests[run.group->request_index].rows;
+        for (int64_t row = 0; row < run.length; ++row)
+          selected.emplace_back(output++, run.group->rows[run.offset + row]);
+      }
+      auto table = BufferPoolForwardStore::fetch_blocks(stored_columns,
+                                                        requests, output);
+      if (table) return finish_gather(table);
+    }
   }
-  std::vector<std::shared_ptr<arrow::ChunkedArray>> arrays;
-  if (has_row_id) arrays.resize(columns.size());
+
+  for (auto &entry : groups) {
+    auto &group = entry.second;
+    group.table = group.store->fetch(stored_columns, group.rows);
+    if (!matches(group.table, group.rows.size())) return nullptr;
+  }
+  std::vector<std::shared_ptr<arrow::ChunkedArray>> arrays(columns.size());
   for (size_t i = 0; i < stored_columns.size(); ++i) {
+    arrow::ArrayVector chunks;
+    chunks.reserve(runs.size());
+    for (const auto &run : runs) {
+      // Store gathers own their buffers. Slices keep that ownership and avoid
+      // the Array -> Scalar -> Array round trip in the general fallback.
+      auto slice = run.group->table->column(i)->Slice(run.offset, run.length);
+      chunks.insert(chunks.end(), slice->chunks().begin(),
+                    slice->chunks().end());
+    }
     const size_t output = i + (has_row_id && i >= row_id_column);
-    const auto &array = table->column(i);
-    if (table->field(i)->name() != stored_columns[i] ||
-        array->num_chunks() != 1 || array->length() != table->num_rows() ||
-        !array->type()->Equals(result_schema->field(output)->type())) {
-      return nullptr;
-    }
-    if (has_row_id) arrays[output] = array;
+    arrays[output] = std::make_shared<arrow::ChunkedArray>(
+        std::move(chunks), result_schema->field(output)->type());
   }
-  if (has_row_id) {
-    arrow::UInt64Builder builder;
-    auto status = builder.Reserve(segment_doc_ids.size());
-    // The synthetic ID is segment-local, not relative to the selected block.
-    for (int row : segment_doc_ids) {
-      if (!status.ok()) break;
-      status = builder.Append(static_cast<uint64_t>(row));
-    }
-    std::shared_ptr<arrow::Array> ids;
-    if (status.ok()) status = builder.Finish(&ids);
-    if (!status.ok()) return nullptr;
-    arrays[row_id_column] = std::make_shared<arrow::ChunkedArray>(ids);
-    return arrow::Table::Make(result_schema, std::move(arrays), rows.size());
-  }
-  return arrow::Table::Make(result_schema, table->columns(), rows.size());
+  return finish(std::move(arrays));
 }
 
 TablePtr SegmentImpl::fetch_normal(
@@ -3742,8 +3830,13 @@ TablePtr SegmentImpl::fetch_normal(
       block_table = memory_store_->fetch(fetch_columns, fetch_block_rows);
     }
 
-    if (!block_table || block_table->num_rows() == 0) {
-      continue;
+    // Every request here was routed to a physical block. A failed or
+    // incomplete read must not be materialized as a column of nulls.
+    if (!block_table ||
+        block_table->num_rows() !=
+            static_cast<int64_t>(fetch_block_rows.size()) ||
+        block_table->num_columns() != static_cast<int>(fetch_columns.size())) {
+      return nullptr;
     }
 
     // A complete block already has the requested row order. Reuse its owned
@@ -3820,7 +3913,7 @@ TablePtr SegmentImpl::fetch_normal(
 
       for (size_t j = 0; j < fetch_block_rows.size(); ++j) {
         auto scalar_result = flat_array->GetScalar(j);
-        if (!scalar_result.ok()) continue;
+        if (!scalar_result.ok()) return nullptr;
         int output_row = output_to_result_index[j].first;
         column_results[col_index].emplace_back(
             output_row, std::move(scalar_result.ValueOrDie()));
@@ -4299,14 +4392,16 @@ arrow::Status SegmentImpl::CombinedRecordBatchReader::ReadNext(
 
     if (emit_segment_row_id_ && *batch) {
       auto num_rows = (*batch)->num_rows();
-      arrow::UInt64Builder builder;
-      ARROW_RETURN_NOT_OK(builder.Reserve(num_rows));
-
-      for (int64_t i = 0; i < num_rows; ++i) {
-        builder.UnsafeAppend(next_segment_row_id_to_emit_++);
-      }
-      std::shared_ptr<arrow::Array> segment_row_id_array;
-      ARROW_RETURN_NOT_OK(builder.Finish(&segment_row_id_array));
+      constexpr int64_t kRowIdBytes = sizeof(uint64_t);
+      if (num_rows > std::numeric_limits<int64_t>::max() / kRowIdBytes)
+        return arrow::Status::CapacityError("Row ID array is too large");
+      ARROW_ASSIGN_OR_RAISE(auto values,
+                            arrow::AllocateBuffer(num_rows * kRowIdBytes));
+      auto *ids = reinterpret_cast<uint64_t *>(values->mutable_data());
+      if (num_rows)
+        std::iota(ids, ids + num_rows, next_segment_row_id_to_emit_);
+      auto segment_row_id_array =
+          std::make_shared<arrow::UInt64Array>(num_rows, std::move(values));
 
       auto result =
           (*batch)->AddColumn(segment_row_id_output_col_index_,
@@ -4316,6 +4411,7 @@ arrow::Status SegmentImpl::CombinedRecordBatchReader::ReadNext(
         return result.status();
       }
       *batch = std::move(result.ValueOrDie());
+      next_segment_row_id_to_emit_ += num_rows;
     }
 
     if (*batch) {
@@ -5819,70 +5915,14 @@ Status SegmentImpl::init_memory_components() {
   return Status::OK();
 }
 
-// Historical UPSERT records omitted the predecessor. When IDMap has already
-// advanced or lost the key, every committed row for that key predates its
-// replacement. Read just the two identity columns once for all such keys.
-Status SegmentImpl::retire_legacy_upsert_rows(
-    const std::unordered_set<std::string> &keys, uint64_t first_replayed_id) {
-  auto segments =
-      version_manager_->get_current_version().persisted_segment_metas();
-  segments.push_back(segment_meta_);
-  for (const auto &segment : segments) {
-    for (const auto &block : segment->persisted_blocks()) {
-      if (block.type() != BlockType::SCALAR || !block.contain_column(USER_ID)) {
-        continue;
-      }
-      const auto path = FileHelper::MakeForwardBlockPath(
-          path_, segment->id(), block.id(), !options_.enable_mmap_);
-      BaseForwardStore::Ptr store;
-      if (options_.enable_mmap_) {
-        store = std::make_shared<MmapForwardStore>(path);
-      } else {
-        store = std::make_shared<BufferPoolForwardStore>(path);
-      }
-      auto status = store->open();
-      CHECK_RETURN_STATUS(status);
-      auto reader = store->scan({USER_ID, GLOBAL_DOC_ID});
-      if (!reader) {
-        return Status::InternalError("Cannot scan committed WAL predecessors");
-      }
-      for (;;) {
-        auto next = reader->Next();
-        if (!next.ok()) {
-          return Status::InternalError(next.status().ToString());
-        }
-        if (!*next) {
-          break;
-        }
-        const auto pks = std::dynamic_pointer_cast<arrow::StringArray>(
-            (*next)->GetColumnByName(USER_ID));
-        const auto ids = std::dynamic_pointer_cast<arrow::UInt64Array>(
-            (*next)->GetColumnByName(GLOBAL_DOC_ID));
-        if (!pks || !ids) {
-          return Status::InternalError(
-              "Invalid committed WAL identity columns");
-        }
-        for (int64_t row = 0; row < pks->length(); ++row) {
-          if (ids->Value(row) < first_replayed_id &&
-              keys.count(pks->GetString(row))) {
-            delete_store_->mark_deleted(ids->Value(row));
-          }
-        }
-      }
-    }
-  }
-  return Status::OK();
-}
-
 Status SegmentImpl::recover(const WalReplayHooks &hooks) {
   // recover mem block meta
   const auto mem_block = segment_meta_->writing_forward_block().value();
-  doc_id_allocator_.store(mem_block.min_doc_id());
+  const auto first_replay_id = mem_block.min_doc_id();
+  doc_id_allocator_.store(first_replay_id);
 
   const auto *root = segment_meta_->writing_fts_checkpoint();
   const uint64_t epoch = root ? root->wal_epoch : 0;
-  const auto schema_identity =
-      root ? root->schema_identity : std::array<uint8_t, 32>{};
   std::string wal_file_path =
       epoch
           ? FileHelper::MakeWalEpochPath(seg_path_, epoch)
@@ -5899,158 +5939,89 @@ Status SegmentImpl::recover(const WalReplayHooks &hooks) {
     return Status::OK();
   }
 
-  WalFilePtr recover_wal_file;
-  WalOptions wal_option;
-  wal_option.create_new = false;
-  wal_option.read_only = options_.read_only_;
-  wal_option.epoch = epoch;
-  if (WalFile::CreateAndOpen(wal_file_path, wal_option, &recover_wal_file) !=
-      0) {
-    LOG_ERROR("WAL recovery failed: unable to open WAL file [%s]",
-              wal_file_path.c_str());
-    return Status::InternalError("Failed to open WAL file for recovery: ",
-                                 wal_file_path);
+  WalFilePtr wal;
+  WalOptions options;
+  options.read_only = options_.read_only_;
+  options.epoch = epoch;
+  options.sync_interval_ms = options_.wal_sync_interval_ms_;
+  if (WalFile::CreateAndOpen(wal_file_path, options, &wal) != 0) {
+    return Status::InternalError("Cannot open WAL file '", wal_file_path,
+                                 "' for segment ", id());
   }
-  std::array<uint64_t, static_cast<size_t>(Operator::DELETE) + 1>
-      recovered_doc_count{};
-  uint64_t total_recovered_doc_count{0};
-
-  int ret = recover_wal_file->prepare_for_read();
-  if (ret != 0) {
-    LOG_ERROR(
-        "WAL recovery failed: unable to prepare file for reading, path[%s], "
-        "segment[%d], ret[%d]",
-        wal_file_path.c_str(), id(), ret);
-    return Status::InternalError(
-        "Failed to prepare WAL file for reading: path[", wal_file_path,
-        "], segment[", id(), "], ret[", ret, "]");
+  if (wal->prepare_for_read() != 0) {
+    return Status::InternalError("Cannot read or validate the WAL header in '",
+                                 wal_file_path, "' for segment ", id());
   }
-
-  // WAL replay modifies persistent state, even for deletes, and requires
-  // an exclusive collection lock.
   if (options_.read_only_) {
-    if (recover_wal_file->has_record()) {
+    if (wal->has_record()) {
       return Status::FailedPrecondition(
-          "Collection requires WAL recovery; open with read_only=false and "
-          "close it before opening read-only. WAL path: ",
-          wal_file_path);
+          "Collection requires WAL recovery for '", wal_file_path,
+          "'. Open the collection with read_only=false and close it before "
+          "reopening it in read-only mode.");
     }
     return Status::OK();
   }
 
-  LOG_INFO("WAL recovery started: path[%s], segment[%d]", wal_file_path.c_str(),
-           id());
-
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  size_t record_number = 0;
+  size_t inserts = 0, updates = 0, deletes = 0;
   std::unordered_map<std::string, uint64_t> replayed_rows;
   std::unordered_map<uint64_t, uint64_t> replacement_by_predecessor;
 
-  std::unordered_set<std::string> legacy_upserts;
-  auto decode = [&](std::string_view bytes, uint64_t sequence, uint64_t next_id,
-                    size_t row) -> Result<Doc::Ptr> {
-    std::optional<WalOperation> operation;
-    if (epoch) {
-      auto op = WalOperation::Decode(bytes);
-      if (!op || op->epoch != epoch || op->sequence != sequence ||
-          op->schema_identity != schema_identity ||
-          (op->kind != WalOperation::Kind::kDelete &&
-           (op->new_id != next_id || op->parent_row != row)) ||
-          (op->kind != WalOperation::Kind::kInsert && op->old_id >= next_id)) {
-        return tl::make_unexpected(
-            Status::InternalError("WAL operation identity mismatch"));
-      }
-      operation = *op;
-      bytes = op->payload;
-    }
-    auto doc = Doc::deserialize(reinterpret_cast<const uint8_t *>(bytes.data()),
-                                bytes.size());
-    if (!doc) {
-      return tl::make_unexpected(
-          Status::InternalError("Invalid WAL document at record ", sequence));
-    }
-    if (operation) {
-      const auto kind = operation->kind;
-      const auto expected =
-          kind == WalOperation::Kind::kInsert
-              ? Operator::INSERT
-              : (kind == WalOperation::Kind::kReplace ? Operator::UPDATE
-                                                      : Operator::DELETE);
-      if (doc->get_operator() != expected ||
-          (kind != WalOperation::Kind::kInsert &&
-           doc->doc_id() != operation->old_id)) {
-        return tl::make_unexpected(
-            Status::InternalError("WAL payload disagrees with operation"));
-      }
-    }
-    return doc;
+  auto recovery_error = [&](size_t record, const Status &error) {
+    return Status(error.code(),
+                  ailego::StringHelper::Concat(
+                      "WAL recovery failed for segment ", id(), " at record ",
+                      record, " in '", wal_file_path, "'. ", error.message()));
   };
-  if ((epoch || hooks.before_replay) && recover_wal_file->has_record()) {
-    // Validate every complete frame before recovery removes files or an
-    // earlier operation mutates the shared ID map or a forward block.
-    uint64_t sequence = 0, next_id = doc_id_allocator_.load();
-    size_t row = doc_ids_.size();
+
+  // Pass 1 checks each complete record's checksum, document and operation.
+  // A local counter simulates ID allocation so we can check predecessor IDs
+  // without modifying the segment. An incomplete final record ends the scan.
+  //
+  // Pass 2 rewinds the WAL, resets the counter and applies the same records
+  // in order. Reading twice avoids buffering all documents in memory.
+  // A storage failure during replay can still leave partial changes on disk.
+  //
+  // With two passes we can detect corruption before updating the collection.
+  // The first pass must be read-only because earlier updates could persist even
+  // if a later record is corrupt and opening the collection fails.
+  for (bool replay : {false, true}) {
+    if (replay && wal->prepare_for_read() != 0) {
+      return Status::InternalError("Cannot rewind WAL file '", wal_file_path,
+                                   "' to replay segment ", id());
+    }
+    if (replay && hooks.before_replay) {
+      hooks.before_replay();
+    }
+    uint64_t next_doc_id = first_replay_id;
+    size_t row_number = doc_ids_.size();
+    record_number = 0;
     while (true) {
-      auto record = recover_wal_file->next_checked();
-      if (!record) {
-        return record.error();
+      auto result =
+          read_wal_document(*wal, &next_doc_id, record_number, row_number);
+      if (!result) return recovery_error(record_number + 1, result.error());
+      const auto &doc = *result;
+      if (!doc) break;
+      ++record_number;
+      if (doc->get_operator() != Operator::DELETE) {
+        ++row_number;
       }
-      if (record->state != WalReadResult::State::kRecord) {
-        break;
+      if (!replay) {
+        if (fts_indexer_) {
+          auto s = fts_indexer_->prepare_write(*doc);
+          if (!s.ok()) return recovery_error(record_number, s);
+        }
+        continue;
       }
-      auto doc = decode(record->data, sequence++, next_id, row);
-      if (!doc) {
-        return doc.error();
-      }
-      if ((*doc)->get_operator() > Operator::DELETE) {
-        return Status::InvalidArgument("Unknown WAL operator");
-      }
-      if ((*doc)->get_operator() != Operator::DELETE) {
-        ++next_id;
-        ++row;
-      }
-    }
-    if (recover_wal_file->prepare_for_read() != 0) {
-      return Status::InternalError("Cannot rewind validated WAL");
-    }
-  }
-  if (hooks.before_replay) {
-    hooks.before_replay();
-  }
-  while (true) {
-    auto record = recover_wal_file->next_checked();
-    if (!record) {
-      return record.error();
-    }
-    if (record->state == WalReadResult::State::kTruncatedTail) {
-      auto status = recover_wal_file->discard_truncated_tail();
-      CHECK_RETURN_STATUS(status);
-      break;
-    }
-    if (record->state == WalReadResult::State::kEnd) {
-      break;
-    }
-    auto decoded = decode(record->data, total_recovered_doc_count++,
-                          doc_id_allocator_.load(), doc_ids_.size());
-    if (!decoded) {
-      return decoded.error();
-    }
-    auto doc = std::move(*decoded);
 
-    if (fts_indexer_) {
-      auto s = fts_indexer_->prepare_write(*doc);
-      CHECK_RETURN_STATUS(s);
-    }
-
-    Status status;
-    const auto op = doc->get_operator();
-    if (op != Operator::DELETE) {
-      status = prepare_append(*doc, true);
-      CHECK_RETURN_STATUS(status);
-    }
-    switch (op) {
-      case Operator::INSERT:
-      case Operator::UPDATE:
-      case Operator::UPSERT: {
+      Status status;
+      const auto op = doc->get_operator();
+      if (op != Operator::DELETE) {
+        status = prepare_append(*doc, true);
+        if (!status.ok()) {
+          return recovery_error(record_number, status);
+        }
         const auto wal_doc_id = doc->doc_id();
         auto [row, first] = replayed_rows.try_emplace(doc->pk_ref(), 0);
         // A write can reach the WAL and fail before updating the ID map.
@@ -6058,31 +6029,16 @@ Status SegmentImpl::recover(const WalReplayHooks &hooks) {
         if (!first) {
           doc->set_doc_id(row->second);
         }
-        if (!first || op == Operator::UPDATE) {
-          status = internal_update(*doc);
-        } else if (op == Operator::INSERT) {
-          status = internal_insert(*doc);
+        status = first && op == Operator::INSERT ? internal_insert(*doc)
+                                                 : internal_update(*doc);
+        row->second = doc->doc_id();
+        if (op == Operator::UPDATE) {
+          replacement_by_predecessor[wal_doc_id] = doc->doc_id();
+          ++updates;
         } else {
-          // Legacy WAL without a recorded predecessor.
-          uint64_t previous = INVALID_DOC_ID;
-          status = id_map_->get(doc->pk_ref(), &previous);
-          CHECK_RETURN_STATUS(status);
-          if (previous < doc_id_allocator_.load()) {
-            status = internal_insert(*doc, previous);
-          } else {
-            legacy_upserts.insert(doc->pk_ref());
-            status = internal_insert(*doc);
-          }
+          ++inserts;
         }
-        if (status.ok()) {
-          row->second = doc->doc_id();
-          if (op == Operator::UPDATE) {
-            replacement_by_predecessor[wal_doc_id] = doc->doc_id();
-          }
-        }
-        break;
-      }
-      case Operator::DELETE: {
+      } else {
         if (doc->pk_ref().empty()) {
           auto row = replacement_by_predecessor.find(doc->doc_id());
           if (row != replacement_by_predecessor.end()) {
@@ -6094,41 +6050,21 @@ Status SegmentImpl::recover(const WalReplayHooks &hooks) {
           replayed_rows.erase(row);
         }
         status = internal_delete(*doc);
-        break;
+        ++deletes;
       }
-      default:
-        status = Status::InvalidArgument("Unknown WAL operator");
-        LOG_ERROR(
-            "WAL record recovery failed: path[%s], segment[%d], record[%zu], "
-            "operator[%d], reason[unknown operator]",
-            wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count,
-            static_cast<int>(doc->get_operator()));
-        break;
-    }
 
-    if (!status.ok()) {
-      LOG_ERROR(
-          "WAL record recovery failed: path[%s], segment[%d], record[%zu], "
-          "operator[%d], reason[%s]",
-          wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count,
-          static_cast<int>(doc->get_operator()), status.message().c_str());
-      return status;
-    }
-
-    recovered_doc_count[static_cast<size_t>(op)]++;
-    if (hooks.after_record) {
-      hooks.after_record(total_recovered_doc_count);
+      if (!status.ok()) {
+        return recovery_error(record_number, status);
+      }
+      if (hooks.after_record) {
+        hooks.after_record(record_number);
+      }
     }
   }
 
-  if (!legacy_upserts.empty()) {
-    auto status =
-        retire_legacy_upsert_rows(legacy_upserts, mem_block.min_doc_id());
-    CHECK_RETURN_STATUS(status);
-  }
-
-  wal_sequence_ = total_recovered_doc_count;
-
+  auto repaired = wal->finish_replay();
+  CHECK_RETURN_STATUS(repaired);
+  wal_sequence_ = record_number;
   // FTS rows/TF/positions replay idempotently, but a crash may already have
   // flushed their statistics before the forward checkpoint was committed.
   // Recount exact lengths once, instead of counting replayed rows twice.
@@ -6139,23 +6075,95 @@ Status SegmentImpl::recover(const WalReplayHooks &hooks) {
 
   LOG_INFO(
       "WAL recovery completed: path[%s], segment[%d], total[%zu], "
-      "insert[%zu], upsert[%zu], update[%zu], delete[%zu]",
-      wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count,
-      (size_t)recovered_doc_count[0],  // INSERT
-      (size_t)recovered_doc_count[1],  // UPSERT
-      (size_t)recovered_doc_count[2],  // UPDATE
-      (size_t)recovered_doc_count[3]   // DELETE
-  );
+      "insert[%zu], update[%zu], delete[%zu]",
+      wal_file_path.c_str(), id(), record_number, inserts, updates, deletes);
 
-  // Keep the recovered WAL attached to the segment. Operations such as
-  // optimize() flush the writing segment before sealing it; without an open
-  // member WAL, flush() treats the recovered memory components as empty and
-  // returns without persisting them.
-  wal_file_ = std::move(recover_wal_file);
+  wal_file_ = std::move(wal);
   return Status::OK();
 }
 
+Result<Doc::Ptr> SegmentImpl::read_wal_document(WalFile &wal,
+                                                uint64_t *next_doc_id,
+                                                size_t sequence,
+                                                size_t row) const try {
+  auto record = wal.next();
+  if (!record) return tl::make_unexpected(record.error());
+  if (!*record) return Doc::Ptr{};
+
+  std::string_view bytes = **record;
+  std::optional<WalOperation> operation;
+  if (const auto *root = segment_meta_->writing_fts_checkpoint()) {
+    auto op = WalOperation::Decode(bytes);
+    if (!op || op->epoch != root->wal_epoch || op->sequence != sequence ||
+        op->schema_identity != root->schema_identity ||
+        (op->kind != WalOperation::Kind::kDelete &&
+         (op->new_id != *next_doc_id || op->parent_row != row)) ||
+        (op->kind != WalOperation::Kind::kInsert &&
+         op->old_id >= *next_doc_id)) {
+      return tl::make_unexpected(
+          Status::InternalError("WAL operation identity mismatch"));
+    }
+    operation = *op;
+    bytes = op->payload;
+  }
+  auto doc = Doc::deserialize(reinterpret_cast<const uint8_t *>(bytes.data()),
+                              bytes.size());
+  if (!doc) {
+    return tl::make_unexpected(Status::InternalError(
+        "Cannot decode the document payload (", bytes.size(), " bytes)."));
+  }
+
+  if (operation) {
+    const auto kind = operation->kind;
+    const auto expected =
+        kind == WalOperation::Kind::kInsert
+            ? Operator::INSERT
+            : (kind == WalOperation::Kind::kReplace ? Operator::UPDATE
+                                                    : Operator::DELETE);
+    if (doc->get_operator() != expected ||
+        (kind != WalOperation::Kind::kInsert &&
+         doc->doc_id() != operation->old_id)) {
+      return tl::make_unexpected(
+          Status::InternalError("WAL payload disagrees with operation"));
+    }
+  }
+  const auto op = doc->get_operator();
+  if (op != Operator::INSERT && op != Operator::UPDATE &&
+      op != Operator::DELETE) {
+    const auto name = op == Operator::UPSERT
+                          ? "UPSERT"
+                          : std::to_string(static_cast<uint32_t>(op));
+    return tl::make_unexpected(Status::NotSupported(
+        "Cannot replay ", name, ". Expected INSERT, UPDATE, or DELETE."));
+  }
+  if (op != Operator::INSERT && doc->doc_id() >= *next_doc_id) {
+    return tl::make_unexpected(
+        Status::InternalError(op == Operator::UPDATE ? "UPDATE" : "DELETE",
+                              " references document ID ", doc->doc_id(),
+                              ". Expected an ID below ", *next_doc_id, "."));
+  }
+  if (op != Operator::DELETE) {
+    auto status = doc->validate_and_sanitize(collection_schema_);
+    if (!status.ok()) {
+      return tl::make_unexpected(Status::InternalError(status.message()));
+    }
+    ++*next_doc_id;
+  }
+  return doc;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED,
+             "Insufficient memory to decode the document."));
+} catch (const std::exception &error) {
+  return tl::make_unexpected(
+      Status::InternalError("Cannot decode the document. ", error.what()));
+}
+
 Status SegmentImpl::open_wal_file() {
+  if (retired_wal_) {
+    auto s = remove_retired_wal();
+    CHECK_RETURN_STATUS(s);
+  }
   auto mem_block = segment_meta_->writing_forward_block().value();
   const auto *root = segment_meta_->writing_fts_checkpoint();
   std::string wal_file_path =
@@ -6163,14 +6171,8 @@ Status SegmentImpl::open_wal_file() {
            : FileHelper::MakeWalPath(path_, segment_meta_->id(), mem_block.id_);
   WalOptions wal_option;
   wal_option.epoch = root ? root->wal_epoch : 0;
-  if (FileHelper::FileExists(wal_file_path)) {
-    wal_option.create_new = false;
-  } else if (!root) {
-    wal_option.create_new = true;
-  } else {
-    return Status::InternalError("Missing committed WAL epoch");
-  }
-
+  wal_option.create_new = !root;
+  wal_option.sync_interval_ms = options_.wal_sync_interval_ms_;
   if (WalFile::CreateAndOpen(wal_file_path, wal_option, &wal_file_) != 0) {
     LOG_ERROR("WAL open failed: unable to create/open WAL file [%s]",
               wal_file_path.c_str());
@@ -6201,15 +6203,29 @@ Status SegmentImpl::append_wal(const Doc &doc) {
     auto s = fts_indexer_->prepare_write(doc);
     CHECK_RETURN_STATUS(s);
   }
-  const auto bytes = doc.serialize();
+  std::vector<uint8_t> bytes;
+  try {
+    bytes = doc.serialize();
+  } catch (const std::length_error &) {
+    return Status::InvalidArgument("Document exceeds WAL length limit");
+  } catch (const std::bad_alloc &) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED,
+                  "Unable to serialize WAL document");
+  }
+  if (bytes.size() > std::numeric_limits<uint32_t>::max()) {
+    return Status::InvalidArgument("Document exceeds WAL length limit");
+  }
+
   const auto *root = segment_meta_->writing_fts_checkpoint();
+  std::string_view payload(reinterpret_cast<const char *>(bytes.data()),
+                           bytes.size());
   std::string buf;
   if (root) {
     WalOperation op;
     op.epoch = root->wal_epoch;
     op.schema_identity = root->schema_identity;
     op.sequence = wal_sequence_;
-    op.payload = {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+    op.payload = payload;
     if (doc.get_operator() != Operator::INSERT) {
       op.old_id = doc.doc_id();
       op.kind = doc.get_operator() == Operator::DELETE
@@ -6225,12 +6241,7 @@ Status SegmentImpl::append_wal(const Doc &doc) {
       return encoded.error();
     }
     buf = std::move(*encoded);
-  } else {
-    if (bytes.size() > (4u << 20)) {
-      return {StatusCode::RESOURCE_EXHAUSTED,
-              "Document exceeds legacy WAL record limit"};
-    }
-    buf.assign(bytes.begin(), bytes.end());
+    payload = buf;
   }
 
   if (!wal_file_) {
@@ -6238,7 +6249,7 @@ Status SegmentImpl::append_wal(const Doc &doc) {
     CHECK_RETURN_STATUS(s);
   }
 
-  auto ret = wal_file_->append(std::move(buf));
+  auto ret = wal_file_->append(payload);
   if (ret != 0) {
     if (version_manager_) {
       version_manager_->mark_requires_recovery();
@@ -6379,14 +6390,14 @@ Status SegmentImpl::sync_checkpoint(uint32_t delete_suffix, bool immutable,
       file = FileHelper::MakeQuantizeVectorIndexPath(
           seg_path_, block.columns()[0], block.id());
     }
-    // Run files are immutable. PublishPrepared already synced their data
+    // Run files are immutable. PublishNew already synced their data
     // and parent directory before allowing a descriptor to reference them.
     if (!file.empty()) {
       if (hook) {
         auto status = hook(DurableFile::Stage::kFileSync, file);
         CHECK_RETURN_STATUS(status);
       }
-      auto status = DurableFile::Sync(file);
+      auto status = DurableFile::SyncPath(file);
       CHECK_RETURN_STATUS(status);
     }
   }
@@ -6398,7 +6409,7 @@ Status SegmentImpl::sync_checkpoint(uint32_t delete_suffix, bool immutable,
         FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, delete_suffix);
     if (FileHelper::FileExists(file) ||
         (!immutable && !delete_store_->empty())) {
-      auto status = DurableFile::Sync(file);
+      auto status = DurableFile::SyncPath(file);
       CHECK_RETURN_STATUS(status);
     }
   }
@@ -6413,13 +6424,12 @@ Status SegmentImpl::update_version(
   if (!version_manager_) {
     return Status::OK();
   }
-  auto candidate = version_manager_->get_current_version();
+  std::optional<uint32_t> delete_suffix;
   if (delete_snapshot_path_suffix != UINT32_MAX) {
-    candidate.set_delete_snapshot_path_suffix(delete_snapshot_path_suffix);
+    delete_suffix = delete_snapshot_path_suffix;
   }
   if (!next_checkpoint) {
-    candidate.reset_writing_segment_meta(segment_meta_);
-    return version_manager_->checkpoint(candidate);
+    return version_manager_->commit_checkpoint(segment_meta_, delete_suffix);
   }
   // Serialize the successor epoch in private metadata. The live block keeps
   // its current epoch until the manifest commits and the WAL is switched.
@@ -6430,8 +6440,8 @@ Status SegmentImpl::update_version(
     if (block.fts_writing_) {
       block.set_doc_count(next_checkpoint->row_frontier);
       block.fts_writing_ = std::move(next_checkpoint);
-      candidate.reset_writing_segment_meta(metadata);
-      auto status = version_manager_->checkpoint(candidate);
+      auto status =
+          version_manager_->commit_checkpoint(metadata, delete_suffix);
       if (status.ok()) {
         auto &live = segment_meta_->persisted_blocks()[i];
         live.set_doc_count(block.doc_count());
@@ -6568,6 +6578,7 @@ Status SegmentImpl::open_fts_indexers(bool create, bool first_fts) {
       block.fts_writing_ = std::move(*descriptor);
       segment_meta_->add_persisted_block(block);
       WalOptions options;
+      options.sync_interval_ms = options_.wal_sync_interval_ms_;
       options.create_new = true;
       options.epoch = 1;
       if (WalFile::CreateAndOpen(FileHelper::MakeWalEpochPath(seg_path_, 1),
@@ -6738,6 +6749,7 @@ Status SegmentImpl::migrate_fts_writer() {
     }
     block.fts_writing_ = std::move(*root);
     WalOptions options;
+    options.sync_interval_ms = options_.wal_sync_interval_ms_;
     options.create_new = true;
     options.epoch = *epoch;
     fts::FtsFileOwner::Pointer epoch_owner;

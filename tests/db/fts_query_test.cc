@@ -14,6 +14,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -35,6 +36,7 @@
 #include "db/index/column/fts_column/fts_file_lifetime.h"
 #include "db/index/column/fts_column/fts_types.h"
 #include "db/index/common/version_manager.h"
+#include "db/index/storage/wal/local_wal_file.h"
 #include "db/index/storage/wal/wal_file.h"
 #include "zvec/db/collection.h"
 #include "zvec/db/doc.h"
@@ -126,6 +128,48 @@ TEST_F(FtsQueryTest,
   EXPECT_TRUE(std::any_of(blocks.begin(), blocks.end(), [](const auto &block) {
     return block.fts_base_.has_value();
   }));
+}
+
+TEST_F(FtsQueryTest, WalSyncFollowsRunWriterAcrossCheckpointsAndReopen) {
+  CollectionOptions options{false, true, DEFAULT_MAX_BUFFER_SIZE, 0};
+  auto collection =
+      Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), options);
+  ASSERT_TRUE(collection) << collection.error().message();
+
+  auto insert = [&](uint64_t id) {
+    std::vector<Doc> docs{MakeDoc(id, "one", "searchable")};
+    auto inserted = (*collection)->insert(docs);
+    ASSERT_TRUE(inserted && inserted->front().ok());
+  };
+  for (uint64_t id = 0; id < 2; ++id) {
+    const auto before = LocalWalFile::TotalSyncCount();
+    ASSERT_NO_FATAL_FAILURE(insert(id));
+    ASSERT_TRUE((*collection)->sync_wal().ok());
+    ASSERT_TRUE((*collection)->sync_wal().ok());
+    EXPECT_EQ(before + 1, LocalWalFile::TotalSyncCount());
+    // The checkpoint must sync the empty successor epoch before publishing it.
+    ASSERT_TRUE((*collection)->flush().ok());
+    EXPECT_EQ(before + 2, LocalWalFile::TotalSyncCount());
+    ASSERT_TRUE((*collection)->sync_wal().ok());
+    EXPECT_EQ(before + 2, LocalWalFile::TotalSyncCount());
+  }
+  ASSERT_TRUE((*collection)->close().ok());
+  options.wal_sync_interval_ms_ = 20;
+  collection = Collection::Open(kTestPath, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  for (uint64_t id = 2; id < 4; ++id) {
+    const auto before = LocalWalFile::TotalSyncCount();
+    ASSERT_NO_FATAL_FAILURE(insert(id));
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (LocalWalFile::TotalSyncCount() == before &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_GT(LocalWalFile::TotalSyncCount(), before);
+    ASSERT_TRUE((*collection)->flush().ok());
+  }
+  ASSERT_TRUE((*collection)->close().ok());
 }
 
 TEST_F(FtsQueryTest, HybridRerankerCanWaitForInsertAndFlush) {

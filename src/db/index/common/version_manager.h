@@ -145,8 +145,10 @@ class Version {
     return segment_metas;
   }
 
-  void reset_writing_segment_meta(SegmentMeta::Ptr segment_meta) {
-    writing_segment_meta_ = segment_meta;
+  void reset_writing_segment_meta(const SegmentMeta::Ptr &segment_meta) {
+    // The writer continues to mutate its blocks between checkpoints.
+    writing_segment_meta_ =
+        segment_meta ? std::make_shared<SegmentMeta>(*segment_meta) : nullptr;
   }
 
   SegmentMeta::Ptr writing_segment_meta() const {
@@ -252,6 +254,9 @@ class VersionManager {
   Status remove_persisted_segment_meta(SegmentID id);
 
   Status flush();
+
+  Status commit_checkpoint(const SegmentMeta::Ptr &writing_meta,
+                           std::optional<uint32_t> delete_snapshot_suffix);
 
   // Publish a source checkpoint without changing the legacy wire format.
   // Once explicit authority is active, this uses the same commit protocol.

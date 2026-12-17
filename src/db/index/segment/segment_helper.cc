@@ -1124,7 +1124,7 @@ Status SegmentHelper::ExecuteCreateVectorIndexTask(
         for (const auto &entry : *indexers) {
           auto closed = entry.second->close();
           if (closed.ok() && status.ok()) {
-            closed = DurableFile::Sync(entry.second->index_file_path());
+            closed = DurableFile::SyncPath(entry.second->index_file_path());
           }
           if (status.ok()) {
             status = closed;

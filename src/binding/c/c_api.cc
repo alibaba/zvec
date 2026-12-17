@@ -1214,6 +1214,27 @@ size_t zvec_collection_options_get_max_buffer_size(
   return ptr->max_buffer_size_;
 }
 
+zvec_error_code_t zvec_collection_options_set_wal_sync_interval_ms(
+    zvec_collection_options_t *options, uint32_t interval_ms) {
+  if (!options) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Collection options pointer is null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  auto *ptr = reinterpret_cast<zvec::CollectionOptions *>(options);
+  ptr->wal_sync_interval_ms_ = interval_ms;
+  return ZVEC_OK;
+}
+
+uint32_t zvec_collection_options_get_wal_sync_interval_ms(
+    const zvec_collection_options_t *options) {
+  if (!options) {
+    return zvec::DEFAULT_WAL_SYNC_INTERVAL_MS;
+  }
+  auto *ptr = reinterpret_cast<const zvec::CollectionOptions *>(options);
+  return ptr->wal_sync_interval_ms_;
+}
+
 zvec_error_code_t zvec_collection_options_set_read_only(
     zvec_collection_options_t *options, bool read_only) {
   if (!options) {
@@ -4799,9 +4820,7 @@ zvec_error_code_t zvec_collection_create_and_open(
       zvec::CollectionOptions collection_options;
       if (options) {
         auto *opts = reinterpret_cast<const zvec::CollectionOptions *>(options);
-        collection_options.enable_mmap_ = opts->enable_mmap_;
-        collection_options.max_buffer_size_ = opts->max_buffer_size_;
-        collection_options.read_only_ = opts->read_only_;
+        collection_options = *opts;
       }
 
       auto result = zvec::Collection::CreateAndOpen(path, *schema_ptr,
@@ -4828,9 +4847,7 @@ zvec_error_code_t zvec_collection_open(const char *path,
       "Exception occurred", zvec::CollectionOptions collection_options;
       if (options) {
         auto *opts = reinterpret_cast<const zvec::CollectionOptions *>(options);
-        collection_options.enable_mmap_ = opts->enable_mmap_;
-        collection_options.max_buffer_size_ = opts->max_buffer_size_;
-        collection_options.read_only_ = opts->read_only_;
+        collection_options = *opts;
       }
 
       auto result = zvec::Collection::Open(path, collection_options);
@@ -4883,6 +4900,19 @@ zvec_error_code_t zvec_collection_flush(zvec_collection_t *collection) {
       zvec::Status status = coll->flush();
 
       return handle_status(status);)
+}
+
+zvec_error_code_t zvec_collection_sync_wal(zvec_collection_t *collection) {
+  if (!collection) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Invalid argument: collection cannot be null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  ZVEC_TRY_RETURN_ERROR(
+      "Exception in zvec_collection_sync_wal",
+      auto &coll =
+          *reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
+      return handle_status(coll->sync_wal());)
 }
 
 zvec_error_code_t zvec_collection_get_schema(const zvec_collection_t *collection,
@@ -5610,6 +5640,29 @@ zvec_error_code_t zvec_vector_query_set_query_vector(zvec_vector_query_t *query,
   return ZVEC_OK;
 }
 
+zvec_error_code_t zvec_vector_query_set_sparse_vector(
+    zvec_vector_query_t *query, const uint32_t *indices, const float *values,
+    size_t count) {
+  if (!query || (!indices && count > 0) || (!values && count > 0)) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Vector query, indices or values pointer is null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  auto *ptr = reinterpret_cast<zvec::SearchQuery *>(query);
+  // Copies into VectorClause (see zvec_vector_query_set_query_vector); an
+  // empty sparse vector (count == 0) clears whatever was set before.
+  if (count == 0) {
+    ptr->target_.set_sparse_vector(std::string(), std::string());
+    return ZVEC_OK;
+  }
+  ptr->target_.set_sparse_vector(
+      std::string(reinterpret_cast<const char *>(indices),
+                  count * sizeof(uint32_t)),
+      std::string(reinterpret_cast<const char *>(values),
+                  count * sizeof(float)));
+  return ZVEC_OK;
+}
+
 zvec_error_code_t zvec_vector_query_set_filter(zvec_vector_query_t *query,
                                            const char *filter) {
   if (!query) {
@@ -6133,6 +6186,29 @@ zvec_error_code_t zvec_group_by_vector_query_set_query_vector(
   auto *ptr = reinterpret_cast<zvec::GroupByVectorQuery *>(query);
   // Copies into VectorClause — see comment on zvec_vector_query_set_query_vector.
   ptr->target_.set_vector(std::string(static_cast<const char *>(data), size));
+  return ZVEC_OK;
+}
+
+zvec_error_code_t zvec_group_by_vector_query_set_sparse_vector(
+    zvec_group_by_vector_query_t *query, const uint32_t *indices,
+    const float *values, size_t count) {
+  if (!query || (!indices && count > 0) || (!values && count > 0)) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "GroupByVectorQuery, indices or values pointer is null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  auto *ptr = reinterpret_cast<zvec::GroupByVectorQuery *>(query);
+  // Copies into VectorClause (see zvec_vector_query_set_sparse_vector); an
+  // empty sparse vector (count == 0) clears whatever was set before.
+  if (count == 0) {
+    ptr->target_.set_sparse_vector(std::string(), std::string());
+    return ZVEC_OK;
+  }
+  ptr->target_.set_sparse_vector(
+      std::string(reinterpret_cast<const char *>(indices),
+                  count * sizeof(uint32_t)),
+      std::string(reinterpret_cast<const char *>(values),
+                  count * sizeof(float)));
   return ZVEC_OK;
 }
 

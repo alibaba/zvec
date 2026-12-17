@@ -16,6 +16,7 @@
 #include <string>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_holder.h>
+#include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
 
 namespace zvec::core_interface {
@@ -27,6 +28,7 @@ namespace zvec::core_interface {
 // concurrently once prepared, but input must not change during a build.
 class BufferedInput final : public core::IndexHolder,
                             public core::OrdinalAccessHolder,
+                            public virtual core::BudgetedInputPolicy,
                             public std::enable_shared_from_this<BufferedInput> {
  public:
   BufferedInput(core::IndexQueryMeta meta, std::string prefix);
@@ -46,6 +48,9 @@ class BufferedInput final : public core::IndexHolder,
   core::IndexMeta::DataType data_type() const override;
   size_t element_size() const override;
   bool multipass() const override {
+    return true;
+  }
+  bool budget_workspace() const override {
     return true;
   }
   core::IndexHolder::Iterator::Pointer create_iterator() override;

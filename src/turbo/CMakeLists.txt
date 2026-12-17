@@ -87,7 +87,7 @@ if(NOT IOS AND NOT MSVC AND (AUTO_DETECT_ARCH OR ANDROID) AND
     "native kernels: ${ZVEC_TURBO_ARM_FP16_SUPPORTED}")
 endif()
 
-file(GLOB_RECURSE ALL_SRCS *.cc *.c *.h)
+file(GLOB_RECURSE ALL_SRCS CONFIGURE_DEPENDS *.cc *.c *.h)
 
 # Set per-file compile flags for SIMD sources.
 # set_source_files_properties is directory-scoped, so it must be called in the

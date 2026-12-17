@@ -339,6 +339,11 @@ if(NOT TARGET unittest)
       )
   endif()
 endif()
+# Build-only target for all unit test executables (allows CI to separate build
+# timing from ctest execution and run ctest with custom parallelism).
+if(NOT TARGET unittest_build)
+  add_custom_target(unittest_build)
+endif()
 
 # Directories of target output
 if(NOT CMAKE_ARCHIVE_OUTPUT_DIRECTORY)
@@ -1189,7 +1194,7 @@ function(cc_test)
   endif()
   # iOS: add sandbox helper to redirect CWD to writable directory
   if(IOS)
-    list(APPEND CC_ARGS_SRCS "${PROJECT_ROOT_DIR}/tests/ios_test_sandbox.cc")
+    list(APPEND CC_ARGS_SRCS "$<TARGET_OBJECTS:zvec_ios_test_sandbox>")
     # Arrow's iOS code references CoreFoundation symbols; link Apple frameworks
     list(APPEND CC_ARGS_LDFLAGS
       -framework CoreFoundation
@@ -1226,6 +1231,9 @@ function(cc_test)
       "${CC_ARGS_UNPARSED_ARGUMENTS}"
     )
   add_dependencies(unittest ${CC_ARGS_NAME})
+  if(TARGET unittest_build)
+    add_dependencies(unittest_build ${CC_ARGS_NAME})
+  endif()
   set(TEST_WORKING_DIR "${CMAKE_BINARY_DIR}/test_tmp/${CC_ARGS_NAME}")
   file(MAKE_DIRECTORY "${TEST_WORKING_DIR}")
   add_custom_target(
@@ -1239,6 +1247,11 @@ function(cc_test)
       COMMAND $<TARGET_FILE:${CC_ARGS_NAME}> "${CC_ARGS_ARGS}"
       WORKING_DIRECTORY ${TEST_WORKING_DIR}
     )
+  if(DEFINED ZVEC_TEST_COST_${CC_ARGS_NAME})
+    set_tests_properties(${CC_ARGS_NAME} PROPERTIES
+        COST ${ZVEC_TEST_COST_${CC_ARGS_NAME}}
+      )
+  endif()
 endfunction()
 
 ## Add existing test cases to a test suite

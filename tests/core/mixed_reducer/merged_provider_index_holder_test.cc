@@ -216,6 +216,7 @@ class BlockReadProvider final : public IndexProvider {
   IndexHolder::Iterator::Pointer create_iterator() override {
     return delegate_->create_iterator();
   }
+
   const std::string &owner_class() const override {
     return delegate_->owner_class();
   }
@@ -1251,14 +1252,10 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsReleaseBlocksBeforeNextRead) {
 }
 
 TEST(MergedProviderIndexHolderTest, OrdinalReadsDoNotAccumulatePagePins) {
-  struct RestorePoolBudget {
-    ~RestorePoolBudget() {
-      EXPECT_EQ(
-          0, ::zvec::ailego::PoolPayloadBudget::get_instance().init(capacity));
-    }
-    const size_t capacity{
-        ::zvec::ailego::PoolPayloadBudget::get_instance().capacity()};
-  } restore_budget;
+  RestoreTestBudget restore;
+  // The holder and ordinal map share the page budget. Leave enough room for
+  // both pages to stay resident while we check their pin counts.
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
   struct BackingFile {
     ~BackingFile() {
       ailego::File::Delete(path);
@@ -1266,12 +1263,6 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsDoNotAccumulatePagePins) {
     const std::string path{"merged_provider_ordinal_read_test.bin"};
   } backing;
   constexpr size_t kPageCount = 2;
-  // Fit both data pages and the slab header so the pin assertions do not
-  // depend on eviction between reads.
-  ASSERT_EQ(
-      0, ::zvec::ailego::PoolPayloadBudget::get_instance().init(
-             (kPageCount + 1) * ailego::kVectorPageSize +
-             ailego::VecBufferPool::metadata_bytes_for_page_count(kPageCount)));
   {
     ailego::File file;
     ASSERT_TRUE(
@@ -1310,6 +1301,7 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsDoNotAccumulatePagePins) {
   ASSERT_EQ(0, reader->read(1, &key, &data));
   reader.reset();
   EXPECT_TRUE(pool->page_table_.is_released(1));
+  EXPECT_EQ(0u, pool->stats().evict);
   EXPECT_EQ(0u, stats->pointer_reads);
   EXPECT_EQ(0u, lifetime->live_count);
 }
@@ -1605,7 +1597,6 @@ TEST(MergedProviderIndexHolderTest, RejectsProviderMetaChangeBetweenPasses) {
   EXPECT_EQ(IndexError_Mismatch, holder.status());
   EXPECT_EQ(0u, lifetime->live_count);
 }
-
 
 TEST(MergedProviderIndexHolderTest,
      SequentialIteratorNoMemoryDoesNotPoisonRetry) {
@@ -2217,6 +2208,13 @@ TEST(MergedProviderIndexHolderTest,
       }
       *lifetime = std::make_shared<int>(42);
       return 0;
+    }
+    bool budget_workspace() const override {
+      return ShouldBudgetWorkspace(d_.get());
+    }
+    bool budget_borrowed_tables() const override {
+      auto *stable = dynamic_cast<const StableVectorHolder *>(d_.get());
+      return stable != nullptr && stable->budget_borrowed_tables();
     }
     const std::string &owner_class() const override {
       return d_->owner_class();

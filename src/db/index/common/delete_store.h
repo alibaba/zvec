@@ -82,11 +82,16 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
     return status;
   }
 
+  // The first snapshot must not replace a file belonging to another creator.
+  Status create_initial_snapshot(const std::string &file_path) {
+    return bitmap_.serialize(file_path, false);
+  }
+
   Status flush(const std::string &file_path) {
     Status status = prepare_snapshot(file_path);
     if (status.ok()) {
       LOG_DEBUG("Flushed delete store to file[%s]", file_path.c_str());
-      modified_since_last_flush_ = false;
+      checkpoint_committed();
     } else {
       LOG_ERROR("Failed to flush delete store to file[%s]", file_path.c_str());
     }

@@ -2,6 +2,8 @@ set(ROCKSDB_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/rocksdb-8.1.1)
 if (ANDROID)
     set(ROCKSDB_ANDROID_PATCH ${CMAKE_CURRENT_SOURCE_DIR}/rocksdb.android.patch)
     apply_patch_once("rocksdb_android_fix" "${ROCKSDB_SRC_DIR}" "${ROCKSDB_ANDROID_PATCH}")
+    apply_patch_once("rocksdb_android_checkpoint" "${ROCKSDB_SRC_DIR}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb.android.checkpoint.patch")
 elseif(IOS)
     # iOS-specific patch for endianness detection
     set(ROCKSDB_IOS_PATCH ${CMAKE_CURRENT_SOURCE_DIR}/rocksdb.ios.patch)
@@ -20,7 +22,21 @@ elseif(IOS)
     endif()
 endif()
 if(MSVC)
-    # Replace /Zi with /Z7 for sccache compatibility (/Z7 embeds debug info in .obj, no .pdb).
+    # Adjust MSVC flags for sccache compatibility: /Zi -> /Z7 (embed debug info
+    # in .obj, no shared .pdb), drop deprecated /d2Zi+ (default /Zo since VS 2015),
+    # and split /Oxt -> /Ox /Ot so sccache does not misclassify them as input files.
+    # For existing developer workspaces that already applied the legacy /Zi -> /Z7
+    # patch, restore /Zi so apply_patch_once() can upgrade to the expanded patch.
+    set(_rocksdb_cmake "${ROCKSDB_SRC_DIR}/CMakeLists.txt")
+    if(EXISTS "${_rocksdb_cmake}")
+        file(READ "${_rocksdb_cmake}" _rocksdb_cmake_content)
+        if(_rocksdb_cmake_content MATCHES "/Z7 /nologo" AND _rocksdb_cmake_content MATCHES "/d2Zi\\+")
+            string(REPLACE "/Z7 /nologo" "/Zi /nologo" _rocksdb_cmake_content "${_rocksdb_cmake_content}")
+            file(WRITE "${_rocksdb_cmake}" "${_rocksdb_cmake_content}")
+        endif()
+        unset(_rocksdb_cmake_content)
+    endif()
+    unset(_rocksdb_cmake)
     set(ROCKSDB_WINDOWS_PATCH ${CMAKE_CURRENT_SOURCE_DIR}/rocksdb.windows.patch)
     apply_patch_once("rocksdb_windows_fix" "${ROCKSDB_SRC_DIR}" "${ROCKSDB_WINDOWS_PATCH}")
 endif()

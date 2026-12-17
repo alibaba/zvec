@@ -830,6 +830,8 @@ class StableTestHolder : public IndexHolder, public StableVectorHolder {
     if (!null_lifetime) *lifetime = delegate_;
     return 0;
   }
+  bool budget_workspace() const override { return true; }
+  bool budget_borrowed_tables() const override { return true; }
 
   size_t iterations{0};
   size_t retains{0};
@@ -889,6 +891,8 @@ TEST_F(IVFBuilderTest,
       *lifetime = backing_;
       return 0;
     }
+    bool budget_workspace() const override { return true; }
+    bool budget_borrowed_tables() const override { return true; }
     size_t retains{0};
 
    private:

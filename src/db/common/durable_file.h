@@ -17,16 +17,26 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <zvec/ailego/io/file.h>
 #include <zvec/db/status.h>
 
 namespace zvec {
 
-// Internal publication boundary, called under the database writer lock.
+// Callers must serialize replacements of a given destination. Independent
+// creators may race to publish a new name from private staging paths.
 // Hooks run before each operation and are instance-local fault injection.
 // No callback may start another publication to the same destination.
 class DurableFile {
  public:
-  enum class Stage { kWrite, kFileSync, kRename, kDirectorySync, kOpenReader };
+  enum class Stage {
+    kWrite,
+    kFileSync,
+    kClose,
+    kRename,
+    kDirectorySync,
+    kOpenReader
+  };
+  enum class DirectorySync { kBestEffort, kRequired };
   using Hook = std::function<Status(Stage, const std::string &)>;
   struct Outcome {
     Status status;
@@ -38,33 +48,37 @@ class DurableFile {
   // Writes destination + ".pending", syncs, atomically replaces destination,
   // then syncs its directory. A stale private .pending is safe to overwrite.
   static Outcome Replace(const std::string &destination,
-                         std::string_view contents, const Hook &hook = {});
+                         std::string_view contents, const Hook &hook = {},
+                         DirectorySync policy = DirectorySync::kBestEffort);
 
-  // Publishes an already completed, closed file in the SAME directory.
-  // The caller owns unique naming and cleanup; this never deletes a source.
-  static Outcome PublishPrepared(const std::string &prepared,
-                                 const std::string &destination,
-                                 const Hook &hook = {});
+  // Write in a private workspace and publish only if the name is still free.
+  static Outcome CreateNew(const std::string &destination,
+                           std::string_view contents, const Hook &hook = {});
 
-  // Publish a fresh immutable file from a private workspace on the same
-  // filesystem. Recovery may discard any leftovers in that workspace.
+  // Publish a closed file produced by an external dumper in private staging.
   static Outcome PublishNew(const std::string &prepared,
                             const std::string &destination,
                             const Hook &hook = {});
+  static Status SyncPath(const std::string &path);
+
+  // Sync the directory entry before a manifest can reference the file.
+  // An unsupported directory flush is distinct from a failed write.
+  static Status SyncDirectory(const std::string &path);
 
   // Claim a fresh filename for a closed private file. The caller owns
   // source cleanup and chooses the file and directory sync boundary.
   static Status InstallNew(const std::string &prepared,
                            const std::string &destination);
 
-  static Status Sync(const std::string &path);
-
-  // Used to finish a full-storage checkpoint before its manifest commit.
-  // Platforms without a verified directory-sync primitive fail closed here.
-  static Status SyncDirectory(const std::string &path);
-
  private:
-  static Outcome Publish(const std::string &prepared,
+  friend class DurableFileTest;
+
+  static Status Sync(ailego::File &file, const std::string &path);
+
+  // Sync and close the original writer. Replacements must be siblings.
+  // New files can come from a private workspace on the same filesystem.
+  // The caller owns unique naming and cleanup of any leftover.
+  static Outcome Publish(ailego::File writer, const std::string &prepared,
                          const std::string &destination, const Hook &hook,
                          bool replace);
 };

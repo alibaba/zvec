@@ -105,16 +105,11 @@ Result<std::string> EncodeVersion(const Version &version, bool gated = false) {
 DurableFile::Outcome SaveNumberedManifest(const std::string &path,
                                           std::string_view encoded,
                                           const DurableFile::Hook &hook = {}) {
-  auto outcome = DurableFile::Replace(path, encoded, hook);
-  // Legacy recovery selects the newest numbered manifest. Windows has
-  // already flushed its contents and used a write-through rename. Volumes
-  // without NTFS directory sync can keep using this publication protocol.
-  // A gated manifest and manifest.current require full directory durability.
-  if (!encoded.empty() && encoded.front() != '\0' && outcome.renamed &&
-      outcome.status.code() == StatusCode::NOT_SUPPORTED) {
-    return {Status::OK(), true};
-  }
-  return outcome;
+  // The gated manifest protocol requires durable directory entries.
+  const auto policy = !encoded.empty() && encoded.front() == '\0'
+                          ? DurableFile::DirectorySync::kRequired
+                          : DurableFile::DirectorySync::kBestEffort;
+  return DurableFile::Replace(path, encoded, hook, policy);
 }
 
 fts::format::Digest Digest(std::string_view bytes) {
@@ -454,6 +449,7 @@ void VersionManager::publish_version(Version prepared, uint32_t manifest_id) {
   }
   current_version_ = std::move(prepared);
   committed_id_ = manifest_id;
+  version_id_ = uint64_t(manifest_id) + 1;
 }
 
 Version VersionManager::get_current_version() {
@@ -481,8 +477,7 @@ Status VersionManager::reset_writing_segment_meta(SegmentMeta::Ptr meta) {
     return Status::FailedPrecondition(
         "Uncertain manifest commit; reopen required");
   }
-  current_version_.reset_writing_segment_meta(
-      meta ? std::make_shared<SegmentMeta>(*meta) : nullptr);
+  current_version_.reset_writing_segment_meta(meta);
   return Status::OK();
 }
 
@@ -509,19 +504,20 @@ Result<uint32_t> VersionManager::reserve_version_id() {
   // An orphan's filename is used only to avoid overwriting immutable files,
   // never to infer commitment. Recovery authority comes from manifest.current.
   while (version_id_ <= UINT32_MAX) {
-    const auto id = static_cast<uint32_t>(version_id_++);
+    const auto id = static_cast<uint32_t>(version_id_);
     const auto name =
         FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, id);
     std::error_code error;
-    const bool exists =
-        std::filesystem::exists(ailego::FileHelper::PathFromUtf8(name), error);
-    if (error) {
-      return tl::make_unexpected(
-          Status::InternalError("Cannot reserve manifest ID"));
-    }
-    if (!exists) {
+    const auto state = std::filesystem::symlink_status(
+        ailego::FileHelper::PathFromUtf8(name), error);
+    if (state.type() == std::filesystem::file_type::not_found) {
       return id;
     }
+    if (error || !std::filesystem::is_regular_file(state)) {
+      return tl::make_unexpected(
+          Status::InternalError("Cannot reserve manifest path: ", name));
+    }
+    ++version_id_;
   }
   return tl::make_unexpected(
       Status{StatusCode::RESOURCE_EXHAUSTED, "Manifest ID space exhausted"});
@@ -531,6 +527,21 @@ Status VersionManager::flush() {
   AILEGO_DEFER([&] { fts_retirement_->retry(); });
   std::lock_guard lock(mtx_);
   return checkpoint_locked(current_version_, {});
+}
+
+Status VersionManager::commit_checkpoint(
+    const SegmentMeta::Ptr &writing_meta,
+    std::optional<uint32_t> delete_snapshot_suffix) {
+  AILEGO_DEFER([&] { fts_retirement_->retry(); });
+  std::lock_guard lock(mtx_);
+  // An optimize commit must always see the WAL replay block and deletion
+  // snapshot from the same successful checkpoint.
+  Version next = current_version_;
+  next.reset_writing_segment_meta(writing_meta);
+  if (delete_snapshot_suffix) {
+    next.set_delete_snapshot_path_suffix(*delete_snapshot_suffix);
+  }
+  return checkpoint_locked(next, {});
 }
 
 Status VersionManager::checkpoint(const Version &candidate,
@@ -637,7 +648,8 @@ Status VersionManager::commit_locked(const Version &candidate,
       if (!baseline) {
         return baseline.error();
       }
-      auto gated = DurableFile::Replace(source_path, *baseline, hook);
+      auto gated = DurableFile::Replace(source_path, *baseline, hook,
+                                        DurableFile::DirectorySync::kRequired);
       if (!gated.status.ok()) {
         requires_recovery_ = gated.renamed;
         return gated.status;
@@ -647,7 +659,8 @@ Status VersionManager::commit_locked(const Version &candidate,
     current_version_.writing_protocol_ = true;
     current_version_.bootstrap_baseline_ = true;
     const auto old_record = EncodeCommit(*committed_id_, *baseline);
-    auto outcome = DurableFile::Replace(authority_path, old_record, hook);
+    auto outcome = DurableFile::Replace(authority_path, old_record, hook,
+                                        DurableFile::DirectorySync::kRequired);
     if (!outcome.status.ok()) {
       requires_recovery_ = outcome.renamed;
       return outcome.status;
@@ -655,12 +668,14 @@ Status VersionManager::commit_locked(const Version &candidate,
     explicit_authority_ = true;
   }
 
-  auto outcome = DurableFile::Replace(manifest_path, *encoded, hook);
+  auto outcome = DurableFile::Replace(manifest_path, *encoded, hook,
+                                      DurableFile::DirectorySync::kRequired);
   if (!outcome.status.ok()) {
     // The old authority is still durable. A prepared file is not a commit.
     return outcome.status;
   }
-  outcome = DurableFile::Replace(authority_path, record, hook);
+  outcome = DurableFile::Replace(authority_path, record, hook,
+                                 DurableFile::DirectorySync::kRequired);
   if (!outcome.status.ok()) {
     requires_recovery_ = outcome.renamed;
     return outcome.status;

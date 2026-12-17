@@ -210,7 +210,7 @@ Status FtsIndexer::create_snapshot(const std::string &snapshot_path) {
       return Status{StatusCode::UNAVAILABLE,
                     "Cannot copy immutable FTS snapshot"};
     }
-    auto status = DurableFile::Sync(destination.u8string());
+    auto status = DurableFile::SyncPath(destination.u8string());
     if (status.ok()) {
       status = DurableFile::SyncDirectory(snapshot_path);
     }

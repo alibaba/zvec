@@ -20,6 +20,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/turbo/turbo.h>
 #include "rotator/rotator.h"
+#include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
 #include "record_quantizer.h"
 #include "../metric/metric_params.h"
@@ -44,7 +45,8 @@ turbo::ConvertFunc ResolveFp16ConvertFunc() {
 /*! Cosine Converter Holder
  */
 class CosineConverterHolder : public IndexHolder,
-                              public SequentialIteratorHolder {
+                              public SequentialIteratorHolder,
+                              public virtual BudgetedInputPolicy {
  public:
   static constexpr size_t NORM_SIZE = sizeof(float);
 
@@ -243,6 +245,10 @@ class CosineConverterHolder : public IndexHolder,
   //! Retrieve if it can multi-pass
   bool multipass() const override {
     return front_->multipass();
+  }
+
+  bool budget_workspace() const override {
+    return ShouldBudgetWorkspace(front_.get());
   }
 
   //! Create a new iterator
