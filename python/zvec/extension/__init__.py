@@ -13,6 +13,9 @@
 # limitations under the License.
 from __future__ import annotations
 
+from .assetfeed_embedding_function import AssetFeedDenseEmbedding
+from .assetfeed_function import AssetFeedFunctionBase
+from .assetfeed_rerank_function import AssetFeedReRanker
 from .bm25_embedding_function import BM25EmbeddingFunction
 from .embedding_function import DenseEmbeddingFunction, SparseEmbeddingFunction
 from .http_embedding_function import HTTPDenseEmbedding
@@ -34,6 +37,9 @@ from .sentence_transformer_function import SentenceTransformerFunctionBase
 from .sentence_transformer_rerank_function import DefaultLocalReRanker
 
 __all__ = [
+    "AssetFeedDenseEmbedding",
+    "AssetFeedFunctionBase",
+    "AssetFeedReRanker",
     "BM25EmbeddingFunction",
     "CallbackReRanker",
     "DefaultLocalDenseEmbedding",
