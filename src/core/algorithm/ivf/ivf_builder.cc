@@ -20,6 +20,8 @@
 #include "algorithm/cluster/workspace_cluster.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
+#include "utility/budgeted_input_policy.h"
+#include "utility/pq_scratch.h"
 #include "ivf_dumper.h"
 
 namespace zvec {
@@ -505,6 +507,22 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   });
 
+  // The input owns the build policy. Capture it before adapting the holder
+  // for ordinal access. The interface initializes PQ before storage is known.
+  if (turbo_quantizer_ && ShouldBudgetWorkspace(holder.get()) &&
+      !turbo_quantizer_->budget_memory() &&
+      (turbo_quantizer_->type() == turbo::QuantizeType::kPQ ||
+       turbo_quantizer_->type() == turbo::QuantizeType::kPQFast)) {
+    auto params = meta_.quantizer_params();
+    params.set("precompute_sdc", false);
+    turbo_quantizer_->set_memory_policy(true, CreatePqScratch);
+    int status = turbo_quantizer_->init(meta_, params);
+    if (status != 0) {
+      turbo_quantizer_->set_memory_policy(false);
+      return status;
+    }
+  }
+
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
   // iterator pointers may be transient, so merely retaining them is unsafe.
   int ordinal_ret = IndexError_NotImplemented;
@@ -943,7 +961,7 @@ int IVFBuilder::read_vector(size_t id, uint64_t *key, const void **data) {
   return 0;
 }
 
-int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
+int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
   AILEGO_DEFER([&]() {
     if (source_reader_) {
       source_reader_->reset();
@@ -996,8 +1014,10 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
     record_dumped_id = [&](uint32_t id) { dumped_ids.emplace_back(id); };
   }
   if (turbo_quantizer_) {
-    std::string code(turbo_quantizer_->quantized_datapoint_vector_length(),
-                     '\0');
+    ailego::ConditionalBudgetedString code(
+        turbo_quantizer_->quantized_datapoint_vector_length(), '\0',
+        ailego::ConditionalBudgetedAllocator<char>(
+            turbo_quantizer_->budget_memory()));
     for (size_t i = 0; i < labels_.size(); ++i) {
       for (auto id : labels_[i]) {
         uint64_t key = 0;
@@ -1096,6 +1116,8 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
   stats_.set_dumped_count(ivf_dumper->dumped_count());
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFBuilder::prepare_quantizer(IndexThreads *threads) {

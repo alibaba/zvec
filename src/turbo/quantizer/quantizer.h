@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <turbo/preprocessor/preprocessor.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_meta.h>
@@ -24,6 +25,10 @@
 #include "distance.h"
 
 namespace zvec {
+namespace ailego {
+class LloydClusterMatrixStorage;
+}  // namespace ailego
+
 namespace turbo {
 
 using namespace zvec::core;
@@ -90,6 +95,27 @@ class Quantizer {
   typedef std::shared_ptr<Quantizer> Pointer;
 
   virtual ~Quantizer() = default;
+
+  // Runtime policy supplied by the owning index before init(). Never persist
+  // the storage backend in a codebook or infer it from a process-wide limit.
+  using ScratchFactory = int (*)(
+      size_t bytes, std::shared_ptr<ailego::LloydClusterMatrixStorage> *out);
+
+  void set_memory_policy(bool budgeted, ScratchFactory scratch = nullptr) {
+    set_memory_policy(budgeted ? ailego::AllocationBudget::kWorkspace
+                               : ailego::AllocationBudget::kHeap,
+                      scratch);
+  }
+
+  void set_memory_policy(ailego::AllocationBudget budget,
+                         ScratchFactory scratch = nullptr) {
+    budget_ = budget;
+    scratch_ = scratch;
+  }
+
+  bool budget_memory() const {
+    return budget_ != ailego::AllocationBudget::kHeap;
+  }
 
   //! Initialize quantizer with index metadata and parameters
   virtual int init(const IndexMeta &meta, const ailego::Params &params) = 0;
@@ -245,6 +271,14 @@ class Quantizer {
     return 0;
   }
 
+  // A non-zero size advertises streaming support for the current model.
+  virtual size_t serialized_size() const {
+    return 0;
+  }
+  virtual int serialize_to(const SerializationSink &) const {
+    return kErrUnsupported;
+  }
+
   //! Deserialize quantizer parameters
   virtual int deserialize(std::string & /*in*/) {
     return 0;
@@ -286,6 +320,8 @@ class Quantizer {
     return MetricType::kUnknown;
   }
 
+  ailego::AllocationBudget budget_{ailego::AllocationBudget::kHeap};
+  ScratchFactory scratch_{nullptr};
   QuantizeType type_;
   uint32_t extra_meta_size_{0};
 };

@@ -54,8 +54,6 @@ class PqFastQuantizer : public Quantizer,
  public:
   PqFastQuantizer() : Quantizer(QuantizeType::kPQFast) {}
 
-  ~PqFastQuantizer() override = default;
-
   int init(const IndexMeta &meta, const ailego::Params &params) override;
 
   const IndexMeta &meta() const override {
@@ -169,6 +167,8 @@ class PqFastQuantizer : public Quantizer,
   }
 
   int serialize(std::string *out) const override;
+  size_t serialized_size() const override;
+  int serialize_to(const SerializationSink &sink) const override;
 
   int deserialize(std::string &in) override;
 
@@ -176,6 +176,7 @@ class PqFastQuantizer : public Quantizer,
 
  private:
   friend struct PqTraining;
+  int load_model(const void *data, size_t len);
   size_t chunk_dim(size_t) const {
     return sub_dim_;
   }

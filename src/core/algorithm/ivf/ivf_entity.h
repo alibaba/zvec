@@ -13,6 +13,8 @@
 // limitations under the License.
 #pragma once
 
+#include <zvec/ailego/buffer/budgeted_buffer.h>
+
 #include <string_view>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
@@ -447,7 +449,7 @@ class IVFEntity {
   // kernels; it must not change query transformation or provider decoding.
   turbo::Quantizer::Pointer distance_quantizer_{};
   // Each context owns its entity clone and therefore its query buffer/LUT.
-  std::string query_encoding_{};
+  ailego::BudgetedStringBuffer query_encoding_;
   turbo::DistanceImpl query_distance_{};
   turbo::PackedCodeQuantizer *packed_quantizer_{nullptr};
   // Non-owning view into query_encoding_; both belong to this context.

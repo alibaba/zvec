@@ -15,8 +15,10 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <utility>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/turbo/turbo.h>
 
 namespace zvec {
@@ -44,6 +46,21 @@ class DistanceImpl {
         query_storage_(std::move(quantized_query)),
         dim_(dim) {}
 
+  // Keep the charge with the immutable query bytes, including across
+  // copies of a handle and replacement of the quantizer's codebook.
+  DistanceImpl(DistanceFunc func, BatchDistanceFunc batch_func,
+               const void *query, size_t bytes, size_t dim, bool budgeted)
+      : func_(std::move(func)), batch_func_(std::move(batch_func)), dim_(dim) {
+    if (budgeted) {
+      auto buffer = std::make_shared<ailego::BudgetedStringBuffer>();
+      buffer->reserve(bytes);
+      buffer->data.assign(static_cast<const char *>(query), bytes);
+      budgeted_query_ = std::move(buffer);
+    } else {
+      query_storage_.assign(static_cast<const char *>(query), bytes);
+    }
+  }
+
   //! Whether the handle is ready to compute distances.
   bool valid() const {
     return static_cast<bool>(func_);
@@ -57,7 +74,7 @@ class DistanceImpl {
   //! Compute the distance between the stored query and `candidate`.
   float operator()(const void *candidate) const {
     float d = 0.0f;
-    func_(candidate, query_storage_.data(), dim_, &d);
+    func_(candidate, query_storage().data(), dim_, &d);
     return d;
   }
 
@@ -66,18 +83,18 @@ class DistanceImpl {
   //! is bound.
   void batch(const void **candidates, size_t num, float *out) const {
     if (batch_func_) {
-      batch_func_(candidates, query_storage_.data(), num, dim_, out, nullptr);
+      batch_func_(candidates, query_storage().data(), num, dim_, out, nullptr);
       return;
     }
     for (size_t i = 0; i < num; ++i) {
       out[i] = 0.0f;
-      func_(candidates[i], query_storage_.data(), dim_, out + i);
+      func_(candidates[i], query_storage().data(), dim_, out + i);
     }
   }
 
   //! Access the quantized query bytes (for pairwise helpers).
   const std::string &query_storage() const {
-    return query_storage_;
+    return budgeted_query_ ? budgeted_query_->data : query_storage_;
   }
 
   size_t dim() const {
@@ -100,6 +117,7 @@ class DistanceImpl {
   DistanceFunc func_{};
   BatchDistanceFunc batch_func_{};
   std::string query_storage_{};
+  std::shared_ptr<const ailego::BudgetedStringBuffer> budgeted_query_;
   size_t dim_{0};
 };
 

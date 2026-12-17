@@ -730,6 +730,10 @@ int IVFEntity::load_quantizer(const IndexStorage::Pointer &container) {
               meta_.quantizer_name().c_str());
     return IndexError_NoExist;
   }
+  if (container->vec_buffer_pool() &&
+      (quantizer->type() == turbo::QuantizeType::kPQ ||
+       quantizer->type() == turbo::QuantizeType::kPQFast))
+    quantizer->set_memory_policy(true);
   ret = quantizer->init(raw_meta, meta_.quantizer_params());
   ivf_check_with_msg(ret, "Failed to initialize Turbo IVF quantizer");
   const bool matched_input =
@@ -750,7 +754,7 @@ int IVFEntity::load_quantizer(const IndexStorage::Pointer &container) {
   if (segment->data_size() != 0) {
     IndexStorage::MemoryBlock data;
     if (segment->read(0, data, segment->data_size()) != segment->data_size()) {
-      return IndexError_ReadData;
+      return segment->read_error();
     }
     ret = quantizer->deserialize(data.data(), segment->data_size());
     ivf_check_with_msg(ret, "Failed to restore Turbo IVF quantizer");
@@ -785,7 +789,7 @@ int IVFEntity::load_quantizer(const IndexStorage::Pointer &container) {
   return 0;
 }
 
-int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) {
+int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) try {
   if (distance_quantizer_) {
     // The legacy pipeline has already converted the query to the posting
     // layout.
@@ -797,8 +801,12 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) {
   }
   query_distance_ = turbo::DistanceImpl{};
   packed_query_ = {};
-  query_encoding_.reserve(quantizer_->quantized_query_vector_length());
-  auto &encoded = query_encoding_;
+  const size_t bytes = quantizer_->quantized_query_vector_length();
+  if (quantizer_->budget_memory())
+    query_encoding_.reserve(bytes);
+  else
+    query_encoding_.data.reserve(bytes);
+  auto &encoded = query_encoding_.data;
   encoded.clear();
   IndexQueryMeta encoded_meta;
   int ret = quantizer_->quantize(query, qmeta, &encoded, &encoded_meta);
@@ -817,6 +825,8 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) {
     return IndexError_Unsupported;
   }
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFEntity::load(const IndexStorage::Pointer &container) {
