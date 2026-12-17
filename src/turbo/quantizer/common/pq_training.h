@@ -48,22 +48,17 @@ struct PqTraining {
                            pq.memory_policy());
   }
 
-  // Keep the supplied quantizer's training options. The index descriptor
-  // may omit centering, OPQ and worker settings.
+  // IVF and DiskANN use ADC on both storage backends. Keep the caller's
+  // training options and let graph users request SDC via prepare_build().
   static int TrainForBuild(Quantizer &target, core::IndexHolder::Pointer input,
                            uint32_t workers, ailego::AllocationBudget budget,
                            ScratchFactory scratch) {
-    if (auto *pq = dynamic_cast<PqInt8Quantizer *>(&target)) {
-      // Preserve the heap caller's SDC preference. Pooled builds use ADC.
-      return TrainConfigured(
-          *pq, std::move(input), pq->thread_count_, scratch, budget,
-          /*precompute_sdc=*/budget == ailego::AllocationBudget::kHeap);
-    }
-    if (auto *pq = dynamic_cast<PqInt4Quantizer *>(&target)) {
-      // IVF uses ADC. Graph builders can request SDC via prepare_build().
-      return TrainConfigured(*pq, std::move(input), pq->thread_count_, scratch,
+    auto train = [&](auto &pq) {
+      return TrainConfigured(pq, std::move(input), pq.thread_count_, scratch,
                              budget, /*precompute_sdc=*/false);
-    }
+    };
+    if (auto *pq = dynamic_cast<PqInt8Quantizer *>(&target)) return train(*pq);
+    if (auto *pq = dynamic_cast<PqInt4Quantizer *>(&target)) return train(*pq);
     if (auto *pq = dynamic_cast<PqFastQuantizer *>(&target))
       return TrainConfigured(*pq, std::move(input), workers, scratch, budget);
     return kErrUnsupported;
@@ -71,8 +66,8 @@ struct PqTraining {
 
   template <class Pq>
   static int Allocate(const Pq &pq, PqModel &model) {
-    model.centroids.resize(static_cast<size_t>(pq.original_dim_) *
-                           Pq::kNumCentroids * pq.element_size());
+    model.allocate_centroids(static_cast<size_t>(pq.original_dim_) *
+                             Pq::kNumCentroids * pq.element_size());
     return model.opq.initialize_rotation();
   }
 
@@ -127,17 +122,17 @@ struct PqTraining {
       candidate.opq = live.opq.make_training_copy(budget);
       // Only an unused init() buffer can be lent to the first training run.
       // train, deserialize and import all populate the cache on success.
-      bool borrowed = !live.centroids.empty() &&
-                      live.centroid_ptrs_cache.empty() &&
-                      live.centroids.get_allocator().budget() == budget;
-      if (live.centroids.empty()) {
+      bool borrowed = live.centroids && live.centroid_ptrs_cache.empty() &&
+                      live.memory_policy() == budget;
+      if (!live.centroids) {
         if (int ret = Allocate(pq, candidate); ret != 0) return ret;
       } else if (!borrowed) {
-        candidate.centroids.resize(live.centroids.size());
+        candidate.allocate_centroids(live.centroids->size());
       }
       auto restore = ailego::ScopeGuard::Make([&] {
         if (borrowed) {
-          std::fill(candidate.centroids.begin(), candidate.centroids.end(), 0);
+          std::fill(candidate.centroids->begin(), candidate.centroids->end(),
+                    0);
           live.centroids.swap(candidate.centroids);
         }
       });
@@ -261,7 +256,7 @@ struct PqTraining {
     const size_t stride =
         static_cast<size_t>(pq.original_dim_) * pq.element_size();
     if (!num || !stride) return kErrUnsupported;
-    const auto budget = model.centroids.get_allocator().budget();
+    const auto budget = model.memory_policy();
     const bool budgeted = budget == ailego::AllocationBudget::kWorkspace;
     ailego::ConditionalBudgetedVector<uint8_t> data{
         ailego::ConditionalBudgetedAllocator<uint8_t>(budget)};
@@ -392,8 +387,8 @@ struct PqTraining {
       auto train = [&](auto *typed) {
         return TrainChunk(typed, rows, num, stride, offset, d,
                           Pq::kNumCentroids, max_iters, pq.markov_chain_length_,
-                          pq.epsilon_, model.centroids.data(),
-                          model.centroids.get_allocator().budget());
+                          pq.epsilon_, model.centroids->data(),
+                          model.memory_policy());
       };
       return pq.input_data_type_ == DataType::kFp16
                  ? train(static_cast<const ailego::Float16 *>(data))

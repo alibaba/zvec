@@ -21,8 +21,8 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_meta.h>
 // Rooted at src/ so this header stays includable from core (ivf_entity).
-#include <turbo/quantizer/common/pq_model.h>
 #include <turbo/quantizer/common/pq_quantizer/precompute_table_quantizer.h>
+#include <turbo/quantizer/common/pq_sdc.h>
 #include <turbo/quantizer/quantizer.h>
 
 namespace zvec {
@@ -68,13 +68,8 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   // Rebuild the centroid-pair table for SDC before graph inserts.
   // Read-only ADC queries use their own LUT and do not need this table.
-  int prepare_build() override try {
-    if (!model_.dist_table || model_.dist_table->empty()) {
-      compute_dist_table(model_);
-    }
-    return 0;
-  } catch (const std::bad_alloc &) {
-    return core::IndexError_NoMemory;
+  int prepare_build() override {
+    return PqSdc::Prepare(*this);
   }
 
   size_t quantized_datapoint_vector_length() const override {
@@ -183,6 +178,7 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   }
 
   friend struct PqTraining;
+  friend struct PqSdc;
   int load_model(const void *data, size_t len);
 
 
@@ -202,9 +198,6 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   //! Subtract the pre-computed global mean from a single vector.
   template <typename T>
   void subtract_center(T *vec) const;
-
-  //! Compute the centroid-to-centroid distance table for SDC.
-  void compute_dist_table(PqModel &model) const;
 
   //! Compute the squared norms of all sub-centroids ([num_chunk * 256]).
   //! Called after train() and deserialize() when centroids are available.

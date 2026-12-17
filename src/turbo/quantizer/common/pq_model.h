@@ -31,13 +31,20 @@ struct PqModel {
 
   explicit PqModel(
       ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap)
-      : centroids(ailego::ConditionalBudgetedAllocator<uint8_t>(budget)),
-        centroid(ailego::ConditionalBudgetedAllocator<float>(budget)),
+      : centroid(ailego::ConditionalBudgetedAllocator<float>(budget)),
         opq(budget),
         centroid_ptrs_cache(
             ailego::ConditionalBudgetedAllocator<Chunk>(budget)),
         sub_centroid_norms(
             ailego::ConditionalBudgetedAllocator<float>(budget)) {}
+
+  void allocate_centroids(size_t bytes) {
+    centroids = std::make_shared<Vector<uint8_t>>(bytes, allocator<uint8_t>());
+  }
+
+  ailego::AllocationBudget memory_policy() const {
+    return centroid.get_allocator().budget();
+  }
 
   void resize_cache(size_t chunks) {
     centroid_ptrs_cache.resize(chunks, Chunk(allocator<const void *>()));
@@ -45,14 +52,16 @@ struct PqModel {
 
   template <class T>
   ailego::ConditionalBudgetedAllocator<T> allocator() const {
-    return ailego::ConditionalBudgetedAllocator<T>(centroids.get_allocator());
+    return ailego::ConditionalBudgetedAllocator<T>(centroid.get_allocator());
   }
 
   PqModel(PqModel &&) = default;
   PqModel &operator=(PqModel &&) = default;
 
   // Consecutive [kNumCentroids][chunk_dim(m)] blocks of fp32 or fp16.
-  Vector<uint8_t> centroids;
+  // Only an unpublished training candidate writes these bytes. Direct
+  // symmetric handles share them as const across model replacement.
+  std::shared_ptr<Vector<uint8_t>> centroids;
   Vector<float> centroid;  // Optional global mean.
   PqOpq opq;
   Vector<Chunk> centroid_ptrs_cache;

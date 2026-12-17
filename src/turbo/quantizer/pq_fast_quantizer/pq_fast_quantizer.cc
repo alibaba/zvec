@@ -172,7 +172,7 @@ int PqFastQuantizer::configure(const IndexMeta &meta,
 void PqFastQuantizer::build_centroid_ptrs_cache(PqModel &model) const {
   const size_t k = kNumCentroids;
   const size_t d = sub_dim_;
-  const uint8_t *base = model.centroids.data();
+  const uint8_t *base = model.centroids->data();
   const size_t type_size = element_size();
   model.resize_cache(num_chunk_);
   for (uint32_t m = 0; m < num_chunk_; ++m) {
@@ -476,7 +476,7 @@ int PqFastQuantizer::build_centroid_distance_table(const void *centroids,
     return kErrUnsupported;
   }
   if (centroids == nullptr || centroid_num == 0 || table == nullptr ||
-      num_chunk_ == 0 || model_.centroids.empty() ||
+      num_chunk_ == 0 || !model_.centroids ||
       model_.sub_centroid_norms.empty()) {
     return kErrInvalidArgument;
   }
@@ -540,7 +540,7 @@ int PqFastQuantizer::quantize_precomputed_query(const void *query,
   if (use_zero_mean_) {
     return kErrUnsupported;
   }
-  if (query == nullptr || out == nullptr || model_.centroids.empty() ||
+  if (query == nullptr || out == nullptr || !model_.centroids ||
       qmeta.unit_size() != sizeof(float)) {
     return kErrInvalidArgument;
   }
@@ -776,16 +776,15 @@ int PqFastQuantizer::serialize(std::string *out) const {
 }
 
 size_t PqFastQuantizer::serialized_size() const {
-  if (!initialized_ || model_.centroids.empty()) return 0;
+  if (!initialized_ || !model_.centroids) return 0;
   return sizeof(QuantizerSerHeader) + sizeof(PqFastSerPayload) +
-         model_.centroids.size() +
+         model_.centroids->size() +
          (use_zero_mean_ ? model_.centroid.size() * sizeof(float) : 0) +
          model_.opq.serialized_size();
 }
 
 int PqFastQuantizer::serialize_to(const SerializationSink &sink) const {
-  if (!sink || !initialized_ || model_.centroids.empty())
-    return kErrUnsupported;
+  if (!sink || !initialized_ || !model_.centroids) return kErrUnsupported;
   QuantizerSerHeader hdr{};
   hdr.magic = kQuantizerMagic;
   hdr.version = kQuantizerSerVersion;
@@ -803,7 +802,7 @@ int PqFastQuantizer::serialize_to(const SerializationSink &sink) const {
   payload.input_data_type = static_cast<uint8_t>(input_data_type_);
   payload.rotate_type = model_.opq.rotate_type();
 
-  const size_t centroids_bytes = model_.centroids.size();
+  const size_t centroids_bytes = model_.centroids->size();
   const size_t centroid_bytes =
       use_zero_mean_ ? model_.centroid.size() * sizeof(float) : 0;
   const uint64_t payload_bytes = uint64_t{sizeof(payload)} + centroids_bytes +
@@ -814,7 +813,7 @@ int PqFastQuantizer::serialize_to(const SerializationSink &sink) const {
   int ret = sink(&hdr, sizeof(hdr));
   if (ret == 0) ret = sink(&payload, sizeof(payload));
   if (ret == 0)
-    ret = WriteSerialized(sink, model_.centroids.data(), centroids_bytes);
+    ret = WriteSerialized(sink, model_.centroids->data(), centroids_bytes);
   if (ret == 0 && centroid_bytes)
     ret = WriteSerialized(sink, model_.centroid.data(), centroid_bytes);
   if (ret == 0) ret = model_.opq.serialize_to(sink);
@@ -875,8 +874,8 @@ int PqFastQuantizer::load_model(const void *data, size_t len) {
       centroids_bytes + centroid_bytes) {
     return kErrUnsupported;
   }
-  model_.centroids.resize(centroids_bytes);
-  std::memcpy(model_.centroids.data(), ptr, centroids_bytes);
+  model_.allocate_centroids(centroids_bytes);
+  std::memcpy(model_.centroids->data(), ptr, centroids_bytes);
   ptr += centroids_bytes;
 
   // Restore zero-mean centroid if centering was enabled.
