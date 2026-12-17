@@ -214,9 +214,8 @@ std::optional<bool> DocFilter::get_forward_bit(uint64_t id) const {
     }
     rows_seen += arr->length();
   }
-  LOG_ERROR("ID is out or range: id[%zu] count[%zu]", (size_t)id,
-            (size_t)rows_seen);
-  return std::nullopt;
+  record_read_error(arrow::Status::IndexError("Row outside forward bitmap"));
+  return false;
 }
 
 std::optional<std::vector<uint64_t>> DocFilter::get_bf_by_keys_and_update(

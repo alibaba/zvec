@@ -1887,6 +1887,23 @@ TEST_P(ForwardFilterReadTest, LiteralPredicatesAreEvaluatedOnBothPaths) {
   }
 }
 
+TEST_P(ForwardFilterReadTest, BitmapRejectsRowsInsertedAfterScan) {
+  namespace ac = arrow::acero;
+  ASSERT_NO_FATAL_FAILURE(create(24));
+  auto plan = std::make_unique<ac::Declaration>(
+      "record_batch_reader_source",
+      ac::RecordBatchReaderSourceNodeOptions{segment_->scan({"flag"})});
+  sqlengine::DocFilter candidate(segment_,
+                                 std::make_shared<sqlengine::QueryInfo>(),
+                                 std::move(plan), nullptr);
+  ASSERT_TRUE(candidate.compute_filter().ok());
+  auto doc = TestHelper::CreateDoc(24, *schema_);
+  doc.set<bool>("flag", false);
+  ASSERT_TRUE(segment_->insert(doc).ok());
+  EXPECT_TRUE(candidate.is_filtered(24));
+  EXPECT_EQ(candidate.read_status().code(), StatusCode::INTERNAL_ERROR);
+}
+
 TEST_P(IpcForwardFilterReadTest, MissingViewRowFailsRecall) {
   ASSERT_NO_FATAL_FAILURE(create(24));
   ASSERT_NO_FATAL_FAILURE(reopen_persisted());
