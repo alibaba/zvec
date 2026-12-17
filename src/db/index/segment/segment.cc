@@ -158,7 +158,18 @@ class SegmentImpl : public Segment,
                      std::nullopt,
                  bool include_vector = true) override;
 
+  Result<Doc::Ptr> fetch_doc_result(
+      uint64_t g_doc_id,
+      const std::optional<std::vector<std::string>> &output_fields =
+          std::nullopt,
+      bool include_vector = true) override;
+
   DocPtrList fetch_batch(
+      const std::vector<uint64_t> &doc_ids,
+      const std::optional<std::vector<std::string>> &output_fields,
+      bool include_vector) override;
+
+  Result<DocPtrList> fetch_batch_result(
       const std::vector<uint64_t> &doc_ids,
       const std::optional<std::vector<std::string>> &output_fields,
       bool include_vector) override;
@@ -260,11 +271,12 @@ class SegmentImpl : public Segment,
 
   Status destroy() override;
 
-  TablePtr fetch(const std::vector<std::string> &columns,
-                 const std::vector<int> &segment_doc_ids) const override;
+  arrow::Result<TablePtr> fetch(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &segment_doc_ids) const override;
 
-  ExecBatchPtr fetch(const std::vector<std::string> &columns,
-                     int segment_doc_id) const override;
+  arrow::Result<ExecBatchPtr> fetch(const std::vector<std::string> &columns,
+                                    int segment_doc_id) const override;
 
   arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) override;
@@ -354,9 +366,9 @@ class SegmentImpl : public Segment,
 
   bool validate(const std::vector<std::string> &columns) const;
 
-  Doc::Ptr fetch_direct_doc_unsafe(const std::vector<std::string> &columns,
-                                   const std::shared_ptr<arrow::Schema> &schema,
-                                   int row) const;
+  arrow::Result<Doc::Ptr> fetch_direct_doc_unsafe(
+      const std::vector<std::string> &columns,
+      const std::shared_ptr<arrow::Schema> &schema, int row) const;
 
   std::vector<std::string> fetch_columns(
       const std::optional<std::vector<std::string>> &output_fields) const;
@@ -386,23 +398,26 @@ class SegmentImpl : public Segment,
 
   // Require seg_mtx_; the public fetch() overloads take it before entering, so
   // a nested fetch never locks it twice.
-  TablePtr fetch_unsafe(const std::vector<std::string> &columns,
-                        const std::vector<int> &segment_doc_ids) const;
-  ExecBatchPtr fetch_exec_unsafe(const std::vector<std::string> &columns,
-                                 int segment_doc_id) const;
-  TablePtr fetch_normal(const std::vector<std::string> &columns,
-                        const std::shared_ptr<arrow::Schema> &result_schema,
-                        const std::vector<int> &segment_doc_ids) const;
-  TablePtr fetch_shared_block(
+  arrow::Result<TablePtr> fetch_unsafe(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &segment_doc_ids) const;
+  arrow::Result<ExecBatchPtr> fetch_exec_unsafe(
+      const std::vector<std::string> &columns, int segment_doc_id) const;
+  arrow::Result<TablePtr> fetch_normal(
+      const std::vector<std::string> &columns,
+      const std::shared_ptr<arrow::Schema> &result_schema,
+      const std::vector<int> &segment_doc_ids) const;
+  arrow::Result<TablePtr> fetch_shared_block(
       const std::vector<std::string> &columns,
       const std::shared_ptr<arrow::Schema> &result_schema,
       const std::vector<int> &segment_doc_ids) const;
 
   // For performance tuning
-  TablePtr fetch_perf(const std::vector<std::string> &columns,
-                      const std::shared_ptr<arrow::Schema> &result_schema,
-                      const std::vector<int> &segment_doc_ids,
-                      const std::vector<uint64_t> &chunk_offsets) const;
+  arrow::Result<TablePtr> fetch_perf(
+      const std::vector<std::string> &columns,
+      const std::shared_ptr<arrow::Schema> &result_schema,
+      const std::vector<int> &segment_doc_ids,
+      const std::vector<uint64_t> &chunk_offsets) const;
 
   const std::vector<uint64_t> *get_fetch_perf_chunk_offsets(
       const std::vector<std::string> &columns) const;
@@ -1238,45 +1253,62 @@ void SegmentImpl::invalidate_fetch_projection() {
                              std::memory_order_release);
 }
 
-Doc::Ptr SegmentImpl::fetch_direct_doc_unsafe(
+arrow::Result<Doc::Ptr> SegmentImpl::fetch_direct_doc_unsafe(
     const std::vector<std::string> &columns,
     const std::shared_ptr<arrow::Schema> &schema, int row) const {
   const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
   const auto &offsets = get_persist_block_offsets(BlockType::SCALAR);
   if (row < 0 || blocks.empty() || blocks.size() != offsets.size() ||
       blocks.size() != persist_stores_.size())
-    return nullptr;
+    return Doc::Ptr(nullptr);
   // calculate_block_offsets() builds cumulative scalar offsets. The size
   // check above excludes layouts where blocks without the anchor column were
   // skipped. A single-row Fetch only needs to validate its selected block.
   const auto end = std::upper_bound(offsets.begin(), offsets.end(), row);
-  if (end == offsets.begin()) return nullptr;
+  if (end == offsets.begin()) return Doc::Ptr(nullptr);
   const size_t i = end - offsets.begin() - 1;
   if (static_cast<uint64_t>(row - offsets[i]) >= blocks[i].doc_count_)
-    return nullptr;
+    return Doc::Ptr(nullptr);
   // Keep this metadata check: a dropped/re-added column can still be present
   // in an old physical file while being absent from this block logically.
   for (const auto &column : columns) {
-    if (!blocks[i].contain_column(column)) return nullptr;
+    if (!blocks[i].contain_column(column)) return Doc::Ptr(nullptr);
   }
   auto *store =
       dynamic_cast<BufferPoolForwardStore *>(persist_stores_[i].get());
-  return store ? store->fetch_doc(columns, schema, row - offsets[i],
-                                  doc_ids_[row])
-               : nullptr;
+  return store ? store->fetch_doc_result(columns, schema, row - offsets[i],
+                                         doc_ids_[row])
+               : arrow::Result<Doc::Ptr>(Doc::Ptr(nullptr));
 }
+
+namespace {
+Status ForwardReadError(const arrow::Status &status) {
+  if (status.IsOutOfMemory()) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED, status.message());
+  }
+  return Status::InternalError("Forward read failed: ", status.ToString());
+}
+}  // namespace
 
 Doc::Ptr SegmentImpl::fetch(
     uint64_t g_doc_id,
     const std::optional<std::vector<std::string>> &output_fields,
     bool include_vector) {
+  auto result = fetch_doc_result(g_doc_id, output_fields, include_vector);
+  return result.has_value() ? std::move(result.value()) : nullptr;
+}
+
+Result<Doc::Ptr> SegmentImpl::fetch_doc_result(
+    uint64_t g_doc_id,
+    const std::optional<std::vector<std::string>> &output_fields,
+    bool include_vector) try {
   // Shared so concurrent Fetch calls do not serialize.
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
 
   if (g_doc_id > segment_meta_->max_doc_id()) {
     LOG_ERROR("g_doc_id[%zu] not exist in segment[%d] ", (size_t)g_doc_id,
               id());
-    return nullptr;
+    return Doc::Ptr(nullptr);
   }
 
   int segment_doc_id = 0;
@@ -1289,7 +1321,7 @@ Doc::Ptr SegmentImpl::fetch(
         "max_doc_id[%zu], meta[%s]",
         (size_t)g_doc_id, doc_ids_.size(), (size_t)doc_ids_.front(),
         (size_t)doc_ids_.back(), segment_meta_->to_string_formatted().c_str());
-    return nullptr;
+    return Doc::Ptr(nullptr);
   }
 
   FetchProjection local_projection;
@@ -1297,39 +1329,44 @@ Doc::Ptr SegmentImpl::fetch(
   const FetchProjection *projection;
   if (!output_fields.has_value()) {
     cached_projection = default_fetch_projection();
-    if (!cached_projection) return nullptr;
+    if (!cached_projection) return Doc::Ptr(nullptr);
     projection = cached_projection.get();
   } else {
     if (!build_fetch_projection(output_fields, local_projection))
-      return nullptr;
+      return Doc::Ptr(nullptr);
     projection = &local_projection;
   }
   const auto &forward_columns = projection->columns;
   const auto &result_schema = projection->schema;
 
   if (!include_vector && !options_.enable_mmap_) {
-    if (auto doc = fetch_direct_doc_unsafe(forward_columns, result_schema,
-                                           segment_doc_id)) {
-      return doc;
-    }
+    auto direct =
+        fetch_direct_doc_unsafe(forward_columns, result_schema, segment_doc_id);
+    if (!direct.ok())
+      return tl::make_unexpected(ForwardReadError(direct.status()));
+    if (*direct) return *direct;
   }
 
   // fetch forward columns
-  auto exec_batch = fetch_exec_unsafe(forward_columns, segment_doc_id);
+  auto exec_batch_res = fetch_exec_unsafe(forward_columns, segment_doc_id);
+  if (!exec_batch_res.ok()) {
+    return tl::make_unexpected(ForwardReadError(exec_batch_res.status()));
+  }
+  auto exec_batch = std::move(*exec_batch_res);
   if (!exec_batch) {
     LOG_ERROR("Fetch failed, doc_id: %zu", (size_t)g_doc_id);
-    return nullptr;
+    return Doc::Ptr(nullptr);
   }
   if (exec_batch->length != 1) {
     LOG_ERROR("Fetch failed, doc_id: %zu, num_rows: %zu != 1", (size_t)g_doc_id,
               (size_t)exec_batch->length);
-    return nullptr;
+    return Doc::Ptr(nullptr);
   }
 
   if (exec_batch->num_values() != (int)forward_columns.size()) {
     LOG_ERROR("table column size error, expect %zu, actual %d",
               forward_columns.size(), exec_batch->num_values());
-    return nullptr;
+    return Doc::Ptr(nullptr);
   }
 
   auto doc = std::make_shared<Doc>();
@@ -1340,7 +1377,7 @@ Doc::Ptr SegmentImpl::fetch(
     doc->set_doc_id(doc_id_scalar->value);
   } else {
     LOG_ERROR("Global doc id scalar is not of int64 type");
-    return nullptr;
+    return Doc::Ptr(nullptr);
   }
 
   // column 1 is the uid(pk)
@@ -1349,7 +1386,7 @@ Doc::Ptr SegmentImpl::fetch(
     doc->set_pk(std::string(str_scalar->view()));
   } else {
     LOG_ERROR("Primary key scalar is not of string type");
-    return nullptr;
+    return Doc::Ptr(nullptr);
   }
 
   // other forward columns
@@ -1516,7 +1553,7 @@ Doc::Ptr SegmentImpl::fetch(
               "vector indexer fetch failed, block_doc_id: %d, block_idx: %d, "
               "segment_doc_id: %d",
               block_doc_id, block_idx, segment_doc_id);
-          return nullptr;
+          return Doc::Ptr(nullptr);
         }
         const auto &vector_buffer = fetch_result.value();
         auto status =
@@ -1567,19 +1604,30 @@ Doc::Ptr SegmentImpl::fetch(
   }
 
   return doc;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient memory to fetch document"));
 }
 
 DocPtrList SegmentImpl::fetch_batch(
     const std::vector<uint64_t> &doc_ids,
     const std::optional<std::vector<std::string>> &output_fields,
     bool include_vector) {
+  auto result = fetch_batch_result(doc_ids, output_fields, include_vector);
+  return result.has_value() ? std::move(result.value()) : DocPtrList{};
+}
+
+Result<DocPtrList> SegmentImpl::fetch_batch_result(
+    const std::vector<uint64_t> &doc_ids,
+    const std::optional<std::vector<std::string>> &output_fields,
+    bool include_vector) try {
   if (include_vector || doc_ids.size() < 2) {
-    return Segment::fetch_batch(doc_ids, output_fields, include_vector);
+    return Segment::fetch_batch_result(doc_ids, output_fields, include_vector);
   }
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-  auto fallback = [&]() {
+  auto fallback = [&]() -> Result<DocPtrList> {
     lock.unlock();
-    return Segment::fetch_batch(doc_ids, output_fields, include_vector);
+    return Segment::fetch_batch_result(doc_ids, output_fields, include_vector);
   };
   const auto columns = fetch_columns(output_fields);
   // Separate column files retain the existing reconstruction and error
@@ -1611,7 +1659,11 @@ DocPtrList SegmentImpl::fetch_batch(
     positions.push_back(pos);
   }
   if (rows.empty()) return result;
-  auto table = fetch_unsafe(columns, rows);
+  auto table_res = fetch_unsafe(columns, rows);
+  if (!table_res.ok()) {
+    return tl::make_unexpected(ForwardReadError(table_res.status()));
+  }
+  auto table = std::move(*table_res);
   if (!table || table->num_rows() != static_cast<int64_t>(rows.size()) ||
       table->num_columns() != static_cast<int>(columns.size()) ||
       !table->Validate().ok()) {
@@ -1651,6 +1703,9 @@ DocPtrList SegmentImpl::fetch_batch(
     result[positions[row]] = std::move(docs[row]);
   }
   return result;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient memory to fetch documents"));
 }
 
 CombinedVectorColumnIndexer::Ptr SegmentImpl::get_combined_vector_indexer(
@@ -2629,7 +2684,7 @@ bool SegmentImpl::validate(const std::vector<std::string> &columns) const {
   return true;
 }
 
-TablePtr SegmentImpl::fetch_perf(
+arrow::Result<TablePtr> SegmentImpl::fetch_perf(
     const std::vector<std::string> &columns,
     const std::shared_ptr<arrow::Schema> &result_schema,
     const std::vector<int> &segment_doc_ids,
@@ -2658,14 +2713,14 @@ TablePtr SegmentImpl::fetch_perf(
     if (segment_doc_id < 0 ||
         static_cast<uint64_t>(segment_doc_id) >= segment_meta_->doc_count()) {
       LOG_ERROR("Segment doc ID %d is out of bounds", segment_doc_id);
-      return nullptr;
+      return arrow::Status::IndexError("Segment doc ID out of bounds");
     }
 
     auto it = std::upper_bound(chunk_offsets.begin(), chunk_offsets.end(),
                                segment_doc_id);
     if (it == chunk_offsets.begin() || it == chunk_offsets.end()) {
       LOG_ERROR("Segment doc ID %d is out of chunk bounds", segment_doc_id);
-      return nullptr;
+      return arrow::Status::IndexError("Segment doc ID outside chunk bounds");
     }
     int chunk_index =
         static_cast<int>(std::distance(chunk_offsets.begin(), it) - 1);
@@ -2683,7 +2738,7 @@ TablePtr SegmentImpl::fetch_perf(
         source_column, chunk_row_indices_for_ids, &array);
     if (!status.ok()) {
       LOG_ERROR("BuildArrayFromIndices failed: %s", status.ToString().c_str());
-      return nullptr;
+      return status;
     }
     result_arrays[i] = array;
   }
@@ -2699,13 +2754,13 @@ TablePtr SegmentImpl::fetch_perf(
     auto s = builder.AppendValues(values);
     if (!s.ok()) {
       LOG_ERROR("Failed to append values to builder: %s", s.message().c_str());
-      return nullptr;
+      return s;
     }
     std::shared_ptr<arrow::Array> array;
     s = builder.Finish(&array);
     if (!s.ok()) {
       LOG_ERROR("Failed to finish builder: %s", s.message().c_str());
-      return nullptr;
+      return s;
     }
     result_arrays[segment_row_id_col_index] = array;
   }
@@ -2740,16 +2795,16 @@ const std::vector<uint64_t> *SegmentImpl::get_fetch_perf_chunk_offsets(
              : &state.fetch_offsets[common_layout];
 }
 
-TablePtr SegmentImpl::fetch_shared_block(
+arrow::Result<TablePtr> SegmentImpl::fetch_shared_block(
     const std::vector<std::string> &columns,
     const std::shared_ptr<arrow::Schema> &result_schema,
     const std::vector<int> &segment_doc_ids) const {
-  if (columns.empty() || segment_doc_ids.empty()) return nullptr;
+  if (columns.empty() || segment_doc_ids.empty()) return TablePtr(nullptr);
   size_t row_id_column = columns.size();
   for (size_t i = 0; i < columns.size(); ++i) {
     if (std::find(columns.begin(), columns.begin() + i, columns[i]) !=
         columns.begin() + i) {
-      return nullptr;
+      return TablePtr(nullptr);
     }
     if (columns[i] == LOCAL_ROW_ID) row_id_column = i;
   }
@@ -2760,7 +2815,7 @@ TablePtr SegmentImpl::fetch_shared_block(
     for (const auto &column : columns) {
       if (column != LOCAL_ROW_ID) physical_columns.push_back(column);
     }
-    if (physical_columns.empty()) return nullptr;
+    if (physical_columns.empty()) return TablePtr(nullptr);
   }
   const auto &stored_columns = has_row_id ? physical_columns : columns;
 
@@ -2768,15 +2823,15 @@ TablePtr SegmentImpl::fetch_shared_block(
   const auto &offsets = get_persist_block_offsets(BlockType::SCALAR);
   if (blocks.size() != offsets.size() ||
       blocks.size() != persist_stores_.size()) {
-    return nullptr;
+    return TablePtr(nullptr);
   }
   // All selected columns must have the same contiguous block layout. Map
   // each requested row once, rather than rebuilding a row/column map.
   int64_t persisted_rows = 0;
   for (size_t i = 0; i < blocks.size(); ++i) {
-    if (offsets[i] != persisted_rows) return nullptr;
+    if (offsets[i] != persisted_rows) return TablePtr(nullptr);
     for (const auto &column : stored_columns) {
-      if (!blocks[i].contain_column(column)) return nullptr;
+      if (!blocks[i].contain_column(column)) return TablePtr(nullptr);
     }
     persisted_rows += blocks[i].doc_count_;
   }
@@ -2794,22 +2849,23 @@ TablePtr SegmentImpl::fetch_shared_block(
   } else if (segment_meta_->has_writing_forward_block() && memory_store_) {
     const auto &block = segment_meta_->writing_forward_block().value();
     for (const auto &column : stored_columns) {
-      if (!block.contain_column(column)) return nullptr;
+      if (!block.contain_column(column)) return TablePtr(nullptr);
     }
     begin = persisted_rows;
     end = begin + block.doc_count_;
     store = memory_store_.get();
   }
-  if (!store) return nullptr;
+  if (!store) return TablePtr(nullptr);
 
-  auto finish = [&](arrow::ChunkedArrayVector arrays) -> TablePtr {
+  auto finish =
+      [&](arrow::ChunkedArrayVector arrays) -> arrow::Result<TablePtr> {
     if (has_row_id) {
       // The synthetic ID is segment-local, even for a single persisted block.
       arrow::UInt64Builder builder;
-      if (!builder.Reserve(segment_doc_ids.size()).ok()) return nullptr;
+      ARROW_RETURN_NOT_OK(builder.Reserve(segment_doc_ids.size()));
       for (int row : segment_doc_ids) builder.UnsafeAppend(row);
       auto ids = builder.Finish();
-      if (!ids.ok()) return nullptr;
+      if (!ids.ok()) return ids.status();
       arrays[row_id_column] = std::make_shared<arrow::ChunkedArray>(*ids);
     }
     return arrow::Table::Make(result_schema, std::move(arrays),
@@ -2828,11 +2884,11 @@ TablePtr SegmentImpl::fetch_shared_block(
     }
     return true;
   };
-  auto finish_gather = [&](const TablePtr &table) -> TablePtr {
-    if (!matches(table, segment_doc_ids.size())) return nullptr;
+  auto finish_gather = [&](const TablePtr &table) -> arrow::Result<TablePtr> {
+    if (!matches(table, segment_doc_ids.size())) return TablePtr(nullptr);
     for (const auto &array : table->columns()) {
       if (array->num_chunks() != 1 || array->length() != table->num_rows())
-        return nullptr;
+        return TablePtr(nullptr);
     }
     auto arrays = table->columns();
     if (has_row_id) arrays.insert(arrays.begin() + row_id_column, nullptr);
@@ -2841,13 +2897,18 @@ TablePtr SegmentImpl::fetch_shared_block(
 
   if (std::all_of(segment_doc_ids.begin(), segment_doc_ids.end(),
                   [&](int row) { return row >= begin && row < end; })) {
-    if (begin == 0)
-      return finish_gather(store->fetch(stored_columns, segment_doc_ids));
-    std::vector<int> rows;
-    rows.reserve(segment_doc_ids.size());
-    for (int row : segment_doc_ids)
-      rows.push_back(static_cast<int>(row - begin));
-    return finish_gather(store->fetch(stored_columns, rows));
+    arrow::Result<TablePtr> gathered;
+    if (begin == 0) {
+      gathered = store->fetch_result(stored_columns, segment_doc_ids);
+    } else {
+      std::vector<int> rows;
+      rows.reserve(segment_doc_ids.size());
+      for (int row : segment_doc_ids)
+        rows.push_back(static_cast<int>(row - begin));
+      gathered = store->fetch_result(stored_columns, rows);
+    }
+    ARROW_RETURN_NOT_OK(gathered.status());
+    return finish_gather(*gathered);
   }
 
   // seg_mtx_ keeps stores alive throughout routing and synchronous copies.
@@ -2867,7 +2928,7 @@ TablePtr SegmentImpl::fetch_shared_block(
   std::vector<OutputRun> runs;
   runs.reserve(segment_doc_ids.size());
   for (int row : segment_doc_ids) {
-    if (row < 0) return nullptr;
+    if (row < 0) return TablePtr(nullptr);
     size_t index;
     int64_t block_begin;
     if (row < persisted_rows) {
@@ -2876,12 +2937,12 @@ TablePtr SegmentImpl::fetch_shared_block(
       block_begin = offsets[index];
     } else {
       if (!segment_meta_->has_writing_forward_block() || !memory_store_) {
-        return nullptr;
+        return TablePtr(nullptr);
       }
       const auto &block = segment_meta_->writing_forward_block().value();
-      if (row >= persisted_rows + block.doc_count_) return nullptr;
+      if (row >= persisted_rows + block.doc_count_) return TablePtr(nullptr);
       for (const auto &column : stored_columns) {
-        if (!block.contain_column(column)) return nullptr;
+        if (!block.contain_column(column)) return TablePtr(nullptr);
       }
       index = blocks.size();
       block_begin = persisted_rows;
@@ -2890,7 +2951,7 @@ TablePtr SegmentImpl::fetch_shared_block(
     if (group.rows.empty()) {
       group.store = index == blocks.size() ? memory_store_.get()
                                            : persist_stores_[index].get();
-      if (!group.store) return nullptr;
+      if (!group.store) return TablePtr(nullptr);
     }
     const int64_t offset = group.rows.size();
     group.rows.push_back(static_cast<int>(row - block_begin));
@@ -2921,16 +2982,18 @@ TablePtr SegmentImpl::fetch_shared_block(
         for (int64_t row = 0; row < run.length; ++row)
           selected.emplace_back(output++, run.group->rows[run.offset + row]);
       }
-      auto table = BufferPoolForwardStore::fetch_blocks(stored_columns,
-                                                        requests, output);
-      if (table) return finish_gather(table);
+      ARROW_ASSIGN_OR_RAISE(auto table,
+                            BufferPoolForwardStore::fetch_blocks_result(
+                                stored_columns, requests, output));
+      return finish_gather(table);
     }
   }
 
   for (auto &entry : groups) {
     auto &group = entry.second;
-    group.table = group.store->fetch(stored_columns, group.rows);
-    if (!matches(group.table, group.rows.size())) return nullptr;
+    ARROW_ASSIGN_OR_RAISE(
+        group.table, group.store->fetch_result(stored_columns, group.rows));
+    if (!matches(group.table, group.rows.size())) return TablePtr(nullptr);
   }
   std::vector<std::shared_ptr<arrow::ChunkedArray>> arrays(columns.size());
   for (size_t i = 0; i < stored_columns.size(); ++i) {
@@ -2950,13 +3013,14 @@ TablePtr SegmentImpl::fetch_shared_block(
   return finish(std::move(arrays));
 }
 
-TablePtr SegmentImpl::fetch_normal(
+arrow::Result<TablePtr> SegmentImpl::fetch_normal(
     const std::vector<std::string> &columns,
     const std::shared_ptr<arrow::Schema> &result_schema,
     const std::vector<int> &segment_doc_ids) const {
-  if (auto table =
-          fetch_shared_block(columns, result_schema, segment_doc_ids)) {
-    return table;
+  ARROW_ASSIGN_OR_RAISE(
+      auto shared, fetch_shared_block(columns, result_schema, segment_doc_ids));
+  if (shared) {
+    return shared;
   }
   // Store scalars per column: column_index -> (output_row, scalar)
   std::vector<std::vector<std::pair<int, std::shared_ptr<arrow::Scalar>>>>
@@ -3018,7 +3082,7 @@ TablePtr SegmentImpl::fetch_normal(
 
       LOG_ERROR("Segment doc ID %d not found in segment %d", segment_doc_id,
                 meta()->id());
-      return nullptr;
+      return arrow::Status::ExecutionError("Segment doc ID not found");
     }
   }
 
@@ -3045,10 +3109,12 @@ TablePtr SegmentImpl::fetch_normal(
     std::shared_ptr<arrow::Table> block_table;
     if (block_index >= 0 &&
         block_index < static_cast<int>(persist_stores_.size())) {
-      block_table =
-          persist_stores_[block_index]->fetch(fetch_columns, fetch_block_rows);
+      ARROW_ASSIGN_OR_RAISE(block_table,
+                            persist_stores_[block_index]->fetch_result(
+                                fetch_columns, fetch_block_rows));
     } else if (block_index == -1 && memory_store_) {
-      block_table = memory_store_->fetch(fetch_columns, fetch_block_rows);
+      ARROW_ASSIGN_OR_RAISE(block_table, memory_store_->fetch_result(
+                                             fetch_columns, fetch_block_rows));
     }
 
     // Every request here was routed to a physical block. A failed or
@@ -3057,7 +3123,7 @@ TablePtr SegmentImpl::fetch_normal(
         block_table->num_rows() !=
             static_cast<int64_t>(fetch_block_rows.size()) ||
         block_table->num_columns() != static_cast<int>(fetch_columns.size())) {
-      return nullptr;
+      return arrow::Status::ExecutionError("Incomplete block table read");
     }
 
     // A complete block already has the requested row order. Reuse its owned
@@ -3103,7 +3169,7 @@ TablePtr SegmentImpl::fetch_normal(
           if (status.ok()) status = builder.Finish(&array);
           if (!status.ok()) {
             LOG_ERROR("Build row IDs failed: %s", status.ToString().c_str());
-            return nullptr;
+            return status;
           }
           const auto pos =
               std::find(columns.begin(), columns.end(), LOCAL_ROW_ID);
@@ -3128,13 +3194,13 @@ TablePtr SegmentImpl::fetch_normal(
       if (!flat_array_res.ok()) {
         LOG_ERROR("Concatenate failed: %s",
                   flat_array_res.status().message().c_str());
-        return nullptr;
+        return flat_array_res.status();
       }
       auto flat_array = flat_array_res.ValueOrDie();
 
       for (size_t j = 0; j < fetch_block_rows.size(); ++j) {
         auto scalar_result = flat_array->GetScalar(j);
-        if (!scalar_result.ok()) return nullptr;
+        if (!scalar_result.ok()) return scalar_result.status();
         int output_row = output_to_result_index[j].first;
         column_results[col_index].emplace_back(
             output_row, std::move(scalar_result.ValueOrDie()));
@@ -3179,7 +3245,7 @@ TablePtr SegmentImpl::fetch_normal(
     if (!status.ok()) {
       LOG_ERROR("Failed to convert scalars to array for column '%s': %s",
                 col.c_str(), status.message().c_str());
-      return nullptr;
+      return status;
     }
   }
 
@@ -3196,13 +3262,13 @@ TablePtr SegmentImpl::fetch_normal(
     auto s = builder.AppendValues(values);
     if (!s.ok()) {
       LOG_ERROR("Failed to append values to builder: %s", s.message().c_str());
-      return nullptr;
+      return s;
     }
     std::shared_ptr<arrow::Array> array;
     s = builder.Finish(&array);
     if (!s.ok()) {
       LOG_ERROR("Failed to finish builder: %s", s.message().c_str());
-      return nullptr;
+      return s;
     }
     result_arrays[segment_row_id_col_index] = std::move(array);
   }
@@ -3218,10 +3284,23 @@ TablePtr SegmentImpl::fetch_normal(
                             static_cast<int64_t>(segment_doc_ids.size()));
 }
 
-TablePtr SegmentImpl::fetch(const std::vector<std::string> &columns,
-                            const std::vector<int> &segment_doc_ids) const {
+arrow::Result<TablePtr> SegmentImpl::fetch(
+    const std::vector<std::string> &columns,
+    const std::vector<int> &segment_doc_ids) const try {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-  return fetch_unsafe(columns, segment_doc_ids);
+  ARROW_ASSIGN_OR_RAISE(auto table, fetch_unsafe(columns, segment_doc_ids));
+  if (!table)
+    return arrow::Status::ExecutionError("Failed to fetch segment rows");
+  return table;
+} catch (const std::bad_alloc &) {
+  return arrow::Status::OutOfMemory("Fetching segment rows");
+}
+
+arrow::Result<std::shared_ptr<arrow::RecordBatch>> Segment::fetch_record_batch(
+    const std::vector<std::string> &columns,
+    const std::vector<int> &segment_doc_ids) const {
+  ARROW_ASSIGN_OR_RAISE(auto table, fetch(columns, segment_doc_ids));
+  return table->CombineChunksToBatch();
 }
 
 arrow::Result<arrow::FieldVector> SegmentImpl::forward_fields_unsafe(
@@ -3245,18 +3324,18 @@ arrow::Result<arrow::FieldVector> SegmentImpl::forward_fields_unsafe(
   return fields;
 }
 
-TablePtr SegmentImpl::fetch_unsafe(
+arrow::Result<TablePtr> SegmentImpl::fetch_unsafe(
     const std::vector<std::string> &columns,
     const std::vector<int> &segment_doc_ids) const {
   if (!validate(columns)) {
-    return nullptr;
+    return arrow::Status::Invalid("Invalid fetch columns");
   }
 
   auto converted = forward_fields_unsafe(columns);
   if (!converted.ok()) {
     LOG_ERROR("Convert field schema failed: %s",
               converted.status().ToString().c_str());
-    return nullptr;
+    return converted.status();
   }
   const auto fields = converted.MoveValueUnsafe();
   auto result_schema = std::make_shared<arrow::Schema>(fields);
@@ -3265,14 +3344,15 @@ TablePtr SegmentImpl::fetch_unsafe(
   if (segment_doc_ids.empty()) {
     arrow::ArrayVector empty_arrays;
     for (const auto &field : fields) {
-      empty_arrays.push_back(arrow::MakeEmptyArray(field->type()).ValueOrDie());
+      ARROW_ASSIGN_OR_RAISE(auto array, arrow::MakeEmptyArray(field->type()));
+      empty_arrays.push_back(std::move(array));
     }
     return arrow::Table::Make(result_schema, empty_arrays, 0);
   }
 
   if (segment_meta_->doc_count() == 0) {
     LOG_ERROR("Segment has no rows");
-    return nullptr;
+    return arrow::Status::ExecutionError("Segment has no rows");
   }
 
   const auto *chunk_offsets = get_fetch_perf_chunk_offsets(columns);
@@ -3375,17 +3455,21 @@ arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
   return arrow::Status::IOError("Capture forward read view: ", error.what());
 }
 
-ExecBatchPtr SegmentImpl::fetch(const std::vector<std::string> &columns,
-                                int segment_doc_id) const {
+arrow::Result<ExecBatchPtr> SegmentImpl::fetch(
+    const std::vector<std::string> &columns, int segment_doc_id) const try {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-  return fetch_exec_unsafe(columns, segment_doc_id);
+  ARROW_ASSIGN_OR_RAISE(auto row, fetch_exec_unsafe(columns, segment_doc_id));
+  if (!row) return arrow::Status::ExecutionError("Failed to fetch segment row");
+  return row;
+} catch (const std::bad_alloc &) {
+  return arrow::Status::OutOfMemory("Fetching segment row");
 }
 
-ExecBatchPtr SegmentImpl::fetch_exec_unsafe(
+arrow::Result<ExecBatchPtr> SegmentImpl::fetch_exec_unsafe(
     const std::vector<std::string> &columns, int segment_doc_id) const {
   if (columns.empty()) {
     LOG_ERROR("Empty columns");
-    return nullptr;
+    return arrow::Status::Invalid("Empty columns");
   }
 
   const auto &block_offsets = get_persist_block_offsets(BlockType::SCALAR);
@@ -3424,7 +3508,7 @@ ExecBatchPtr SegmentImpl::fetch_exec_unsafe(
     if (block_index != -1 && offset_idx > -1 &&
         offset_idx < static_cast<int>(block_offsets.size())) {
       int block_row = segment_doc_id - block_offsets[offset_idx];
-      return persist_stores_[block_index]->fetch(columns, block_row);
+      return persist_stores_[block_index]->fetch_result(columns, block_row);
     }
 
     // Check memory store
@@ -3439,29 +3523,27 @@ ExecBatchPtr SegmentImpl::fetch_exec_unsafe(
           segment_doc_id <
               mem_offset + static_cast<int>(mem_block.doc_count_)) {
         int block_row = segment_doc_id - mem_offset;
-        return memory_store_->fetch(columns, block_row);
+        return memory_store_->fetch_result(columns, block_row);
       }
     }
   } else {
-    auto table = fetch_unsafe(columns, std::vector<int>{segment_doc_id});
+    ARROW_ASSIGN_OR_RAISE(
+        auto table, fetch_unsafe(columns, std::vector<int>{segment_doc_id}));
     if (table) {
       std::vector<arrow::Datum> datums;
       for (const auto &col : table->columns()) {
-        datums.emplace_back(col->chunk(0)->GetScalar(0).ValueOrDie());
+        ARROW_ASSIGN_OR_RAISE(auto scalar, col->chunk(0)->GetScalar(0));
+        datums.emplace_back(std::move(scalar));
       }
 
-      arrow::Result<arrow::compute::ExecBatch> exec_batch_result =
-          arrow::compute::ExecBatch::Make(datums, table->num_rows());
-
-      if (exec_batch_result.ok()) {
-        arrow::compute::ExecBatch exec_batch = exec_batch_result.ValueOrDie();
-        return std::make_shared<arrow::compute::ExecBatch>(exec_batch);
-      }
+      ARROW_ASSIGN_OR_RAISE(auto batch, arrow::compute::ExecBatch::Make(
+                                            datums, table->num_rows()));
+      return std::make_shared<arrow::compute::ExecBatch>(std::move(batch));
     }
   }
 
   LOG_ERROR("Segment doc ID %d not found in persist segment", segment_doc_id);
-  return nullptr;
+  return arrow::Status::ExecutionError("Segment doc ID not found");
 }
 
 RecordBatchReaderPtr SegmentImpl::scan(

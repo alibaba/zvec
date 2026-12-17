@@ -31,9 +31,11 @@ FtsRecallNode::FtsRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
       fetched_columns_(query_info_->get_selected_scalar_field_names()),
       batch_size_(batch_size) {
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
+  if (!table.ok()) return;
   // Append BM25 score column so downstream fill_doc_score() surfaces it to
   // the Python Doc.score, matching the vector-recall path.
-  schema_ = Util::append_field(*table->schema(), FIELD_SCORE, arrow::float32());
+  schema_ =
+      Util::append_field(*(*table)->schema(), FIELD_SCORE, arrow::float32());
   schema_ =
       FetchVectorOp::append_vector_schema(*query_info_, std::move(schema_));
 }
@@ -47,6 +49,10 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
     if (!state.iter_) {
       auto fts_ret = self->prepare();
       if (!fts_ret) {
+        if (fts_ret.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+          return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+              arrow::Status::OutOfMemory(fts_ret.error().message()));
+        }
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
             arrow::Status::ExecutionError("prepare fts failed:",
                                           fts_ret.error().c_str()));
@@ -78,16 +84,11 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
           std::nullopt);
     }
 
-    auto table = self->segment_->fetch(self->fetched_columns_, indices);
-    if (!table) {
-      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::UnknownError("fetch table failed"));
-    }
-    auto batch = table->CombineChunksToBatch();
+    auto batch =
+        self->segment_->fetch_record_batch(self->fetched_columns_, indices);
     if (!batch.ok()) {
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::ExecutionError("combine chunks to batch failed:",
-                                        batch.status().ToString()));
+          batch.status());
     }
     auto score_array = score_builder.Finish();
     if (!score_array.ok()) {
@@ -145,6 +146,8 @@ Result<IndexResults::Ptr> FtsRecallNode::Recall(
 
   auto results =
       segment->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);
+  auto status = doc_filter->read_status();
+  if (!status.ok()) return tl::make_unexpected(status);
   if (!results) {
     return tl::make_unexpected(results.error());
   }
