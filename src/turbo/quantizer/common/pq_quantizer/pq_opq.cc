@@ -34,10 +34,18 @@ int PqOpq::init(uint32_t dim, DataType data_type,
   return preprocessor_ ? 0 : kErrInvalidArgument;
 }
 
-void PqOpq::train(void *data, size_t num, const char *name,
-                  const TrainCodebook &train_codebook,
-                  const Reconstruct &reconstruct) {
-  if (!enabled() || num == 0) return;
+PqOpq PqOpq::make_training_copy() const {
+  PqOpq result = *this;
+  if (enabled()) {
+    result.preprocessor_ = std::make_shared<OpqRotator>(*preprocessor_);
+  }
+  return result;
+}
+
+int PqOpq::train(void *data, size_t num, const char *name,
+                 const TrainCodebook &train_codebook,
+                 const Reconstruct &reconstruct) {
+  if (!enabled() || num == 0) return 0;
   float *rotated = reinterpret_cast<float *>(data);
   const size_t total = num * static_cast<size_t>(preprocessor_->in_dim());
   std::vector<float> x(rotated, rotated + total);
@@ -46,7 +54,7 @@ void PqOpq::train(void *data, size_t num, const char *name,
 
   for (uint32_t it = 0; it < opq_iter_; ++it) {
     rotate_batch(x.data(), num, rotated);
-    train_codebook(opq_pq_iter_);
+    if (int ret = train_codebook(opq_pq_iter_); ret != 0) return ret;
     float mse = reconstruct(rotated, num, x_hat.data());
     LOG_INFO("%s OPQ round %u/%u: reconstruction mse=%f", name, it + 1,
              opq_iter_, mse);
@@ -55,11 +63,13 @@ void PqOpq::train(void *data, size_t num, const char *name,
       break;
     }
     prev_mse = mse;
-    preprocessor_->train(x.data(), x_hat.data(), num, 0);
+    if (int ret = preprocessor_->fit(x.data(), x_hat.data(), num); ret != 0)
+      return ret;
   }
 
   // The final PQ codebook must be trained using the final rotation.
   rotate_batch(x.data(), num, rotated);
+  return 0;
 }
 
 void PqOpq::rotate_batch(const float *input, size_t num, float *output) const {

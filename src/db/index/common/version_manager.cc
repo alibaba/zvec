@@ -281,15 +281,36 @@ Status VersionManager::remove_persisted_segment_meta(SegmentID id) {
 
 Status VersionManager::flush() {
   std::lock_guard lock(mtx_);
-  return flush_locked(nullptr);
+  return save_locked(current_version_);
 }
 
 Status VersionManager::commit(Version candidate) {
   std::lock_guard lock(mtx_);
-  return flush_locked(&candidate);
+  auto s = save_locked(candidate);
+  CHECK_RETURN_STATUS(s);
+  static_assert(std::is_nothrow_move_assignable_v<Version>);
+  current_version_ = std::move(candidate);
+  return Status::OK();
 }
 
-Status VersionManager::flush_locked(Version *candidate) {
+Status VersionManager::commit_checkpoint(
+    const SegmentMeta::Ptr &writing_meta,
+    std::optional<uint32_t> delete_snapshot_suffix) {
+  std::lock_guard lock(mtx_);
+  // An optimize commit must always see the WAL replay block and deletion
+  // snapshot from the same successful checkpoint.
+  Version next = current_version_;
+  next.reset_writing_segment_meta(writing_meta);
+  if (delete_snapshot_suffix) {
+    next.set_delete_snapshot_path_suffix(*delete_snapshot_suffix);
+  }
+  auto s = save_locked(next);
+  CHECK_RETURN_STATUS(s);
+  current_version_ = std::move(next);
+  return Status::OK();
+}
+
+Status VersionManager::save_locked(const Version &version) {
   std::string current_path;
   if (version_id_ != 0) {
     current_path =
@@ -297,16 +318,13 @@ Status VersionManager::flush_locked(Version *candidate) {
   }
 
   auto s = Version::Save(
-      FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_++),
-      candidate ? *candidate : current_version_);
+      FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_),
+      version);
   CHECK_RETURN_STATUS(s);
+  ++version_id_;
 
   // Callers still own cleanup guards for the newly committed artifacts.
   // Nothing after Save may unwind through those guards.
-  if (candidate) {
-    static_assert(std::is_nothrow_move_assignable_v<Version>);
-    current_version_ = std::move(*candidate);
-  }
   if (!current_path.empty()) {
     try {
       FileHelper::RemoveFile(current_path);

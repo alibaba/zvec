@@ -691,7 +691,7 @@ TEST_P(ManifestFailureTest, CrossSegmentDdlFailurePreservesPublishedFiles) {
     // A directory in place of the next manifest rejects publication only
     // after all segments and index snapshots have been prepared.
     const auto path =
-        FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, next++);
+        FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, next);
     ASSERT_TRUE(fs::create_directory(path));
     const auto s = operation();
     ASSERT_TRUE(fs::remove(path));

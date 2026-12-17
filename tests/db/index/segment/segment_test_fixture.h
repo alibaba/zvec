@@ -86,6 +86,12 @@ class SegmentTest : public testing::TestWithParam<bool> {
     FileHelper::RemoveDirectory(col_path_);
   }
 
+  Segment::Ptr create_segment_with_docs(uint32_t count) {
+    return test::TestHelper::CreateSegmentWithDoc(
+        col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
+        options_, 0, count);
+  }
+
  public:
   std::string get_col_path() {
     return col_path_;

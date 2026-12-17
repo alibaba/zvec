@@ -155,7 +155,9 @@ Status MemForwardStore::insert(const Doc &doc) {
 }
 
 arrow::Result<RecordBatchPtr> MemForwardStore::convert_to_record_batch() {
-  auto rb_builder = create_builder();
+  ARROW_ASSIGN_OR_RAISE(RecordBatchBuilderPtr rb_builder,
+                        arrow::RecordBatchBuilder::Make(
+                            physic_schema_, arrow::default_memory_pool()));
   ARROW_RETURN_NOT_OK(convert_to_builder(rb_builder));
   ARROW_ASSIGN_OR_RAISE(auto batch, rb_builder->Flush(false));
   return batch;
@@ -560,9 +562,12 @@ RecordBatchReaderPtr MemForwardStore::scan(
 
   auto result = convert_to_table(columns, {});
   if (!result.ok()) {
-    LOG_ERROR("failed to convert to table: %s",
-              result.status().ToString().c_str());
-    return nullptr;
+    // A null reader would silently drop the in-memory block from the scan.
+    auto schema = arrow::schema(SelectFields(physic_schema_, columns));
+    return arrow::RecordBatchReader::MakeFromIterator(
+               arrow::MakeErrorIterator<RecordBatchPtr>(result.status()),
+               std::move(schema))
+        .ValueOrDie();
   }
 
   return std::make_shared<arrow::TableBatchReader>(result.ValueOrDie());

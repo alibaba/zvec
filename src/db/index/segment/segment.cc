@@ -24,6 +24,7 @@
 #include <mutex>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -405,7 +406,6 @@ class SegmentImpl : public Segment,
   Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id) const;
   Status append_wal(const Doc &doc);
   Status remove_retired_wal();
-  Status update_version(uint32_t delete_snapshot_path_suffix);
 
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
 
@@ -1102,8 +1102,12 @@ Status SegmentImpl::internal_update(Doc &doc) {
 }
 
 Status SegmentImpl::internal_delete(const Doc &doc) {
+  // Keep the row visible and retryable if removing its primary key fails.
+  if (!doc.pk_ref().empty()) {
+    auto s = id_map_->remove(doc.pk_ref());
+    CHECK_RETURN_STATUS(s);
+  }
   delete_store_->mark_deleted(doc.doc_id());
-  id_map_->remove(doc.pk_ref());
   return Status::OK();
 }
 
@@ -2676,8 +2680,7 @@ Status SegmentImpl::flush_unsafe() {
 
   auto block = segment_meta_->writing_forward_block().value();
 
-  // Keep the batches readable until the persisted reader opens. Opening
-  // must precede delete_store_->flush(), which clears its dirty flag.
+  // Keep batches readable until the persisted reader opens.
   BaseForwardStore::Ptr persist_store;
   if (memory_store_) {
     s = memory_store_->close(/*keep_batches=*/true);
@@ -2693,19 +2696,14 @@ Status SegmentImpl::flush_unsafe() {
     CHECK_RETURN_STATUS(s);
   }
 
-  uint32_t delete_snapshot_path_suffix = UINT32_MAX;
-  uint32_t delete_snapshot_path_suffix_current = UINT32_MAX;
-  if (delete_store_) {
-    if (delete_store_->modified_since_last_flush()) {
-      delete_snapshot_path_suffix_current =
-          version_manager_->delete_snapshot_path_suffix();
-      delete_snapshot_path_suffix =
-          version_manager_->delete_snapshot_path_suffix() + 1;
-      std::string delete_store_path = FileHelper::MakeFilePath(
-          path_, FileID::DELETE_FILE, delete_snapshot_path_suffix);
-      s = delete_store_->flush(delete_store_path);
-      CHECK_RETURN_STATUS(s);
-    }
+  uint32_t previous_delete_suffix = 0;
+  std::optional<uint32_t> next_delete_suffix;
+  if (delete_store_ && delete_store_->modified_since_last_flush()) {
+    previous_delete_suffix = version_manager_->delete_snapshot_path_suffix();
+    next_delete_suffix = previous_delete_suffix + 1;
+    s = delete_store_->prepare_snapshot(FileHelper::MakeFilePath(
+        path_, FileID::DELETE_FILE, *next_delete_suffix));
+    CHECK_RETURN_STATUS(s);
   }
 
   if (memory_store_) {
@@ -2723,20 +2721,19 @@ Status SegmentImpl::flush_unsafe() {
         {block_id, BlockType::SCALAR, next_doc_id, 0, 0, block.columns_});
   }
 
-  // update version and flush
-  s = update_version(delete_snapshot_path_suffix);
-  CHECK_RETURN_STATUS(s);
-
-  retired_wal_ = std::move(wal_file_);
-  s = remove_retired_wal();
-
-  if (delete_snapshot_path_suffix_current != UINT32_MAX) {
-    std::string delete_store_path = FileHelper::MakeFilePath(
-        path_, FileID::DELETE_FILE, delete_snapshot_path_suffix_current);
-    FileHelper::RemoveFile(delete_store_path);
+  // Flush the new version before acknowledging the bitmap or retiring the WAL.
+  if (version_manager_) {
+    s = version_manager_->commit_checkpoint(segment_meta_, next_delete_suffix);
+    CHECK_RETURN_STATUS(s);
+  }
+  if (next_delete_suffix) {
+    delete_store_->checkpoint_committed();
+    FileHelper::RemoveFile(FileHelper::MakeFilePath(path_, FileID::DELETE_FILE,
+                                                    previous_delete_suffix));
   }
 
-  return s;
+  retired_wal_ = std::move(wal_file_);
+  return remove_retired_wal();
 }
 
 Status SegmentImpl::remove_retired_wal() {
@@ -5336,20 +5333,6 @@ Status SegmentImpl::finish_memory_components(
   quant_memory_vector_block_ids_.clear();
 
   fresh_persist_block_offset();
-  return Status::OK();
-}
-
-Status SegmentImpl::update_version(uint32_t delete_snapshot_path_suffix) {
-  if (version_manager_) {
-    if (delete_snapshot_path_suffix != UINT32_MAX) {
-      version_manager_->set_delete_snapshot_path_suffix(
-          delete_snapshot_path_suffix);
-    }
-    auto s = version_manager_->reset_writing_segment_meta(segment_meta_);
-    CHECK_RETURN_STATUS(s);
-    s = version_manager_->flush();
-    CHECK_RETURN_STATUS(s);
-  }
   return Status::OK();
 }
 

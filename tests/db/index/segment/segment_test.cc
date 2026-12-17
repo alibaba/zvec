@@ -657,6 +657,44 @@ TEST_P(SegmentTest, DeleteDoc) {
   EXPECT_EQ(count, 8);
 }
 
+TEST_P(SegmentTest, DeletePropagatesIdMapFailureAndRetriesOnReplay) {
+  auto segment = create_segment_with_docs(2);
+  ASSERT_NE(segment, nullptr);
+  ASSERT_TRUE(segment->flush().ok());
+  const auto meta = segment->meta();
+  const auto path = id_map_->working_dir();
+  ASSERT_TRUE(id_map_->close().ok());
+  ASSERT_TRUE(id_map_->open(path, false, true).ok());
+
+  // A doc-ID delete has no key to remove. A keyed delete must report the error.
+  ASSERT_TRUE(segment->Delete(1).ok());
+  auto status = segment->Delete("pk_0");
+  ASSERT_EQ(StatusCode::INTERNAL_ERROR, status.code());
+  EXPECT_FALSE(delete_store_->is_deleted(0));
+  uint64_t id;
+  ASSERT_TRUE(id_map_->get("pk_0", &id).ok());
+  EXPECT_EQ(0u, id);
+
+  // The read-only map prevents a checkpoint on close, leaving the WAL intact.
+  segment.reset();
+  auto reopen = [&] {
+    delete_store_ = std::make_shared<DeleteStore>(col_name_);
+    return Segment::Open(col_path_, *schema_, *meta, id_map_, delete_store_,
+                         version_manager_, options_);
+  };
+  auto failed = reopen();
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_NE(failed.error().message().find(status.message()), std::string::npos);
+  ASSERT_TRUE(id_map_->close().ok());
+  ASSERT_TRUE(id_map_->open(path, false, false).ok());
+  auto recovered = reopen();
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+  EXPECT_TRUE(delete_store_->is_deleted(0));
+  EXPECT_TRUE(delete_store_->is_deleted(1));
+  ASSERT_TRUE(id_map_->get("pk_0", &id).ok());
+  EXPECT_EQ(INVALID_DOC_ID, id);
+}
+
 TEST_P(SegmentTest, DeleteBatch) {
   int doc_count = 10;
   auto segment = test::TestHelper::CreateSegmentWithDoc(
@@ -774,6 +812,49 @@ TEST_P(SegmentTest, Flush) {
   // Flush the segment
   auto status = segment->flush();
   EXPECT_TRUE(status.ok()) << "Flush failed: " << status.message();
+}
+
+TEST_P(SegmentTest, RetryDeletionSnapshotAfterManifestFailure) {
+  auto segment = create_segment_with_docs(2);
+  ASSERT_NE(segment, nullptr);
+  ASSERT_TRUE(segment->Delete("pk_0").ok());
+  ASSERT_TRUE(segment->flush().ok());
+
+  // Block the next manifest write after the bitmap has been prepared.
+  const auto manifest =
+      FileHelper::MakeFilePath(col_path_, FileID::MANIFEST_FILE, 1);
+  const auto bitmap =
+      FileHelper::MakeFilePath(col_path_, FileID::DELETE_FILE, 2);
+  auto writing_meta = [&] {
+    return version_manager_->get_current_version().writing_segment_meta();
+  };
+  ASSERT_TRUE(writing_meta());
+  const auto committed = *writing_meta();
+  auto replacement = test::TestHelper::CreateDoc(1, *schema_);
+  ASSERT_TRUE(segment->upsert(replacement).ok());
+  EXPECT_EQ(committed, *writing_meta());
+  ASSERT_TRUE(FileHelper::CreateDirectory(manifest));
+  ASSERT_FALSE(segment->flush().ok());
+  EXPECT_TRUE(delete_store_->modified_since_last_flush());
+  EXPECT_EQ(1u, version_manager_->delete_snapshot_path_suffix());
+  EXPECT_EQ(committed, *writing_meta());
+
+  // Discard the uncommitted file so the retry must recreate it.
+  ASSERT_TRUE(FileHelper::RemoveFile(bitmap));
+  ASSERT_TRUE(FileHelper::RemoveDirectory(manifest));
+  ASSERT_TRUE(segment->flush().ok());
+  EXPECT_FALSE(delete_store_->modified_since_last_flush());
+  EXPECT_TRUE(FileHelper::FileExists(manifest));
+  auto recovered = VersionManager::Recovery(col_path_);
+  ASSERT_TRUE(recovered.has_value());
+  ASSERT_EQ(2u, (*recovered)->delete_snapshot_path_suffix());
+  const auto version = (*recovered)->get_current_version();
+  ASSERT_TRUE(version.writing_segment_meta());
+  EXPECT_EQ(*segment->meta(), *version.writing_segment_meta());
+  auto reopened = DeleteStore::CreateAndLoad(col_name_, bitmap);
+  ASSERT_NE(reopened, nullptr);
+  EXPECT_TRUE(reopened->is_deleted(0));
+  EXPECT_TRUE(reopened->is_deleted(1));
 }
 
 TEST_P(SegmentTest, FlushAfterInsert) {

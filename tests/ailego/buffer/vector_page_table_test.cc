@@ -81,6 +81,22 @@ struct VecBufferPoolAioTestPeer {
 };
 #endif
 
+struct VecBufferPoolTestPeer {
+  static int swap_fd(VecBufferPool &pool, int next_fd) {
+    int prev = pool.fd_;
+    pool.fd_ = next_fd;
+    return prev;
+  }
+  static int writeback_error(const VecBufferPool &pool) {
+    return pool.writeback_error();
+  }
+  static char *acquire(VecBufferPool &pool, block_id_t page_id, int retry,
+                       bool *allocation_failed) {
+    return pool.acquire_buffer(page_id, retry, /*record_reuse=*/true,
+                               allocation_failed);
+  }
+};
+
 struct QueueResidentSampleTestPeer {
   static bool configure_rss_pressure(MemoryLimitPool &pool) {
     static constexpr size_t kLimit = 64UL << 20;
@@ -1016,6 +1032,73 @@ TEST_F(BufferPoolTest, DirtyFlushFailureKeepsPageResident) {
   EXPECT_EQ(2u, flush_attempts);
   EXPECT_FALSE(table.is_loaded(/*block_id=*/0));
   EXPECT_FALSE(table.is_block_dirty(/*block_id=*/0));
+}
+
+TEST_F(BufferPoolTest, SynchronousEvictionWriteFailureRecordsErrorAndRecovers) {
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
+                   2 * kVectorPageSize +
+                   VecBufferPool::metadata_bytes_for_page_count(2, true)));
+  QueueResidentSampleTestPeer::stop_background();
+  const auto path = new_file(2);
+  VecBufferPool pool(path, /*writable=*/true);
+  pool.discard_on_close();
+  ASSERT_EQ(0, pool.init());
+
+  const char page0_val = 'X';
+  ASSERT_EQ(0, pool.write_range(0, 1, &page0_val));
+  {
+    // Fill any remaining slack so acquiring page 1 must evict dirty page 0.
+    MemoryReservation filler;
+    const size_t slack = MemoryLimitPool::get_instance().available();
+    if (slack > 0) {
+      filler.add(slack);
+    }
+
+    // Force synchronous dirty eviction on page 0 to fail when acquiring page 1.
+    const int saved_fd = VecBufferPoolTestPeer::swap_fd(pool, -1);
+    auto restore_fd = ScopeGuard::Make([&] {
+      if (pool.file_descriptor() == -1) {
+        VecBufferPoolTestPeer::swap_fd(pool, saved_fd);
+      }
+    });
+    bool allocation_failed = true;
+    const auto start = std::chrono::steady_clock::now();
+    char *page1 = VecBufferPoolTestPeer::acquire(
+        pool, /*page_id=*/1, /*retry=*/50, &allocation_failed);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
+    EXPECT_EQ(nullptr, page1);
+    EXPECT_FALSE(allocation_failed);
+    EXPECT_NE(0, VecBufferPoolTestPeer::writeback_error(pool));
+    EXPECT_GT(pool.stats().writeback_failures, 0u);
+    EXPECT_LT(elapsed_ms, 1000);
+
+    // Dirty page 0 must remain resident and intact for recovery.
+    char read_back = 0;
+    ASSERT_TRUE(pool.read_range_bypass(0, 1, &read_back));
+    EXPECT_EQ(page0_val, read_back);
+
+    // Restore backing fd: flush_all() clears the error and persists page 0.
+    VecBufferPoolTestPeer::swap_fd(pool, saved_fd);
+    ASSERT_EQ(0, pool.flush_all());
+    EXPECT_EQ(0, VecBufferPoolTestPeer::writeback_error(pool));
+  }
+
+  const char page1_val = 'Y';
+  ASSERT_EQ(0, pool.write_range(kVectorPageSize, 1, &page1_val));
+  ASSERT_EQ(0, pool.flush_all());
+
+  // Check the backing file directly. A one-byte O_DIRECT read of an evicted
+  // page would require extra alignment scratch from the constrained pool.
+  std::unique_ptr<FILE, decltype(&std::fclose)> file(
+      std::fopen(path.c_str(), "rb"), &std::fclose);
+  ASSERT_NE(nullptr, file);
+  EXPECT_EQ(page0_val, std::fgetc(file.get()));
+  ASSERT_EQ(0, std::fseek(file.get(), static_cast<long>(kVectorPageSize),
+                          SEEK_SET));
+  EXPECT_EQ(page1_val, std::fgetc(file.get()));
 }
 
 TEST_F(BufferPoolTest, WritablePoolCanFlushWithoutOptionalIoUringStaging) {

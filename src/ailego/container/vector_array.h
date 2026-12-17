@@ -24,9 +24,13 @@ namespace ailego {
  */
 template <typename T,
           typename =
-              typename std::enable_if<IsTriviallyCopyable<T>::value>::type>
+              typename std::enable_if<IsTriviallyCopyable<T>::value>::type,
+          typename Buffer = std::string>
 class NumericalVectorArray {
  public:
+  template <class B>
+  using WithBuffer = NumericalVectorArray<T, void, B>;
+
   //! Type of value
   using ValueType = typename NumericalVector<T>::ValueType;
 
@@ -189,15 +193,19 @@ class NumericalVectorArray {
 
  private:
   size_t dimension_{0u};
-  std::string buffer_{};
+  Buffer buffer_{};
 };
 
 /*! Nibble Vector Array
  */
 template <typename T,
-          typename = typename std::enable_if<std::is_integral<T>::value>::type>
+          typename = typename std::enable_if<std::is_integral<T>::value>::type,
+          typename Buffer = std::string>
 class NibbleVectorArray {
  public:
+  template <class B>
+  using WithBuffer = NibbleVectorArray<T, void, B>;
+
   //! Type of value
   using ValueType = typename NibbleVector<T>::ValueType;
   using StoreType = typename NibbleVector<T>::StoreType;
@@ -363,7 +371,7 @@ class NibbleVectorArray {
 
  private:
   size_t dimension_{0u};
-  std::string buffer_{};
+  Buffer buffer_{};
 };
 
 /*! Binary Vector Array
