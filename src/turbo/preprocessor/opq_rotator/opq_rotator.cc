@@ -18,7 +18,6 @@
 #include <cstring>
 #include <limits>
 #include <random>
-#include <vector>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 // Eigen stays inside this translation unit (baseline ISA flags) to avoid the
 // ODR hazard described in src/core/quantizer/rotator/matrix_rotator.cc.
@@ -144,103 +143,68 @@ void OpqRotator::train(const void *data, void *ctx, size_t num, size_t stride) {
 
 namespace {
 
-bool ComputeSolverBytes(size_t width, size_t *out) {
+// Eigen may put both packed GEMM panels on the stack. Bound all three
+// dimensions, including the reduction, so each panel is at most 8 KiB.
+constexpr Eigen::Index kProductTile = 32;
+
+template <class Left, class Right>
+void AccumulateProduct(Eigen::MatrixXd &out, const Left &lhs, const Right &rhs,
+                       const std::function<void(size_t)> &on_block = {}) {
+  size_t block = 0;
+  for (Eigen::Index i = 0; i < out.rows(); i += kProductTile) {
+    const auto rows = std::min(kProductTile, out.rows() - i);
+    for (Eigen::Index j = 0; j < out.cols(); j += kProductTile) {
+      const auto cols = std::min(kProductTile, out.cols() - j);
+      if (on_block) on_block(block++);
+      auto dest = out.block(i, j, rows, cols);
+      for (Eigen::Index k = 0; k < lhs.cols(); k += kProductTile) {
+        const auto depth = std::min(kProductTile, lhs.cols() - k);
+        dest.noalias() += lhs.block(i, k, rows, depth).template cast<double>() *
+                          rhs.block(k, j, depth, cols).template cast<double>();
+      }
+    }
+  }
+}
+
+void AccumulateCovariance(Eigen::MatrixXd &m, const float *x,
+                          const float *x_hat, size_t count) {
+  ConstRowMajorMap xb(x, count, m.rows()), xhb(x_hat, count, m.cols());
+  AccumulateProduct(m, xb.transpose(), xhb);
+}
+
+template <class Fill>
+int FitBudgeted(int dim, float *matrix, Fill fill,
+                const std::function<void(size_t)> &on_block = {}) try {
+  // M, SVD workspace, U, V and singular values. Allow two converted
+  // operands and two packing buffers for one product tile.
+  const size_t width = static_cast<size_t>(dim);
+  const size_t tile = std::min<size_t>(width, kProductTile);
+  // In X^T * X_hat the reduction spans samples even when dim < kProductTile.
+  const size_t scratch = 4 * tile * kProductTile;
   constexpr size_t kMaxDoubles =
       std::numeric_limits<size_t>::max() / sizeof(double);
-  if (width == 0 || width > kMaxDoubles ||
-      width > (kMaxDoubles - width) / 4 / width) {
-    return false;
-  }
-  *out = (4 * width * width + width) * sizeof(double);
-  return true;
+  if (width > kMaxDoubles - scratch ||
+      width > (kMaxDoubles - scratch - width) / 4 / width)
+    return kErrInvalidArgument;
+  ailego::MemoryReservation solver_memory;
+  solver_memory.add((4 * width * width + width + scratch) * sizeof(double));
+  Eigen::MatrixXd m = Eigen::MatrixXd::Zero(dim, dim);
+  if (int ret = fill(m); ret != 0) return ret;
+
+  Eigen::JacobiSVD<Eigen::MatrixXd> svd(
+      m, Eigen::ComputeFullU | Eigen::ComputeFullV);
+  // Reuse M for V * U^T. Publish only after every block succeeds.
+  m.setZero();
+  AccumulateProduct(m, svd.matrixV(), svd.matrixU().transpose(), on_block);
+  RowMajorMap(matrix, dim, dim) = m.cast<float>();
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
+} catch (const std::exception &) {
+  return core::IndexError_Runtime;
 }
 
 }  // namespace
-
-void OpqRotator::accumulate_covariance(void *matrix, const float *x,
-                                       const float *x_hat, size_t count) const {
-  auto &m = *static_cast<Eigen::MatrixXd *>(matrix);
-  const Eigen::Index dim = static_cast<Eigen::Index>(dim_);
-  const size_t width = static_cast<size_t>(dim_);
-  if (width <= 3) {
-    for (size_t row = 0; row < count; ++row) {
-      const float *xr = x + row * width;
-      const float *xhr = x_hat + row * width;
-      for (size_t i = 0; i < width; ++i) {
-        const double xi = static_cast<double>(xr[i]);
-        for (size_t j = 0; j < width; ++j) {
-          m(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) +=
-              xi * static_cast<double>(xhr[j]);
-        }
-      }
-    }
-    return;
-  }
-  const size_t accum_tile = std::max<size_t>(1, width / 2);
-  for (size_t sub = 0; sub < count; sub += accum_tile) {
-    const size_t sub_count = std::min(accum_tile, count - sub);
-    ConstRowMajorMap xb(x + sub * width, static_cast<Eigen::Index>(sub_count),
-                        dim);
-    ConstRowMajorMap xhb(x_hat + sub * width,
-                         static_cast<Eigen::Index>(sub_count), dim);
-    m.noalias() += xb.cast<double>().transpose() * xhb.cast<double>();
-  }
-}
-
-void OpqRotator::solve_and_commit_rotation(
-    void *matrix, const std::function<void(size_t)> &on_writeback_block) {
-  auto &m = *static_cast<Eigen::MatrixXd *>(matrix);
-  const size_t width = static_cast<size_t>(dim_);
-  Eigen::JacobiSVD<Eigen::MatrixXd> svd(
-      m, Eigen::ComputeFullU | Eigen::ComputeFullV);
-  // Release M before building the float candidate matrix so peak payload stays
-  // within (4 * d^2 + d) * sizeof(double) while preserving matrix_ on failure.
-  m.resize(0, 0);
-  std::vector<float> candidate(width * width);
-  const auto &u = svd.matrixU();
-  const auto &v = svd.matrixV();
-  if (width <= 4) {
-    for (size_t i = 0; i < width; ++i) {
-      if (on_writeback_block) on_writeback_block(i);
-      for (size_t j = 0; j < width; ++j) {
-        double sum = 0.0;
-        for (size_t k = 0; k < width; ++k) {
-          sum += v(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(k)) *
-                 u(static_cast<Eigen::Index>(j), static_cast<Eigen::Index>(k));
-        }
-        candidate[i * width + j] = static_cast<float>(sum);
-      }
-    }
-  } else {
-    const size_t block_size = std::min<size_t>(64, width / 5);
-    Eigen::MatrixXd block(static_cast<Eigen::Index>(block_size),
-                          static_cast<Eigen::Index>(block_size));
-    size_t block_index = 0;
-    for (size_t i = 0; i < width; i += block_size) {
-      const size_t ib = std::min(block_size, width - i);
-      for (size_t j = 0; j < width; j += block_size) {
-        if (on_writeback_block) on_writeback_block(block_index++);
-        const size_t jb = std::min(block_size, width - j);
-        block
-            .topLeftCorner(static_cast<Eigen::Index>(ib),
-                           static_cast<Eigen::Index>(jb))
-            .noalias() = v.middleRows(static_cast<Eigen::Index>(i),
-                                      static_cast<Eigen::Index>(ib)) *
-                         u.middleRows(static_cast<Eigen::Index>(j),
-                                      static_cast<Eigen::Index>(jb))
-                             .transpose();
-        for (size_t r = 0; r < ib; ++r) {
-          float *dst = candidate.data() + (i + r) * width + j;
-          for (size_t c = 0; c < jb; ++c) {
-            dst[c] = static_cast<float>(block(static_cast<Eigen::Index>(r),
-                                              static_cast<Eigen::Index>(c)));
-          }
-        }
-      }
-    }
-  }
-  std::memcpy(matrix_.data(), candidate.data(), width * width * sizeof(float));
-}
 
 int OpqRotator::fit(const float *x, const float *x_hat, size_t num) try {
   if (!x || !x_hat || num == 0 || dim_ <= 0) return kErrInvalidArgument;
@@ -248,20 +212,10 @@ int OpqRotator::fit(const float *x, const float *x_hat, size_t num) try {
     train(x, const_cast<float *>(x_hat), num, 0);
     return 0;
   }
-  const Eigen::Index dim = static_cast<Eigen::Index>(dim_);
-  const size_t width = static_cast<size_t>(dim_);
-  size_t solver_bytes = 0;
-  if (!ComputeSolverBytes(width, &solver_bytes)) return kErrInvalidArgument;
-  ailego::MemoryReservation solver_memory;
-  solver_memory.add(solver_bytes);
-  Eigen::MatrixXd m = Eigen::MatrixXd::Zero(dim, dim);
-  const size_t block_rows = static_cast<size_t>(kAccumBlockRows);
-  for (size_t first = 0; first < num; first += block_rows) {
-    const size_t count = std::min(block_rows, num - first);
-    accumulate_covariance(&m, x + first * width, x_hat + first * width, count);
-  }
-  solve_and_commit_rotation(&m, {});
-  return 0;
+  return FitBudgeted(dim_, matrix_.data(), [&](Eigen::MatrixXd &m) {
+    AccumulateCovariance(m, x, x_hat, num);
+    return 0;
+  });
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 } catch (const std::exception &) {
@@ -274,43 +228,21 @@ int OpqRotator::fit_rows(size_t num, const ReadPairs &read) {
 
 int OpqRotator::fit_rows_impl(
     size_t num, const ReadPairs &read,
-    const std::function<void(size_t)> &on_writeback_block) try {
+    const std::function<void(size_t)> &on_writeback_block) {
   if (!read || num == 0 || dim_ <= 0) return kErrInvalidArgument;
-  const Eigen::Index dim = static_cast<Eigen::Index>(dim_);
-  const size_t width = static_cast<size_t>(dim_);
-  const size_t row_bytes = width * sizeof(float);
-  // Reserve the resident square-matrix solver payload:
-  // - Phase 1 (covariance M = X^T * X_hat): M (d^2) + bounded tile GEMM
-  //   operands/packing <= 3 * d^2 doubles (scalar loop for d <= 3).
-  // - Phase 2 (square JacobiSVD without QR preconditioners): M (d^2) +
-  //   m_workMatrix (d^2) + U (d^2) + V (d^2) + singularValues (d).
-  // - Phase 3 (atomic writeback after freeing M): m_workMatrix + U + V + S
-  //   (3 * d^2 + d) + float candidate (0.5 * d^2) + tiled GEMM scratch
-  //   (<= 0.44 * d^2 for b <= d/5, scalar loop for d <= 4).
-  size_t solver_bytes = 0;
-  if (!ComputeSolverBytes(width, &solver_bytes)) return kErrInvalidArgument;
-  ailego::MemoryReservation solver_memory;
-  solver_memory.add(solver_bytes);
-  const size_t tile = TrainingTileRows(
-      std::min<size_t>(num, static_cast<size_t>(kAccumBlockRows)), row_bytes,
-      2);
-  ailego::BudgetedVector<float> x(tile * width), x_hat(x.size());
-  Eigen::MatrixXd m = Eigen::MatrixXd::Zero(dim, dim);
-  for (size_t first = 0; first < num; first += tile) {
-    const size_t count = std::min(tile, num - first);
-    int ret = read(first, count, x.data(), x_hat.data());
-    if (ret != 0) return ret;
-    accumulate_covariance(&m, x.data(), x_hat.data(), count);
-  }
-  // Release row tiles before SVD allocates its internal workspace and U/V.
-  ailego::BudgetedVector<float>().swap(x);
-  ailego::BudgetedVector<float>().swap(x_hat);
-  solve_and_commit_rotation(&m, on_writeback_block);
-  return 0;
-} catch (const std::bad_alloc &) {
-  return core::IndexError_NoMemory;
-} catch (const std::exception &) {
-  return core::IndexError_Runtime;
+  auto fill = [&](Eigen::MatrixXd &m) {
+    const size_t tile = TrainingTileRows(std::min<size_t>(num, kAccumBlockRows),
+                                         dim_ * sizeof(float), 2);
+    ailego::BudgetedVector<float> x(tile * dim_), x_hat(x.size());
+    for (size_t first = 0; first < num; first += tile) {
+      const size_t count = std::min(tile, num - first);
+      int ret = read(first, count, x.data(), x_hat.data());
+      if (ret != 0) return ret;
+      AccumulateCovariance(m, x.data(), x_hat.data(), count);
+    }
+    return 0;
+  };
+  return FitBudgeted(dim_, matrix_.data(), fill, on_writeback_block);
 }
 
 void OpqRotator::train(const void * /*data*/, size_t /*num*/,

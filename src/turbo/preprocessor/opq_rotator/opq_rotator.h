@@ -96,10 +96,6 @@ class OpqRotator : public Preprocessor {
 
   int fit_rows_impl(size_t num, const ReadPairs &read,
                     const std::function<void(size_t)> &on_writeback_block);
-  void accumulate_covariance(void *matrix, const float *x, const float *x_hat,
-                             size_t count) const;
-  void solve_and_commit_rotation(
-      void *matrix, const std::function<void(size_t)> &on_writeback_block);
 
   int dim_{0};
 
