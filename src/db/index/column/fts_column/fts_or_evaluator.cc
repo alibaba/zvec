@@ -1469,8 +1469,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   // Multi-clause windowed MaxScore stages.
   // --------------------------------------------------------------------------
 
-  Status prepare_window(uint32_t base, uint32_t end, bool filtered,
-                        size_t *out_wc, size_t *out_ess_begin) {
+  Status prepare_window(uint32_t base, uint32_t end, size_t *out_wc,
+                        size_t *out_ess_begin) {
     size_t win_count = 0;
     double total_win_upper = 0.0;
     for (uint32_t i = 0; i < clause_count_; ++i) {
@@ -1548,9 +1548,9 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     }
 
     // A deferred term can change FP32 addition order and displace a tied
-    // filtered hit. Score three or more terms in query order, retaining global,
+    // hit. Score three or more terms in query order, retaining global,
     // window and block pruning. Two contributions commute exactly.
-    if (filtered && win_count > 2) {
+    if (win_count > 2) {
       win_prefix_[win_count - 1] = total_win_upper;
       *out_wc = win_count;
       *out_ess_begin = 0;
@@ -2085,8 +2085,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
 
       size_t win_count = 0;
       size_t w_ess_begin = 0;
-      auto status =
-          prepare_window(base, end, topk.filtered(), &win_count, &w_ess_begin);
+      auto status = prepare_window(base, end, &win_count, &w_ess_begin);
       if (!status.ok()) {
         return status;
       }

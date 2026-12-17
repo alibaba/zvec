@@ -172,6 +172,54 @@ TEST_F(FtsQueryTest, WalSyncFollowsRunWriterAcrossCheckpointsAndReopen) {
   ASSERT_TRUE((*collection)->close().ok());
 }
 
+TEST_F(FtsQueryTest, UnrelatedDeletionAndTopKDoNotChangeOrScores) {
+  for (bool mmap : {false, true}) {
+    auto collection = Collection::CreateAndOpen(
+        kTestPath + (mmap ? "/mapped" : "/pool"), *CreateFtsSchema(),
+        CollectionOptions{false, mmap});
+    ASSERT_TRUE(collection);
+    std::vector<Doc> docs;
+    for (uint32_t i = 0; i < 900; ++i) {
+      const char *text = i == 0 || i == 512 ? "rare blue green"
+                         : i == 899         ? "misc spare words"
+                                            : "other blue green";
+      docs.push_back(MakeDoc(i, "title", text));
+    }
+    auto inserted = (*collection)->insert(docs);
+    ASSERT_TRUE(inserted);
+    for (const auto &row : *inserted) {
+      ASSERT_TRUE(row.ok());
+    }
+    ASSERT_TRUE((*collection)->optimize().ok());
+    SearchQuery query;
+    query.target_.field_name_ = "content";
+    query.target_.clause_ = FtsClause{"", "rare blue green"};
+    float expected = 0;
+    for (bool deleted : {false, true}) {
+      if (deleted) {
+        auto status = (*collection)->delete_({"pk_899"});
+        ASSERT_TRUE(status && status->front().ok());
+      }
+      for (int k : {1, 2}) {
+        query.topk_ = k;
+        auto hits = (*collection)->query(query);
+        ASSERT_TRUE(hits);
+        ASSERT_EQ(static_cast<size_t>(k), hits->size());
+        if (k == 1) {
+          EXPECT_EQ("pk_0", hits->front()->pk());
+          if (!deleted) {
+            expected = hits->front()->score();
+          }
+        }
+        for (const auto &hit : *hits) {
+          EXPECT_TRUE(hit->pk() == "pk_0" || hit->pk() == "pk_512");
+          EXPECT_EQ(expected, hit->score());
+        }
+      }
+    }
+  }
+}
+
 TEST_F(FtsQueryTest, DeletedAndReplacedHitsDoNotConsumeFilteredTopK) {
   auto schema = CreateFtsSchema();
   ASSERT_TRUE(schema

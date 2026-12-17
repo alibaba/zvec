@@ -65,10 +65,6 @@ class FtsTopK {
     return heap_.size() == limit_;
   }
 
-  bool filtered() const {
-    return filter_ != nullptr;
-  }
-
   float threshold() const {
     return limit_ && heap_.size() == limit_ ? heap_.top().score : 0.0f;
   }
