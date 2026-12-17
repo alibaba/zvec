@@ -1038,6 +1038,7 @@ TEST_F(BufferPoolTest, SynchronousEvictionWriteFailureRecordsErrorAndRecovers) {
   ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
                    2 * kVectorPageSize +
                    VecBufferPool::metadata_bytes_for_page_count(2, true)));
+  QueueResidentSampleTestPeer::stop_background();
   const auto path = new_file(2);
   VecBufferPool pool(path, /*writable=*/true);
   pool.discard_on_close();
