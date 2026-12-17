@@ -205,6 +205,12 @@ class ForwardFilterReadTest : public testing::TestWithParam<bool> {
         std::make_unique<cp::Expression>(std::move(expression));
   }
 
+  static void simulate_missing_view_row(sqlengine::DocFilter &filter) {
+    // Let the bounds check pass for a row that read_row cannot supply.
+    filter.interpreted_predicate_.reset();
+    ++filter.forward_rows_;
+  }
+
   static bool uses_sealed_deletion(const sqlengine::DocFilter &filter) {
     return filter.sealed_deletion_ != nullptr;
   }
@@ -1879,6 +1885,36 @@ TEST_P(ForwardFilterReadTest, LiteralPredicatesAreEvaluatedOnBothPaths) {
       EXPECT_FALSE(always->is_filtered(row)) << row;
     }
   }
+}
+
+TEST_P(IpcForwardFilterReadTest, MissingViewRowFailsRecall) {
+  ASSERT_NO_FATAL_FAILURE(create(24));
+  ASSERT_NO_FATAL_FAILURE(reopen_persisted());
+  auto candidate = filter({"i32"}, cp::literal(true));
+  ASSERT_TRUE(candidate->compute_filter().ok());
+  ASSERT_TRUE(uses_view(*candidate));
+  EXPECT_TRUE(candidate->is_filtered(24));
+  EXPECT_TRUE(candidate->read_status().ok());
+
+  simulate_missing_view_row(*candidate);
+  EXPECT_TRUE(candidate->is_filtered(24));
+  EXPECT_EQ(candidate->read_status().code(), StatusCode::INTERNAL_ERROR);
+}
+
+TEST_P(ForwardFilterReadTest, ExpressionFailureClearsOnRecompute) {
+  ASSERT_NO_FATAL_FAILURE(create(24));
+  auto quotient = cp::call("divide_checked",
+                           {cp::field_ref("i32"), cp::literal(int32_t{0})});
+  auto candidate =
+      filter({"i32"}, cp::call("equal", {quotient, cp::literal(int32_t{1})}));
+  ASSERT_TRUE(candidate->compute_filter().ok());
+  EXPECT_TRUE(candidate->is_filtered(2));
+  EXPECT_EQ(candidate->read_status().code(), StatusCode::INTERNAL_ERROR);
+
+  replace_expression(*candidate, cp::literal(true));
+  ASSERT_TRUE(candidate->compute_filter().ok());
+  EXPECT_TRUE(candidate->read_status().ok());
+  EXPECT_FALSE(candidate->is_filtered(2));
 }
 
 TEST_P(ForwardFilterReadTest, SealedDeletionMatchesSegmentFilter) {
