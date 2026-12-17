@@ -179,6 +179,21 @@ struct MappingProvider {
 
 }  // namespace
 
+TEST(IVFIndexProviderTest, KeyLookupDistinguishesMissingFromMappingErrors) {
+  MappingProvider fixture;
+  ASSERT_EQ(0, fixture.load_status);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, fixture.provider->get_vector(1, block));
+  EXPECT_EQ(IndexError_NoExist, fixture.provider->get_vector(0, block));
+
+  // The first binary search probe reads the middle mapping entry.
+  auto &mapping = fixture.mapping->values();
+  mapping[kVectorCount / 2] = kVectorCount;
+  EXPECT_EQ(IndexError_InvalidFormat, fixture.provider->get_vector(1, block));
+  mapping.resize(kVectorCount / 2);
+  EXPECT_EQ(IndexError_ReadData, fixture.provider->get_vector(1, block));
+}
+
 TEST(IVFIndexProviderTest, MappingFetchFailuresAreStickyAndNotNormalEof) {
   for (size_t failed_rank : {size_t{0}, kMappingChunkEntries}) {
     for (bool short_read : {false, true}) {

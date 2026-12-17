@@ -1578,12 +1578,11 @@ int IVFEntity::key_to_id(uint64_t key, uint32_t *id) const {
 
 int IVFEntity::get_vector_by_key(uint64_t key,
                                  IndexStorage::MemoryBlock &block) const {
-  uint32_t id = this->key_to_id(key);
-  if (id != std::numeric_limits<uint32_t>::max()) {
-    return get_vector(id, block);
-  } else {
-    return IndexError_NoExist;
-  }
+  uint32_t id;
+  int ret = key_to_id(key, &id);
+  if (ret != 0) return ret;
+  if (id == std::numeric_limits<uint32_t>::max()) return IndexError_NoExist;
+  return get_vector(id, block);
 }
 
 IVFEntity::Pointer IVFEntity::clone() const {
