@@ -14,9 +14,12 @@
 
 #include "segment_helper.h"
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <roaring.hh>
+#include <ailego/pattern/scope_guard.h>
 #include <arrow/compute/api_vector.h>
 #include <arrow/type_fwd.h>
 #include <zvec/ailego/logger/logger.h>
@@ -39,12 +42,213 @@
 #include "db/index/common/index_filter.h"
 #include "db/index/common/meta.h"
 #include "db/index/storage/forward_writer.h"
+#include "db/index/storage/store_helper.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_meta.h"
 #include "zvec/core/framework/index_reformer.h"
 
 namespace zvec {
+
+namespace segment_detail {
+
+Presence CheckPath(const std::string &path) {
+  std::error_code ec;
+  const bool exists =
+      std::filesystem::exists(ailego::FileHelper::PathFromUtf8(path), ec);
+  if (ec) return Presence::Error;
+  return exists ? Presence::Exists : Presence::NotFound;
+}
+
+bool RemoveAndConfirm(const std::string &path, bool directory) {
+  const auto state = CheckPath(path);
+  if (state == Presence::NotFound) return true;
+  if (state == Presence::Error) return false;
+  const bool removed = directory ? FileHelper::RemoveDirectory(path)
+                                 : FileHelper::RemoveFile(path);
+  return removed && CheckPath(path) == Presence::NotFound;
+}
+
+bool CleanupColumnArtifact(const std::string &path, bool checkpoint,
+                           bool referenced) {
+  // RocksDB may have left a temporary checkpoint even when its final
+  // directory is referenced. Never delete a referenced artifact.
+  if (checkpoint && !RemoveAndConfirm(path + ".tmp", true)) return false;
+  if (!referenced && !RemoveAndConfirm(path, checkpoint)) return false;
+  const auto marker = FileHelper::MakeColumnStageMarkerPath(path);
+  return FileHelper::RemoveFile(marker);
+}
+
+void IndexStage::finish(bool published) noexcept {
+  if (path.empty()) return;
+  try {
+    if (!CleanupColumnArtifact(path, true, published)) {
+      LOG_WARN("Deferred index cleanup: %s", path.c_str());
+    }
+  } catch (...) {
+    // A writable open can reconcile the marker against the manifest.
+  }
+  path.clear();
+}
+
+BlockIndexAppendPlan::~BlockIndexAppendPlan() {
+  for (size_t i = 0; i < count_; ++i) {
+    entries_[i].metas.rollback();
+    entries_[i].offsets.rollback();
+  }
+}
+
+Status BlockIndexAppendPlan::prepare(PersistedBlocks<BlockMeta> &metas,
+                                     PersistedBlocks<int> &offsets,
+                                     const std::vector<BlockMeta> &blocks) try {
+  if (count_ || blocks.size() > entries_.size()) return ResourceExhausted();
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    const auto &block = blocks[i];
+    if (block.type() != BlockType::SCALAR &&
+        ((block.type() != BlockType::VECTOR_INDEX &&
+          block.type() != BlockType::VECTOR_INDEX_QUANTIZE) ||
+         block.columns().size() != 1)) {
+      return Status::InvalidArgument("Invalid writer block");
+    }
+    // This batch is bounded by the schema, independent of historical blocks.
+    for (size_t j = 0; j < i; ++j) {
+      if (blocks[j].type() == block.type() &&
+          (block.type() == BlockType::SCALAR ||
+           blocks[j].columns().front() == block.columns().front())) {
+        return Status::InvalidArgument("Duplicate writer block");
+      }
+    }
+  }
+  // Complete all rehashes before saving any rollback iterators.
+  for (auto type :
+       {BlockType::VECTOR_INDEX, BlockType::VECTOR_INDEX_QUANTIZE}) {
+    const auto i = static_cast<size_t>(type);
+    auto reserve = [&](auto &map) {
+      size_t missing = 0;
+      for (const auto &block : blocks) {
+        if (block.type() == type && !map.count(block.columns().front()))
+          ++missing;
+      }
+      if (missing > map.max_size() - map.size()) return false;
+      if (missing) map.reserve(map.size() + missing);
+      return true;
+    };
+    if (!reserve(std::get<ColumnLists<BlockMeta>>(metas[i])) ||
+        !reserve(std::get<ColumnLists<int>>(offsets[i]))) {
+      return ResourceExhausted();
+    }
+  }
+  for (const auto &block : blocks) {
+    auto &entry = entries_[count_++];
+    const auto i = static_cast<size_t>(block.type());
+    if (block.type() == BlockType::SCALAR) {
+      entry.metas.list = &std::get<std::vector<BlockMeta>>(metas[i]);
+      entry.offsets.list = &std::get<std::vector<int>>(offsets[i]);
+    } else {
+      const auto &name = block.columns().front();
+      entry.metas.prepare(std::get<ColumnLists<BlockMeta>>(metas[i]), name);
+      entry.offsets.prepare(std::get<ColumnLists<int>>(offsets[i]), name);
+    }
+    auto &history = *entry.metas.list;
+    auto &starts = *entry.offsets.list;
+    if (history.size() != starts.size()) {
+      return Status::FailedPrecondition("Inconsistent writer block offsets");
+    }
+    if (!starts.empty()) {
+      const uint64_t end =
+          static_cast<uint64_t>(starts.back()) + history.back().doc_count();
+      if (end > std::numeric_limits<int>::max()) return ResourceExhausted();
+      entry.offset = static_cast<int>(end);
+    }
+    auto status = ReserveForAppend(history);
+    CHECK_RETURN_STATUS(status);
+    status = ReserveForAppend(starts);
+    CHECK_RETURN_STATUS(status);
+    entry.block = block;
+  }
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return ResourceExhausted();
+} catch (const std::length_error &) {
+  return ResourceExhausted();
+}
+
+void BlockIndexAppendPlan::commit() noexcept {
+  for (size_t i = 0; i < count_; ++i) {
+    auto &entry = entries_[i];
+    entry.metas.list->push_back(std::move(entry.block));
+    entry.offsets.list->push_back(entry.offset);
+    // Disarm rollback even if a later batch reuses this plan.
+    entry.metas.owner = nullptr;
+    entry.offsets.owner = nullptr;
+    entry.offset = 0;
+  }
+  count_ = 0;
+}
+
+VectorAppendPlan::~VectorAppendPlan() {
+  for (size_t i = 0; i < count_; ++i) {
+    auto &entry = entries_[i];
+    if (entry.rollback) entry.rollback->erase(entry.slot);
+  }
+}
+
+Status VectorAppendPlan::prepare(Readers &raw, Writers &writers, Readers &quant,
+                                 Writers &quant_writers) try {
+  if (writers.size() > kMaxVectorFieldSize ||
+      quant_writers.size() > kMaxVectorFieldSize) {
+    return ResourceExhausted();
+  }
+  auto stage = [&](Readers &target, Writers &source) -> Status {
+    size_t missing = 0;
+    for (const auto &item : source) {
+      if (!target.count(item.first)) ++missing;
+    }
+    // Finish rehashing before retaining any iterator into this map.
+    if (missing) {
+      if (missing > target.max_size() - target.size())
+        return ResourceExhausted();
+      target.reserve(target.size() + missing);
+    }
+    for (auto &[name, writer] : source) {
+      auto [slot, inserted] = target.try_emplace(name);
+      // Register ownership before the next potentially throwing operation.
+      entries_[count_++] = {inserted ? &target : nullptr, slot, &writer};
+      auto status = ReserveForAppend(slot->second);
+      CHECK_RETURN_STATUS(status);
+    }
+    return Status::OK();
+  };
+  auto status = stage(raw, writers);
+  CHECK_RETURN_STATUS(status);
+  return stage(quant, quant_writers);
+} catch (const std::bad_alloc &) {
+  return ResourceExhausted();
+} catch (const std::length_error &) {
+  return ResourceExhausted();
+}
+
+void VectorAppendPlan::commit() noexcept {
+  for (size_t i = 0; i < count_; ++i) {
+    auto &entry = entries_[i];
+    entry.slot->second.push_back(std::move(*entry.writer));
+  }
+  count_ = 0;
+}
+
+}  // namespace segment_detail
+
+void SegmentTask::release_staged_index() noexcept {
+  if (staged_index.path.empty()) return;
+  if (auto *task = std::get_if<CreateScalarIndexTask>(&task_info_))
+    task->output_scalar_indexer_.reset();
+  if (auto *task = std::get_if<DropScalarIndexTask>(&task_info_))
+    task->output_scalar_indexer_.reset();
+  if (auto *task = std::get_if<CreateFtsIndexTask>(&task_info_))
+    task->output_fts_indexer_.reset();
+  if (auto *task = std::get_if<DropFtsIndexTask>(&task_info_))
+    task->output_fts_indexer_.reset();
+}
 
 Status SegmentHelper::Execute(SegmentTask::Ptr &task) {
   auto &task_info = task->task_info();
@@ -57,23 +261,24 @@ Status SegmentHelper::Execute(SegmentTask::Ptr &task) {
     s = ExecuteCreateVectorIndexTask(create_index_task);
   } else if (std::holds_alternative<CreateScalarIndexTask>(task_info)) {
     auto &create_index_task = std::get<CreateScalarIndexTask>(task_info);
-    s = ExecuteCreateScalarIndexTask(create_index_task);
+    s = ExecuteCreateScalarIndexTask(create_index_task, task->staged_index);
   } else if (std::holds_alternative<DropVectorIndexTask>(task_info)) {
     auto &drop_index_task = std::get<DropVectorIndexTask>(task_info);
     s = ExecuteDropVectorIndexTask(drop_index_task);
   } else if (std::holds_alternative<DropScalarIndexTask>(task_info)) {
     auto &drop_index_task = std::get<DropScalarIndexTask>(task_info);
-    s = ExecuteDropScalarIndexTask(drop_index_task);
+    s = ExecuteDropScalarIndexTask(drop_index_task, task->staged_index);
   } else if (std::holds_alternative<CreateFtsIndexTask>(task_info)) {
     auto &fts_task = std::get<CreateFtsIndexTask>(task_info);
     s = fts_task.input_segment_->create_fts_index(
         fts_task.column_, fts_task.index_params_,
-        &fts_task.output_segment_meta_, &fts_task.output_fts_indexer_);
+        &fts_task.output_segment_meta_, &fts_task.output_fts_indexer_,
+        task->staged_index);
   } else if (std::holds_alternative<DropFtsIndexTask>(task_info)) {
     auto &fts_task = std::get<DropFtsIndexTask>(task_info);
-    s = fts_task.input_segment_->drop_fts_index(fts_task.column_,
-                                                &fts_task.output_segment_meta_,
-                                                &fts_task.output_fts_indexer_);
+    s = fts_task.input_segment_->drop_fts_index(
+        fts_task.column_, &fts_task.output_segment_meta_,
+        &fts_task.output_fts_indexer_, task->staged_index);
   } else {
     return Status::InvalidArgument("Unknown task type");
   }
@@ -117,6 +322,19 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
     return Status::InternalError("Create directory failed: %s",
                                  output_segment_path.c_str());
   }
+  // Own the temporary segment directory from creation so any early return or
+  // exception cleans it up instead of accumulating orphan temp outputs.
+  bool keep_output_dir = false;
+  auto cleanup_output_dir = ailego::ScopeGuard::Make([&]() {
+    if (keep_output_dir) {
+      return;
+    }
+    try {
+      FileHelper::RemoveDirectory(output_segment_path);
+    } catch (...) {
+      // Never allow cleanup to throw out of a ScopeGuard destructor.
+    }
+  });
 
   std::function<BlockID()> block_id_generator =
       [block_id = BlockID{0}]() mutable { return block_id++; };
@@ -134,7 +352,6 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   CHECK_RETURN_STATUS(s);
 
   if (doc_count == 0) {
-    FileHelper::RemoveDirectory(output_segment_path);
     return Status::OK();
   }
 
@@ -167,6 +384,7 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   }
   new_segment_meta->set_indexed_vector_fields(indexed_vector_fields);
   task.output_segment_meta_ = new_segment_meta;
+  keep_output_dir = true;
 
   return Status::OK();
 }
@@ -309,12 +527,200 @@ Status SegmentHelper::ReduceScalar(
     BlockMeta meta;
     meta.set_id(invert_block_id);
     meta.set_type(BlockType::SCALAR_INDEX);
+    meta.set_columns(invert_field_names);
 
     output_block_metas->push_back(meta);
   }
 
   LOG_INFO("Compacted scalar and scalar index");
 
+  return Status::OK();
+}
+
+Status SegmentHelper::RebuildWritingIndexes(
+    const CollectionSchema &schema, const SegmentMeta &meta,
+    const std::string &segment_path,
+    const std::vector<BaseForwardStore::Ptr> &stores, size_t row_count) {
+  const auto inverted = schema.invert_fields();
+  const auto text = schema.fts_fields();
+  if (row_count > std::numeric_limits<uint32_t>::max()) {
+    return ResourceExhausted();
+  }
+
+  // Only the current writing segment can have a pending WAL. Its forward
+  // stores are full-width row batches, in physical order, including deletions.
+  //
+  // Constraint (FTS external dictionaries): WAL-recovery rebuild re-tokenizes
+  // committed writing-segment text using the active tokenizer/dictionary
+  // configuration. Collections with external FTS dictionaries must keep
+  // tokenizer resources consistent across the index lifecycle; changing them
+  // may alter retrieval results after WAL recovery.
+  std::string scalar_path, fts_path;
+  for (const auto &block : meta.persisted_blocks()) {
+    if (block.type() == BlockType::SCALAR_INDEX) {
+      if (!scalar_path.empty())
+        return Status::InternalError("Duplicate inverted index");
+      scalar_path = FileHelper::MakeInvertIndexPath(segment_path, block.id());
+    } else if (block.type() == BlockType::FTS_INDEX) {
+      if (!fts_path.empty())
+        return Status::InternalError("Duplicate FTS index");
+      fts_path = FileHelper::MakeFtsIndexPath(segment_path, block.id());
+    }
+  }
+  if (scalar_path.empty() != inverted.empty() ||
+      fts_path.empty() != text.empty()) {
+    return Status::InternalError("Writing index blocks do not match schema");
+  }
+
+  if (inverted.empty() && text.empty()) return Status::OK();
+
+  const std::string scalar_tmp =
+      scalar_path.empty() ? std::string() : scalar_path + ".recover.tmp";
+  const std::string fts_tmp =
+      fts_path.empty() ? std::string() : fts_path + ".recover.tmp";
+
+  // A previous attempt may have stopped between the two renames. The
+  // committed forward blocks and WAL remain available throughout recovery.
+  for (const auto *tmp : {&scalar_tmp, &fts_tmp}) {
+    if (!tmp->empty() && !segment_detail::RemoveAndConfirm(*tmp, true)) {
+      return Status::InternalError("Cannot clear recovery directory ", *tmp);
+    }
+  }
+
+  std::vector<FieldSchema> fields;
+  std::vector<std::string> columns;
+  for (const auto &field : inverted) {
+    fields.push_back(*field);
+    columns.push_back(field->name());
+  }
+  for (const auto &field : text) columns.push_back(field->name());
+  arrow::FieldVector expected;
+  for (const auto &field : fields) {
+    std::shared_ptr<arrow::Field> column;
+    auto result = ConvertFieldSchemaToArrowField(&field, &column);
+    if (!result.ok()) return Status::NotSupported(result.message());
+    expected.push_back(std::move(column));
+  }
+  InvertedIndexer::Ptr scalar;
+  FtsIndexer::Ptr fts;
+  bool clean_scalar_tmp = false;
+  bool clean_fts_tmp = false;
+  // Release any open RocksDB handles before removing temporary directories
+  // created in this attempt. Installed live directories are never removed.
+  AILEGO_DEFER([&]() {
+    try {
+      if (clean_scalar_tmp) {
+        scalar.reset();
+        FileHelper::RemoveDirectory(scalar_tmp);
+      }
+      if (clean_fts_tmp) {
+        fts.reset();
+        FileHelper::RemoveDirectory(fts_tmp);
+      }
+    } catch (...) {
+    }
+  });
+  if (!inverted.empty()) {
+    clean_scalar_tmp = true;
+    scalar = InvertedIndexer::CreateAndOpen(schema.name(), scalar_tmp, true,
+                                            fields, false);
+    if (!scalar)
+      return Status::InternalError("Cannot create recovery inverted index");
+    for (const auto &field : inverted) {
+      if (!(*scalar)[field->name()]) {
+        return Status::InternalError("Missing inverted field ", field->name());
+      }
+    }
+  }
+  if (!text.empty()) {
+    clean_fts_tmp = true;
+    fts = FtsIndexer::CreateAndOpen(fts_tmp, text, true);
+    if (!fts) return Status::InternalError("Cannot create recovery FTS index");
+    for (const auto &field : text) {
+      if (!fts->has_field(field->name())) {
+        return Status::InternalError("Missing FTS field ", field->name());
+      }
+    }
+  }
+
+  size_t offset = 0;
+  for (const auto &store : stores) {
+    auto reader = store->scan(columns);
+    if (!reader)
+      return Status::InternalError("Cannot scan committed index fields");
+    while (true) {
+      std::shared_ptr<arrow::RecordBatch> batch;
+      auto read = reader->ReadNext(&batch);
+      if (!read.ok())
+        return Status::InternalError("Index recovery scan: ", read.message());
+      if (!batch) break;
+      const auto rows = static_cast<size_t>(batch->num_rows());
+      if (rows > row_count - offset)
+        return Status::InternalError("Too many recovery rows");
+      for (const auto &field : expected) {
+        auto column = batch->GetColumnByName(field->name());
+        if (!column || !column->type()->Equals(field->type())) {
+          return Status::InternalError(
+              "Missing or incompatible recovery field ", field->name());
+        }
+      }
+      if (scalar) {
+        auto s =
+            ReduceScalarIndex(scalar, batch, static_cast<uint32_t>(offset));
+        CHECK_RETURN_STATUS(s);
+      }
+      for (const auto &field : text) {
+        const auto &name = field->name();
+        auto column = batch->GetColumnByName(name);
+        if (!column || column->type_id() != arrow::Type::STRING) {
+          return Status::InternalError("Invalid recovery FTS type for ", name);
+        }
+        auto values = std::static_pointer_cast<arrow::StringArray>(column);
+        for (int64_t row = 0; row < batch->num_rows(); ++row) {
+          // Empty strings still contribute to BM25 document statistics.
+          if (values->IsNull(row)) continue;
+          auto s = fts->insert(name, static_cast<uint32_t>(offset + row),
+                               values->GetString(row));
+          CHECK_RETURN_STATUS(s);
+        }
+      }
+      offset += rows;
+    }
+  }
+  if (offset != row_count)
+    return Status::InternalError("Missing recovery rows");
+
+  // A zero-row prefix also needs fresh, empty indexes. Release every RocksDB
+  // handle before removing or renaming directories (in particular on Windows).
+  if (scalar) {
+    auto s = scalar->flush();
+    CHECK_RETURN_STATUS(s);
+    s = scalar->close();
+    CHECK_RETURN_STATUS(s);
+    scalar.reset();
+  }
+  if (fts) {
+    auto s = fts->flush();
+    CHECK_RETURN_STATUS(s);
+    s = fts->close();
+    CHECK_RETURN_STATUS(s);
+    fts.reset();
+  }
+  if (!scalar_path.empty()) {
+    if (!segment_detail::RemoveAndConfirm(scalar_path, true) ||
+        !FileHelper::MoveDirectory(scalar_tmp, scalar_path)) {
+      return Status::InternalError("Cannot install recovered index ",
+                                   scalar_path);
+    }
+    clean_scalar_tmp = false;
+  }
+  if (!fts_path.empty()) {
+    if (!segment_detail::RemoveAndConfirm(fts_path, true) ||
+        !FileHelper::MoveDirectory(fts_tmp, fts_path)) {
+      return Status::InternalError("Cannot install recovered index ", fts_path);
+    }
+    clean_fts_tmp = false;
+  }
   return Status::OK();
 }
 
@@ -449,8 +855,9 @@ Status SegmentHelper::ReduceScalarIndex(
         }
         break;
       }
+      case arrow::Type::BINARY:
       case arrow::Type::STRING: {
-        auto typed_array = std::static_pointer_cast<arrow::StringArray>(array);
+        auto typed_array = std::static_pointer_cast<arrow::BinaryArray>(array);
         for (int64_t j = 0; j < typed_array->length(); ++j) {
           if (!typed_array->IsNull(j)) {
             std::string value_str = typed_array->GetString(j);
@@ -599,10 +1006,11 @@ Status SegmentHelper::ReduceScalarIndex(
               CHECK_RETURN_STATUS(s);
               break;
             }
+            case arrow::Type::BINARY:
             case arrow::Type::STRING: {
               std::vector<std::string> values;
               auto typed =
-                  std::static_pointer_cast<arrow::StringArray>(value_array);
+                  std::static_pointer_cast<arrow::BinaryArray>(value_array);
               for (int32_t k = start_offset; k < end_offset; ++k) {
                 if (typed->IsValid(k)) {
                   values.push_back(typed->GetString(k));
@@ -614,18 +1022,17 @@ Status SegmentHelper::ReduceScalarIndex(
               break;
             }
             default:
-              LOG_WARN(
-                  "Warning: Unsupported nested type '%s' in List column '%s'",
-                  value_array->type()->ToString().c_str(), column_name.c_str());
-              continue;
+              return Status::NotSupported("Unsupported list element type ",
+                                          value_array->type()->ToString(),
+                                          " for index ", column_name);
           }
         }
         break;
       }
       default:
-        LOG_WARN("Warning: Unsupported column type '%s' for column '%s'",
-                 field->type()->ToString().c_str(), column_name.c_str());
-        continue;
+        return Status::NotSupported("Unsupported type ",
+                                    field->type()->ToString(), " for index ",
+                                    column_name);
     }
   }
 
@@ -1146,10 +1553,10 @@ Status SegmentHelper::ExecuteCreateVectorIndexTask(
 }
 
 Status SegmentHelper::ExecuteCreateScalarIndexTask(
-    CreateScalarIndexTask &task) {
+    CreateScalarIndexTask &task, segment_detail::IndexStage &stage) {
   return task.input_segment_->create_scalar_index(
       task.columns_to_build_scalar_index_, task.index_params_,
-      &task.output_segment_meta_, &task.output_scalar_indexer_);
+      &task.output_segment_meta_, &task.output_scalar_indexer_, stage);
 }
 
 Status SegmentHelper::ExecuteDropVectorIndexTask(DropVectorIndexTask &task) {
@@ -1158,10 +1565,11 @@ Status SegmentHelper::ExecuteDropVectorIndexTask(DropVectorIndexTask &task) {
       &task.output_vector_indexers_);
 }
 
-Status SegmentHelper::ExecuteDropScalarIndexTask(DropScalarIndexTask &task) {
+Status SegmentHelper::ExecuteDropScalarIndexTask(
+    DropScalarIndexTask &task, segment_detail::IndexStage &stage) {
   return task.input_segment_->drop_scalar_index(
       task.columns_to_drop_scalar_index_, &task.output_segment_meta_,
-      &task.output_scalar_indexer_);
+      &task.output_scalar_indexer_, stage);
 }
 
 }  // namespace zvec

@@ -334,6 +334,10 @@ TEST_P(SegmentTest, ReadOnlyIdentityDocIDsAfterWritableWalRecovery) {
   auto meta = writer->meta();
   writer.reset();
 
+  // The empty standalone writer has never flushed. Give recovery the same
+  // writing segment baseline that Collection::Open loads from the manifest.
+  ASSERT_TRUE(version_manager_->reset_writing_segment_meta(meta).ok());
+
   // WAL recovery changes the empty identity mapping by adding doc ID 100.
   const auto wal_path = FileHelper::MakeWalPath(
       col_path_, meta->id(), meta->writing_forward_block()->id());
@@ -369,7 +373,8 @@ TEST_P(SegmentTest, ReadOnlyIdentityDocIDsAfterWritableWalRecovery) {
                                  delete_store_, version_manager_, options_);
   ASSERT_TRUE(recovered) << recovered.error().message();
   EXPECT_EQ(recovered.value()->doc_count(), 1);
-  ASSERT_TRUE(recovered.value()->flush().ok());
+  const auto flushed = recovered.value()->flush();
+  ASSERT_TRUE(flushed.ok()) << flushed.message();
   meta = recovered.value()->meta();
   recovered.value().reset();
 

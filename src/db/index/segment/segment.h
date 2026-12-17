@@ -43,6 +43,11 @@ namespace zvec {
 
 class CombinedRecordBatchReader;
 
+struct VectorIndexTask;
+namespace segment_detail {
+struct IndexStage;
+}
+
 class Segment {
  public:
   using Ptr = std::shared_ptr<Segment>;
@@ -67,13 +72,26 @@ class Segment {
   virtual arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) = 0;
 
+  // Build an unpublished generation. Existing readers keep their own handles.
+  static Ptr PrepareSealed(const Ptr &source, const SegmentMeta &meta);
+  static Ptr PrepareVectorReload(
+      const VectorIndexTask &task, const CollectionSchema &schema,
+      std::vector<VectorColumnIndexer::Ptr> &retired);
+  static Result<Ptr> StageColumnChange(const Ptr &source,
+                                       const CollectionSchema &target);
+  static Status PrepareColumnCommit(const Ptr &staged);
+  static void CommitColumnChange(const Ptr &staged) noexcept;
+
+  // Standalone segments may share a manager without a collection switch.
+  enum class WriterMode { Collection, Standalone };
   static Result<Ptr> CreateAndOpen(const std::string &path,
                                    const CollectionSchema &schema,
                                    SegmentID segment_id, uint64_t min_doc_id,
                                    const IDMap::Ptr &id_map,
                                    const DeleteStore::Ptr &delete_store,
                                    const VersionManager::Ptr &version_manager,
-                                   const SegmentOptions &options);
+                                   const SegmentOptions &options,
+                                   WriterMode mode = WriterMode::Standalone);
 
   static Result<Ptr> Open(const std::string &path,
                           const CollectionSchema &schema,
@@ -85,11 +103,15 @@ class Segment {
 
   virtual SegmentID id() const = 0;
 
+  // Keep this pointer alive when referencing its members. Mutable writers
+  // return an independent snapshot. Published segment metadata is shared.
   virtual SegmentMeta::Ptr meta() const = 0;
 
-  // Doc-id bounds for routing, read under the shared segment lock. Concurrent
-  // callers must use this instead of min/max_doc_id() off meta(), which
-  // Insert/flush() mutate.
+  virtual bool vector_indexed(const std::string &column) const {
+    return meta()->vector_indexed(column);
+  }
+
+  // Read only the bounds without copying the segment's blocks.
   virtual void doc_id_range(uint64_t *min_id, uint64_t *max_id) const = 0;
 
   // Like doc_id_range(): total doc count read under the segment lock.
@@ -144,15 +166,16 @@ class Segment {
 
   virtual bool all_vector_index_ready() const = 0;
 
-  virtual Status create_scalar_index(
-      const std::vector<std::string> &columns,
-      const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+  virtual Status create_scalar_index(const std::vector<std::string> &columns,
+                                     const IndexParams::Ptr &index_params,
+                                     SegmentMeta::Ptr *new_segment_meta,
+                                     InvertedIndexer::Ptr *new_scalar_indexer,
+                                     segment_detail::IndexStage &stage) = 0;
 
-  virtual Status drop_scalar_index(
-      const std::vector<std::string> &columns,
-      SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+  virtual Status drop_scalar_index(const std::vector<std::string> &columns,
+                                   SegmentMeta::Ptr *new_segment_meta,
+                                   InvertedIndexer::Ptr *new_scalar_indexer,
+                                   segment_detail::IndexStage &stage) = 0;
 
   virtual Status reload_scalar_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
@@ -161,11 +184,13 @@ class Segment {
   virtual Status create_fts_index(const std::string &column,
                                   const IndexParams::Ptr &index_params,
                                   SegmentMeta::Ptr *new_segment_meta,
-                                  FtsIndexer::Ptr *output_fts_indexer) = 0;
+                                  FtsIndexer::Ptr *output_fts_indexer,
+                                  segment_detail::IndexStage &stage) = 0;
 
   virtual Status drop_fts_index(const std::string &column,
                                 SegmentMeta::Ptr *new_segment_meta,
-                                FtsIndexer::Ptr *output_fts_indexer) = 0;
+                                FtsIndexer::Ptr *output_fts_indexer,
+                                segment_detail::IndexStage &stage) = 0;
 
   virtual Status reload_fts_index(const CollectionSchema &schema,
                                   const SegmentMeta::Ptr &segment_meta,
@@ -239,8 +264,19 @@ class Segment {
   // ---- Persistence and lifecycle -----------------------------------------
   virtual Status flush() = 0;
   virtual Status sync_wal() = 0;
+  static Status FlushForClose(const Ptr &segment);
+  // Only for a failed open, before the writer is visible to other threads.
+  static void SuppressCloseFlush(const Ptr &segment) noexcept;
 
   virtual Status dump() = 0;
+
+  virtual bool sealed() const {
+    return false;
+  }
+
+  virtual bool writable() const {
+    return !sealed();
+  }
 
   // Drops the writing forward block under the exclusive segment lock. Callers
   // must use this instead of meta()->remove_writing_forward_block(): readers

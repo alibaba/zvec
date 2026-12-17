@@ -28,6 +28,11 @@
 
 namespace zvec {
 
+namespace rocksdb_detail {
+// Link returns zero on success and the platform error number on failure.
+using Link = int (*)(const char *, const char *);
+std::shared_ptr<rocksdb::Env> NewCheckpointEnv(Link link);
+}  // namespace rocksdb_detail
 
 // A very thin wrapper around RocksDB
 struct RocksdbContext {
@@ -40,6 +45,8 @@ struct RocksdbContext {
         per_cf_merge_ops;
     bool enable_hash_skiplist = false;
   };
+  // Options borrow the Env. Keep it alive through DB destruction.
+  std::shared_ptr<rocksdb::Env> env_;
   std::unique_ptr<rocksdb::DB> db_{nullptr};
   std::string db_path_;
   bool read_only_;

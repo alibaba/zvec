@@ -48,7 +48,12 @@ class MemForwardStore : public BaseForwardStore {
                   const uint32_t max_buffer_size = 100 * 1024 * 1024);
 
   virtual ~MemForwardStore() {
-    close();
+    if (failed() || finalized()) return;
+    try {
+      (void)close();
+    } catch (...) {
+      // Explicit flush/close reports errors. Never retry from destruction.
+    }
   }
 
   /// Check if the store is full
@@ -69,6 +74,15 @@ class MemForwardStore : public BaseForwardStore {
   /// Flush cached data to disk
   /// \return 0 on success, non-zero on failure
   Status flush();
+
+  // Finish the file while retaining the readable batches until publication.
+  Status finalize();
+  bool finalized() const {
+    return state_ == State::kFinalized;
+  }
+  bool failed() const {
+    return state_ == State::kFailed;
+  }
 
   /// Close the store and flush any remaining data
   /// \return 0 on success, non-zero on failure
@@ -172,7 +186,8 @@ class MemForwardStore : public BaseForwardStore {
   bool validate(const std::vector<std::string> &columns) const;
 
   /// flush() without locking; callers must hold cache_mtx_ exclusively
-  Status flush_locked();
+  Status flush_locked(bool finish);
+  Status write_batches_locked();
 
  private:
   /// Guards cache_, batches_ and num_rows_, which insert(), flush() and close()
@@ -211,6 +226,14 @@ class MemForwardStore : public BaseForwardStore {
 
   /// Writer for chunked files
   ChunkedFileWriter::Ptr writer_;
+  enum class State { kWriting, kFailed, kFinalized };
+  State state_{State::kWriting};
+
+  // A failed stream is never closed a second time or appended to.
+  void discard_writer() noexcept {
+    state_ = State::kFailed;
+    writer_.reset();
+  }
 
 
   /// Maximum size of cache, default 1MB

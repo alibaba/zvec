@@ -51,7 +51,8 @@ struct ManifestData {
 //! Converts between ManifestData and its on-disk byte representation.
 struct ManifestCodec {
   //! Serializes a manifest. Appends to `out`.
-  static Status Encode(const ManifestData &data, std::string *out);
+  static Status Encode(const ManifestData &data, std::string *out,
+                       const WritingSegmentDelta *delta = nullptr);
 
   //! Parses a manifest. Returns an error for malformed input.
   static Status Decode(std::string_view buf, ManifestData *data);
@@ -72,7 +73,8 @@ struct ManifestCodec {
   static void EncodeBlockMeta(const BlockMeta &meta, std::string *out);
   static BlockMeta::Ptr DecodeBlockMeta(std::string_view buf);
 
-  static void EncodeSegmentMeta(const SegmentMeta &meta, std::string *out);
+  static void EncodeSegmentMeta(const SegmentMeta &meta, std::string *out,
+                                const WritingSegmentDelta *delta = nullptr);
   static SegmentMeta::Ptr DecodeSegmentMeta(std::string_view buf);
 };
 

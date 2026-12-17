@@ -20,6 +20,17 @@
 
 namespace zvec {
 
+VectorColumnIndexer::~VectorColumnIndexer() noexcept {
+  if (!close_on_release_) return;
+  try {
+    if (index->close() != 0)
+      LOG_ERROR("Failed to close vector index [%s]", index_file_path_.c_str());
+  } catch (...) {
+    // Engine cleanup or a logging callback can throw. The index smart pointer
+    // still releases the engine and storage as its members unwind.
+  }
+}
+
 Status VectorColumnIndexer::open(
     const vector_column_params::ReadOptions &read_options) {
   if (index != nullptr) {
@@ -43,8 +54,8 @@ Status VectorColumnIndexer::create_proxima_index(
   }
   auto &index_param = index_param_result.value();
 
-  index = core_interface::IndexFactory::CreateAndInitIndex(*index_param);
-  if (index == nullptr) {
+  auto opened = core_interface::IndexFactory::CreateAndInitIndex(*index_param);
+  if (opened == nullptr) {
     return Status::InternalError("Failed to create index");
   }
 
@@ -53,11 +64,13 @@ Status VectorColumnIndexer::create_proxima_index(
           ? core_interface::StorageOptions::StorageType::kMMAP
           : core_interface::StorageOptions::StorageType::kBufferPool;
 
-  if (0 != index->open(this->index_file_path(),
-                       {storage_type, read_options.create_new,
-                        read_options.read_only})) {
+  if (0 != opened->open(this->index_file_path(),
+                        {storage_type, read_options.create_new,
+                         read_options.read_only})) {
     return Status::InternalError("Failed to open index");
   }
+  index = std::move(opened);
+  close_on_release_ = true;
 
   return Status::OK();
 }
@@ -78,6 +91,7 @@ Status VectorColumnIndexer::close() {
   if (index == nullptr) {
     return Status::InvalidArgument("Index not opened");
   }
+  close_on_release_ = false;
 
   if (0 != index->close()) {
     return Status::InternalError("Failed to close index");

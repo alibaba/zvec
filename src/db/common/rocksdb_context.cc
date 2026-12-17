@@ -15,7 +15,13 @@
 
 #include "rocksdb_context.h"
 #include <algorithm>
+#include <cerrno>
+#include <system_error>
+#ifdef __ANDROID__
+#include <unistd.h>
+#endif
 #include <rocksdb/comparator.h>
+#include <rocksdb/file_system.h>
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/memtablerep.h>
 #include <rocksdb/slice_transform.h>
@@ -28,6 +34,53 @@
 
 namespace zvec {
 
+namespace rocksdb_detail {
+namespace {
+class AndroidCheckpointFileSystem final : public rocksdb::FileSystemWrapper {
+ public:
+  explicit AndroidCheckpointFileSystem(Link link)
+      : FileSystemWrapper(rocksdb::FileSystem::Default()), link_(link) {}
+
+  const char *Name() const override {
+    return "zvec.AndroidCheckpointFileSystem";
+  }
+
+  rocksdb::IOStatus LinkFile(const std::string &src, const std::string &dst,
+                             const rocksdb::IOOptions &,
+                             rocksdb::IODebugContext *) override {
+    using rocksdb::IOStatus;
+    const int error = link_(src.c_str(), dst.c_str());
+    if (error == 0) return IOStatus::OK();
+    // Android can deny links even in writable directories. Checkpoint
+    // retries with a copy only on NotSupported and reports any copy failure.
+    if (error == EACCES || error == EPERM || error == EXDEV ||
+        error == ENOTSUP) {
+      return IOStatus::NotSupported("Hard links unavailable");
+    }
+    const auto message = std::generic_category().message(error);
+    const auto context = "link " + src + " to " + dst;
+    if (error == ENOSPC) {
+      auto status = IOStatus::NoSpace(context, message);
+      status.SetRetryable(true);
+      return status;
+    }
+    if (error == ENOENT) return IOStatus::PathNotFound(context, message);
+#ifdef ESTALE
+    if (error == ESTALE) return IOStatus::IOError(IOStatus::kStaleFile);
+#endif
+    return IOStatus::IOError(context, message);
+  }
+
+ private:
+  Link link_;
+};
+}  // namespace
+
+std::shared_ptr<rocksdb::Env> NewCheckpointEnv(Link link) {
+  return rocksdb::NewCompositeEnv(
+      std::make_shared<AndroidCheckpointFileSystem>(link));
+}
+}  // namespace rocksdb_detail
 
 Status RocksdbContext::create(
     const std::string &db_path,
@@ -271,6 +324,15 @@ Status RocksdbContext::validate_and_set_db_path(const std::string &db_path,
 
 void RocksdbContext::prepare_options(
     std::shared_ptr<rocksdb::MergeOperator> merge_op) {
+#ifdef __ANDROID__
+  static const auto android_env =
+      rocksdb_detail::NewCheckpointEnv([](const char *src, const char *dst) {
+        return ::link(src, dst) == 0 ? 0 : errno;
+      });
+  if (!env_) env_ = android_env;
+#endif
+  if (env_) create_opts_.env = env_.get();
+
   // Increase parallelism with default thread count (typically 16)
   create_opts_.IncreaseParallelism();
 

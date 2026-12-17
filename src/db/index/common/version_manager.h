@@ -15,8 +15,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <zvec/db/schema.h>
@@ -24,6 +26,13 @@
 #include "db/index/common/meta.h"
 
 namespace zvec {
+
+// A writer checkpoint changes only these fields. The persisted segment
+// table is read directly from the locked version during serialization.
+struct WritingSegmentUpdate {
+  SegmentMeta::Ptr writing_meta;
+  const WritingSegmentDelta &delta;
+};
 
 class Version {
  public:
@@ -33,7 +42,8 @@ class Version {
 
   static Status Load(const std::string &path, Version *version);
 
-  static Status Save(const std::string &path, const Version &version);
+  static Status Save(const std::string &path, const Version &version,
+                     const WritingSegmentUpdate *update = nullptr);
 
  public:
   void set_schema(const CollectionSchema &schema) {
@@ -187,7 +197,7 @@ class VersionManager {
                                             const Version &initial_version);
 
  private:
-  VersionManager(const std::string &path, const Version &initial_version,
+  VersionManager(const std::string &path, Version initial_version,
                  uint64_t version_id = 0);
 
  public:
@@ -195,6 +205,18 @@ class VersionManager {
 
   // overwrite the current version
   Status apply(const Version &version);
+  Status publish(Version version);
+  // Only standalone segment callers may install a missing/different writer.
+  // The snapshot callback runs under mtx_ after validating the entire base.
+  Status flush_writing_segment(const WritingSegmentDelta &delta,
+                               const std::function<Status()> &snapshot = {},
+                               bool allow_writing_segment_replace = false,
+                               const SegmentMeta *fallback_base = nullptr);
+
+  bool enable_mmap() const {
+    std::lock_guard lock(mtx_);
+    return current_version_.enable_mmap();
+  }
 
   Status reset_writing_segment_meta(SegmentMeta::Ptr meta);
 
@@ -230,6 +252,9 @@ class VersionManager {
   }
 
  private:
+  Status flush_unlocked(const Version &version,
+                        const WritingSegmentUpdate *update = nullptr);
+
   const std::string path_;
   Version current_version_;
   mutable std::mutex mtx_;

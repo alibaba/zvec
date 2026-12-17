@@ -911,18 +911,25 @@ BlockMeta::Ptr ManifestCodec::DecodeBlockMeta(std::string_view buf) {
   return meta;
 }
 
-void ManifestCodec::EncodeSegmentMeta(const SegmentMeta &meta,
-                                      std::string *out) {
+void ManifestCodec::EncodeSegmentMeta(const SegmentMeta &meta, std::string *out,
+                                      const WritingSegmentDelta *delta) {
   Writer w(out);
   w.put_varint(f_segment::kSegmentId, meta.id());
-  for (const auto &block : meta.persisted_blocks()) {
+  auto encode_block = [&](const BlockMeta &block) {
     std::string payload;
     EncodeBlockMeta(block, &payload);
     w.put_message(f_segment::kPersistedBlocks, payload);
+  };
+  for (const auto &block : meta.persisted_blocks()) encode_block(block);
+  if (delta) {
+    for (const auto &block : delta->appended_blocks) encode_block(block);
   }
-  if (meta.has_writing_forward_block()) {
+  const auto &writing = delta && delta->next_writing_block
+                            ? delta->next_writing_block
+                            : meta.writing_forward_block();
+  if (writing) {
     std::string payload;
-    EncodeBlockMeta(meta.writing_forward_block().value(), &payload);
+    EncodeBlockMeta(*writing, &payload);
     w.put_message(f_segment::kWritingForwardBlock, payload);
   }
   for (const auto &field : meta.indexed_vector_fields()) {
@@ -954,7 +961,8 @@ SegmentMeta::Ptr ManifestCodec::DecodeSegmentMeta(std::string_view buf) {
   return meta;
 }
 
-Status ManifestCodec::Encode(const ManifestData &data, std::string *out) {
+Status ManifestCodec::Encode(const ManifestData &data, std::string *out,
+                             const WritingSegmentDelta *delta) {
   Writer w(out);
   w.put_varint(f_manifest::kVersion, data.version);
   if (data.schema) {
@@ -973,12 +981,14 @@ Status ManifestCodec::Encode(const ManifestData &data, std::string *out) {
   }
   if (data.writing_segment_meta) {
     std::string payload;
-    EncodeSegmentMeta(*data.writing_segment_meta, &payload);
+    EncodeSegmentMeta(*data.writing_segment_meta, &payload, delta);
     w.put_message(f_manifest::kWritingSegmentMeta, payload);
   }
   w.put_varint(f_manifest::kIdMapPathSuffix, data.id_map_path_suffix);
   w.put_varint(f_manifest::kDeleteSnapshotPathSuffix,
-               data.delete_snapshot_path_suffix);
+               delta && delta->delete_snapshot_suffix
+                   ? *delta->delete_snapshot_suffix
+                   : data.delete_snapshot_path_suffix);
   w.put_varint(f_manifest::kNextSegmentId, data.next_segment_id);
   return Status::OK();
 }

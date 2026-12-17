@@ -13,13 +13,18 @@
 // limitations under the License.
 #pragma once
 
+#include <future>
+#include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include "segment.h"
 
 namespace zvec {
 class SegmentManager {
+  using Map = std::unordered_map<SegmentID, Segment::Ptr>;
+
  public:
   using Ptr = std::shared_ptr<SegmentManager>;
 
@@ -33,6 +38,42 @@ class SegmentManager {
   }
 
   Status add_segment(Segment::Ptr segment);
+
+  // A single new segment stays invisible under the manager lock until
+  // commit. Moving the lock also transfers the sole rollback obligation.
+  class PreparedSegmentAdd {
+   public:
+    PreparedSegmentAdd(PreparedSegmentAdd &&) noexcept = default;
+    PreparedSegmentAdd(const PreparedSegmentAdd &) = delete;
+    PreparedSegmentAdd &operator=(const PreparedSegmentAdd &) = delete;
+    ~PreparedSegmentAdd() {
+      if (lock_.owns_lock()) map_.erase(slot_);
+    }
+
+   private:
+    friend class SegmentManager;
+    PreparedSegmentAdd(std::unique_lock<std::shared_mutex> lock, Map &map,
+                       Map::iterator slot) noexcept
+        : lock_(std::move(lock)), map_(map), slot_(slot) {}
+
+    std::unique_lock<std::shared_mutex> lock_;
+    Map &map_;
+    Map::iterator slot_;
+  };
+
+  Result<PreparedSegmentAdd> prepare_add(const Segment::Ptr &segment);
+  void commit_add(PreparedSegmentAdd &&prepared) noexcept;
+
+  // Hold the map lock from snapshot to swap. All segment work is prepared
+  // before this point so neither publication nor commit needs a segment lock.
+  struct PreparedSegments {
+    std::unique_lock<std::shared_mutex> lock;
+    Map next;
+  };
+
+  Result<PreparedSegments> prepare_update(const std::vector<Segment::Ptr> &add,
+                                          const std::vector<SegmentID> &remove);
+  void commit_update(PreparedSegments &&prepared) noexcept;
 
   Status remove_segment(SegmentID segment_id);
 
@@ -52,10 +93,15 @@ class SegmentManager {
   Status drop_column(const std::string &column_name);
 
  private:
+  template <typename Operation>
+  Status run_column_tasks(int concurrency, Operation operation);
+  static Status drain_column_tasks(std::vector<std::future<Status>> &futures,
+                                   Status first);
+
   // protects segments_map_ against concurrent readers (e.g. queries
   // collecting segments) while segments are added/removed by writes,
   // optimize or DDL operations
   mutable std::shared_mutex mutex_;
-  std::unordered_map<SegmentID, Segment::Ptr> segments_map_;
+  Map segments_map_;
 };
 }  // namespace zvec

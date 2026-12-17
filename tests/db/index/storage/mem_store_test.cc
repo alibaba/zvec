@@ -97,6 +97,9 @@ class MemStoreTest : public testing::Test {
   std::shared_ptr<MemForwardStore> store_;
 };
 
+arrow::Result<std::shared_ptr<arrow::Table>> ReadArrowIPCFile(
+    const std::string &filename);
+
 // A failed checkpoint must retain its buffers and propagate the I/O error.
 TEST_F(MemStoreTest, ClosePropagatesFlushAndFooterFailures) {
   class FailingWriter : public ChunkedFileWriter {
@@ -121,20 +124,32 @@ TEST_F(MemStoreTest, ClosePropagatesFlushAndFooterFailures) {
     }
     bool fail_write_;
   };
-  ASSERT_TRUE(store_->writer_->close().ok());
   for (bool fail_write : {true, false}) {
-    store_->writer_ = std::make_unique<FailingWriter>(fail_write);
-    if (fail_write) {
-      auto doc = CreateDoc(0);
-      ASSERT_TRUE(store_->insert(doc).ok());
-    }
-    auto status = store_->close();
+    auto store = std::make_shared<MemForwardStore>(schema_, "./scalar.retry",
+                                                   FileFormat::IPC);
+    ASSERT_TRUE(store->open().ok());
+    ASSERT_TRUE(store->insert(CreateDoc(0)).ok());
+    ASSERT_TRUE(store->flush().ok());
+    ASSERT_TRUE(store->insert(CreateDoc(1)).ok());
+    ASSERT_TRUE(store->writer_->close().ok());
+    store->writer_ = std::make_unique<FailingWriter>(fail_write);
+    auto status = store->close();
     EXPECT_FALSE(status.ok());
     EXPECT_NE(std::string::npos,
               status.message().find(fail_write ? "injected write failure"
                                                : "injected footer failure"));
-    EXPECT_NE(nullptr, store_->writer_);
-    EXPECT_FALSE(store_->batches_.empty());
+    EXPECT_EQ(nullptr, store->writer_);
+    EXPECT_TRUE(store->failed());
+    EXPECT_FALSE(store->insert(CreateDoc(2)).ok());
+    ASSERT_EQ(2, store->get_table()->num_rows());
+    ASSERT_TRUE(store->flush().ok());
+    ASSERT_TRUE(store->finalized());
+    ASSERT_TRUE(store->finalize().ok());
+    ASSERT_TRUE(store->close().ok());
+    auto rows = ReadArrowIPCFile(store->path());
+    ASSERT_TRUE(rows.ok()) << rows.status().ToString();
+    EXPECT_EQ(2, (*rows)->num_rows());
+    EXPECT_TRUE(std::filesystem::remove(store->path()));
   }
 }
 

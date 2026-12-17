@@ -15,12 +15,15 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include "db/common/utils.h"
 #include "db/index/common/type_helper.h"
@@ -175,6 +178,9 @@ class BlockMeta {
   std::vector<std::string> columns_{};
 };
 
+static_assert(std::is_nothrow_move_constructible_v<BlockMeta>);
+static_assert(std::is_nothrow_move_assignable_v<BlockMeta>);
+
 class SegmentMeta {
  public:
   using Ptr = std::shared_ptr<SegmentMeta>;
@@ -194,6 +200,16 @@ class SegmentMeta {
 
   void add_persisted_block(const BlockMeta &block) {
     persisted_blocks_.push_back(block);
+  }
+
+  void add_persisted_block(BlockMeta &&block) {
+    persisted_blocks_.push_back(std::move(block));
+  }
+
+  // Only for a commit whose entire batch was reserved before publication.
+  void append_prepared_block(BlockMeta &&block) noexcept {
+    assert(persisted_blocks_.size() < persisted_blocks_.capacity());
+    persisted_blocks_.push_back(std::move(block));
   }
 
   void set_persisted_blocks(const std::vector<BlockMeta> &blocks) {
@@ -259,6 +275,10 @@ class SegmentMeta {
 
   void set_writing_forward_block(const BlockMeta &writing_forward_block) {
     writing_forward_block_ = writing_forward_block;
+  }
+
+  void set_writing_forward_block(BlockMeta &&block) noexcept {
+    writing_forward_block_ = std::move(block);
   }
 
   void remove_writing_forward_block() {
@@ -439,6 +459,44 @@ class SegmentMeta {
   std::vector<BlockMeta> persisted_blocks_;
   std::optional<BlockMeta> writing_forward_block_;
   std::set<std::string> indexed_vector_fields_;
+};
+
+// The writer and the manifest own separate metadata. Only the immutable
+// prefix and the current WAL block identity must agree before publication.
+// The live writing block may already contain unflushed rows.
+struct WritingSegmentDelta {
+  explicit WritingSegmentDelta(const SegmentMeta &base, uint32_t suffix)
+      : segment_id(base.id()),
+        base_persisted_block_count(base.persisted_blocks().size()),
+        base_writing_block_id(base.writing_forward_block().value().id()),
+        base_writing_min_doc_id(base.writing_forward_block()->min_doc_id()),
+        base_delete_snapshot_suffix(suffix) {}
+
+  bool matches(const SegmentMeta &meta) const {
+    const auto &block = meta.writing_forward_block();
+    return meta.id() == segment_id &&
+           meta.persisted_blocks().size() == base_persisted_block_count &&
+           block && block->id() == base_writing_block_id &&
+           block->min_doc_id() == base_writing_min_doc_id;
+  }
+
+  void commit(SegmentMeta &target) && noexcept {
+    for (auto &block : appended_blocks) {
+      target.append_prepared_block(std::move(block));
+    }
+    if (next_writing_block) {
+      target.set_writing_forward_block(std::move(*next_writing_block));
+    }
+  }
+
+  SegmentID segment_id;
+  size_t base_persisted_block_count;
+  BlockID base_writing_block_id;
+  uint64_t base_writing_min_doc_id;
+  uint32_t base_delete_snapshot_suffix;
+  std::vector<BlockMeta> appended_blocks;
+  std::optional<BlockMeta> next_writing_block;
+  std::optional<uint32_t> delete_snapshot_suffix;
 };
 
 }  // namespace zvec

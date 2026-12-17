@@ -21,6 +21,7 @@
 #undef private
 #undef protected
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -38,12 +39,156 @@
 #include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
 #include "db/index/common/version_manager.h"
+#include "db/index/segment/segment_helper.h"
 #include "db/index/storage/wal/wal_file.h"
 #include "utils/utils.h"
 #include "zvec/db/options.h"
 #include "segment_test_fixture.h"
 
 using namespace zvec;
+
+TEST(ColumnBlockPlanTest, LinearMetadataVisitsAndAmortizedGrowth) {
+  struct CountedBlock {
+    BlockType kind;
+    BlockID number;
+    size_t &visits;
+    BlockType type() const {
+      ++visits;
+      return kind;
+    }
+    BlockID id() const {
+      ++visits;
+      return number;
+    }
+  };
+  for (BlockID count : {100u, 1000u, 5000u}) {
+    size_t visits = 0, moved = 0, marked = 0;
+    segment_detail::ColumnBlockPlan plan;
+    std::vector<CountedBlock> original, next;
+    for (BlockID i = 0; i < count; ++i) {
+      original.push_back({BlockType::SCALAR, i, visits});
+      next.push_back({BlockType::SCALAR, i, visits});
+      auto capacity = plan.created.capacity();
+      ASSERT_TRUE(plan.reserve_created().ok());
+      if (capacity != plan.created.capacity()) moved += plan.created.size();
+      plan.created.emplace_back(BlockType::SCALAR_INDEX, i);
+    }
+    original.push_back({BlockType::SCALAR_INDEX, count, visits});
+    next.push_back({BlockType::SCALAR_INDEX, 0, visits});
+    auto status = plan.prepare(original, next, [&](BlockType type, BlockID id) {
+      ++marked;
+      EXPECT_EQ(BlockType::SCALAR_INDEX, type);
+      EXPECT_EQ(count, id);
+      return Status::OK();
+    });
+    ASSERT_TRUE(status.ok());
+    EXPECT_EQ(1u, marked);
+    EXPECT_EQ(1u, plan.retired.size());
+    EXPECT_EQ(1u, plan.committed_created.size());
+    EXPECT_EQ(count - 1, plan.uncommitted_created.size());
+    EXPECT_LE(visits, 4 * (count + 1));
+    EXPECT_LT(moved, 2 * count);
+  }
+}
+
+TEST(ColumnBlockPlanTest, RecoveryClassifiesEachBlockAndMarkerOnce) {
+  struct Block {
+    BlockID number;
+    size_t &visits;
+    BlockType type() const {
+      return BlockType::SCALAR;
+    }
+    BlockID id() const {
+      ++visits;
+      return number;
+    }
+  };
+  struct CountedID {
+    BlockID number;
+    size_t &lookups;
+    operator BlockID() const {
+      ++lookups;
+      return number;
+    }
+  };
+  struct Marker {
+    BlockType type;
+    CountedID block_id;
+    bool is_parquet;
+    bool referenced{false};
+  };
+  for (bool mmap : {false, true}) {
+    for (BlockID n : {100u, 1000u, 5000u}) {
+      size_t visits = 0, lookups = 0;
+      std::vector<Block> blocks;
+      std::vector<Marker> markers;
+      for (BlockID id = 0; id < n; ++id) blocks.push_back({id, visits});
+      ASSERT_TRUE(
+          segment_detail::MarkReferencedColumnArtifacts(blocks, mmap, markers));
+      EXPECT_EQ(0u, visits);
+      for (BlockID id = 0; id < n; ++id) {
+        markers.push_back({BlockType::SCALAR, {id, lookups}, !mmap});
+        markers.push_back({BlockType::SCALAR, {id + n, lookups}, !mmap});
+        markers.push_back({BlockType::SCALAR_INDEX, {id, lookups}, false});
+        markers.push_back({BlockType::SCALAR, {id, lookups}, mmap});
+      }
+      ASSERT_TRUE(
+          segment_detail::MarkReferencedColumnArtifacts(blocks, mmap, markers));
+      EXPECT_EQ(n, visits);
+      EXPECT_EQ(3 * n, lookups);
+      for (size_t i = 0; i < markers.size(); ++i) {
+        ASSERT_EQ(i % 4 == 0, markers[i].referenced);
+      }
+    }
+  }
+  struct Failure {
+    BlockType type() const {
+      return BlockType::SCALAR;
+    }
+    BlockID id() const {
+      throw std::bad_alloc();
+    }
+  };
+  size_t lookups = 0;
+  std::vector<Marker> markers{{BlockType::SCALAR, {0, lookups}, false}};
+  EXPECT_FALSE(segment_detail::MarkReferencedColumnArtifacts(
+      std::vector<Failure>(1), true, markers));
+  EXPECT_EQ(0u, lookups);
+}
+
+TEST(ColumnBlockPlanTest, AppendCapacityAndFailureBoundaries) {
+  for (size_t count : {100u, 1000u, 5000u}) {
+    std::vector<BaseForwardStore::Ptr> stores;
+    size_t reallocations = 0, moved = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const auto capacity = stores.capacity();
+      ASSERT_TRUE(segment_detail::ReserveForAppend(stores).ok());
+      ASSERT_GT(stores.capacity(), stores.size());
+      if (capacity != stores.capacity()) {
+        ++reallocations;
+        moved += i;
+      }
+      const auto prepared = stores.capacity();
+      stores.emplace_back();
+      ASSERT_EQ(prepared, stores.capacity());
+    }
+    EXPECT_LT(moved, 2 * count);
+    EXPECT_LE(reallocations,
+              1 + static_cast<size_t>(std::ceil(std::log2(count))));
+  }
+  struct SmallVector : std::vector<int> {
+    size_t max_size() const {
+      return 3;
+    }
+  } small;
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(segment_detail::ReserveForAppend(small).ok());
+    ASSERT_GT(small.capacity(), small.size());
+    small.push_back(i);
+  }
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
+            segment_detail::ReserveForAppend(small).code());
+}
 
 TEST_P(SegmentTest, EmptySchema) {
   auto segment = test::TestHelper::CreateSegmentWithDoc(
@@ -238,6 +383,84 @@ TEST_P(SegmentTest, InsertVectorTypes) {
     EXPECT_GT(segment->get_vector_indexer("dense_fp32").size(), 0);
     EXPECT_GT(segment->get_quant_vector_indexer("dense_fp32").size(), 0);
   }
+}
+
+TEST_P(SegmentTest, ScalarColumnChangeKeepsSealedVectorIndex) {
+  CollectionSchema schema(col_name_);
+  auto hnsw = std::make_shared<HnswIndexParams>(MetricType::L2, 8, 32);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 4, false, hnsw))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "value", DataType::INT32, false))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "keep", DataType::INT32, false))
+                  .ok());
+  auto source = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, schema, 0, 0, id_map_, delete_store_, version_manager_,
+      options_, 0, 4);
+  ASSERT_TRUE(source);
+  ASSERT_TRUE(source->dump().ok());
+  source->remove_writing_forward_block();
+  SegmentMeta::Ptr meta;
+  std::unordered_map<std::string, VectorColumnIndexer::Ptr> built, quantized;
+  ASSERT_TRUE(
+      source->create_vector_index("vec", hnsw, 1, &meta, &built, &quantized)
+          .ok());
+  ASSERT_TRUE(source->reload_vector_index(schema, meta, built, quantized).ok());
+  built.clear();
+  const auto indexers = source->get_vector_indexer("vec");
+  ASSERT_EQ(1u, indexers.size());
+  ASSERT_EQ(IndexType::HNSW,
+            indexers.front()->field_schema().index_params()->type());
+  const auto captured = source->get_combined_vector_indexer("vec");
+  auto expect_nearest = [](const CombinedVectorColumnIndexer::Ptr &index) {
+    const std::vector<float> point(4, 2.1f);
+    vector_column_params::VectorData query{
+        vector_column_params::DenseVector{point.data()}};
+    vector_column_params::QueryParams params;
+    params.topk = 1;
+    params.query_params = std::make_shared<HnswQueryParams>();
+    auto hits = index->search(query, params);
+    ASSERT_TRUE(hits.has_value()) << hits.error().message();
+    auto it = (*hits)->create_iterator();
+    ASSERT_TRUE(it->valid());
+    EXPECT_EQ(2u, it->doc_id());
+  };
+
+  ASSERT_NO_FATAL_FAILURE(expect_nearest(captured));
+  CollectionSchema target(schema);
+  ASSERT_TRUE(target.drop_field("value").ok());
+  for (const bool publish : {false, true}) {
+    auto prepared = Segment::StageColumnChange(source, target);
+    ASSERT_TRUE(prepared.has_value()) << prepared.error().message();
+    auto staged = std::move(*prepared);
+    ASSERT_EQ(indexers, staged->get_vector_indexer("vec"));
+    auto dropped = staged->drop_column("value");
+    ASSERT_TRUE(dropped.ok()) << dropped.message();
+    if (publish) {
+      ASSERT_TRUE(Segment::PrepareColumnCommit(staged).ok());
+      Segment::CommitColumnChange(staged);
+      source = std::move(staged);
+    } else {
+      staged.reset();
+      auto original = source->fetch(2);
+      ASSERT_TRUE(original);
+      EXPECT_EQ(2, original->get<int32_t>("value"));
+    }
+    EXPECT_EQ(indexers, source->get_vector_indexer("vec"));
+    ASSERT_NO_FATAL_FAILURE(expect_nearest(captured));
+    ASSERT_NO_FATAL_FAILURE(
+        expect_nearest(source->get_combined_vector_indexer("vec")));
+  }
+  auto kept = source->fetch(2);
+  ASSERT_TRUE(kept);
+  EXPECT_EQ(2, kept->get<int32_t>("keep"));
+  EXPECT_FALSE(kept->has_value("value"));
 }
 
 TEST_P(SegmentTest, FetchByGlobalDocID) {
@@ -2583,7 +2806,8 @@ TEST_P(SegmentTest, BufferedDirectDocFetchPreservesConcurrentReads) {
   check();
   ASSERT_TRUE(segment->dump().ok());
   size_t scalar_blocks = 0;
-  for (const auto &block : segment->meta()->persisted_blocks()) {
+  auto snapshot = segment->meta();
+  for (const auto &block : snapshot->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) ++scalar_blocks;
   }
   ASSERT_GT(scalar_blocks, 1u);

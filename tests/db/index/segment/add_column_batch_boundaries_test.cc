@@ -165,7 +165,8 @@ TEST_P(AddColumnBatchBoundariesTest,
   ASSERT_TRUE(status.ok()) << status.message();
 
   std::vector<BlockID> added_scalar_block_ids;
-  for (const auto &block : segment->meta()->persisted_blocks()) {
+  auto snapshot = segment->meta();
+  for (const auto &block : snapshot->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR &&
         block.contain_column(added_column)) {
       added_scalar_block_ids.push_back(block.id());

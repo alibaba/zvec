@@ -126,6 +126,8 @@ arrow::Status MemForwardStore::convert_to_builder(
 
 Status MemForwardStore::insert(const Doc &doc) {
   std::lock_guard lock(cache_mtx_);
+  if (state_ != State::kWriting)
+    return Status::FailedPrecondition("Forward store is not writable");
   cache_.emplace_back(doc);
   num_rows_++;
   auto doc_bytes = doc.memory_usage();
@@ -286,10 +288,45 @@ arrow::Result<TablePtr> MemForwardStore::convert_to_table(
 
 Status MemForwardStore::flush() {
   std::lock_guard lock(cache_mtx_);
-  return flush_locked();
+  return flush_locked(false);
 }
 
-Status MemForwardStore::flush_locked() {
+Status MemForwardStore::flush_locked(bool finish) try {
+  if (finalized()) return Status::OK();
+  if (failed()) {
+    // Recreate the unpublished file. Every batch, including those written
+    // before the error, remains owned by this store until publication.
+    writer_ = ChunkedFileWriter::Open(path_, physic_schema_, format_);
+    if (!writer_) {
+      return Status::InternalError("Failed to reopen forward writer: ", path_);
+    }
+    flushed_batches_ = 0;
+    finish = true;
+  }
+  auto status = write_batches_locked();
+  if (!status.ok()) {
+    discard_writer();
+    return status;
+  }
+  if (finish) {
+    if (writer_) {
+      auto closed = writer_->close();
+      if (!closed.ok()) {
+        discard_writer();
+        return Status::InternalError("failed to close forward writer: ",
+                                     closed.ToString());
+      }
+      writer_.reset();
+    }
+    state_ = State::kFinalized;
+  }
+  return Status::OK();
+} catch (...) {
+  discard_writer();
+  throw;
+}
+
+Status MemForwardStore::write_batches_locked() {
   if (cache_.empty() && batches_.empty()) {
     return Status::OK();
   }
@@ -385,24 +422,15 @@ Status MemForwardStore::flush_locked() {
   return Status::OK();
 }
 
-Status MemForwardStore::close() {
-  // Exclusive: flush_locked() and the clears below rewrite cache_/batches_.
+Status MemForwardStore::finalize() {
   std::lock_guard lock(cache_mtx_);
-  if (!cache_.empty() || !batches_.empty()) {
-    auto status = flush_locked();
-    if (!status.ok()) {
-      return status;
-    }
-  }
-  if (writer_) {
-    auto status = writer_->close();
-    if (!status.ok()) {
-      LOG_WARN("failed to close writer: %s", status.ToString().c_str());
-      return Status::InternalError("failed to close forward writer: ",
-                                   status.ToString());
-    }
-    writer_.reset();
-  }
+  return flush_locked(true);
+}
+
+Status MemForwardStore::close() {
+  std::lock_guard lock(cache_mtx_);
+  auto status = flush_locked(true);
+  if (!status.ok()) return status;
   batches_.clear();
   cache_.clear();
   return Status::OK();

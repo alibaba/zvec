@@ -86,6 +86,15 @@ class FtsIndexer {
     return indexers_.find(field_name) != indexers_.end();
   }
 
+  bool has_sealed_field() const {
+    for (const auto &[_, indexer] : indexers_) {
+      if (indexer && indexer->is_sealed()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
  private:
   friend class FtsSealRetryTest;
 
