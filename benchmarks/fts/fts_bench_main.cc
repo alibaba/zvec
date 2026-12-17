@@ -1929,7 +1929,7 @@ static Status index_sync_tree(const std::string &path) {
     if (std::filesystem::is_directory(type)) {
       directories.push_back(it->path());
     } else if (std::filesystem::is_regular_file(type)) {
-      auto status = DurableFile::Sync(it->path().u8string());
+      auto status = DurableFile::SyncPath(it->path().u8string());
       CHECK_RETURN_STATUS(status);
     } else {
       return Status::InvalidArgument("Unexpected benchmark file type");

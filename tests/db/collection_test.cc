@@ -1073,8 +1073,13 @@ TEST_F(CollectionTest, OptimizeKeepsReplayBlockAfterFailedUpsertFlush) {
         std::future_status::ready);
     for (const auto &entry : std::filesystem::directory_iterator(col_path)) {
       if (entry.path().stem() == GetFileName(FileID::MANIFEST_FILE)) {
-        manifest_id =
-            std::stoul(entry.path().extension().string().substr(1)) + 1;
+        // Directory iteration order varies across filesystems.
+        const auto suffix = entry.path().extension().string().substr(1);
+        if (!suffix.empty() &&
+            suffix.find_first_not_of("0123456789") == std::string::npos) {
+          manifest_id = std::max(manifest_id,
+                                 static_cast<uint32_t>(std::stoul(suffix)) + 1);
+        }
       }
     }
     ASSERT_GT(manifest_id, 0u);
