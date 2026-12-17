@@ -1306,7 +1306,17 @@ int VecBufferPool::init() {
     try {
       page_table_.set_flush_callback(
           [this](block_id_t /*block_id*/, char *buf, size_t sz, size_t off) {
-            return writeback_page(off, sz, buf);
+            const int error = writeback_page(off, sz, buf);
+            if (error == 0) {
+              writeback_pages_.fetch_add(1, std::memory_order_relaxed);
+              return 0;
+            }
+            writeback_failures_.fetch_add(1, std::memory_order_relaxed);
+            int expected = 0;
+            (void)writeback_error_.compare_exchange_strong(
+                expected, error, std::memory_order_release,
+                std::memory_order_relaxed);
+            return error;
           });
       if (!discard_on_close_) {
         page_table_.set_writeback_callback([this](block_id_t block_id) {
@@ -1440,6 +1450,7 @@ int VecBufferPool::init() {
   LOG_DEBUG("entry num: %zu, file_size: %zu", page_table_.entry_num(),
             physical_end);
 
+  writeback_error_.store(0, std::memory_order_release);
   initialized_ = true;
   if (writable_ && !discard_on_close_) {
     try {
