@@ -2102,8 +2102,11 @@ TEST_F(FtsFieldTest, OrTopKSparseTailSingletonsAndMixedClausesMatchBatch) {
 TEST_F(FtsFieldTest, OrTopKConcurrentMixedStatsCacheInit) {
   build({{"a", 280, 1}, {"b", 220, 2}, {"c", 180, 1}, {"d", 150, 3}}, 1, 600);
 
+  constexpr int kThreads = 8;
   for (bool mmap : {false, true}) {
-    auto file = FtsContainerReader::Open(path_, mmap);
+    // On 16 KiB pages, eight readers pinning four posting/skip pairs plus
+    // lengths exceed the single-reader 1 MiB test budget.
+    auto file = FtsContainerReader::Open(path_, mmap, kThreads * (1u << 20));
     ASSERT_TRUE(file);
     auto field = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(field);
@@ -2159,7 +2162,6 @@ TEST_F(FtsFieldTest, OrTopKConcurrentMixedStatsCacheInit) {
     std::atomic<bool> start{false};
     std::atomic<int> failures{0};
     std::vector<std::thread> threads;
-    constexpr int kThreads = 8;
     for (int t = 0; t < kThreads; ++t) {
       threads.emplace_back([&, t]() {
         while (!start.load(std::memory_order_acquire)) {
@@ -2174,17 +2176,24 @@ TEST_F(FtsFieldTest, OrTopKConcurrentMixedStatsCacheInit) {
           FtsTopK topk(20u);
           auto st = (*field)->collect_or_topk(terms, stats, params, topk);
           if (!st.ok()) {
+            ADD_FAILURE() << st.message() << " mmap=" << mmap;
             failures.fetch_add(1, std::memory_order_relaxed);
             return;
           }
           const auto actual = topk.drain();
           if (actual.size() != expected.size()) {
+            ADD_FAILURE() << actual.size() << " vs " << expected.size();
             failures.fetch_add(1, std::memory_order_relaxed);
             return;
           }
           for (size_t i = 0; i < expected.size(); ++i) {
             if (actual[i].doc_id != expected[i].doc_id ||
                 actual[i].score != expected[i].score) {
+              ADD_FAILURE()
+                  << "mmap=" << mmap << " default=" << use_default
+                  << " rank=" << i << " actual=" << actual[i].doc_id
+                  << " expected=" << expected[i].doc_id
+                  << " scores=" << actual[i].score << "/" << expected[i].score;
               failures.fetch_add(1, std::memory_order_relaxed);
               return;
             }
