@@ -98,6 +98,24 @@ void CheckRotatedIntegerCentroid(IndexMeta::DataType type, size_t count,
   EXPECT_NEAR(expected_score, score, 1e-2f);
 }
 
+TEST(OptKmeansCluster, RejectsMismatchedCosineUnitSize) {
+  IndexMeta meta;
+  meta.set_meta(IndexMeta::DT_FP32, sizeof(uint16_t), 8);
+  meta.set_extra_meta_size(sizeof(float));
+  meta.set_metric("Cosine", 0, Params());
+  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  EXPECT_EQ(IndexError_Mismatch, cluster->init(meta, Params()));
+}
+
+TEST(OptKmeansCluster, PropagatesCosineMetricInitFailure) {
+  IndexMeta meta(IndexMeta::DT_INT8, 8);
+  meta.set_metric("Cosine", 0, Params());
+  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  EXPECT_EQ(IndexError_Unsupported, cluster->init(meta, Params()));
+}
+
 TEST(OptKmeansCluster, CosineRecordsKeepNormSeparateFromLloydCoordinates) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
@@ -461,6 +479,35 @@ class HolderTrainingTest : public ::testing::TestWithParam<HolderTrainingCase> {
 };
 
 }  // namespace
+
+TEST(OptKmeansCluster, RawNumericDistancesForLabelAndClassify) {
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  for (auto type : {IndexMeta::DT_FP64, IndexMeta::DT_INT16}) {
+    for (const std::string metric : {"SquaredEuclidean", "InnerProduct"}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "type=" << type << " metric=" << metric);
+      // The one-dimensional rows are 6 and 7. Each is its own nearest
+      // neighbor by L2, while both prefer 7 by inner product.
+      StreamingTestHolder holder(1, 2, type, metric);
+      auto features = Materialize(holder);
+      auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+      ASSERT_NE(nullptr, cluster);
+      ASSERT_EQ(0, cluster->init(holder.meta_, Params()));
+      ASSERT_EQ(0, cluster->mount(features));
+      IndexCluster::CentroidList centroids;
+      for (size_t i = 0; i < features->count(); ++i) {
+        centroids.emplace_back(features->element(i), features->element_size());
+      }
+      const bool ip = metric == "InnerProduct";
+      std::vector<uint32_t> labels;
+      ASSERT_EQ(0, cluster->label(threads, centroids, &labels));
+      EXPECT_EQ((std::vector<uint32_t>{ip ? 1u : 0u, 1u}), labels);
+      ASSERT_EQ(0, cluster->classify(threads, centroids));
+      EXPECT_EQ(ip ? 0u : 1u, centroids[0].similars().size());
+      EXPECT_EQ(ip ? 2u : 1u, centroids[1].similars().size());
+    }
+  }
+}
 
 TEST(OptKmeansCluster, ExternalMatrixBudgetFailureCanRetry) {
   auto &pool = MemoryLimitPool::get_instance();

@@ -23,6 +23,7 @@
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include <zvec/turbo/turbo.h>
 #include "metric/metric_params.h"
 #include "quantizer/record_quantizer.h"
 #include "utility/lloyd_status.h"
@@ -137,8 +138,7 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
         return;
       }
     }
-    const size_t coord_bytes =
-        IndexMeta::ElementSizeof(meta_.data_type(), meta_.dimension());
+    const size_t coord_bytes = bytes - meta_.extra_meta_size();
     std::string &record = *centroid.mutable_buffer();
     record.resize(bytes);
     std::memcpy(record.data(), data, coord_bytes);
@@ -355,6 +355,22 @@ void OptKmeansAlgorithm::update_params(const ailego::Params &params) {
 }
 
 int OptKmeansAlgorithm::init_distance_func() {
+  // FP64 and INT16 are clustering-only inputs. Reuse Lloyd's raw distance
+  // kernels for label() and classify().
+  const auto type = meta_.data_type();
+  const auto &name = meta_.metric_name();
+  if (meta_.meta_type() == IndexMeta::MT_DENSE &&
+      meta_.extra_meta_size() == 0 &&
+      (type == IndexMeta::DT_FP64 || type == IndexMeta::DT_INT16) &&
+      (name == "SquaredEuclidean" || name == "InnerProduct")) {
+    distance_func_ = turbo::get_distance_func(
+        name == "InnerProduct" ? turbo::MetricType::kInnerProduct
+                               : turbo::MetricType::kSquaredEuclidean,
+        type == IndexMeta::DT_FP64 ? turbo::DataType::kFp64
+                                   : turbo::DataType::kInt16,
+        turbo::QuantizeType::kRaw);
+    return distance_func_ ? 0 : IndexError_Unsupported;
+  }
   auto quantizer = CreateDistanceQuantizer(meta_);
   if (quantizer) {
     distance_func_ = [quantizer](const void *m, const void *q, size_t,
@@ -557,7 +573,6 @@ static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
 
 int OptKmeansAlgorithm::init(const IndexMeta &meta,
                              const ailego::Params &params) {
-  meta_ = meta;
   record_dimension_ = 0;
   if (meta.metric_name() == "QuantizedInteger") {
     const bool int8 = meta.data_type() == IndexMeta::DT_INT8;
@@ -570,14 +585,22 @@ int OptKmeansAlgorithm::init(const IndexMeta &meta,
     // The encoded dimension includes affine parameters and code moments.
     const size_t float_bytes = (record_cosine_ ? 5 : 4) * sizeof(float);
     const size_t extra = int8 ? float_bytes + sizeof(int32_t) : 2 * float_bytes;
-    if (meta.dimension() <= extra ||
-        meta.unit_size() != IndexMeta::UnitSizeof(meta.data_type())) {
+    if (meta.dimension() <= extra) {
       return IndexError_Mismatch;
     }
     record_dimension_ = meta.dimension() - extra;
     record_euclidean_ = metric_name == "SquaredEuclidean" ||
                         metric_name == "MipsSquaredEuclidean";
   }
+  // Lloyd uses the native coordinate width. The record must fit those
+  // coordinates and any trailing metadata before training can start.
+  const uint64_t coord_bytes =
+      IndexMeta::ElementSizeof(meta.data_type(), meta.dimension());
+  if (meta.unit_size() != IndexMeta::UnitSizeof(meta.data_type()) ||
+      meta.element_size() != coord_bytes + meta.extra_meta_size()) {
+    return IndexError_Mismatch;
+  }
+  meta_ = meta;
   this->update_params(params);
 
   return init_distance_func();
@@ -1089,9 +1112,7 @@ int OptKmeansCluster::init(const IndexMeta &meta,
     }
   }
 
-  algorithm_->init(meta, params);
-
-  return 0;
+  return algorithm_->init(meta, params);
 }
 
 INDEX_FACTORY_REGISTER_CLUSTER(OptKmeansCluster);
