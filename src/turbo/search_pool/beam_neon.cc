@@ -14,7 +14,7 @@
 
 #include "beam_neon.h"
 
-#if defined(ZVEC_BEAM_NEON)
+#if defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX
 #include <arm_neon.h>
 
 namespace zvec::turbo {
@@ -207,4 +207,4 @@ int32_t BlockBeamNeon::push_packets(const float *scores, const uint32_t *ids,
 }
 
 }  // namespace zvec::turbo
-#endif  // ZVEC_BEAM_NEON
+#endif  // ZVEC_TURBO_HAVE_BEAM_NEON

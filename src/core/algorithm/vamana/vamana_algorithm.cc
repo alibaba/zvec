@@ -14,6 +14,7 @@
 
 #include "vamana_algorithm.h"
 #include <type_traits>
+#include <turbo/search_pool/search_pool.h>
 
 namespace zvec {
 namespace core {
@@ -45,7 +46,7 @@ int VamanaAlgorithm<EntityType>::add_node(node_id_t id, VamanaContext *ctx) {
 
   // Step 1: GreedySearch to find candidate neighbors
   uint32_t search_list_size = entity_.search_list_size();
-  auto &topk_heap = ctx->search_heap().reset<TopkHeap>(search_list_size);
+  auto &topk_heap = ctx->search_result().reset_topk(search_list_size);
   ctx->dist_calculator().clear_compare_cnt();
 
   // Set query to the new node's vector. Use reset_query (same as search path)
@@ -57,7 +58,7 @@ int VamanaAlgorithm<EntityType>::add_node(node_id_t id, VamanaContext *ctx) {
   }
   ctx->reset_query(query_block.data());
 
-  int ret = greedy_search(entry_point, ctx, /*use_pool=*/false);
+  int ret = greedy_search(entry_point, topk_heap, ctx);
   if (ailego_unlikely(ret != 0)) {
     return ret;
   }
@@ -126,22 +127,16 @@ int VamanaAlgorithm<EntityType>::search(VamanaContext *ctx) const {
     return 0;
   }
 
-  // Use ef (query-time parameter) instead of entity.search_list_size()
-  // (build-time L parameter). search_list_size controls construction;
-  // ef controls search quality and is user-configurable at query time.
-  uint32_t ef_search = std::max(static_cast<uint32_t>(ctx->topk()), ctx->ef());
-  auto &search_heap = ctx->search_heap();
+  const uint32_t capacity = std::max(ctx->topk(), ctx->ef());
   if constexpr (std::is_same_v<MemBlockType, MmapMemoryBlock>) {
     if (!ctx->filter().is_valid()) {
-      search_heap.reset_pool(ef_search, entity_.max_degree());
-    } else {
-      search_heap.reset<TopkHeap>(ef_search);
+      auto &pool =
+          ctx->search_result().reset_pool(capacity, entity_.max_degree());
+      return greedy_search(entry_point, pool, ctx);
     }
-  } else {
-    search_heap.reset<TopkHeap>(ef_search);
   }
-
-  return greedy_search(entry_point, ctx, /*use_pool=*/true);
+  auto &topk = ctx->search_result().reset_topk(capacity);
+  return greedy_search(entry_point, topk, ctx);
 }
 
 // ============================================================================
@@ -195,19 +190,10 @@ void fast_greedy_search(const EntityType &entity, HeapType &pool,
   }
 
   const auto insert_candidates = [&](uint32_t count) {
-    if constexpr (std::is_same_v<HeapType, LinearPool<float>>) {
-      for (uint32_t i = 0; i < count; ++i) {
-        if constexpr (kPrefetchGraph) {
-          bool rewound = false;
-          if (pool.insert_with_rewind(static_cast<int>(neighbor_ids[i]),
-                                      dists[i], &rewound) &&
-              rewound) {
-            prefetch_graph_row(entity, neighbor_ids[i]);
-          }
-        } else {
-          pool.insert(static_cast<int>(neighbor_ids[i]), dists[i]);
-        }
-      }
+    if constexpr (kPrefetchGraph) {
+      turbo::push_block_with_prefetch(
+          pool, dists.data(), neighbor_ids.data(), static_cast<int32_t>(count),
+          [&](uint32_t id) { prefetch_graph_row(entity, id); });
     } else {
       pool.push_block(dists.data(), neighbor_ids.data(),
                       static_cast<int32_t>(count));
@@ -387,7 +373,7 @@ void fast_greedy_search(const EntityType &entity, HeapType &pool,
 template <typename EntityType, typename MemBlockType, typename FilterFn>
 void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
                              VamanaDistCalculator &dc, node_id_t entry_point,
-                             FilterFn &&filter) {
+                             TopkHeap &topk_heap, FilterFn &&filter) {
   const uint32_t prefetch_offset = ctx->po();
   const size_t vector_lines =
       ailego_cache_line_count(entity.vector_data_size());
@@ -405,7 +391,6 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
 
   VisitFilter &visit = ctx->visit_filter();
   CandidateHeap &candidates = ctx->candidates();
-  auto &topk_heap = ctx->search_heap().topk();
   candidates.clear();
   visit.clear();
 
@@ -503,70 +488,50 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
 //
 // Unfiltered mmap/contiguous queries use fast_greedy_search. Construction,
 // filtered queries and BufferPool use dual_heap_greedy_search, which enforces
-// the scan limit. Results remain in the concrete SearchHeap alternative.
+// the scan limit. Results remain in the concrete SearchResult alternative.
 // ============================================================================
 template <typename EntityType>
+template <typename Heap>
 int VamanaAlgorithm<EntityType>::greedy_search(node_id_t entry_point,
-                                               VamanaContext *ctx,
-                                               bool use_pool) const {
+                                               Heap &heap,
+                                               VamanaContext *ctx) const {
   const auto &entity = static_cast<const EntityType &>(ctx->get_entity());
   VamanaDistCalculator &dc = ctx->dist_calculator();
-
-  const IndexFilter &index_filter =
-      static_cast<const IndexContext *>(ctx)->filter();
-
-  const size_t vector_lines =
-      ailego_cache_line_count(entity.vector_data_size());
-  const uint32_t prefetch_lines =
-      ctx->pl() > 0 ? std::min<size_t>(ctx->pl(), vector_lines) : vector_lines;
-
-  if (!use_pool || index_filter.is_valid()) {
-    // Fallback path used by add_node (use_pool=false) and filtered search.
-    // Dispatched to dual_heap_greedy_search (plain batch_dist).
-    auto run_with_filter = [&](auto &&filter) {
-      dual_heap_greedy_search<EntityType, MemBlockType>(
-          entity, ctx, dc, entry_point, std::forward<decltype(filter)>(filter));
-    };
-
+  if constexpr (std::is_same_v<Heap, turbo::SearchPool>) {
+    const size_t vector_lines =
+        ailego_cache_line_count(entity.vector_data_size());
+    const uint32_t prefetch_lines =
+        ctx->pl() > 0 ? std::min<size_t>(ctx->pl(), vector_lines)
+                      : vector_lines;
+    const bool dispatched = heap.dispatch([&](auto &pool) {
+      return dispatch_visit_filter(ctx->visit_filter(), [&](auto visit) {
+        visit.clear();
+        if (entity.extra_values_size() != 0) {
+          fast_greedy_search<true>(entity, pool, ctx, dc, entry_point,
+                                   prefetch_lines, ctx->po(), visit);
+        } else {
+          fast_greedy_search<false>(entity, pool, ctx, dc, entry_point,
+                                    prefetch_lines, ctx->po(), visit);
+        }
+      });
+    });
+    if (ailego_unlikely(!dispatched)) {
+      LOG_ERROR("Failed to dispatch Vamana visit filter, mode %d",
+                ctx->visit_filter().get_mode());
+      return IndexError_Runtime;
+    }
+  } else {
+    const IndexFilter &index_filter =
+        static_cast<const IndexContext *>(ctx)->filter();
     if (index_filter.is_valid()) {
       auto filter = [&](node_id_t id) {
         return index_filter(entity.get_key_typed(id));
       };
-      run_with_filter(filter);
+      dual_heap_greedy_search<EntityType, MemBlockType>(
+          entity, ctx, dc, entry_point, heap, filter);
     } else {
-      auto filter = [](node_id_t) { return false; };
-      run_with_filter(filter);
-    }
-  } else {
-    // Fast pool-based path for mmap/contiguous entities that support
-    // direct pointer access. BufferPool entities use dual_heap_greedy_search.
-    if constexpr (std::is_same_v<MemBlockType, MmapMemoryBlock>) {
-      const bool dispatched =
-          dispatch_visit_filter(ctx->visit_filter(), [&](auto visit) {
-            visit.clear();
-            ctx->search_heap().dispatch([&](auto &pool) {
-              using Heap = std::decay_t<decltype(pool)>;
-              if constexpr (!std::is_same_v<Heap, TopkHeap>) {
-                if (entity.extra_values_size() != 0) {
-                  fast_greedy_search<true>(entity, pool, ctx, dc, entry_point,
-                                           prefetch_lines, ctx->po(), visit);
-                } else {
-                  fast_greedy_search<false>(entity, pool, ctx, dc, entry_point,
-                                            prefetch_lines, ctx->po(), visit);
-                }
-              }
-            });
-          });
-      if (ailego_unlikely(!dispatched)) {
-        LOG_ERROR("Failed to dispatch Vamana visit filter, mode %d",
-                  ctx->visit_filter().get_mode());
-        return IndexError_Runtime;
-      }
-    } else {
-      // BufferPool entities: fallback to dual-heap path.
-      auto filter = [](node_id_t) { return false; };
-      dual_heap_greedy_search<EntityType, MemBlockType>(entity, ctx, dc,
-                                                        entry_point, filter);
+      dual_heap_greedy_search<EntityType, MemBlockType>(
+          entity, ctx, dc, entry_point, heap, [](node_id_t) { return false; });
     }
   }
   return 0;
@@ -598,11 +563,11 @@ int VamanaAlgorithm<EntityType>::refine_node(node_id_t id, float alpha,
 
   ctx->clear();
   auto &search_candidates =
-      ctx->search_heap().reset<TopkHeap>(entity_.search_list_size());
+      ctx->search_result().reset_topk(entity_.search_list_size());
   ctx->dist_calculator().clear_compare_cnt();
   ctx->reset_query(query_block.data());
 
-  int ret = greedy_search(entry_point, ctx, /*use_pool=*/false);
+  int ret = greedy_search(entry_point, search_candidates, ctx);
   if (ailego_unlikely(ret != 0)) {
     return ret;
   }

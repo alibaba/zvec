@@ -1,8 +1,8 @@
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 include(${PROJECT_ROOT_DIR}/cmake/option.cmake)
 include(CheckCXXSourceCompiles)
-include(${PROJECT_ROOT_DIR}/cmake/batch_topk.cmake)
-zvec_configure_batch_topk()
+include(${PROJECT_ROOT_DIR}/cmake/turbo_isa.cmake)
+zvec_probe_turbo_isa()
 
 # HOST_ARCH is only populated by the shared AUTO_DETECT_ARCH path. Resolve the
 # CMake target locally as well so Turbo's ARM dispatch also works for Android
@@ -204,7 +204,7 @@ endif()
 
 # Use the compiler-target probe, including macOS cross builds. These kernels
 # must not inherit extra ISA features from a host CPU model flag.
-if(ZVEC_TOPK_TARGET_X86)
+if(ZVEC_TURBO_TARGET_X86)
     if(MSVC)
         set(_TURBO_INTERLEAVED_AVX2_FLAGS "/arch:AVX2")
     elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -220,7 +220,7 @@ if(ZVEC_TOPK_TARGET_X86)
 endif()
 
 # Keep the AVX-512 kernels within the ISA promised by their dispatch gates.
-if(ZVEC_TOPK_TARGET_X86)
+if(ZVEC_TURBO_TARGET_X86)
     if(MSVC)
         set(_TURBO_INTERLEAVED_AVX512_FLAGS "/arch:AVX512")
     elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -243,7 +243,7 @@ endif()
 # The AVX2 and AVX-512 rotation kernels above use a baseline -march. Preserve
 # the scheduling of the probed CPU models without enabling their additional
 # instructions.
-if(ZVEC_TOPK_TARGET_X86 AND NOT MSVC)
+if(ZVEC_TURBO_TARGET_X86 AND NOT MSVC)
     foreach(_isa AVX2 AVX512)
         if(TURBO_MARCH_FLAG_${_isa} MATCHES "^-march=(.+)$")
             set(_rotate_tune "-mtune=${CMAKE_MATCH_1}")
@@ -260,7 +260,7 @@ endif()
 # a wider ISA in these two files must not silently fuse a multiply and add
 # that the baseline rounds separately. With an FMA baseline, inherit its FP
 # contraction policy for the equivalent multiply/add expressions.
-if(ZVEC_TOPK_TARGET_X86)
+if(ZVEC_TURBO_TARGET_X86)
     unset(ZVEC_MATRIX_BASELINE_HAS_FMA CACHE)
     check_cxx_source_compiles([=[
         #if !defined(__FMA__) && !(defined(_MSC_VER) && defined(__AVX2__))
@@ -289,38 +289,30 @@ if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
         PROPERTIES COMPILE_FLAGS "-march=armv8-a")
 endif()
 
-# Beams have the same ISA requirements as the BatchTopK kernels.
-# Only the kernel sources get ISA flags. SearchHeap also needs to know which
-# implementations were built, since it visits their concrete types in callers.
-add_library(zvec_beam_config INTERFACE)
-# SearchHeap rejects translation units that did not receive these definitions.
-target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_CONFIGURED=1)
-get_source_file_property(_beam_baseline topk/batch_topk.cc COMPILE_OPTIONS)
-if(_beam_baseline)
-  set_source_files_properties(search_pool/beam.cc
-    PROPERTIES COMPILE_OPTIONS "${_beam_baseline}")
+# Dispatchers and consumers share the generated ISA list. Only kernel
+# translation units receive the corresponding ISA flags.
+zvec_turbo_configure_dispatcher(topk/batch_topk.cc search_pool/beam.cc)
+
+zvec_turbo_register_kernel(NAME BATCH_TOPK_SSE2 PROFILE SSE2
+    SOURCES topk/batch_topk_sse2.cc)
+zvec_turbo_register_kernel(NAME BATCH_TOPK_AVX2 PROFILE AVX2
+    SOURCES topk/batch_topk_avx2.cc)
+zvec_turbo_register_kernel(NAME BATCH_TOPK_AVX512 PROFILE AVX512
+    SOURCES topk/batch_topk_avx512.cc)
+zvec_turbo_register_kernel(NAME BATCH_TOPK_NEON PROFILE NEON
+    SOURCES topk/batch_topk_neon.cc)
+zvec_turbo_register_kernel(NAME BLOCK_HEAP_AVX2 PROFILE AVX2
+    SOURCES search_pool/block_heap.cc)
+zvec_turbo_register_kernel(NAME BEAM_AVX512 PROFILE AVX512
+    SOURCES search_pool/beam_avx512.cc)
+# BatchTopK supports AArch64 NEON generally. Beams are validated on macOS.
+set(_macos_beams ON)
+if(IOS)
+  set(_macos_beams OFF)
 endif()
-# The NEON beams have been measured only on Apple silicon Macs. Other ARM
-# targets, and builds without the BatchTopK NEON kernel, keep main's scalar
-# pool.
-if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND ZVEC_TOPK_COMPILE_NEON AND
-   ZVEC_BATCH_TOPK_HAVE_NEON)
-  get_source_file_property(_flags topk/batch_topk_neon.cc COMPILE_FLAGS)
-  if(NOT _flags)
-    set(_flags "")
-  endif()
-  set_source_files_properties(search_pool/beam_neon.cc
-    PROPERTIES COMPILE_FLAGS "${_flags}")
-  target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_NEON=1)
-endif()
-# x86 beams use AVX-512 only. CPUs without it, builds without the BatchTopK
-# AVX-512 kernel and universal macOS builds keep main's pools.
-if(ZVEC_TOPK_TARGET_X86 AND ZVEC_BATCH_TOPK_HAVE_AVX512)
-  get_source_file_property(_flags topk/batch_topk_avx512.cc COMPILE_FLAGS)
-  set_source_files_properties(search_pool/beam_avx512.cc
-    PROPERTIES COMPILE_FLAGS "${_flags}")
-  target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_AVX512=1)
-endif()
+zvec_turbo_register_kernel(NAME BEAM_NEON PROFILE NEON PLATFORMS Darwin
+    CONDITION "${_macos_beams}" SOURCES search_pool/beam_neon.cc)
+zvec_turbo_generate_isa("${CMAKE_CURRENT_BINARY_DIR}/generated/turbo/isa.h")
 
 set(ZVEC_TURBO_DEFS)
 if(ZVEC_ON_MUSL)
@@ -351,9 +343,13 @@ cc_library(
     ${ZVEC_TURBO_LIBRARY_OPTIONS}
     SRCS ${ALL_SRCS}
     DEFS ${ZVEC_TURBO_DEFS}
-    LIBS zvec_ailego zvec_beam_config ${ZVEC_TURBO_RABITQ_LIBS}
+    LIBS zvec_ailego ${ZVEC_TURBO_RABITQ_LIBS}
     INCS ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/distance ${PROJECT_ROOT_DIR}/src/include
 )
+
+if(ZVEC_TURBO_HAVE_BEAM_AVX512 OR ZVEC_TURBO_HAVE_BEAM_NEON)
+  set_property(TARGET zvec_turbo PROPERTY ZVEC_HAS_BEAMS ON)
+endif()
 
 # Eigen (header-only, shipped inside the RaBitQ third-party tree) backs the OPQ
 # rotator only. It must be a SYSTEM include: INCS above maps to a plain
@@ -362,6 +358,8 @@ set(TURBO_EIGEN_INC
     ${PROJECT_ROOT_DIR}/thirdparty/RaBitQ-Library/RaBitQ-Library-0.7.0/include)
 foreach(_turbo_tgt zvec_turbo zvec_turbo_objects zvec_turbo_export_objects)
   if(TARGET ${_turbo_tgt})
+    target_include_directories(${_turbo_tgt} PUBLIC
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>")
     target_include_directories(${_turbo_tgt} SYSTEM PRIVATE ${TURBO_EIGEN_INC})
   endif()
 endforeach()

@@ -76,18 +76,18 @@ class VamanaAlgorithm : public VamanaAlgorithmBase {
   // Insert node `id` into the graph. Its vector must already be in the entity.
   int add_node(node_id_t id, VamanaContext *ctx) override;
 
-  // Greedy search from entry point. Results remain in ctx->search_heap().
+  // Greedy search from entry point. Results remain in ctx->search_result().
   int search(VamanaContext *ctx) const override;
 
   // Full-graph second construction pass.
   int refine_graph(VamanaContext *ctx, float alpha) override;
 
  private:
-  // GreedySearch: starting from entry_point, greedily expand the closest
-  // unvisited candidate until the search list is exhausted or scan limit
-  // is reached. Results accumulate in topk_heap.
-  int greedy_search(node_id_t entry_point, VamanaContext *ctx,
-                    bool use_pool) const;
+  // The caller prepares either a SearchPool for fast queries or a TopkHeap
+  // for dual-heap queries and construction.
+  template <typename Heap>
+  int greedy_search(node_id_t entry_point, Heap &heap,
+                    VamanaContext *ctx) const;
 
   // RobustPrune: given a candidate set (topk_heap), select up to max_degree
   // diverse neighbors using alpha-based distance comparison.
