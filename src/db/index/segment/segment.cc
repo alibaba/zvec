@@ -15,6 +15,7 @@
 #include "segment.h"
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -144,6 +145,8 @@ class SegmentImpl : public Segment,
 
   bool has_record() override;
 
+  void set_initial_doc_id(uint64_t min_doc_id) override;
+
   Status insert(Doc &doc) override;
 
   Status update(Doc &doc, uint64_t previous_id) override;
@@ -263,7 +266,7 @@ class SegmentImpl : public Segment,
                           const SegmentMeta::Ptr &segment_meta,
                           const FtsIndexer::Ptr &new_fts_indexer) override;
 
-  Status dump() override;
+  Status dump(InvertedIndexer::Ptr *deferred_invert_seal = nullptr) override;
 
   void remove_writing_forward_block() override;
 
@@ -672,7 +675,8 @@ Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
                  schema_forward_fields.end());
 
   segment_meta_->set_writing_forward_block(
-      {block_id, BlockType::SCALAR, min_doc_id, min_doc_id, 0, columns});
+      {block_id, BlockType::SCALAR, 0, 0, 0, columns});
+  set_initial_doc_id(min_doc_id);
   auto vector_fields = collection_schema_->vector_fields();
   for (auto &field : vector_fields) {
     if (field->index_params()->type() == IndexType::FLAT) {
@@ -685,9 +689,15 @@ Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
   s = open_fts_indexers(true);
   CHECK_RETURN_STATUS(s);
 
-  doc_id_allocator_.store(min_doc_id);
-
   return Status::OK();
+}
+
+void SegmentImpl::set_initial_doc_id(uint64_t min_doc_id) {
+  assert(!has_record());
+  auto &block = segment_meta_->writing_forward_block().value();
+  block.set_min_doc_id(min_doc_id);
+  block.set_max_doc_id(min_doc_id);
+  doc_id_allocator_.store(min_doc_id);
 }
 
 Status SegmentImpl::close() {
@@ -2478,7 +2488,7 @@ Status SegmentImpl::reload_scalar_index(
   return Status::OK();
 }
 
-Status SegmentImpl::dump() {
+Status SegmentImpl::dump(InvertedIndexer::Ptr *deferred_invert_seal) {
   // Exclusive: flush() below resets memory_store_ and rewrites persist_stores_,
   // the block metadata and the indexer maps. Lock order matches Insert (the
   // caller already holds the collection's exclusive write_mtx_).
@@ -2490,7 +2500,9 @@ Status SegmentImpl::dump() {
   auto s = flush_unsafe();
   CHECK_RETURN_STATUS(s);
 
-  if (invert_indexers_) {
+  if (deferred_invert_seal) {
+    *deferred_invert_seal = invert_indexers_;
+  } else if (invert_indexers_) {
     s = invert_indexers_->seal();
     CHECK_RETURN_STATUS(s);
   }
@@ -2557,7 +2569,8 @@ Status SegmentImpl::flush_unsafe() {
     CHECK_RETURN_STATUS(s);
   }
 
-  // flush scalar indexer
+  // Keep terms durable before advancing the checkpoint and retiring the WAL.
+  // Range statistics and compaction can wait until after the writer switch.
   if (invert_indexers_) {
     s = invert_indexers_->flush();
     CHECK_RETURN_STATUS(s);
@@ -5424,7 +5437,11 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
   }
 
   auto s = segment->create(options, min_doc_id);
-  CHECK_RETURN_STATUS_EXPECTED(s);
+  if (!s.ok()) {
+    // The directory was created here and has never been published.
+    segment->destroy();
+    return tl::make_unexpected(s);
+  }
 
   return segment;
 }

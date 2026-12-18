@@ -574,11 +574,13 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  Status dump() override {
+  Status dump(InvertedIndexer::Ptr * = nullptr) override {
     return Status::OK();
   }
 
   void remove_writing_forward_block() override {}
+
+  void set_initial_doc_id(uint64_t) override {}
 
   Status destroy() override {
     return Status::OK();

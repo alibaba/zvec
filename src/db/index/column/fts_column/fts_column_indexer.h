@@ -130,6 +130,10 @@ class FtsColumnIndexer {
    */
   void reset_side_cfs();
 
+  bool is_sealed() const {
+    return cf_dropped_.load(std::memory_order_acquire);
+  }
+
   // -----------------------------------------------------------------
   // Write
   // -----------------------------------------------------------------
