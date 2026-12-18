@@ -449,8 +449,9 @@ Status SegmentHelper::ReduceScalarIndex(
         }
         break;
       }
-      case arrow::Type::STRING: {
-        auto typed_array = std::static_pointer_cast<arrow::StringArray>(array);
+      case arrow::Type::STRING:
+      case arrow::Type::BINARY: {
+        auto typed_array = std::static_pointer_cast<arrow::BinaryArray>(array);
         for (int64_t j = 0; j < typed_array->length(); ++j) {
           if (!typed_array->IsNull(j)) {
             std::string value_str = typed_array->GetString(j);
@@ -599,10 +600,11 @@ Status SegmentHelper::ReduceScalarIndex(
               CHECK_RETURN_STATUS(s);
               break;
             }
-            case arrow::Type::STRING: {
+            case arrow::Type::STRING:
+            case arrow::Type::BINARY: {
               std::vector<std::string> values;
               auto typed =
-                  std::static_pointer_cast<arrow::StringArray>(value_array);
+                  std::static_pointer_cast<arrow::BinaryArray>(value_array);
               for (int32_t k = start_offset; k < end_offset; ++k) {
                 if (typed->IsValid(k)) {
                   values.push_back(typed->GetString(k));
