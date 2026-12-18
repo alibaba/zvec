@@ -639,7 +639,7 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
   size_t observed_reader_bytes = 0;
   size_t observed_read_pages = 0;
   if (ordinal) {
-    ret = pages.bind_ordinal_input(std::move(holder), ordinal, count);
+    ret = pages.bind_ordinal_input(holder, ordinal, count);
     if (ret) return ret;
     const size_t ext_before = pool.external_used();
     const size_t avail_before = pool.prefetch_available();
@@ -864,7 +864,9 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
       }
       candidate[i].set_score(score);
       candidate[i].set_follows(reduce.total->count());
-      reduce.total->mean(candidate[i].mutable_buffer());
+      if (reduce.total->count() > 0) {
+        reduce.total->mean(candidate[i].mutable_buffer());
+      }
     }
     const double next = CalculateSSE(candidate);
     if (std::abs(next - cost) < epsilon_) break;

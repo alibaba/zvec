@@ -686,11 +686,17 @@ int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list,
   }
   index_memory_ = {};
 
+  const IndexMeta saved_meta = meta_;
+  const size_t saved_centroids_count = centroids_count_;
+  const bool saved_index_building = index_building_;
   index_building_ = true;
   path_ = IVFUtility::GenerateRandomPath(kTempralPathPrefix);
   bool published = false;
   AILEGO_DEFER([&] {
     if (!published) {
+      meta_ = saved_meta;
+      centroids_count_ = saved_centroids_count;
+      index_building_ = saved_index_building;
       searcher_.reset();
       reformer_.reset();
       data_ = nullptr;

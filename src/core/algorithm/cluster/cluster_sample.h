@@ -39,6 +39,16 @@ class ClusterSample final : public IndexHolder,
         return ret;
       }
     }
+    if (source_ && expected != SIZE_MAX) {
+      std::mt19937 rng;
+      for (size_t n = 0; n < expected; ++n) {
+        size_t slot =
+            n < limit ? n : std::uniform_int_distribution<size_t>(0, n)(rng);
+        if (slot < limit) positions_[slot] = n;
+      }
+      count_ = limit;
+      return 0;
+    }
     if (!source_) {
       const size_t bytes = limit * width_;
       if (path.empty() &&
