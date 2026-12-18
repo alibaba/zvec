@@ -273,6 +273,74 @@ TEST_F(FtsQueryTest, CodeFilterCompactedOriginalsMatchString) {
   check("gethttpresponse", {"pk_0", "pk_1"});
 }
 
+TEST_F(FtsQueryTest, CodeExpansionsDoNotAddRequiredTerms) {
+  auto schema = CreateFtsSchema();
+  schema->get_field("content")->set_index_params(FtsIndexParams(
+      "standard",
+      {"code", "lowercase", "code_compound", "code_ngrams", "code_stem"},
+      R"({"code_compound_words":"user name"})"));
+  CollectionOptions options;
+  options.read_only_ = false;
+  auto opened = Collection::CreateAndOpen(kTestPath, *schema, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(opened.value());
+  std::vector<Doc> docs{MakeDoc(0, "", "getUsername flag"),
+                        MakeDoc(1, "", "getUsers"),
+                        MakeDoc(2, "", "name"),
+                        MakeDoc(3, "", "getusername"),
+                        MakeDoc(4, "", "username"),
+                        MakeDoc(5, "", "foobarbaz foo bar baz")};
+  auto inserted = col->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  for (const auto &status : *inserted) ASSERT_TRUE(status.ok()) << status;
+
+  auto check = [&](const std::string &text,
+                   const std::set<std::string> &expected, bool use_and = true) {
+    SCOPED_TRACE(text);
+    for (bool structured : {false, true}) {
+      SCOPED_TRACE(structured);
+      SearchQuery query;
+      query.target_.field_name_ = "content";
+      query.topk_ = 10;
+      FtsClause clause;
+      if (structured) {
+        clause.query_string_ = text;
+      } else {
+        clause.match_string_ = text;
+      }
+      query.target_.clause_ = clause;
+      if (use_and) {
+        auto qp = std::make_shared<FtsQueryParams>();
+        qp->set_default_operator("and");
+        query.target_.query_params_ = qp;
+      }
+      auto hits = col->query(query);
+      ASSERT_TRUE(hits.has_value()) << hits.error().message();
+      std::set<std::string> actual;
+      for (const auto &doc : hits.value()) actual.insert(doc->pk());
+      EXPECT_EQ(actual, expected);
+    }
+  };
+  auto check_all = [&]() {
+    // A split identifier can lack the query's compound parts or whole stem.
+    check("username", {"pk_0", "pk_4"});
+    check("getusers", {"pk_1"});
+    check("FooBarBaz", {"pk_5"});  // No foobar or barbaz in this document.
+    // AND still requires separate input words and original code subwords.
+    check("username flag", {"pk_0"});
+    check("getUsername", {"pk_0"});
+    // Default OR still expands username to user and name. Users stems to user.
+    check("username", {"pk_0", "pk_1", "pk_2", "pk_4"}, false);
+  };
+  check_all();
+  ASSERT_TRUE(col->flush().ok());
+  col.reset();
+  auto reopened = Collection::Open(kTestPath, options);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  col = std::move(reopened.value());
+  check_all();
+}
+
 TEST_F(FtsQueryTest, CodeFilterPossessivesMatchWithAndOperator) {
   auto schema = CreateFtsSchema();
   auto params = std::dynamic_pointer_cast<FtsIndexParams>(

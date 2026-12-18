@@ -22,11 +22,12 @@ namespace zvec::fts {
 
 /*! Snowball stemmer token filter.
  *  Configure the language with extra_params key "stemmer_lang". When omitted,
- *  the language is "english".
+ *  the language is "english". The code_stem variant keeps all original
+ *  terms and adds English stems as auxiliary terms after code and lowercase.
  */
 class StemmerTokenFilter : public TokenFilter {
  public:
-  StemmerTokenFilter() = default;
+  explicit StemmerTokenFilter(bool code_stem = false) : code_stem_(code_stem) {}
   ~StemmerTokenFilter() override = default;
 
   StemmerTokenFilter(const StemmerTokenFilter &) = delete;
@@ -36,10 +37,11 @@ class StemmerTokenFilter : public TokenFilter {
   std::vector<Token> filter(std::vector<Token> tokens) const override;
 
   const char *name() const override {
-    return "stemmer";
+    return code_stem_ ? "code_stem" : "stemmer";
   }
 
  private:
+  const bool code_stem_;
   std::string language_{"english"};
 };
 
