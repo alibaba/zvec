@@ -31,6 +31,8 @@
 #include "db/common/file_helper.h"
 #include "db/common/unpublished_artifact_guard.h"
 #include "db/index/common/version_manager.h"
+#include "db/index/storage/bufferpool_forward_store.h"
+#include "db/index/storage/mmap_forward_store.h"
 
 namespace zvec::test {
 namespace {
@@ -514,6 +516,30 @@ TEST(UnpublishedArtifactGuardTest, CleanupContinuesAfterAllocationFailure) {
 }
 
 #ifndef _WIN32
+namespace {
+int64_t CountPhysicalForwardRows(const std::string &file, bool enable_mmap) {
+  BaseForwardStore::Ptr store;
+  if (enable_mmap) {
+    store = std::make_shared<MmapForwardStore>(file);
+  } else {
+    store = std::make_shared<BufferPoolForwardStore>(file);
+  }
+  auto s = store->open();
+  if (!s.ok()) return -1;
+  auto reader = store->scan({GLOBAL_DOC_ID});
+  if (!reader) return -1;
+  int64_t rows = 0;
+  std::shared_ptr<arrow::RecordBatch> batch;
+  while (true) {
+    auto rs = reader->ReadNext(&batch);
+    if (!rs.ok()) return -1;
+    if (!batch) break;
+    rows += batch->num_rows();
+  }
+  return rows;
+}
+}  // namespace
+
 TEST_P(ForwardFilterCollectionTest, FlushRetryPreservesDeleteSnapshot) {
   ASSERT_NO_FATAL_FAILURE(create(10000));
   // Hide the open writer's path. The write and close succeed, but the
@@ -549,6 +575,60 @@ TEST_P(ForwardFilterCollectionTest, FlushRetryPreservesDeleteSnapshot) {
     EXPECT_NE(row->pk(), "pk_60");
     if (row->pk() == "pk_61") EXPECT_EQ(row->get<int32_t>("value"), -1);
   }
+  // 96 initial inserts + 1 upsert replacement for pk_61 (delete is tombstone).
+  EXPECT_EQ(CountPhysicalForwardRows(file.string(), GetParam()), 97);
+}
+
+TEST_P(ForwardFilterCollectionTest, FlushRetryViaInsertPreservesPhysicalRows) {
+  ASSERT_NO_FATAL_FAILURE(create(10000));
+  namespace fs = std::filesystem;
+  fs::path file;
+  for (const auto &entry : fs::directory_iterator(path_ + "/0")) {
+    if (entry.path().extension() == (GetParam() ? ".ipc" : ".parquet")) {
+      file = entry.path();
+    }
+  }
+  ASSERT_FALSE(file.empty());
+  const auto hidden = file.string() + ".hidden";
+  fs::rename(file, hidden);
+  const auto failed = collection_->flush();
+  fs::rename(hidden, file);
+  ASSERT_FALSE(failed.ok());
+
+  auto pending = collection_->fetch({"pk_60", "pk_61"});
+  ASSERT_TRUE(pending.has_value()) << pending.error().message();
+  ASSERT_NE(pending->at("pk_61"), nullptr);
+  EXPECT_EQ(pending->at("pk_61")->get<int32_t>("value"), -1);
+  EXPECT_TRUE(!pending->count("pk_60") || !pending->at("pk_60"));
+
+  // Retry through insert() without an intervening explicit flush().
+  std::vector<Doc> extra{doc(96)};
+  auto inserted = collection_->insert(extra);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_EQ(inserted->size(), 1u);
+  ASSERT_TRUE(inserted->at(0).ok()) << inserted->at(0).message();
+
+  auto live = collection_->fetch({"pk_60", "pk_61", "pk_96"});
+  ASSERT_TRUE(live.has_value()) << live.error().message();
+  EXPECT_TRUE(!live->count("pk_60") || !live->at("pk_60"));
+  ASSERT_NE(live->at("pk_61"), nullptr);
+  EXPECT_EQ(live->at("pk_61")->get<int32_t>("value"), -1);
+  ASSERT_NE(live->at("pk_96"), nullptr);
+  EXPECT_EQ(live->at("pk_96")->get<int32_t>("value"), 96);
+
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto reopened = collection_->fetch({"pk_60", "pk_61", "pk_96"});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  EXPECT_TRUE(!reopened->count("pk_60") || !reopened->at("pk_60"));
+  ASSERT_NE(reopened->at("pk_61"), nullptr);
+  EXPECT_EQ(reopened->at("pk_61")->get<int32_t>("value"), -1);
+  ASSERT_NE(reopened->at("pk_96"), nullptr);
+  EXPECT_EQ(reopened->at("pk_96")->get<int32_t>("value"), 96);
+
+  // Original block must contain the exact 97 rows without duplicate batches.
+  EXPECT_EQ(CountPhysicalForwardRows(file.string(), GetParam()), 97);
 }
 
 #endif

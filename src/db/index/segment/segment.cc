@@ -334,7 +334,9 @@ class SegmentImpl : public Segment,
   Status load_scalar_index_blocks(bool create = false);
   Status load_vector_index_blocks();
   Status init_memory_components();
-  Status finish_memory_components(BaseForwardStore::Ptr persist_store);
+  Status finish_memory_components(
+      BaseForwardStore::Ptr persist_store,
+      const std::optional<BlockMeta> &next_writing_block);
 
   using PersistBlockOffsetsArray = std::array<
       std::variant<std::vector<int>,
@@ -2717,19 +2719,26 @@ Status SegmentImpl::flush_unsafe() {
     CHECK_RETURN_STATUS(s);
   }
 
-  if (memory_store_) {
-    // update segment meta with memory components
-    s = finish_memory_components(std::move(persist_store));
-    CHECK_RETURN_STATUS(s);
-  }
-
   // Failed writes can consume IDs too. Start replay at the same ID the
   // writer will use for the first row after this checkpoint.
   const auto next_doc_id = doc_id_allocator_.load();
+  std::optional<BlockMeta> next_writing_block;
   if (next_doc_id != block.min_doc_id_) {
-    const auto block_id = allocate_block_id();
-    segment_meta_->set_writing_forward_block(
-        {block_id, BlockType::SCALAR, next_doc_id, 0, 0, block.columns_});
+    next_writing_block.emplace(0, BlockType::SCALAR, next_doc_id, 0, 0,
+                               block.columns_);
+  }
+
+  if (memory_store_) {
+    if (next_writing_block) {
+      next_writing_block->set_id(allocate_block_id());
+    }
+    // Stage all allocations before releasing memory_store_ so an exception
+    // leaves pending batches readable and retryable.
+    s = finish_memory_components(std::move(persist_store), next_writing_block);
+    CHECK_RETURN_STATUS(s);
+  } else if (next_writing_block) {
+    next_writing_block->set_id(allocate_block_id());
+    segment_meta_->set_writing_forward_block(std::move(*next_writing_block));
   }
 
   // Flush the new version before acknowledging the bitmap or retiring the WAL.
@@ -5298,57 +5307,122 @@ Status SegmentImpl::append_wal(const Doc &doc) {
 }
 
 Status SegmentImpl::finish_memory_components(
-    BaseForwardStore::Ptr persist_store) {
+    BaseForwardStore::Ptr persist_store,
+    const std::optional<BlockMeta> &next_writing_block) {
   // Caller holds seg_mtx_ exclusively and has opened the persisted reader.
+  // Stage all fallible allocations before releasing memory_store_ so an
+  // allocation failure leaves pending batches intact for retry.
   auto block = segment_meta_->writing_forward_block().value();
-  memory_store_.reset();
-  persist_stores_.push_back(std::move(persist_store));
 
-  BlockMeta b{block.id_,         block.type_,      block.min_doc_id_,
-              block.max_doc_id_, block.doc_count_, block.columns_};
-  segment_meta_->add_persisted_block(b);
+  SegmentMeta next_meta = *segment_meta_;
+  next_meta.add_persisted_block(BlockMeta{block.id_, block.type_,
+                                          block.min_doc_id_, block.max_doc_id_,
+                                          block.doc_count_, block.columns_});
 
-  // remove indexer from memory to persist
+  auto reserve_one = [](auto &vec) {
+    if (vec.size() == vec.capacity()) {
+      vec.reserve(std::max<size_t>(vec.capacity() * 2, vec.size() + 1));
+    }
+  };
+
+  using VectorIndexerMap =
+      std::unordered_map<std::string, std::vector<VectorColumnIndexer::Ptr>>;
+  std::optional<VectorIndexerMap> staged_vector_indexers;
+  std::vector<
+      std::pair<std::vector<VectorColumnIndexer::Ptr> *, VectorColumnIndexer::Ptr *>>
+      vector_targets;
+  bool need_staged_vectors = false;
+  for (const auto &[column_name, _] : memory_vector_indexers_) {
+    if (vector_indexers_.find(column_name) == vector_indexers_.end()) {
+      need_staged_vectors = true;
+      break;
+    }
+  }
+  if (need_staged_vectors) {
+    staged_vector_indexers = vector_indexers_;
+  } else {
+    vector_targets.reserve(memory_vector_indexers_.size());
+  }
   for (auto &[column_name, indexer] : memory_vector_indexers_) {
-    auto block_id = memory_vector_block_ids_[column_name];
-    BlockMeta vb =
-        BlockMeta{block_id,          BlockType::VECTOR_INDEX, block.min_doc_id_,
-                  block.max_doc_id_, block.doc_count_,        {column_name}};
-    auto it = vector_indexers_.find(column_name);
-    if (it == vector_indexers_.end()) {
-      std::vector<VectorColumnIndexer::Ptr> vector_indexers{indexer};
-      vector_indexers_.emplace(column_name, std::move(vector_indexers));
+    auto block_id = memory_vector_block_ids_.at(column_name);
+    next_meta.add_persisted_block(
+        BlockMeta{block_id, BlockType::VECTOR_INDEX, block.min_doc_id_,
+                  block.max_doc_id_, block.doc_count_, {column_name}});
+    if (staged_vector_indexers) {
+      (*staged_vector_indexers)[column_name].push_back(indexer);
     } else {
-      it->second.push_back(indexer);
+      auto &vec = vector_indexers_.find(column_name)->second;
+      reserve_one(vec);
+      vector_targets.emplace_back(&vec, &indexer);
     }
-    segment_meta_->add_persisted_block(vb);
   }
 
-  // remove quant indexer from memory to persist
+  std::optional<VectorIndexerMap> staged_quant_vector_indexers;
+  std::vector<
+      std::pair<std::vector<VectorColumnIndexer::Ptr> *, VectorColumnIndexer::Ptr *>>
+      quant_targets;
+  bool need_staged_quant = false;
+  for (const auto &[column_name, _] : quant_memory_vector_indexers_) {
+    if (quant_vector_indexers_.find(column_name) ==
+        quant_vector_indexers_.end()) {
+      need_staged_quant = true;
+      break;
+    }
+  }
+  if (need_staged_quant) {
+    staged_quant_vector_indexers = quant_vector_indexers_;
+  } else {
+    quant_targets.reserve(quant_memory_vector_indexers_.size());
+  }
   for (auto &[column_name, indexer] : quant_memory_vector_indexers_) {
-    auto block_id = quant_memory_vector_block_ids_[column_name];
-    BlockMeta block_meta(block_id, BlockType::VECTOR_INDEX_QUANTIZE,
-                         block.min_doc_id_, block.max_doc_id_, block.doc_count_,
-                         {column_name});
-
-    auto it = quant_vector_indexers_.find(column_name);
-    if (it == quant_vector_indexers_.end()) {
-      std::vector<VectorColumnIndexer::Ptr> vector_indexers;
-      vector_indexers.push_back(indexer);
-      quant_vector_indexers_.emplace(column_name, std::move(vector_indexers));
+    auto block_id = quant_memory_vector_block_ids_.at(column_name);
+    next_meta.add_persisted_block(
+        BlockMeta{block_id, BlockType::VECTOR_INDEX_QUANTIZE, block.min_doc_id_,
+                  block.max_doc_id_, block.doc_count_, {column_name}});
+    if (staged_quant_vector_indexers) {
+      (*staged_quant_vector_indexers)[column_name].push_back(indexer);
     } else {
-      it->second.push_back(indexer);
+      auto &vec = quant_vector_indexers_.find(column_name)->second;
+      reserve_one(vec);
+      quant_targets.emplace_back(&vec, &indexer);
     }
-    segment_meta_->add_persisted_block(block_meta);
   }
 
-  // clear memory vector indexers
+  if (next_writing_block) {
+    next_meta.set_writing_forward_block(*next_writing_block);
+  }
+  auto next_block_state = build_persist_block_state(next_meta);
+  reserve_one(persist_stores_);
+
+  // Commit phase: all remaining mutations are non-allocating and noexcept.
+  static_assert(std::is_nothrow_move_assignable_v<SegmentMeta>);
+  static_assert(noexcept(persist_block_state_.swap(next_block_state)));
+  static_assert(noexcept(vector_indexers_.swap(*staged_vector_indexers)));
+  static_assert(
+      noexcept(quant_vector_indexers_.swap(*staged_quant_vector_indexers)));
+  persist_stores_.push_back(std::move(persist_store));
+  *segment_meta_ = std::move(next_meta);
+  persist_block_state_.swap(next_block_state);
+  if (staged_vector_indexers) {
+    vector_indexers_.swap(*staged_vector_indexers);
+  } else {
+    for (auto &[vec, indexer] : vector_targets) {
+      vec->push_back(std::move(*indexer));
+    }
+  }
+  if (staged_quant_vector_indexers) {
+    quant_vector_indexers_.swap(*staged_quant_vector_indexers);
+  } else {
+    for (auto &[vec, indexer] : quant_targets) {
+      vec->push_back(std::move(*indexer));
+    }
+  }
+
   memory_vector_indexers_.clear();
   quant_memory_vector_indexers_.clear();
   memory_vector_block_ids_.clear();
   quant_memory_vector_block_ids_.clear();
-
-  fresh_persist_block_offset();
+  memory_store_.reset();
   return Status::OK();
 }
 
