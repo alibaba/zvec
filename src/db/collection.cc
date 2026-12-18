@@ -982,6 +982,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
 
   std::vector<Segment::Ptr> persist_segments;
   InvertedIndexer::Ptr deferred_invert_seal;
+  IndexFilter::Ptr compact_filter;
 
   // Phase 1: prepare a replacement, then checkpoint and switch writers.
   {
@@ -1020,6 +1021,11 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
 
     persist_segments =
         get_all_persist_segments();  // will not return writing segment
+    // A later upsert may exist only in the new writer's unsynced WAL.
+    // Never purge its checkpointed predecessor during this compaction.
+    if (!persist_segments.empty() && !delete_store_->empty()) {
+      compact_filter = delete_store_->clone()->make_filter();
+    }
   }
 
   if (persist_segments.size() == 0) {
@@ -1034,10 +1040,8 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     deferred_invert_seal.reset();
   }
 
-  auto delete_store_clone = delete_store_->clone();
-  auto tasks =
-      build_compact_task(schema_, persist_segments, options.concurrency_,
-                         delete_store_clone->make_filter());
+  auto tasks = build_compact_task(schema_, persist_segments,
+                                  options.concurrency_, compact_filter);
   auto s = execute_compact_task(tasks);
   CHECK_RETURN_STATUS(s);
 

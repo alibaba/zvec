@@ -3416,7 +3416,8 @@ class InvertedSealTest : public CollectionTest {
 
   // Pause the optimizer at a specific log message. The timeout releases it
   // even if a regression blocks the insert or query on the collection lock.
-  void write_during_optimize(std::string_view message) {
+  void during_optimize(std::string_view message,
+                       const std::function<void()> &operation) {
     std::promise<void> paused;
     std::promise<void> resume;
     auto barrier = std::make_shared<OptimizeLogger>(message, [&] {
@@ -3441,12 +3442,18 @@ class InvertedSealTest : public CollectionTest {
       auto release = ailego::ScopeGuard::Make([&] { resume.set_value(); });
       ASSERT_EQ(paused.get_future().wait_for(std::chrono::seconds(10)),
                 std::future_status::ready);
-      std::vector<Doc> added{make_doc("new", 2000)};
-      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
-      ASSERT_NO_FATAL_FAILURE(check_range());
+      operation();
     }
     auto status = optimizer.get();
     ASSERT_TRUE(status.ok()) << status.message();
+  }
+
+  void write_during_optimize(std::string_view message) {
+    during_optimize(message, [&] {
+      std::vector<Doc> added{make_doc("new", 2000)};
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+      ASSERT_NO_FATAL_FAILURE(check_range());
+    });
   }
 };
 }  // namespace
@@ -3522,6 +3529,35 @@ TEST_F(InvertedSealTest, ReadsAndWritesDuringSeal) {
   ASSERT_NO_FATAL_FAILURE(check_range());
   ASSERT_NO_FATAL_FAILURE(reopen());
   check_range();
+}
+
+TEST_F(InvertedSealTest, UpsertsDuringSealKeepCheckpointedRows) {
+  options_.wal_sync_interval_ms_ = 0;
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_NO_FATAL_FAILURE(
+      during_optimize("Generated statistical indexes in %s", [&] {
+        // Replace half the rows to cross the physical purge threshold.
+        std::vector<Doc> updates;
+        for (int i = 0; i < 1000; ++i) {
+          updates.push_back(make_doc(std::to_string(i), i + 2000));
+        }
+        ASSERT_NO_FATAL_FAILURE(
+            expect_write(collection_->upsert(updates), 1000));
+      }));
+
+  // The new WAL may be lost on power failure. The persisted segment must
+  // still contain every row from the last checkpoint, including old values.
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  auto version = (*manager)->get_current_version();
+  auto segments = version.persisted_segment_metas();
+  ASSERT_EQ(segments.size(), 1u);
+  EXPECT_EQ(segments.front()->doc_count(), 2000u);
+  EXPECT_EQ(version.writing_segment_meta()->doc_count(), 0u);
+  ASSERT_NO_FATAL_FAILURE(expect_value("0", 2000));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("0", 2000));
+  ASSERT_NO_FATAL_FAILURE(expect_value("1000", 1000));
 }
 
 #if GTEST_HAS_DEATH_TEST
