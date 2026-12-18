@@ -164,8 +164,15 @@ Result<IndexResults::Ptr> VectorRecallNode::Recall(
   if (brute_force_keys) {
     query_params.bf_pks.emplace_back(std::move(brute_force_keys.value()));
   }
-  // set filter after brute force check
-  query_params.filter = doc_filter->empty() ? nullptr : doc_filter.get();
+  // Set filter after brute force check. When only a live deletion filter is
+  // present and currently empty, search unfiltered so engines keep SIMD/batch
+  // fast paths (e.g. Flat), then re-check once after search for a concurrent
+  // first deletion.
+  const bool optimistic_unfiltered =
+      !doc_filter->empty() && doc_filter->currently_empty();
+  query_params.filter = (doc_filter->empty() || optimistic_unfiltered)
+                            ? nullptr
+                            : doc_filter.get();
   if (const auto &group_by = query_info->group_by(); group_by) {
     // A thread-local index context may retain this callback until the next
     // query. Keep the filter and query alive only while reading the group.
@@ -217,6 +224,15 @@ Result<IndexResults::Ptr> VectorRecallNode::Recall(
   if (!status.ok()) return tl::make_unexpected(status);
   if (!vector_ret) {
     return tl::make_unexpected(vector_ret.error());
+  }
+  if (optimistic_unfiltered && doc_filter->has_active_deletions()) {
+    query_params.filter = doc_filter.get();
+    vector_ret = vector_indexer->search(vector_data, query_params);
+    status = doc_filter->read_status();
+    if (!status.ok()) return tl::make_unexpected(status);
+    if (!vector_ret) {
+      return tl::make_unexpected(vector_ret.error());
+    }
   }
   return vector_ret;
 }

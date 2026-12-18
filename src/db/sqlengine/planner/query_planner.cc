@@ -659,9 +659,11 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
 Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
     Segment::Ptr seg, QueryInfo::Ptr query_info,
     std::unique_ptr<arrow::compute::Expression> forward_filter) {
+  auto seg_filter = seg->get_filter();
+  const bool has_active_delete = seg_filter && !seg_filter->is_empty();
   const bool need_extra_columns = (forward_filter != nullptr) ||
                                   query_info->is_include_vector() ||
-                                  (seg->get_filter() != nullptr);
+                                  has_active_delete;
   auto reader = seg->scan(need_extra_columns
                               ? query_info->get_all_fetched_scalar_field_names()
                               : query_info->get_selected_scalar_field_names());
@@ -671,9 +673,14 @@ Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
   }
   // Re-check deletion state after scan() takes its segment-locked snapshot:
   // if the first deletion arrived concurrently before scan(), rescan with
-  // LOCAL_ROW_ID so check_not_filtered drops the superseded row.
-  auto seg_filter = seg->get_filter();
-  if (seg_filter && !need_extra_columns) {
+  // LOCAL_ROW_ID so check_not_filtered drops the superseded row. When the live
+  // delete filter is still empty after scan(), avoid materializing LOCAL_ROW_ID
+  // and running check_not_filtered per row.
+  if (!seg_filter) {
+    seg_filter = seg->get_filter();
+  }
+  const bool apply_delete_filter = seg_filter && !seg_filter->is_empty();
+  if (apply_delete_filter && !need_extra_columns) {
     reader = seg->scan(query_info->get_all_fetched_scalar_field_names());
     if (!reader) {
       return tl::make_unexpected(
@@ -689,7 +696,7 @@ Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
       "record_batch_reader_source",
       ac::RecordBatchReaderSourceNodeOptions{std::move(reader)}};
 
-  if (seg_filter) {
+  if (apply_delete_filter) {
     cp::Expression check_not_filtered =
         cp::call(kCheckNotFiltered, {cp::field_ref(LOCAL_ROW_ID)},
                  std::make_shared<CheckNotFilteredOp::Options>(seg_filter));

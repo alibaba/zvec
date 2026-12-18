@@ -144,8 +144,12 @@ Result<IndexResults::Ptr> FtsRecallNode::Recall(
     params.candidate_ids = std::move(bf_keys.value());
   }
   // Push down remaining filters (delete / forward) so filtered docs are
-  // skipped during scoring and we still return up to topk results.
-  params.filter = doc_filter->empty() ? nullptr : doc_filter;
+  // skipped during scoring and we still return up to topk results. Skip an
+  // empty live deletion filter optimistically and re-check once after search.
+  const bool optimistic_unfiltered =
+      !doc_filter->empty() && doc_filter->currently_empty();
+  params.filter =
+      (doc_filter->empty() || optimistic_unfiltered) ? nullptr : doc_filter;
 
   auto results =
       segment->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);
@@ -153,6 +157,16 @@ Result<IndexResults::Ptr> FtsRecallNode::Recall(
   if (!status.ok()) return tl::make_unexpected(status);
   if (!results) {
     return tl::make_unexpected(results.error());
+  }
+  if (optimistic_unfiltered && doc_filter->has_active_deletions()) {
+    params.filter = doc_filter;
+    results =
+        segment->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);
+    status = doc_filter->read_status();
+    if (!status.ok()) return tl::make_unexpected(status);
+    if (!results) {
+      return tl::make_unexpected(results.error());
+    }
   }
 
   return std::make_shared<FtsIndexResults>(std::move(results.value()));

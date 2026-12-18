@@ -47,9 +47,11 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
     // collect a batch
     std::vector<int> indices;
     indices.reserve(self->batch_size_);
+    const bool check_delete =
+        self->seg_filter_ && !self->seg_filter_->is_empty();
     for (int i = 0; state.iter_->valid() && i < self->batch_size_;
          state.iter_->next()) {
-      if (self->seg_filter_ &&
+      if (check_delete &&
           self->seg_filter_->is_filtered(state.iter_->doc_id())) {
         continue;
       }

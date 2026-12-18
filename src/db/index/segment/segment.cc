@@ -97,6 +97,10 @@ class SegmentImpl : public Segment,
 
     bool is_filtered(uint64_t id) const override;
 
+    bool is_empty() const override {
+      return !delete_store_ || delete_store_->empty();
+    }
+
    private:
     DeleteStore::Ptr delete_store_;
     std::weak_ptr<SegmentImpl> impl_;
@@ -2542,29 +2546,25 @@ Status SegmentImpl::dump() {
     if (sealed_ || sealing_) {
       return Status::NotSupported("Segment has been dumped.");
     }
-    sealing_ = true;
 
     auto s = flush_unsafe();
-    if (!s.ok()) {
-      sealing_ = false;
-      return s;
-    }
+    CHECK_RETURN_STATUS(s);
 
     if (invert_indexers_) {
       s = invert_indexers_->seal();
-      if (!s.ok()) {
-        sealing_ = false;
-        return s;
-      }
+      CHECK_RETURN_STATUS(s);
     }
 
-    if (has_fts_ && fts_indexer_) {
-      fts_to_seal = fts_indexer_;
-    } else {
+    if (!has_fts_ || !fts_indexer_) {
       sealed_ = true;
-      sealing_ = false;
       return Status::OK();
     }
+
+    // Only set sealing_ right before releasing seg_mtx_ for FTS sealing:
+    // exclusive seg_mtx_ already serializes everything above, so an exception
+    // in flush_unsafe() or invert_indexers_->seal() cannot leave sealing_ set.
+    fts_to_seal = fts_indexer_;
+    sealing_ = true;
   }
 
   // Seal FTS indexers outside seg_mtx_: FtsColumnIndexer::reset_side_cfs()
