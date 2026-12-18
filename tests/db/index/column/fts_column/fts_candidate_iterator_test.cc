@@ -14,12 +14,16 @@
 
 #include "db/index/column/fts_column/iterator/fts_candidate_iterator.h"
 #include <cstdint>
+#include <memory>
 #include <vector>
 #include <gtest/gtest.h>
+#include "db/index/column/fts_column/iterator/fts_conjunction_iterator.h"
 #include "db/index/column/fts_column/iterator/fts_doc_iterator.h"
 
 using zvec::fts::CandidateDocIterator;
+using zvec::fts::ConjunctionIterator;
 using zvec::fts::DocIterator;
+using zvec::fts::DocIteratorPtr;
 
 namespace {
 
@@ -112,4 +116,32 @@ TEST(CandidateDocIteratorTest, RepeatedAdvanceToCurrentOrSmallerDoesNotSkip) {
   EXPECT_EQ(it.next_doc(), kNoMore);
   EXPECT_EQ(it.advance(9), kNoMore);
   EXPECT_EQ(it.advance(100), kNoMore);
+}
+
+TEST(CandidateDocIteratorTest, ConjunctionNonLeadReAdvancePreservesMatches) {
+  auto make_conjunction = []() {
+    std::vector<DocIteratorPtr> musts;
+    // Lead (cost 3) starts at 1, non-lead candidate (cost 4) jumps to 3,
+    // forcing ConjunctionIterator to realign lead to 3 and re-advance the
+    // non-lead CandidateDocIterator to 3.
+    musts.push_back(
+        std::make_unique<CandidateDocIterator>(std::vector<uint64_t>{1, 3, 8}));
+    musts.push_back(std::make_unique<CandidateDocIterator>(
+        std::vector<uint64_t>{3, 5, 8, 9}));
+    musts.push_back(std::make_unique<CandidateDocIterator>(
+        std::vector<uint64_t>{0, 2, 3, 7, 8}));
+    return ConjunctionIterator(std::move(musts), {});
+  };
+
+  auto conj = make_conjunction();
+  std::vector<uint32_t> matched;
+  for (uint32_t doc = conj.next_doc(); doc != kNoMore; doc = conj.next_doc()) {
+    matched.push_back(doc);
+  }
+  EXPECT_EQ(matched, (std::vector<uint32_t>{3u, 8u}));
+
+  auto conj_adv = make_conjunction();
+  EXPECT_EQ(conj_adv.advance(2), 3u);
+  EXPECT_EQ(conj_adv.next_doc(), 8u);
+  EXPECT_EQ(conj_adv.next_doc(), kNoMore);
 }

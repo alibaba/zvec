@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 #include <ailego/io/file_lock.h>
+#include <ailego/pattern/defer.h>
 #include <arrow/api.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
@@ -57,10 +58,55 @@
 #include "db/index/segment/segment.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
+#include "db/sqlengine/analyzer/query_analyzer.h"
 #include "db/sqlengine/sqlengine.h"
 #include "zvec/core/interface/index.h"
 
 namespace zvec {
+
+namespace {
+
+void CleanupUncommittedFtsTasks(const std::string &collection_path,
+                                std::vector<SegmentTask::Ptr> &tasks) {
+  auto cleanup_one = [&](const Segment::Ptr &segment,
+                         FtsIndexer::Ptr &output_indexer) {
+    if (!output_indexer) {
+      return;
+    }
+    const std::string dir = output_indexer->working_dir();
+    bool is_existing = false;
+    if (segment && segment->meta()) {
+      const std::string seg_path =
+          FileHelper::MakeSegmentPath(collection_path, segment->meta()->id());
+      for (const auto &block : segment->meta()->persisted_blocks()) {
+        if (block.type() == BlockType::FTS_INDEX &&
+            FileHelper::MakeFtsIndexPath(seg_path, block.id()) == dir) {
+          is_existing = true;
+          break;
+        }
+      }
+    }
+    // Close RocksDB handles before removing the uncommitted directory.
+    output_indexer.reset();
+    if (!is_existing && FileHelper::DirectoryExists(dir) &&
+        !FileHelper::RemoveDirectory(dir)) {
+      LOG_ERROR("Failed to remove uncommitted FTS index dir [%s]", dir.c_str());
+    }
+  };
+
+  for (auto &task : tasks) {
+    auto &task_info = task->task_info();
+    if (std::holds_alternative<CreateFtsIndexTask>(task_info)) {
+      auto &fts_task = std::get<CreateFtsIndexTask>(task_info);
+      cleanup_one(fts_task.input_segment_, fts_task.output_fts_indexer_);
+    } else if (std::holds_alternative<DropFtsIndexTask>(task_info)) {
+      auto &fts_task = std::get<DropFtsIndexTask>(task_info);
+      cleanup_one(fts_task.input_segment_, fts_task.output_fts_indexer_);
+    }
+  }
+}
+
+}  // namespace
 
 
 enum class WriteMode : uint8_t {
@@ -720,6 +766,13 @@ Status CollectionImpl::create_index(const std::string &column_name,
         "] is not supported");
   }
 
+  bool fts_committed = false;
+  auto fts_rollback = ailego::ScopeGuard::Make([&]() {
+    if (!fts_committed) {
+      CleanupUncommittedFtsTasks(path_, tasks);
+    }
+  });
+
   if (!tasks.empty()) {
     s = execute_tasks(tasks);
     CHECK_RETURN_STATUS(s);
@@ -750,6 +803,7 @@ Status CollectionImpl::create_index(const std::string &column_name,
       new_schema, old_writing_segment, old_version, &new_version,
       writing_min_doc_id);
   CHECK_RETURN_STATUS(s);
+  fts_committed = true;
 
   // 4. remove old segments or block
   for (auto &task : tasks) {
@@ -892,6 +946,13 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
         "] on column[", column_name, "] is not supported");
   }
 
+  bool fts_committed = false;
+  auto fts_rollback = ailego::ScopeGuard::Make([&]() {
+    if (!fts_committed) {
+      CleanupUncommittedFtsTasks(path_, tasks);
+    }
+  });
+
   if (!tasks.empty()) {
     s = execute_tasks(tasks);
     CHECK_RETURN_STATUS(s);
@@ -922,6 +983,7 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
       new_schema, old_writing_segment, old_version, &new_version,
       writing_min_doc_id);
   CHECK_RETURN_STATUS(s);
+  fts_committed = true;
 
   // 4. remove old segments or block
   for (auto &task : tasks) {
@@ -2281,8 +2343,14 @@ Result<GroupResults> CollectionImpl::group_by_query(
   CHECK_RETURN_STATUS_EXPECTED(s);
 
   auto segments = get_all_segments();
-  // Keep FTS capability checks consistent with ordinary and multi queries.
+  // Keep FTS capability checks and group-by schema validation consistent on
+  // empty collections.
   if (segments.empty() && !query.target_.get_fts_clause()) {
+    auto group_field = sqlengine::QueryAnalyzer::validate_group_by_field(
+        *schema_, query.group_by_field_name_);
+    if (!group_field) {
+      return tl::make_unexpected(group_field.error());
+    }
     return GroupResults();
   }
 

@@ -25,6 +25,7 @@
 #include <new>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -389,7 +390,7 @@ class SegmentImpl : public Segment,
   Status open_fts_indexers(bool create);
   Status close_fts_indexers();
   Status flush_fts_indexers();
-  Status dump_fts_indexers();
+  static Status dump_fts_indexers(const FtsIndexer::Ptr &fts_indexer);
 
   Status insert_array_to_invert_indexer(
       const FieldSchema::Ptr &schema,
@@ -514,11 +515,21 @@ class SegmentImpl : public Segment,
   WalFilePtr retired_wal_{nullptr};
 
   bool sealed_{false};
+  bool sealing_{false};
 
-  // Single lock for all mutable segment state: doc_ids_, the forward stores,
-  // the indexer maps, the column set and the block metadata. Write paths take
-  // it exclusive, read accessors shared. Public entries lock; the *_unsafe
-  // helpers and the memory-component rebuild assume the caller holds it.
+  // Segment-level lock for mutable segment state: the forward stores, the
+  // indexer maps, the column set, the block metadata, and sealing_/sealed_.
+  // Write paths take it exclusive, read accessors shared. Public entries lock;
+  // the *_unsafe helpers and the memory-component rebuild assume the caller
+  // holds it.
+  //
+  // Lock order: seg_mtx_ -> doc_ids_mtx_. Mutations to doc_ids_ hold both
+  // exclusive seg_mtx_ and exclusive doc_ids_mtx_, while get_global_doc_id()
+  // takes only shared doc_ids_mtx_ (never seg_mtx_). dump() releases seg_mtx_
+  // while sealing FTS indexers (with sealing_ == true blocking mutators) so
+  // in-flight FTS filter callbacks can safely acquire shared seg_mtx_.
+  // Note: doc_count() reads doc_ids_ without locking and relies on caller
+  // synchronization (Collection::write_mtx_ or sealed-segment immutability).
   mutable std::shared_mutex seg_mtx_;
 
   static constexpr size_t INVALID_CHUNK_LAYOUT_ID =
@@ -559,7 +570,8 @@ class SegmentImpl::CombinedRecordBatchReader : public arrow::RecordBatchReader {
  public:
   CombinedRecordBatchReader(
       std::vector<std::shared_ptr<arrow::RecordBatchReader>> readers,
-      const std::vector<std::string> &columns);
+      const std::vector<std::string> &columns,
+      const std::shared_ptr<arrow::Schema> &target_schema);
 
   ~CombinedRecordBatchReader() override;
 
@@ -1088,6 +1100,9 @@ Status SegmentImpl::internal_delete(const Doc &doc) {
 
 Status SegmentImpl::insert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
 
   uint64_t existing_id;
   auto s = id_map_->get(doc.pk_ref(), &existing_id);
@@ -1108,6 +1123,9 @@ Status SegmentImpl::insert(Doc &doc) {
 
 Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
   std::lock_guard lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   if (previous_id == INVALID_DOC_ID) {
     auto s = id_map_->get(doc.pk_ref(), &previous_id);
     CHECK_RETURN_STATUS(s);
@@ -1128,6 +1146,9 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
 
 Status SegmentImpl::upsert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
 
   uint64_t previous_id;
   auto s = id_map_->get(doc.pk_ref(), &previous_id);
@@ -1152,6 +1173,9 @@ Status SegmentImpl::upsert(Doc &doc) {
 
 Status SegmentImpl::Delete(const std::string &pk) {
   std::lock_guard lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
 
   uint64_t g_doc_id;
   auto s = id_map_->get(pk, &g_doc_id);
@@ -1179,6 +1203,9 @@ Status SegmentImpl::Delete(const std::string &pk) {
 // Note: Here we have no way to determine if g_doc_id is valid
 Status SegmentImpl::Delete(uint64_t g_doc_id) {
   std::lock_guard lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   if (delete_store_->is_deleted(g_doc_id)) {
     return Status::NotFound("g_doc_id:", g_doc_id, " already deleted");
   }
@@ -2171,6 +2198,9 @@ Status SegmentImpl::reload_vector_index(
     const std::unordered_map<std::string, VectorColumnIndexer::Ptr>
         &quant_vector_indexers) {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
   invalidate_fetch_projection();
   segment_meta_ = new_segment_meta;
@@ -2464,6 +2494,9 @@ Status SegmentImpl::reload_scalar_index(
     const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
     const InvertedIndexer::Ptr &scalar_indexer) {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
   invalidate_fetch_projection();
   segment_meta_ = segment_meta;
@@ -2498,26 +2531,68 @@ Status SegmentImpl::reload_scalar_index(
 }
 
 Status SegmentImpl::dump() {
-  // Exclusive: flush() below resets memory_store_ and rewrites persist_stores_,
-  // the block metadata and the indexer maps. Lock order matches Insert (the
-  // caller already holds the collection's exclusive write_mtx_).
-  std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  FtsIndexer::Ptr fts_to_seal;
+  {
+    // Exclusive: flush() below resets memory_store_ and rewrites
+    // persist_stores_, the block metadata and the indexer maps. Lock order
+    // matches Insert (the caller already holds the collection's exclusive
+    // write_mtx_).
+    std::lock_guard<std::shared_mutex> lock(seg_mtx_);
 
-  if (sealed_) {
-    return Status::NotSupported("Segment has been dumped.");
+    if (sealed_ || sealing_) {
+      return Status::NotSupported("Segment has been dumped.");
+    }
+    sealing_ = true;
+
+    auto s = flush_unsafe();
+    if (!s.ok()) {
+      sealing_ = false;
+      return s;
+    }
+
+    if (invert_indexers_) {
+      s = invert_indexers_->seal();
+      if (!s.ok()) {
+        sealing_ = false;
+        return s;
+      }
+    }
+
+    if (has_fts_ && fts_indexer_) {
+      fts_to_seal = fts_indexer_;
+    } else {
+      sealed_ = true;
+      sealing_ = false;
+      return Status::OK();
+    }
   }
-  auto s = flush_unsafe();
-  CHECK_RETURN_STATUS(s);
 
-  if (invert_indexers_) {
-    s = invert_indexers_->seal();
+  // Seal FTS indexers outside seg_mtx_: FtsColumnIndexer::reset_side_cfs()
+  // waits for active Roaring TermDocIterators (cf_counter_ == 0), whose
+  // filter callbacks (e.g. DocFilter::is_matched_by_forward_filter() when
+  // invert_to_forward_scan_ratio == 0) may acquire shared seg_mtx_ via
+  // Segment::fetch(). sealing_ remains true so mutators cannot write to this
+  // segment while sealing is in progress.
+  bool finished = false;
+  auto reset_sealing = ailego::ScopeGuard::Make([&]() {
+    if (!finished) {
+      std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+      sealing_ = false;
+    }
+  });
+
+  auto s = dump_fts_indexers(fts_to_seal);
+
+  {
+    std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+    sealing_ = false;
+    finished = true;
     CHECK_RETURN_STATUS(s);
+    if (closed_) {
+      return Status::NotSupported("Segment is closed.");
+    }
+    sealed_ = true;
   }
-
-  s = dump_fts_indexers();
-  CHECK_RETURN_STATUS(s);
-
-  sealed_ = true;
 
   return Status::OK();
 }
@@ -2533,6 +2608,9 @@ void SegmentImpl::remove_writing_forward_block() {
 
 Status SegmentImpl::flush() {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   return flush_unsafe();
 }
 
@@ -3566,25 +3644,42 @@ arrow::Result<ExecBatchPtr> SegmentImpl::fetch_exec_unsafe(
 
 RecordBatchReaderPtr SegmentImpl::scan(
     const std::vector<std::string> &columns) const {
-  if (!validate(columns)) {
+  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+  if (closed_ || !validate(columns)) {
     return nullptr;
   }
 
-  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-
   const std::vector<BlockMeta> &scalar_blocks =
       get_persist_block_metas(BlockType::SCALAR);
+  if (scalar_blocks.size() != persist_stores_.size()) {
+    LOG_ERROR(
+        "Scalar block metadata count (%zu) does not match persist stores (%zu)",
+        scalar_blocks.size(), persist_stores_.size());
+    return nullptr;
+  }
 
   std::map<std::pair<int64_t, int64_t>,
            std::vector<std::shared_ptr<arrow::ipc::RecordBatchReader>>>
       block_groups;
+  std::map<std::pair<int64_t, int64_t>, std::unordered_set<std::string>>
+      covered_columns;
+  std::set<std::pair<int64_t, int64_t>> expected_ranges;
   bool emit_segment_row_id =
       std::find(columns.begin(), columns.end(), LOCAL_ROW_ID) != columns.end();
+  std::vector<std::string> requested_non_virtual_cols;
+  for (const auto &col : columns) {
+    if (col != LOCAL_ROW_ID) {
+      requested_non_virtual_cols.push_back(col);
+    }
+  }
 
-  for (size_t i = 0; i < scalar_blocks.size() && i < persist_stores_.size();
-       ++i) {
+  for (size_t i = 0; i < scalar_blocks.size(); ++i) {
     const auto &block = scalar_blocks[i];
     const auto &store = persist_stores_[i];
+    auto key = std::make_pair(block.min_doc_id(), block.max_doc_id());
+    if (block.doc_count() > 0) {
+      expected_ranges.insert(key);
+    }
 
     std::vector<std::string> interested_cols;
     for (const auto &col : columns) {
@@ -3609,11 +3704,18 @@ RecordBatchReaderPtr SegmentImpl::scan(
       return nullptr;
     }
 
-    auto key = std::make_pair(block.min_doc_id(), block.max_doc_id());
+    auto &covered = covered_columns[key];
+    for (const auto &col : interested_cols) {
+      covered.insert(col);
+    }
     block_groups[key].push_back(std::move(reader));
   }
 
   if (memory_store_ && memory_store_->num_rows() > 0) {
+    if (!segment_meta_->has_writing_forward_block()) {
+      LOG_ERROR("Memory forward store has rows without writing block metadata");
+      return nullptr;
+    }
     std::vector<std::string> memory_scan_columns;
     for (const auto &col : columns) {
       if (col != LOCAL_ROW_ID) {
@@ -3630,7 +3732,39 @@ RecordBatchReaderPtr SegmentImpl::scan(
     }
     auto &mem_block = segment_meta_->writing_forward_block().value();
     auto key = std::make_pair(mem_block.min_doc_id(), mem_block.max_doc_id());
+    expected_ranges.insert(key);
+    auto &covered = covered_columns[key];
+    for (const auto &col : memory_scan_columns) {
+      covered.insert(col);
+    }
     block_groups[key].push_back(std::move(reader));
+  }
+
+  // Non-empty segments must produce readers covering every doc range and every
+  // requested non-virtual column so missing metadata cannot yield truncated or
+  // empty scans.
+  if (!doc_ids_.empty() && block_groups.empty()) {
+    LOG_ERROR("Non-empty segment (%zu docs) produced no scan readers",
+              doc_ids_.size());
+    return nullptr;
+  }
+  for (const auto &range : expected_ranges) {
+    auto group_it = block_groups.find(range);
+    if (group_it == block_groups.end() || group_it->second.empty()) {
+      LOG_ERROR("Missing scan readers for doc range [%lld, %lld]",
+                static_cast<long long>(range.first),
+                static_cast<long long>(range.second));
+      return nullptr;
+    }
+    const auto &covered = covered_columns[range];
+    for (const auto &col : requested_non_virtual_cols) {
+      if (covered.find(col) == covered.end()) {
+        LOG_ERROR("Requested column '%s' missing in doc range [%lld, %lld]",
+                  col.c_str(), static_cast<long long>(range.first),
+                  static_cast<long long>(range.second));
+        return nullptr;
+      }
+    }
   }
 
   std::vector<std::shared_ptr<arrow::Field>> fields;
@@ -3668,7 +3802,7 @@ RecordBatchReaderPtr SegmentImpl::scan(
   }
 
   return std::make_shared<CombinedRecordBatchReader>(std::move(merged_readers),
-                                                     columns);
+                                                     columns, target_schema);
 }
 
 
@@ -3678,12 +3812,13 @@ RecordBatchReaderPtr SegmentImpl::scan(
 
 SegmentImpl::CombinedRecordBatchReader::CombinedRecordBatchReader(
     std::vector<std::shared_ptr<arrow::RecordBatchReader>> readers,
-    const std::vector<std::string> &columns)
+    const std::vector<std::string> &columns,
+    const std::shared_ptr<arrow::Schema> &target_schema)
     : readers_(std::move(readers)),
       current_reader_index_(0),
       next_segment_row_id_to_emit_(0) {
-  if (!readers_.empty()) {
-    auto schema = readers_[0]->schema();
+  auto schema = !readers_.empty() ? readers_[0]->schema() : target_schema;
+  if (schema) {
     std::vector<std::shared_ptr<arrow::Field>> selected_fields;
     for (size_t i = 0; i < columns.size(); ++i) {
       auto &col_name = columns[i];
@@ -4033,6 +4168,9 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
   }
 
   std::unique_lock<std::shared_mutex> lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   // Release the mapped columns before files are removed. On every return,
   // including failures, recompute block offsets from the meta and republish,
   // so a failed DDL cannot leave the segment without a state. The guard is
@@ -4209,6 +4347,9 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   }
 
   std::unique_lock<std::shared_mutex> lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   // Release the mapped columns before files are removed. On every return,
   // including failures, recompute block offsets from the meta and republish,
   // so a failed DDL cannot leave the segment without a state. The guard is
@@ -4310,6 +4451,9 @@ Status SegmentImpl::drop_column(const std::string &column_name) {
   }
 
   std::unique_lock<std::shared_mutex> lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   // Release the mapped columns before files are removed. On every return,
   // including failures, recompute block offsets from the meta and republish,
   // so a failed DDL cannot leave the segment without a state. The guard is
@@ -4816,6 +4960,12 @@ Status SegmentImpl::load_persist_scalar_blocks() {
         continue;
       }
       auto rb_reader = forward_store->scan({GLOBAL_DOC_ID});
+      if (!rb_reader) {
+        LOG_ERROR("Failed to create scan reader for persist block %u",
+                  block.id_);
+        return Status::InternalError(
+            "Failed to create scan reader for persist block ", block.id_);
+      }
       while (true) {
         std::shared_ptr<arrow::RecordBatch> batch;
         auto status = rb_reader->ReadNext(&batch);
@@ -5563,11 +5713,11 @@ Status SegmentImpl::insert_fts_indexer(Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::dump_fts_indexers() {
-  if (!has_fts_ || !fts_indexer_) {
+Status SegmentImpl::dump_fts_indexers(const FtsIndexer::Ptr &fts_indexer) {
+  if (!fts_indexer) {
     return Status::OK();
   }
-  return fts_indexer_->seal_all();
+  return fts_indexer->seal_all();
 }
 
 fts::FtsColumnIndexerPtr SegmentImpl::get_fts_indexer(
@@ -5636,6 +5786,21 @@ Status SegmentImpl::create_fts_index(const std::string &column,
   new_schema->get_field(column)->set_index_params(index_params);
 
   FtsIndexer::Ptr new_fts_indexer;
+  bool committed = false;
+  auto cleanup_guard = ailego::ScopeGuard::Make([&]() {
+    if (committed) {
+      return;
+    }
+    // Close RocksDB before removing the directory so file handles are released
+    // cleanly (required on Windows and avoids flush errors on POSIX).
+    new_fts_indexer.reset();
+    if (FileHelper::DirectoryExists(new_fts_path) &&
+        !FileHelper::RemoveDirectory(new_fts_path)) {
+      LOG_ERROR("create_fts_index: failed to remove temporary FTS dir [%s]",
+                new_fts_path.c_str());
+    }
+  });
+
   if (fts_indexer_) {
     // Snapshot existing fts DB, then open the copy with current schema.
     auto s = fts_indexer_->create_snapshot(new_fts_path);
@@ -5649,7 +5814,6 @@ Status SegmentImpl::create_fts_index(const std::string &column,
         FtsIndexer::CreateAndOpen(new_fts_path, new_schema->fts_fields(), true);
   }
   if (!new_fts_indexer) {
-    FileHelper::RemoveDirectory(new_fts_path);
     return Status::InternalError("create_fts_index: failed to open snapshot");
   }
 
@@ -5657,35 +5821,33 @@ Status SegmentImpl::create_fts_index(const std::string &column,
   // first so we can recreate with the new params.
   if (new_fts_indexer->has_field(column)) {
     auto s = new_fts_indexer->remove_field_indexer(column);
-    if (!s.ok()) {
-      FileHelper::RemoveDirectory(new_fts_path);
-      return s;
-    }
+    CHECK_RETURN_STATUS(s);
   }
 
   {
     auto new_field_schema = std::make_shared<FieldSchema>(
         column, field->data_type(), field->nullable(), index_params);
     auto s = new_fts_indexer->create_field_indexer(*new_field_schema);
-    if (!s.ok()) {
-      FileHelper::RemoveDirectory(new_fts_path);
-      return s;
-    }
+    CHECK_RETURN_STATUS(s);
+  }
+
+  uint64_t expected_doc_count = 0;
+  {
+    std::shared_lock<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+    expected_doc_count = doc_ids_.size();
   }
 
   // Scan forward store and replay all existing documents.
   auto reader = scan({column});
   if (!reader) {
-    FileHelper::RemoveDirectory(new_fts_path);
     return Status::InternalError(
         "create_fts_index: failed to create scan reader for column: ", column);
   }
   {
-    uint32_t seg_doc_id = 0;
+    uint64_t replayed_rows = 0;
     while (true) {
       auto batch = reader->Next();
       if (!batch.ok()) {
-        FileHelper::RemoveDirectory(new_fts_path);
         return Status::InternalError("create_fts_index: scan failed: ",
                                      batch.status().message());
       }
@@ -5695,37 +5857,38 @@ Status SegmentImpl::create_fts_index(const std::string &column,
       }
       auto col_idx = batch_value->schema()->GetFieldIndex(column);
       if (col_idx < 0) {
-        seg_doc_id += batch_value->num_rows();
-        continue;
+        return Status::InternalError(
+            "create_fts_index: scanned batch missing column: ", column);
       }
-      auto string_array = std::static_pointer_cast<arrow::StringArray>(
+      auto string_array = std::dynamic_pointer_cast<arrow::StringArray>(
           batch_value->column(col_idx));
+      if (!string_array) {
+        return Status::InternalError(
+            "create_fts_index: scanned column is not string type: ", column);
+      }
       for (int64_t i = 0; i < string_array->length(); ++i) {
         if (!string_array->IsNull(i)) {
-          auto s = new_fts_indexer->insert(column, seg_doc_id,
+          auto s = new_fts_indexer->insert(column,
+                                           static_cast<uint32_t>(replayed_rows),
                                            string_array->GetString(i));
-          if (!s.ok()) {
-            FileHelper::RemoveDirectory(new_fts_path);
-            return s;
-          }
+          CHECK_RETURN_STATUS(s);
         }
-        seg_doc_id++;
+        replayed_rows++;
       }
+    }
+    if (replayed_rows != expected_doc_count) {
+      return Status::InternalError(
+          "create_fts_index: replayed row count mismatch for column ", column,
+          ": scanned ", replayed_rows, ", expected ", expected_doc_count);
     }
   }
 
   // Seal the new field (flush + convert to BitPacked + drop side CFs).
   auto s = new_fts_indexer->seal(column);
-  if (!s.ok()) {
-    FileHelper::RemoveDirectory(new_fts_path);
-    return s;
-  }
+  CHECK_RETURN_STATUS(s);
 
   s = new_fts_indexer->flush();
-  if (!s.ok()) {
-    FileHelper::RemoveDirectory(new_fts_path);
-    return s;
-  }
+  CHECK_RETURN_STATUS(s);
 
   // Register the new block in segment meta.
   BlockMeta block;
@@ -5735,6 +5898,7 @@ Status SegmentImpl::create_fts_index(const std::string &column,
 
   *out_segment_meta = new_segment_meta;
   *out_fts_indexer = new_fts_indexer;
+  committed = true;
 
   return Status::OK();
 }
@@ -5766,15 +5930,27 @@ Status SegmentImpl::drop_fts_index(const std::string &column,
   if (has_other_fts) {
     auto block_id = allocate_block_id();
     auto new_fts_path = FileHelper::MakeFtsIndexPath(seg_path_, block_id);
+    FtsIndexer::Ptr new_fts_indexer;
+    bool committed = false;
+    auto cleanup_guard = ailego::ScopeGuard::Make([&]() {
+      if (committed) {
+        return;
+      }
+      new_fts_indexer.reset();
+      if (FileHelper::DirectoryExists(new_fts_path) &&
+          !FileHelper::RemoveDirectory(new_fts_path)) {
+        LOG_ERROR("drop_fts_index: failed to remove temporary FTS dir [%s]",
+                  new_fts_path.c_str());
+      }
+    });
 
     // Snapshot and reopen without this field.
     auto s = fts_indexer_->create_snapshot(new_fts_path);
     CHECK_RETURN_STATUS(s);
 
-    auto new_fts_indexer = FtsIndexer::CreateAndOpen(
+    new_fts_indexer = FtsIndexer::CreateAndOpen(
         new_fts_path, collection_schema_->fts_fields(), false);
     if (!new_fts_indexer) {
-      FileHelper::RemoveDirectory(new_fts_path);
       return Status::InternalError("drop_fts_index: failed to open snapshot");
     }
 
@@ -5790,6 +5966,7 @@ Status SegmentImpl::drop_fts_index(const std::string &column,
     new_segment_meta->add_persisted_block(block);
 
     *out_fts_indexer = new_fts_indexer;
+    committed = true;
   } else {
     // Last FTS field removed — no new indexer.
     *out_fts_indexer = nullptr;
@@ -5803,6 +5980,9 @@ Status SegmentImpl::reload_fts_index(const CollectionSchema &schema,
                                      const SegmentMeta::Ptr &segment_meta,
                                      const FtsIndexer::Ptr &new_fts_indexer) {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
   invalidate_fetch_projection();
   segment_meta_ = segment_meta;

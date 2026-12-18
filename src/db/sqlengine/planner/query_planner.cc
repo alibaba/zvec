@@ -531,11 +531,15 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     if (merge_topk) {
       auto doc_filter = build_doc_filter(segment, segment_query_info,
                                          forward_filter, single_stage_search);
+      if (!doc_filter) {
+        LOG_ERROR("Build doc filter failed: %s", doc_filter.error().c_str());
+        return tl::make_unexpected(doc_filter.error());
+      }
       auto recall = segment_query_info->vector_cond_info()
                         ? VectorRecallNode::Recall
                         : FtsRecallNode::Recall;
       recall_tasks[idx] = [segment, info = std::move(segment_query_info),
-                           filter = std::move(doc_filter),
+                           filter = std::move(doc_filter.value()),
                            recall] { return recall(segment, info, filter); };
       continue;
     }
@@ -661,14 +665,26 @@ Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
   auto reader = seg->scan(need_extra_columns
                               ? query_info->get_all_fetched_scalar_field_names()
                               : query_info->get_selected_scalar_field_names());
+  if (!reader) {
+    return tl::make_unexpected(
+        Status::InternalError("Segment scan failed for segment ", seg->id()));
+  }
   // Re-check deletion state after scan() takes its segment-locked snapshot:
   // if the first deletion arrived concurrently before scan(), rescan with
   // LOCAL_ROW_ID so check_not_filtered drops the superseded row.
   auto seg_filter = seg->get_filter();
   if (seg_filter && !need_extra_columns) {
     reader = seg->scan(query_info->get_all_fetched_scalar_field_names());
+    if (!reader) {
+      return tl::make_unexpected(
+          Status::InternalError("Segment scan failed for segment ", seg->id()));
+    }
   }
   auto schema = reader->schema();
+  if (!schema) {
+    return tl::make_unexpected(Status::InternalError(
+        "Segment scan returned null schema for segment ", seg->id()));
+  }
   ac::Declaration node{
       "record_batch_reader_source",
       ac::RecordBatchReaderSourceNodeOptions{std::move(reader)}};
@@ -704,7 +720,7 @@ Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
   return std::make_shared<PlanInfo>(std::move(node), std::move(schema));
 }
 
-DocFilter::Ptr QueryPlanner::build_doc_filter(
+Result<DocFilter::Ptr> QueryPlanner::build_doc_filter(
     const Segment::Ptr &seg, const QueryInfo::Ptr &query_info,
     std::unique_ptr<arrow::compute::Expression> &forward_filter,
     bool single_stage_search) {
@@ -713,8 +729,12 @@ DocFilter::Ptr QueryPlanner::build_doc_filter(
   // forward bitmap, then filter during search. otherwise, filter forward
   // during search.
   if (forward_filter && !single_stage_search) {
-    ac::RecordBatchReaderSourceNodeOptions source_options{
-        seg->scan(query_info->get_forward_filter_field_names())};
+    auto reader = seg->scan(query_info->get_forward_filter_field_names());
+    if (!reader || !reader->schema()) {
+      return tl::make_unexpected(Status::InternalError(
+          "Segment scan failed for forward filter on segment ", seg->id()));
+    }
+    ac::RecordBatchReaderSourceNodeOptions source_options{std::move(reader)};
     forward_filter_plan.reset(new ac::Declaration{ac::Declaration::Sequence({
         {"record_batch_reader_source", std::move(source_options)},
         {
@@ -736,11 +756,15 @@ Result<PlanInfo::Ptr> QueryPlanner::vector_scan(
     bool single_stage_search) {
   auto doc_filter =
       build_doc_filter(seg, query_info, forward_filter, single_stage_search);
+  if (!doc_filter) {
+    return tl::make_unexpected(doc_filter.error());
+  }
 
   int topn = query_info->query_topn();
   int batch_size = get_batch_size(*query_info, false);
   auto recall_node = std::make_shared<VectorRecallNode>(
-      std::move(seg), std::move(query_info), std::move(doc_filter), batch_size);
+      std::move(seg), std::move(query_info), std::move(doc_filter.value()),
+      batch_size);
   if (!recall_node->schema()) {
     return tl::make_unexpected(RecallSchemaError(recall_node->schema_status()));
   }
@@ -801,11 +825,15 @@ Result<PlanInfo::Ptr> QueryPlanner::fts_scan(
     bool single_stage_search) {
   auto doc_filter =
       build_doc_filter(seg, query_info, forward_filter, single_stage_search);
+  if (!doc_filter) {
+    return tl::make_unexpected(doc_filter.error());
+  }
 
   auto topn = query_info->query_topn();
   int batch_size = get_batch_size(*query_info, false);
   auto recall_node = std::make_shared<FtsRecallNode>(
-      std::move(seg), std::move(query_info), std::move(doc_filter), batch_size);
+      std::move(seg), std::move(query_info), std::move(doc_filter.value()),
+      batch_size);
   if (!recall_node->schema()) {
     return tl::make_unexpected(RecallSchemaError(recall_node->schema_status()));
   }
