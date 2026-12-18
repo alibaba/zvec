@@ -582,24 +582,32 @@ class MultiSegmentPerfBench : public ::testing::Test {
            "(id >= 0 or score > 10.0) and name != 'excluded_user'";
   }
 
-  std::function<Result<DocPtrList>()> vector_query(const std::string &filter,
-                                                   int topk = 10) const {
+  std::function<Result<DocPtrList>()> vector_query(
+      const std::string &filter, int topk = 10, bool include_vector = false,
+      bool single_seg = false) const {
     const std::string qvec = make_query_vector();
-    return [qvec, filter, topk]() -> Result<DocPtrList> {
+    return [qvec, filter, topk, include_vector,
+            single_seg]() -> Result<DocPtrList> {
       SearchQuery query;
       query.topk_ = topk;
       query.target_.field_name_ = "vec";
       query.target_.set_vector(qvec);
       query.filter_ = filter;
+      query.include_vector_ = include_vector;
       query.output_fields_ = {"id", "age", "category"};
+      if (single_seg) {
+        std::vector<Segment::Ptr> one{segments_.front()};
+        return engine_->execute(schema_, query, one);
+      }
       return engine_->execute(schema_, query, segments_);
     };
   }
 
   std::function<Result<DocPtrList>()> fts_query(const std::string &query_string,
                                                 const std::string &filter,
-                                                int topk = 10) const {
-    return [query_string, filter, topk]() -> Result<DocPtrList> {
+                                                int topk = 10,
+                                                bool single_seg = false) const {
+    return [query_string, filter, topk, single_seg]() -> Result<DocPtrList> {
       SearchQuery query;
       query.topk_ = topk;
       query.target_.field_name_ = "content";
@@ -608,37 +616,50 @@ class MultiSegmentPerfBench : public ::testing::Test {
       query.target_.clause_ = fts;
       query.filter_ = filter;
       query.output_fields_ = {"id", "age", "category"};
+      if (single_seg) {
+        std::vector<Segment::Ptr> one{segments_.front()};
+        return engine_->execute(schema_, query, one);
+      }
       return engine_->execute(schema_, query, segments_);
     };
   }
 
-  std::function<Result<DocPtrList>()> scalar_query(const std::string &filter,
-                                                   int topk = 100) const {
-    return [filter, topk]() -> Result<DocPtrList> {
+  std::function<Result<DocPtrList>()> scalar_query(
+      const std::string &filter, int topk = 100,
+      bool single_seg = false) const {
+    return [filter, topk, single_seg]() -> Result<DocPtrList> {
       SearchQuery query;
       query.topk_ = topk;
       query.filter_ = filter;
       query.output_fields_ = {"id", "age", "category", "name"};
+      if (single_seg) {
+        std::vector<Segment::Ptr> one{segments_.front()};
+        return engine_->execute(schema_, query, one);
+      }
       return engine_->execute(schema_, query, segments_);
     };
   }
 
   std::function<Result<GroupResults>()> group_by_query(
       const std::string &filter, uint32_t group_count = 5,
-      uint32_t topk_per_group = 3) const {
+      uint32_t topk_per_group = 3, bool single_seg = false) const {
     const std::string qvec = make_query_vector();
-    return
-        [qvec, filter, group_count, topk_per_group]() -> Result<GroupResults> {
-          GroupByVectorQuery gq;
-          gq.target_.field_name_ = "vec";
-          gq.target_.set_vector(qvec);
-          gq.filter_ = filter;
-          gq.group_by_field_name_ = "category";
-          gq.group_count_ = group_count;
-          gq.topk_per_group_ = topk_per_group;
-          gq.output_fields_ = {"id", "age", "category"};
-          return engine_->execute_group_by(schema_, gq, segments_);
-        };
+    return [qvec, filter, group_count, topk_per_group,
+            single_seg]() -> Result<GroupResults> {
+      GroupByVectorQuery gq;
+      gq.target_.field_name_ = "vec";
+      gq.target_.set_vector(qvec);
+      gq.filter_ = filter;
+      gq.group_by_field_name_ = "category";
+      gq.group_count_ = group_count;
+      gq.topk_per_group_ = topk_per_group;
+      gq.output_fields_ = {"id", "age", "category"};
+      if (single_seg) {
+        std::vector<Segment::Ptr> one{segments_.front()};
+        return engine_->execute_group_by(schema_, gq, one);
+      }
+      return engine_->execute_group_by(schema_, gq, segments_);
+    };
   }
 
  private:
@@ -856,6 +877,356 @@ TEST_F(MultiSegmentPerfBench, InvertScalarInfoLogOverhead) {
 TEST_F(MultiSegmentPerfBench, GroupByInfoLogOverhead) {
   ScopedInfoLogger info_log;
   RunBench("ms_groupby_info_log", group_by_query("invert_tag = 'tag_0'"));
+}
+
+TEST_F(MultiSegmentPerfBench, SingleSegmentSealedPaths) {
+  RunBench("ss_vec_no_filter", vector_query("", 10, false, true));
+  RunBench("ss_vec_include_vec_top100", vector_query("", 100, true, true));
+  RunBench("ss_vec_fwd_filter",
+           vector_query("age >= 25 and age <= 75", 10, false, true));
+  RunBench("ss_fts_no_filter",
+           fts_query("(alpha OR beta) AND rare_token", "", 10, true));
+  RunBench("ss_groupby_vec", group_by_query("", 5, 3, true));
+  RunBench("ss_fwd_scan_low_sel_top20", scalar_query("age < 5", 20, true));
+  RunBench("ss_fwd_scan_range_top1000",
+           scalar_query("age >= 25 and age <= 75", 1000, true));
+  RunBench("ss_invert_plus_fwd_top20",
+           scalar_query("invert_tag = 'tag_0' and age < 50", 20, true));
+}
+
+TEST_F(MultiSegmentPerfBench, MultiSegmentMaterializationAndScans) {
+  RunBench("ms_vec_include_vec_top100", vector_query("", 100, true, false));
+  RunBench("ms_fwd_scan_no_filter_top100", scalar_query("", 100, false));
+  RunBench("ms_fwd_scan_low_sel_top20", scalar_query("age < 5", 20, false));
+  RunBench("ms_fwd_scan_no_match", scalar_query("age < 0", 100, false));
+  RunBench("ms_fwd_scan_range_top2000",
+           scalar_query("age >= 25 and age <= 75", 2000, false));
+}
+
+// ============================================================================
+// Selectivity Sweep (HNSW + FTS + Scalar across 0%/2%/7%/30%/95%/hetero)
+// + Parquet BufferPool storage fallback benchmarks
+// ============================================================================
+
+class SelectivityAndStoragePerfBench : public ::testing::Test {
+ protected:
+  static constexpr uint32_t kDim = 128;
+  static constexpr int kNumSegments = 8;
+  static constexpr int64_t kDocsPerSeg = 2000;
+
+  static void SetUpTestSuite() {
+    setup_ok_ = false;
+    dir_created_ = false;
+    if (!PerfEnabled()) {
+      return;
+    }
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    root_path_ = "./selectivity_storage_perf_bench_" + std::to_string(ts);
+    FileHelper::RemoveDirectory(root_path_);
+    ASSERT_TRUE(FileHelper::CreateDirectory(root_path_));
+    dir_created_ = true;
+
+    build_schema();
+    shared_delete_store_ = std::make_shared<DeleteStore>("sel_bench_shared");
+
+    const auto start = std::chrono::steady_clock::now();
+    hnsw_segments_.reserve(kNumSegments);
+    auto hnsw_params = schema_->get_field("vec")->index_params();
+    for (int s = 0; s < kNumSegments; ++s) {
+      auto seg = create_sealed_segment(s, /*enable_mmap=*/true, kDocsPerSeg,
+                                       /*build_hnsw=*/true);
+      ASSERT_NE(seg, nullptr) << "failed to create sealed IPC segment " << s;
+      ASSERT_TRUE(seg->vector_index_ready("vec", hnsw_params))
+          << "HNSW index was not built on segment " << s;
+      hnsw_segments_.push_back(std::move(seg));
+    }
+    // Add ~2% live deletions into the shared DeleteStore (prime stride avoids
+    // colliding with the 2% `local % 100 < 2` bucket).
+    for (uint64_t g = 1; g < static_cast<uint64_t>(kNumSegments * kDocsPerSeg);
+         g += 53) {
+      shared_delete_store_->mark_deleted(g);
+    }
+
+    // Build a Parquet (enable_mmap=false) segment to cover BufferPool fallback.
+    parquet_segment_ = create_sealed_segment(100, /*enable_mmap=*/false, 4000,
+                                             /*build_hnsw=*/false);
+    ASSERT_NE(parquet_segment_, nullptr) << "failed to create parquet segment";
+
+    const auto end = std::chrono::steady_clock::now();
+    std::printf(
+        "[PERF] %-34s | ipc_segs=%d (%lld docs) + parquet (4000) | "
+        "total=%9.1fms\n",
+        "selectivity_bench_setup", kNumSegments,
+        static_cast<long long>(kNumSegments * kDocsPerSeg),
+        std::chrono::duration<double, std::milli>(end - start).count());
+    std::fflush(stdout);
+
+    engine_ = SQLEngine::create(std::make_shared<Profiler>());
+    setup_ok_ = (engine_ != nullptr);
+  }
+
+  static void TearDownTestSuite() {
+    hnsw_segments_.clear();
+    parquet_segment_.reset();
+    shared_delete_store_.reset();
+    engine_.reset();
+    schema_.reset();
+    if (dir_created_ && !root_path_.empty()) {
+      FileHelper::RemoveDirectory(root_path_);
+    }
+    dir_created_ = false;
+    setup_ok_ = false;
+    root_path_.clear();
+  }
+
+  void SetUp() override {
+    PERF_SKIP();
+    ASSERT_TRUE(setup_ok_) << "SelectivityAndStoragePerfBench setup failed";
+  }
+
+  static std::string make_query_vector() {
+    std::vector<float> v(kDim);
+    for (uint32_t d = 0; d < kDim; ++d) {
+      v[d] = static_cast<float>((d * 13) % 31) * 0.03f;
+    }
+    std::string raw(v.size() * sizeof(float), '\0');
+    std::memcpy(raw.data(), v.data(), raw.size());
+    return raw;
+  }
+
+  std::function<Result<DocPtrList>()> hnsw_query(
+      const std::string &filter, int topk = 10, bool include_vector = false,
+      bool single_seg = false) const {
+    const std::string qvec = make_query_vector();
+    return [qvec, filter, topk, include_vector,
+            single_seg]() -> Result<DocPtrList> {
+      SearchQuery query;
+      query.topk_ = topk;
+      query.target_.field_name_ = "vec";
+      query.target_.set_vector(qvec);
+      query.filter_ = filter;
+      query.include_vector_ = include_vector;
+      query.output_fields_ = {"id", "fwd_pct", "category"};
+      if (single_seg) {
+        std::vector<Segment::Ptr> one{hnsw_segments_.front()};
+        return engine_->execute(schema_, query, one);
+      }
+      return engine_->execute(schema_, query, hnsw_segments_);
+    };
+  }
+
+  std::function<Result<DocPtrList>()> fts_sel_query(
+      const std::string &filter, int topk = 10,
+      const std::string &fts_expr = "alpha AND common") const {
+    return [filter, topk, fts_expr]() -> Result<DocPtrList> {
+      SearchQuery query;
+      query.topk_ = topk;
+      query.target_.field_name_ = "content";
+      FtsClause fts;
+      fts.query_string_ = fts_expr;
+      query.target_.clause_ = fts;
+      query.filter_ = filter;
+      query.output_fields_ = {"id", "fwd_pct", "category"};
+      return engine_->execute(schema_, query, hnsw_segments_);
+    };
+  }
+
+  std::function<Result<DocPtrList>()> parquet_query(
+      const std::string &filter, int topk, bool with_vec = false) const {
+    const std::string qvec = make_query_vector();
+    return [qvec, filter, topk, with_vec]() -> Result<DocPtrList> {
+      SearchQuery query;
+      query.topk_ = topk;
+      if (with_vec) {
+        query.target_.field_name_ = "vec";
+        query.target_.set_vector(qvec);
+      }
+      query.filter_ = filter;
+      query.output_fields_ = {"id", "fwd_pct", "category"};
+      std::vector<Segment::Ptr> one{parquet_segment_};
+      return engine_->execute(schema_, query, one);
+    };
+  }
+
+ private:
+  static void build_schema() {
+    auto invert_params = std::make_shared<InvertIndexParams>(true);
+    auto fts_params = std::make_shared<FtsIndexParams>(
+        "whitespace", std::vector<std::string>{"lowercase"}, "");
+    auto hnsw_params =
+        std::make_shared<HnswIndexParams>(MetricType::L2, 16, 64);
+    schema_ = std::make_shared<CollectionSchema>(
+        "selectivity_storage_bench",
+        std::vector<FieldSchema::Ptr>{
+            std::make_shared<FieldSchema>("id", DataType::INT64, false),
+            std::make_shared<FieldSchema>("fwd_pct", DataType::INT32, false),
+            std::make_shared<FieldSchema>("inv_pct", DataType::INT32, false,
+                                          invert_params),
+            std::make_shared<FieldSchema>("hetero_pct", DataType::INT32, false,
+                                          invert_params),
+            std::make_shared<FieldSchema>("category", DataType::STRING, false),
+            std::make_shared<FieldSchema>("content", DataType::STRING, false,
+                                          fts_params),
+            std::make_shared<FieldSchema>("vec", DataType::VECTOR_FP32, kDim,
+                                          false, hnsw_params),
+        });
+  }
+
+  static Segment::Ptr create_sealed_segment(int seg_idx, bool enable_mmap,
+                                            int64_t num_docs, bool build_hnsw) {
+    const std::string seg_dir = root_path_ + "/seg_" + std::to_string(seg_idx);
+    FileHelper::CreateDirectory(seg_dir);
+    auto id_map = IDMap::CreateAndOpen("sel_seg_" + std::to_string(seg_idx),
+                                       seg_dir + "/id_map", true, false);
+    if (!id_map) return nullptr;
+
+    Version v1;
+    v1.set_schema(*schema_);
+    v1.set_enable_mmap(enable_mmap);
+    const std::string manifest_dir = seg_dir + "/manifest";
+    FileHelper::CreateDirectory(manifest_dir);
+    auto vm = VersionManager::Create(manifest_dir, v1);
+    if (!vm.has_value()) return nullptr;
+
+    const uint64_t base_doc_id =
+        static_cast<uint64_t>(seg_idx) * static_cast<uint64_t>(num_docs);
+    SegmentOptions options;
+    options.read_only_ = false;
+    options.enable_mmap_ = enable_mmap;
+    options.max_buffer_size_ = 8 * 1024 * 1024;
+
+    auto created = Segment::CreateAndOpen(
+        seg_dir, *schema_, static_cast<SegmentID>(seg_idx), base_doc_id, id_map,
+        shared_delete_store_, vm.value(), options);
+    if (!created.has_value()) return nullptr;
+    auto seg = created.value();
+
+    std::vector<float> vec(kDim);
+    for (int64_t local = 0; local < num_docs; ++local) {
+      const uint64_t gdoc = base_doc_id + static_cast<uint64_t>(local);
+      Doc doc;
+      doc.set_pk("pk_" + std::to_string(gdoc));
+      doc.set_doc_id(gdoc);
+      doc.set<int64_t>("id", static_cast<int64_t>(gdoc));
+      // Orthogonal [0..99] distributions so `inv_pct < P and fwd_pct < 50`
+      // genuinely eliminates ~50% of inverted candidates.
+      const int32_t inv_pct = static_cast<int32_t>(local % 100);
+      const int32_t fwd_pct =
+          static_cast<int32_t>(((local / 100) * 17 + (local % 100) * 37) % 100);
+      doc.set<int32_t>("fwd_pct", fwd_pct);
+      doc.set<int32_t>("inv_pct", inv_pct);
+      // Heterogeneous across segments for `hetero_pct >= 5`:
+      // seg % 3 == 0 -> 2% match (BF), seg % 3 == 1 -> 30% match (ANN),
+      // seg % 3 == 2 -> 95% match (single-stage forward rewrite).
+      int32_t h_pct = 0;
+      if (seg_idx % 3 == 0) {
+        h_pct = (local % 50 == 0) ? 50 : 0;
+      } else if (seg_idx % 3 == 1) {
+        h_pct = (local % 10 < 3) ? 50 : 0;
+      } else {
+        h_pct = inv_pct;
+      }
+      doc.set<int32_t>("hetero_pct", h_pct);
+      doc.set<std::string>("category", "cat_" + std::to_string(local % 20));
+      doc.set<std::string>("content", (local % 2 == 0) ? "alpha common token"
+                                                       : "beta common other");
+      for (uint32_t d = 0; d < kDim; ++d) {
+        // Deterministic splitmix64 PRNG per (seg_idx, local, d) so all 16,000
+        // vectors are distinct and non-periodic for realistic HNSW graphs.
+        uint64_t z = (static_cast<uint64_t>(seg_idx + 1) << 40) ^
+                     (static_cast<uint64_t>(local) << 12) ^
+                     static_cast<uint64_t>(d);
+        z += 0x9e3779b97f4a7c15ULL;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z = z ^ (z >> 31);
+        vec[d] = static_cast<float>(z & 0xFFFFU) * (1.0f / 65536.0f);
+      }
+      doc.set<std::vector<float>>("vec", vec);
+      if (!seg->insert(doc).ok()) return nullptr;
+    }
+
+    if (!seg->dump().ok()) return nullptr;
+    seg->remove_writing_forward_block();
+    SegmentMeta meta = *seg->meta();
+    if (build_hnsw) {
+      SegmentMeta::Ptr indexed_meta;
+      std::unordered_map<std::string, VectorColumnIndexer::Ptr> vec_indexers;
+      std::unordered_map<std::string, VectorColumnIndexer::Ptr> quant_indexers;
+      if (!seg->create_all_vector_indexes(0, &indexed_meta, &vec_indexers,
+                                          &quant_indexers)
+               .ok() ||
+          !indexed_meta) {
+        return nullptr;
+      }
+      meta = *indexed_meta;
+    }
+    seg.reset();
+
+    SegmentOptions ro = options;
+    ro.read_only_ = true;
+    auto reopened = Segment::Open(seg_dir, *schema_, meta, id_map,
+                                  shared_delete_store_, vm.value(), ro);
+    if (!reopened.has_value()) return nullptr;
+    return reopened.value();
+  }
+
+ protected:
+  static inline std::string root_path_;
+  static inline bool dir_created_{false};
+  static inline bool setup_ok_{false};
+  static inline CollectionSchema::Ptr schema_;
+  static inline DeleteStore::Ptr shared_delete_store_;
+  static inline std::vector<Segment::Ptr> hnsw_segments_;
+  static inline Segment::Ptr parquet_segment_;
+  static inline SQLEngine::Ptr engine_;
+};
+
+TEST_F(SelectivityAndStoragePerfBench, HnswSelectivitySweep) {
+  // Inverted filter sweep across 0% / 2% (BF) / 7% (BF) / 30% (ANN) / 95%
+  // (single-stage forward) / heterogeneous.
+  RunBench("hnsw_inv_0pct", hnsw_query("inv_pct < 0"));
+  RunBench("hnsw_inv_2pct_bf", hnsw_query("inv_pct < 2"));
+  RunBench("hnsw_inv_2pct_bf_plus_fwd",
+           hnsw_query("inv_pct < 2 and fwd_pct < 50"));
+  RunBench("hnsw_inv_7pct_bf", hnsw_query("inv_pct < 7"));
+  RunBench("hnsw_inv_30pct_ann", hnsw_query("inv_pct < 30"));
+  RunBench("hnsw_inv_30pct_plus_fwd",
+           hnsw_query("inv_pct < 30 and fwd_pct < 50"));
+  RunBench("hnsw_inv_95pct_single_stage", hnsw_query("inv_pct >= 5"));
+  RunBench("hnsw_hetero_3mode", hnsw_query("hetero_pct >= 5"));
+  // Pure forward filter sweep on HNSW (two-stage precomputed bitmap).
+  RunBench("hnsw_fwd_2pct", hnsw_query("fwd_pct < 2"));
+  RunBench("hnsw_fwd_30pct", hnsw_query("fwd_pct < 30"));
+  RunBench("hnsw_fwd_95pct", hnsw_query("fwd_pct >= 5"));
+  // High-dim vector payload materialization (single & multi segment).
+  RunBench("hnsw_ss_no_filter_inc_vec", hnsw_query("", 50, true, true));
+  RunBench("hnsw_ms_no_filter_inc_vec", hnsw_query("", 50, true, false));
+}
+
+TEST_F(SelectivityAndStoragePerfBench, FtsSelectivitySweep) {
+  // 2% <= 5% (FTS BF), 7% > 5% (FTS WAND + DocFilter), 30% (ANN/WAND),
+  // 95% >= 90% (single-stage forward).
+  RunBench("fts_inv_0pct", fts_sel_query("inv_pct < 0"));
+  RunBench("fts_inv_2pct_bf", fts_sel_query("inv_pct < 2"));
+  RunBench("fts_inv_2pct_bf_plus_fwd",
+           fts_sel_query("inv_pct < 2 and fwd_pct < 50"));
+  RunBench("fts_inv_7pct_wand",
+           fts_sel_query("inv_pct < 7", 10, "alpha OR common"));
+  RunBench("fts_inv_30pct_wand",
+           fts_sel_query("inv_pct < 30", 10, "alpha OR common"));
+  RunBench("fts_inv_95pct_single_stage", fts_sel_query("inv_pct >= 5"));
+  RunBench("fts_fwd_30pct", fts_sel_query("fwd_pct < 30"));
+}
+
+TEST_F(SelectivityAndStoragePerfBench, ParquetFallbackPaths) {
+  RunBench("parquet_fwd_no_filter_top20", parquet_query("", 20, false));
+  RunBench("parquet_fwd_5pct_top20", parquet_query("fwd_pct < 5", 20, false));
+  RunBench("parquet_fwd_50pct_top2000",
+           parquet_query("fwd_pct < 50", 2000, false));
+  RunBench("parquet_inv_plus_fwd_top20",
+           parquet_query("inv_pct < 30 and fwd_pct < 50", 20, false));
+  RunBench("parquet_vec_fwd_30pct", parquet_query("fwd_pct < 30", 10, true));
 }
 
 }  // namespace zvec::sqlengine

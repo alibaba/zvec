@@ -18,7 +18,6 @@
 #include <limits>
 #include <type_traits>
 #include <variant>
-#include <arrow/acero/exec_plan.h>
 #include <arrow/compute/api.h>
 #include <arrow/filesystem/api.h>
 #include <arrow/ipc/reader.h>

@@ -291,6 +291,30 @@ CombinedVectorColumnIndexer::CombinedVectorColumnIndexer(
   min_doc_id_ = segment_meta.min_doc_id();
 }
 
+Status CombinedVectorColumnIndexer::validate_query_params(
+    const vector_column_params::QueryParams &query_params) const {
+  if (indexers_.empty()) {
+    return Status::OK();
+  }
+  const auto &q_params = query_params.query_params;
+  if (q_params && q_params->is_using_refiner() &&
+      normal_indexers_.size() != indexers_.size()) {
+    return Status::InvalidArgument(
+        "normal indexers size[", normal_indexers_.size(),
+        "] not match indexers size[", indexers_.size(), "]");
+  }
+  for (const auto &indexer : indexers_) {
+    if (!indexer) {
+      return Status::InvalidArgument("vector indexer is null");
+    }
+    auto s = indexer->validate_query_params(query_params);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return Status::OK();
+}
+
 Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
     const vector_column_params::VectorData &vector_data,
     const vector_column_params::QueryParams &query_params) {
