@@ -3381,7 +3381,8 @@ class InvertedSealTest : public CollectionTest {
     }
   }
 
-  void check_range() {
+  void check_range(const std::vector<std::string> &expected = {"1998", "1999",
+                                                               "new"}) {
     SearchQuery query;
     query.filter_ = "value >= 1998";
     query.topk_ = 10;
@@ -3392,7 +3393,7 @@ class InvertedSealTest : public CollectionTest {
       ids.push_back(doc->pk());
     }
     std::sort(ids.begin(), ids.end());
-    EXPECT_EQ(ids, (std::vector<std::string>{"1998", "1999", "new"}));
+    EXPECT_EQ(ids, expected);
   }
 
   struct OptimizeLogger final : ailego::Logger {
@@ -3561,11 +3562,14 @@ TEST_F(InvertedSealTest, UpsertsDuringSealKeepCheckpointedRows) {
 }
 
 #if GTEST_HAS_DEATH_TEST
-TEST_F(InvertedSealTest, ReopenAfterExitBeforeRangePublication) {
+class InterruptedSealTest : public InvertedSealTest,
+                            public ::testing::WithParamInterface<bool> {};
+
+TEST_P(InterruptedSealTest, ReopenAfterExitBeforeRangePublication) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   ASSERT_EXIT(
       {
-        prepare_writer();
+        prepare_writer(/*full=*/true);
         if (HasFatalFailure()) std::_Exit(1);
         ailego::LoggerBroker::Register(std::make_shared<OptimizeLogger>(
             "Generated statistical indexes in %s", [] { std::_Exit(0); }));
@@ -3582,13 +3586,47 @@ TEST_F(InvertedSealTest, ReopenAfterExitBeforeRangePublication) {
   auto version = manager.value()->get_current_version();
   ASSERT_EQ(version.persisted_segment_metas().size(), 1u);
   ASSERT_NO_FATAL_FAILURE(reopen());
-  std::vector<Doc> added{make_doc("new", 2000)};
-  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
-  ASSERT_NO_FATAL_FAILURE(check_range());
+
+  // Exercise both a lone trailing segment and a full segment that cannot
+  // merge with its successor. Neither would otherwise need compaction.
+  std::vector<std::string> expected{"1998", "1999"};
+  if (GetParam()) {
+    std::vector<Doc> added{make_doc("new", 2000)};
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+    expected.emplace_back("new");
+  }
+  ASSERT_NO_FATAL_FAILURE(check_range(expected));
   ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_TRUE(collection_->close().ok());
+
+  // Range queries also work via the fallback. Check publication on disk.
+  auto recovered = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+  auto segments = (*recovered)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(segments.size(), GetParam() ? 2u : 1u);
+  const auto &blocks = segments.front()->persisted_blocks();
+  auto block = std::find_if(blocks.begin(), blocks.end(), [](const auto &b) {
+    return b.type() == BlockType::SCALAR_INDEX;
+  });
+  ASSERT_NE(block, blocks.end());
+  auto path = FileHelper::MakeInvertIndexPath(col_path, segments.front()->id(),
+                                              block->id());
+  rocksdb::DB *raw = nullptr;
+  auto status = rocksdb::DB::OpenForReadOnly(rocksdb::Options(), path, &raw);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  std::unique_ptr<rocksdb::DB> db(raw);
+  std::string marker;
+  ASSERT_TRUE(
+      db->Get(rocksdb::ReadOptions(), "value" + INVERT_KEY_SEALED, &marker)
+          .ok());
+  EXPECT_EQ(marker, "sealed");
+  db.reset();
+
   ASSERT_NO_FATAL_FAILURE(reopen());
-  check_range();
+  check_range(expected);
 }
+
+INSTANTIATE_TEST_SUITE_P(Optimize, InterruptedSealTest, ::testing::Bool());
 #endif
 
 TEST_F(CollectionTest, Feature_Optimize_Concurrent_ReadWrite_NonBlocking) {

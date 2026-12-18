@@ -1197,6 +1197,22 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
   auto max_doc_count_per_segment = schema->max_doc_count_per_segment();
 
   std::vector<Segment::Ptr> current_group;
+  const auto invert_fields = schema->invert_fields();
+  // A crash after the writer switch can leave a read-only segment without
+  // a seal marker. Rebuild it even if it has no other segments to merge with.
+  auto can_reuse_single_segment = [&] {
+    if (current_group.size() != 1 || purge_deleted_docs) {
+      return false;
+    }
+    for (const auto &field : invert_fields) {
+      auto indexer = current_group.front()->get_scalar_indexer(field->name());
+      if (!indexer || !indexer->is_sealed()) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   current_physical_doc_count = 0;
   current_live_doc_count = 0;
 
@@ -1219,7 +1235,7 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
       } else {
         if (current_physical_doc_count + seg_physical_doc_count >
             max_doc_count_per_segment) {
-          if (current_group.size() == 1) {
+          if (can_reuse_single_segment()) {
             task =
                 SegmentTask::CreateCreateVectorIndexTask(CreateVectorIndexTask{
                     current_group[0], "", nullptr, concurrency});
@@ -1251,7 +1267,7 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
 
   if (current_group.size() > 0) {
     SegmentTask::Ptr task;
-    if (current_group.size() == 1 && !purge_deleted_docs) {
+    if (can_reuse_single_segment()) {
       task = SegmentTask::CreateCreateVectorIndexTask(
           CreateVectorIndexTask{current_group[0], "", nullptr, concurrency});
     } else {
