@@ -370,10 +370,15 @@ int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
       return nested_cluster->cluster_candidate(pool, output, owner, nullptr,
                                                /*nested=*/true);
     if (auto *child = dynamic_cast<WorkspaceCluster *>(&cluster)) {
+      const uintptr_t before = TreeBudget::key(output);
       ailego::MemoryReservation replacement;
       int ret = child->cluster_with_workspace(pool, output, replacement);
       if (ret != 0) return ret;
-      owner.level.swap(replacement);
+      if (replacement.bytes() || TreeBudget::key(output) != before) {
+        owner.level.swap(replacement);
+      } else if (owner.level.bytes()) {
+        owner.level.retain_at_most(LevelBytes(output));
+      }
     } else {
       int ret = cluster.cluster(pool, output);
       if (ret != 0) return ret;
