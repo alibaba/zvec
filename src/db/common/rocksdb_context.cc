@@ -77,6 +77,9 @@ Status RocksdbContext::create(Args args) {
     }
     cf_descriptors.emplace_back(column_name, cf_options);
   }
+  // Reserve capacity for all handles (including default CF) before creating
+  // column families so transferring raw handles cannot throw and leak them.
+  cf_handles_.reserve(args.column_names.size() + 1);
   std::vector<rocksdb::ColumnFamilyHandle *> created;
   if (!cf_descriptors.empty()) {
     s = db->CreateColumnFamilies(cf_descriptors, &created);

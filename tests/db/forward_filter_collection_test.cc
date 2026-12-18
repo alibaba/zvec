@@ -884,13 +884,40 @@ TEST_P(ManifestFailureTest,
   EXPECT_EQ(live->at("p1")->get<int32_t>("computed"), 3);
   EXPECT_EQ(live->at("p1003")->get<int32_t>("computed"), 3009);
 
-  // Also verify drop_column retirement tolerates logging exceptions.
+  // Also verify drop_column retirement tolerates a failing removal and
+  // throwing warning logger, and still retires the remaining segment's files.
+  std::vector<std::string> extra_block_files;
+  {
+    auto vm = VersionManager::Recovery(path_);
+    ASSERT_TRUE(vm.has_value()) << vm.error().message();
+    for (const auto &seg_meta :
+         vm.value()->get_current_version().persisted_segment_metas()) {
+      for (const auto &block : seg_meta->persisted_blocks()) {
+        if (block.type() == BlockType::SCALAR && block.columns().size() == 1u &&
+            block.contain_column("extra")) {
+          extra_block_files.push_back(FileHelper::MakeForwardBlockPath(
+              path_, seg_meta->id(), block.id(), !GetParam()));
+        }
+      }
+    }
+  }
+  ASSERT_EQ(extra_block_files.size(), 2u);
+#ifndef _WIN32
+  // Pre-remove the first segment's retired file so FileHelper::RemoveFile
+  // returns false during retire_prepared_column() and triggers LOG_WARN.
+  ASSERT_TRUE(FileHelper::RemoveFile(extra_block_files[0]));
+#endif
+
   saved_logger = ailego::LoggerBroker::Register(logger);
   ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
   const auto dropped = collection_->drop_column("extra");
   ailego::LoggerBroker::Register(saved_logger);
   ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_DEBUG);
   ASSERT_TRUE(dropped.ok()) << dropped.message();
+#ifndef _WIN32
+  EXPECT_GT(logger->retire_warn_throws.load(), 0);
+#endif
+  EXPECT_FALSE(FileHelper::FileExists(extra_block_files[1]));
 
   auto after_drop = collection_->fetch({"p1", "p1003"});
   ASSERT_TRUE(after_drop.has_value()) << after_drop.error().message();

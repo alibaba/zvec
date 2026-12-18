@@ -4166,7 +4166,7 @@ Status SegmentImpl::prepare_column_change(
 void SegmentImpl::publish_prepared_column(PendingColumn &pending) noexcept {
   // Perform only noexcept state swaps here. Replaced stores/indexers remain in
   // `pending` and optional read states are rebuilt after all segments publish.
-  static_assert(std::is_nothrow_move_assignable_v<SegmentMeta>);
+  static_assert(noexcept(segment_meta_->swap_block_meta(*pending.next_meta)));
   static_assert(noexcept(persist_stores_.swap(pending.next_persist_stores)));
   static_assert(noexcept(collection_schema_.swap(pending.next_schema)));
   static_assert(noexcept(persist_block_state_.swap(pending.next_block_state)));
@@ -4174,9 +4174,9 @@ void SegmentImpl::publish_prepared_column(PendingColumn &pending) noexcept {
   std::unique_lock<std::shared_mutex> lock(seg_mtx_);
   persisted_read_state_.reset();
   persist_stores_.swap(pending.next_persist_stores);
-  // Update *segment_meta_ in place via noexcept move-assignment so callers
-  // holding an earlier segment->meta() handle observe the published blocks.
-  *segment_meta_ = std::move(*pending.next_meta);
+  // Swap only block metadata in place so callers holding segment->meta() see
+  // the published blocks without writing immutable id_.
+  segment_meta_->swap_block_meta(*pending.next_meta);
   pending.next_meta = segment_meta_;
   collection_schema_.swap(pending.next_schema);
   persist_block_state_.swap(pending.next_block_state);
@@ -5424,13 +5424,15 @@ Status SegmentImpl::finish_memory_components(
   reserve_one(persist_stores_);
 
   // Commit phase: all remaining mutations are non-allocating and noexcept.
-  static_assert(std::is_nothrow_move_assignable_v<SegmentMeta>);
+  // Swap only block metadata so immutable id_ is never written concurrently
+  // with lock-free Segment::id() readers.
+  static_assert(noexcept(segment_meta_->swap_block_meta(next_meta)));
   static_assert(noexcept(persist_block_state_.swap(next_block_state)));
   static_assert(noexcept(vector_indexers_.swap(*staged_vector_indexers)));
   static_assert(
       noexcept(quant_vector_indexers_.swap(*staged_quant_vector_indexers)));
   persist_stores_.push_back(std::move(persist_store));
-  *segment_meta_ = std::move(next_meta);
+  segment_meta_->swap_block_meta(next_meta);
   persist_block_state_.swap(next_block_state);
   if (staged_vector_indexers) {
     vector_indexers_.swap(*staged_vector_indexers);
