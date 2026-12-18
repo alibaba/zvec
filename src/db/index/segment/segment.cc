@@ -3382,6 +3382,7 @@ class SealedDeletionFilter final : public IndexFilter {
   }
 
   bool is_filtered(uint64_t id) const override {
+    if (!delete_store_ || delete_store_->empty()) return false;
     const auto location = doc_ids_->locate(id);
     // An unknown row is not filtered, as with the segment's own filter.
     if (!location) return false;
@@ -3416,8 +3417,10 @@ arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
       }
       // Same schema as the locked fetch that will serve the candidates.
       ARROW_ASSIGN_OR_RAISE(auto fields, forward_fields_unsafe(columns));
+      const bool is_writable =
+          !options_.read_only_ && segment_meta_->has_writing_forward_block();
       return ForwardReadState{arrow::schema(std::move(fields)), rows, nullptr,
-                              nullptr};
+                              nullptr, is_writable};
     }
   }
 

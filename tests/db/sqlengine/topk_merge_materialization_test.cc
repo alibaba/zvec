@@ -16,9 +16,10 @@
 #include <zvec/ailego/parallel/thread_pool.h>
 #include "db/common/file_helper.h"
 #include "db/index/column/fts_column/fts_index_results.h"
+#include "db/sqlengine/executor/group_key_reader.h"
+#include "db/sqlengine/executor/native_executor.h"
+#include "db/sqlengine/executor/topk_candidates.h"
 #include "db/sqlengine/planner/doc_filter.h"
-#include "db/sqlengine/planner/plan_info.h"
-#include "db/sqlengine/planner/topk_merge_node.h"
 #include "zvec/db/collection.h"
 #include "zvec/db/index_params.h"
 #include "mock_segment.h"
@@ -467,7 +468,9 @@ TEST(TopKMergeMaterializationTest, VectorInterleavedDenseAndSparseMatchMmap) {
 }
 
 TEST(TopKMergeMaterializationTest, CreateReturnsErrorOnEmptySegments) {
-  auto result = TopKMergeNode::Create({}, {}, nullptr, true, nullptr);
+  QueryInfo empty_info;
+  auto result =
+      NativeExecutor::execute_ranked_tasks({}, {}, empty_info, true, nullptr);
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
 }
@@ -675,19 +678,19 @@ class MinimalFetchSegment : public MockSegment {
   SegmentID id_;
 };
 
-Result<std::unique_ptr<TopKMergeNode>> MakeMerge(
-    std::vector<TopKMergeNode::RecallTask> tasks, uint32_t topn,
-    ailego::ThreadPool *pool = nullptr) {
+Result<DocPtrList> RunRankedTasks(std::vector<NativeExecutor::RecallTask> tasks,
+                                  uint32_t topn,
+                                  ailego::ThreadPool *pool = nullptr) {
   std::vector<Segment::Ptr> segments;
   for (size_t i = 0; i < tasks.size(); ++i) {
     segments.push_back(std::make_shared<MinimalFetchSegment>(i));
   }
-  auto query = std::make_shared<QueryInfo>();
+  QueryInfo query;
   static const FieldSchema payload("payload", DataType::STRING, false);
-  query->add_select_item_schema_ptr("payload", &payload);
-  query->set_query_topn(topn);
-  return TopKMergeNode::Create(std::move(tasks), std::move(segments),
-                               std::move(query), true, pool);
+  query.add_select_item_schema_ptr("payload", &payload);
+  query.set_query_topn(topn);
+  return NativeExecutor::execute_ranked_tasks(std::move(tasks), segments, query,
+                                              true, pool);
 }
 
 IndexResults::Ptr MakeRows(std::vector<fts::FtsResult> rows) {
@@ -701,7 +704,7 @@ TEST(TopKMergeMaterializationTest, RecallWindowsReleaseResultsAndUsePool) {
     std::weak_ptr<IndexResults> previous;
     std::weak_ptr<int> lease;
     std::atomic<int> dispatched{0};
-    std::vector<TopKMergeNode::RecallTask> tasks;
+    std::vector<NativeExecutor::RecallTask> tasks;
     for (uint32_t i = 0; i <= threads; ++i) {
       auto owner = std::make_shared<int>(0);
       if (i == threads) lease = owner;
@@ -716,18 +719,16 @@ TEST(TopKMergeMaterializationTest, RecallWindowsReleaseResultsAndUsePool) {
         return result;
       });
     }
-    auto merge = MakeMerge(std::move(tasks), 2, &pool);
-    ASSERT_TRUE(merge);
-    EXPECT_EQ(dispatched.load(), 0);
-    std::shared_ptr<arrow::RecordBatch> batch;
-    ASSERT_TRUE((*merge)->ReadNext(&batch).ok());
-    ASSERT_TRUE(batch);
-    EXPECT_EQ(batch->num_rows(), 2);
+    auto docs = RunRankedTasks(std::move(tasks), 2, &pool);
+    ASSERT_TRUE(docs) << docs.error().message();
+    ASSERT_EQ(docs->size(), 2u);
     EXPECT_EQ(dispatched.load(), static_cast<int>(threads + 1));
-    auto payload =
-        std::static_pointer_cast<arrow::StringArray>(batch->column(0));
-    EXPECT_EQ(payload->GetString(0), "s" + std::to_string(threads) + "_0");
-    EXPECT_EQ(payload->GetString(1), "s" + std::to_string(threads - 1) + "_0");
+    EXPECT_EQ((*docs)[0]->pk(), "s" + std::to_string(threads) + "_0");
+    EXPECT_EQ((*docs)[1]->pk(), "s" + std::to_string(threads - 1) + "_0");
+    EXPECT_EQ((*docs)[0]->get<std::string>("payload"),
+              "s" + std::to_string(threads) + "_0");
+    EXPECT_EQ((*docs)[1]->get<std::string>("payload"),
+              "s" + std::to_string(threads - 1) + "_0");
   }
 }
 
@@ -739,14 +740,9 @@ TEST(TopKMergeMaterializationTest, NestedRecallRunsInlineAndCapsEachSegment) {
       // Consuming the third row would fail the local row ID check.
       return MakeRows({{0, 2.0f}, {1, 1.0f}, {INVALID_DOC_ID, 0.0f}});
     };
-    auto merge = MakeMerge({recall, recall}, 2, &pool);
-    ASSERT_TRUE(merge);
-    std::shared_ptr<arrow::RecordBatch> batch;
-    ASSERT_TRUE((*merge)->ReadNext(&batch).ok());
-    ASSERT_TRUE(batch);
-    EXPECT_EQ(batch->num_rows(), 2);
-    EXPECT_TRUE((*merge)->ReadNext(&batch).ok());
-    EXPECT_FALSE(batch);
+    auto docs = RunRankedTasks({recall, recall}, 2, &pool);
+    ASSERT_TRUE(docs) << docs.error().message();
+    ASSERT_EQ(docs->size(), 2u);
   });
 }
 
@@ -762,20 +758,15 @@ TEST(TopKMergeMaterializationTest, WorkerFailureDrainsWindowAndStopsRecall) {
       if (throw_error) throw std::runtime_error("recall failed");
       return tl::make_unexpected(Status::InternalError("recall failed"));
     };
-    auto merge = MakeMerge({ok, ok, fail}, 1, &pool);
-    ASSERT_TRUE(merge);
-    std::shared_ptr<arrow::RecordBatch> batch;
-    auto status = (*merge)->ReadNext(&batch);
-    EXPECT_TRUE(status.IsExecutionError());
-    EXPECT_NE(status.message().find("recall failed"), std::string::npos);
-    EXPECT_FALSE(batch);
+    auto docs = RunRankedTasks({ok, ok, fail}, 1, &pool);
+    ASSERT_FALSE(docs.has_value());
+    EXPECT_EQ(docs.error().code(), StatusCode::INTERNAL_ERROR);
+    EXPECT_NE(docs.error().message().find("recall failed"), std::string::npos);
     EXPECT_EQ(calls.load(), 1);
-    EXPECT_TRUE((*merge)->ReadNext(&batch).ok());
-    EXPECT_FALSE(batch);
-    auto retry = MakeMerge({ok, ok}, 1, &pool);
-    ASSERT_TRUE(retry);
-    EXPECT_TRUE((*retry)->ReadNext(&batch).ok());
-    EXPECT_TRUE(batch);
+
+    auto retry = RunRankedTasks({ok, ok}, 1, &pool);
+    ASSERT_TRUE(retry) << retry.error().message();
+    ASSERT_EQ(retry->size(), 1u);
     EXPECT_EQ(calls.load(), 3);
   }
 }
@@ -784,16 +775,14 @@ TEST(TopKMergeMaterializationTest, WorkerAllocationFailureReleasesTasks) {
   ailego::ThreadPool pool(1, false);
   auto owner = std::make_shared<int>(0);
   std::weak_ptr<int> lease = owner;
-  auto merge = MakeMerge(
-      {[owner]() -> Result<IndexResults::Ptr> { return MakeRows({}); },
-       []() -> Result<IndexResults::Ptr> { throw std::bad_alloc(); }},
-      1, &pool);
-  ASSERT_TRUE(merge);
+  std::vector<NativeExecutor::RecallTask> tasks = {
+      [owner]() -> Result<IndexResults::Ptr> { return MakeRows({}); },
+      []() -> Result<IndexResults::Ptr> { throw std::bad_alloc(); }};
   owner.reset();
   ASSERT_FALSE(lease.expired());
-  std::shared_ptr<arrow::RecordBatch> batch;
-  EXPECT_TRUE((*merge)->ReadNext(&batch).IsOutOfMemory());
-  EXPECT_FALSE(batch);
+  auto docs = RunRankedTasks(std::move(tasks), 1, &pool);
+  ASSERT_FALSE(docs.has_value());
+  EXPECT_EQ(docs.error().code(), StatusCode::INTERNAL_ERROR);
   EXPECT_TRUE(lease.expired());
 }
 
@@ -808,21 +797,20 @@ TEST(TopKMergeMaterializationTest, RecallReadFailurePreservesOutOfMemory) {
         return arrow::Status::OutOfMemory("forward read refused");
       }
     };
-    DocFilter filter(std::make_shared<RefusingSegment>(),
-                     std::make_shared<QueryInfo>(), nullptr, nullptr);
-    EXPECT_EQ(filter.fetch_group_field("payload", 1), nullptr);
-    return tl::make_unexpected(filter.read_status());
+    static const FieldSchema payload("payload", DataType::STRING, false);
+    auto refusing_segment = std::make_shared<RefusingSegment>();
+    auto reader = GroupKeyReader::Create(refusing_segment, "payload", &payload);
+    EXPECT_EQ(reader->read(1), "");
+    return tl::make_unexpected(reader->error());
   };
   // Recall visits the last segment first. No earlier winners may escape.
-  auto merge = MakeMerge({failed, success}, 2);
-  ASSERT_TRUE(merge);
-  std::shared_ptr<arrow::RecordBatch> batch;
-  auto status = (*merge)->ReadNext(&batch);
-  EXPECT_TRUE(status.IsOutOfMemory()) << status.ToString();
-  EXPECT_FALSE(batch);
+  auto docs = RunRankedTasks({failed, success}, 2);
+  ASSERT_FALSE(docs.has_value());
+  EXPECT_EQ(docs.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(docs.error().message(), "forward read refused");
 }
 
-TEST(TopKMergeMaterializationTest, DirectReaderTransfersOnceAndPullsBatches) {
+TEST(TopKMergeMaterializationTest, LargeTopKMaterializesAllWinners) {
   int calls = 0;
   auto recall = [&]() -> Result<IndexResults::Ptr> {
     ++calls;
@@ -830,29 +818,9 @@ TEST(TopKMergeMaterializationTest, DirectReaderTransfersOnceAndPullsBatches) {
     for (uint64_t i = 0; i < 1025; ++i) rows.push_back({i, 1.0f});
     return MakeRows(std::move(rows));
   };
-  auto merge = MakeMerge({recall, recall}, 1025);
-  ASSERT_TRUE(merge);
-  PlanInfo plan(std::move(*merge));
-  auto reader = plan.execute_to_reader();
-  ASSERT_TRUE(reader);
-  EXPECT_EQ((*reader)->schema(), plan.schema());
-  EXPECT_FALSE(plan.execute_to_reader());
-  EXPECT_EQ(calls, 0);
-  std::shared_ptr<arrow::RecordBatch> batch;
-  for (int rows : {1024, 1}) {
-    ASSERT_TRUE((*reader)->ReadNext(&batch).ok());
-    ASSERT_TRUE(batch);
-    EXPECT_EQ(batch->num_rows(), rows);
-    EXPECT_EQ(calls, 2);
-  }
-  EXPECT_TRUE((*reader)->ReadNext(&batch).ok());
-  EXPECT_FALSE(batch);
-
-  auto abandoned = MakeMerge({recall, recall}, 1);
-  ASSERT_TRUE(abandoned);
-  EXPECT_TRUE((*abandoned)->Close().ok());
-  EXPECT_TRUE((*abandoned)->ReadNext(&batch).ok());
-  EXPECT_FALSE(batch);
+  auto docs = RunRankedTasks({recall, recall}, 1025);
+  ASSERT_TRUE(docs) << docs.error().message();
+  EXPECT_EQ(docs->size(), 1025u);
   EXPECT_EQ(calls, 2);
 }
 
@@ -862,16 +830,13 @@ TEST(TopKMergeMaterializationTest, RejectsOverflowAndSkipsZeroLimit) {
     ++calls;
     return MakeRows({{INVALID_DOC_ID, 0.0f}});
   };
-  std::shared_ptr<arrow::RecordBatch> batch;
-  auto empty = MakeMerge({recall}, 0);
-  ASSERT_TRUE(empty);
-  EXPECT_TRUE((*empty)->ReadNext(&batch).ok());
-  EXPECT_FALSE(batch);
+  auto empty = RunRankedTasks({recall}, 0);
+  ASSERT_TRUE(empty) << empty.error().message();
+  EXPECT_TRUE(empty->empty());
   EXPECT_EQ(calls, 0);
-  auto invalid = MakeMerge({recall}, 1);
-  ASSERT_TRUE(invalid);
-  EXPECT_TRUE((*invalid)->ReadNext(&batch).IsInvalid());
-  EXPECT_FALSE(batch);
+  auto invalid = RunRankedTasks({recall}, 1);
+  ASSERT_FALSE(invalid.has_value());
+  EXPECT_EQ(invalid.error().code(), StatusCode::INVALID_ARGUMENT);
 }
 
 }  // namespace

@@ -57,6 +57,9 @@ class Segment {
     // per-candidate segment lock. The delete bitmap is still read live.
     // Null selects get_filter().
     IndexFilter::Ptr deletion_filter;
+    // True when this segment still holds a writable memory forward block
+    // (i.e. concurrent dump() rollover can occur while queries are active).
+    bool is_writable{false};
   };
 
   // Captures how a query reads `columns` per candidate. Sealed IPC segments

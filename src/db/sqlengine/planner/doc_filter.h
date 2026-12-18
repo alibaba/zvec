@@ -16,33 +16,49 @@
 
 #include <atomic>
 #include <memory>
-#include <arrow/acero/api.h>
-#include <arrow/chunked_array.h>
+#include <mutex>
+#include <optional>
+#include <vector>
+#include <arrow/compute/expression.h>
+#include <roaring/roaring.h>
 #include <zvec/db/status.h>
 #include "db/index/column/inverted_column/inverted_search_result.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/segment/segment.h"
 #include "db/sqlengine/analyzer/query_info.h"
 #include "db/sqlengine/analyzer/query_node.h"
+#include "db/sqlengine/executor/flat_bitset.h"
 #include "db/sqlengine/row_interpreter/predicate.h"
 
 namespace zvec::sqlengine {
+
+enum class ForwardFilterMode {
+  kNone,
+  kPerCandidate,
+  kPrecomputed,
+};
 
 class DocFilter : public IndexFilter {
  public:
   using Ptr = std::shared_ptr<DocFilter>;
 
   DocFilter(Segment::Ptr segment, QueryInfo::Ptr query_info,
-            std::unique_ptr<arrow::acero::Declaration> forward_plan,
-            std::unique_ptr<arrow::compute::Expression> forward_filter)
+            std::unique_ptr<arrow::compute::Expression> forward_filter,
+            ForwardFilterMode forward_mode,
+            bool allow_locked_per_candidate = true)
       : segment_(std::move(segment)),
         query_info_(std::move(query_info)),
         delete_filter_(segment_->get_filter()),
         invert_cond_(query_info_->invert_cond()),
-        forward_plan_(std::move(forward_plan)),
+        forward_mode_(forward_filter ? forward_mode : ForwardFilterMode::kNone),
+        allow_locked_per_candidate_(allow_locked_per_candidate),
         forward_filter_expr_(std::move(forward_filter)) {}
 
-  Status compute_filter();
+  // Prepares inverted and forward filters. When `bf_ratio >= 0`, checks the
+  // original inverted-cardinality brute-force threshold BEFORE evaluating the
+  // full-segment precomputed forward bitmap so sparse BF queries only evaluate
+  // the forward predicate on the H candidate IDs instead of all N rows.
+  Status compute_filter(float bf_ratio = -1.0f);
 
   bool is_filtered(uint64_t id) const override;
 
@@ -54,55 +70,63 @@ class DocFilter : public IndexFilter {
 
   bool empty() const;
 
-  TablePtr fetch_group_field(const std::string &field, int row) const {
-    if (read_error_ != StatusCode::OK) return nullptr;
-    auto result = segment_->fetch({field}, std::vector<int>{row});
-    if (!result.ok()) {
-      record_read_error(result.status());
-      return nullptr;
+  bool all_filtered() const {
+    return all_filtered_;
+  }
+
+  // Returns the first storage/evaluation error recorded inside is_filtered()
+  // callbacks during search, or Status::OK() if none occurred.
+  Status callback_error() const {
+    if (!has_callback_error_.load(std::memory_order_acquire)) {
+      return Status::OK();
     }
-    return std::move(*result);
+    std::lock_guard<std::mutex> lock(callback_error_mtx_);
+    return callback_error_;
   }
-
-  Status read_status() const {
-    const auto code = read_error_.load();
-    if (code == StatusCode::OK) return Status::OK();
-    return Status(code, "Forward read failed during recall");
-  }
-
- private:
-  // Callbacks cannot return a status. Preserve the first error until recall
-  // completes and the caller can discard partial results.
-  void record_read_error(const arrow::Status &status) const {
-    auto expected = StatusCode::OK;
-    read_error_.compare_exchange_strong(
-        expected, status.IsOutOfMemory() ? StatusCode::RESOURCE_EXHAUSTED
-                                         : StatusCode::INTERNAL_ERROR);
-  }
-
-  friend class zvec::test::ForwardFilterReadTest;
 
   static arrow::Result<std::unique_ptr<row_interpreter::CompiledPredicate>>
   TryCompileRowPredicate(const arrow::compute::Expression &bound,
                          const ForwardReadView &view);
-  std::optional<bool> get_forward_bit(uint64_t id) const;
-  std::optional<bool> is_matched_by_forward_filter(uint64_t id) const;
+
+ private:
+  friend class zvec::test::ForwardFilterReadTest;
+
+  Status prepare_per_candidate_forward(bool with_deletion);
+  Status prepare_precomputed_forward(bool with_deletion);
+  Status evaluate_precomputed_via_arrow();
+  void refresh_live_deletion();
+  void record_callback_error(const Status &status) const;
+  Result<bool> is_matched_by_forward_filter(uint64_t id) const;
 
  private:
   Segment::Ptr segment_;
-  // Shared by concurrent callbacks for this segment and checked after recall.
-  mutable std::atomic<StatusCode> read_error_{StatusCode::OK};
   QueryInfo::Ptr query_info_;
   IndexFilter::Ptr delete_filter_;
   QueryNode::Ptr invert_cond_;
-  // either forward_plan_ or forward_expr_ is set
-  std::unique_ptr<arrow::acero::Declaration> forward_plan_;
+  ForwardFilterMode forward_mode_{ForwardFilterMode::kNone};
+  // When false (e.g. FTS recall holding RocksDB CF counters), kPerCandidate
+  // falls back to precomputed bitset evaluation whenever an owning lock-free
+  // ForwardReadView is unavailable, avoiding segment->fetch() acquiring
+  // seg_mtx_ inside index search callbacks.
+  bool allow_locked_per_candidate_{true};
+  bool per_candidate_active_{false};
   std::unique_ptr<arrow::compute::Expression> forward_filter_expr_;
+  std::optional<arrow::compute::Expression> bound_forward_filter_;
 
   InvertedSearchResult::Ptr invert_result_;
+  // Non-owning pointer into invert_result_->roaring_bitmap() for direct
+  // non-virtual lookup without O(|inv|) bitset expansion. Always cleared
+  // before or alongside invert_result_.reset().
+  const roaring_bitmap_t *invert_roaring_{nullptr};
   IndexFilter::Ptr invert_filter_{nullptr};
 
-  std::shared_ptr<arrow::ChunkedArray> forward_bitmap_;
+  bool has_static_mask_{false};
+  FlatBitset static_mask_;
+  bool all_filtered_{false};
+  // Pre-extracted BF keys when bf_ratio was supplied to compute_filter().
+  std::optional<std::vector<uint64_t>> precomputed_bf_keys_;
+  bool forward_satisfied_in_bf_{false};
+
   bool forward_prepared_{false};
   // Rows captured at preparation. The access decision stays fixed even if the
   // segment is sealed later; an owning view rejects candidates beyond it.
@@ -112,6 +136,10 @@ class DocFilter : public IndexFilter {
   // Sealed IPC replacement for delete_filter_: same results without a
   // per-candidate segment lock. Null keeps delete_filter_.
   IndexFilter::Ptr sealed_deletion_;
+
+  mutable std::atomic<bool> has_callback_error_{false};
+  mutable std::mutex callback_error_mtx_;
+  mutable Status callback_error_;
 };
 
 }  // namespace zvec::sqlengine
