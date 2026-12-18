@@ -17,15 +17,18 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <map>
 #include <random>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 #include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
+#include <turbo/quantizer/common/pq_training.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_framework.h>
@@ -39,6 +42,7 @@
 #include "tests/ailego/buffer/pool_payload_budget.h"
 #include "tests/lloyd_allocation_probe.h"
 #include "tests/test_util.h"
+#include "utility/pq_scratch.h"
 
 namespace zvec::core_interface {
 namespace {
@@ -261,14 +265,20 @@ INSTANTIATE_TEST_SUITE_P(
         testing::Values(MetricType::kL2sq, MetricType::kInnerProduct,
                         MetricType::kCosine)));
 
-TEST(IVFTurboCompatibility, ReopensLegacyFp32File) {
-  const std::string path = "ivf_turbo_legacy_fp32.index";
+void CheckLegacyFp32File(bool half_postings) {
+  const std::string path = half_postings ? "ivf_legacy_half_postings.index"
+                                         : "ivf_turbo_legacy_fp32.index";
   test_util::RemoveTestFiles(path);
   core::IndexMeta meta;
   meta.set_meta(core::IndexMeta::DT_FP32, kDimension);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params());
   ailego::Params params;
   params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  if (half_postings) {
+    // The legacy builder preserves this descriptor without writing Turbo codes.
+    meta.set_quantizer("Fp32Quantizer", 0, ailego::Params());
+    params.set(core::PARAM_IVF_BUILDER_QUANTIZER_CLASS, "HalfFloatConverter");
+  }
   auto holder =
       std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
           kDimension);
@@ -297,13 +307,18 @@ TEST(IVFTurboCompatibility, ReopensLegacyFp32File) {
   ASSERT_NE(nullptr, index);
   ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, false}));
   SearchResult result;
-  ASSERT_EQ(0, index->search(
-                   VectorData{DenseVector{vector.data()}},
-                   IVFQueryParamBuilder().with_topk(1).with_nprobe(1).build(),
-                   &result));
+  auto query = IVFQueryParamBuilder()
+                   .with_topk(1)
+                   .with_nprobe(1)
+                   .with_fetch_vector(true)
+                   .build();
+  ASSERT_EQ(
+      0, index->search(VectorData{DenseVector{vector.data()}}, query, &result));
   ASSERT_EQ(1U, result.doc_list_.size());
   EXPECT_EQ(29U, result.doc_list_[0].key());
   EXPECT_FLOAT_EQ(0.0f, result.doc_list_[0].score());
+  EXPECT_NE(nullptr, result.doc_list_[0].vector());
+  EXPECT_TRUE(result.reverted_vector_list_.empty());
   VectorDataBuffer fetched;
   ASSERT_EQ(0, index->fetch(29, &fetched));
   EXPECT_EQ(std::string(reinterpret_cast<const char *>(vector.data()),
@@ -311,6 +326,14 @@ TEST(IVFTurboCompatibility, ReopensLegacyFp32File) {
             std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
   ASSERT_EQ(0, index->close());
   test_util::RemoveTestFiles(path);
+}
+
+TEST(IVFTurboCompatibility, ReopensLegacyFp32File) {
+  CheckLegacyFp32File(false);
+}
+
+TEST(IVFTurboCompatibility, LegacyDescriptorDoesNotSelectTurboDecoding) {
+  CheckLegacyFp32File(true);
 }
 
 TEST(IVFTurboCompatibility, RotatedInt8TrainsAndSearchesThroughCentroids) {
@@ -1788,15 +1811,26 @@ TEST_P(IVFLloydStatusTest, AllocationFailureCanRetry) {
     for (auto &v : row) v = value(random);
     ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
   }
-  // Coarse Lloyd consumes full rows. Each posting quantizer trains on
-  // one third of a row in a separate pool owned by a chunk worker.
-  auto fault = AllocationProbe::LloydBatch(
-      (pq_stage ? width : dim) * sizeof(float), pq_stage);
   if (pooled && !pq_stage) {
+    // Coarse training must retry without a worker-local heap batch.
     ASSERT_NO_FATAL_FAILURE(RejectCoarseTraining(index, 64UL << 10));
+    auto fault = AllocationProbe::LloydBatch(dim * sizeof(float));
     ASSERT_EQ(0, fault.run([&] { return index->train(); }));
     EXPECT_EQ(0, fault.hits.load());
+  } else if (pooled) {
+    // Pooled PQ reserves the first transposition batch on the chunk worker.
+    const size_t bytes = AllocationProbe::Measure<ailego::BudgetedString>(
+        [&](auto &batch) { batch.reserve(32 * width * sizeof(float)); });
+    AllocationProbe fault{bytes, true, 1};
+    fault.aligned = true;
+    EXPECT_EQ(core::IndexError_NoMemory,
+              fault.run([&] { return index->train(); }));
+    ASSERT_GT(fault.hits.load(), 0);
+    ASSERT_EQ(0, index->train());
   } else {
+    // Heap PQ dispatches Lloyd to a nested worker.
+    auto fault = AllocationProbe::LloydBatch(
+        (pq_stage ? width : dim) * sizeof(float), pq_stage);
     EXPECT_EQ(core::IndexError_NoMemory,
               fault.run([&] { return index->train(); }));
     ASSERT_GT(fault.hits.load(), 0);
@@ -1936,6 +1970,615 @@ TEST(IVFTraining, MipsRetryAfterOverwriteMatchesFreshBuild) {
   }
   ASSERT_EQ(0, retried->close());
   ASSERT_EQ(0, fresh->close());
+}
+
+TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+  constexpr auto storage = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t dim = 24;
+  for (int bits : {8, 4}) {
+    SCOPED_TRACE(bits);
+    const std::string path = "ivf_opq_retry_" + std::to_string(bits);
+    test_util::RemoveTestFiles(path);
+    auto cleanup =
+        ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+    PqQuantizerParam pq(6, bits, true);
+    pq.opq_iter = pq.opq_pq_iter = 1;
+    auto params = IVFIndexParamBuilder()
+                      .with_dimension(dim)
+                      .with_data_type(DataType::DT_FP32)
+                      .with_metric_type(MetricType::kL2sq)
+                      .with_n_list(3)
+                      .with_n_iters(2)
+                      .with_quantizer_param(pq)
+                      .build();
+    auto index = IndexFactory::CreateAndInitIndex(*params);
+    ASSERT_TRUE(index);
+    ASSERT_EQ(0, index->open(path, {storage, true}));
+    std::vector<float> row(dim);
+    std::mt19937 random(963);
+    std::normal_distribution<float> value;
+    for (uint32_t i = 0; i < kPqCount; ++i) {
+      for (auto &v : row) v = value(random);
+      ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
+    }
+    using Floats = ailego::ConditionalBudgetedVector<float>;
+    const auto book = AllocationProbe::Measure<Floats>(
+        [&](auto &v) { v.resize(dim * (1u << bits)); });
+    if (bits == 8) {
+      // The first codebook belongs to training, the second to the reader.
+      AllocationProbe fault{book, false, 2};
+      fault.aligned = true;
+      ASSERT_EQ(core::IndexError_NoMemory,
+                fault.run([&] { return index->train(); }));
+      EXPECT_EQ(kPqCount, index->get_doc_count());
+      EXPECT_EQ(core::IndexError_NoReady, index->flush());
+
+      // An empty mmap HNSW target inspects source metadata before merging.
+      // The published IVF source has no reader until train() retries below.
+      const auto target_path = path + ".hnsw";
+      test_util::RemoveTestFiles(target_path);
+      auto remove_target = ailego::ScopeGuard::Make(
+          [&] { test_util::RemoveTestFiles(target_path); });
+      auto config = HNSWIndexParamBuilder()
+                        .with_dimension(dim)
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .build();
+      auto target = IndexFactory::CreateAndInitIndex(*config);
+      ASSERT_TRUE(target);
+      constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+      ASSERT_EQ(0, target->open(target_path, {mmap, true}));
+      EXPECT_EQ(core::IndexError_NoReady,
+                target->merge({index}, IndexFilter{}));
+      EXPECT_EQ(0u, target->get_doc_count());
+      ASSERT_EQ(0, target->close());
+    }
+    ASSERT_EQ(0, index->train());
+    ASSERT_EQ(0, index->close());
+    EXPECT_EQ(baseline, pool.external_used());
+
+    // Loading a saved model needs one codebook and one rotation, no QR.
+    const auto matrix =
+        AllocationProbe::Measure<Floats>([&](auto &v) { v.resize(dim * dim); });
+    for (size_t size : {book, matrix}) {
+      AllocationProbe load{size, false, 2};
+      load.aligned = true;
+      ASSERT_EQ(0,
+                load.run([&] { return index->open(path, {storage, false}); }));
+      EXPECT_EQ(1, load.hits.load());
+      if (size == book) ASSERT_EQ(0, index->close());
+    }
+    {
+      auto ctx = index->index_searcher()->create_context();
+      auto *ivf = dynamic_cast<core::IVFSearcherContext *>(ctx.get());
+      ASSERT_NE(nullptr, ivf);
+      const auto &entity = ivf->entity();
+      const size_t lut = entity->quantizer()->quantized_query_vector_length();
+      const size_t before = pool.external_used();
+      core::IndexQueryMeta meta(core::IndexMeta::DT_FP32, dim);
+      ASSERT_EQ(0, entity->bind_query(row.data(), meta));
+      EXPECT_GE(pool.external_used(), before + lut);
+      EXPECT_LT(pool.external_used(), before + 2 * lut);
+      auto first = entity->query_distance();
+      std::string saved(first.query_storage());
+      std::fill(row.begin(), row.end(), 0.0f);
+      ASSERT_EQ(0, entity->bind_query(row.data(), meta));
+      ctx->reset();
+      EXPECT_EQ(saved, first.query_storage());
+      first = {};
+      EXPECT_EQ(before, pool.external_used());
+    }
+
+    VectorDataBuffer result;
+    ASSERT_EQ(0, index->fetch(7, &result));
+    const auto scratch =
+        AllocationProbe::Measure<Floats>([&](auto &v) { v.resize(dim); });
+    AllocationProbe decode{scratch, false, 1};
+    decode.aligned = true;
+    EXPECT_EQ(core::IndexError_NoMemory,
+              decode.run([&] { return index->fetch(7, &result); }));
+    EXPECT_EQ(0, index->fetch(7, &result));
+    EXPECT_EQ(core::IndexError_NoExist, index->fetch(kPqCount, &result));
+    ASSERT_EQ(0, index->close());
+    EXPECT_EQ(baseline, pool.external_used());
+  }
+}
+
+TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
+  // Observe the actual search context without keeping it alive.
+  struct ObservedIndex : IVFIndex {
+    using Index::init;
+    using Index::storage_;
+    std::weak_ptr<core::IVFEntity> last_entity;
+
+    int _collect_dense_result(const VectorData &query,
+                              const core::IndexQueryMeta &meta,
+                              const BaseIndexQueryParam::Pointer &params,
+                              SearchResult *result,
+                              core::IndexContext::Pointer &context) override {
+      last_entity = static_cast<core::IVFSearcherContext &>(*context).entity();
+      return IVFIndex::_collect_dense_result(query, meta, params, result,
+                                             context);
+    }
+  };
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  const std::string path = "ivf_pq_worker.index";
+  test_util::RemoveTestFiles(path);
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  const auto baseline = pool.external_used();
+  constexpr auto storage = StorageOptions::StorageType::kBufferPool;
+  auto params = IVFIndexParamBuilder()
+                    .with_dimension(kPqDimension)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_n_list(3)
+                    .with_n_iters(2)
+                    .with_quantizer_param(PqQuantizerParam(3, 8, false))
+                    .build();
+  auto observed = std::make_shared<ObservedIndex>();
+  ASSERT_EQ(0, observed->init(*params));
+  Index::Pointer index = observed;
+  ASSERT_EQ(0, index->open(path, {storage, true}));
+  std::vector<float> row(kPqDimension);
+  std::mt19937 random(963);
+  std::normal_distribution<float> value;
+  for (uint32_t i = 0; i < kPqCount; ++i) {
+    for (auto &v : row) v = value(random);
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
+  }
+  ASSERT_EQ(0, index->train());
+  const auto loaded = pool.external_used();
+  // A second search must borrow and return the same entity.
+  std::thread repeat([&] {
+    auto query =
+        IVFQueryParamBuilder().with_nprobe(3).with_topk(kPqTopK).build();
+    SearchResult result;
+    const VectorData input{DenseVector{row.data()}};
+    ASSERT_EQ(0, index->search(input, query, &result));
+    auto first = observed->last_entity;
+    std::array<int64_t, kPqTopK> ids;
+    ASSERT_EQ(0, index->search_internal_ids(input, query, ids.data(), nullptr));
+    ASSERT_EQ(0, index->search(input, query, &result));
+    ASSERT_FALSE(first.expired());
+    EXPECT_EQ(first.lock(), observed->last_entity.lock());
+  });
+  repeat.join();
+  EXPECT_TRUE(observed->last_entity.expired());
+  EXPECT_EQ(loaded, pool.external_used());
+
+  // Direct search, successful refinement, and an error after acquisition.
+  for (float scale : {0.0f, 2.0f, -1.0f}) {
+    SCOPED_TRACE(scale);
+    auto query =
+        IVFQueryParamBuilder().with_nprobe(3).with_topk(kPqTopK).build();
+    if (scale != 0) {
+      query->refiner_param = std::make_shared<RefinerParam>();
+      query->refiner_param->reference_index = index;
+      query->refiner_param->scale_factor_ = scale;
+    }
+    std::promise<int> done;
+    std::promise<void> release;
+    std::thread worker([&] {
+      SearchResult result;
+      done.set_value(
+          index->search(VectorData{DenseVector{row.data()}}, query, &result));
+      release.get_future().wait();
+    });
+    auto join = ailego::ScopeGuard::Make([&] {
+      release.set_value();
+      worker.join();
+    });
+    ASSERT_EQ(scale < 0 ? core::IndexError_InvalidArgument : 0,
+              done.get_future().get());
+    // Only a successful call can leave an idle context. Close must release
+    // it and its model even while the worker stays alive.
+    if (scale < 0) {
+      EXPECT_EQ(loaded, pool.external_used());
+    } else {
+      auto entity = observed->last_entity.lock();
+      ASSERT_TRUE(entity);
+      EXPECT_FALSE(entity->query_distance().valid());
+    }
+    ASSERT_EQ(0, index->close());
+    EXPECT_TRUE(observed->last_entity.expired());
+    EXPECT_EQ(baseline, pool.external_used());
+    ASSERT_EQ(0, index->open(path, {storage, false}));
+    EXPECT_EQ(loaded, pool.external_used());
+  }
+
+  // Measure the budgeted scratch token allocated by each provider segment
+  // clone. Warm the query context first so its own clones are out of scope.
+  auto segment = observed->storage_->get(core::IVF_INVERTED_BODY_SEG_ID);
+  ASSERT_TRUE(segment);
+  const auto before = pool.external_used();
+  auto clone = segment->clone();
+  ASSERT_TRUE(clone);
+  const auto scratch = pool.external_used() - before;
+  ASSERT_GT(scratch, 0u);
+  clone.reset();
+  segment.reset();
+
+  auto query = IVFQueryParamBuilder()
+                   .with_nprobe(3)
+                   .with_topk(1)
+                   .with_fetch_vector(true)
+                   .build();
+  query->bf_pks = std::make_shared<std::vector<uint64_t>>(1, 1);
+  const VectorData input{DenseVector{row.data()}};
+  SearchResult result;
+  auto search = [&] { return index->search(input, query, &result); };
+  ASSERT_EQ(0, search());
+  ASSERT_EQ(1u, result.reverted_vector_list_.size());
+  query->filter = std::make_shared<IndexFilter>();
+  query->filter->set([](uint64_t) { return true; });
+  AllocationProbe fault{scratch, false, 1};
+  fault.aligned = true;
+  ASSERT_EQ(0, fault.run(search));
+  EXPECT_EQ(0, fault.hits.load());
+  EXPECT_TRUE(result.doc_list_.empty());
+  EXPECT_TRUE(result.reverted_vector_list_.empty());
+
+  query->filter.reset();
+  EXPECT_EQ(core::IndexError_NoMemory, fault.run(search));
+  EXPECT_EQ(1, fault.hits.load());
+  EXPECT_TRUE(observed->last_entity.expired());
+  ASSERT_EQ(0, search());
+  ASSERT_EQ(1u, result.reverted_vector_list_.size());
+  ASSERT_EQ(0, index->close());
+}
+
+// Writeback staging and page metadata depend on the storage backend.
+uint32_t PagedPqSampleCount(uint32_t dim) {
+  for (uint32_t count = 1025; count <= 65536; count = 2 * count - 1) {
+    const size_t bytes = 3UL * count * dim * sizeof(float);
+    if (bytes > core::TemporaryBufferStorage::EstimatedOverheadBytes(bytes))
+      return count;
+  }
+  return 0;
+}
+
+TEST(IVFPqStorage, PreservesSuppliedTrainingOptionsAndDefersSdc) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr uint32_t dim = 24, chunks = 6;
+  core::IndexQueryMeta qmeta(core::IndexMeta::DT_FP32, dim);
+  auto heap =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          dim);
+  auto buffered = std::make_shared<BufferedInput>(qmeta, "ivf_options.input");
+  std::mt19937 rng(963);
+  std::normal_distribution<float> value;
+  ailego::NumericalVector<float> row(dim);
+  for (uint32_t i = 0; i < kPqCount; ++i) {
+    for (uint32_t j = 0; j < dim; ++j) row[j] = value(rng);
+    heap->emplace(i, row);
+    ASSERT_EQ(0, buffered->add(i, row.data()));
+  }
+  ASSERT_EQ(0, buffered->prepare());
+
+  ailego::Params descriptor;
+  descriptor.set("num_chunk", chunks);
+  auto training = descriptor;
+  training.set("use_zero_mean", true);
+  training.set("rotate_type", std::string("opq"));
+  training.set("opq_iter", 1U);
+  training.set("opq_pq_iter", 1U);
+  training.set("thread_count", 2U);
+  ailego::Params options;
+  options.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
+
+  for (const auto *name :
+       {"PqInt4Quantizer", "PqInt8Quantizer", "PqFastQuantizer"}) {
+    SCOPED_TRACE(name);
+    core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+    meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+    meta.set_quantizer(name, 0, descriptor);
+    for (bool pooled : {false, true}) {
+      SCOPED_TRACE(pooled);
+      core::IndexHolder::Pointer input = heap;
+      if (pooled) input = buffered;
+      auto pq = core::IndexFactory::CreateQuantizer(name);
+      ASSERT_TRUE(pq);
+      ASSERT_EQ(0, pq->init(meta, training));
+      // init already includes the rotation. Training adds the global mean.
+      const size_t expected = pq->serialized_size() + dim * sizeof(float);
+      auto builder = core::IndexFactory::CreateBuilder("IVFBuilder");
+      ASSERT_TRUE(builder);
+      ASSERT_EQ(0, builder->init(meta, options, pq));
+      ASSERT_EQ(0, builder->train(input));
+      const size_t k =
+          dynamic_cast<turbo::PqInt8Quantizer *>(pq.get()) ? 256 : 16;
+      const size_t table =
+          AllocationProbe::Measure<turbo::PqModel::Vector<float>>(
+              [&](auto &v) { v.resize(chunks * k * k); });
+      AllocationProbe sdc{table, false, 0};
+      sdc.aligned = true;
+      ASSERT_EQ(0, sdc.run([&] { return builder->build(input); }));
+      EXPECT_EQ(0, sdc.hits.load());
+      std::string model;
+      ASSERT_EQ(0, pq->serialize(&model));
+      ASSERT_EQ(expected, model.size());
+      auto loaded = core::IndexFactory::CreateQuantizer(name);
+      ASSERT_TRUE(loaded);
+      ASSERT_EQ(0, loaded->configure(meta, descriptor));
+      ASSERT_EQ(0, loaded->deserialize(model));
+      std::string saved;
+      ASSERT_EQ(0, loaded->serialize(&saved));
+      EXPECT_TRUE(model == saved);
+
+      if (pq->type() == turbo::QuantizeType::kPQ) {
+        // Only explicit graph preparation should allocate the pair table.
+        ASSERT_EQ(0, sdc.run([&] { return pq->prepare_build(); }));
+        EXPECT_EQ(1, sdc.hits.load());
+      }
+    }
+  }
+}
+
+template <typename Pq>
+void CheckBufferedSymmetricHandles(const char *name, uint32_t dim, size_t k) {
+  SCOPED_TRACE(name);
+  constexpr uint32_t chunks = 5;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", chunks);
+  params.set("thread_count", 2U);
+  meta.set_quantizer(name, 0, params);
+  core::IndexQueryMeta qmeta(core::IndexMeta::DT_FP32, dim);
+  auto input = std::make_shared<BufferedInput>(qmeta, "ivf_sdc.input");
+  auto other =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          dim);
+  std::mt19937 rng(963);
+  std::normal_distribution<float> value;
+  ailego::NumericalVector<float> row(dim), first(dim), last(dim);
+  for (uint32_t i = 0; i < kPqCount; ++i) {
+    for (uint32_t j = 0; j < dim; ++j) row[j] = value(rng);
+    if (i == 0) first = row;
+    if (i == kPqCount - 1) last = row;
+    ASSERT_EQ(0, input->add(i, row.data()));
+    for (uint32_t j = 0; j < dim; ++j) row[j] *= 0.01f;
+    other->emplace(i, row);
+  }
+  ASSERT_EQ(0, input->prepare());
+  auto pq = std::make_shared<Pq>();
+  ASSERT_EQ(0, pq->init(meta, params));
+  auto builder = core::IndexFactory::CreateBuilder("IVFBuilder");
+  ailego::Params options;
+  options.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
+  ASSERT_TRUE(builder);
+  ASSERT_EQ(0, builder->init(meta, options, pq));
+  ASSERT_EQ(0, builder->train(input));
+  ASSERT_EQ(0, builder->build(input));
+  builder.reset();
+
+  std::vector<uint8_t> a(pq->quantized_datapoint_vector_length()), b(a.size());
+  pq->quantize_data(first.data(), a.data());
+  pq->quantize_data(last.data(), b.data());
+  const float expected = pq->calc_distance_dp_dp(a.data(), b.data());
+  ASSERT_GT(expected, 0.0f);
+  const size_t table = AllocationProbe::Measure<turbo::PqModel::Vector<float>>(
+      [&](auto &v) { v.resize(chunks * k * k); });
+  AllocationProbe allocations{table, false, 0};
+  allocations.aligned = true;
+  const size_t before = pool.external_used();
+  std::vector<turbo::DistanceImpl> handles;
+  allocations.run([&] {
+    for (int i = 0; i < 16; ++i)
+      handles.push_back(pq->sym_distance(a.data(), qmeta));
+    return 0;
+  });
+  EXPECT_EQ(0, allocations.hits.load());
+  // Handles share one book. Each owns only its query bytes.
+  EXPECT_LT(pool.external_used(), before + dim * k * sizeof(float));
+  auto check = [&](const turbo::DistanceImpl &h) {
+    ASSERT_TRUE(h.valid());
+    EXPECT_FLOAT_EQ(expected, h(b.data()));
+    const void *ptr = b.data();
+    float result;
+    h.batch(&ptr, 1, &result);
+    EXPECT_FLOAT_EQ(expected, result);
+  };
+  check(handles.front());
+  AllocationProbe fail{table, false, 1};
+  fail.aligned = true;
+  EXPECT_EQ(core::IndexError_NoMemory,
+            fail.run([&] { return pq->prepare_build(); }));
+  EXPECT_FLOAT_EQ(expected, pq->calc_distance_dp_dp(a.data(), b.data()));
+  check(handles.front());
+  ASSERT_EQ(0, allocations.run([&] { return pq->prepare_build(); }));
+  ASSERT_EQ(0, allocations.run([&] { return pq->prepare_build(); }));
+  EXPECT_EQ(1, allocations.hits.load());
+  auto prepared = pq->sym_distance(a.data(), qmeta);
+  const float from_table = prepared(b.data());
+  EXPECT_NEAR(expected, from_table, 1e-5f * std::max(1.0f, expected));
+
+  ASSERT_EQ(0, pq->train(other));
+  ASSERT_FLOAT_EQ(expected, handles.front()(b.data()));
+  std::string replacement;
+  ASSERT_EQ(0, pq->serialize(&replacement));
+  ASSERT_EQ(0, pq->deserialize(replacement));
+  check(handles.back());
+  pq.reset();
+  for (const auto &handle : handles) check(handle);
+  EXPECT_FLOAT_EQ(from_table, prepared(b.data()));
+  const size_t retained = pool.external_used();
+  handles.clear();
+  EXPECT_GE(retained, pool.external_used() + dim * k * sizeof(float));
+}
+
+TEST(IVFPqStorage, SymmetricHandlesRetainCodebookWithoutBuildingTables) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  // Odd packed code length for PQ4 and non-uniform chunk widths for PQ8.
+  CheckBufferedSymmetricHandles<turbo::PqInt4Quantizer>("PqInt4Quantizer", 40,
+                                                        16);
+  CheckBufferedSymmetricHandles<turbo::PqInt8Quantizer>("PqInt8Quantizer", 43,
+                                                        256);
+}
+
+TEST(IVFPqStorage, BufferedRebuildPublishesOnlyOnSuccess) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr uint32_t dim = 128;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", 8U);
+  params.set("thread_count", 2U);
+  meta.set_quantizer("PqInt8Quantizer", 0, params);
+  auto input = std::make_shared<BufferedInput>(
+      core::IndexQueryMeta(core::IndexMeta::DT_FP32, dim), "ivf_rebuild.input");
+  std::mt19937 rng(963);
+  std::normal_distribution<float> value;
+  ailego::NumericalVector<float> row(dim);
+  auto seed =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          dim);
+  const auto count = PagedPqSampleCount(dim);
+  ASSERT_GT(count, 0U);
+  for (size_t i = 0; i < count; ++i) {
+    for (size_t j = 0; j < dim; ++j) row[j] = value(rng);
+    if (i < kPqCount) seed->emplace(i, row);
+    ASSERT_EQ(0, input->add(i, row.data()));
+  }
+  ASSERT_EQ(0, input->prepare());
+  auto original = core::IndexFactory::CreateQuantizer(meta.quantizer_name());
+  ASSERT_TRUE(original);
+  ASSERT_EQ(0, original->init(meta, params));
+  ASSERT_EQ(0, original->train(seed));
+  std::string saved;
+  ASSERT_EQ(0, original->serialize(&saved));
+
+  using Budget = ailego::AllocationBudget;
+  using Bytes = ailego::ConditionalBudgetedVector<uint8_t>;
+  for (auto source : {Budget::kHeap, Budget::kWorkspace}) {
+    SCOPED_TRACE(static_cast<int>(source));
+    auto pq = core::IndexFactory::CreateQuantizer(meta.quantizer_name());
+    ASSERT_TRUE(pq);
+    pq->set_memory_policy(source);
+    ASSERT_EQ(0, pq->configure(meta, params));
+    ASSERT_EQ(0, pq->deserialize(saved));
+    ailego::Params options;
+    options.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
+    auto builder = core::IndexFactory::CreateBuilder("IVFBuilder");
+    ASSERT_TRUE(builder);
+    ASSERT_EQ(0, builder->init(meta, options, pq));
+    ASSERT_EQ(0, builder->train(input));
+
+    const size_t book = AllocationProbe::Measure<Bytes>(
+        [&](auto &v) { v.resize(dim * 256 * sizeof(float)); });
+    AllocationProbe fail{book, false, 1};
+    fail.aligned = true;
+    EXPECT_EQ(core::IndexError_NoMemory,
+              fail.run([&] { return builder->build(input); }));
+    EXPECT_EQ(1, fail.hits.load());
+    EXPECT_EQ(source, pq->memory_policy());
+    std::string after;
+    EXPECT_EQ(0, pq->serialize(&after));
+    EXPECT_TRUE(saved == after);
+
+    // Both reader policies must page the same input and skip the SDC table.
+    const size_t samples = AllocationProbe::Measure<Bytes>(
+        [&](auto &v) { v.resize(count * dim * sizeof(float)); });
+    AllocationProbe resident{samples, false, 1};
+    resident.aligned = true;
+    const size_t before = pool.external_used();
+    ASSERT_EQ(0, resident.run([&] { return builder->build(input); }));
+    EXPECT_EQ(0, resident.hits.load());
+    EXPECT_LT(pool.external_used(), before + 8UL * 256 * 256 * sizeof(float));
+    EXPECT_EQ(Budget::kWorkspace, pq->memory_policy());
+    EXPECT_EQ(0, pq->serialize(&after));
+    EXPECT_TRUE(saved != after);
+
+    // Reusing the model with a heap input must release the workspace again.
+    auto heap = core::IndexFactory::CreateBuilder("IVFBuilder");
+    ASSERT_TRUE(heap);
+    ASSERT_EQ(0, heap->init(meta, options, pq));
+    ASSERT_EQ(0, heap->train(seed));
+    ASSERT_EQ(0, heap->build(seed));
+    EXPECT_EQ(Budget::kHeap, pq->memory_policy());
+  }
+}
+
+TEST(IVFPqStorage, BufferedTrainingAndHeapReloadShareCodebookFormat) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+  constexpr uint32_t dim = 129;
+  const auto count = PagedPqSampleCount(dim);
+  ASSERT_GT(count, 0U);
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", 4U);
+  params.set("thread_count", 2U);
+  params.set("precompute_sdc", false);
+  std::vector<float> row(dim);
+  std::string blob, expected(4, '\0');
+  {
+    auto input = std::make_shared<BufferedInput>(
+        core::IndexQueryMeta(core::IndexMeta::DT_FP32, dim),
+        "ivf_pq_scratch.input");
+    std::mt19937 rng(963);
+    std::normal_distribution<float> values;
+    for (uint32_t i = 0; i < count; ++i) {
+      for (auto &v : row) v = values(rng);
+      ASSERT_EQ(0, input->add(i, row.data()));
+    }
+    ASSERT_EQ(0, input->prepare());
+    turbo::PqInt8Quantizer pq;
+    static bool paged;
+    paged = false;
+    pq.set_memory_policy(ailego::AllocationBudget::kWorkspace);
+    ASSERT_EQ(0, pq.init(meta, params));
+    auto scratch = [](size_t bytes, auto *out) {
+      const int ret = core::CreatePqScratch(bytes, out);
+      paged = *out != nullptr;
+      return ret;
+    };
+    ASSERT_EQ(0, turbo::PqTraining::Train(pq, input, 2, scratch));
+    ASSERT_TRUE(paged);
+    ASSERT_EQ(0, pq.serialize(&blob));
+    pq.quantize_data(row.data(), expected.data());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+  auto heap = core::IndexFactory::CreateQuantizer("PqInt8Quantizer");
+  ASSERT_NE(nullptr, heap);
+  ASSERT_EQ(0, heap->init(meta, params));
+  ASSERT_EQ(0, heap->deserialize(blob));
+  std::string actual(4, '\0');
+  heap->quantize_data(row.data(), actual.data());
+  EXPECT_EQ(expected, actual);
+  EXPECT_EQ(baseline, pool.external_used());
 }
 
 TEST(IVFPqStorage, PackedBlocksAcrossPages) {

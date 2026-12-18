@@ -237,39 +237,44 @@ core::IndexContext::Pointer &Index::acquire_context() {
   return context_list[context_index_];
 }
 
-// An idle DiskANN context belongs to its index and thread. Active contexts
+// An idle context belongs to its index and thread. Active contexts
 // are owned by individual calls, including calls made from a query callback.
-struct Index::DiskAnnContextRegistry {
+struct Index::QueryContextRegistry {
   std::mutex mutex;
   std::map<std::thread::id, core::IndexContext::Pointer> idle;
 };
 
-struct Index::ThreadDiskAnnContexts {
-  std::weak_ptr<DiskAnnContextRegistry> latest;
+void Index::reset_query_contexts(bool enabled) {
+  query_contexts_ =
+      enabled ? std::make_shared<QueryContextRegistry>() : nullptr;
+}
 
-  void release(const std::shared_ptr<DiskAnnContextRegistry> &registry) {
+struct Index::ThreadQueryContexts {
+  std::weak_ptr<QueryContextRegistry> latest;
+
+  void release(const std::shared_ptr<QueryContextRegistry> &registry) {
     std::lock_guard<std::mutex> lock(registry->mutex);
     registry->idle.erase(std::this_thread::get_id());
   }
 
-  ~ThreadDiskAnnContexts() {
+  ~ThreadQueryContexts() {
     if (auto owner = latest.lock()) release(owner);
   }
 };
 
-Index::ThreadDiskAnnContexts &Index::thread_diskann_contexts() {
-  thread_local ThreadDiskAnnContexts cache;
+Index::ThreadQueryContexts &Index::thread_query_contexts() {
+  thread_local ThreadQueryContexts cache;
   return cache;
 }
 
 Index::QueryContext::QueryContext(Index &index) : index_(index) {
-  const auto &registry = index_.diskann_contexts_;
+  const auto &registry = index_.query_contexts_;
   if (!registry) {
     context_ = &index_.acquire_context();
     status_ = *context_ ? 0 : core::IndexError_Runtime;
     return;
   }
-  auto &cache = Index::thread_diskann_contexts();
+  auto &cache = Index::thread_query_contexts();
   if (auto previous = cache.latest.lock(); previous && previous != registry) {
     cache.release(previous);
   }
@@ -277,21 +282,24 @@ Index::QueryContext::QueryContext(Index &index) : index_(index) {
   {
     std::lock_guard<std::mutex> lock(registry->mutex);
     auto slot = registry->idle.find(std::this_thread::get_id());
-    if (slot != registry->idle.end()) diskann_ = std::move(slot->second);
+    if (slot != registry->idle.end()) owned_ = std::move(slot->second);
   }
-  status_ =
-      diskann_ ? 0 : index_.streamer_->create_context_with_status(diskann_);
+  try {
+    status_ = owned_ ? 0 : index_.streamer_->create_context_with_status(owned_);
+  } catch (const std::bad_alloc &) {
+    status_ = core::IndexError_NoMemory;
+  }
 }
 
 Index::QueryContext::~QueryContext() {
-  const auto &registry = index_.diskann_contexts_;
-  if (!reusable_ || !diskann_ || !registry ||
-      Index::thread_diskann_contexts().latest.lock() != registry)
+  const auto &registry = index_.query_contexts_;
+  if (!reusable_ || !owned_ || !registry ||
+      Index::thread_query_contexts().latest.lock() != registry)
     return;
   try {
     std::lock_guard<std::mutex> lock(registry->mutex);
     auto &slot = registry->idle[std::this_thread::get_id()];
-    if (!slot) slot = std::move(diskann_);
+    if (!slot) slot = std::move(owned_);
   } catch (const std::bad_alloc &) {
     // Reuse is optional. The result has already succeeded.
   }
@@ -529,8 +537,10 @@ int Index::init_pq_quantizer(const QuantizerParam &param,
   params.set("opq_pq_iter", pq->opq_pq_iter);
   proxima_index_meta_.set_quantizer(name, 0, params);
   *quantizer = core::IndexFactory::CreateQuantizer(name);
-  return *quantizer ? (*quantizer)->init(proxima_index_meta_, params)
-                    : core::IndexError_NoExist;
+  if (!*quantizer) return core::IndexError_NoExist;
+  if (index_param.index_type == IndexType::kIVF)
+    return (*quantizer)->configure(proxima_index_meta_, params);
+  return (*quantizer)->init(proxima_index_meta_, params);
 }
 
 int Index::init_converter_reformer(const std::string &converter_name,
@@ -564,9 +574,9 @@ int Index::init_converter_reformer(const std::string &converter_name,
 
 int Index::init(const BaseIndexParam &param) {
   param_ = param;  // will lose the original type info
-  if (param.index_type == IndexType::kDiskAnn && !diskann_contexts_) {
+  if (is_diskann() && !query_contexts_) {
     try {
-      diskann_contexts_ = std::make_shared<DiskAnnContextRegistry>();
+      reset_query_contexts(true);
     } catch (const std::bad_alloc &) {
       return core::IndexError_NoMemory;
     }
@@ -945,9 +955,9 @@ int Index::close() {
     context_list[context_index_].reset();
     context_index_ = std::numeric_limits<size_t>::max();
   }
-  if (diskann_contexts_) {
-    std::lock_guard<std::mutex> lock(diskann_contexts_->mutex);
-    diskann_contexts_->idle.clear();
+  if (query_contexts_) {
+    std::lock_guard<std::mutex> lock(query_contexts_->mutex);
+    query_contexts_->idle.clear();
   }
   if (storage_) {
     if (const int ret = storage_->close(); ailego_unlikely(ret != 0)) {
@@ -984,6 +994,8 @@ int Index::flush() {
     return core::IndexError_Runtime;
   }
   if (buffered_input_ && !is_trained_) return buffered_input_->flush();
+  // A published IVF build may still be waiting for reader admission.
+  if (!streamer_) return core::IndexError_NoReady;
   if (const int ret = streamer_->flush(0); ailego_unlikely(ret != 0)) {
     LOG_ERROR("Failed to flush streamer");
     return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
@@ -1088,7 +1100,7 @@ int Index::search(const VectorData &vector_data,
   if (acquired.status() != 0 || !context) return acquired.status();
   SearchResult diskann_result;
   SearchResult *output = result;
-  if (diskann_contexts_) result = &diskann_result;
+  if (is_diskann()) result = &diskann_result;
 
   int prepare_ret = _prepare_for_search(vector_data, search_param, context);
   if (prepare_ret != 0) {
@@ -1169,11 +1181,12 @@ int Index::search(const VectorData &vector_data,
   if (context) {
     context->reset();
   }
-  if (diskann_contexts_ && ret == 0) *output = std::move(diskann_result);
+  if (is_diskann() && ret == 0) *output = std::move(diskann_result);
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
-  if (!diskann_contexts_) throw;
+  // Buffered IVF PQ can also exhaust the budget while collecting vectors.
+  if (!query_contexts_) throw;
   return core::IndexError_NoMemory;
 }
 
@@ -1424,8 +1437,9 @@ int Index::_refine_dense_candidates(
     }
   }
 
-  auto &context = acquire_context();
-  if (!context) return core::IndexError_Runtime;
+  QueryContext acquired(*this);
+  auto &context = acquired.get();
+  if (acquired.status() != 0 || !context) return acquired.status();
   context->set_topk(search_param->topk);
   context->set_fetch_vector(search_param->fetch_vector);
   if (search_param->filter && search_param->filter->is_valid()) {
@@ -1460,6 +1474,7 @@ int Index::_refine_dense_candidates(
   if (context) {
     context->reset();
   }
+  acquired.keep_on_success(ret);
   return ret;
 }
 
