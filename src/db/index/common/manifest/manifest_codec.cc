@@ -123,6 +123,7 @@ constexpr uint32_t kDataType = 2;
 constexpr uint32_t kDimension = 3;
 constexpr uint32_t kNullable = 4;
 constexpr uint32_t kIndexParams = 5;
+constexpr uint32_t kFlatContiguousMemory = 6;
 }  // namespace f_field
 namespace f_collection {
 constexpr uint32_t kName = 1;
@@ -798,6 +799,9 @@ void ManifestCodec::EncodeFieldSchema(const FieldSchema &field,
     EncodeIndexParams(index_params.get(), &payload);
     w.put_message(f_field::kIndexParams, payload);
   }
+  if (field.flat_contiguous_memory()) {
+    w.put_bool(f_field::kFlatContiguousMemory, true);
+  }
 }
 
 FieldSchema::Ptr ManifestCodec::DecodeFieldSchema(std::string_view buf) {
@@ -820,6 +824,9 @@ FieldSchema::Ptr ManifestCodec::DecodeFieldSchema(std::string_view buf) {
         break;
       case f_field::kIndexParams:
         field->set_index_params(DecodeIndexParams(r.bytes()));
+        break;
+      case f_field::kFlatContiguousMemory:
+        field->set_flat_contiguous_memory(r.bool_value());
         break;
       default:
         break;

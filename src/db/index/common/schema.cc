@@ -33,6 +33,10 @@ std::unordered_map<DataType, std::set<QuantizeType>> quantize_type_map = {
       QuantizeType::RABITQ, QuantizeType::UNIFORM_UINT7,
       QuantizeType::UNIFORM_UINT8, QuantizeType::UNIFORM_UINT4,
       QuantizeType::PQ}},
+    {DataType::VECTOR_FP16,
+     {QuantizeType::INT4, QuantizeType::INT8, QuantizeType::UNIFORM_UINT7,
+      QuantizeType::UNIFORM_UINT8, QuantizeType::UNIFORM_UINT4,
+      QuantizeType::PQ}},
     // {DataType::VECTOR_FP64, {QuantizeType::FP16}},
     {DataType::SPARSE_VECTOR_FP32, {QuantizeType::FP16}},
 };
@@ -73,6 +77,11 @@ Status FieldSchema::validate() const {
   if (data_type_ == DataType::UNDEFINED) {
     return Status::InvalidArgument("Invalid schema for field[", name_,
                                    "]: data_type must not be UNDEFINED");
+  }
+  if (flat_contiguous_memory_ && !is_dense_vector()) {
+    return Status::InvalidArgument(
+        "Invalid schema for field[", name_,
+        "]: flat_contiguous_memory requires a dense vector field");
   }
   if (is_vector_field()) {
     auto is_sparse = is_sparse_vector();
@@ -177,12 +186,21 @@ Status FieldSchema::validate() const {
 
       if (vector_index_params->quantize_type() != QuantizeType::UNDEFINED) {
         const auto quantize_type = vector_index_params->quantize_type();
+        if (data_type_ == DataType::VECTOR_FP16 &&
+            index_params_->type() == IndexType::DISKANN) {
+          return Status::InvalidArgument(
+              "Invalid schema for field[", name_,
+              "]: DiskANN with VECTOR_FP16 uses its built-in PQ. "
+              "Leave quantize_type unset. Received ",
+              QuantizeTypeCodeBook::AsString(quantize_type));
+        }
         if (quantize_type == QuantizeType::PQ) {
           const auto &pq = vector_index_params->quantizer_param();
-          if (data_type_ != DataType::VECTOR_FP32) {
+          if (data_type_ != DataType::VECTOR_FP32 &&
+              data_type_ != DataType::VECTOR_FP16) {
             return Status::InvalidArgument(
                 "Invalid schema for field[", name_,
-                "]: PQ requires VECTOR_FP32 data_type; got ",
+                "]: PQ requires VECTOR_FP32/VECTOR_FP16 data_type; got ",
                 DataTypeCodeBook::AsString(data_type_));
           }
           if (static_cast<uint32_t>(pq.num_chunk()) > dimension_) {
@@ -274,6 +292,10 @@ std::string FieldSchema::to_string() const {
       << ",data_type:" << DataTypeCodeBook::AsString(data_type_)
       << ",nullable:" << (nullable_ ? "true" : "false")
       << ",dimension:" << dimension_;
+  if (is_dense_vector()) {
+    oss << ",flat_contiguous_memory:"
+        << (flat_contiguous_memory_ ? "true" : "false");
+  }
 
   if (index_params_) {
     oss << ",index_params:" << index_params_->to_string();
@@ -299,7 +321,9 @@ std::string FieldSchema::to_string_formatted(int indent_level) const {
 
   if (is_vector_field()) {
     if (is_dense_vector()) {
-      oss << indent(indent_level + 1) << "dimension: " << dimension_ << ",\n";
+      oss << indent(indent_level + 1) << "dimension: " << dimension_ << ",\n"
+          << indent(indent_level + 1) << "flat_contiguous_memory: "
+          << (flat_contiguous_memory_ ? "true" : "false") << ",\n";
     }
   } else {
     oss << indent(indent_level + 1)

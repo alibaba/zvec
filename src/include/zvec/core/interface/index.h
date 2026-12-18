@@ -204,6 +204,9 @@ class ZVEC_CORE_API Index {
 
   int _sparse_add(const VectorData &vector, const uint32_t doc_id,
                   core::IndexContext::Pointer &context);
+  const void *prepare_dense_input(const void *vector,
+                                  std::string *fp32_buffer) const;
+  int restore_dense_output(std::string *vector) const;
   int _dense_add(const VectorData &vector, const uint32_t doc_id,
                  core::IndexContext::Pointer &context);
   int _sparse_search(const VectorData &query,
@@ -368,6 +371,7 @@ class ZVEC_CORE_API Index {
   bool is_trained_{false};
   // Trained streaming quantizers open their empty target after merge training.
   bool pending_quantizer_training_{false};
+  bool promote_fp16_input_{false};
   // Unique documents accepted into the in-memory IVF or DiskANN build input.
   std::atomic<uint32_t> doc_cache_count_{0};
   // Published doc count retained across kDumped while the output reader is
@@ -383,7 +387,7 @@ class ZVEC_CORE_API Index {
   BaseIndexParam param_;
   ailego::Params proxima_index_params_{};
   core::IndexMeta proxima_index_meta_{};  // IndexQueryMeta + other index config
-  core::IndexQueryMeta input_vector_meta_;     // input
+  core::IndexQueryMeta input_vector_meta_;  // input to the quantizer/streamer
   core::IndexQueryMeta streamer_vector_meta_;  // after reformer.convert()
 
   core::IndexBuilder::Pointer builder_{};

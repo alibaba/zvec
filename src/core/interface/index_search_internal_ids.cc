@@ -300,8 +300,9 @@ int Index::_normalize_buffer_scores(const VectorData &vector_data,
                            output_scores[i]);
   }
   const auto &dense_vector = std::get<DenseVector>(vector_data.vector);
-  const int ret =
-      reformer_->normalize(dense_vector.data, input_vector_meta_, documents);
+  std::string fp32_buffer;
+  const void *input = prepare_dense_input(dense_vector.data, &fp32_buffer);
+  const int ret = reformer_->normalize(input, input_vector_meta_, documents);
   if (ret != 0) return ret;
   for (size_t i = 0; i < count; ++i) {
     output_scores[i] = documents[i].score();

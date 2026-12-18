@@ -1379,7 +1379,8 @@ TEST(FieldSchemaTest, IvfPqValidatesLayoutAndSupportedIndex) {
         QuantizerParam(true, 4, 4, false, 2, 0)}) {
     EXPECT_FALSE(check(qp).ok());
   }
-  EXPECT_FALSE(check(QuantizerParam(), 16, DataType::VECTOR_FP16).ok());
+  EXPECT_TRUE(check(QuantizerParam(), 16, DataType::VECTOR_FP16).ok());
+  EXPECT_FALSE(check(QuantizerParam(), 16, DataType::VECTOR_INT8).ok());
   EXPECT_FALSE(
       check(QuantizerParam(), 16, DataType::VECTOR_FP32, MetricType::MIPSL2)
           .ok());

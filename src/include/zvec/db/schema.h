@@ -53,17 +53,20 @@ class ZVEC_API FieldSchema {
               std::nullptr_t)
       : FieldSchema(name, type, nullable, IndexParams::Ptr(nullptr)) {}
   FieldSchema(const std::string &name, DataType type, uint32_t dimension,
-              bool nullable, const IndexParams::Ptr &index_params = nullptr)
+              bool nullable, const IndexParams::Ptr &index_params = nullptr,
+              bool flat_contiguous_memory = false)
       : name_(name),
         data_type_(type),
         nullable_(nullable),
         dimension_(dimension),
+        flat_contiguous_memory_(flat_contiguous_memory),
         index_params_(index_params ? index_params->clone() : nullptr) {}
   FieldSchema(const FieldSchema &other)
       : name_(other.name_),
         data_type_(other.data_type_),
         nullable_(other.nullable_),
         dimension_(other.dimension_),
+        flat_contiguous_memory_(other.flat_contiguous_memory_),
         index_params_(other.index_params_ ? other.index_params_->clone()
                                           : nullptr) {}
   FieldSchema &operator=(const FieldSchema &other) {
@@ -72,6 +75,7 @@ class ZVEC_API FieldSchema {
       data_type_ = other.data_type_;
       nullable_ = other.nullable_;
       dimension_ = other.dimension_;
+      flat_contiguous_memory_ = other.flat_contiguous_memory_;
       index_params_ =
           other.index_params_ ? other.index_params_->clone() : nullptr;
     }
@@ -94,6 +98,7 @@ class ZVEC_API FieldSchema {
 
     return name_ == other.name_ && data_type_ == other.data_type_ &&
            nullable_ == other.nullable_ && dimension_ == other.dimension_ &&
+           flat_contiguous_memory_ == other.flat_contiguous_memory_ &&
            index_params_equal;
   }
 
@@ -166,6 +171,15 @@ class ZVEC_API FieldSchema {
 
   uint32_t dimension() const {
     return dimension_;
+  }
+
+  // Controls the unquantized Flat index used for storage and refinement.
+  bool flat_contiguous_memory() const {
+    return flat_contiguous_memory_;
+  }
+
+  void set_flat_contiguous_memory(bool value) {
+    flat_contiguous_memory_ = value;
   }
 
   IndexType index_type() const {
@@ -277,6 +291,7 @@ class ZVEC_API FieldSchema {
   DataType data_type_{DataType::UNDEFINED};
   bool nullable_{false};
   uint32_t dimension_{0U};
+  bool flat_contiguous_memory_{false};
   IndexParams::Ptr index_params_;
 };
 

@@ -31,13 +31,16 @@ void ZVecPySchemas::Initialize(pybind11::module_ &parent) {
 void ZVecPySchemas::bind_field_schema(py::module_ &m) {
   py::class_<FieldSchema, FieldSchema::Ptr>(m, "_FieldSchema")
       .def(py::init<const std::string &, DataType, uint32_t, bool,
-                    const IndexParams::Ptr &>(),
+                    const IndexParams::Ptr &, bool>(),
            py::arg("name"), py::arg("data_type"), py::arg("dimension") = 0,
-           py::arg("nullable") = false, py::arg("index_param") = nullptr)
+           py::arg("nullable") = false, py::arg("index_param") = nullptr,
+           py::arg("flat_contiguous_memory") = false)
       .def_property_readonly("name", &FieldSchema::name)
       .def_property_readonly("data_type", &FieldSchema::data_type)
       .def_property_readonly("nullable", &FieldSchema::nullable)
       .def_property_readonly("dimension", &FieldSchema::dimension)
+      .def_property_readonly("flat_contiguous_memory",
+                             &FieldSchema::flat_contiguous_memory)
       .def_property_readonly("is_dense_vector", &FieldSchema::is_dense_vector)
       .def_property_readonly("is_sparse_vector", &FieldSchema::is_sparse_vector)
       .def_property_readonly("index_type",
@@ -61,10 +64,11 @@ void ZVecPySchemas::bind_field_schema(py::module_ &m) {
                                   self.dimension(), self.nullable(),
                                   self.index_params()
                                       ? py::cast(self.index_params())
-                                      : py::none());
+                                      : py::none(),
+                                  self.flat_contiguous_memory());
           },
           [](py::tuple t) {
-            if (t.size() != 5) {
+            if (t.size() != 5 && t.size() != 6) {
               throw std::runtime_error(
                   "Invalid tuple size for FieldSchema pickle");
             }
@@ -78,8 +82,10 @@ void ZVecPySchemas::bind_field_schema(py::module_ &m) {
               idx_params = t[4].cast<IndexParams::Ptr>();
             }
 
-            return std::make_shared<FieldSchema>(name, dtype, dim, nullable,
-                                                 idx_params);
+            const bool flat_contiguous_memory =
+                t.size() == 6 && t[5].cast<bool>();
+            return std::make_shared<FieldSchema>(
+                name, dtype, dim, nullable, idx_params, flat_contiguous_memory);
           }));
 }
 
