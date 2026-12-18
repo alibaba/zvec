@@ -1096,9 +1096,9 @@ Result<uint64_t> FtsPostingCursor::position_size(uint64_t offset,
 Result<format::ByteRange> FtsPostingCursor::position_range(bool sequential) {
   const auto &term = term_.metadata();
   if (term.posting_tag == format::PostingTag::kInline) {
-    if (term.inline_tf == 1 && position_block_ == UINT64_MAX) {
-      auto length =
-          position_size(term.positions.offset, term.positions.length, 1);
+    if (term.inline_tf <= format::kBlockDocs && position_block_ == UINT64_MAX) {
+      auto length = position_size(term.positions.offset, term.positions.length,
+                                  term.inline_tf);
       if (!length) {
         return tl::make_unexpected(length.error());
       }

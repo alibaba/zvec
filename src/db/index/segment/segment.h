@@ -172,10 +172,6 @@ class Segment {
 
   virtual bool all_vector_index_ready() const = 0;
 
-  virtual bool has_writing_fts() const {
-    return false;
-  }
-
   virtual Status create_scalar_index(
       const std::vector<std::string> &columns,
       const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,

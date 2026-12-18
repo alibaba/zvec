@@ -261,10 +261,6 @@ class SegmentImpl : public Segment,
 
   bool all_vector_index_ready() const override;
 
-  bool has_writing_fts() const override {
-    return has_writing_fts_.load(std::memory_order_acquire);
-  }
-
   Status create_scalar_index(const std::vector<std::string> &columns,
                              const IndexParams::Ptr &index_params,
                              SegmentMeta::Ptr *new_segment_meta,
@@ -539,7 +535,6 @@ class SegmentImpl : public Segment,
   // FTS index (uses segment-local doc ID)
   FtsIndexer::Ptr fts_indexer_;
   fts::FtsWritingIndex::Ptr writing_fts_;
-  std::atomic<bool> has_writing_fts_{false};
   std::unique_ptr<fts::PreparedFtsDocument> prepared_fts_;
   bool has_fts_{false};
 
@@ -3184,7 +3179,9 @@ void SegmentImpl::publish_fts_seal(PreparedFtsSeal prepared) {
     }
     writing_fts_->retire_checkpoint();
     writing_fts_.reset();
-    has_writing_fts_.store(false, std::memory_order_release);
+  } else if (wal_file_) {
+    wal_file_->remove();
+    wal_file_.reset();
   }
   fts_indexer_ = std::move(prepared.indexer);
   segment_meta_ = std::move(prepared.metadata);
@@ -6696,8 +6693,6 @@ Status SegmentImpl::open_fts_indexers(bool create, bool first_fts) {
         return created.error();
       }
       writing_fts_ = std::move(*created);
-      has_writing_fts_.store(writing_fts_ != nullptr,
-                             std::memory_order_release);
       std::vector<std::string> columns;
       for (const auto &field : collection_schema_->fts_fields()) {
         columns.push_back(field->name());
@@ -6753,8 +6748,6 @@ Status SegmentImpl::open_fts_indexers(bool create, bool first_fts) {
             return opened.error();
           }
           writing_fts_ = std::move(*opened);
-          has_writing_fts_.store(writing_fts_ != nullptr,
-                                 std::memory_order_release);
           break;
         }
         if (block.fts_base_) {
@@ -6799,7 +6792,6 @@ Status SegmentImpl::flush_fts_indexers() {
 Status SegmentImpl::close_fts_indexers() {
   prepared_fts_.reset();
   writing_fts_.reset();
-  has_writing_fts_.store(false, std::memory_order_release);
   if (fts_indexer_) {
     if (need_destroyed_ && fts_indexer_->custom_block()) {
       // Compaction retires the whole segment while queries can still pin its
@@ -6912,7 +6904,6 @@ Status SegmentImpl::migrate_fts_writer() {
     (*next)->publish_checkpoint();
     version_manager_->select_fts_runs(true);
     writing_fts_ = std::move(*next);
-    has_writing_fts_.store(writing_fts_ != nullptr, std::memory_order_release);
     segment_meta_ = std::move(next_meta);
     if (wal_file_) {
       wal_file_->remove();

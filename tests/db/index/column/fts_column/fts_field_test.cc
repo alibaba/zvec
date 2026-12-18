@@ -3104,5 +3104,51 @@ TEST_F(FtsFieldTest, FilteredOrAndTermTopKMatchBatchAcrossModes) {
   }
 }
 
+TEST_F(FtsFieldTest, RawPositionsAndMergeRejectCorruptInlineMultiTfPositions) {
+  build({{"solo", 1, 3}}, 1, 4);
+  rewrite("field.0.positions", [](std::string *bytes) {
+    ASSERT_GE(bytes->size(), 3u);
+    // Replace valid 3-byte deltas with a non-canonical varint so decoding must
+    // reject the payload even though container CRCs remain valid.
+    bytes->replace(0, 3, std::string("\x81\x00\x01", 3));
+  });
+
+  const std::string merged_path = path_ + ".merged";
+  AILEGO_DEFER([&] { std::filesystem::remove(merged_path); });
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto reader = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(reader);
+    auto entry = (*reader)->lookup("solo");
+    ASSERT_TRUE(entry);
+    ASSERT_EQ(format::PostingTag::kInline, entry->metadata().posting_tag);
+    ASSERT_EQ(3u, entry->metadata().inline_tf);
+
+    auto cursor = (*reader)->postings(*entry);
+    ASSERT_TRUE(cursor);
+    auto hit = (*cursor)->next();
+    ASSERT_TRUE(hit);
+    ASSERT_TRUE(hit->has_value());
+    std::string_view encoded;
+    uint32_t single = 0;
+    EXPECT_EQ(StatusCode::INTERNAL_ERROR,
+              (*cursor)->raw_positions(true, &encoded, &single).code());
+
+    auto source = OpenCustomFtsFieldSource(*reader);
+    ASSERT_TRUE(source);
+    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(merged_path));
+    auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
+    ASSERT_TRUE(container);
+    roaring::Roaring deleted;
+    auto merged =
+        MergeFtsField({*source}, deleted, FtsMergePolicy::kCoalesceRuns,
+                      (*reader)->metadata(), container->get(), 0);
+    ASSERT_FALSE(merged);
+    EXPECT_EQ(StatusCode::INTERNAL_ERROR, merged.error().code());
+  }
+}
+
 }  // namespace
 }  // namespace zvec::fts

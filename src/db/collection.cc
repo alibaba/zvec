@@ -2968,10 +2968,7 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
   }
 
   auto segments = get_all_segments_unsafe();
-  const bool need_fts_write_lock =
-      query.target_.get_fts_clause() && writing_segment_ &&
-      writing_segment_->doc_count() > 0 && writing_segment_->has_writing_fts();
-  if (!need_fts_write_lock) {
+  if (!query.target_.get_fts_clause() || options_.read_only_) {
     write_lock.unlock();
   }
   // FTS expressions still require validation when the collection is empty.
@@ -3066,12 +3063,10 @@ Result<std::vector<DocPtrList>> CollectionImpl::collect_subquery_results(
   }
 
   auto segments = get_all_segments_unsafe();
-  const bool need_fts_write_lock =
-      writing_segment_ && writing_segment_->doc_count() > 0 &&
-      writing_segment_->has_writing_fts() &&
-      std::any_of(query.queries.begin(), query.queries.end(),
-                  [](const auto &sub) { return sub.target_.get_fts_clause(); });
-  if (!need_fts_write_lock) {
+  if (options_.read_only_ ||
+      std::none_of(
+          query.queries.begin(), query.queries.end(),
+          [](const auto &sub) { return sub.target_.get_fts_clause(); })) {
     write_lock.unlock();
   }
 

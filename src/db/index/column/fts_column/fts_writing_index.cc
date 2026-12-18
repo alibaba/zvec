@@ -178,6 +178,7 @@ FtsWritingIndex::~FtsWritingIndex() {
   for (auto *job : {&flush_job_, &merge_job_}) {
     if (job->valid()) {
       job->wait();
+      *job = {};
     }
   }
   if (retirement_) {
