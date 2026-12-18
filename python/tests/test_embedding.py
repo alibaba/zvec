@@ -23,6 +23,7 @@ from zvec.extension import (
     BM25EmbeddingFunction,
     DefaultLocalDenseEmbedding,
     DefaultLocalSparseEmbedding,
+    HTTPDenseEmbedding,
     OpenAIDenseEmbedding,
     QwenDenseEmbedding,
     QwenSparseEmbedding,
@@ -90,7 +91,7 @@ class TestQwenDenseEmbedding:
 
         embedding_func = QwenDenseEmbedding(dimension=3, api_key="test_key")
         # Clear cache to avoid interference
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
         result = embedding_func.embed("test text")
 
         assert result == [0.1, 0.2, 0.3]
@@ -112,7 +113,7 @@ class TestQwenDenseEmbedding:
         mock_require_module.return_value = mock_dashscope
 
         embedding_func = QwenDenseEmbedding(dimension=128, api_key="test_key")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
 
         with pytest.raises(ValueError):
             embedding_func.embed("test text")
@@ -128,7 +129,7 @@ class TestQwenDenseEmbedding:
         mock_require_module.return_value = mock_dashscope
 
         embedding_func = QwenDenseEmbedding(dimension=128, api_key="test_key")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
 
         with pytest.raises(ValueError):
             embedding_func.embed("test text")
@@ -254,7 +255,7 @@ class TestQwenSparseEmbedding:
 
         embedding_func = QwenSparseEmbedding(dimension=1024, api_key="test_key")
         # Clear cache to avoid interference
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
         result = embedding_func.embed("test text")
 
         # Verify result is a dict
@@ -302,7 +303,7 @@ class TestQwenSparseEmbedding:
         embedding_func = QwenSparseEmbedding(
             dimension=1024, encoding_type="document", api_key="test_key"
         )
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
         result = embedding_func.embed("test document")
 
         assert isinstance(result, dict)
@@ -337,7 +338,7 @@ class TestQwenSparseEmbedding:
         mock_require_module.return_value = mock_dashscope
 
         embedding_func = QwenSparseEmbedding(dimension=1024, api_key="test_key")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
         result = embedding_func.embed("test sorting")
 
         # Verify keys are sorted
@@ -382,7 +383,7 @@ class TestQwenSparseEmbedding:
         mock_require_module.return_value = mock_dashscope
 
         embedding_func = QwenSparseEmbedding(dimension=1024, api_key="test_key")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
         result = embedding_func.embed("test filtering")
 
         # Only positive values should remain
@@ -400,7 +401,7 @@ class TestQwenSparseEmbedding:
         mock_require_module.return_value = mock_dashscope
 
         embedding_func = QwenSparseEmbedding(dimension=1024, api_key="test_key")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
 
         with pytest.raises(ValueError, match="DashScope API error"):
             embedding_func.embed("test text")
@@ -416,7 +417,7 @@ class TestQwenSparseEmbedding:
         mock_require_module.return_value = mock_dashscope
 
         embedding_func = QwenSparseEmbedding(dimension=1024, api_key="test_key")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
 
         with pytest.raises(ValueError, match="Expected exactly 1 embedding"):
             embedding_func.embed("test text")
@@ -435,7 +436,7 @@ class TestQwenSparseEmbedding:
         mock_require_module.return_value = mock_dashscope
 
         embedding_func = QwenSparseEmbedding(dimension=1024, api_key="test_key")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
 
         with pytest.raises(
             ValueError, match="'sparse_embedding' field is missing or not a list"
@@ -462,7 +463,7 @@ class TestQwenSparseEmbedding:
         mock_require_module.return_value = mock_dashscope
 
         embedding_func = QwenSparseEmbedding(dimension=1024, api_key="test_key")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
 
         # Test calling the function directly
         result = embedding_func("test text")
@@ -477,7 +478,7 @@ class TestQwenSparseEmbedding:
         mock_require_module.return_value = mock_dashscope
 
         embedding_func = QwenSparseEmbedding(dimension=1024, api_key="test_key")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
 
         with pytest.raises(RuntimeError, match="Failed to call DashScope API"):
             embedding_func.embed("test text")
@@ -628,7 +629,7 @@ class TestOpenAIDenseEmbedding:
         mock_require_module.return_value = mock_openai
 
         embedding_func = OpenAIDenseEmbedding(dimension=3, api_key="sk-test")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
         result = embedding_func.embed("test text")
 
         assert result == [0.1, 0.2, 0.3]
@@ -655,7 +656,7 @@ class TestOpenAIDenseEmbedding:
         embedding_func = OpenAIDenseEmbedding(
             model="text-embedding-ada-002", api_key="sk-test"
         )
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
         result = embedding_func.embed("test text")
 
         assert len(result) == 1536
@@ -682,7 +683,7 @@ class TestOpenAIDenseEmbedding:
         mock_require_module.return_value = mock_openai
 
         embedding_func = OpenAIDenseEmbedding(api_key="sk-test")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
 
         with pytest.raises(RuntimeError, match="Failed to call OpenAI API"):
             embedding_func.embed("test text")
@@ -704,7 +705,7 @@ class TestOpenAIDenseEmbedding:
         mock_require_module.return_value = mock_openai
 
         embedding_func = OpenAIDenseEmbedding(api_key="sk-test")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
 
         with pytest.raises(ValueError, match="no embedding data returned"):
             embedding_func.embed("test text")
@@ -729,7 +730,7 @@ class TestOpenAIDenseEmbedding:
         mock_require_module.return_value = mock_openai
 
         embedding_func = OpenAIDenseEmbedding(dimension=1536, api_key="sk-test")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
 
         with pytest.raises(ValueError, match="Dimension mismatch"):
             embedding_func.embed("test text")
@@ -753,7 +754,7 @@ class TestOpenAIDenseEmbedding:
         mock_require_module.return_value = mock_openai
 
         embedding_func = OpenAIDenseEmbedding(api_key="sk-test")
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
 
         # Test calling the function directly
         result = embedding_func("test text")
@@ -781,7 +782,7 @@ class TestOpenAIDenseEmbedding:
         embedding_func = OpenAIDenseEmbedding(
             api_key="sk-test", base_url="https://custom.openai.com/"
         )
-        embedding_func.embed.cache_clear()
+        embedding_func._embed_cached.cache_clear()
         result = embedding_func.embed("test text")
 
         # Verify client was created with custom base URL
@@ -1853,7 +1854,7 @@ class TestBM25EmbeddingFunction:
 
             bm25 = BM25EmbeddingFunction(encoding_type="query")
             # Clear LRU cache to ensure fresh call
-            bm25.embed.cache_clear()
+            bm25._embed_cached.cache_clear()
             result = bm25.embed("cat purr loud")
 
             # Verify result structure
@@ -1889,7 +1890,7 @@ class TestBM25EmbeddingFunction:
             mock_require.return_value = mock_dashtext
 
             bm25 = BM25EmbeddingFunction(encoding_type="document")
-            bm25.embed.cache_clear()
+            bm25._embed_cached.cache_clear()
             result = bm25.embed("document text")
 
             assert result == {10: 1.5, 20: 2.3}
@@ -1950,7 +1951,7 @@ class TestBM25EmbeddingFunction:
             mock_require.return_value = mock_dashtext
 
             bm25 = BM25EmbeddingFunction()
-            bm25.embed.cache_clear()
+            bm25._embed_cached.cache_clear()
 
             # Test callable interface
             result = bm25("test query")
@@ -1978,7 +1979,7 @@ class TestBM25EmbeddingFunction:
             mock_require.return_value = mock_dashtext
 
             bm25 = BM25EmbeddingFunction()
-            bm25.embed.cache_clear()
+            bm25._embed_cached.cache_clear()
             result = bm25.embed("test query")
 
             # Verify keys are sorted
@@ -2010,7 +2011,7 @@ class TestBM25EmbeddingFunction:
             mock_require.return_value = mock_dashtext
 
             bm25 = BM25EmbeddingFunction()
-            bm25.embed.cache_clear()
+            bm25._embed_cached.cache_clear()
             result = bm25.embed("test")
 
             # Only positive token should be in result
@@ -2097,3 +2098,31 @@ class TestBM25EmbeddingFunction:
 
         # Verify properties
         assert bm25_custom.corpus_size == 4
+
+
+class TestHTTPDenseEmbeddingCache:
+    def test_mutating_returned_vector_does_not_poison_cache(self):
+        import io
+        import json as json_module
+
+        body = json_module.dumps(
+            {"data": [{"embedding": [0.1, 0.2, 0.3]}]}
+        ).encode()
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req)
+            return io.BytesIO(body)
+
+        embedding_func = HTTPDenseEmbedding(base_url="http://localhost:1234")
+        with patch(
+            "zvec.extension.http_embedding_function.urllib.request.urlopen",
+            side_effect=fake_urlopen,
+        ):
+            first = embedding_func.embed("hello")
+            first.append(9.9)
+            first[0] = -1.0
+            second = embedding_func.embed("hello")
+
+        assert second == [0.1, 0.2, 0.3]
+        assert len(calls) == 1

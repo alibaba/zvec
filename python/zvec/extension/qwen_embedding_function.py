@@ -178,8 +178,12 @@ class QwenDenseEmbedding(QwenFunctionBase, DenseEmbeddingFunction[TEXT]):
         """Make the embedding function callable."""
         return self.embed(input)
 
-    @lru_cache(maxsize=10)
     def embed(self, input: TEXT) -> DenseVectorType:
+        # Return a copy so callers cannot mutate the cached vector.
+        return list(self._embed_cached(input))
+
+    @lru_cache(maxsize=10)
+    def _embed_cached(self, input: TEXT) -> DenseVectorType:
         """Generate dense embedding vector for the input text.
 
         This method calls the DashScope TextEmbedding API to convert input text
@@ -421,8 +425,12 @@ class QwenSparseEmbedding(QwenFunctionBase, SparseEmbeddingFunction[TEXT]):
         """Make the embedding function callable."""
         return self.embed(input)
 
-    @lru_cache(maxsize=10)
     def embed(self, input: TEXT) -> SparseVectorType:
+        # Return a copy so callers cannot mutate the cached vector.
+        return dict(self._embed_cached(input))
+
+    @lru_cache(maxsize=10)
+    def _embed_cached(self, input: TEXT) -> SparseVectorType:
         """Generate sparse embedding vector for the input text.
 
         This method calls the DashScope TextEmbedding API with sparse output type

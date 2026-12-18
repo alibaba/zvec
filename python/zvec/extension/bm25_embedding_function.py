@@ -283,8 +283,12 @@ class BM25EmbeddingFunction(SparseEmbeddingFunction[TEXT]):
         """
         return self.embed(input)
 
-    @lru_cache(maxsize=10)
     def embed(self, input: TEXT) -> SparseVectorType:
+        # Return a copy so callers cannot mutate the cached vector.
+        return dict(self._embed_cached(input))
+
+    @lru_cache(maxsize=10)
+    def _embed_cached(self, input: TEXT) -> SparseVectorType:
         """Generate BM25 sparse embedding for the input text.
 
         This method computes BM25 scores for the input text using DashText's

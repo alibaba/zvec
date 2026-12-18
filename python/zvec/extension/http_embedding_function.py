@@ -105,8 +105,12 @@ class HTTPDenseEmbedding(DenseEmbeddingFunction[TEXT]):
         """Make the embedding function callable."""
         return self.embed(input)
 
-    @lru_cache(maxsize=256)
     def embed(self, input: TEXT) -> DenseVectorType:
+        # Return a copy so callers cannot mutate the cached vector.
+        return list(self._embed_cached(input))
+
+    @lru_cache(maxsize=256)
+    def _embed_cached(self, input: TEXT) -> DenseVectorType:
         """Generate a dense embedding vector for the input text.
 
         Results are cached (LRU, up to 256 entries) so repeated strings
