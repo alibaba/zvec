@@ -1045,6 +1045,8 @@ TEST_P(ManifestFailureTest,
   EXPECT_EQ(reopened->at("p1003")->get<int32_t>("computed"), 3009);
 }
 
+#if GTEST_HAS_DEATH_TEST
+
 class ManifestSaveDeathTest : public testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
@@ -1321,6 +1323,8 @@ TEST_P(ManifestSaveDeathTest,
 
 INSTANTIATE_TEST_SUITE_P(PersistedStores, ManifestSaveDeathTest,
                          testing::Bool());
+
+#endif  // GTEST_HAS_DEATH_TEST
 
 class BufferedReadFailureTest : public ForwardFilterCollectionTest {};
 
