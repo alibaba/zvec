@@ -137,6 +137,28 @@ class InvertedSearchResult
   }
 
 
+  const roaring_bitmap_t *roaring_bitmap() const {
+    return bitmap_;
+  }
+
+  // Calls fn(uint32_t id) for every set ID in ascending order while fn returns
+  // true. Returns false if stopped early by fn.
+  template <typename Fn>
+  bool visit_bitmap_ids(Fn &&fn) const {
+    if (!bitmap_) {
+      return true;
+    }
+    roaring_uint32_iterator_t iter;
+    roaring_init_iterator(bitmap_, &iter);
+    while (iter.has_value) {
+      if (!fn(iter.current_value)) {
+        return false;
+      }
+      roaring_advance_uint32_iterator(&iter);
+    }
+    return true;
+  }
+
   void extract_ids(std::vector<uint32_t> *ids) const {
     if (!ids) {
       LOG_ERROR("Failed to extract ids: ids pointer is null");
