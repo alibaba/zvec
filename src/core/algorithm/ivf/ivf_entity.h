@@ -121,11 +121,13 @@ class IVFEntity {
   //! Retrieve the primary keys by local id in heap
   int retrieve_keys(IndexDocumentHeap *heap) const {
     for (auto &it : heap->mutable_container()) {
-      uint64_t key = this->get_key(it.index());
-      if (key == kInvalidKey) {
+      IndexStorage::MemoryBlock data;
+      const auto *key = get_keys(it.index(), 1, data);
+      if (!key) return keys_->read_error();
+      if (*key == kInvalidKey) {
         return IndexError_ReadData;
       }
-      it.set_key(key);
+      it.set_key(*key);
     }
 
     return 0;
