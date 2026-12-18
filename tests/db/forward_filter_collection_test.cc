@@ -652,6 +652,116 @@ TEST_P(ForwardFilterCollectionTest, FlushRetryViaInsertPreservesPhysicalRows) {
 
 #endif
 
+TEST_P(ForwardFilterCollectionTest,
+       FailedSegmentCreateDuringSwitchPreservesRowAndRecoversOnUpsert) {
+  namespace fs = std::filesystem;
+  CollectionSchema schema("switch_create_failure");
+  schema.set_max_doc_count_per_segment(1000);
+  schema.add_field(
+      std::make_shared<FieldSchema>("value", DataType::INT32, false,
+                                    std::make_shared<InvertIndexParams>(true)));
+  auto created = Collection::CreateAndOpen(
+      path_, schema, CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  collection_ = std::move(*created);
+
+  std::vector<Doc> seed(3);
+  for (int i = 0; i < 3; ++i) {
+    seed[i].set_pk("p" + std::to_string(i + 1));
+    seed[i].set<int32_t>("value", i + 1);
+  }
+  auto inserted = collection_->insert(seed);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  for (const auto &status : *inserted) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+
+  // Segment IDs are allocated monotonically (shared with lock-free optimize):
+  // pre-create directory 1 so add_column() fails in CreateAndOpen() after
+  // dump() seals segment 0, and directory 2 so the first upsert() retry is
+  // rejected before a subsequent retry succeeds on segment 3.
+  const auto blocker_1 = fs::path(path_) / "1";
+  const auto blocker_2 = fs::path(path_) / "2";
+  ASSERT_TRUE(fs::create_directory(blocker_1));
+  ASSERT_TRUE(fs::create_directory(blocker_2));
+
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, false);
+  ASSERT_FALSE(collection_->add_column(extra, "value * 2", {1}).ok());
+
+  auto query_filter = [&](const std::string &filter) {
+    SearchQuery q;
+    q.topk_ = 16;
+    q.filter_ = filter;
+    q.output_fields_ = std::vector<std::string>{"value"};
+    return collection_->query(q);
+  };
+
+  // While next segment creation remains blocked, upsert() must fail before
+  // touching the WAL, ID map, or delete store, leaving the old row intact.
+  std::vector<Doc> replacement(1);
+  replacement[0].set_pk("p3");
+  replacement[0].set<int32_t>("value", 777);
+  auto rejected = collection_->upsert(replacement);
+  ASSERT_FALSE(rejected.has_value());
+
+  auto fetched_old = collection_->fetch({"p3"});
+  ASSERT_TRUE(fetched_old.has_value()) << fetched_old.error().message();
+  ASSERT_NE(fetched_old->at("p3"), nullptr);
+  EXPECT_EQ(fetched_old->at("p3")->get<int32_t>("value"), 3);
+
+  auto old_inv = query_filter("value = 3");
+  ASSERT_TRUE(old_inv.has_value()) << old_inv.error().message();
+  ASSERT_EQ(old_inv->size(), 1u);
+  EXPECT_EQ(old_inv->at(0)->pk(), "p3");
+
+  auto absent_new = query_filter("value = 777");
+  ASSERT_TRUE(absent_new.has_value()) << absent_new.error().message();
+  EXPECT_TRUE(absent_new->empty());
+
+  // Clean up blockers and retry upsert() without reopening: the switch must
+  // resume without dumping segment 0 twice, and the updated row must be
+  // queryable through the inverted index.
+  ASSERT_TRUE(fs::remove(blocker_1));
+  ASSERT_TRUE(fs::remove(blocker_2));
+  auto retried = collection_->upsert(replacement);
+  ASSERT_TRUE(retried.has_value()) << retried.error().message();
+  ASSERT_EQ(retried->size(), 1u);
+  ASSERT_TRUE(retried->at(0).ok()) << retried->at(0).message();
+
+  auto check_updated = [&]() {
+    auto fetched = collection_->fetch({"p3"});
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    ASSERT_NE(fetched->at("p3"), nullptr);
+    EXPECT_EQ(fetched->at("p3")->get<int32_t>("value"), 777);
+
+    auto match_new = query_filter("value = 777");
+    ASSERT_TRUE(match_new.has_value()) << match_new.error().message();
+    ASSERT_EQ(match_new->size(), 1u);
+    EXPECT_EQ(match_new->at(0)->pk(), "p3");
+
+    auto match_old = query_filter("value = 3");
+    ASSERT_TRUE(match_old.has_value()) << match_old.error().message();
+    EXPECT_TRUE(match_old->empty());
+
+    auto match_range = query_filter("value >= 2");
+    ASSERT_TRUE(match_range.has_value()) << match_range.error().message();
+    std::set<std::string> pks;
+    for (const auto &doc : *match_range) {
+      pks.insert(doc->pk());
+    }
+    EXPECT_EQ(pks, (std::set<std::string>{"p2", "p3"}));
+  };
+
+  ASSERT_NO_FATAL_FAILURE(check_updated());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+
+  auto reopened = Collection::Open(path_, CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  collection_ = std::move(*reopened);
+  ASSERT_NO_FATAL_FAILURE(check_updated());
+}
+
 class ManifestFailureTest : public ForwardFilterCollectionTest {
  protected:
   void SetUp() override;

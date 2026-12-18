@@ -152,9 +152,12 @@ class SegmentImpl : public Segment,
 
   bool has_sealed_indexer() const override {
     std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-    return sealed_ ||
-           (invert_indexers_ && invert_indexers_->has_sealed_column()) ||
-           (fts_indexer_ && fts_indexer_->has_sealed_field());
+    return has_sealed_indexer_unsafe();
+  }
+
+  bool is_dumped() const override {
+    std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+    return sealed_;
   }
 
   Status insert(Doc &doc) override;
@@ -335,6 +338,11 @@ class SegmentImpl : public Segment,
   Status flush_unsafe();
   Status cleanup();
   bool ready_for_dump_block();
+  bool has_sealed_indexer_unsafe() const {
+    return sealed_ ||
+           (invert_indexers_ && invert_indexers_->has_sealed_column()) ||
+           (fts_indexer_ && fts_indexer_->has_sealed_field());
+  }
 
   // Helper functions for Open()
   Status load_persist_scalar_blocks();
@@ -2778,8 +2786,12 @@ Status SegmentImpl::flush_unsafe() {
   }
   if (next_delete_suffix) {
     delete_store_->checkpoint_committed();
-    FileHelper::RemoveFile(FileHelper::MakeFilePath(path_, FileID::DELETE_FILE,
-                                                    previous_delete_suffix));
+    try {
+      FileHelper::RemoveFile(FileHelper::MakeFilePath(
+          path_, FileID::DELETE_FILE, previous_delete_suffix));
+    } catch (...) {
+      // Retiring the previous delete snapshot is best effort after commit.
+    }
   }
 
   retired_wal_ = std::move(wal_file_);
@@ -5289,6 +5301,9 @@ Result<Doc::Ptr> SegmentImpl::read_wal_document(WalFile &wal,
 }
 
 Status SegmentImpl::append_wal(const Doc &doc) {
+  if (has_sealed_indexer_unsafe()) {
+    return Status::NotSupported("Segment has been sealed");
+  }
   if (fts_indexer_) {
     auto s = fts_indexer_->prepare_write(doc);
     CHECK_RETURN_STATUS(s);
@@ -5502,11 +5517,16 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
     SegmentID segment_id, uint64_t min_doc_id, const IDMap::Ptr &id_map,
     const DeleteStore::Ptr &delete_store,
     const VersionManager::Ptr &version_manager, const SegmentOptions &options) {
+  auto segment_path = FileHelper::MakeSegmentPath(path, segment_id);
+  // Declared before `segment` so any opened handles close before cleanup
+  // removes a newly created directory on create() failure (required on
+  // Windows).
+  UnpublishedArtifactGuard artifact_guard;
+  auto pending_dir = UnpublishedArtifactGuard::prepare_directory(segment_path);
   auto segment = std::shared_ptr<SegmentImpl>(
       new SegmentImpl(path, schema, SegmentMeta(segment_id), id_map,
                       delete_store, version_manager));
 
-  auto segment_path = FileHelper::MakeSegmentPath(path, segment_id);
   // check or create path
   if (FileHelper::DirectoryExists(segment_path)) {
     return tl::make_unexpected(Status::InternalError(
@@ -5519,10 +5539,12 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
           segment_path, "]"));
     }
   }
+  artifact_guard.arm(pending_dir);
 
   auto s = segment->create(options, min_doc_id);
   CHECK_RETURN_STATUS_EXPECTED(s);
 
+  artifact_guard.disarm();
   return segment;
 }
 

@@ -108,6 +108,11 @@ class Segment {
     return false;
   }
 
+  // True after dump() has completed sealing all indexers for this segment.
+  virtual bool is_dumped() const {
+    return false;
+  }
+
   // ---- Schema and index mutation -----------------------------------------
   // Deferred column DDL handle for Prepare -> Commit -> Disarm -> Publish ->
   // Retire. Prepared state owns unpublished artifacts until disarm() is called.

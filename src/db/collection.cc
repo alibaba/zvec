@@ -214,6 +214,10 @@ class CollectionImpl : public Collection {
   Status switch_to_new_segment_for_writing(
       const CollectionSchema::Ptr &schema = nullptr);
 
+  bool has_pending_segment_switch() const;
+
+  Status commit_pending_segment_switch();
+
   Status publish_pending_segment_switch();
 
   Status ensure_writing_segment_sealed_for_maintenance();
@@ -570,7 +574,7 @@ Status CollectionImpl::sync_wal() {
   bool has_pending_switch = false;
   {
     std::shared_lock write_lock(write_mtx_);
-    has_pending_switch = pending_segment_switch_version_.has_value();
+    has_pending_switch = has_pending_segment_switch();
     segment = writing_segment_;
   }
   if (has_pending_switch) {
@@ -1729,7 +1733,7 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   bool committed = false;
   AILEGO_DEFER([&]() {
     if (!committed) {
-      new_writing_segment.value()->destroy();
+      retire_writing_segment(new_writing_segment.value());
     }
   });
   new_version.reset_writing_segment_meta(new_writing_segment.value()->meta());
@@ -1751,13 +1755,27 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   return Status::OK();
 }
 
-Status CollectionImpl::publish_pending_segment_switch() {
+bool CollectionImpl::has_pending_segment_switch() const {
+  return pending_segment_switch_version_.has_value() ||
+         (writing_segment_ && writing_segment_->has_sealed_indexer());
+}
+
+Status CollectionImpl::commit_pending_segment_switch() {
   if (!pending_segment_switch_version_) {
     return Status::OK();
   }
   auto s = version_manager_->commit(*pending_segment_switch_version_);
   CHECK_RETURN_STATUS(s);
   pending_segment_switch_version_.reset();
+  return Status::OK();
+}
+
+Status CollectionImpl::publish_pending_segment_switch() {
+  auto s = commit_pending_segment_switch();
+  CHECK_RETURN_STATUS(s);
+  if (writing_segment_ && writing_segment_->has_sealed_indexer()) {
+    return switch_to_new_segment_for_writing();
+  }
   return Status::OK();
 }
 
@@ -1772,15 +1790,18 @@ Status CollectionImpl::ensure_writing_segment_sealed_for_maintenance() {
 
 Status CollectionImpl::switch_to_new_segment_for_writing(
     const CollectionSchema::Ptr &schema) {
-  auto s = publish_pending_segment_switch();
+  auto s = commit_pending_segment_switch();
   CHECK_RETURN_STATUS(s);
 
-  if (writing_segment_->doc_count() == 0) {
+  if (!writing_segment_->has_sealed_indexer() &&
+      writing_segment_->doc_count() == 0) {
     return writing_segment_->flush();
   }
 
-  s = writing_segment_->dump();
-  CHECK_RETURN_STATUS(s);
+  if (!writing_segment_->is_dumped()) {
+    s = writing_segment_->dump();
+    CHECK_RETURN_STATUS(s);
+  }
 
   // when create new segment, segment meta should create a first new block
   // meta
@@ -1796,7 +1817,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   bool installed = false;
   AILEGO_DEFER([&]() {
     if (!installed) {
-      new_segment.value()->destroy();
+      retire_writing_segment(new_segment.value());
     }
   });
 
@@ -1816,7 +1837,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   pending_segment_switch_version_ = std::move(version);
   installed = true;
 
-  return publish_pending_segment_switch();
+  return commit_pending_segment_switch();
 }
 
 Result<WriteResults> CollectionImpl::delete_(
