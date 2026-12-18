@@ -214,6 +214,10 @@ class CollectionImpl : public Collection {
   Status switch_to_new_segment_for_writing(
       const CollectionSchema::Ptr &schema = nullptr);
 
+  Status publish_pending_segment_switch();
+
+  Status ensure_writing_segment_sealed_for_maintenance();
+
   Status commit_schema_change_with_new_writing_segment(
       const CollectionSchema::Ptr &new_schema,
       const Segment::Ptr &old_writing_segment, Version new_version,
@@ -366,6 +370,10 @@ class CollectionImpl : public Collection {
 
   // writing segment
   Segment::Ptr writing_segment_;
+  // Uncommitted version from a segment switch whose manifest save failed.
+  // Must be committed before accepting new writes, syncs, or further switches.
+  // Guarded by write_mtx_ (or exclusive schema_handle_mtx_).
+  std::optional<Version> pending_segment_switch_version_;
   // non-writing segments, sort by doc_id range
   SegmentManager::Ptr segment_manager_;
 
@@ -559,8 +567,16 @@ Status CollectionImpl::sync_wal() {
   CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS(closed_, false);
   Segment::Ptr segment;
+  bool has_pending_switch = false;
   {
     std::shared_lock write_lock(write_mtx_);
+    has_pending_switch = pending_segment_switch_version_.has_value();
+    segment = writing_segment_;
+  }
+  if (has_pending_switch) {
+    std::lock_guard write_lock(write_mtx_);
+    auto s = publish_pending_segment_switch();
+    CHECK_RETURN_STATUS(s);
     segment = writing_segment_;
   }
   if (!segment) {
@@ -574,6 +590,8 @@ Status CollectionImpl::flush_unsafe() {
     return Status::InternalError(
         "flush writing segment failed because writing segment is nullptr");
   }
+  auto s = publish_pending_segment_switch();
+  CHECK_RETURN_STATUS(s);
   return writing_segment_->flush();
 }
 
@@ -694,10 +712,8 @@ Status CollectionImpl::create_index(const std::string &column_name,
   // forbidden writing until index is ready
   std::lock_guard write_lock(write_mtx_);
 
-  if (writing_segment_->has_record()) {
-    s = switch_to_new_segment_for_writing();
-    CHECK_RETURN_STATUS(s);
-  }
+  s = ensure_writing_segment_sealed_for_maintenance();
+  CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
   Version new_version = version_manager_->get_current_version();
@@ -874,10 +890,8 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   // forbidden writing until index is ready
   std::lock_guard write_lock(write_mtx_);
 
-  if (writing_segment_->has_record()) {
-    s = switch_to_new_segment_for_writing();
-    CHECK_RETURN_STATUS(s);
-  }
+  s = ensure_writing_segment_sealed_for_maintenance();
+  CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
   Version new_version = version_manager_->get_current_version();
@@ -1001,12 +1015,8 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
     CHECK_CLOSED_RETURN_STATUS(closed_, false);
 
-    if (writing_segment_->has_record()) {
-      auto s = switch_to_new_segment_for_writing();
-      if (!s.ok()) {
-        return s;
-      }
-    }
+    auto s = ensure_writing_segment_sealed_for_maintenance();
+    CHECK_RETURN_STATUS(s);
 
     persist_segments =
         get_all_persist_segments();  // will not return writing segment
@@ -1074,6 +1084,9 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     // zero here.
     std::unique_lock schema_lock(schema_handle_mtx_);
     std::lock_guard write_lock(write_mtx_);
+
+    s = publish_pending_segment_switch();
+    CHECK_RETURN_STATUS(s);
 
     Version new_version = version_manager_->get_current_version();
 
@@ -1406,10 +1419,8 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   s = new_schema->add_field(field_copy);
   CHECK_RETURN_STATUS(s);
 
-  if (writing_segment_->has_record()) {
-    s = switch_to_new_segment_for_writing();
-    CHECK_RETURN_STATUS(s);
-  }
+  s = ensure_writing_segment_sealed_for_maintenance();
+  CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
   Version new_version = version_manager_->get_current_version();
@@ -1466,10 +1477,8 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
   s = new_schema->drop_field(column_name);
   CHECK_RETURN_STATUS(s);
 
-  if (writing_segment_->has_record()) {
-    s = switch_to_new_segment_for_writing();
-    CHECK_RETURN_STATUS(s);
-  }
+  s = ensure_writing_segment_sealed_for_maintenance();
+  CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
   Version new_version = version_manager_->get_current_version();
@@ -1535,10 +1544,8 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   s = new_schema->alter_field(column_name, field_copy);
   CHECK_RETURN_STATUS(s);
 
-  if (writing_segment_->has_record()) {
-    s = switch_to_new_segment_for_writing();
-    CHECK_RETURN_STATUS(s);
-  }
+  s = ensure_writing_segment_sealed_for_maintenance();
+  CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
   Version new_version = version_manager_->get_current_version();
@@ -1646,6 +1653,11 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
   // TODO: The granularity of the write_lock is too coarse.
   std::lock_guard write_lock(write_mtx_);
 
+  {
+    auto s = publish_pending_segment_switch();
+    CHECK_RETURN_STATUS_EXPECTED(s);
+  }
+
   WriteResults results;
   // validate write batch size
   if (docs.size() > kMaxWriteBatchSize) {
@@ -1739,16 +1751,35 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   return Status::OK();
 }
 
+Status CollectionImpl::publish_pending_segment_switch() {
+  if (!pending_segment_switch_version_) {
+    return Status::OK();
+  }
+  auto s = version_manager_->commit(*pending_segment_switch_version_);
+  CHECK_RETURN_STATUS(s);
+  pending_segment_switch_version_.reset();
+  return Status::OK();
+}
+
+Status CollectionImpl::ensure_writing_segment_sealed_for_maintenance() {
+  auto s = publish_pending_segment_switch();
+  CHECK_RETURN_STATUS(s);
+  if (writing_segment_->has_record()) {
+    return switch_to_new_segment_for_writing();
+  }
+  return Status::OK();
+}
+
 Status CollectionImpl::switch_to_new_segment_for_writing(
     const CollectionSchema::Ptr &schema) {
+  auto s = publish_pending_segment_switch();
+  CHECK_RETURN_STATUS(s);
+
   if (writing_segment_->doc_count() == 0) {
     return writing_segment_->flush();
   }
 
-  auto s = writing_segment_->dump();
-  CHECK_RETURN_STATUS(s);
-
-  s = segment_manager_->add_segment(writing_segment_);
+  s = writing_segment_->dump();
   CHECK_RETURN_STATUS(s);
 
   // when create new segment, segment meta should create a first new block
@@ -1762,23 +1793,30 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   if (!new_segment) {
     return new_segment.error();
   }
+  bool installed = false;
+  AILEGO_DEFER([&]() {
+    if (!installed) {
+      new_segment.value()->destroy();
+    }
+  });
 
   Version version = version_manager_->get_current_version();
-  auto writing_segment_meta = writing_segment_->meta();
-  writing_segment_->remove_writing_forward_block();
-  s = version.add_persisted_segment_meta(writing_segment_meta);
+  auto persisted_meta =
+      std::make_shared<SegmentMeta>(*writing_segment_->meta());
+  persisted_meta->remove_writing_forward_block();
+  s = version.add_persisted_segment_meta(persisted_meta);
   CHECK_RETURN_STATUS(s);
-
-  writing_segment_ = new_segment.value();
-  version.reset_writing_segment_meta(writing_segment_->meta());
+  version.reset_writing_segment_meta(new_segment.value()->meta());
   version.set_next_segment_id(segment_id_allocator_.load());
 
-  s = version_manager_->apply(version);
+  s = segment_manager_->add_segment(writing_segment_);
   CHECK_RETURN_STATUS(s);
-  s = version_manager_->flush();
-  CHECK_RETURN_STATUS(s);
+  writing_segment_->remove_writing_forward_block();
+  writing_segment_ = new_segment.value();
+  pending_segment_switch_version_ = std::move(version);
+  installed = true;
 
-  return Status::OK();
+  return publish_pending_segment_switch();
 }
 
 Result<WriteResults> CollectionImpl::delete_(
@@ -1792,6 +1830,10 @@ Result<WriteResults> CollectionImpl::delete_(
 
   // TODO: The granularity of the write_lock is too coarse.
   std::lock_guard write_lock(write_mtx_);
+  {
+    auto s = publish_pending_segment_switch();
+    CHECK_RETURN_STATUS_EXPECTED(s);
+  }
   WriteResults results;
   for (auto &&pk : pks) {
     Status s = writing_segment_->Delete(pk);
@@ -1830,6 +1872,10 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
 
   // TODO: The granularity of the write_lock is too coarse.
   std::lock_guard write_lock(write_mtx_);
+  {
+    auto s = publish_pending_segment_switch();
+    CHECK_RETURN_STATUS(s);
+  }
   for (auto &doc : ret.value()) {
     Status s = writing_segment_->Delete(doc->doc_id());
     if (!s.ok()) {
@@ -2938,10 +2984,8 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
     } else {
       // Seal the writing segment so concurrent writes cannot mutate the
       // snapshot; has_record() also covers delete-only segments.
-      if (writing_segment_->has_record()) {
-        auto s = switch_to_new_segment_for_writing();
-        CHECK_RETURN_STATUS_EXPECTED(s);
-      }
+      auto s = ensure_writing_segment_sealed_for_maintenance();
+      CHECK_RETURN_STATUS_EXPECTED(s);
       impl->segments = get_all_persist_segments();
     }
 

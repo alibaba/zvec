@@ -1019,6 +1019,72 @@ class ManifestSaveDeathTest : public testing::TestWithParam<bool> {
     ASSERT_TRUE(collection->close().ok());
   }
 
+  void run_failed_switch_write_and_exit() const {
+    namespace fs = std::filesystem;
+    CollectionSchema schema("switch_death_test");
+    schema.set_max_doc_count_per_segment(1000);
+    schema.add_field(std::make_shared<FieldSchema>(
+        "value", DataType::INT32, false,
+        std::make_shared<InvertIndexParams>(true)));
+    auto created = Collection::CreateAndOpen(
+        path_, schema, CollectionOptions{false, GetParam()});
+    if (!created.has_value()) std::_Exit(2);
+    auto collection = std::move(*created);
+
+    std::vector<Doc> docs(4);
+    for (int i = 0; i < 4; ++i) {
+      docs[i].set_pk("p" + std::to_string(i));
+      docs[i].set<int32_t>("value", i);
+    }
+    auto inserted = collection->insert(docs);
+    if (!inserted.has_value()) std::_Exit(3);
+    for (const auto &s : *inserted) {
+      if (!s.ok()) std::_Exit(4);
+    }
+    if (!collection->flush().ok()) std::_Exit(5);
+
+    uint32_t next_manifest = 0;
+    for (const auto &entry : fs::directory_iterator(path_)) {
+      if (entry.path().stem() == "manifest") {
+        next_manifest = std::max(
+            next_manifest,
+            static_cast<uint32_t>(
+                std::stoul(entry.path().extension().string().substr(1)) + 1));
+      }
+    }
+    if (next_manifest == 0) std::_Exit(6);
+    const std::string blocked =
+        FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, next_manifest);
+    if (!fs::create_directory(blocked)) std::_Exit(7);
+
+    // Fail the segment switch manifest save once during add_column().
+    auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+    const auto failed = collection->add_column(extra, "value * 2", {1});
+    if (failed.ok()) std::_Exit(8);
+
+    // While manifest publication remains blocked, writes and sync_wal must
+    // fail rather than acknowledge rows on an unpublished segment.
+    std::vector<Doc> rejected(1);
+    rejected[0].set_pk("rejected");
+    rejected[0].set<int32_t>("value", 999);
+    if (collection->insert(rejected).has_value()) std::_Exit(9);
+    if (collection->sync_wal().ok()) std::_Exit(10);
+
+    // Once manifest saving recovers, insert() retries the pending switch
+    // before appending and sync_wal() makes the row durable across crash.
+    if (!fs::remove(blocked)) std::_Exit(11);
+    std::vector<Doc> after(1);
+    after[0].set_pk("after_switch");
+    after[0].set<int32_t>("value", 777);
+    auto after_ins = collection->insert(after);
+    if (!after_ins.has_value() || after_ins->size() != 1u ||
+        !after_ins->at(0).ok()) {
+      std::_Exit(12);
+    }
+    if (!collection->sync_wal().ok()) std::_Exit(13);
+    std::_Exit(0);
+  }
+
   std::string path_ = "manifest_save_death_test_dir";
 };
 
@@ -1034,6 +1100,26 @@ TEST_P(ManifestSaveDeathTest, CrashWithStagedTempFilePreservesDataOnRwOpen) {
               ::testing::ExitedWithCode(0), "");
   ASSERT_NO_FATAL_FAILURE(
       verify_immediate_rw_recovery(/*expect_no_tmp=*/false));
+}
+
+TEST_P(ManifestSaveDeathTest,
+       FailedSegmentSwitchRetriesBeforeSyncedWriteSurvivesCrash) {
+  ASSERT_EXIT(run_failed_switch_write_and_exit(), ::testing::ExitedWithCode(0),
+              "");
+  auto reopened = Collection::Open(path_, CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  auto collection = std::move(*reopened);
+
+  auto rows = collection->fetch({"p0", "p3", "rejected", "after_switch"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("p0"), nullptr);
+  ASSERT_NE(rows->at("p3"), nullptr);
+  ASSERT_NE(rows->at("after_switch"), nullptr);
+  EXPECT_EQ(rows->at("p0")->get<int32_t>("value"), 0);
+  EXPECT_EQ(rows->at("p3")->get<int32_t>("value"), 3);
+  EXPECT_EQ(rows->at("after_switch")->get<int32_t>("value"), 777);
+  EXPECT_TRUE(!rows->count("rejected") || !rows->at("rejected"));
+  ASSERT_TRUE(collection->close().ok());
 }
 
 INSTANTIATE_TEST_SUITE_P(PersistedStores, ManifestSaveDeathTest,
