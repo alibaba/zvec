@@ -170,8 +170,12 @@ class OpenAIDenseEmbedding(OpenAIFunctionBase, DenseEmbeddingFunction[TEXT]):
         """Make the embedding function callable."""
         return self.embed(input)
 
-    @lru_cache(maxsize=10)
     def embed(self, input: TEXT) -> DenseVectorType:
+        # Return a copy so callers cannot mutate the cached vector.
+        return list(self._embed_cached(input))
+
+    @lru_cache(maxsize=10)
+    def _embed_cached(self, input: TEXT) -> DenseVectorType:
         """Generate dense embedding vector for the input text.
 
         This method calls the OpenAI Embeddings API to convert input text
