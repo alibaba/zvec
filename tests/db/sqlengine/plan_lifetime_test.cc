@@ -1,5 +1,6 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
+#include <sys/stat.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <set>
@@ -26,15 +28,64 @@
 #include "db/sqlengine/sqlengine.h"
 #include "zvec/db/collection.h"
 #include "mock_segment.h"
+#include "../fts_rollover_test_helper.h"
 
 namespace {
 thread_local std::size_t g_fail_next_alloc_bytes = 0;
 thread_local std::size_t g_fail_alloc_skip = 0;
+thread_local std::size_t g_fail_min_alloc_bytes = 0;
 thread_local std::size_t g_fail_any_alloc_countdown = 0;
+thread_local const char *g_fail_alloc_once_path_nonempty = nullptr;
+thread_local const char *g_fail_alloc_require_path_missing = nullptr;
+thread_local std::size_t g_fail_alloc_after_path_countdown = 0;
+thread_local std::size_t g_fail_alloc_after_path_min_size = 0;
+thread_local std::size_t g_fail_alloc_after_path_max_size = 0;
+
+bool PathExists(const char *path) {
+#if defined(_WIN32)
+  struct _stat st {};
+  return _stat(path, &st) == 0;
+#else
+  struct stat st {};
+  return stat(path, &st) == 0;
+#endif
+}
+
+bool PathExistsNonEmpty(const char *path) {
+#if defined(_WIN32)
+  struct _stat st {};
+  return _stat(path, &st) == 0 && st.st_size > 0;
+#else
+  struct stat st {};
+  return stat(path, &st) == 0 && st.st_size > 0;
+#endif
+}
 }  // namespace
 
 void *operator new(std::size_t size) {
+  if (g_fail_alloc_once_path_nonempty != nullptr &&
+      (g_fail_alloc_after_path_min_size == 0 ||
+       size >= g_fail_alloc_after_path_min_size) &&
+      (g_fail_alloc_after_path_max_size == 0 ||
+       size <= g_fail_alloc_after_path_max_size) &&
+      PathExistsNonEmpty(g_fail_alloc_once_path_nonempty) &&
+      (g_fail_alloc_require_path_missing == nullptr ||
+       !PathExists(g_fail_alloc_require_path_missing))) {
+    if (g_fail_alloc_after_path_countdown <= 1) {
+      g_fail_alloc_once_path_nonempty = nullptr;
+      g_fail_alloc_require_path_missing = nullptr;
+      g_fail_alloc_after_path_countdown = 0;
+      g_fail_alloc_after_path_min_size = 0;
+      g_fail_alloc_after_path_max_size = 0;
+      throw std::bad_alloc();
+    }
+    --g_fail_alloc_after_path_countdown;
+  }
   if (g_fail_any_alloc_countdown != 0 && --g_fail_any_alloc_countdown == 0) {
+    throw std::bad_alloc();
+  }
+  if (g_fail_min_alloc_bytes != 0 && size >= g_fail_min_alloc_bytes) {
+    g_fail_min_alloc_bytes = 0;
     throw std::bad_alloc();
   }
   if (g_fail_next_alloc_bytes != 0 && size == g_fail_next_alloc_bytes) {
@@ -807,16 +858,21 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
   ASSERT_TRUE(seg_res.has_value()) << seg_res.error().message();
   auto seg = seg_res.value();
 
-  for (int i = 0; i < 5; ++i) {
+  for (int i = 0; i < 6; ++i) {
     Doc d;
     d.set_pk("pk_" + std::to_string(i));
     d.set<int32_t>("age", 100 + i);
     d.set<std::string>("content", "alpha beta");
     ASSERT_TRUE(seg->insert(d).ok());
   }
+  // Keep delete_store_ non-empty so live_filter->is_filtered() actually takes
+  // the doc_ids_mtx_ -> get_global_doc_id() path instead of short-circuiting.
+  deletes->mark_deleted(105);
 
   auto live_filter = seg->get_filter();
   ASSERT_NE(live_filter, nullptr);
+  ASSERT_FALSE(live_filter->is_empty());
+  ASSERT_TRUE(live_filter->is_filtered(5));
 
   // Watchdog ensures any deadlock fails loudly instead of hanging CI.
   std::atomic<bool> test_done{false};
@@ -840,18 +896,23 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
   std::condition_variable sync_cv;
   bool in_fts_callback = false;
   bool writer_entering_dump = false;
+  std::atomic<bool> sealing_observed{false};
+  std::atomic<bool> live_filter_checked{false};
   std::atomic<bool> callback_fetch_ok{false};
   std::atomic<bool> insert_rejected_during_seal{false};
 
   // Custom filter invoked inside FtsColumnIndexer::search() while a Roaring
   // TermDocIterator holds cf_counter_ > 0. It waits for dump() to start, then
-  // acquires both doc_ids_mtx_ (via get_filter()) and shared seg_mtx_ (via
-  // segment->fetch()), deterministically exercising the P1-2 AB-BA lock cycle.
+  // deterministically observes sealing_ == true via flush() returning
+  // NOT_SUPPORTED before acquiring both doc_ids_mtx_ (via non-empty live
+  // filter) and shared seg_mtx_ (via segment->fetch()).
   class LockingCallbackFilter : public IndexFilter {
    public:
     LockingCallbackFilter(Segment::Ptr seg, IndexFilter::Ptr live_filter,
                           std::mutex &mtx, std::condition_variable &cv,
                           bool &in_cb, bool &dump_started,
+                          std::atomic<bool> &sealing_seen,
+                          std::atomic<bool> &filter_checked,
                           std::atomic<bool> &fetch_ok,
                           std::atomic<bool> &insert_rejected)
         : seg_(std::move(seg)),
@@ -860,6 +921,8 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
           cv_(cv),
           in_cb_(in_cb),
           dump_started_(dump_started),
+          sealing_seen_(sealing_seen),
+          live_filter_checked_(filter_checked),
           fetch_ok_(fetch_ok),
           insert_rejected_(insert_rejected) {}
 
@@ -871,9 +934,17 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
           cv_.notify_all();
           cv_.wait(lk, [&]() { return dump_started_; });
         }
-        // Let dump() flush under seg_mtx_ and enter FTS seal_all() waiting on
-        // cf_counter_ == 0.
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        // Poll flush() until dump() has set sealing_ = true and released
+        // seg_mtx_ to enter FTS seal_all() (waiting on our cf_counter_ == 0).
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+          if (seg_->flush().code() == StatusCode::NOT_SUPPORTED) {
+            sealing_seen_.store(true, std::memory_order_release);
+            break;
+          }
+          std::this_thread::yield();
+        }
 
         // Verify mutator is rejected while sealing_ is active.
         Doc extra;
@@ -884,8 +955,13 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
         insert_rejected_.store(ins_st.code() == StatusCode::NOT_SUPPORTED,
                                std::memory_order_release);
 
-        // Exercise doc_ids_mtx_ and shared seg_mtx_ while holding cf_counter_.
-        (void)live_filter_->is_filtered(id);
+        // Exercise doc_ids_mtx_ (with non-empty DeleteStore) and shared
+        // seg_mtx_ while holding cf_counter_.
+        const bool deleted_doc_filtered = live_filter_->is_filtered(5);
+        const bool live_doc_filtered = live_filter_->is_filtered(0);
+        live_filter_checked_.store(deleted_doc_filtered && !live_doc_filtered,
+                                   std::memory_order_release);
+
         auto row = seg_->fetch({"age"}, static_cast<int>(id));
         if (row.ok() && *row && (*row)->values.size() == 1 &&
             (*row)->values[0].is_scalar()) {
@@ -896,7 +972,7 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
           }
         }
       }
-      return false;
+      return live_filter_->is_filtered(id);
     }
 
    private:
@@ -906,6 +982,8 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
     std::condition_variable &cv_;
     bool &in_cb_;
     bool &dump_started_;
+    std::atomic<bool> &sealing_seen_;
+    std::atomic<bool> &live_filter_checked_;
     std::atomic<bool> &fetch_ok_;
     std::atomic<bool> &insert_rejected_;
     mutable std::atomic<bool> triggered_{false};
@@ -938,7 +1016,8 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
   params.topk = 10;
   params.filter = std::make_shared<LockingCallbackFilter>(
       seg, live_filter, sync_mtx, sync_cv, in_fts_callback,
-      writer_entering_dump, callback_fetch_ok, insert_rejected_during_seal);
+      writer_entering_dump, sealing_observed, live_filter_checked,
+      callback_fetch_ok, insert_rejected_during_seal);
 
   auto res = seg->fts_search("content", ast, params);
   ASSERT_TRUE(res.has_value()) << res.error().message();
@@ -946,12 +1025,15 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
 
   dumper.join();
   ASSERT_TRUE(dump_status.ok()) << dump_status.message();
+  EXPECT_TRUE(sealing_observed.load(std::memory_order_acquire));
+  EXPECT_TRUE(live_filter_checked.load(std::memory_order_acquire));
   EXPECT_TRUE(callback_fetch_ok.load(std::memory_order_acquire));
   EXPECT_TRUE(insert_rejected_during_seal.load(std::memory_order_acquire));
 
   // Verify sealed BitPacked index remains searchable after dump().
   fts::FtsQueryParams post_params;
   post_params.topk = 10;
+  post_params.filter = live_filter;
   auto post_res = seg->fts_search("content", ast, post_params);
   ASSERT_TRUE(post_res.has_value()) << post_res.error().message();
   EXPECT_EQ(post_res->size(), 5u);
@@ -960,187 +1042,12 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
 TEST(PlanLifetimeTest, ConcurrentFtsQueryUpsertAndSegmentRolloverNoDeadlock) {
   ScopedTempDir tmp("fts_rollover_no_deadlock");
   ASSERT_TRUE(tmp.ok());
-  const std::string path = tmp.path() + "/col";
-  CollectionSchema schema("fts_rollover_no_deadlock");
-  schema.set_max_doc_count_per_segment(1000);
-  ASSERT_TRUE(schema
-                  .add_field(std::make_shared<FieldSchema>(
-                      "age", DataType::INT32, false,
-                      std::make_shared<InvertIndexParams>(true)))
-                  .ok());
-  ASSERT_TRUE(
-      schema
-          .add_field(std::make_shared<FieldSchema>(
-              "content", DataType::STRING, false,
-              std::make_shared<FtsIndexParams>(
-                  "whitespace", std::vector<std::string>{"lowercase"}, "")))
-          .ok());
-  auto created =
-      Collection::CreateAndOpen(path, schema, CollectionOptions{false, true});
-  ASSERT_TRUE(created.has_value()) << created.error().message();
-  auto col = created.value();
-
-  {
-    std::vector<Doc> init;
-    init.reserve(980);
-    for (int i = 0; i < 980; ++i) {
-      Doc d;
-      d.set_pk("pk_" + std::to_string(i));
-      d.set<int32_t>("age", i);
-      d.set<std::string>("content", "alpha common document");
-      init.push_back(std::move(d));
-    }
-    auto ins = col->insert(init);
-    ASSERT_TRUE(ins.has_value()) << ins.error().message();
-    for (const auto &st : *ins) {
-      ASSERT_TRUE(st.ok()) << st.message();
-    }
-  }
-
-  // Watchdog aborts loudly if a deadlock ever regresses instead of hanging CI.
-  std::atomic<bool> test_done{false};
-  std::thread watchdog([&]() {
-    for (int i = 0; i < 600 && !test_done.load(std::memory_order_acquire);
-         ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    if (!test_done.load(std::memory_order_acquire)) {
-      std::abort();
-    }
-  });
-  auto stop_watchdog = ailego::ScopeGuard::Make([&]() {
-    test_done.store(true, std::memory_order_release);
-    if (watchdog.joinable()) {
-      watchdog.join();
-    }
-  });
-
-  std::atomic<bool> stop{false};
-  std::atomic<bool> writing_active{false};
-  std::atomic<int> ready_readers{0};
-  std::atomic<int> query_errors{0};
-  std::atomic<int> bad_results{0};
-  std::atomic<int> completed_queries{0};
-  std::atomic<int> queries_during_rollover{0};
-  std::vector<std::thread> readers;
-  auto join_readers = ailego::ScopeGuard::Make([&]() {
-    stop.store(true, std::memory_order_release);
-    for (auto &th : readers) {
-      if (th.joinable()) {
-        th.join();
-      }
-    }
-  });
-
-  constexpr int kReaderCount = 2;
-  for (int t = 0; t < kReaderCount; ++t) {
-    readers.emplace_back([&, t]() {
-      SearchQuery q;
-      q.topk_ = 10;
-      q.output_fields_ = std::vector<std::string>{"age"};
-      q.target_.field_name_ = "content";
-      FtsClause fts;
-      fts.query_string_ = "alpha OR common";
-      q.target_.clause_ = fts;
-      if (t == 1) {
-        q.filter_ = "age >= 0";
-      }
-      bool signaled_ready = false;
-      while (!stop.load(std::memory_order_acquire)) {
-        const bool during_write =
-            writing_active.load(std::memory_order_acquire);
-        auto r = col->query(q);
-        if (!r.has_value()) {
-          query_errors.fetch_add(1, std::memory_order_relaxed);
-        } else {
-          if (r->empty()) {
-            bad_results.fetch_add(1, std::memory_order_relaxed);
-          } else {
-            for (const auto &doc : *r) {
-              if (!doc || doc->pk().rfind("pk_", 0) != 0 || !doc->has("age") ||
-                  doc->get<int32_t>("age").value() < 0) {
-                bad_results.fetch_add(1, std::memory_order_relaxed);
-                break;
-              }
-            }
-          }
-          completed_queries.fetch_add(1, std::memory_order_relaxed);
-          if (during_write) {
-            queries_during_rollover.fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-        if (!signaled_ready) {
-          signaled_ready = true;
-          ready_readers.fetch_add(1, std::memory_order_release);
-        }
-      }
-    });
-  }
-
-  // Wait until every reader is actively running FTS queries before rollover.
-  while (ready_readers.load(std::memory_order_acquire) < kReaderCount) {
-    std::this_thread::yield();
-  }
-
-  // Trigger first delete via upsert and automatic segment rollover across the
-  // 1000-doc threshold (dump() -> dump_fts_indexers() -> reset_side_cfs())
-  // concurrently with active FTS queries.
-  writing_active.store(true, std::memory_order_release);
-  for (int round = 0; round < 60; ++round) {
-    std::vector<Doc> batch;
-    Doc d;
-    d.set_pk("pk_" + std::to_string(round % 20));
-    d.set<int32_t>("age", round);
-    d.set<std::string>("content", "alpha common updated");
-    batch.push_back(std::move(d));
-    auto up = col->upsert(batch);
-    ASSERT_TRUE(up.has_value()) << up.error().message();
-    for (const auto &st : *up) {
-      ASSERT_TRUE(st.ok()) << st.message();
-    }
-    if (round == 20) {
-      std::this_thread::yield();
-    }
-  }
-  writing_active.store(false, std::memory_order_release);
-
-  stop.store(true, std::memory_order_release);
-  for (auto &th : readers) {
-    th.join();
-  }
-  EXPECT_EQ(query_errors.load(), 0);
-  EXPECT_EQ(bad_results.load(), 0);
-  EXPECT_GT(completed_queries.load(), 0);
-  EXPECT_GT(queries_during_rollover.load(), 0);
-  // Confirm automatic segment rollover actually created segment 1.
-  EXPECT_TRUE(
-      FileHelper::DirectoryExists(FileHelper::MakeSegmentPath(path, 1)));
-
-  // Quiescent post-rollover verification: updated docs appear once with their
-  // final age values (40..59) and superseded versions are invisible.
-  SearchQuery verify;
-  verify.topk_ = 30;
-  verify.output_fields_ = std::vector<std::string>{"age"};
-  verify.target_.field_name_ = "content";
-  verify.target_.clause_ = FtsClause{"updated", ""};
-  auto verify_res = col->query(verify);
-  ASSERT_TRUE(verify_res.has_value()) << verify_res.error().message();
-  ASSERT_EQ(verify_res->size(), 20u);
-  std::unordered_map<std::string, int32_t> seen_ages;
-  for (const auto &doc : *verify_res) {
-    ASSERT_NE(doc, nullptr);
-    EXPECT_TRUE(
-        seen_ages.emplace(doc->pk(), doc->get<int32_t>("age").value()).second)
-        << "Duplicate PK returned: " << doc->pk();
-  }
-  for (int i = 0; i < 20; ++i) {
-    const std::string pk = "pk_" + std::to_string(i);
-    auto it = seen_ages.find(pk);
-    ASSERT_NE(it, seen_ages.end()) << "Missing updated PK: " << pk;
-    EXPECT_EQ(it->second, 40 + i);
-  }
-
-  ASSERT_TRUE(col->close().ok());
+  zvec::test::FtsRolloverTestOptions opts;
+  opts.schema_name = "fts_rollover_no_deadlock";
+  opts.enable_mmap = true;
+  opts.filter_all_readers = false;
+  opts.close_collection = true;
+  zvec::test::RunConcurrentFtsRolloverNoDeadlockTest(tmp.path() + "/col", opts);
 }
 
 TEST(PlanLifetimeTest,
@@ -1532,10 +1439,10 @@ TEST(PlanLifetimeTest, DumpBadAllocDuringRolloverAllowsRetryAndFlush) {
     ASSERT_TRUE(seg->dump().ok());
   }
 
-  // 2. Collection::insert() rollover OOM: fill 1,000 rows, inject
-  // std::bad_alloc during rollover dump() -> flush_unsafe() (after
-  // memory_store_->flush() writes IPC bytes when copying the 3-column writing
-  // block's columns_ vector), then retry insert + flush and verify reopen.
+  // 2. Collection::insert() rollover OOM with FTS enabled: fill 1,000 rows and
+  // flush so seg 0's forward block is already durable, then inject
+  // std::bad_alloc strictly after sealing_ = true inside rollover dump() ->
+  // dump_fts_indexers(), retry insert + flush, and verify reopen.
   ScopedTempDir tmp("dump_bad_alloc_retry");
   ASSERT_TRUE(tmp.ok());
   const std::string col_path = tmp.path() + "/col";
@@ -1545,6 +1452,13 @@ TEST(PlanLifetimeTest, DumpBadAllocDuringRolloverAllowsRetryAndFlush) {
                   .add_field(std::make_shared<FieldSchema>(
                       "age", DataType::INT32, false))
                   .ok());
+  ASSERT_TRUE(
+      schema
+          .add_field(std::make_shared<FieldSchema>(
+              "content", DataType::STRING, false,
+              std::make_shared<FtsIndexParams>(
+                  "whitespace", std::vector<std::string>{"lowercase"}, "")))
+          .ok());
 
   auto created = Collection::CreateAndOpen(col_path, schema,
                                            CollectionOptions{false, true});
@@ -1558,6 +1472,7 @@ TEST(PlanLifetimeTest, DumpBadAllocDuringRolloverAllowsRetryAndFlush) {
       Doc d;
       d.set_pk("pk_" + std::to_string(i));
       d.set<int32_t>("age", i);
+      d.set<std::string>("content", "alpha doc_" + std::to_string(i));
       init.push_back(std::move(d));
     }
     auto ins = col->insert(init);
@@ -1566,52 +1481,35 @@ TEST(PlanLifetimeTest, DumpBadAllocDuringRolloverAllowsRetryAndFlush) {
       ASSERT_TRUE(st.ok()) << st.message();
     }
   }
+  ASSERT_TRUE(col->flush().ok());
 
   std::vector<Doc> extra;
   {
     Doc d;
     d.set_pk("pk_1000");
     d.set<int32_t>("age", 1000);
+    d.set<std::string>("content", "alpha doc_1000");
     extra.push_back(std::move(d));
   }
 
-  auto seg0_ipc_bytes = [&]() {
-    uintmax_t total = 0;
-    const std::string seg0 = FileHelper::MakeSegmentPath(col_path, 0);
-    for (const auto &entry : std::filesystem::directory_iterator(seg0)) {
-      if (entry.is_regular_file() && entry.path().extension() == ".ipc") {
-        total += entry.file_size();
-      }
-    }
-    return total;
-  };
-  const uintmax_t ipc_bytes_before = seg0_ipc_bytes();
-
-  bool threw_after_ipc_flush = false;
-  for (std::size_t skip = 0; skip < 64; ++skip) {
-    bool threw = false;
-    {
-      auto disarm = ailego::ScopeGuard::Make([]() {
-        g_fail_next_alloc_bytes = 0;
-        g_fail_alloc_skip = 0;
-      });
-      g_fail_alloc_skip = skip;
-      g_fail_next_alloc_bytes = 3 * sizeof(std::string);
-      try {
-        auto res = col->insert(extra);
-        if (res.has_value()) {
-          break;
-        }
-      } catch (const std::bad_alloc &) {
-        threw = true;
-      }
-    }
-    if (threw && seg0_ipc_bytes() > ipc_bytes_before) {
-      threw_after_ipc_flush = true;
-      break;
+  // With 1,000 docs flushed in seg 0, the next insert triggers rollover dump()
+  // -> sealing_ = true -> dump_fts_indexers() -> convert_postings_to_bitpacked
+  // which allocates >= 3,500 bytes (doc_lens / posting buffers), far larger
+  // than validating the single tiny extra doc.
+  bool threw_during_rollover = false;
+  {
+    auto disarm =
+        ailego::ScopeGuard::Make([]() { g_fail_min_alloc_bytes = 0; });
+    g_fail_min_alloc_bytes = 3500;
+    try {
+      (void)col->insert(extra);
+    } catch (const std::bad_alloc &) {
+      threw_during_rollover = true;
     }
   }
-  ASSERT_TRUE(threw_after_ipc_flush);
+  ASSERT_TRUE(threw_during_rollover);
+  EXPECT_FALSE(
+      FileHelper::DirectoryExists(FileHelper::MakeSegmentPath(col_path, 1)));
 
   // Retry insert and explicit flush on the same collection: sealing_ must not
   // remain stuck after the thrown exception inside dump().
@@ -1636,7 +1534,103 @@ TEST(PlanLifetimeTest, DumpBadAllocDuringRolloverAllowsRetryAndFlush) {
   ASSERT_NE(fetched->at("pk_999"), nullptr);
   ASSERT_NE(fetched->at("pk_1000"), nullptr);
   EXPECT_EQ(fetched->at("pk_1000")->get<int32_t>("age").value(), 1000);
+  {
+    SearchQuery fq;
+    fq.topk_ = 5;
+    fq.target_.field_name_ = "content";
+    fq.target_.clause_ = FtsClause{"doc_1000", ""};
+    auto fres = col2->query(fq);
+    ASSERT_TRUE(fres.has_value()) << fres.error().message();
+    ASSERT_EQ(fres->size(), 1u);
+    EXPECT_EQ((*fres)[0]->pk(), "pk_1000");
+  }
   ASSERT_TRUE(col2->close().ok());
+
+  // 3. FTS-enabled Segment::dump() OOM after sealing_ = true: pre-flush so
+  // flush_unsafe() returns immediately with zero heap allocations and the first
+  // allocation inside dump() happens after sealing_ = true inside
+  // dump_fts_indexers(). reset_sealing must clear sealing_ so subsequent
+  // flush/insert/dump succeed and the sealed FTS index stays searchable.
+  {
+    ScopedTempDir fts_tmp("seg_dump_fts_sealing_oom");
+    ASSERT_TRUE(fts_tmp.ok());
+    const std::string &fts_path = fts_tmp.path();
+    CollectionSchema fts_schema("seg_dump_fts_sealing_oom");
+    fts_schema.set_max_doc_count_per_segment(1000);
+    ASSERT_TRUE(
+        fts_schema
+            .add_field(std::make_shared<FieldSchema>(
+                "content", DataType::STRING, false,
+                std::make_shared<FtsIndexParams>(
+                    "whitespace", std::vector<std::string>{"lowercase"}, "")))
+            .ok());
+    auto id_map =
+        IDMap::CreateAndOpen("seg_fts_oom", fts_path + "/id_map", true, false);
+    ASSERT_NE(id_map, nullptr);
+    auto deletes = std::make_shared<DeleteStore>("seg_fts_oom");
+    Version v1;
+    v1.set_schema(fts_schema);
+    v1.set_enable_mmap(true);
+    FileHelper::CreateDirectory(fts_path + "/manifest");
+    auto vm = VersionManager::Create(fts_path + "/manifest", v1);
+    ASSERT_TRUE(vm.has_value());
+    SegmentOptions opts;
+    opts.read_only_ = false;
+    opts.enable_mmap_ = true;
+    auto seg_res = Segment::CreateAndOpen(fts_path, fts_schema, 0, 0, id_map,
+                                          deletes, vm.value(), opts);
+    ASSERT_TRUE(seg_res.has_value()) << seg_res.error().message();
+    auto seg = seg_res.value();
+
+    for (int i = 0; i < 5; ++i) {
+      Doc d;
+      d.set_pk("pk_" + std::to_string(i));
+      d.set<std::string>("content", "alpha beta doc_" + std::to_string(i));
+      ASSERT_TRUE(seg->insert(d).ok());
+    }
+    // Pre-flush so wal_file_->has_record() == false; dump() then skips
+    // flush_unsafe() without allocating and sets sealing_ = true before
+    // entering dump_fts_indexers().
+    ASSERT_TRUE(seg->flush().ok());
+
+    bool threw_during_fts_seal = false;
+    for (std::size_t countdown = 1; countdown <= 64; ++countdown) {
+      bool threw = false;
+      {
+        auto disarm =
+            ailego::ScopeGuard::Make([]() { g_fail_any_alloc_countdown = 0; });
+        g_fail_any_alloc_countdown = countdown;
+        try {
+          Status st = seg->dump();
+          if (st.ok()) {
+            break;
+          }
+        } catch (const std::bad_alloc &) {
+          threw = true;
+        }
+      }
+      if (threw) {
+        threw_during_fts_seal = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(threw_during_fts_seal);
+
+    // sealing_ must have been reset by reset_sealing on unwind.
+    ASSERT_TRUE(seg->flush().ok());
+    Doc extra_doc;
+    extra_doc.set_pk("pk_5");
+    extra_doc.set<std::string>("content", "alpha gamma");
+    ASSERT_TRUE(seg->insert(extra_doc).ok());
+    ASSERT_TRUE(seg->dump().ok());
+
+    fts::TermNode ast("alpha");
+    fts::FtsQueryParams params;
+    params.topk = 10;
+    auto search_res = seg->fts_search("content", ast, params);
+    ASSERT_TRUE(search_res.has_value()) << search_res.error().message();
+    EXPECT_EQ(search_res->size(), 6u);
+  }
 }
 
 TEST(PlanLifetimeTest,
@@ -1912,6 +1906,972 @@ TEST(PlanLifetimeTest,
     for (const auto &doc : *fres) {
       EXPECT_NE(doc->pk(), "uid_1");
     }
+  }
+}
+
+TEST(PlanLifetimeTest,
+     DropFtsIndexMultiSegmentFailureRollsBackEarlierSegments) {
+  ScopedTempDir tmp("fts_drop_multi_seg_rollback");
+  ASSERT_TRUE(tmp.ok());
+  const std::string col_path = tmp.path() + "/col";
+  auto fts_params = std::make_shared<FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"lowercase"}, "");
+
+  CollectionSchema schema("fts_drop_multi_seg_rollback");
+  schema.set_max_doc_count_per_segment(1000);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "title", DataType::STRING, false, fts_params))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "content", DataType::STRING, false, fts_params))
+                  .ok());
+  auto created = Collection::CreateAndOpen(col_path, schema,
+                                           CollectionOptions{false, true});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  auto col = created.value();
+
+  // 2001 docs creates persisted seg 0 (1000), persisted seg 1 (1000), and
+  // writing seg 2 (1).
+  constexpr int kTotalDocs = 2001;
+  for (int base = 0; base < kTotalDocs; base += 500) {
+    std::vector<Doc> batch;
+    const int end = std::min(base + 500, kTotalDocs);
+    batch.reserve(end - base);
+    for (int i = base; i < end; ++i) {
+      Doc d;
+      d.set_pk("pk_" + std::to_string(i));
+      d.set<std::string>("title", "headline token_" + std::to_string(i));
+      d.set<std::string>("content", "body marker_" + std::to_string(i));
+      batch.push_back(std::move(d));
+    }
+    auto ins = col->insert(batch);
+    ASSERT_TRUE(ins.has_value()) << ins.error().message();
+    for (const auto &st : *ins) {
+      ASSERT_TRUE(st.ok()) << st.message();
+    }
+  }
+  ASSERT_TRUE(col->flush().ok());
+
+  const std::string seg0_path = FileHelper::MakeSegmentPath(col_path, 0);
+  const std::string seg1_path = FileHelper::MakeSegmentPath(col_path, 1);
+  ASSERT_TRUE(FileHelper::DirectoryExists(seg0_path));
+  ASSERT_TRUE(FileHelper::DirectoryExists(seg1_path));
+
+  auto list_subdirs = [](const std::string &dir) {
+    std::set<std::string> names;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      if (entry.is_directory()) {
+        names.insert(entry.path().filename().string());
+      }
+    }
+    return names;
+  };
+  const auto seg0_dirs_before = list_subdirs(seg0_path);
+  const auto seg1_dirs_before = list_subdirs(seg1_path);
+
+  // Place regular files at candidate next FTS snapshot paths in seg 1 so seg 0
+  // builds its uncommitted snapshot directory while seg 1 fails in
+  // create_snapshot().
+  std::vector<std::string> blocker_files;
+  for (BlockID bid = 0; bid < 32; ++bid) {
+    const std::string candidate = FileHelper::MakeFtsIndexPath(seg1_path, bid);
+    if (!std::filesystem::exists(candidate)) {
+      std::ofstream out(candidate, std::ios::binary);
+      ASSERT_TRUE(out.good());
+      out << "block";
+      blocker_files.push_back(candidate);
+    }
+  }
+  ASSERT_FALSE(blocker_files.empty());
+  auto remove_blockers = ailego::ScopeGuard::Make([&]() {
+    for (const auto &f : blocker_files) {
+      std::error_code ec;
+      std::filesystem::remove(f, ec);
+    }
+  });
+
+  // drop_index("content") keeps "title" FTS so both segments take the snapshot
+  // path. Failure on seg 1 must roll back seg 0's uncommitted FTS dir.
+  Status fail_status = col->drop_index("content");
+  EXPECT_FALSE(fail_status.ok());
+  EXPECT_EQ(list_subdirs(seg0_path), seg0_dirs_before);
+  EXPECT_EQ(list_subdirs(seg1_path), seg1_dirs_before);
+  {
+    auto cur_schema = col->schema();
+    ASSERT_TRUE(cur_schema.has_value());
+    EXPECT_NE(cur_schema->get_field("content")->index_params(), nullptr);
+    EXPECT_NE(cur_schema->get_field("title")->index_params(), nullptr);
+  }
+
+  // Both FTS columns remain searchable across all three segments.
+  for (int doc_idx : {0, 1000, 2000}) {
+    SearchQuery cq;
+    cq.topk_ = 5;
+    cq.target_.field_name_ = "content";
+    cq.target_.clause_ = FtsClause{"marker_" + std::to_string(doc_idx), ""};
+    auto cres = col->query(cq);
+    ASSERT_TRUE(cres.has_value()) << cres.error().message();
+    ASSERT_EQ(cres->size(), 1u);
+    EXPECT_EQ((*cres)[0]->pk(), "pk_" + std::to_string(doc_idx));
+  }
+
+  // Remove blockers and verify retry succeeds cleanly.
+  for (const auto &f : blocker_files) {
+    ASSERT_TRUE(std::filesystem::remove(f));
+  }
+  blocker_files.clear();
+
+  Status retry_status = col->drop_index("content");
+  ASSERT_TRUE(retry_status.ok()) << retry_status.message();
+  {
+    auto cur_schema = col->schema();
+    ASSERT_TRUE(cur_schema.has_value());
+    EXPECT_EQ(cur_schema->get_field("content")->index_params(), nullptr);
+    EXPECT_NE(cur_schema->get_field("title")->index_params(), nullptr);
+  }
+  for (int doc_idx : {0, 1000, 2000}) {
+    SearchQuery tq;
+    tq.topk_ = 5;
+    tq.target_.field_name_ = "title";
+    tq.target_.clause_ = FtsClause{"token_" + std::to_string(doc_idx), ""};
+    auto tres = col->query(tq);
+    ASSERT_TRUE(tres.has_value()) << tres.error().message();
+    ASSERT_EQ(tres->size(), 1u);
+    EXPECT_EQ((*tres)[0]->pk(), "pk_" + std::to_string(doc_idx));
+  }
+  ASSERT_TRUE(col->close().ok());
+}
+
+TEST(PlanLifetimeTest, PostManifestCommitOomPreservesCommittedFtsIndex) {
+  auto fts_params = std::make_shared<FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"lowercase"}, "");
+
+  auto latest_manifest_version = [](const std::string &dir) -> uint64_t {
+    uint64_t max_ver = 0;
+    bool found = false;
+    const std::string prefix = "manifest.";
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      const std::string name = entry.path().filename().string();
+      if (name.rfind(prefix, 0) == 0) {
+        uint64_t ver = std::stoull(name.substr(prefix.size()));
+        if (!found || ver > max_ver) {
+          max_ver = ver;
+          found = true;
+        }
+      }
+    }
+    EXPECT_TRUE(found);
+    return max_ver;
+  };
+
+  // Use a long temp prefix (>22 bytes) so std::filesystem::path(current_path)
+  // in VersionManager::save_locked() -> RemoveFile() allocates beyond SSO, and
+  // a 227-byte collection name so CollectionSchema copies in reload_fts_index()
+  // allocate a distinctive non-power-of-2 size in [228, 248] across all STLs
+  // (avoiding noexcept third-party destructors).
+  ScopedTempDir tmp("fts_post_manifest_commit_oom_recovery");
+  ASSERT_TRUE(tmp.ok());
+  const std::string col_path = tmp.path() + "/collection_dir";
+
+  const std::string unique_schema_name(227, 'm');
+  CollectionSchema schema(unique_schema_name);
+  schema.set_max_doc_count_per_segment(1000);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "title", DataType::STRING, false, fts_params))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "extra", DataType::STRING, false))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "content", DataType::STRING, false))
+                  .ok());
+
+  auto created = Collection::CreateAndOpen(col_path, schema,
+                                           CollectionOptions{false, true});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  auto col = created.value();
+
+  {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 5; ++i) {
+      Doc d;
+      d.set_pk("pk_" + std::to_string(i));
+      d.set<std::string>("title", "headline alpha");
+      d.set<std::string>("extra", "aux gamma");
+      d.set<std::string>("content", "body beta");
+      docs.push_back(std::move(d));
+    }
+    auto ins = col->insert(docs);
+    ASSERT_TRUE(ins.has_value()) << ins.error().message();
+    for (const auto &st : *ins) {
+      ASSERT_TRUE(st.ok()) << st.message();
+    }
+  }
+  ASSERT_TRUE(col->flush().ok());
+
+  auto disarm_all = []() {
+    g_fail_alloc_once_path_nonempty = nullptr;
+    g_fail_alloc_require_path_missing = nullptr;
+    g_fail_alloc_after_path_countdown = 0;
+    g_fail_alloc_after_path_min_size = 0;
+    g_fail_alloc_after_path_max_size = 0;
+  };
+
+  // 1. First create_index("extra") switches seg 0 to persisted and leaves an
+  // empty writing segment with FTS enabled, so subsequent DDL writes exactly
+  // one new manifest (V -> V+1).
+  // Inject std::bad_alloc right after manifest.(V+1) becomes non-empty (during
+  // VersionManager::save_locked() -> FileHelper::RemoveFile(manifest.V)) for
+  // create_index("content"): save_locked() must catch cleanup OOM and succeed
+  // without rolling back the committed FTS directory.
+  ASSERT_TRUE(col->create_index("extra", fts_params).ok());
+  {
+    const uint64_t cur_ver = latest_manifest_version(col_path);
+    const std::string next_manifest =
+        FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, cur_ver + 1);
+    auto disarm = ailego::ScopeGuard::Make(disarm_all);
+    g_fail_alloc_once_path_nonempty = next_manifest.c_str();
+    g_fail_alloc_after_path_countdown = 1;
+
+    Status st = col->create_index("content", fts_params);
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_EQ(g_fail_alloc_once_path_nonempty, nullptr);
+  }
+  ASSERT_TRUE(col->close().ok());
+  col.reset();
+
+  auto reopened1 = Collection::Open(col_path, CollectionOptions{false, true});
+  ASSERT_TRUE(reopened1.has_value()) << reopened1.error().message();
+  col = std::move(reopened1.value());
+  {
+    SearchQuery q;
+    q.topk_ = 10;
+    q.target_.field_name_ = "content";
+    q.target_.clause_ = FtsClause{"beta", ""};
+    auto res = col->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_EQ(res->size(), 5u);
+  }
+
+  // 2. Same post-Version::Save RemoveFile OOM during drop_index("content"):
+  // save_locked() must catch cleanup OOM and preserve the committed snapshot.
+  {
+    const uint64_t cur_ver = latest_manifest_version(col_path);
+    const std::string next_manifest =
+        FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, cur_ver + 1);
+    auto disarm = ailego::ScopeGuard::Make(disarm_all);
+    g_fail_alloc_once_path_nonempty = next_manifest.c_str();
+    g_fail_alloc_after_path_countdown = 1;
+
+    Status st = col->drop_index("content");
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_EQ(g_fail_alloc_once_path_nonempty, nullptr);
+  }
+  ASSERT_TRUE(col->close().ok());
+  col.reset();
+
+  auto reopened2 = Collection::Open(col_path, CollectionOptions{false, true});
+  ASSERT_TRUE(reopened2.has_value()) << reopened2.error().message();
+  col = std::move(reopened2.value());
+  {
+    auto cur_schema = col->schema();
+    ASSERT_TRUE(cur_schema.has_value());
+    EXPECT_EQ(cur_schema->get_field("content")->index_params(), nullptr);
+    EXPECT_NE(cur_schema->get_field("title")->index_params(), nullptr);
+  }
+
+  // 3. Post-commit std::bad_alloc unwinding create_index("content") after the
+  // new manifest is durably written and old manifest removed: fts_committed is
+  // already true so fts_rollback does NOT delete the committed FTS directory.
+  {
+    const uint64_t cur_ver = latest_manifest_version(col_path);
+    const std::string prev_manifest =
+        FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, cur_ver);
+    const std::string next_manifest =
+        FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, cur_ver + 1);
+    bool threw = false;
+    {
+      auto disarm = ailego::ScopeGuard::Make(disarm_all);
+      g_fail_alloc_once_path_nonempty = next_manifest.c_str();
+      g_fail_alloc_require_path_missing = prev_manifest.c_str();
+      g_fail_alloc_after_path_countdown = 1;
+      g_fail_alloc_after_path_min_size = 228;
+      g_fail_alloc_after_path_max_size = 248;
+      try {
+        (void)col->create_index("content", fts_params);
+      } catch (const std::bad_alloc &) {
+        threw = true;
+      }
+    }
+    ASSERT_TRUE(threw);
+  }
+  col.reset();
+
+  auto reopened3 = Collection::Open(col_path, CollectionOptions{false, true});
+  ASSERT_TRUE(reopened3.has_value()) << reopened3.error().message();
+  col = std::move(reopened3.value());
+  {
+    auto cur_schema = col->schema();
+    ASSERT_TRUE(cur_schema.has_value());
+    EXPECT_NE(cur_schema->get_field("content")->index_params(), nullptr);
+
+    SearchQuery q;
+    q.topk_ = 10;
+    q.target_.field_name_ = "content";
+    q.target_.clause_ = FtsClause{"beta", ""};
+    auto res = col->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_EQ(res->size(), 5u);
+  }
+
+  // 4. Post-commit std::bad_alloc unwinding drop_index("content") after the
+  // new manifest is durably written and old manifest removed: fts_committed is
+  // already true so fts_rollback does NOT delete the committed snapshot dir.
+  {
+    const uint64_t cur_ver = latest_manifest_version(col_path);
+    const std::string prev_manifest =
+        FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, cur_ver);
+    const std::string next_manifest =
+        FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, cur_ver + 1);
+    bool threw = false;
+    {
+      auto disarm = ailego::ScopeGuard::Make(disarm_all);
+      g_fail_alloc_once_path_nonempty = next_manifest.c_str();
+      g_fail_alloc_require_path_missing = prev_manifest.c_str();
+      g_fail_alloc_after_path_countdown = 1;
+      g_fail_alloc_after_path_min_size = 228;
+      g_fail_alloc_after_path_max_size = 248;
+      try {
+        (void)col->drop_index("content");
+      } catch (const std::bad_alloc &) {
+        threw = true;
+      }
+    }
+    ASSERT_TRUE(threw);
+  }
+  col.reset();
+
+  auto reopened4 = Collection::Open(col_path, CollectionOptions{false, true});
+  ASSERT_TRUE(reopened4.has_value()) << reopened4.error().message();
+  col = std::move(reopened4.value());
+  {
+    auto cur_schema = col->schema();
+    ASSERT_TRUE(cur_schema.has_value());
+    EXPECT_EQ(cur_schema->get_field("content")->index_params(), nullptr);
+    EXPECT_NE(cur_schema->get_field("title")->index_params(), nullptr);
+    EXPECT_NE(cur_schema->get_field("extra")->index_params(), nullptr);
+
+    SearchQuery q;
+    q.topk_ = 10;
+    q.target_.field_name_ = "title";
+    q.target_.clause_ = FtsClause{"alpha", ""};
+    auto res = col->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_EQ(res->size(), 5u);
+  }
+  ASSERT_TRUE(col->close().ok());
+}
+
+TEST(PlanLifetimeTest,
+     RealFlushUpsertRetryReacquiresVectorIndexerAndInvertedCandidates) {
+  class HookedCombinedVectorIndexer : public CombinedVectorColumnIndexer {
+   public:
+    HookedCombinedVectorIndexer(
+        CombinedVectorColumnIndexer::Ptr inner,
+        std::function<void(const vector_column_params::QueryParams &)> on_call)
+        : inner_(std::move(inner)), on_call_(std::move(on_call)) {}
+
+    Result<IndexResults::Ptr> search(
+        const vector_column_params::VectorData &vector_data,
+        const vector_column_params::QueryParams &query_params) override {
+      auto res = inner_->search(vector_data, query_params);
+      if (on_call_) {
+        on_call_(query_params);
+      }
+      return res;
+    }
+
+    Result<vector_column_params::VectorDataBuffer> fetch(
+        uint32_t doc_id) const override {
+      return inner_->fetch(doc_id);
+    }
+
+   private:
+    CombinedVectorColumnIndexer::Ptr inner_;
+    std::function<void(const vector_column_params::QueryParams &)> on_call_;
+  };
+
+  class ForwardingSegment : public MockSegment {
+   public:
+    explicit ForwardingSegment(Segment::Ptr real) : real_(std::move(real)) {}
+
+    mutable int get_vector_indexer_calls{0};
+    mutable int vector_search_calls{0};
+    mutable std::vector<bool> vector_saw_non_null_filter;
+    mutable std::vector<std::vector<uint64_t>> vector_bf_pks_history;
+    int fts_search_calls{0};
+    std::vector<bool> fts_saw_non_null_filter;
+    std::vector<std::vector<uint64_t>> fts_candidate_ids_history;
+    std::function<void()> on_first_vector_search;
+    std::function<void()> on_first_fts_search;
+
+    SegmentID id() const override {
+      return real_->id();
+    }
+    bool has_identity_doc_ids() const override {
+      return real_->has_identity_doc_ids();
+    }
+    Status get_global_doc_ids(std::vector<int64_t> &doc_ids) const override {
+      return real_->get_global_doc_ids(doc_ids);
+    }
+    arrow::Result<TablePtr> fetch(
+        const std::vector<std::string> &columns,
+        const std::vector<int> &indices) const override {
+      return real_->fetch(columns, indices);
+    }
+    arrow::Result<ExecBatchPtr> fetch(const std::vector<std::string> &columns,
+                                      int segment_doc_id) const override {
+      return real_->fetch(columns, segment_doc_id);
+    }
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &columns, bool with_deletion) override {
+      return real_->prepare_forward_read(columns, with_deletion);
+    }
+    RecordBatchReaderPtr scan(
+        const std::vector<std::string> &columns) const override {
+      return real_->scan(columns);
+    }
+    const IndexFilter::Ptr get_filter() override {
+      return real_->get_filter();
+    }
+    CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
+        const std::string &field_name) const override {
+      ++get_vector_indexer_calls;
+      auto inner = real_->get_combined_vector_indexer(field_name);
+      return std::make_shared<HookedCombinedVectorIndexer>(
+          std::move(inner),
+          [this](const vector_column_params::QueryParams &qp) {
+            ++vector_search_calls;
+            vector_saw_non_null_filter.push_back(qp.filter != nullptr);
+            if (!qp.bf_pks.empty()) {
+              vector_bf_pks_history.push_back(qp.bf_pks[0]);
+            }
+            if (vector_search_calls == 1 && on_first_vector_search) {
+              on_first_vector_search();
+            }
+          });
+    }
+    CombinedVectorColumnIndexer::Ptr get_quant_combined_vector_indexer(
+        const std::string &field_name) const override {
+      return real_->get_quant_combined_vector_indexer(field_name);
+    }
+    InvertedColumnIndexer::Ptr get_scalar_indexer(
+        const std::string &field_name) const override {
+      return real_->get_scalar_indexer(field_name);
+    }
+    fts::FtsColumnIndexerPtr get_fts_indexer(
+        const std::string &field_name) const override {
+      return real_->get_fts_indexer(field_name);
+    }
+    Result<std::vector<fts::FtsResult>> fts_search(
+        const std::string &field_name, const fts::FtsAstNode &ast,
+        const fts::FtsQueryParams &params) override {
+      ++fts_search_calls;
+      fts_saw_non_null_filter.push_back(params.filter != nullptr);
+      if (params.candidate_ids.has_value()) {
+        fts_candidate_ids_history.push_back(*params.candidate_ids);
+      }
+      auto res = real_->fts_search(field_name, ast, params);
+      if (fts_search_calls == 1 && on_first_fts_search) {
+        on_first_fts_search();
+      }
+      return res;
+    }
+    SegmentMeta::Ptr meta() const override {
+      return real_->meta();
+    }
+    void doc_id_range(uint64_t *min_id, uint64_t *max_id) const override {
+      real_->doc_id_range(min_id, max_id);
+    }
+    uint64_t doc_count_snapshot() const override {
+      return real_->doc_count_snapshot();
+    }
+    uint64_t doc_count(const IndexFilter::Ptr filter = nullptr) override {
+      return real_->doc_count(filter);
+    }
+    bool has_record() override {
+      return real_->has_record();
+    }
+
+   private:
+    Segment::Ptr real_;
+  };
+
+  auto make_schema = []() {
+    auto schema = std::make_shared<CollectionSchema>("real_flush_upsert_retry");
+    schema->set_max_doc_count_per_segment(1000);
+    EXPECT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "age", DataType::INT32, false,
+                        std::make_shared<InvertIndexParams>(true)))
+                    .ok());
+    EXPECT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "tag", DataType::INT32, false))
+                    .ok());
+    EXPECT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "grp", DataType::STRING, false))
+                    .ok());
+    EXPECT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "vec", DataType::VECTOR_FP32, 4, false,
+                        std::make_shared<FlatIndexParams>(MetricType::L2)))
+                    .ok());
+    EXPECT_TRUE(
+        schema
+            ->add_field(std::make_shared<FieldSchema>(
+                "content", DataType::STRING, false,
+                std::make_shared<FtsIndexParams>(
+                    "whitespace", std::vector<std::string>{"lowercase"}, "")))
+            .ok());
+    return schema;
+  };
+
+  auto create_flushed_segment =
+      [](const std::string &dir, const CollectionSchema &schema, int num_docs) {
+        auto id_map =
+            IDMap::CreateAndOpen("real_retry", dir + "/id_map", true, false);
+        EXPECT_NE(id_map, nullptr);
+        auto deletes = std::make_shared<DeleteStore>("real_retry");
+        Version v1;
+        v1.set_schema(schema);
+        v1.set_enable_mmap(true);
+        FileHelper::CreateDirectory(dir + "/manifest");
+        auto vm = VersionManager::Create(dir + "/manifest", v1);
+        EXPECT_TRUE(vm.has_value());
+        SegmentOptions opts;
+        opts.read_only_ = false;
+        opts.enable_mmap_ = true;
+        auto seg_res = Segment::CreateAndOpen(dir, schema, 0, 0, id_map,
+                                              deletes, vm.value(), opts);
+        EXPECT_TRUE(seg_res.has_value());
+        auto seg = seg_res.value();
+        for (int i = 0; i < num_docs; ++i) {
+          Doc d;
+          d.set_pk("pk_" + std::to_string(i));
+          d.set<int32_t>("age", i == 0 ? 10 : 100 + i);
+          d.set<int32_t>("tag", i);
+          d.set<std::string>("grp", "g_" + std::to_string(i % 3));
+          std::vector<float> v = {i == 0 ? 1.f : 0.f, i == 1 ? 1.f : 0.f,
+                                  i == 2 ? 1.f : 0.f,
+                                  static_cast<float>(i) * 0.01f};
+          d.set<std::vector<float>>("vec", v);
+          d.set<std::string>("content", "alpha doc_" + std::to_string(i));
+          EXPECT_TRUE(seg->insert(d).ok());
+        }
+        // Flush so persisted vector blocks exist and memory vector block is
+        // cleared; a subsequent upsert creates a fresh memory vector block.
+        EXPECT_TRUE(seg->flush().ok());
+        return seg;
+      };
+
+  auto schema = make_schema();
+  auto engine = SQLEngine::create(std::make_shared<Profiler>());
+  const std::vector<float> qv = {1.f, 0.f, 0.f, 0.f};
+  std::string raw_qv(qv.size() * sizeof(float), '\0');
+  std::memcpy(raw_qv.data(), qv.data(), raw_qv.size());
+
+  // 1. Vector query after flush() + concurrent upsert creating a new memory
+  // vector block: retry must re-acquire CombinedVectorColumnIndexer so pk_0
+  // is returned with its updated tag rather than disappearing.
+  {
+    ScopedTempDir tmp("real_flush_upsert_vec");
+    ASSERT_TRUE(tmp.ok());
+    auto real_seg = create_flushed_segment(tmp.path(), *schema, 3);
+    auto wrapped = std::make_shared<ForwardingSegment>(real_seg);
+    wrapped->on_first_vector_search = [&]() {
+      Doc up;
+      up.set_pk("pk_0");
+      up.set<int32_t>("age", 10);
+      up.set<int32_t>("tag", 777);
+      up.set<std::string>("grp", "g_0");
+      up.set<std::vector<float>>("vec", {1.f, 0.f, 0.f, 0.f});
+      up.set<std::string>("content", "alpha updated");
+      EXPECT_TRUE(real_seg->upsert(up).ok());
+    };
+
+    SearchQuery vq;
+    vq.topk_ = 5;
+    vq.target_.field_name_ = "vec";
+    vq.target_.set_vector(raw_qv);
+    vq.output_fields_ = std::vector<std::string>{"tag"};
+    auto res = engine->execute(schema, vq, {wrapped});
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_EQ(wrapped->get_vector_indexer_calls, 2);
+    EXPECT_EQ(wrapped->vector_search_calls, 2);
+    EXPECT_EQ(wrapped->vector_saw_non_null_filter,
+              (std::vector<bool>{false, true}));
+    ASSERT_EQ(res->size(), 3u);
+    std::unordered_map<std::string, int32_t> tags;
+    for (const auto &doc : *res) {
+      tags[doc->pk()] = doc->get<int32_t>("tag").value();
+    }
+    ASSERT_EQ(tags.count("pk_0"), 1u);
+    EXPECT_EQ(tags["pk_0"], 777);
+  }
+
+  // 2. GroupBy vector query after flush() + concurrent upsert: retry must also
+  // re-acquire CombinedVectorColumnIndexer so pk_0 appears in its group.
+  {
+    ScopedTempDir tmp("real_flush_upsert_groupby");
+    ASSERT_TRUE(tmp.ok());
+    auto real_seg = create_flushed_segment(tmp.path(), *schema, 3);
+    auto wrapped = std::make_shared<ForwardingSegment>(real_seg);
+    wrapped->on_first_vector_search = [&]() {
+      Doc up;
+      up.set_pk("pk_0");
+      up.set<int32_t>("age", 10);
+      up.set<int32_t>("tag", 888);
+      up.set<std::string>("grp", "g_updated");
+      up.set<std::vector<float>>("vec", {1.f, 0.f, 0.f, 0.f});
+      up.set<std::string>("content", "alpha updated");
+      EXPECT_TRUE(real_seg->upsert(up).ok());
+    };
+
+    GroupByVectorQuery gq;
+    gq.target_.field_name_ = "vec";
+    gq.target_.set_vector(raw_qv);
+    gq.group_by_field_name_ = "grp";
+    gq.group_count_ = 10;
+    gq.topk_per_group_ = 2;
+    gq.output_fields_ = std::vector<std::string>{"tag", "grp"};
+    auto res = engine->execute_group_by(schema, gq, {wrapped});
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_EQ(wrapped->get_vector_indexer_calls, 2);
+    EXPECT_EQ(wrapped->vector_search_calls, 2);
+    EXPECT_EQ(wrapped->vector_saw_non_null_filter,
+              (std::vector<bool>{false, true}));
+    bool found_pk0 = false;
+    for (const auto &grp : *res) {
+      for (const auto &doc : grp.docs_) {
+        if (doc.pk() == "pk_0") {
+          found_pk0 = true;
+          EXPECT_EQ(grp.group_by_value_, "g_updated");
+          EXPECT_EQ(doc.get<int32_t>("tag").value(), 888);
+        }
+      }
+    }
+    EXPECT_TRUE(found_pk0);
+  }
+
+  // 3. Vector brute-force-by-keys (1/25 = 0.04 <= 0.1) + concurrent upsert
+  // matching the same inverted predicate (age == 10): retry must recompute
+  // inverted candidates (bf_pks) and re-acquire the vector indexer.
+  {
+    ScopedTempDir tmp("real_flush_upsert_vec_bf");
+    ASSERT_TRUE(tmp.ok());
+    auto real_seg = create_flushed_segment(tmp.path(), *schema, 25);
+    auto wrapped = std::make_shared<ForwardingSegment>(real_seg);
+    wrapped->on_first_vector_search = [&]() {
+      Doc up;
+      up.set_pk("pk_0");
+      up.set<int32_t>("age", 10);
+      up.set<int32_t>("tag", 901);
+      up.set<std::string>("grp", "g_0");
+      up.set<std::vector<float>>("vec", {1.f, 0.f, 0.f, 0.f});
+      up.set<std::string>("content", "alpha updated");
+      EXPECT_TRUE(real_seg->upsert(up).ok());
+    };
+
+    SearchQuery vq;
+    vq.topk_ = 5;
+    vq.filter_ = "age = 10";
+    vq.target_.field_name_ = "vec";
+    vq.target_.set_vector(raw_qv);
+    vq.output_fields_ = std::vector<std::string>{"tag"};
+    auto res = engine->execute(schema, vq, {wrapped});
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_EQ(wrapped->get_vector_indexer_calls, 2);
+    EXPECT_EQ(wrapped->vector_search_calls, 2);
+    EXPECT_EQ(wrapped->vector_saw_non_null_filter,
+              (std::vector<bool>{false, true}));
+    ASSERT_EQ(wrapped->vector_bf_pks_history.size(), 2u);
+    EXPECT_EQ(wrapped->vector_bf_pks_history[0], (std::vector<uint64_t>{0}));
+    EXPECT_EQ(wrapped->vector_bf_pks_history[1],
+              (std::vector<uint64_t>{0, 25}));
+    ASSERT_EQ(res->size(), 1u);
+    EXPECT_EQ((*res)[0]->pk(), "pk_0");
+    EXPECT_EQ((*res)[0]->get<int32_t>("tag").value(), 901);
+  }
+
+  // 4. FTS brute-force-by-keys (1/50 = 0.02 and 2/51 <= 0.05) + concurrent
+  // upsert matching the same inverted predicate (age = 10): retry must
+  // recompute candidate_ids so the newly upserted row is scored and returned.
+  {
+    ScopedTempDir tmp("real_flush_upsert_fts_bf");
+    ASSERT_TRUE(tmp.ok());
+    auto real_seg = create_flushed_segment(tmp.path(), *schema, 50);
+    auto wrapped = std::make_shared<ForwardingSegment>(real_seg);
+    wrapped->on_first_fts_search = [&]() {
+      Doc up;
+      up.set_pk("pk_0");
+      up.set<int32_t>("age", 10);
+      up.set<int32_t>("tag", 902);
+      up.set<std::string>("grp", "g_0");
+      up.set<std::vector<float>>("vec", {1.f, 0.f, 0.f, 0.f});
+      up.set<std::string>("content", "alpha updated");
+      EXPECT_TRUE(real_seg->upsert(up).ok());
+    };
+
+    SearchQuery fq;
+    fq.topk_ = 5;
+    fq.filter_ = "age = 10";
+    fq.target_.field_name_ = "content";
+    fq.target_.clause_ = FtsClause{"alpha", ""};
+    fq.output_fields_ = std::vector<std::string>{"tag"};
+    auto res = engine->execute(schema, fq, {wrapped});
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_EQ(wrapped->fts_search_calls, 2);
+    EXPECT_EQ(wrapped->fts_saw_non_null_filter,
+              (std::vector<bool>{false, true}));
+    ASSERT_EQ(wrapped->fts_candidate_ids_history.size(), 2u);
+    EXPECT_EQ(wrapped->fts_candidate_ids_history[0],
+              (std::vector<uint64_t>{0}));
+    EXPECT_EQ(wrapped->fts_candidate_ids_history[1],
+              (std::vector<uint64_t>{0, 50}));
+    ASSERT_EQ(res->size(), 1u);
+    EXPECT_EQ((*res)[0]->pk(), "pk_0");
+    EXPECT_EQ((*res)[0]->get<int32_t>("tag").value(), 902);
+  }
+}
+
+TEST(PlanLifetimeTest,
+     InvertRecallNodeRechecksFirstDeleteAfterCollectAndFetch) {
+  class ConfigurableDeleteFilter : public IndexFilter {
+   public:
+    std::atomic<bool> empty{true};
+    std::unordered_set<uint64_t> deleted_ids;
+    mutable std::atomic<int> filtered_calls{0};
+
+    bool is_empty() const override {
+      return empty.load(std::memory_order_acquire);
+    }
+
+    bool is_filtered(uint64_t id) const override {
+      filtered_calls.fetch_add(1, std::memory_order_relaxed);
+      if (empty.load(std::memory_order_acquire)) {
+        return false;
+      }
+      return deleted_ids.count(id) > 0;
+    }
+  };
+
+  class HookedInvertedResult : public InvertedSearchResult {
+   public:
+    HookedInvertedResult(std::vector<idx_t> ids,
+                         std::function<void(size_t)> on_next)
+        : ids_(std::move(ids)), on_next_(std::move(on_next)) {}
+
+    size_t count() const override {
+      return ids_.size();
+    }
+
+    IteratorUPtr create_iterator() override {
+      return std::make_unique<Iter>(*this);
+    }
+
+   private:
+    struct Iter : public IndexResults::Iterator {
+      explicit Iter(HookedInvertedResult &parent) : parent_(parent) {}
+      idx_t doc_id() const override {
+        return parent_.ids_[pos_];
+      }
+      float score() const override {
+        return 0.0f;
+      }
+      void next() override {
+        ++pos_;
+        if (parent_.on_next_) {
+          parent_.on_next_(pos_);
+        }
+      }
+      bool valid() const override {
+        return pos_ < parent_.ids_.size();
+      }
+      const std::string &group_id() const override {
+        static const std::string kEmpty;
+        return kEmpty;
+      }
+      HookedInvertedResult &parent_;
+      size_t pos_{0};
+    };
+
+    std::vector<idx_t> ids_;
+    std::function<void(size_t)> on_next_;
+  };
+
+  class HookedInvertIndexer : public InvertedColumnIndexer {
+   public:
+    HookedInvertIndexer(std::vector<idx_t> ids,
+                        std::function<void(size_t)> on_next)
+        : InvertedColumnIndexer(ctx_),
+          ids_(std::move(ids)),
+          on_next_(std::move(on_next)) {}
+
+    InvertedSearchResult::Ptr search(const std::string & /*value*/,
+                                     CompareOp /*op*/) const override {
+      return std::make_shared<HookedInvertedResult>(ids_, on_next_);
+    }
+
+    InvertedSearchResult::Ptr search_null() const override {
+      return std::make_shared<HookedInvertedResult>(ids_, on_next_);
+    }
+
+    InvertedSearchResult::Ptr search_non_null() const override {
+      return std::make_shared<HookedInvertedResult>(ids_, on_next_);
+    }
+
+   private:
+    RocksdbContext ctx_;
+    std::vector<idx_t> ids_;
+    std::function<void(size_t)> on_next_;
+  };
+
+  class InvertRaceSegment : public MockSegment {
+   public:
+    InvertRaceSegment(std::shared_ptr<ConfigurableDeleteFilter> filter,
+                      InvertedColumnIndexer::Ptr indexer)
+        : delete_filter_(std::move(filter)), indexer_(std::move(indexer)) {}
+
+    std::shared_ptr<ConfigurableDeleteFilter> delete_filter_;
+    InvertedColumnIndexer::Ptr indexer_;
+    std::function<void(int)> on_nonempty_fetch;
+    mutable int nonempty_fetch_calls{0};
+    mutable std::vector<std::vector<int>> fetched_batches;
+
+    const IndexFilter::Ptr get_filter() override {
+      return delete_filter_;
+    }
+
+    InvertedColumnIndexer::Ptr get_scalar_indexer(
+        const std::string & /*field_name*/) const override {
+      return indexer_;
+    }
+
+    arrow::Result<TablePtr> fetch(
+        const std::vector<std::string> &columns,
+        const std::vector<int> &indices) const override {
+      if (!indices.empty()) {
+        ++nonempty_fetch_calls;
+        fetched_batches.push_back(indices);
+        if (on_nonempty_fetch) {
+          on_nonempty_fetch(nonempty_fetch_calls);
+        }
+      }
+      return MockSegment::fetch(columns, indices);
+    }
+  };
+
+  auto schema = std::make_shared<CollectionSchema>("invert_recheck_test");
+  ASSERT_TRUE(schema
+                  ->add_field(std::make_shared<FieldSchema>(
+                      "id", DataType::INT32, false,
+                      std::make_shared<InvertIndexParams>(true)))
+                  .ok());
+  auto engine = SQLEngine::create(std::make_shared<Profiler>());
+
+  SearchQuery q;
+  q.topk_ = 2;
+  q.filter_ = "id >= 0";
+  q.output_fields_ = std::vector<std::string>{"id"};
+
+  // 1. Zero-delete fast path: zero is_filtered() calls, single fetch of {0, 1}.
+  {
+    auto filter = std::make_shared<ConfigurableDeleteFilter>();
+    auto indexer = std::make_shared<HookedInvertIndexer>(
+        std::vector<idx_t>{0, 1, 2, 3}, nullptr);
+    auto seg = std::make_shared<InvertRaceSegment>(filter, indexer);
+    auto res = engine->execute(schema, q, {seg});
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), 2u);
+    EXPECT_EQ((*res)[0]->pk(), "uid_0");
+    EXPECT_EQ((*res)[1]->pk(), "uid_1");
+    EXPECT_EQ(filter->filtered_calls.load(), 0);
+    ASSERT_FALSE(seg->fetched_batches.empty());
+    EXPECT_EQ(seg->fetched_batches[0], (std::vector<int>{0, 1}));
+  }
+
+  // 2. First deletion arrives during batch collection and deletes the entire
+  // first batch {0, 1}: post-collect recheck must prune {0, 1} without
+  // fetching it and continue to the next batch {2, 3}.
+  {
+    auto filter = std::make_shared<ConfigurableDeleteFilter>();
+    filter->deleted_ids = {0, 1};
+    auto indexer = std::make_shared<HookedInvertIndexer>(
+        std::vector<idx_t>{0, 1, 2, 3}, [&](size_t pos) {
+          if (pos == 2) {
+            filter->empty.store(false, std::memory_order_release);
+          }
+        });
+    auto seg = std::make_shared<InvertRaceSegment>(filter, indexer);
+    auto res = engine->execute(schema, q, {seg});
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), 2u);
+    EXPECT_EQ((*res)[0]->pk(), "uid_2");
+    EXPECT_EQ((*res)[1]->pk(), "uid_3");
+    EXPECT_EQ(seg->fetched_batches, (std::vector<std::vector<int>>{{2, 3}}));
+  }
+
+  // 3. First deletion arrives during fetch_record_batch(), deleting doc 1 out
+  // of {0, 1}: post-fetch recheck must re-fetch {0} and never emit uid_1.
+  {
+    auto filter = std::make_shared<ConfigurableDeleteFilter>();
+    filter->deleted_ids = {1};
+    auto indexer = std::make_shared<HookedInvertIndexer>(
+        std::vector<idx_t>{0, 1, 2, 3}, nullptr);
+    auto seg = std::make_shared<InvertRaceSegment>(filter, indexer);
+    seg->on_nonempty_fetch = [&](int call) {
+      if (call == 1) {
+        filter->empty.store(false, std::memory_order_release);
+      }
+    };
+    auto res = engine->execute(schema, q, {seg});
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), 2u);
+    EXPECT_EQ((*res)[0]->pk(), "uid_0");
+    EXPECT_EQ((*res)[1]->pk(), "uid_2");
+    ASSERT_GE(seg->fetched_batches.size(), 2u);
+    EXPECT_EQ(seg->fetched_batches[0], (std::vector<int>{0, 1}));
+    EXPECT_EQ(seg->fetched_batches[1], (std::vector<int>{0}));
+  }
+
+  // 4. First deletion arrives during fetch_record_batch(), deleting the entire
+  // first batch {0, 1}: post-fetch recheck must discard batch 1 and continue
+  // to batch 2 {2, 3}.
+  {
+    auto filter = std::make_shared<ConfigurableDeleteFilter>();
+    filter->deleted_ids = {0, 1};
+    auto indexer = std::make_shared<HookedInvertIndexer>(
+        std::vector<idx_t>{0, 1, 2, 3}, nullptr);
+    auto seg = std::make_shared<InvertRaceSegment>(filter, indexer);
+    seg->on_nonempty_fetch = [&](int call) {
+      if (call == 1) {
+        filter->empty.store(false, std::memory_order_release);
+      }
+    };
+    auto res = engine->execute(schema, q, {seg});
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), 2u);
+    EXPECT_EQ((*res)[0]->pk(), "uid_2");
+    EXPECT_EQ((*res)[1]->pk(), "uid_3");
+    EXPECT_EQ(seg->fetched_batches,
+              (std::vector<std::vector<int>>{{0, 1}, {2, 3}}));
   }
 }
 

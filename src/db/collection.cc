@@ -261,7 +261,8 @@ class CollectionImpl : public Collection {
   Status commit_schema_change_with_new_writing_segment(
       const CollectionSchema::Ptr &new_schema,
       const Segment::Ptr &old_writing_segment, const Version &old_version,
-      Version *new_version, uint64_t writing_min_doc_id);
+      Version *new_version, uint64_t writing_min_doc_id,
+      bool *manifest_committed = nullptr);
 
   Result<WriteResults> write_impl(std::vector<Doc> &docs, WriteMode mode);
 
@@ -801,9 +802,8 @@ Status CollectionImpl::create_index(const std::string &column_name,
 
   s = commit_schema_change_with_new_writing_segment(
       new_schema, old_writing_segment, old_version, &new_version,
-      writing_min_doc_id);
+      writing_min_doc_id, &fts_committed);
   CHECK_RETURN_STATUS(s);
-  fts_committed = true;
 
   // 4. remove old segments or block
   for (auto &task : tasks) {
@@ -981,9 +981,8 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
 
   s = commit_schema_change_with_new_writing_segment(
       new_schema, old_writing_segment, old_version, &new_version,
-      writing_min_doc_id);
+      writing_min_doc_id, &fts_committed);
   CHECK_RETURN_STATUS(s);
-  fts_committed = true;
 
   // 4. remove old segments or block
   for (auto &task : tasks) {
@@ -1722,7 +1721,8 @@ bool CollectionImpl::need_switch_to_new_segment() const {
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     const CollectionSchema::Ptr &new_schema,
     const Segment::Ptr &old_writing_segment, const Version &old_version,
-    Version *new_version, uint64_t writing_min_doc_id) {
+    Version *new_version, uint64_t writing_min_doc_id,
+    bool *manifest_committed) {
   if (new_version == nullptr) {
     return Status::InvalidArgument("new_version is null");
   }
@@ -1745,7 +1745,8 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     return s;
   }
 
-  s = version_manager_->flush();
+  // Disarm caller rollback as soon as the new manifest file is written.
+  s = version_manager_->flush(manifest_committed);
   if (!s.ok()) {
     new_writing_segment.value()->destroy();
     auto rollback_status = version_manager_->apply(old_version);

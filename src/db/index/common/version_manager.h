@@ -205,7 +205,7 @@ class VersionManager {
 
   Status remove_persisted_segment_meta(SegmentID id);
 
-  Status flush();
+  Status flush(bool *committed = nullptr);
 
   Status commit_checkpoint(const SegmentMeta::Ptr &writing_meta,
                            std::optional<uint32_t> delete_snapshot_suffix);
@@ -236,7 +236,7 @@ class VersionManager {
   }
 
  private:
-  Status save_locked(const Version &version);
+  Status save_locked(const Version &version, bool *committed = nullptr);
 
   const std::string path_;
   Version current_version_;

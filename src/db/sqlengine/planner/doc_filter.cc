@@ -73,6 +73,9 @@ DocFilter::TryCompileRowPredicate(const arrow::compute::Expression &bound,
 
 Status DocFilter::compute_filter() {
   read_error_ = StatusCode::OK;
+  invert_result_.reset();
+  invert_filter_.reset();
+  forward_bitmap_.reset();
   forward_prepared_ = false;
   interpreted_predicate_.reset();
   forward_view_.reset();

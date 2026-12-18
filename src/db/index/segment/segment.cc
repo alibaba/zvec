@@ -5484,16 +5484,14 @@ Status SegmentImpl::finish_memory_components() {
   // public flush(), insert, dump and close).
 
   auto block = segment_meta_->writing_forward_block().value();
-
-  // close for loading persist block
-  auto s = memory_store_->close();
-  CHECK_RETURN_STATUS(s);
-  memory_store_.reset();
-
-  // load forward store
   auto persist_forward_store_path = FileHelper::MakeForwardBlockPath(
       path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
+  BlockMeta b{block.id_,         block.type_,      block.min_doc_id_,
+              block.max_doc_id_, block.doc_count_, std::move(block.columns_)};
 
+  // Allocate the persisted store wrapper and vector slot before closing
+  // memory_store_ so an allocation failure cannot leave memory_store_ reset
+  // while segment_meta_ is missing the persisted block.
   BaseForwardStore::Ptr persist_store;
   if (options_.enable_mmap_) {
     persist_store =
@@ -5502,13 +5500,18 @@ Status SegmentImpl::finish_memory_components() {
     persist_store =
         std::make_shared<BufferPoolForwardStore>(persist_forward_store_path);
   }
+  persist_stores_.reserve(persist_stores_.size() + 1);
+
+  // close for loading persist block
+  auto s = memory_store_->close();
+  CHECK_RETURN_STATUS(s);
+
   s = persist_store->open();
   CHECK_RETURN_STATUS(s);
-  persist_stores_.push_back(persist_store);
 
-  BlockMeta b{block.id_,         block.type_,      block.min_doc_id_,
-              block.max_doc_id_, block.doc_count_, block.columns_};
   segment_meta_->add_persisted_block(b);
+  persist_stores_.push_back(std::move(persist_store));
+  memory_store_.reset();
 
   // remove indexer from memory to persist
   for (auto &[column_name, indexer] : memory_vector_indexers_) {
@@ -5690,7 +5693,9 @@ Status SegmentImpl::flush_fts_indexers() {
 
 Status SegmentImpl::close_fts_indexers() {
   if (fts_indexer_) {
+    auto s = fts_indexer_->close();
     fts_indexer_.reset();
+    return s;
   }
   return Status::OK();
 }

@@ -30,6 +30,7 @@
 #include <zvec/db/config.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "fts_rollover_test_helper.h"
 
 namespace zvec::test {
 namespace {
@@ -547,179 +548,14 @@ TEST_P(ForwardFilterCollectionTest,
        ConcurrentFtsSingleStageForwardFilterRolloverNoDeadlock) {
   ASSERT_EQ(GlobalConfig::Instance().invert_to_forward_scan_ratio(), 0.0f);
 
-  CollectionSchema schema("fts_single_stage_rollover");
-  schema.set_max_doc_count_per_segment(1000);
-  ASSERT_TRUE(schema
-                  .add_field(std::make_shared<FieldSchema>(
-                      "age", DataType::INT32, false,
-                      std::make_shared<InvertIndexParams>(true)))
-                  .ok());
-  ASSERT_TRUE(
-      schema
-          .add_field(std::make_shared<FieldSchema>(
-              "content", DataType::STRING, false,
-              std::make_shared<FtsIndexParams>(
-                  "whitespace", std::vector<std::string>{"lowercase"}, "")))
-          .ok());
-  auto created = Collection::CreateAndOpen(
-      path_, schema, CollectionOptions{false, GetParam()});
-  ASSERT_TRUE(created.has_value()) << created.error().message();
-  collection_ = created.value();
-
-  {
-    std::vector<Doc> init;
-    init.reserve(980);
-    for (int i = 0; i < 980; ++i) {
-      Doc d;
-      d.set_pk("pk_" + std::to_string(i));
-      d.set<int32_t>("age", i);
-      d.set<std::string>("content", "alpha common document");
-      init.push_back(std::move(d));
-    }
-    auto ins = collection_->insert(init);
-    ASSERT_TRUE(ins.has_value()) << ins.error().message();
-    for (const auto &st : *ins) {
-      ASSERT_TRUE(st.ok()) << st.message();
-    }
-  }
-
-  std::atomic<bool> test_done{false};
-  std::thread watchdog([&]() {
-    for (int i = 0; i < 600 && !test_done.load(std::memory_order_acquire);
-         ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    if (!test_done.load(std::memory_order_acquire)) {
-      std::abort();
-    }
-  });
-  auto stop_watchdog = ailego::ScopeGuard::Make([&]() {
-    test_done.store(true, std::memory_order_release);
-    if (watchdog.joinable()) {
-      watchdog.join();
-    }
-  });
-
-  std::atomic<bool> stop{false};
-  std::atomic<bool> writing_active{false};
-  std::atomic<int> ready_readers{0};
-  std::atomic<int> query_errors{0};
-  std::atomic<int> bad_results{0};
-  std::atomic<int> completed_queries{0};
-  std::atomic<int> queries_during_rollover{0};
-  std::vector<std::thread> readers;
-  auto join_readers = ailego::ScopeGuard::Make([&]() {
-    stop.store(true, std::memory_order_release);
-    for (auto &th : readers) {
-      if (th.joinable()) {
-        th.join();
-      }
-    }
-  });
-
-  constexpr int kReaderCount = 2;
-  for (int t = 0; t < kReaderCount; ++t) {
-    readers.emplace_back([&]() {
-      SearchQuery q;
-      q.topk_ = 10;
-      q.filter_ = "age >= 0";
-      q.output_fields_ = std::vector<std::string>{"age"};
-      q.target_.field_name_ = "content";
-      q.target_.clause_ = FtsClause{"alpha OR common", ""};
-      bool signaled_ready = false;
-      while (!stop.load(std::memory_order_acquire)) {
-        const bool during_write =
-            writing_active.load(std::memory_order_acquire);
-        auto r = collection_->query(q);
-        if (!r.has_value()) {
-          query_errors.fetch_add(1, std::memory_order_relaxed);
-        } else {
-          if (r->empty()) {
-            bad_results.fetch_add(1, std::memory_order_relaxed);
-          } else {
-            for (const auto &doc : *r) {
-              if (!doc || doc->pk().rfind("pk_", 0) != 0 || !doc->has("age") ||
-                  doc->get<int32_t>("age").value() < 0) {
-                bad_results.fetch_add(1, std::memory_order_relaxed);
-                break;
-              }
-            }
-          }
-          completed_queries.fetch_add(1, std::memory_order_relaxed);
-          if (during_write) {
-            queries_during_rollover.fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-        if (!signaled_ready) {
-          signaled_ready = true;
-          ready_readers.fetch_add(1, std::memory_order_release);
-        }
-      }
-    });
-  }
-
-  // Wait until readers have executed the locked single-stage forward filter
-  // path before triggering rollover dump().
-  while (ready_readers.load(std::memory_order_acquire) < kReaderCount) {
-    std::this_thread::yield();
-  }
-  EXPECT_GT(probe_->locked.load(), 0);
-
-  writing_active.store(true, std::memory_order_release);
-  for (int round = 0; round < 60; ++round) {
-    std::vector<Doc> batch;
-    Doc d;
-    d.set_pk("pk_" + std::to_string(round % 20));
-    d.set<int32_t>("age", round);
-    d.set<std::string>("content", "alpha common updated");
-    batch.push_back(std::move(d));
-    auto up = collection_->upsert(batch);
-    ASSERT_TRUE(up.has_value()) << up.error().message();
-    for (const auto &st : *up) {
-      ASSERT_TRUE(st.ok()) << st.message();
-    }
-    if (round == 20) {
-      std::this_thread::yield();
-    }
-  }
-  writing_active.store(false, std::memory_order_release);
-
-  stop.store(true, std::memory_order_release);
-  for (auto &th : readers) {
-    th.join();
-  }
-
-  EXPECT_EQ(query_errors.load(), 0);
-  EXPECT_EQ(bad_results.load(), 0);
-  EXPECT_GT(completed_queries.load(), 0);
-  EXPECT_GT(queries_during_rollover.load(), 0);
-  EXPECT_GT(probe_->locked.load(), 0);
-  EXPECT_TRUE(
-      FileHelper::DirectoryExists(FileHelper::MakeSegmentPath(path_, 1)));
-
-  // Post-rollover quiescent check: updated PKs have final ages and no stale
-  // duplicates.
-  SearchQuery verify;
-  verify.topk_ = 30;
-  verify.filter_ = "age >= 0";
-  verify.output_fields_ = std::vector<std::string>{"age"};
-  verify.target_.field_name_ = "content";
-  verify.target_.clause_ = FtsClause{"updated", ""};
-  auto verify_res = collection_->query(verify);
-  ASSERT_TRUE(verify_res.has_value()) << verify_res.error().message();
-  ASSERT_EQ(verify_res->size(), 20u);
-  std::unordered_map<std::string, int32_t> seen_ages;
-  for (const auto &doc : *verify_res) {
-    ASSERT_NE(doc, nullptr);
-    EXPECT_TRUE(
-        seen_ages.emplace(doc->pk(), doc->get<int32_t>("age").value()).second);
-  }
-  for (int i = 0; i < 20; ++i) {
-    const std::string pk = "pk_" + std::to_string(i);
-    auto it = seen_ages.find(pk);
-    ASSERT_NE(it, seen_ages.end()) << "Missing updated PK: " << pk;
-    EXPECT_EQ(it->second, 40 + i);
-  }
+  FtsRolloverTestOptions opts;
+  opts.schema_name = "fts_single_stage_rollover";
+  opts.enable_mmap = GetParam();
+  opts.filter_all_readers = true;
+  opts.close_collection = false;
+  opts.on_readers_ready = [&]() { EXPECT_GT(probe_->locked.load(), 0); };
+  opts.after_readers_stopped = [&]() { EXPECT_GT(probe_->locked.load(), 0); };
+  RunConcurrentFtsRolloverNoDeadlockTest(path_, opts, &collection_);
 }
 
 INSTANTIATE_TEST_SUITE_P(Parquet, BufferedReadFailureTest,
