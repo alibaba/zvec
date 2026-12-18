@@ -1323,5 +1323,104 @@ TEST(PlanLifetimeTest,
   }
 }
 
+TEST(PlanLifetimeTest, MultiBlockScanReaderFailureReturnsQueryError) {
+  ScopedTempDir tmp_a("multi_block_scan_fail_a");
+  ScopedTempDir tmp_b("multi_block_scan_fail_b");
+  ASSERT_TRUE(tmp_a.ok());
+  ASSERT_TRUE(tmp_b.ok());
+  const std::string path_a = tmp_a.path() + "/col";
+  const std::string path_b = tmp_b.path() + "/col";
+
+  auto fts_params = std::make_shared<FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"lowercase"}, "");
+
+  auto build_two_block_col = [&](const std::string &col_path,
+                                 const std::string &int_field) {
+    CollectionSchema schema("multi_block_scan_col");
+    schema.set_max_doc_count_per_segment(1000);
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        int_field, DataType::INT32, false))
+                    .ok());
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "content", DataType::STRING, false, fts_params))
+                    .ok());
+    auto created = Collection::CreateAndOpen(col_path, schema,
+                                             CollectionOptions{false, true});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = created.value();
+    for (int i = 0; i < 2; ++i) {
+      Doc d;
+      d.set_pk("pk_" + std::to_string(i));
+      d.set<int32_t>(int_field, 1);
+      d.set<std::string>("content", "alpha");
+      std::vector<Doc> one{std::move(d)};
+      auto ins = col->insert(one);
+      ASSERT_TRUE(ins.has_value()) << ins.error().message();
+      ASSERT_TRUE((*ins)[0].ok()) << (*ins)[0].message();
+      ASSERT_TRUE(col->flush().ok());
+    }
+    ASSERT_TRUE(col->close().ok());
+  };
+
+  ASSERT_NO_FATAL_FAILURE(build_two_block_col(path_a, "age"));
+  ASSERT_NO_FATAL_FAILURE(build_two_block_col(path_b, "alt"));
+
+  auto list_ipc_blocks = [](const std::string &col_path) {
+    std::vector<std::filesystem::path> files;
+    const std::string seg0_path = FileHelper::MakeSegmentPath(col_path, 0);
+    for (const auto &entry : std::filesystem::directory_iterator(seg0_path)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".ipc") {
+        files.push_back(entry.path());
+      }
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+  };
+
+  const auto blocks_a = list_ipc_blocks(path_a);
+  const auto blocks_b = list_ipc_blocks(path_b);
+  ASSERT_EQ(blocks_a.size(), 2u);
+  ASSERT_EQ(blocks_b.size(), 2u);
+
+  // Replace only collection A's second IPC block with B's mismatched-schema
+  // block so block 0 opens cleanly while block 1 fails store->scan({"age"}).
+  std::filesystem::copy_file(blocks_b[1], blocks_a[1],
+                             std::filesystem::copy_options::overwrite_existing);
+
+  auto reopened = Collection::Open(path_a, CollectionOptions{false, true});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  auto col = reopened.value();
+
+  // Scalar forward_scan query must fail instead of returning partial rows or
+  // crashing on a null reader.
+  {
+    SearchQuery q;
+    q.topk_ = 10;
+    q.filter_ = "age > 0";
+    q.output_fields_ = std::vector<std::string>{"age"};
+    auto res = col->query(q);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code(), StatusCode::INTERNAL_ERROR);
+  }
+
+  // FTS query with a two-stage forward filter must also fail cleanly in
+  // build_doc_filter().
+  {
+    SearchQuery q;
+    q.topk_ = 10;
+    q.filter_ = "age > 0";
+    q.output_fields_ = std::vector<std::string>{"age"};
+    q.target_.field_name_ = "content";
+    q.target_.clause_ = FtsClause{"alpha", ""};
+    auto res = col->query(q);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code(), StatusCode::INTERNAL_ERROR);
+  }
+
+  ASSERT_TRUE(col->close().ok());
+}
+
 }  // namespace
 }  // namespace zvec::sqlengine
