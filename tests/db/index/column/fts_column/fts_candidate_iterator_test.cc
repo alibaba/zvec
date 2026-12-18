@@ -96,3 +96,20 @@ TEST(CandidateDocIteratorTest, AdvanceCachesDocId) {
   EXPECT_EQ(it.advance(2), 2u);
   EXPECT_EQ(it.doc_id(), 2u);
 }
+
+TEST(CandidateDocIteratorTest, RepeatedAdvanceToCurrentOrSmallerDoesNotSkip) {
+  CandidateDocIterator it({0, 1, 4, 5, 8, 9});
+  EXPECT_EQ(it.advance(2), 4u);
+  // ConjunctionIterator re-advances to the matched doc_id (4) on retry.
+  EXPECT_EQ(it.advance(4), 4u);
+  EXPECT_EQ(it.advance(3), 4u);
+  EXPECT_EQ(it.doc_id(), 4u);
+  EXPECT_EQ(it.next_doc(), 5u);
+  EXPECT_EQ(it.advance(5), 5u);
+  EXPECT_EQ(it.advance(6), 8u);
+  EXPECT_EQ(it.advance(8), 8u);
+  EXPECT_EQ(it.next_doc(), 9u);
+  EXPECT_EQ(it.next_doc(), kNoMore);
+  EXPECT_EQ(it.advance(9), kNoMore);
+  EXPECT_EQ(it.advance(100), kNoMore);
+}

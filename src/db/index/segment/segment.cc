@@ -482,11 +482,18 @@ class SegmentImpl : public Segment,
   IDMap::Ptr id_map_;
   DeleteStore::Ptr delete_store_;
 
+  // Leaf lock for doc_ids_ mutations and lock-free-of-seg_mtx_ point lookups
+  // in get_global_doc_id(). Lock order: seg_mtx_ -> doc_ids_mtx_. Never hold
+  // doc_ids_mtx_ while acquiring any other lock or awaiting FTS iterators.
+  mutable std::shared_mutex doc_ids_mtx_;
   // Maps segment-local doc ID (array index) to global doc ID (stored value)
   std::vector<uint64_t> doc_ids_;
 
   // Only valid for a read-only collection; queries never modify this flag.
   bool has_identity_doc_ids_{false};
+  // Tracks segment_meta_->has_writing_forward_block() atomically for lock-free
+  // queries in get_filter().
+  std::atomic<bool> has_writing_block_{false};
 
   std::array<std::variant<std::vector<int>,
                           std::unordered_map<std::string, std::vector<int>>>,
@@ -574,6 +581,9 @@ class SegmentImpl::CombinedRecordBatchReader : public arrow::RecordBatchReader {
 ////////////////////////////////////////////////////////////////////////////////////
 
 bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
+  if (!delete_store_ || delete_store_->empty()) {
+    return false;
+  }
   auto impl = impl_.lock();
   if (!impl) return false;
   auto result = impl->get_global_doc_id(id);
@@ -581,7 +591,7 @@ bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
     return false;
   }
   uint64_t doc_id = result.value();
-  if (delete_store_ && delete_store_->is_deleted(doc_id)) {
+  if (delete_store_->is_deleted(doc_id)) {
     return true;
   }
   return false;
@@ -673,6 +683,7 @@ Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
 
   segment_meta_->set_writing_forward_block(
       {block_id, BlockType::SCALAR, min_doc_id, min_doc_id, 0, columns});
+  has_writing_block_.store(true, std::memory_order_release);
   auto vector_fields = collection_schema_->vector_fields();
   for (auto &field : vector_fields) {
     if (field->index_params()->type() == IndexType::FLAT) {
@@ -1053,7 +1064,10 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id) {
   mem_block.max_doc_id_ = g_doc_id;
   mem_block.doc_count_ = mem_block.doc_count_ + 1;
 
-  doc_ids_.push_back(g_doc_id);
+  {
+    std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+    doc_ids_.push_back(g_doc_id);
+  }
 
   return Status::OK();
 }
@@ -1831,7 +1845,12 @@ InvertedColumnIndexer::Ptr SegmentImpl::get_scalar_indexer(
 }
 
 const IndexFilter::Ptr SegmentImpl::get_filter() {
-  return delete_store_->empty() ? nullptr : filter_;
+  if ((options_.read_only_ ||
+       !has_writing_block_.load(std::memory_order_acquire)) &&
+      delete_store_->empty()) {
+    return nullptr;
+  }
+  return filter_;
 }
 
 Status SegmentImpl::create_all_vector_indexes(
@@ -2615,6 +2634,7 @@ Status SegmentImpl::flush_unsafe() {
     const auto block_id = allocate_block_id();
     segment_meta_->set_writing_forward_block(
         {block_id, BlockType::SCALAR, next_doc_id, 0, 0, block.columns_});
+    has_writing_block_.store(true, std::memory_order_release);
   }
 
   // Flush the new version before acknowledging the bitmap or retiring the WAL.
@@ -3572,7 +3592,10 @@ RecordBatchReaderPtr SegmentImpl::scan(
         interested_cols.push_back(col);
       }
     }
-    if (interested_cols.empty() && emit_segment_row_id) {
+    // DDL add_column blocks contain only the added column and legitimately lack
+    // GLOBAL_DOC_ID; only add GLOBAL_DOC_ID when this block actually stores it.
+    if (interested_cols.empty() && emit_segment_row_id &&
+        block.contain_column(GLOBAL_DOC_ID)) {
       interested_cols.push_back(GLOBAL_DOC_ID);
     }
 
@@ -3582,7 +3605,8 @@ RecordBatchReaderPtr SegmentImpl::scan(
 
     auto reader = store->scan(interested_cols);
     if (!reader) {
-      continue;
+      LOG_ERROR("Failed to create scan reader for persist block %zu", i);
+      return nullptr;
     }
 
     auto key = std::make_pair(block.min_doc_id(), block.max_doc_id());
@@ -3600,11 +3624,13 @@ RecordBatchReaderPtr SegmentImpl::scan(
       memory_scan_columns.push_back(GLOBAL_DOC_ID);
     }
     auto reader = memory_store_->scan(memory_scan_columns);
-    if (reader) {
-      auto &mem_block = segment_meta_->writing_forward_block().value();
-      auto key = std::make_pair(mem_block.min_doc_id(), mem_block.max_doc_id());
-      block_groups[key].push_back(std::move(reader));
+    if (!reader) {
+      LOG_ERROR("Failed to create scan reader for memory forward store");
+      return nullptr;
     }
+    auto &mem_block = segment_meta_->writing_forward_block().value();
+    auto key = std::make_pair(mem_block.min_doc_id(), mem_block.max_doc_id());
+    block_groups[key].push_back(std::move(reader));
   }
 
   std::vector<std::shared_ptr<arrow::Field>> fields;
@@ -3634,9 +3660,11 @@ RecordBatchReaderPtr SegmentImpl::scan(
     auto &&readers = std::move(kv.second);
     auto merging_reader =
         ColumnMergingReader::Make(target_schema, std::move(readers));
-    if (merging_reader) {
-      merged_readers.push_back(std::move(merging_reader));
+    if (!merging_reader) {
+      LOG_ERROR("Failed to create ColumnMergingReader for segment scan");
+      return nullptr;
     }
+    merged_readers.push_back(std::move(merging_reader));
   }
 
   return std::make_shared<CombinedRecordBatchReader>(std::move(merged_readers),
@@ -4565,6 +4593,9 @@ SegmentImpl::build_persisted_read_state() const {
 }
 
 void SegmentImpl::publish_persisted_read_state() {
+  has_writing_block_.store(
+      segment_meta_ && segment_meta_->has_writing_forward_block(),
+      std::memory_order_release);
   // Release the old state before building so its buffers never outlive the
   // schema and blocks they describe.
   persisted_read_state_.reset();
@@ -4762,7 +4793,10 @@ const std::vector<BlockMeta> &SegmentImpl::get_persist_block_metas(
 }
 
 Status SegmentImpl::load_persist_scalar_blocks() {
-  doc_ids_.reserve(segment_meta_->doc_count());
+  {
+    std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+    doc_ids_.reserve(segment_meta_->doc_count());
+  }
   for (const auto &block : segment_meta_->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) {
       auto forward_path = FileHelper::MakeForwardBlockPath(
@@ -4801,8 +4835,11 @@ Status SegmentImpl::load_persist_scalar_blocks() {
           return Status::InternalError("Array type mismatch");
         }
         auto *values = uint64_array->raw_values();
-        doc_ids_.insert(doc_ids_.end(), values,
-                        values + uint64_array->length());
+        {
+          std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+          doc_ids_.insert(doc_ids_.end(), values,
+                          values + uint64_array->length());
+        }
       }
     }
   }
@@ -5386,8 +5423,10 @@ Status SegmentImpl::get_global_doc_ids(std::vector<int64_t> &doc_ids) const {
 
 
 Result<uint64_t> SegmentImpl::get_global_doc_id(uint32_t segment_doc_id) const {
-  // Read-only lookup into doc_ids_.
-  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+  // Read-only lookup into doc_ids_ via leaf lock (never acquires seg_mtx_,
+  // avoiding AB-BA deadlock with dump() holding seg_mtx_ while awaiting FTS
+  // iterators).
+  std::shared_lock<std::shared_mutex> lock(doc_ids_mtx_);
   if (segment_doc_id >= doc_ids_.size()) {
     return tl::make_unexpected(
         Status::InvalidArgument("segment_doc_id out of range"));
@@ -5636,7 +5675,12 @@ Status SegmentImpl::create_fts_index(const std::string &column,
 
   // Scan forward store and replay all existing documents.
   auto reader = scan({column});
-  if (reader) {
+  if (!reader) {
+    FileHelper::RemoveDirectory(new_fts_path);
+    return Status::InternalError(
+        "create_fts_index: failed to create scan reader for column: ", column);
+  }
+  {
     uint32_t seg_doc_id = 0;
     while (true) {
       auto batch = reader->Next();

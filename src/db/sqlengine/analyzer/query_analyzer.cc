@@ -176,6 +176,12 @@ Result<QueryInfo::Ptr> QueryAnalyzer::analyze(const CollectionSchema &schema,
           Status::InvalidArgument("group by fields "
                                   "should not be vector data type"));
     }
+    if (forward_field->data_type() == DataType::BINARY ||
+        forward_field->data_type() == DataType::UNDEFINED) {
+      return tl::make_unexpected(
+          Status::InvalidArgument("group by fields "
+                                  "do not support binary or undefined type"));
+    }
     query_info->set_group_by_schema_ptr(forward_field);
   }
   return query_info;
