@@ -286,12 +286,12 @@ class BufferedInput::Reader : public core::OrdinalAccessHolder::Reader {
       row_.resize_or_throw(owner_->element_size());
       const auto &entry = s.ordinals[ordinal];
       int ret = s.read(entry.second, row_.data());
-      if (ret != 0) return s.fail_read(ret);
+      if (ret != 0) return fail(ret);
       *key = entry.first;
       *data = row_.data();
       return 0;
     } catch (const std::bad_alloc &) {
-      return s.fail_read(core::IndexError_NoMemory);
+      return fail(core::IndexError_NoMemory);
     } catch (const std::exception &) {
       return s.fail_read(core::IndexError_ReadData);
     }
@@ -301,6 +301,13 @@ class BufferedInput::Reader : public core::OrdinalAccessHolder::Reader {
   }
 
  private:
+  // Ordinal reads return their own status. A transient allocation failure
+  // can be recovered by dropping a worker and retrying the same ordinal.
+  int fail(int error) const {
+    if (error == core::IndexError_NoMemory) return error;
+    return owner_->state_->fail_read(error);
+  }
+
   std::shared_ptr<BufferedInput> owner_;
   ailego::BudgetedMappedBuffer row_;
 };
@@ -313,7 +320,12 @@ class BufferedInput::Iterator : public core::IndexHolder::Iterator {
     if (status_ != 0 || ordinal_ >= owner_->count()) return false;
     // Builders may consume data immediately after is_valid(). Expose an
     // ordinal only once its bytes are available, including on I/O failure.
-    if (!data_) status_ = reader_.read(ordinal_, &key_, &data_);
+    if (!data_) {
+      status_ = reader_.read(ordinal_, &key_, &data_);
+      // A sequential pass can mistake an allocation failure for EOF.
+      if (status_ == core::IndexError_NoMemory)
+        owner_->state_->fail_read(status_);
+    }
     return status_ == 0;
   }
   int status() const override {
