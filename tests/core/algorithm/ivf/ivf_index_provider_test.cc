@@ -64,13 +64,17 @@ class TestSegment : public IndexStorage::Segment {
   }
   size_t read(size_t offset, IndexStorage::MemoryBlock &block,
               size_t length) override {
-    if (offset > data_size() || length > data_size() - offset) {
+    if (read_failure || offset > data_size() || length > data_size() - offset) {
       block.reset();
       return 0;
     }
     block.reset(reinterpret_cast<uint8_t *>(values_.data()) + offset);
     return length;
   }
+  int read_error() const override {
+    return read_failure ? read_failure : IndexError_ReadData;
+  }
+  int read_failure{0};
   size_t write(size_t, const void *, size_t) override {
     return 0;
   }
@@ -112,6 +116,7 @@ struct MappingProvider {
     // storage interface instead of subclassing it to populate its fields.
     auto storage = std::make_shared<test::TestSegmentStorage>();
     IndexMeta meta(IndexMeta::DataType::DT_FP32, kDimension);
+    if (!column_major) meta.set_major_order(IndexMeta::MO_ROW);
     std::string serialized_meta;
     meta.serialize(&serialized_meta);
 
@@ -120,19 +125,20 @@ struct MappingProvider {
     header.header_size = sizeof(header) + header.index_meta_size;
     header.total_vector_count = kVectorCount;
     header.inverted_list_count = 1;
-    header.block_vector_count = kVectorCount;
-    header.block_size = kVectorCount * meta.element_size();
-    header.block_count = 1;
-    header.inverted_body_size = header.block_size;
+    // Filtered scans use one bit per row in a block.
+    header.block_vector_count = column_major ? kVectorCount : 32;
+    header.block_size = header.block_vector_count * meta.element_size();
+    header.block_count = (kVectorCount + header.block_vector_count - 1) /
+                         header.block_vector_count;
+    header.inverted_body_size = kVectorCount * meta.element_size();
     auto header_segment =
         std::make_shared<TestSegment<uint8_t>>(header.header_size);
     std::memcpy(header_segment->values().data(), &header, sizeof(header));
     std::memcpy(header_segment->values().data() + sizeof(header),
                 serialized_meta.data(), serialized_meta.size());
 
-    auto keys = std::make_shared<TestSegment<uint64_t>>(kVectorCount);
-    auto features =
-        std::make_shared<TestSegment<float>>(kVectorCount * kDimension);
+    keys = std::make_shared<TestSegment<uint64_t>>(kVectorCount);
+    features = std::make_shared<TestSegment<float>>(kVectorCount * kDimension);
     auto offsets = std::make_shared<TestSegment<uint8_t>>(
         kVectorCount * sizeof(InvertedVecLocation));
     for (size_t id = 0; id < kVectorCount; ++id) {
@@ -149,8 +155,8 @@ struct MappingProvider {
       std::memcpy(offsets->values().data() + id * sizeof(location), &location,
                   sizeof(location));
     }
-    auto inverted_meta = std::make_shared<TestSegment<InvertedListMeta>>(1);
-    inverted_meta->values()[0].block_count = 1;
+    inverted_meta = std::make_shared<TestSegment<InvertedListMeta>>(1);
+    inverted_meta->values()[0].block_count = header.block_count;
     inverted_meta->values()[0].vector_count = kVectorCount;
     storage->segments = {{IVF_INVERTED_HEADER_SEG_ID, header_segment},
                          {IVF_INVERTED_BODY_SEG_ID, features},
@@ -173,11 +179,66 @@ struct MappingProvider {
 
   int load_status{IndexError_Runtime};
   std::shared_ptr<TestSegment<uint32_t>> mapping;
+  std::shared_ptr<TestSegment<uint64_t>> keys;
+  std::shared_ptr<TestSegment<float>> features;
+  std::shared_ptr<TestSegment<InvertedListMeta>> inverted_meta;
   IVFEntity::Pointer entity;
   IndexProvider::Pointer provider;
 };
 
 }  // namespace
+
+TEST(IVFIndexProviderTest, ScanPreservesSegmentReadErrorsAfterBind) {
+  MappingProvider fixture;
+  ASSERT_EQ(0, fixture.load_status);
+  float query[kDimension]{};
+  IndexQueryMeta meta(IndexMeta::DT_FP32, kDimension);
+  ASSERT_EQ(0, fixture.entity->bind_query(query, meta));
+  IndexFilter filter;
+  filter.set([](uint64_t) { return false; });
+  ASSERT_EQ(IndexMeta::MO_ROW, fixture.entity->meta().major_order());
+  IndexDocumentHeap heap(1);
+  IndexContext::Stats stats;
+  uint32_t count = 0;
+  for (auto *failure :
+       {&fixture.inverted_meta->read_failure, &fixture.keys->read_failure,
+        &fixture.features->read_failure}) {
+    for (int error : {IndexError_NoMemory, IndexError_ReadData}) {
+      *failure = error;
+      EXPECT_EQ(error, fixture.entity->search(0, query, &count, &heap, &stats));
+      EXPECT_EQ(error, fixture.entity->search(0, query, filter, &count, &heap,
+                                              &stats));
+    }
+    *failure = 0;
+  }
+  ASSERT_EQ(0, fixture.entity->search(0, query, filter, &count, &heap, &stats));
+  EXPECT_EQ(kVectorCount, count);
+  ASSERT_EQ(1u, heap.size());
+  fixture.keys->read_failure = IndexError_NoMemory;
+  EXPECT_EQ(IndexError_NoMemory, fixture.entity->retrieve_keys(&heap));
+  fixture.keys->read_failure = 0;
+  EXPECT_EQ(0, fixture.entity->retrieve_keys(&heap));
+}
+
+TEST(IVFIndexProviderTest, FetchPreservesSegmentReadErrorsAndRecovers) {
+  MappingProvider fixture;
+  ASSERT_EQ(0, fixture.load_status);
+  IndexStorage::MemoryBlock block;
+  for (auto *failure :
+       {&fixture.mapping->read_failure, &fixture.keys->read_failure,
+        &fixture.features->read_failure}) {
+    *failure = IndexError_NoMemory;
+    EXPECT_EQ(IndexError_NoMemory, fixture.provider->get_vector(1, block));
+    *failure = 0;
+    EXPECT_EQ(0, fixture.provider->get_vector(1, block));
+  }
+  fixture.features->read_failure = IndexError_NoMemory;
+  auto iter = fixture.provider->create_iterator();
+  ASSERT_NE(nullptr, iter);
+  ASSERT_TRUE(iter->is_valid());
+  EXPECT_EQ(nullptr, iter->data());
+  EXPECT_EQ(IndexError_NoMemory, iter->status());
+}
 
 TEST(IVFIndexProviderTest, KeyLookupDistinguishesMissingFromMappingErrors) {
   MappingProvider fixture;

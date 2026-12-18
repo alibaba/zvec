@@ -199,10 +199,8 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
       }
       if (!vector_loaded_) {
         IndexStorage::MemoryBlock data;
-        if (entity_->get_vector(local_id, data) != 0) {
-          status_ = IndexError_ReadData;
-          return nullptr;
-        }
+        status_ = entity_->get_vector(local_id, data);
+        if (status_ != 0) return nullptr;
         status_ = CopyVector(entity_, data.data(), element_size_, &vector_);
         if (status_ != 0) return nullptr;
         vector_loaded_ = true;
