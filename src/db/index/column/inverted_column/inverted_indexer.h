@@ -37,8 +37,14 @@ class InvertedIndexer {
 
 
   virtual ~InvertedIndexer() {
-    rocksdb_context_.close();
-    LOG_INFO("Closed %s", id().c_str());
+    try {
+      rocksdb_context_.close();
+    } catch (...) {
+    }
+    try {
+      LOG_INFO("Closed %s", id().c_str());
+    } catch (...) {
+    }
   }
 
 

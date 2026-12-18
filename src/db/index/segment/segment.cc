@@ -115,19 +115,25 @@ class SegmentImpl : public Segment,
   }
 
   virtual ~SegmentImpl() {
-    auto s = close();
-    if (!s.ok()) {
-      LOG_ERROR("Failed to close segment[%d] during destruction: %s", id(),
-                s.message().c_str());
+    try {
+      auto s = close();
+      if (!s.ok()) {
+        LOG_ERROR("Failed to close segment[%d] during destruction: %s", id(),
+                  s.message().c_str());
+      }
+    } catch (...) {
     }
     if (need_destroyed_) {
-      s = cleanup();
-      if (!s.ok()) {
-        LOG_WARN(
-            "Cleanup of retired segment[%d] failed during destruction: "
-            "%s; the directory will be left for cleanup on a future "
-            "read-write open",
-            id(), s.message().c_str());
+      try {
+        auto s = cleanup();
+        if (!s.ok()) {
+          LOG_WARN(
+              "Cleanup of retired segment[%d] failed during destruction: "
+              "%s; the directory will be left for cleanup on a future "
+              "read-write open",
+              id(), s.message().c_str());
+        }
+      } catch (...) {
       }
     }
   }
@@ -339,6 +345,11 @@ class SegmentImpl : public Segment,
                    std::unordered_map<std::string, std::vector<BlockMeta>>>,
       static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>;
 
+  struct PersistBlockState {
+    PersistBlockOffsetsArray offsets;
+    PersistBlockMetasArray metas;
+  };
+
   struct PendingColumn {
     // Declared first so handles (next_persist_stores, next_indexer) are
     // destroyed and closed before unpublished_artifacts removes files/dirs.
@@ -346,23 +357,23 @@ class SegmentImpl : public Segment,
     SegmentMeta::Ptr next_meta;
     CollectionSchema::Ptr next_schema;
     std::vector<BaseForwardStore::Ptr> next_persist_stores;
-    PersistBlockOffsetsArray next_block_offsets;
-    PersistBlockMetasArray next_block_metas;
+    std::unique_ptr<PersistBlockState> next_block_state;
     bool replace_indexer = false;
     InvertedIndexer::Ptr next_indexer;
     std::vector<std::string> retired_files;
     std::vector<std::string> retired_dirs;
   };
-  static void build_persist_block_state(const SegmentMeta &meta,
-                                        PersistBlockOffsetsArray *offsets,
-                                        PersistBlockMetasArray *metas);
+  static std::unique_ptr<PersistBlockState> build_persist_block_state(
+      const SegmentMeta &meta);
   Status prepare_column_change(
       const std::string &old_column_name, const FieldSchema *old_field_schema,
       const FieldSchema::Ptr &new_column_schema,
       const std::shared_ptr<arrow::ChunkedArray> &new_column,
       const std::vector<BlockMeta> &new_blocks, PendingColumn &pending);
-  void publish_prepared_column(PendingColumn &pending);
-  static void retire_prepared_column(PendingColumn &pending);
+  void publish_prepared_column(PendingColumn &pending) noexcept;
+  void rebuild_prepared_read_state() noexcept;
+  static void release_prepared_column_handles(PendingColumn &pending) noexcept;
+  static void retire_prepared_column(PendingColumn &pending) noexcept;
   Status finish_column_change(const std::shared_ptr<PendingColumn> &pending,
                               PreparedColumnChange *prepared);
 
@@ -483,7 +494,7 @@ class SegmentImpl : public Segment,
   // Replaces the read state; never fails. A failed build leaves no state, so
   // forward reads use locked fetch. Called before Open publishes the segment
   // or under exclusive seg_mtx_.
-  void publish_persisted_read_state();
+  void publish_persisted_read_state() noexcept;
 
  private:
   // scalar forward (uses segment-local doc ID)
@@ -534,8 +545,8 @@ class SegmentImpl : public Segment,
   // Only valid for a read-only collection; queries never modify this flag.
   bool has_identity_doc_ids_{false};
 
-  PersistBlockOffsetsArray persist_block_offsets_;
-  PersistBlockMetasArray persist_block_metas_;
+  std::unique_ptr<PersistBlockState> persist_block_state_ =
+      std::make_unique<PersistBlockState>();
 
   std::atomic<uint64_t> doc_id_allocator_{0};
   std::atomic<BlockID> block_id_allocator_{0};
@@ -4116,48 +4127,65 @@ Status SegmentImpl::prepare_column_change(
     }
   }
 
-  build_persist_block_state(*pending.next_meta, &pending.next_block_offsets,
-                            &pending.next_block_metas);
+  pending.next_block_state = build_persist_block_state(*pending.next_meta);
   return Status::OK();
 }
 
-void SegmentImpl::publish_prepared_column(PendingColumn &pending) {
-  std::vector<BaseForwardStore::Ptr> old_stores;
-  InvertedIndexer::Ptr old_indexer;
-  {
-    std::unique_lock<std::shared_mutex> lock(seg_mtx_);
-    persisted_read_state_.reset();
-    old_stores.swap(persist_stores_);
-    persist_stores_.swap(pending.next_persist_stores);
-    // Update *segment_meta_ in place via noexcept move-assignment so callers
-    // holding an earlier segment->meta() handle observe the published blocks.
-    *segment_meta_ = std::move(*pending.next_meta);
-    pending.next_meta = segment_meta_;
-    collection_schema_.swap(pending.next_schema);
-    persist_block_offsets_.swap(pending.next_block_offsets);
-    persist_block_metas_.swap(pending.next_block_metas);
-    if (pending.replace_indexer) {
-      old_indexer.swap(invert_indexers_);
-      invert_indexers_.swap(pending.next_indexer);
-    }
-    invalidate_fetch_projection();
-    publish_persisted_read_state();
+void SegmentImpl::publish_prepared_column(PendingColumn &pending) noexcept {
+  // Perform only noexcept state swaps here. Replaced stores/indexers remain in
+  // `pending` and optional read states are rebuilt after all segments publish.
+  static_assert(std::is_nothrow_move_assignable_v<SegmentMeta>);
+  static_assert(noexcept(persist_stores_.swap(pending.next_persist_stores)));
+  static_assert(noexcept(collection_schema_.swap(pending.next_schema)));
+  static_assert(noexcept(persist_block_state_.swap(pending.next_block_state)));
+  static_assert(noexcept(invert_indexers_.swap(pending.next_indexer)));
+  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
+  persisted_read_state_.reset();
+  persist_stores_.swap(pending.next_persist_stores);
+  // Update *segment_meta_ in place via noexcept move-assignment so callers
+  // holding an earlier segment->meta() handle observe the published blocks.
+  *segment_meta_ = std::move(*pending.next_meta);
+  pending.next_meta = segment_meta_;
+  collection_schema_.swap(pending.next_schema);
+  persist_block_state_.swap(pending.next_block_state);
+  if (pending.replace_indexer) {
+    invert_indexers_.swap(pending.next_indexer);
   }
-  // Drop replaced handles outside the lock before retiring old files/dirs.
-  old_stores.clear();
-  old_indexer.reset();
+  invalidate_fetch_projection();
 }
 
-void SegmentImpl::retire_prepared_column(PendingColumn &pending) {
+void SegmentImpl::rebuild_prepared_read_state() noexcept {
+  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
+  publish_persisted_read_state();
+}
+
+void SegmentImpl::release_prepared_column_handles(
+    PendingColumn &pending) noexcept {
+  pending.next_persist_stores.clear();
+  pending.next_indexer.reset();
+  pending.next_block_state.reset();
+  pending.next_schema.reset();
+}
+
+void SegmentImpl::retire_prepared_column(PendingColumn &pending) noexcept {
+  // Drop replaced handles before retiring old files/dirs (required on Windows).
+  release_prepared_column_handles(pending);
   for (const auto &file : pending.retired_files) {
-    if (!FileHelper::RemoveFile(file)) {
-      LOG_WARN("Failed to remove retired forward store file: %s", file.c_str());
+    try {
+      if (!FileHelper::RemoveFile(file)) {
+        LOG_WARN("Failed to remove retired forward store file: %s",
+                 file.c_str());
+      }
+    } catch (...) {
     }
   }
   for (const auto &dir : pending.retired_dirs) {
-    if (!FileHelper::RemoveDirectory(dir)) {
-      LOG_WARN("Failed to remove retired scalar index directory: %s",
-               dir.c_str());
+    try {
+      if (!FileHelper::RemoveDirectory(dir)) {
+        LOG_WARN("Failed to remove retired scalar index directory: %s",
+                 dir.c_str());
+      }
+    } catch (...) {
     }
   }
   pending.retired_files.clear();
@@ -4371,6 +4399,7 @@ Status SegmentImpl::finish_column_change(
   if (!prepared) {
     pending->unpublished_artifacts.disarm();
     publish_prepared_column(*pending);
+    rebuild_prepared_read_state();
     retire_prepared_column(*pending);
     return Status::OK();
   }
@@ -4378,8 +4407,16 @@ Status SegmentImpl::finish_column_change(
   prepared->disarm = [pending]() noexcept {
     pending->unpublished_artifacts.disarm();
   };
-  prepared->publish = [this, pending]() { publish_prepared_column(*pending); };
-  prepared->retire = [pending]() { retire_prepared_column(*pending); };
+  prepared->publish = [this, pending]() noexcept {
+    publish_prepared_column(*pending);
+  };
+  prepared->rebuild_read_state = [this]() noexcept {
+    rebuild_prepared_read_state();
+  };
+  prepared->release_handles = [pending]() noexcept {
+    release_prepared_column_handles(*pending);
+  };
+  prepared->retire = [pending]() noexcept { retire_prepared_column(*pending); };
   return Status::OK();
 }
 
@@ -4388,32 +4425,11 @@ Status SegmentImpl::finish_column_change(
 ////////////////////////////////////////////////////////////////////////////////////
 
 
-void SegmentImpl::build_persist_block_state(const SegmentMeta &meta,
-                                            PersistBlockOffsetsArray *offsets,
-                                            PersistBlockMetasArray *metas) {
-  for (size_t i = 0; i <= static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE);
-       ++i) {
-    if (std::holds_alternative<std::vector<int>>((*offsets)[i])) {
-      std::get<std::vector<int>>((*offsets)[i]).clear();
-    } else if (std::holds_alternative<
-                   std::unordered_map<std::string, std::vector<int>>>(
-                   (*offsets)[i])) {
-      std::get<std::unordered_map<std::string, std::vector<int>>>((*offsets)[i])
-          .clear();
-    }
-    std::visit(
-        [](auto &&arg) {
-          using T = std::decay_t<decltype(arg)>;
-          if constexpr (std::is_same_v<T, std::vector<BlockMeta>> ||
-                        std::is_same_v<
-                            T, std::unordered_map<std::string,
-                                                  std::vector<BlockMeta>>>) {
-            arg.clear();
-          }
-        },
-        (*metas)[i]);
-  }
-
+std::unique_ptr<SegmentImpl::PersistBlockState>
+SegmentImpl::build_persist_block_state(const SegmentMeta &meta) {
+  auto state = std::make_unique<PersistBlockState>();
+  auto *offsets = &state->offsets;
+  auto *metas = &state->metas;
   for (const auto &block : meta.persisted_blocks()) {
     size_t type_index = static_cast<size_t>(block.type());
     if (block.type() == BlockType::SCALAR) {
@@ -4447,11 +4463,12 @@ void SegmentImpl::build_persist_block_state(const SegmentMeta &meta,
   }
 
   calculate_block_offsets(*offsets, *metas);
+  return state;
 }
 
 void SegmentImpl::fresh_persist_block_offset() {
-  build_persist_block_state(*segment_meta_, &persist_block_offsets_,
-                            &persist_block_metas_);
+  auto next = build_persist_block_state(*segment_meta_);
+  persist_block_state_.swap(next);
 }
 
 Result<SegmentImpl::PersistedReadStatePtr>
@@ -4552,35 +4569,34 @@ SegmentImpl::build_persisted_read_state() const {
   return PersistedReadStatePtr{std::move(next)};
 }
 
-void SegmentImpl::publish_persisted_read_state() {
+void SegmentImpl::publish_persisted_read_state() noexcept {
   // Release the old state before building so its buffers never outlive the
   // schema and blocks they describe.
   persisted_read_state_.reset();
-  const ailego::ElapsedTime elapsed;
-  Result<PersistedReadStatePtr> built;
-  // This runs from DDL scope guards, so it must not throw. Arrow and the
-  // standard library can still throw std::bad_alloc.
   try {
-    built = build_persisted_read_state();
-  } catch (const std::exception &error) {
-    built = tl::make_unexpected(Status::InternalError(error.what()));
-  }
-  if (!built.has_value()) {
-    LOG_WARN(
-        "Persisted forward read state unavailable for segment[%d], using "
-        "locked fetch: %s",
-        id(), built.error().message().c_str());
-    return;
-  }
-  persisted_read_state_ = std::move(built.value());
-  if (persisted_read_state_) {
-    LOG_INFO(
-        "Prepared persisted forward read state: segment[%d] columns[%zu] "
-        "rows[%lld] owning_views[%d] cost[%llu us]",
-        id(), persisted_read_state_->columns.size(),
-        static_cast<long long>(persisted_read_state_->num_rows),
-        persisted_read_state_->owning_views,
-        static_cast<unsigned long long>(elapsed.micro_seconds()));
+    const ailego::ElapsedTime elapsed;
+    auto built = build_persisted_read_state();
+    if (!built.has_value()) {
+      LOG_WARN(
+          "Persisted forward read state unavailable for segment[%d], using "
+          "locked fetch: %s",
+          id(), built.error().message().c_str());
+      return;
+    }
+    persisted_read_state_ = std::move(built.value());
+    if (persisted_read_state_) {
+      LOG_INFO(
+          "Prepared persisted forward read state: segment[%d] columns[%zu] "
+          "rows[%lld] owning_views[%d] cost[%llu us]",
+          id(), persisted_read_state_->columns.size(),
+          static_cast<long long>(persisted_read_state_->num_rows),
+          persisted_read_state_->owning_views,
+          static_cast<unsigned long long>(elapsed.micro_seconds()));
+    }
+  } catch (...) {
+    // Optional read-state preparation and logging must never interrupt
+    // publication. If building threw before installation, reads fall back to
+    // locked fetch.
   }
 }
 
@@ -4694,7 +4710,7 @@ int SegmentImpl::find_persist_block_id(BlockType type, int segment_doc_id,
     return -1;
   };
 
-  return std::visit(visitor, persist_block_metas_[type_index]);
+  return std::visit(visitor, persist_block_state_->metas[type_index]);
 }
 
 const std::vector<int> &SegmentImpl::get_persist_block_offsets(
@@ -4720,7 +4736,7 @@ const std::vector<int> &SegmentImpl::get_persist_block_offsets(
     return empty_offsets;
   };
 
-  return std::visit(visitor, persist_block_offsets_[type_index]);
+  return std::visit(visitor, persist_block_state_->offsets[type_index]);
 }
 
 const std::vector<BlockMeta> &SegmentImpl::get_persist_block_metas(
@@ -4747,7 +4763,7 @@ const std::vector<BlockMeta> &SegmentImpl::get_persist_block_metas(
     return empty_metas;
   };
 
-  return std::visit(visitor, persist_block_metas_[type_index]);
+  return std::visit(visitor, persist_block_state_->metas[type_index]);
 }
 
 Status SegmentImpl::load_persist_scalar_blocks() {

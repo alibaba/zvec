@@ -52,7 +52,11 @@ class SegmentManager {
 
     std::vector<SegmentMeta::Ptr> segment_metas() const;
     void disarm_all() noexcept;
-    void publish_and_retire();
+    void publish_all() noexcept;
+    void rebuild_read_states() noexcept;
+    void release_replaced_handles() noexcept;
+    void retire_artifacts() noexcept;
+    void publish_and_retire() noexcept;
 
    private:
     friend class SegmentManager;

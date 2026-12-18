@@ -218,7 +218,11 @@ class CollectionImpl : public Collection {
       const CollectionSchema::Ptr &new_schema,
       const Segment::Ptr &old_writing_segment, Version new_version,
       uint64_t writing_min_doc_id,
-      const std::function<void()> &on_committed = nullptr);
+      const std::function<void()> &on_committed = nullptr,
+      bool retire_old_writing_segment = true);
+
+  static void retire_writing_segment(
+      const Segment::Ptr &old_writing_segment) noexcept;
 
   Result<WriteResults> write_impl(std::vector<Doc> &docs, WriteMode mode);
 
@@ -1427,10 +1431,14 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
 
   s = commit_schema_change_with_new_writing_segment(
       new_schema, old_writing_segment, std::move(new_version), min_doc_id,
-      [&]() { prepared_batch.disarm_all(); });
+      [&]() { prepared_batch.disarm_all(); }, false);
   CHECK_RETURN_STATUS(s);
 
-  prepared_batch.publish_and_retire();
+  prepared_batch.publish_all();
+  prepared_batch.rebuild_read_states();
+  prepared_batch.release_replaced_handles();
+  retire_writing_segment(old_writing_segment);
+  prepared_batch.retire_artifacts();
   return Status::OK();
 }
 
@@ -1481,10 +1489,14 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
 
   s = commit_schema_change_with_new_writing_segment(
       new_schema, old_writing_segment, std::move(new_version), min_doc_id,
-      [&]() { prepared_batch.disarm_all(); });
+      [&]() { prepared_batch.disarm_all(); }, false);
   CHECK_RETURN_STATUS(s);
 
-  prepared_batch.publish_and_retire();
+  prepared_batch.publish_all();
+  prepared_batch.rebuild_read_states();
+  prepared_batch.release_replaced_handles();
+  retire_writing_segment(old_writing_segment);
+  prepared_batch.retire_artifacts();
   return Status::OK();
 }
 
@@ -1548,10 +1560,14 @@ Status CollectionImpl::alter_column(const std::string &column_name,
 
   s = commit_schema_change_with_new_writing_segment(
       new_schema, old_writing_segment, std::move(new_version), min_doc_id,
-      [&]() { prepared_batch.disarm_all(); });
+      [&]() { prepared_batch.disarm_all(); }, false);
   CHECK_RETURN_STATUS(s);
 
-  prepared_batch.publish_and_retire();
+  prepared_batch.publish_all();
+  prepared_batch.rebuild_read_states();
+  prepared_batch.release_replaced_handles();
+  retire_writing_segment(old_writing_segment);
+  prepared_batch.retire_artifacts();
   return Status::OK();
 }
 
@@ -1668,10 +1684,25 @@ bool CollectionImpl::need_switch_to_new_segment() const {
   return writing_segment_->doc_count() >= schema_->max_doc_count_per_segment();
 }
 
+void CollectionImpl::retire_writing_segment(
+    const Segment::Ptr &old_writing_segment) noexcept {
+  if (!old_writing_segment) {
+    return;
+  }
+  try {
+    auto s = old_writing_segment->destroy();
+    if (!s.ok()) {
+      LOG_WARN("Failed to retire old writing segment: %s", s.message().c_str());
+    }
+  } catch (...) {
+  }
+}
+
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     const CollectionSchema::Ptr &new_schema,
     const Segment::Ptr &old_writing_segment, Version new_version,
-    uint64_t writing_min_doc_id, const std::function<void()> &on_committed) {
+    uint64_t writing_min_doc_id, const std::function<void()> &on_committed,
+    bool retire_old_writing_segment) {
   auto seg_options =
       SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_,
                      options_.wal_sync_interval_ms_};
@@ -1699,9 +1730,8 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
 
   schema_ = new_schema;
   writing_segment_ = new_writing_segment.value();
-  s = old_writing_segment->destroy();
-  if (!s.ok()) {
-    LOG_WARN("Failed to retire old writing segment: %s", s.message().c_str());
+  if (retire_old_writing_segment) {
+    retire_writing_segment(old_writing_segment);
   }
 
   return Status::OK();

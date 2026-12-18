@@ -53,6 +53,8 @@ struct RocksdbContext {
       per_cf_merge_ops_;
   std::mutex mutex_;
 
+  RocksdbContext();
+  ~RocksdbContext();
 
  public:
   // Create a Rocksdb instance

@@ -109,6 +109,8 @@ class Segment {
     SegmentMeta::Ptr meta;
     std::function<void()> disarm;
     std::function<void()> publish;
+    std::function<void()> rebuild_read_state;
+    std::function<void()> release_handles;
     std::function<void()> retire;
   };
   virtual Status add_column(FieldSchema::Ptr column_schema,

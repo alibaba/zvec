@@ -724,6 +724,90 @@ TEST_P(ManifestFailureTest, CrossSegmentDdlFailurePreservesPublishedFiles) {
   EXPECT_EQ(rows->at("p1003")->get<int32_t>("another"), 1004);
 }
 
+TEST_P(ManifestFailureTest,
+       CrossSegmentDdlPublishSurvivesReadStateAndRetireLogExceptions) {
+  class ThrowingPublishLogger final : public ailego::Logger {
+   public:
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format,
+             va_list args) override {
+      char text[4096];
+      vsnprintf(text, sizeof(text), format, args);
+      const std::string message(text);
+      if (message.find("Prepared persisted forward read state:") !=
+          std::string::npos) {
+        ++read_state_throws;
+        throw std::bad_alloc();
+      }
+      if (message.find("Closed ") != std::string::npos) {
+        ++closed_throws;
+        throw std::bad_alloc();
+      }
+      if (message.find("Failed to remove retired") != std::string::npos) {
+        ++retire_warn_throws;
+        throw std::bad_alloc();
+      }
+    }
+    std::atomic<int> read_state_throws{0};
+    std::atomic<int> closed_throws{0};
+    std::atomic<int> retire_warn_throws{0};
+  };
+
+  auto logger = std::make_shared<ThrowingPublishLogger>();
+  auto saved_logger = ailego::LoggerBroker::Register(logger);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+
+  auto computed =
+      std::make_shared<FieldSchema>("computed", DataType::INT32, true,
+                                    std::make_shared<InvertIndexParams>(true));
+  const auto added = collection_->add_column(computed, "value * 3", {1});
+  ailego::LoggerBroker::Register(saved_logger);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_DEBUG);
+
+  ASSERT_TRUE(added.ok()) << added.message();
+  EXPECT_GT(logger->closed_throws.load(), 0);
+  if (GetParam()) {
+    EXPECT_GE(logger->read_state_throws.load(), 2);
+  }
+
+  // Both persisted segments must observe the committed column in memory before
+  // any reopen.
+  auto live = collection_->fetch({"p1", "p1003"});
+  ASSERT_TRUE(live.has_value()) << live.error().message();
+  ASSERT_NE(live->at("p1"), nullptr);
+  ASSERT_NE(live->at("p1003"), nullptr);
+  EXPECT_EQ(live->at("p1")->get<int32_t>("computed"), 3);
+  EXPECT_EQ(live->at("p1003")->get<int32_t>("computed"), 3009);
+
+  // Also verify drop_column retirement tolerates logging exceptions.
+  saved_logger = ailego::LoggerBroker::Register(logger);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  const auto dropped = collection_->drop_column("extra");
+  ailego::LoggerBroker::Register(saved_logger);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_DEBUG);
+  ASSERT_TRUE(dropped.ok()) << dropped.message();
+
+  auto after_drop = collection_->fetch({"p1", "p1003"});
+  ASSERT_TRUE(after_drop.has_value()) << after_drop.error().message();
+  ASSERT_NE(after_drop->at("p1"), nullptr);
+  ASSERT_NE(after_drop->at("p1003"), nullptr);
+  EXPECT_EQ(after_drop->at("p1")->get<int32_t>("computed"), 3);
+  EXPECT_EQ(after_drop->at("p1003")->get<int32_t>("computed"), 3009);
+  EXPECT_FALSE(after_drop->at("p1")->has("extra"));
+  EXPECT_FALSE(after_drop->at("p1003")->has("extra"));
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto reopened = collection_->fetch({"p1", "p1003"});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  EXPECT_EQ(reopened->at("p1")->get<int32_t>("computed"), 3);
+  EXPECT_EQ(reopened->at("p1003")->get<int32_t>("computed"), 3009);
+}
+
 class BufferedReadFailureTest : public ForwardFilterCollectionTest {};
 
 TEST_P(BufferedReadFailureTest, ReadFailureIsNotAMissingKeyOrEmptyResult) {

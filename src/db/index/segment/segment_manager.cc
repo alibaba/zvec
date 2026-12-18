@@ -111,20 +111,46 @@ void SegmentManager::PreparedColumnBatch::disarm_all() noexcept {
   }
 }
 
-void SegmentManager::PreparedColumnBatch::publish_and_retire() {
+void SegmentManager::PreparedColumnBatch::publish_all() noexcept {
   // Serial publish: Collection holds schema and write locks, and prepared
-  // state swaps do not spawn threads or perform fallible work.
+  // state swaps do not spawn threads, release replaced handles, or allocate.
   for (auto &change : changes_) {
     if (change.publish) {
       change.publish();
     }
   }
+}
+
+void SegmentManager::PreparedColumnBatch::rebuild_read_states() noexcept {
+  for (auto &change : changes_) {
+    if (change.rebuild_read_state) {
+      change.rebuild_read_state();
+    }
+  }
+}
+
+void SegmentManager::PreparedColumnBatch::release_replaced_handles() noexcept {
+  for (auto &change : changes_) {
+    if (change.release_handles) {
+      change.release_handles();
+    }
+  }
+}
+
+void SegmentManager::PreparedColumnBatch::retire_artifacts() noexcept {
   for (auto &change : changes_) {
     if (change.retire) {
       change.retire();
     }
   }
   changes_.clear();
+}
+
+void SegmentManager::PreparedColumnBatch::publish_and_retire() noexcept {
+  publish_all();
+  rebuild_read_states();
+  release_replaced_handles();
+  retire_artifacts();
 }
 
 namespace {
