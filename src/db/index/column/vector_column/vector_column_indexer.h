@@ -82,6 +82,9 @@ class VectorColumnIndexer {
       const vector_column_params::VectorData &vector_data,
       const vector_column_params::QueryParams &query_params);
 
+  Status validate_query_params(
+      const vector_column_params::QueryParams &query_params) const;
+
   // Dense top-k search without group-by, brute-force keys or vector fetching.
   // Writes IDs and optional scores into topk-sized caller-owned buffers.
   Status search_internal_ids(

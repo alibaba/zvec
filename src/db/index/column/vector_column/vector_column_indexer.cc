@@ -167,6 +167,20 @@ Result<vector_column_params::VectorDataBuffer> VectorColumnIndexer::fetch(
       .value();
 }
 
+Status VectorColumnIndexer::validate_query_params(
+    const vector_column_params::QueryParams &query_params) const {
+  if (index == nullptr) {
+    return Status::InvalidArgument("Index not opened");
+  }
+  auto engine_query_param_result =
+      ProximaEngineHelper::convert_to_engine_query_param(field_schema_,
+                                                         query_params);
+  if (!engine_query_param_result.has_value()) {
+    return engine_query_param_result.error();
+  }
+  return Status::OK();
+}
+
 Result<IndexResults::Ptr> VectorColumnIndexer::search(
     const vector_column_params::VectorData &vector_data,
     const vector_column_params::QueryParams &query_params) {

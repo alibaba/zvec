@@ -3651,6 +3651,7 @@ class SealedDeletionFilter final : public IndexFilter {
   }
 
   bool is_filtered(uint64_t id) const override {
+    if (!delete_store_ || delete_store_->empty()) return false;
     const auto location = doc_ids_->locate(id);
     // An unknown row is not filtered, as with the segment's own filter.
     if (!location) return false;
