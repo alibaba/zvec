@@ -463,7 +463,6 @@ Status InvertedColumnIndexer::seal() {
     return status;
   }
 
-  rocksdb::WriteBatch batch;
   std::unique_ptr<InvertedRangeCache> cache;
   if (enable_range_optimization_) {
     status = generate_statistical_indexes();
@@ -483,19 +482,28 @@ Status InvertedColumnIndexer::seal() {
                 status.c_str());
       return status;
     }
+    rocksdb::WriteBatch batch;
     auto rs = cache ? cache->store(batch, cf_cdf_, field_.name())
                     : InvertedRangeCache::Delete(batch, cf_cdf_, field_.name());
     if (!rs.ok()) {
       return Status::InternalError("Failed to update range prefixes: ",
                                    rs.ToString());
     }
+    // WAL is disabled and column families can flush independently. The
+    // marker must never outlive the statistics and prefixes it publishes.
+    rs = ctx_.db_->Write(ctx_.write_opts_, &batch);
+    if (!rs.ok()) {
+      return Status::InternalError("Failed to write range prefixes: ",
+                                   rs.ToString());
+    }
+    rs = ctx_.db_->Flush(ctx_.flush_opts_, cf_cdf_);
+    if (!rs.ok()) {
+      return Status::InternalError("Failed to flush range statistics: ",
+                                   rs.ToString());
+    }
   }
 
-  auto rs = batch.Put(key_sealed(), "sealed");
-  if (!rs.ok()) {
-    return Status::InternalError("Failed to add seal marker: ", rs.ToString());
-  }
-  rs = ctx_.db_->Write(ctx_.write_opts_, &batch);
+  auto rs = ctx_.db_->Put(ctx_.write_opts_, key_sealed(), "sealed");
   if (!rs.ok()) {
     LOG_ERROR("Failed to seal %s: %s", id().c_str(), rs.ToString().c_str());
     return Status::InternalError("Failed to persist sealed index: ",
