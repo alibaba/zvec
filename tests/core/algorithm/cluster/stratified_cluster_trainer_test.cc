@@ -666,6 +666,59 @@ TEST_F(StratifiedTrainerInputTest, MaterializationPropagatesReadErrors) {
   }
 }
 
+TEST_F(StratifiedTrainerInputTest, KmeansDoesNotReopenAfterReadFailure) {
+  // Advancing a one-pass iterator erases the row. A second pass would
+  // silently train on the remaining rows and publish a different mean.
+  struct Holder : OnePassIndexHolder<IndexMeta::DT_FP32> {
+    Holder() : OnePassIndexHolder(1) {}
+    struct FailingIterator : Iterator {
+      using Iterator::Iterator;
+      void next() override {
+        Iterator::next();
+        failed = true;
+      }
+      bool is_valid() const override {
+        return !failed && Iterator::is_valid();
+      }
+      int status() const override {
+        return failed ? IndexError_NotImplemented : 0;
+      }
+      bool failed{false};
+    };
+    IndexHolder::Iterator::Pointer create_iterator() override {
+      if (++opens == 1) return std::make_unique<FailingIterator>(this);
+      return OnePassIndexHolder::create_iterator();
+    }
+    size_t opens{0};
+  };
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  for (const char *name : {"KmeansCluster", "BatchKmeansCluster"}) {
+    SCOPED_TRACE(name);
+    Params params, level;
+    level.set(CLUSTER_BUDGET_WORKSPACE, true);
+    params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "1");
+    params.set(STRATIFIED_TRAINER_CLASS_NAME, name);
+    params.set(STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "1", level);
+    auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+    ASSERT_NE(nullptr, trainer);
+    ASSERT_EQ(0, trainer->init(meta, params));
+    auto holder = std::make_shared<Holder>();
+    ASSERT_TRUE(holder->emplace(0, ailego::NumericalVector<float>(1, 13.f)));
+    ASSERT_TRUE(holder->emplace(1, ailego::NumericalVector<float>(1, 1.f)));
+    EXPECT_EQ(IndexError_ReadData, trainer->train(threads, holder));
+    EXPECT_EQ(1u, holder->opens);
+    EXPECT_EQ(1u, holder->count());
+    EXPECT_EQ(0u, trainer->stats().trained_count());
+  }
+}
+
 TEST_F(StratifiedTrainerInputTest, UnsupportedHolderFallsBackButErrorsDoNot) {
   for (int result : {IndexError_NotImplemented, IndexError_InvalidArgument,
                      IndexError_NoMemory}) {

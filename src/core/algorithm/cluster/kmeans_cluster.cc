@@ -505,7 +505,11 @@ int KmeansCluster::cluster_holder(IndexThreads::Pointer threads,
     return IndexError_NotImplemented;
   if (!holder->is_matched(meta_) || check_dimension(holder->dimension()) != 0)
     return IndexError_Mismatch;
-  return train_budgeted(std::move(threads), std::move(holder), cents, memory);
+  // Only a capability rejection above can request materialization. The
+  // training attempt may already have consumed a one-pass holder.
+  const int ret =
+      train_budgeted(std::move(threads), std::move(holder), cents, memory);
+  return ret == IndexError_NotImplemented ? IndexError_ReadData : ret;
 }
 
 int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,

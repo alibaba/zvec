@@ -1010,6 +1010,43 @@ TEST(IVFTraining, AutomaticSampleBudgetCoversOrdinalAndTwoLevelTraining) {
   }
 }
 
+TEST(IVFTraining, OrdinalReaderOomDoesNotInvalidateOtherReaders) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  const std::string path = "ivf_ordinal_retry.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  const core::IndexQueryMeta meta(core::IndexMeta::DT_FP32, 4);
+  auto input = std::make_shared<BufferedInput>(meta, path);
+  const float row[] = {1, 2, 3, 4};
+  ASSERT_EQ(0, input->add(7, row));
+  ASSERT_EQ(0, input->prepare());
+  core::OrdinalAccessHolder::Reader::Pointer first, extra;
+  ASSERT_EQ(0, input->create_ordinal_reader(&first));
+  ASSERT_EQ(0, input->create_ordinal_reader(&extra));
+  uint64_t key = 0;
+  const void *data = nullptr;
+  ASSERT_EQ(0, first->read(0, &key, &data));
+  {
+    const auto room =
+        pool.capacity() - pool.external_used() - pool.metadata_used();
+    ASSERT_GT(room, 1024U);
+    ailego::MemoryReservation filler;
+    filler.add(room - 1024U);
+    EXPECT_EQ(core::IndexError_NoMemory, extra->read(0, &key, &data));
+    EXPECT_EQ(nullptr, data);
+    EXPECT_EQ(0, input->status());
+  }
+  ASSERT_EQ(0, first->read(0, &key, &data));
+  ASSERT_EQ(7u, key);
+  ASSERT_NE(nullptr, data);
+  EXPECT_EQ(0, std::memcmp(row, data, sizeof(row)));
+  EXPECT_EQ(0, input->status());
+}
+
 TEST(IVFTraining, BufferedInputReadOomRecoversAfterResetStatus) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();
@@ -1322,18 +1359,19 @@ TEST(IVFTraining, KmeansMultiThreadFallbackAcrossPageBoundaryInputs) {
     params.set(core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1",
                level);
 
-    // Reference centroid with 1 thread and ample memory.
-    std::vector<uint8_t> ref_centroid;
-    {
-      core::IVFBuilder ref;
-      ASSERT_EQ(0, ref.init(meta, params));
-      auto t1 = std::make_shared<core::SingleQueueIndexThreads>(1, false);
-      ASSERT_EQ(0, ref.train(t1, input));
-      auto ci = ref.centroid_index();
+    // Every component of the sole centroid is the mean of 1, 2, 3 and 4.
+    const std::vector<float> mean(dim, 2.5f);
+    auto check_centroid = [&](core::IVFBuilder &builder) {
+      auto ci = builder.centroid_index();
       ASSERT_NE(nullptr, ci);
-      const auto *raw = static_cast<const uint8_t *>(ci->data());
-      ref_centroid.assign(raw, raw + ci->size());
-    }
+      ASSERT_EQ(1u, ci->centroids_count());
+      auto ctx = ci->create_context();
+      ASSERT_NE(nullptr, ctx);
+      ctx->set_topk(1);
+      ASSERT_EQ(0, ci->search(mean.data(), query_meta, 1, ctx));
+      ASSERT_EQ(1u, ctx->result().size());
+      EXPECT_FLOAT_EQ(0.0f, ctx->result()[0].score());
+    };
 
     // Sweep a continuous budget band around the 1-worker/multi-worker boundary.
     const size_t base_room = page_bytes * 16U;
@@ -1352,6 +1390,7 @@ TEST(IVFTraining, KmeansMultiThreadFallbackAcrossPageBoundaryInputs) {
         ASSERT_EQ(0, b1.init(meta, params));
         auto t1 = std::make_shared<core::SingleQueueIndexThreads>(1, false);
         single_ret = b1.train(t1, input);
+        if (single_ret == 0) check_centroid(b1);
       }
       if (single_ret != 0) continue;
       observed_single_success = true;
@@ -1372,9 +1411,7 @@ TEST(IVFTraining, KmeansMultiThreadFallbackAcrossPageBoundaryInputs) {
         }
         ASSERT_EQ(0, bn.train(t, input));
         EXPECT_EQ(timeouts_before, pool.stats().capacity_wait_timeouts);
-        auto ci = bn.centroid_index();
-        ASSERT_NE(nullptr, ci);
-        EXPECT_EQ(ref_centroid.size(), ci->size());
+        check_centroid(bn);
       }
     }
     EXPECT_TRUE(observed_single_success);
