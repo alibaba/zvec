@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <mutex>
@@ -807,6 +808,134 @@ TEST_P(ManifestFailureTest,
   EXPECT_EQ(reopened->at("p1")->get<int32_t>("computed"), 3);
   EXPECT_EQ(reopened->at("p1003")->get<int32_t>("computed"), 3009);
 }
+
+class ManifestSaveDeathTest : public testing::TestWithParam<bool> {
+ protected:
+  void SetUp() override {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    if (!::testing::internal::InDeathTestChild()) {
+      FileHelper::RemoveDirectory(path_);
+    }
+  }
+  void TearDown() override {
+    if (!::testing::internal::InDeathTestChild()) {
+      FileHelper::RemoveDirectory(path_);
+    }
+  }
+
+  void run_child_and_exit(bool crash_in_hook) const {
+    CollectionSchema schema("manifest_death_test");
+    schema.set_max_doc_count_per_segment(1000);
+    schema.add_field(std::make_shared<FieldSchema>(
+        "value", DataType::INT32, false,
+        std::make_shared<InvertIndexParams>(true)));
+    auto created = Collection::CreateAndOpen(
+        path_, schema, CollectionOptions{false, GetParam()});
+    if (!created.has_value()) std::_Exit(2);
+    auto collection = std::move(*created);
+
+    // Keep del.0 and idmap.0 intact (no deletions) so an empty manifest would
+    // be accepted on read-write recovery and delete every segment as an orphan.
+    std::vector<Doc> docs(1004);
+    for (int i = 0; i < 1004; ++i) {
+      docs[i].set_pk("p" + std::to_string(i));
+      docs[i].set<int32_t>("value", i);
+    }
+    auto inserted = collection->insert(docs);
+    if (!inserted.has_value()) std::_Exit(3);
+    for (const auto &s : *inserted) {
+      if (!s.ok()) std::_Exit(4);
+    }
+    if (!collection->flush().ok()) std::_Exit(5);
+    auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+    if (!collection->add_column(extra, "value * 2", {1}).ok()) std::_Exit(8);
+
+    if (!FileHelper::FileExists(
+            FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, 0)) ||
+        !FileHelper::DirectoryExists(
+            FileHelper::MakeFilePath(path_, FileID::ID_FILE, 0))) {
+      std::_Exit(6);
+    }
+
+    if (crash_in_hook) {
+      Version::before_save_for_test = [] { std::_Exit(0); };
+    } else {
+      Version::before_save_for_test = [] {
+        Version::before_save_for_test = nullptr;
+        throw std::bad_alloc();
+      };
+    }
+
+    try {
+      auto s = collection->drop_index("value");
+      (void)s;
+      std::_Exit(7);
+    } catch (const std::bad_alloc &) {
+      // Exit immediately without close()/flush() so no later checkpoint can
+      // overwrite the failed manifest state.
+      std::_Exit(0);
+    }
+  }
+
+  void verify_immediate_rw_recovery(bool expect_no_tmp) const {
+    namespace fs = std::filesystem;
+    bool found_manifest = false;
+    for (const auto &entry : fs::directory_iterator(path_)) {
+      const std::string name = entry.path().filename().string();
+      if (name.rfind("manifest.", 0) == 0 && entry.path().extension() != ".tmp") {
+        found_manifest = true;
+        EXPECT_GT(fs::file_size(entry.path()), 0u) << name;
+      }
+      if (expect_no_tmp) {
+        EXPECT_NE(entry.path().extension(), ".tmp") << name;
+      }
+    }
+    ASSERT_TRUE(found_manifest);
+
+    auto reopened =
+        Collection::Open(path_, CollectionOptions{false, GetParam()});
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    auto collection = std::move(*reopened);
+    auto schema = collection->schema();
+    ASSERT_TRUE(schema.has_value());
+    ASSERT_NE(schema->get_field("value"), nullptr);
+    EXPECT_TRUE(schema->get_field("value")->has_invert_index());
+
+    auto rows = collection->fetch({"p1", "p1003"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    ASSERT_NE(rows->at("p1"), nullptr);
+    ASSERT_NE(rows->at("p1003"), nullptr);
+    EXPECT_EQ(rows->at("p1")->get<int32_t>("value"), 1);
+    EXPECT_EQ(rows->at("p1003")->get<int32_t>("value"), 1003);
+
+    // Ensure subsequent writes and checkpoints still succeed after recovery.
+    std::vector<Doc> more(1);
+    more[0].set_pk("after_recovery");
+    more[0].set<int32_t>("value", 42);
+    auto ins = collection->insert(more);
+    ASSERT_TRUE(ins.has_value()) << ins.error().message();
+    ASSERT_TRUE(ins->at(0).ok()) << ins->at(0).message();
+    ASSERT_TRUE(collection->flush().ok());
+    ASSERT_TRUE(collection->close().ok());
+  }
+
+  std::string path_ = "manifest_save_death_test_dir";
+};
+
+TEST_P(ManifestSaveDeathTest, AllocationFailureAfterCreatePreservesDataOnRwOpen) {
+  ASSERT_EXIT(run_child_and_exit(/*crash_in_hook=*/false),
+              ::testing::ExitedWithCode(0), "");
+  ASSERT_NO_FATAL_FAILURE(verify_immediate_rw_recovery(/*expect_no_tmp=*/true));
+}
+
+TEST_P(ManifestSaveDeathTest, CrashWithStagedTempFilePreservesDataOnRwOpen) {
+  ASSERT_EXIT(run_child_and_exit(/*crash_in_hook=*/true),
+              ::testing::ExitedWithCode(0), "");
+  ASSERT_NO_FATAL_FAILURE(verify_immediate_rw_recovery(/*expect_no_tmp=*/false));
+}
+
+INSTANTIATE_TEST_SUITE_P(PersistedStores, ManifestSaveDeathTest,
+                         testing::Bool());
 
 class BufferedReadFailureTest : public ForwardFilterCollectionTest {};
 

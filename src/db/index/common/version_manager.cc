@@ -79,17 +79,6 @@ Status Version::Load(const std::string &path, Version *version) {
 }
 
 Status Version::Save(const std::string &path, const Version &version) {
-  if (before_save_for_test) {
-    before_save_for_test();
-  }
-  std::ofstream ofs;
-  ailego::FileHelper::OpenOfstream(ofs, path, std::ios::binary);
-  if (!ofs.is_open()) {
-    LOG_ERROR("Failed to open file: %s, err: %s", path.c_str(),
-              ailego::FileHelper::GetLastErrorString().c_str());
-    return Status::InternalError("Failed to open file: %s", path.c_str());
-  }
-
   ManifestData manifest;
   manifest.schema = std::make_shared<CollectionSchema>(version.schema());
   manifest.enable_mmap = version.enable_mmap();
@@ -106,11 +95,62 @@ Status Version::Save(const std::string &path, const Version &version) {
     return Status::InternalError("Failed to serialize manifest to file");
   }
 
-  ofs.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
-  if (!ofs.good()) {
-    LOG_ERROR("Failed to serialize manifest to file: %s", path.c_str());
+  const std::string staged_path = path + ".tmp";
+  if (FileHelper::FileExists(staged_path) &&
+      !FileHelper::RemoveFile(staged_path)) {
+    LOG_ERROR("Failed to remove stale staged manifest: %s, err: %s",
+              staged_path.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return Status::InternalError("Failed to remove stale staged manifest: ",
+                                 staged_path);
+  }
+
+  // Declared before `writer` so the file handle closes before cleanup on
+  // failure or exception (required on Windows).
+  struct StagedFileGuard {
+    const std::string &staged;
+    bool active = false;
+    ~StagedFileGuard() noexcept {
+      if (!active) return;
+      try {
+        FileHelper::RemoveFile(staged);
+      } catch (...) {
+      }
+    }
+  } staged_guard{staged_path};
+
+  ailego::File writer;
+  if (!writer.create_exclusive(staged_path.c_str())) {
+    LOG_ERROR("Failed to open file: %s, err: %s", staged_path.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return Status::InternalError("Failed to open file: ", path);
+  }
+  staged_guard.active = true;
+
+  if (before_save_for_test) {
+    before_save_for_test();
+  }
+
+  if (writer.write(encoded.data(), encoded.size()) != encoded.size()) {
+    LOG_ERROR("Failed to serialize manifest to file: %s, err: %s",
+              staged_path.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
     return Status::InternalError("Failed to serialize manifest to file");
   }
+
+  if (!writer.close_checked()) {
+    LOG_ERROR("Failed to close staged manifest file: %s, err: %s",
+              staged_path.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return Status::InternalError("Failed to close manifest file: ", path);
+  }
+
+  if (!FileHelper::MoveFile(staged_path, path)) {
+    LOG_ERROR("Failed to publish manifest file: %s, err: %s", path.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return Status::InternalError("Failed to publish manifest file: ", path);
+  }
+  staged_guard.active = false;
 
   return Status::OK();
 }

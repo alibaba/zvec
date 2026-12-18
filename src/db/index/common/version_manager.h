@@ -37,6 +37,7 @@ class Version {
   static Status Save(const std::string &path, const Version &version);
 
   // Scoped to the calling thread so a test cannot fail unrelated flushes.
+  // Runs after the staged manifest file is created and before publication.
   inline static thread_local void (*before_save_for_test)() = nullptr;
 
  public:
