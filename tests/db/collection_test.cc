@@ -3418,7 +3418,8 @@ class InvertedSealTest : public CollectionTest {
   // Pause the optimizer at a specific log message. The timeout releases it
   // even if a regression blocks the insert or query on the collection lock.
   void during_optimize(std::string_view message,
-                       const std::function<void()> &operation) {
+                       const std::function<void()> &operation,
+                       bool expect_success = true) {
     std::promise<void> paused;
     std::promise<void> resume;
     auto barrier = std::make_shared<OptimizeLogger>(message, [&] {
@@ -3446,7 +3447,7 @@ class InvertedSealTest : public CollectionTest {
       operation();
     }
     auto status = optimizer.get();
-    ASSERT_TRUE(status.ok()) << status.message();
+    ASSERT_EQ(status.ok(), expect_success) << status.message();
   }
 
   void write_during_optimize(std::string_view message) {
@@ -3455,6 +3456,27 @@ class InvertedSealTest : public CollectionTest {
       ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
       ASSERT_NO_FATAL_FAILURE(check_range());
     });
+  }
+
+  void fail_writer_switch() {
+    ASSERT_NO_FATAL_FAILURE(prepare_writer());
+    ASSERT_TRUE(collection_->flush().ok());
+    // Creation and the checkpoint installed manifests 0 and 1. Block
+    // installation of the writer switch, leaving the checkpoint readable.
+    auto path = FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, 2);
+    ASSERT_TRUE(FileHelper::CreateDirectory(path));
+    auto status = collection_->optimize();
+    ASSERT_FALSE(status.ok());
+    ASSERT_NE(status.message().find(path), std::string::npos);
+    EXPECT_FALSE(
+        FileHelper::DirectoryExists(FileHelper::MakeSegmentPath(col_path, 1)));
+    ASSERT_NO_FATAL_FAILURE(expect_value("0", 0));
+
+    std::vector<Doc> updates{make_doc("0", 2000)};
+    EXPECT_FALSE(collection_->upsert(updates).has_value());
+    EXPECT_FALSE(collection_->delete_({"1"}).has_value());
+    EXPECT_FALSE(collection_->delete_by_filter("value = 2").ok());
+    ASSERT_TRUE(FileHelper::RemoveDirectory(path));
   }
 };
 }  // namespace
@@ -3561,7 +3583,123 @@ TEST_F(InvertedSealTest, UpsertsDuringSealKeepCheckpointedRows) {
   ASSERT_NO_FATAL_FAILURE(expect_value("1000", 1000));
 }
 
+TEST_F(InvertedSealTest, RetryOptimizeAfterFailedWriterSwitch) {
+  ASSERT_NO_FATAL_FAILURE(fail_writer_switch());
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_EQ(collection_->stats().value().doc_count, 2000u);
+  ASSERT_NO_FATAL_FAILURE(expect_value("0", 0));
+  ASSERT_NO_FATAL_FAILURE(check_range({"1998", "1999"}));
+}
+
+TEST_F(InvertedSealTest, FailedMergeCommitKeepsBothInputs) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_TRUE(collection_->optimize().ok());
+  std::vector<Doc> added{make_doc("new", 2000)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+
+  // Only block the final manifest, after both input segments are committed.
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(during_optimize(
+      "Compacted scalar and scalar index",
+      [&] {
+        for (const auto &entry :
+             std::filesystem::directory_iterator(col_path)) {
+          if (entry.path().stem() == GetFileName(FileID::MANIFEST_FILE)) {
+            auto id = std::stoul(entry.path().extension().string().substr(1));
+            path = FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE,
+                                            id + 1);
+          }
+        }
+        ASSERT_FALSE(path.empty());
+        ASSERT_TRUE(FileHelper::CreateDirectory(path));
+      },
+      /*expect_success=*/false));
+  ASSERT_TRUE(FileHelper::RemoveDirectory(path));
+
+  // A later checkpoint must not pick up the failed merge's output.
+  std::vector<Doc> after{make_doc("after", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(after), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  auto segments = (*manager)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(segments.size(), 2u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(expect_value("after", 1));
+  check_range();
+}
+
+TEST_F(InvertedSealTest, ReopenAfterFailedSynchronousSwitch) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_TRUE(collection_->flush().ok());
+  auto path = FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, 2);
+  ASSERT_TRUE(FileHelper::CreateDirectory(path));
+  // Iterators seal the inverted index synchronously, before the switch.
+  ASSERT_FALSE(collection_->create_iterator().has_value());
+  ASSERT_TRUE(FileHelper::RemoveDirectory(path));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  std::vector<Doc> added{make_doc("new", 2000)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check_range();
+}
+
+TEST_F(CollectionTest, ReopenAfterFailedFtsWriterSwitch) {
+  auto schema = make_schema();
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "content", DataType::STRING, false,
+                      std::make_shared<FtsIndexParams>()))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  auto insert = [&](const std::string &key) {
+    std::vector<Doc> batch{make_doc(key, 1)};
+    ASSERT_TRUE(batch.front().set<std::string>("content", "hello"));
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(batch), 1));
+  };
+  ASSERT_NO_FATAL_FAILURE(insert("old"));
+  ASSERT_TRUE(collection_->flush().ok());
+  auto path = FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, 2);
+  ASSERT_TRUE(FileHelper::CreateDirectory(path));
+  ASSERT_FALSE(collection_->optimize().ok());
+  ASSERT_TRUE(FileHelper::RemoveDirectory(path));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(insert("new"));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  SearchQuery query;
+  query.target_.field_name_ = "content";
+  FtsClause clause;
+  clause.query_string_ = "hello";
+  query.target_.clause_ = clause;
+  query.topk_ = 10;
+  auto docs = collection_->query(query);
+  ASSERT_TRUE(docs.has_value()) << docs.error().message();
+  EXPECT_EQ(docs->size(), 2u);
+}
+
 #if GTEST_HAS_DEATH_TEST
+TEST_F(InvertedSealTest, SyncedInsertSurvivesFailedWriterSwitch) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        fail_writer_switch();
+        if (HasFailure()) std::_Exit(1);
+        std::vector<Doc> added{make_doc("new", 2000)};
+        expect_write(collection_->insert(added), 1);
+        if (HasFailure() || !collection_->sync_wal().ok()) std::_Exit(2);
+        // No graceful close or checkpoint can rescue an unpublished writer.
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("new", 2000));
+  ASSERT_EQ(collection_->stats().value().doc_count, 2001u);
+  check_range();
+}
+
 class InterruptedSealTest : public InvertedSealTest,
                             public ::testing::WithParamInterface<bool> {};
 

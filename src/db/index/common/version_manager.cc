@@ -26,6 +26,7 @@
 #include <utility>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/db/status.h>
 #include "db/common/file_helper.h"
@@ -103,6 +104,7 @@ Status Version::Save(const std::string &path, const Version &version) {
   }
 
   ofs.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+  ofs.close();
   if (!ofs.good()) {
     LOG_ERROR("Failed to serialize manifest to file: %s", path.c_str());
     return Status::InternalError("Failed to serialize manifest to file");
@@ -280,6 +282,11 @@ Status VersionManager::flush() {
   return save_locked(current_version_);
 }
 
+Status VersionManager::commit(Version next) {
+  std::lock_guard lock(mtx_);
+  return commit_locked(std::move(next));
+}
+
 Status VersionManager::commit_checkpoint(
     const SegmentMeta::Ptr &writing_meta,
     std::optional<uint32_t> delete_snapshot_suffix) {
@@ -291,6 +298,10 @@ Status VersionManager::commit_checkpoint(
   if (delete_snapshot_suffix) {
     next.set_delete_snapshot_path_suffix(*delete_snapshot_suffix);
   }
+  return commit_locked(std::move(next));
+}
+
+Status VersionManager::commit_locked(Version next) {
   auto s = save_locked(next);
   CHECK_RETURN_STATUS(s);
   current_version_ = std::move(next);
@@ -304,10 +315,20 @@ Status VersionManager::save_locked(const Version &version) {
         FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_ - 1);
   }
 
-  auto s = Version::Save(
-      FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_),
-      version);
+  // Recovery selects the highest numbered manifest. Do not expose the new
+  // number until even buffered writes have completed successfully.
+  const auto path =
+      FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_);
+  ailego::StagedPath staged;
+  if (!staged.prepare(path)) {
+    return Status::InternalError("Failed to stage manifest ", path);
+  }
+  auto s = Version::Save(staged.path(), version);
   CHECK_RETURN_STATUS(s);
+  if (!FileHelper::MoveFile(staged.path(), path)) {
+    return Status::InternalError("Failed to publish manifest ", path, ": ",
+                                 ailego::FileHelper::GetLastErrorString());
+  }
   ++version_id_;
 
   if (!current_path.empty()) {

@@ -207,6 +207,9 @@ class VersionManager {
 
   Status flush();
 
+  // Publish the candidate in memory only after its manifest is installed.
+  Status commit(Version next);
+
   Status commit_checkpoint(const SegmentMeta::Ptr &writing_meta,
                            std::optional<uint32_t> delete_snapshot_suffix);
 
@@ -236,6 +239,7 @@ class VersionManager {
   }
 
  private:
+  Status commit_locked(Version next);
   Status save_locked(const Version &version);
 
   const std::string path_;

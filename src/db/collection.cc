@@ -364,6 +364,10 @@ class CollectionImpl : public Collection {
 
   // writing segment
   Segment::Ptr writing_segment_;
+  // Guarded by write_mtx_. A failed switch may leave the current writer
+  // dumped but still named by the manifest. Finish the switch before any
+  // further mutation, without dumping the same segment twice.
+  bool writer_dumped_{false};
   // non-writing segments, sort by doc_id range
   SegmentManager::Ptr segment_manager_;
 
@@ -1050,11 +1054,13 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
   // failure aborts cleanly without a version/disk mismatch.
   std::vector<Segment::Ptr> opened_segments;
   std::vector<std::string> moved_dirs;
-  auto cleanup_moved_dirs = [&]() {
+  auto cleanup_moved_dirs = ailego::ScopeGuard::Make([&] {
+    // Unpublished outputs can also be left by a failed Phase 3 commit.
+    opened_segments.clear();
     for (auto &dir : moved_dirs) {
       FileHelper::RemoveDirectory(dir);
     }
-  };
+  });
   for (auto &task : tasks) {
     auto task_info = task->task_info();
     if (!std::holds_alternative<CompactTask>(task_info)) {
@@ -1071,7 +1077,6 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     auto new_segment_path = FileHelper::MakeSegmentPath(path_, new_segment_id);
 
     if (!FileHelper::MoveDirectory(tmp_segment_path, new_segment_path)) {
-      cleanup_moved_dirs();
       return Status::InternalError("move segment directory failed");
     }
     moved_dirs.push_back(new_segment_path);
@@ -1082,9 +1087,6 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
                       id_map_, delete_store_, version_manager_,
                       SegmentOptions{true, options_.enable_mmap_});
     if (!new_segment.has_value()) {
-      // best-effort cleanup: these directories are not referenced by any
-      // manifest yet, so remove them rather than leaking them on disk
-      cleanup_moved_dirs();
       return new_segment.error();
     }
     opened_segments.push_back(new_segment.value());
@@ -1127,11 +1129,9 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
       }
     }
 
-    s = version_manager_->apply(new_version);
+    s = version_manager_->commit(std::move(new_version));
     CHECK_RETURN_STATUS(s);
-
-    s = version_manager_->flush();
-    CHECK_RETURN_STATUS(s);
+    moved_dirs.clear();  // The manifest now owns these directories.
 
     // publish new segments, retire compacted inputs and reload rebuilt
     // vector indexes
@@ -1704,7 +1704,8 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
 }
 
 bool CollectionImpl::need_switch_to_new_segment() const {
-  return writing_segment_->doc_count() >= schema_->max_doc_count_per_segment();
+  return writer_dumped_ ||
+         writing_segment_->doc_count() >= schema_->max_doc_count_per_segment();
 }
 
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
@@ -1766,14 +1767,20 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
     return writing_segment_->flush();
   }
 
-  auto s = writing_segment_->dump(deferred_invert_seal);
-  CHECK_RETURN_STATUS(s);
-
-  s = segment_manager_->add_segment(writing_segment_);
-  CHECK_RETURN_STATUS(s);
+  if (!writer_dumped_) {
+    auto s = writing_segment_->dump(deferred_invert_seal);
+    CHECK_RETURN_STATUS(s);
+    writer_dumped_ = true;
+  }
 
   const auto min_doc_id = writing_segment_->meta()->max_doc_id() + 1;
   Segment::Ptr local;
+  // optimize owns cleanup for its prepared writer, including on failure.
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    if (local) {
+      local->destroy();
+    }
+  });
   auto &next = prepared ? *prepared : local;
   if (next) {
     next->set_initial_doc_id(min_doc_id);
@@ -1785,22 +1792,23 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
     next = std::move(result.value());
   }
 
+  // Keep the live writer and the last committed replay block intact until
+  // recovery can discover the replacement and its WAL.
+  auto persisted = std::make_shared<SegmentMeta>(*writing_segment_->meta());
+  persisted->remove_writing_forward_block();
   Version version = version_manager_->get_current_version();
-  auto writing_segment_meta = writing_segment_->meta();
-  writing_segment_->remove_writing_forward_block();
-  s = version.add_persisted_segment_meta(writing_segment_meta);
+  auto s = version.add_persisted_segment_meta(persisted);
   CHECK_RETURN_STATUS(s);
-
-  writing_segment_ = std::move(next);
-  version.reset_writing_segment_meta(writing_segment_->meta());
+  version.reset_writing_segment_meta(next->meta());
   version.set_next_segment_id(segment_id_allocator_.load());
-
-  s = version_manager_->apply(version);
-  CHECK_RETURN_STATUS(s);
-  s = version_manager_->flush();
+  s = version_manager_->commit(std::move(version));
   CHECK_RETURN_STATUS(s);
 
-  return Status::OK();
+  auto previous = std::move(writing_segment_);
+  writing_segment_ = std::move(next);
+  writer_dumped_ = false;
+  previous->remove_writing_forward_block();
+  return segment_manager_->add_segment(std::move(previous));
 }
 
 Result<WriteResults> CollectionImpl::delete_(
@@ -1814,6 +1822,10 @@ Result<WriteResults> CollectionImpl::delete_(
 
   // TODO: The granularity of the write_lock is too coarse.
   std::lock_guard write_lock(write_mtx_);
+  if (writer_dumped_) {
+    auto s = switch_to_new_segment_for_writing();
+    CHECK_RETURN_STATUS_EXPECTED(s);
+  }
   WriteResults results;
   for (auto &&pk : pks) {
     Status s = writing_segment_->Delete(pk);
@@ -1852,6 +1864,10 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
 
   // TODO: The granularity of the write_lock is too coarse.
   std::lock_guard write_lock(write_mtx_);
+  if (writer_dumped_) {
+    auto s = switch_to_new_segment_for_writing();
+    CHECK_RETURN_STATUS(s);
+  }
   for (auto &doc : ret.value()) {
     Status s = writing_segment_->Delete(doc->doc_id());
     if (!s.ok()) {
@@ -2563,7 +2579,23 @@ Status CollectionImpl::recovery() {
   writing_segment_ = writing_segment.value();
   segment_id_allocator_.store(v.next_segment_id());
 
-  // recover id map & delete store
+  // A synchronous dump can leave sealed columns in the checkpointed
+  // writer if publication failed or the process exited before the switch.
+  if (!options_.read_only_ && writing_segment_->doc_count() > 0) {
+    for (const auto &field : schema_->invert_fields()) {
+      auto index = writing_segment_->get_scalar_indexer(field->name());
+      if (index && index->is_sealed()) {
+        return switch_to_new_segment_for_writing();
+      }
+    }
+    for (const auto &field : schema_->fts_fields()) {
+      auto index = writing_segment_->get_fts_indexer(field->name());
+      if (index && index->is_sealed()) {
+        return switch_to_new_segment_for_writing();
+      }
+    }
+  }
+
   return Status::OK();
 }
 
