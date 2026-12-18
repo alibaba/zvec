@@ -100,6 +100,10 @@ class Segment {
 
   virtual bool has_record() = 0;
 
+  // Only for a newly created, unpublished writer. Its predecessor can keep
+  // accepting inserts until the collection commits the switch.
+  virtual void set_initial_doc_id(uint64_t min_doc_id) = 0;
+
   // ---- Schema and index mutation -----------------------------------------
   virtual Status add_column(FieldSchema::Ptr column_schema,
                             const std::string &expression,
@@ -256,7 +260,9 @@ class Segment {
   virtual Status flush() = 0;
   virtual Status sync_wal() = 0;
 
-  virtual Status dump() = 0;
+  // With an output pointer, checkpoint the inverted index but leave its
+  // optional statistics and compaction to the caller after the writer switch.
+  virtual Status dump(InvertedIndexer::Ptr *deferred_invert_seal = nullptr) = 0;
 
   // Drops the writing forward block under the exclusive segment lock. Callers
   // must use this instead of meta()->remove_writing_forward_block(): readers
