@@ -39,11 +39,11 @@ class SQLEngineImpl : public SQLEngine {
                                           const SearchQuery &request,
                                           std::shared_ptr<GroupBy> group_by);
 
-  //! Perform search with given query_info, segments and index filter
+  //! Perform search with given analyzed query_info and segments
   Result<std::unique_ptr<arrow::RecordBatchReader>> search_by_query_info(
       CollectionSchema::Ptr collection,
       const std::vector<Segment::Ptr> &segments,
-      std::vector<sqlengine::QueryInfo::Ptr> *query_infos);
+      sqlengine::QueryInfo::Ptr query_info);
 
   Result<DocPtrList> execute(
       CollectionSchema::Ptr collection, SearchQuery query,
@@ -59,10 +59,6 @@ class SQLEngineImpl : public SQLEngine {
   }
 
  private:
-  Result<QueryInfo::Ptr> build_segment_query_info(
-      CollectionSchema::Ptr collection, const SearchQuery &request,
-      std::shared_ptr<GroupBy> group_by, FtsCondInfo::Ptr fts_cond_info);
-
   Result<DocPtrList> fill_result(
       const std::vector<FieldAndSchema> &output_fields,
       arrow::RecordBatchReader *reader);

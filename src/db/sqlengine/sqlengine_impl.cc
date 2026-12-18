@@ -118,26 +118,12 @@ Result<DocPtrList> SQLEngineImpl::execute(
              first_query_info.value()->to_string().c_str());
     return {};
   }
-  // Capture output field schema before query_infos are moved into the planner.
+  // Capture output field schema before moving query_info into the planner.
   auto select_item_meta_ptrs =
       first_query_info.value()->select_item_schema_ptrs();
 
-  // Build a separate QueryInfo per segment so the optimizer can mutate each
-  // independently.  Reuse first_query_info for segment 0.
-  std::vector<QueryInfo::Ptr> query_infos;
-  query_infos.reserve(segments.size());
-  // The analyzed FTS tree is read-only during planning and recall. Share it
-  // so tokenization, budget checks and rewriting run only once per request.
-  const auto fts = first_query_info.value()->fts_cond_info();
-  query_infos.emplace_back(std::move(first_query_info.value()));
-  for (size_t i = 1; i < segments.size(); ++i) {
-    auto query_info = build_segment_query_info(collection, query, nullptr, fts);
-    if (!query_info) {
-      return tl::make_unexpected(query_info.error());
-    }
-    query_infos.emplace_back(std::move(query_info.value()));
-  }
-  auto reader = search_by_query_info(collection, segments, &query_infos);
+  auto reader = search_by_query_info(collection, segments,
+                                     std::move(first_query_info.value()));
   if (!reader) {
     return tl::make_unexpected(reader.error());
   }
@@ -193,26 +179,9 @@ Result<GroupResults> SQLEngineImpl::execute_group_by(
     return {};
   }
 
-  // Keep a copy, the planner will move elements out of query_infos.
-  QueryInfo::Ptr group_by_query_info = first_query_info.value();
+  QueryInfo::Ptr group_by_query_info = std::move(first_query_info.value());
 
-  // Build a separate QueryInfo per segment so the optimizer can mutate each
-  // independently.  Reuse first_query_info for segment 0.
-  std::vector<QueryInfo::Ptr> query_infos;
-  query_infos.reserve(segments.size());
-  query_infos.emplace_back(std::move(first_query_info.value()));
-  for (size_t i = 1; i < segments.size(); ++i) {
-    auto query_info = build_query_info(
-        collection, query,
-        std::make_shared<GroupBy>(group_by_query.group_by_field_name_,
-                                  group_by_query.topk_per_group_,
-                                  group_by_query.group_count_));
-    if (!query_info) {
-      return tl::make_unexpected(query_info.error());
-    }
-    query_infos.emplace_back(std::move(query_info.value()));
-  }
-  auto reader = search_by_query_info(collection, segments, &query_infos);
+  auto reader = search_by_query_info(collection, segments, group_by_query_info);
   if (!reader) {
     return tl::make_unexpected(reader.error());
   }
@@ -364,13 +333,6 @@ Result<QueryInfo::Ptr> SQLEngineImpl::parse_sql_info(
 Result<QueryInfo::Ptr> SQLEngineImpl::build_query_info(
     CollectionSchema::Ptr collection, const SearchQuery &request,
     std::shared_ptr<GroupBy> group_by) {
-  return build_segment_query_info(collection, request, std::move(group_by),
-                                  nullptr);
-}
-
-Result<QueryInfo::Ptr> SQLEngineImpl::build_segment_query_info(
-    CollectionSchema::Ptr collection, const SearchQuery &request,
-    std::shared_ptr<GroupBy> group_by, FtsCondInfo::Ptr fts_cond_info) {
   ScopedProfilerStage stage_guard(profiler_, "build_sql_info");
   Node::Ptr filter_node;
   if (!request.filter_.empty()) {
@@ -383,8 +345,8 @@ Result<QueryInfo::Ptr> SQLEngineImpl::build_segment_query_info(
           "Invalid filter [", request.filter_, "]: ", parser->err_msg()));
     }
   }
-  if (const auto *fts_clause = request.target_.get_fts_clause();
-      fts_clause && !fts_cond_info) {
+  FtsCondInfo::Ptr fts_cond_info;
+  if (const auto *fts_clause = request.target_.get_fts_clause()) {
     auto fts_result =
         parse_fts_query(collection, request.target_.field_name_, *fts_clause,
                         request.target_.query_params_);
@@ -418,15 +380,15 @@ Result<QueryInfo::Ptr> SQLEngineImpl::build_segment_query_info(
 }
 
 Result<std::unique_ptr<arrow::RecordBatchReader>>
-SQLEngineImpl::search_by_query_info(
-    CollectionSchema::Ptr collection, const std::vector<Segment::Ptr> &segments,
-    std::vector<sqlengine::QueryInfo::Ptr> *query_infos) {
+SQLEngineImpl::search_by_query_info(CollectionSchema::Ptr collection,
+                                    const std::vector<Segment::Ptr> &segments,
+                                    sqlengine::QueryInfo::Ptr query_info) {
   global_init();
 
   ScopedProfilerStage stage_guard(profiler_, "build_query_plan");
   QueryPlanner planner(collection.get());
   auto plan_info =
-      planner.make_plan(segments, profiler_->trace_id(), query_infos);
+      planner.make_plan(segments, profiler_->trace_id(), std::move(query_info));
   if (!plan_info) {
     LOG_ERROR("plan query_info failed: [%s]", plan_info.error().c_str());
     return tl::make_unexpected(plan_info.error());

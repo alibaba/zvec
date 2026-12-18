@@ -72,7 +72,8 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
   }
 
   int cluster_holder(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-                     IndexCluster::CentroidList &cents);
+                     IndexCluster::CentroidList &cents,
+                     ailego::MemoryReservation &memory);
 
   //! Cleanup Cluster
   int cleanup() override;
@@ -295,8 +296,8 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
   void update_features_thread(size_t column, IndexCluster::CentroidList *out);
 
   //! Update Labels
-  void update_labels(IndexThreads *threads, std::vector<uint32_t> *labels,
-                     const IndexCluster::CentroidList &cents);
+  int update_labels(IndexThreads *threads, std::vector<uint32_t> *labels,
+                    const IndexCluster::CentroidList &cents);
 
   //! Update Labels in Thread
   void update_labels_thread(size_t index_begin, size_t index_end,
@@ -468,14 +469,14 @@ int OptKmeansAlgorithm::update_features(IndexThreads *threads,
   return LloydIndexStatus(tasks.wait());
 }
 
-void OptKmeansAlgorithm::update_labels(
-    IndexThreads *threads, std::vector<uint32_t> *labels,
-    const IndexCluster::CentroidList &cents) {
+int OptKmeansAlgorithm::update_labels(IndexThreads *threads,
+                                      std::vector<uint32_t> *labels,
+                                      const IndexCluster::CentroidList &cents) {
   size_t features_count = features_->count();
   size_t shard_count = std::max<size_t>(
       static_cast<size_t>(std::ceil(threads->count() * shard_factor_)), 1u);
   size_t fregment_count = (features_count + shard_count - 1) / shard_count;
-  auto task_group = threads->make_group();
+  ailego::LloydTasks tasks(*threads);
 
   // Prepare buffer
   labels->resize(features_count);
@@ -488,14 +489,13 @@ void OptKmeansAlgorithm::update_labels(
     }
 
     // Process in work thread
-    task_group->submit(
-        ailego::Closure::New(this, &OptKmeansAlgorithm::update_labels_thread,
-                             index, next_index, labels, cents));
+    tasks.submit(&OptKmeansAlgorithm::update_labels_thread, this, index,
+                 next_index, labels, std::cref(cents));
 
     // Next index
     index = next_index;
   }
-  task_group->wait_finish();
+  return LloydIndexStatus(tasks.wait());
 }
 
 void OptKmeansAlgorithm::update_labels_thread(
@@ -652,7 +652,8 @@ int OptKmeansAlgorithm::check_dimension() const {
 
 int OptKmeansAlgorithm::cluster_holder(IndexThreads::Pointer threads,
                                        IndexHolder::Pointer holder,
-                                       IndexCluster::CentroidList &cents) {
+                                       IndexCluster::CentroidList &cents,
+                                       ailego::MemoryReservation &memory) {
   if (!holder || !holder->count() || !meta_.dimension()) {
     return IndexError_InvalidArgument;
   }
@@ -672,7 +673,6 @@ int OptKmeansAlgorithm::cluster_holder(IndexThreads::Pointer threads,
       std::numeric_limits<size_t>::max() / meta_.element_size()) {
     return IndexError_InvalidArgument;
   }
-  ailego::MemoryReservation memory;
   return cluster_impl(std::move(threads), std::move(holder), cents, memory);
 }
 
@@ -732,8 +732,7 @@ int OptKmeansAlgorithm::label(IndexThreads::Pointer threads,
     return IndexError_NoReady;
   }
 
-  this->update_labels(threads.get(), out, cents);
-  return 0;
+  return this->update_labels(threads.get(), out, cents);
 }
 
 int OptKmeansAlgorithm::update(const ailego::Params &params) {
@@ -942,9 +941,10 @@ class OptKmeansCluster : public WorkspaceCluster, public HolderCluster {
                              ailego::MemoryReservation &memory) override;
 
   int cluster_holder(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-                     IndexCluster::CentroidList &cents) override {
+                     IndexCluster::CentroidList &cents,
+                     ailego::MemoryReservation &memory) override {
     return algorithm_->cluster_holder(std::move(threads), std::move(holder),
-                                      cents);
+                                      cents, memory);
   }
 
   //! Classify

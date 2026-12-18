@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstring>
 #include <gtest/gtest.h>
 #include "db/sqlengine/analyzer/query_info_helper.h"
 #include "db/sqlengine/sqlengine_impl.h"
@@ -317,6 +318,119 @@ TEST_F(OptimizerTest, Case4) {
   query_info = ret.value();
   optimized = optimizer->optimize(segment.get(), query_info.get());
   ASSERT_FALSE(optimized);
+}
+
+class ThresholdInvertCondOptimizer : public InvertCondOptimizer {
+ public:
+  ThresholdInvertCondOptimizer(CollectionSchema *collection_schema,
+                               int32_t keep_invert_below)
+      : InvertCondOptimizer(collection_schema),
+        keep_invert_below_(keep_invert_below) {}
+
+ protected:
+  bool invert_rule(Segment * /*segment*/, QueryRelNode *invert_cond) override {
+    if (invert_cond->op() == QueryNodeOp::Q_IN ||
+        invert_cond->op() == QueryNodeOp::Q_EQ) {
+      return true;
+    }
+    const std::string encoded = invert_cond->right()->text();
+    if (encoded.size() != sizeof(int32_t)) {
+      ADD_FAILURE() << "Expected 4-byte encoded int32, got " << encoded.size();
+      return true;
+    }
+    int32_t val = 0;
+    std::memcpy(&val, encoded.data(), sizeof(int32_t));
+    return val < keep_invert_below_;
+  }
+
+ private:
+  int32_t keep_invert_below_;
+};
+
+// Verify that cloning a single analyzed QueryInfo and optimizing each clone
+// with different per-segment selectivity distributions yields the exact same
+// per-segment QueryInfo plans as calling build_query_info() per segment.
+TEST_F(OptimizerTest, ClonedQueryInfoMatchesPerSegmentFreshBuild) {
+  auto local_schema = std::make_shared<CollectionSchema>("clone_opt_test");
+  local_schema->add_field(std::make_shared<FieldSchema>(
+      "face_feature", DataType::VECTOR_FP32, 4, false,
+      std::make_shared<FlatIndexParams>(MetricType::IP)));
+  local_schema->add_field(
+      std::make_shared<FieldSchema>("age", DataType::INT32, false,
+                                    std::make_shared<InvertIndexParams>(true)));
+  local_schema->add_field(
+      std::make_shared<FieldSchema>("category", DataType::STRING, false));
+
+  const std::vector<std::string> filters = {
+      "age > 50 and age > 150",
+      "age > 50 and age > 150 and category = 'books'",
+      "age in (10, 20) and age > 150 and category = 'books'",
+  };
+  // Three simulated segment distributions:
+  //   seg 0: threshold 200 -> both conditions stay invert (unchanged)
+  //   seg 1: threshold 10  -> all range invert conditions move to forward
+  //   seg 2: threshold 100 -> partial split (age > 50 stays invert, age > 150
+  //                           moves to forward)
+  const std::vector<int32_t> seg_thresholds = {200, 10, 100};
+
+  auto engine = std::make_shared<SQLEngineImpl>(std::make_shared<Profiler>());
+  auto segment = std::make_shared<MockSegment>();
+
+  for (const auto &filter : filters) {
+    SearchQuery query;
+    query.output_fields_ = {"*"};
+    query.topk_ = 10;
+    query.target_.field_name_ = "face_feature";
+    query.include_vector_ = false;
+    query.filter_ = filter;
+
+    auto base_ret = engine->build_query_info(local_schema, query, nullptr);
+    ASSERT_TRUE(base_ret.has_value()) << filter;
+    auto base = base_ret.value();
+    const std::string base_snapshot = base->to_string();
+
+    std::vector<QueryInfo::Ptr> cloned_infos;
+    cloned_infos.reserve(seg_thresholds.size());
+    for (size_t i = 0; i < seg_thresholds.size(); ++i) {
+      cloned_infos.push_back(base->clone());
+    }
+
+    for (size_t i = 0; i < seg_thresholds.size(); ++i) {
+      ThresholdInvertCondOptimizer opt(local_schema.get(), seg_thresholds[i]);
+      auto fresh_ret = engine->build_query_info(local_schema, query, nullptr);
+      ASSERT_TRUE(fresh_ret.has_value());
+      auto fresh = fresh_ret.value();
+
+      const bool cloned_changed =
+          opt.optimize(segment.get(), cloned_infos[i].get());
+      const bool fresh_changed = opt.optimize(segment.get(), fresh.get());
+      EXPECT_EQ(cloned_changed, fresh_changed) << filter << " seg=" << i;
+      auto cond_text = [](const QueryNode::Ptr &node) -> std::string {
+        return node ? node->text() : std::string("<null>");
+      };
+      EXPECT_EQ(cond_text(cloned_infos[i]->invert_cond()),
+                cond_text(fresh->invert_cond()))
+          << filter << " seg=" << i;
+      EXPECT_EQ(cond_text(cloned_infos[i]->filter_cond()),
+                cond_text(fresh->filter_cond()))
+          << filter << " seg=" << i;
+      EXPECT_EQ(cloned_infos[i]->all_fetched_schemas(),
+                fresh->all_fetched_schemas())
+          << filter << " seg=" << i;
+      EXPECT_EQ(cloned_infos[i]->get_forward_filter_field_names(),
+                fresh->get_forward_filter_field_names())
+          << filter << " seg=" << i;
+      EXPECT_EQ(cloned_infos[i]->get_all_fetched_scalar_field_names(),
+                fresh->get_all_fetched_scalar_field_names())
+          << filter << " seg=" << i;
+      EXPECT_EQ(cloned_infos[i]->get_selected_scalar_field_names(),
+                fresh->get_selected_scalar_field_names())
+          << filter << " seg=" << i;
+    }
+
+    // The template QueryInfo itself was never mutated.
+    EXPECT_EQ(base->to_string(), base_snapshot);
+  }
 }
 
 }  // namespace zvec::sqlengine
