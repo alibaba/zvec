@@ -2018,6 +2018,26 @@ TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {
                 fault.run([&] { return index->train(); }));
       EXPECT_EQ(kPqCount, index->get_doc_count());
       EXPECT_EQ(core::IndexError_NoReady, index->flush());
+
+      // An empty mmap HNSW target inspects source metadata before merging.
+      // The published IVF source has no reader until train() retries below.
+      const auto target_path = path + ".hnsw";
+      test_util::RemoveTestFiles(target_path);
+      auto remove_target = ailego::ScopeGuard::Make(
+          [&] { test_util::RemoveTestFiles(target_path); });
+      auto config = HNSWIndexParamBuilder()
+                        .with_dimension(dim)
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .build();
+      auto target = IndexFactory::CreateAndInitIndex(*config);
+      ASSERT_TRUE(target);
+      constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+      ASSERT_EQ(0, target->open(target_path, {mmap, true}));
+      EXPECT_EQ(core::IndexError_NoReady,
+                target->merge({index}, IndexFilter{}));
+      EXPECT_EQ(0u, target->get_doc_count());
+      ASSERT_EQ(0, target->close());
     }
     ASSERT_EQ(0, index->train());
     ASSERT_EQ(0, index->close());
