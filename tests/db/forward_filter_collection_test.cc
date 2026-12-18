@@ -1046,7 +1046,7 @@ class ManifestSaveDeathTest : public testing::TestWithParam<bool> {
     ASSERT_TRUE(collection->close().ok());
   }
 
-  void run_failed_switch_write_and_exit() const {
+  void run_failed_switch_write_and_exit(bool exit_before_retry) const {
     namespace fs = std::filesystem;
     CollectionSchema schema("switch_death_test");
     schema.set_max_doc_count_per_segment(1000);
@@ -1088,6 +1088,10 @@ class ManifestSaveDeathTest : public testing::TestWithParam<bool> {
     auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
     const auto failed = collection->add_column(extra, "value * 2", {1});
     if (failed.ok()) std::_Exit(8);
+
+    if (exit_before_retry) {
+      std::_Exit(0);
+    }
 
     // While manifest publication remains blocked, writes and sync_wal must
     // fail rather than acknowledge rows on an unpublished segment.
@@ -1131,8 +1135,8 @@ TEST_P(ManifestSaveDeathTest, CrashWithStagedTempFilePreservesDataOnRwOpen) {
 
 TEST_P(ManifestSaveDeathTest,
        FailedSegmentSwitchRetriesBeforeSyncedWriteSurvivesCrash) {
-  ASSERT_EXIT(run_failed_switch_write_and_exit(), ::testing::ExitedWithCode(0),
-              "");
+  ASSERT_EXIT(run_failed_switch_write_and_exit(/*exit_before_retry=*/false),
+              ::testing::ExitedWithCode(0), "");
   auto reopened = Collection::Open(path_, CollectionOptions{false, GetParam()});
   ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
   auto collection = std::move(*reopened);
@@ -1146,6 +1150,62 @@ TEST_P(ManifestSaveDeathTest,
   EXPECT_EQ(rows->at("p3")->get<int32_t>("value"), 3);
   EXPECT_EQ(rows->at("after_switch")->get<int32_t>("value"), 777);
   EXPECT_TRUE(!rows->count("rejected") || !rows->at("rejected"));
+  ASSERT_TRUE(collection->close().ok());
+}
+
+TEST_P(ManifestSaveDeathTest,
+       FailedSegmentSwitchCrashBeforeRetryRecoversOnRwOpen) {
+  namespace fs = std::filesystem;
+  ASSERT_EXIT(run_failed_switch_write_and_exit(/*exit_before_retry=*/true),
+              ::testing::ExitedWithCode(0), "");
+
+  bool removed_blocker = false;
+  for (const auto &entry : fs::directory_iterator(path_)) {
+    if (entry.is_directory() && entry.path().stem() == "manifest") {
+      ASSERT_TRUE(fs::remove(entry.path()));
+      removed_blocker = true;
+    }
+  }
+  ASSERT_TRUE(removed_blocker);
+
+  auto reopened = Collection::Open(path_, CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  auto collection = std::move(*reopened);
+
+  std::vector<Doc> after(1);
+  after[0].set_pk("after_crash");
+  after[0].set<int32_t>("value", 777);
+  auto inserted = collection->insert(after);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_EQ(inserted->size(), 1u);
+  ASSERT_TRUE(inserted->at(0).ok()) << inserted->at(0).message();
+
+  auto query_filter = [&](const std::string &filter) {
+    SearchQuery q;
+    q.topk_ = 16;
+    q.filter_ = filter;
+    q.output_fields_ = std::vector<std::string>{"value"};
+    return collection->query(q);
+  };
+
+  auto old_match = query_filter("value = 3");
+  ASSERT_TRUE(old_match.has_value()) << old_match.error().message();
+  ASSERT_EQ(old_match->size(), 1u);
+  EXPECT_EQ(old_match->at(0)->pk(), "p3");
+
+  auto new_match = query_filter("value = 777");
+  ASSERT_TRUE(new_match.has_value()) << new_match.error().message();
+  ASSERT_EQ(new_match->size(), 1u);
+  EXPECT_EQ(new_match->at(0)->pk(), "after_crash");
+
+  auto range_match = query_filter("value >= 2");
+  ASSERT_TRUE(range_match.has_value()) << range_match.error().message();
+  std::set<std::string> pks;
+  for (const auto &doc : *range_match) {
+    pks.insert(doc->pk());
+  }
+  EXPECT_EQ(pks, (std::set<std::string>{"p2", "p3", "after_crash"}));
+
   ASSERT_TRUE(collection->close().ok());
 }
 

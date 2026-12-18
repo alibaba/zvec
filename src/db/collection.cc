@@ -2587,6 +2587,13 @@ Status CollectionImpl::recovery() {
   writing_segment_ = writing_segment.value();
   segment_id_allocator_.store(v.next_segment_id());
 
+  // Finish an interrupted segment switch whose dump() already persisted a seal
+  // marker on the writer before the switch manifest was saved.
+  if (!options_.read_only_ && writing_segment_->has_sealed_indexer()) {
+    s = switch_to_new_segment_for_writing();
+    CHECK_RETURN_STATUS(s);
+  }
+
   // recover id map & delete store
   return Status::OK();
 }

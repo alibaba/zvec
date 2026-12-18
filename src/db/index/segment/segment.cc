@@ -150,6 +150,13 @@ class SegmentImpl : public Segment,
 
   bool has_record() override;
 
+  bool has_sealed_indexer() const override {
+    std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+    return sealed_ ||
+           (invert_indexers_ && invert_indexers_->has_sealed_column()) ||
+           (fts_indexer_ && fts_indexer_->has_sealed_field());
+  }
+
   Status insert(Doc &doc) override;
 
   Status update(Doc &doc, uint64_t previous_id) override;

@@ -102,6 +102,12 @@ class Segment {
 
   virtual bool has_record() = 0;
 
+  // True when dump() has already persisted a seal marker on at least one
+  // column indexer, so the segment cannot accept further writes.
+  virtual bool has_sealed_indexer() const {
+    return false;
+  }
+
   // ---- Schema and index mutation -----------------------------------------
   // Deferred column DDL handle for Prepare -> Commit -> Disarm -> Publish ->
   // Retire. Prepared state owns unpublished artifacts until disarm() is called.
