@@ -35,6 +35,9 @@ class FtsPositionsWriter {
                                             const FtsPositionSource &source);
   Result<format::ByteRange> append_document(uint32_t tf,
                                             const uint32_t *positions);
+  // Append pre-validated canonical varint-encoded positions for tf <= 128.
+  Result<format::ByteRange> append_encoded_short(uint32_t tf,
+                                                 std::string_view encoded);
   uint64_t data_size() const {
     return data_->size();
   }

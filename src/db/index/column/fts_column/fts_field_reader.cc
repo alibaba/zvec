@@ -263,6 +263,32 @@ Status FtsDocumentWindow::at_present_slow(uint32_t row, uint32_t tf,
   return Status::OK();
 }
 
+Status FtsDocumentWindow::copy_raw_window(uint32_t base, uint32_t count,
+                                          uint8_t *out) {
+  if (full_mapped_ && values_.counting_ranges()) {
+    count_ = 0;
+    full_mapped_ = false;
+  }
+  const uint8_t w = layout_.width;
+  uint32_t done = 0;
+  while (done < count) {
+    const uint32_t row = base + done;
+    if (row < first_ || row - first_ >= count_) {
+      auto status = refill(row);
+      if (!status.ok()) {
+        return status;
+      }
+    }
+    const uint32_t avail = count_ - (row - first_);
+    const uint32_t take = std::min(count - done, avail);
+    std::memcpy(out + static_cast<size_t>(done) * w,
+                codes_.data() + static_cast<size_t>(row - first_) * w,
+                static_cast<size_t>(take) * w);
+    done += take;
+  }
+  return Status::OK();
+}
+
 Status FtsDocumentWindow::at_batch(const uint32_t *docs, const uint32_t *tfs,
                                    uint32_t count, uint32_t *out_lengths) {
   if (full_mapped_ && values_.counting_ranges()) {
@@ -1158,6 +1184,40 @@ Result<std::unique_ptr<FtsPositionCursor>> FtsPostingCursor::positions(
     return tl::make_unexpected(status_ = cursor.error());
   }
   return cursor;
+}
+
+Status FtsPostingCursor::raw_positions(bool sequential,
+                                       std::string_view *encoded,
+                                       uint32_t *single_out) {
+  if (!status_.ok()) {
+    return status_;
+  }
+  if (!started_ || eof_) {
+    return Status::FailedPrecondition("FTS posting cursor has no document");
+  }
+  const uint32_t tf = block_.tfs[within_];
+  if (tf > format::kBlockDocs) {
+    return Status::InvalidArgument("FTS raw positions require tf <= 128");
+  }
+  if (term_.metadata().position_tag == format::PositionTag::kInline) {
+    *encoded = {};
+    *single_out = term_.metadata().inline_position;
+    return Status::OK();
+  }
+  auto range = position_range(sequential);
+  if (!range) {
+    return status_ = range.error();
+  }
+  if (tf == 1) {
+    *single_out = single_position_;
+  }
+  auto bytes =
+      single_positions_.read(range->offset, static_cast<size_t>(range->length));
+  if (!bytes) {
+    return status_ = bytes.error();
+  }
+  *encoded = *bytes;
+  return Status::OK();
 }
 
 void FtsPostingCursor::release_position_windows() {

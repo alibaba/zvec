@@ -277,7 +277,8 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsWritingIndex::prepare(
   }
   auto run = FtsRun::Write(directory_, mmap_, segment_, block_, active_begin_,
                            *inputs, retirement_, read_budget_, writer_id_,
-                           options_.temporary_bytes_per_job);
+                           options_.temporary_bytes_per_job,
+                           options_.memory->limit(FtsWriteBudget::Part::Flush));
   if (!run) {
     return tl::make_unexpected(run.error());
   }
@@ -313,17 +314,19 @@ Status FtsWritingIndex::encode(uint32_t begin, FtsRun::OpenField open_field,
   if (!workspace) {
     return workspace.error();
   }
+  const size_t memory_bytes = options_.memory->limit(part);
   try {
     auto task = std::make_shared<std::packaged_task<Result<Run>()>>(
         [dir = directory_, mmap = mmap_, segment = segment_, block = block_,
          begin, count = fields_.size(), open_field = std::move(open_field),
          retirement = retirement_, budget = read_budget_, writer = writer_id_,
-         temporary_bytes, workspace = std::move(*workspace)]() mutable {
+         temporary_bytes, memory_bytes,
+         workspace = std::move(*workspace)]() mutable {
           // The future can outlive execution. Release the slot on worker exit.
           auto lease = std::move(workspace);
           return FtsRun::Write(dir, mmap, segment, block, begin, count,
                                open_field, retirement, budget, writer,
-                               temporary_bytes);
+                               temporary_bytes, memory_bytes);
         });
     auto future = task->get_future();
     if (!encoder_pool_) {
@@ -611,7 +614,8 @@ Status FtsWritingIndex::import_legacy(const FtsIndexer &legacy,
         *rows = target.block.doc_count();
         return (*snapshot)->write_field(std::move(field), {}, writer, ordinal);
       },
-      retirement_, read_budget_, *space);
+      retirement_, read_budget_, *space,
+      options_.memory->limit(FtsWriteBudget::Part::Flush));
   if (!imported) {
     return imported.error();
   }

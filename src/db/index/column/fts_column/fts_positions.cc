@@ -52,6 +52,23 @@ Result<format::ByteRange> FtsPositionsWriter::append_document(
   return append_document_impl(tf, {}, positions);
 }
 
+Result<format::ByteRange> FtsPositionsWriter::append_encoded_short(
+    uint32_t tf, std::string_view encoded) {
+  if (!status_.ok()) {
+    return tl::make_unexpected(status_);
+  }
+  if (finished_ || tf == 0 || tf > 128 || encoded.empty()) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("Invalid FTS encoded position input"));
+  }
+  const uint64_t start = data_->size();
+  status_ = data_->append(encoded);
+  if (!status_.ok()) {
+    return tl::make_unexpected(status_);
+  }
+  return format::ByteRange{start, encoded.size()};
+}
+
 Result<format::ByteRange> FtsPositionsWriter::append_document_impl(
     uint32_t tf, const FtsPositionSource &source, const uint32_t *positions) {
   if (!status_.ok()) {

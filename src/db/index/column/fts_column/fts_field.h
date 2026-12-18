@@ -38,6 +38,10 @@ class FtsDocumentWindow {
                   uint32_t *out_lengths);
   Status at_batch_unit_tf(const uint32_t *docs, uint32_t count,
                           uint32_t *out_lengths);
+  uint8_t width() const {
+    return layout_.width;
+  }
+  Status copy_raw_window(uint32_t base, uint32_t count, uint8_t *out);
 
   inline Status at_present(uint32_t row, uint32_t tf, uint32_t *out_length) {
     if (!(full_mapped_ && values_.counting_ranges()) && row >= first_ &&
@@ -207,6 +211,10 @@ class FtsFieldWriter {
                      std::optional<uint32_t> expected_length = std::nullopt);
   Status add_posting(uint32_t doc, const uint32_t *positions, uint32_t tf,
                      std::optional<uint32_t> expected_length = std::nullopt);
+  Status add_posting_encoded(
+      uint32_t doc, uint32_t tf, std::string_view encoded_positions,
+      uint32_t single_position,
+      std::optional<uint32_t> expected_length = std::nullopt);
   Status end_term();
   Result<format::FieldMetadata> finish(FtsContainerWriter *container,
                                        uint32_t field_ordinal);
@@ -234,7 +242,9 @@ class FtsFieldWriter {
   FtsSpool *raw_block_spool(uint64_t *offset) const;
   Status add_posting_impl(uint32_t doc, uint32_t tf,
                           const FtsPositionSource &source,
-                          const uint32_t *positions,
+                          const uint32_t *positions, bool use_encoded,
+                          std::string_view encoded_positions,
+                          uint32_t single_position,
                           std::optional<uint32_t> expected_length);
   Status flush_first();
   uint64_t rows_;
@@ -276,6 +286,10 @@ class FtsPostingCursor {
   Result<FtsPostingBatch> next_batch();
   Result<uint32_t> doc_length();
   Result<std::unique_ptr<FtsPositionCursor>> positions(bool sequential = false);
+  // Return validated canonical varint bytes for tf <= 128 (or empty with
+  // single_out populated when stored inline in term metadata).
+  Status raw_positions(bool sequential, std::string_view *encoded,
+                       uint32_t *single_out);
   void release_position_windows();
   uint32_t block_last_doc() const;
   float block_max_score(float boost = 1.0f) const;

@@ -22,6 +22,6 @@ Result<PublishedFtsContainer> PublishFtsContainer(
     const std::shared_ptr<FtsReadBudget> &read_budget, uint64_t temporary_bytes,
     uint32_t max_spools,
     const std::function<Status(FtsContainerWriter *)> &encode,
-    const DurableFile::Hook &hook = {});
+    const DurableFile::Hook &hook = {}, size_t memory_bytes = 16u << 20);
 
 }  // namespace zvec::fts

@@ -59,9 +59,10 @@ class FtsTopK {
       return false;
     }
     if (heap_.size() == limit_) {
-      heap_.pop();
+      heap_.replace_top({doc, score});
+    } else {
+      heap_.push({doc, score});
     }
-    heap_.push({doc, score});
     return heap_.size() == limit_;
   }
 
@@ -87,6 +88,26 @@ class FtsTopK {
                                           std::greater<FtsResult>> {
     explicit ResultHeap(uint32_t limit) {
       c.reserve(limit < 256u ? limit : 256u);
+    }
+
+    void replace_top(const FtsResult &item) {
+      const size_t n = c.size();
+      size_t i = 0;
+      while (true) {
+        size_t child = i * 2 + 1;
+        if (child >= n) {
+          break;
+        }
+        if (child + 1 < n && comp(c[child], c[child + 1])) {
+          ++child;
+        }
+        if (!comp(item, c[child])) {
+          break;
+        }
+        c[i] = c[child];
+        i = child;
+      }
+      c[i] = item;
     }
   };
 

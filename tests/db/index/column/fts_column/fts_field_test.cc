@@ -2934,5 +2934,175 @@ TEST_F(FtsFieldTest, TopKTieBreakPrefersSmallerDocIdAndVarintBoundExhausts) {
   }
 }
 
+TEST_F(FtsFieldTest, FilteredOrAndTermTopKMatchBatchAcrossModes) {
+  struct ModFilter final : public IndexFilter {
+    ModFilter(uint64_t mod, bool delete_mode)
+        : mod_(mod), delete_mode_(delete_mode) {}
+    bool is_filtered(uint64_t id) const override {
+      const bool hit = (id % mod_) == 0;
+      return delete_mode_ ? hit : !hit;
+    }
+    uint64_t mod_;
+    bool delete_mode_;
+  };
+  // Build enough rows across multiple windows (including both u8 and u16 doclen
+  // layouts) to exercise single-term, sparse OR, multi-essential, and NE paths.
+  for (uint32_t extra_len : {0u, 300u}) {
+    constexpr uint32_t kRows = 6000;
+    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path_));
+    auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
+    ASSERT_TRUE(container);
+    format::FieldMetadata field;
+    field.id[0] = 1;
+    field.incarnation[0] = 1;
+    field.dictionary_generation = 1;
+    field.name = "text";
+    field.present_count = field.scoring_document_count = kRows;
+    std::vector<uint32_t> lengths(kRows, 0);
+    std::vector<
+        std::pair<std::string, std::vector<std::pair<uint32_t, uint32_t>>>>
+        postings = {{"alpha", {}}, {"beta", {}}, {"gamma", {}}, {"rare", {}}};
+    for (uint32_t doc = 0; doc < kRows; ++doc) {
+      if (doc % 2 == 0) {
+        const uint32_t tf = 1 + (doc % 3);
+        postings[0].second.emplace_back(doc, tf);
+        lengths[doc] += tf;
+      }
+      if (doc % 3 == 0) {
+        const uint32_t tf = 1 + (doc % 2);
+        postings[1].second.emplace_back(doc, tf);
+        lengths[doc] += tf;
+      }
+      if (doc % 5 == 0) {
+        postings[2].second.emplace_back(doc, 1u);
+        lengths[doc] += 1u;
+      }
+      if (doc == 17 || doc == 4200) {
+        postings[3].second.emplace_back(doc, 1u);
+        lengths[doc] += 1u;
+      }
+      lengths[doc] += extra_len + 1u;
+      field.total_tokens += lengths[doc];
+    }
+    if (extra_len > 0) {
+      postings.push_back({"pad", {}});
+      for (uint32_t doc = 0; doc < kRows; ++doc) {
+        postings.back().second.emplace_back(doc, extra_len + 1u);
+      }
+    } else {
+      postings.push_back({"pad", {}});
+      for (uint32_t doc = 0; doc < kRows; ++doc) {
+        postings.back().second.emplace_back(doc, 1u);
+      }
+    }
+    std::sort(postings.begin(), postings.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    auto writer = FtsFieldWriter::Create(kRows, field, {}, workspace_);
+    ASSERT_TRUE(writer);
+    for (uint32_t doc = 0; doc < kRows; ++doc) {
+      ASSERT_TRUE((*writer)->add_document(doc, true, lengths[doc]).ok());
+    }
+    ASSERT_TRUE((*writer)->finish_documents().ok());
+    for (const auto &[term, list] : postings) {
+      ASSERT_TRUE((*writer)->begin_term(term).ok());
+      for (const auto &[doc, tf] : list) {
+        std::vector<uint32_t> pos(tf);
+        for (uint32_t p = 0; p < tf; ++p) {
+          pos[p] = p;
+        }
+        ASSERT_TRUE((*writer)->add_posting(doc, pos.data(), tf).ok());
+      }
+      ASSERT_TRUE((*writer)->end_term().ok());
+    }
+    auto written = (*writer)->finish(container->get(), 0);
+    ASSERT_TRUE(written);
+    format::Metadata meta;
+    meta.base_id[0] = 1;
+    meta.base_generation = 1;
+    meta.row_count = kRows;
+    meta.layout_granule = 4096;
+    meta.fields.push_back(*written);
+    ASSERT_TRUE((*container)->finish(meta).ok());
+
+    for (bool delete_mode : {false, true}) {
+      ModFilter filter(10, delete_mode);  // Allow 10% or delete 10% of rows.
+      for (bool mmap : {false, true}) {
+        auto file = FtsContainerReader::Open(path_, mmap);
+        ASSERT_TRUE(file);
+        auto reader = FtsFieldReader::Open(*file, 0);
+        ASSERT_TRUE(reader);
+        auto seg = OpenCustomFtsReader(*reader);
+        ASSERT_TRUE(seg);
+        const auto stats = (*seg)->scorer()->stats();
+        const auto params = (*reader)->scoring_params();
+
+        // Compare single-term and multi-term filtered OR against exact scan.
+        for (const auto &terms_list :
+             std::vector<std::vector<std::pair<std::string, float>>>{
+                 {{"alpha", 1.0f}},
+                 {{"alpha", 1.0f}, {"beta", 1.5f}, {"gamma", 2.0f}},
+                 {{"rare", 1.0f}, {"gamma", 1.0f}}}) {
+          std::vector<FtsDictionaryEntry> entries;
+          std::vector<std::pair<const FtsDictionaryEntry *, float>> or_terms;
+          entries.reserve(terms_list.size());
+          for (const auto &[name, boost] : terms_list) {
+            auto entry = (*reader)->lookup(name);
+            ASSERT_TRUE(entry);
+            entries.push_back(std::move(*entry));
+          }
+          for (size_t i = 0; i < terms_list.size(); ++i) {
+            or_terms.emplace_back(&entries[i], terms_list[i].second);
+          }
+
+          // Exact reference by scanning postings in doc order.
+          std::vector<float> exact_scores(kRows, 0.0f);
+          for (size_t i = 0; i < entries.size(); ++i) {
+            const float weight =
+                terms_list[i].second *
+                stats.idf(entries[i].metadata().document_frequency);
+            auto cur = (*reader)->postings(entries[i]);
+            ASSERT_TRUE(cur);
+            while (true) {
+              auto p = (*cur)->next();
+              ASSERT_TRUE(p);
+              if (!p->has_value()) {
+                break;
+              }
+              if (!filter.is_filtered((*p)->doc)) {
+                exact_scores[(*p)->doc] += BM25Scorer::score_payload(
+                    weight, (*p)->tf, lengths[(*p)->doc], params,
+                    stats.avg_doc_len());
+              }
+            }
+          }
+          FtsTopK expected_topk(25);
+          for (uint32_t doc = 0; doc < kRows; ++doc) {
+            if (exact_scores[doc] > 0.0f) {
+              expected_topk.add(doc, exact_scores[doc]);
+            }
+          }
+          const auto expected = expected_topk.drain();
+
+          FtsTopK actual_topk(25, &filter);
+          ASSERT_TRUE(
+              (*reader)
+                  ->collect_or_topk(or_terms, stats, params, actual_topk)
+                  .ok());
+          const auto actual = actual_topk.drain();
+          ASSERT_EQ(expected.size(), actual.size());
+          for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(expected[i].doc_id, actual[i].doc_id);
+            uint32_t eb = 0, ab = 0;
+            std::memcpy(&eb, &expected[i].score, 4);
+            std::memcpy(&ab, &actual[i].score, 4);
+            EXPECT_EQ(eb, ab);
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace zvec::fts

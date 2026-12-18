@@ -157,7 +157,7 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareGeneration(
         }
         return writer->finish(metadata);
       },
-      hook);
+      hook, 48u << 20);
   if (!published) {
     return tl::make_unexpected(published.error());
   }

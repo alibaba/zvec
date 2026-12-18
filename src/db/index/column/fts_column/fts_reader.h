@@ -58,6 +58,16 @@ class FtsReadPosting {
   // its decoded block to open positions without seeking the term again.
   virtual Result<FtsReadPosition::Ptr> current_positions(
       const FtsReadTerm &term, uint32_t doc, bool retain_windows);
+  struct RawPositions {
+    bool supported{false};
+    std::string_view encoded;
+    uint32_t single_position{0};
+  };
+  // Borrow validated canonical varint bytes for tf <= 128 on custom cursors.
+  virtual Result<RawPositions> current_raw_positions(const FtsReadTerm &,
+                                                     uint32_t, bool) {
+    return RawPositions{};
+  }
   // Consume postings strictly after the current position, leaving the cursor
   // at the last returned posting. The borrowed view has cursor-local lifetime.
   virtual Result<FtsPostingBatch> next_batch() {

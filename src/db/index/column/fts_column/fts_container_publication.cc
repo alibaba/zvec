@@ -14,10 +14,13 @@ Result<PublishedFtsContainer> PublishFtsContainer(
     const std::shared_ptr<FtsReadBudget> &read_budget, uint64_t temporary_bytes,
     uint32_t max_spools,
     const std::function<Status(FtsContainerWriter *)> &encode,
-    const DurableFile::Hook &hook) {
+    const DurableFile::Hook &hook, size_t memory_bytes) {
   const auto final_path = ailego::FileHelper::PathFromUtf8(path);
-  auto workspace = FtsSpoolWorkspace::Create(
-      final_path.parent_path().u8string(), temporary_bytes, max_spools);
+  const size_t spool_memory =
+      static_cast<size_t>(std::min<uint64_t>(memory_bytes, temporary_bytes));
+  auto workspace =
+      FtsSpoolWorkspace::Create(final_path.parent_path().u8string(),
+                                temporary_bytes, max_spools, spool_memory);
   if (!workspace) {
     return tl::make_unexpected(workspace.error());
   }

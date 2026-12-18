@@ -265,23 +265,36 @@ Result<FtsFieldWriter::DocumentBlock *> FtsFieldWriter::load_document_block(
 Status FtsFieldWriter::add_posting(uint32_t doc, uint32_t tf,
                                    const FtsPositionSource &source,
                                    std::optional<uint32_t> expected_length) {
-  return add_posting_impl(doc, tf, source, nullptr, expected_length);
+  return add_posting_impl(doc, tf, source, nullptr, false, {}, 0,
+                          expected_length);
 }
 
 Status FtsFieldWriter::add_posting(uint32_t doc, const uint32_t *positions,
                                    uint32_t tf,
                                    std::optional<uint32_t> expected_length) {
-  return add_posting_impl(doc, tf, {}, positions, expected_length);
+  return add_posting_impl(doc, tf, {}, positions, false, {}, 0,
+                          expected_length);
+}
+
+Status FtsFieldWriter::add_posting_encoded(
+    uint32_t doc, uint32_t tf, std::string_view encoded_positions,
+    uint32_t single_position, std::optional<uint32_t> expected_length) {
+  return add_posting_impl(doc, tf, {}, nullptr, true, encoded_positions,
+                          single_position, expected_length);
 }
 
 Status FtsFieldWriter::add_posting_impl(
     uint32_t doc, uint32_t tf, const FtsPositionSource &source,
-    const uint32_t *values, std::optional<uint32_t> expected_length) {
+    const uint32_t *values, bool use_encoded,
+    std::string_view encoded_positions, uint32_t single_position,
+    std::optional<uint32_t> expected_length) {
   if (!status_.ok()) {
     return status_;
   }
   if (!in_term_ || finished_ || doc >= rows_ || tf == 0 ||
-      (!source && !values) || (df_ != 0 && doc <= last_doc_)) {
+      (!source && !values && !use_encoded) ||
+      (use_encoded && (tf > 128 || (encoded_positions.empty() && tf != 1))) ||
+      (df_ != 0 && doc <= last_doc_)) {
     return Invalid();
   }
   auto block = load_document_block(doc);
@@ -305,7 +318,9 @@ Status FtsFieldWriter::add_posting_impl(
   }
   RawPosting posting{doc, tf, document.length, 0, {}};
   if (df_ == 0 && tf == 1) {
-    if (values) {
+    if (use_encoded) {
+      first_position_ = single_position;
+    } else if (values) {
       first_position_ = *values;
     } else {
       auto value = source();
@@ -325,6 +340,15 @@ Status FtsFieldWriter::add_posting_impl(
       }
     }
     first_deferred_ = true;
+  } else if (use_encoded) {
+    auto positions =
+        encoded_positions.empty()
+            ? positions_->append_document(1, &single_position)
+            : positions_->append_encoded_short(tf, encoded_positions);
+    if (!positions) {
+      return status_ = positions.error();
+    }
+    posting.positions = *positions;
   } else {
     auto positions = values ? positions_->append_document(tf, values)
                             : positions_->append_document(tf, source);

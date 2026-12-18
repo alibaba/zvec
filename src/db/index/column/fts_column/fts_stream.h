@@ -193,6 +193,21 @@ class FtsSectionWindow {
     }
     return refill(offset, length);
   }
+  // Return a view only when [offset, offset + length) is already cached in the
+  // currently pinned window; never triggers a storage read or page pin.
+  std::optional<std::string_view> try_cached_view(uint64_t offset,
+                                                  size_t length) const {
+    if (length == 0 || (full_mapped_ && container_->counting_ranges()) ||
+        offset < cache_start_) {
+      return std::nullopt;
+    }
+    const auto view = cache_.view();
+    const uint64_t relative = offset - cache_start_;
+    if (relative <= view.size() && length <= view.size() - relative) {
+      return view.substr(static_cast<size_t>(relative), length);
+    }
+    return std::nullopt;
+  }
 
   FtsSectionWindow(FtsSectionWindow &&) = default;
   FtsSectionWindow &operator=(FtsSectionWindow &&) = default;

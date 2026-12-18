@@ -19,8 +19,8 @@
 
 #include <bitpackinghelpers.h>
 #include <emmintrin.h>  // SSE2
-#include <simdbitpacking.h>
 #include <smmintrin.h>  // SSE4.1
+#include <usimdbitpacking.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -55,7 +55,7 @@ void sse41_max_128(const uint32_t *deltas, const uint32_t *tfs,
   for (uint32_t i = 0; i < count; i += 4) {
     vmax_delta = _mm_max_epu32(
         vmax_delta,
-        _mm_load_si128(reinterpret_cast<const __m128i *>(&deltas[start + i])));
+        _mm_loadu_si128(reinterpret_cast<const __m128i *>(&deltas[start + i])));
     vmax_tf = _mm_max_epu32(
         vmax_tf,
         _mm_loadu_si128(reinterpret_cast<const __m128i *>(&tfs[start + i])));
@@ -79,16 +79,8 @@ void sse41_max_128(const uint32_t *deltas, const uint32_t *tfs,
 // ------------------------------------------------------------
 
 void sse41_pack_uint32_128(const uint32_t *in, uint8_t bitwidth, uint8_t *out) {
-  const size_t total_bytes =
-      BitPackedPostingList::simd_packed_byte_size(bitwidth);
-  if ((reinterpret_cast<uintptr_t>(out) & 15) == 0) {
-    FastPForLib::SIMD_fastpackwithoutmask_32(
-        in, reinterpret_cast<__m128i *>(out), bitwidth);
-  } else {
-    alignas(16) __m128i simd_out[32];
-    FastPForLib::SIMD_fastpackwithoutmask_32(in, simd_out, bitwidth);
-    std::memcpy(out, simd_out, total_bytes);
-  }
+  FastPForLib::usimdpackwithoutmask(in, reinterpret_cast<__m128i *>(out),
+                                    bitwidth);
 }
 
 // ------------------------------------------------------------
@@ -97,16 +89,8 @@ void sse41_pack_uint32_128(const uint32_t *in, uint8_t bitwidth, uint8_t *out) {
 
 void sse41_unpack_uint32_128(const uint8_t *in, uint8_t bitwidth,
                              uint32_t *out) {
-  if ((reinterpret_cast<uintptr_t>(in) & 15) == 0) {
-    FastPForLib::SIMD_fastunpack_32(reinterpret_cast<const __m128i *>(in), out,
-                                    bitwidth);
-  } else {
-    const size_t packed_bytes =
-        BitPackedPostingList::simd_packed_byte_size(bitwidth);
-    alignas(16) __m128i simd_in[32];
-    std::memcpy(simd_in, in, packed_bytes);
-    FastPForLib::SIMD_fastunpack_32(simd_in, out, bitwidth);
-  }
+  FastPForLib::usimdunpack(reinterpret_cast<const __m128i *>(in), out,
+                           bitwidth);
 }
 
 // ------------------------------------------------------------

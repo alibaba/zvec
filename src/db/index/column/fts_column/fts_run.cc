@@ -141,11 +141,12 @@ Result<FtsRun::Ptr> FtsRun::Write(
     const std::vector<std::vector<FtsFieldSource::Ptr>> &sources,
     const FtsRetirementQueue::Pointer &retirement,
     const std::shared_ptr<FtsReadBudget> &read_budget,
-    const format::Identity &writer_id, uint64_t temporary_bytes) {
+    const format::Identity &writer_id, uint64_t temporary_bytes,
+    size_t memory_bytes) {
   return Write(
       segment_path, mmap, segment_id, block_id, parent_begin, sources.size(),
       [&](uint32_t field) { return sources[field]; }, retirement, read_budget,
-      writer_id, temporary_bytes);
+      writer_id, temporary_bytes, memory_bytes);
 }
 
 Result<FtsRun::Ptr> FtsRun::Write(
@@ -153,7 +154,8 @@ Result<FtsRun::Ptr> FtsRun::Write(
     uint32_t block_id, uint32_t parent_begin, size_t field_count,
     const OpenField &open_field, const FtsRetirementQueue::Pointer &retirement,
     const std::shared_ptr<FtsReadBudget> &read_budget,
-    const format::Identity &writer_id, uint64_t temporary_bytes) try {
+    const format::Identity &writer_id, uint64_t temporary_bytes,
+    size_t memory_bytes) try {
   if (!open_field) {
     return tl::make_unexpected(Status::InvalidArgument("Missing run source"));
   }
@@ -190,7 +192,7 @@ Result<FtsRun::Ptr> FtsRun::Write(
                    : MergeFtsField(*sources, {}, FtsMergePolicy::kCoalesceRuns,
                                    std::move(field), writer, f);
       },
-      retirement, read_budget, temporary_bytes);
+      retirement, read_budget, temporary_bytes, memory_bytes);
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(
       Status{StatusCode::RESOURCE_EXHAUSTED, "FTS encoder OOM"});
@@ -207,8 +209,8 @@ Result<FtsRun::Ptr> FtsRun::WriteFields(
     uint32_t block_id, uint32_t parent_begin, size_t field_count,
     const WriteField &write_field,
     const FtsRetirementQueue::Pointer &retirement,
-    const std::shared_ptr<FtsReadBudget> &read_budget,
-    uint64_t temporary_bytes) try {
+    const std::shared_ptr<FtsReadBudget> &read_budget, uint64_t temporary_bytes,
+    size_t memory_bytes) try {
   if (!retirement || !read_budget || segment_path.empty()) {
     return tl::make_unexpected(
         Status::InvalidArgument("Missing run workspace"));
@@ -248,7 +250,8 @@ Result<FtsRun::Ptr> FtsRun::WriteFields(
           metadata.fields.push_back(std::move(*written));
         }
         return writer->finish(metadata);
-      });
+      },
+      {}, memory_bytes);
   if (!published) {
     return tl::make_unexpected(published.error());
   }

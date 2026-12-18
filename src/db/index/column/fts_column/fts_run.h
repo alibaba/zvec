@@ -39,7 +39,8 @@ class FtsRun {
       const FtsRetirementQueue::Pointer &retirement,
       const std::shared_ptr<FtsReadBudget> &read_budget,
       const format::Identity &writer_id = {},
-      uint64_t temporary_bytes = UINT64_C(4) << 30);
+      uint64_t temporary_bytes = UINT64_C(4) << 30,
+      size_t memory_bytes = 16u << 20);
 
   static Result<Ptr> Write(const std::string &segment_path, bool mmap,
                            uint64_t segment_id, uint32_t block_id,
@@ -48,7 +49,8 @@ class FtsRun {
                            const FtsRetirementQueue::Pointer &retirement,
                            const std::shared_ptr<FtsReadBudget> &read_budget,
                            const format::Identity &writer_id = {},
-                           uint64_t temporary_bytes = UINT64_C(4) << 30);
+                           uint64_t temporary_bytes = UINT64_C(4) << 30,
+                           size_t memory_bytes = 16u << 20);
 
   using WriteField = std::function<Result<format::FieldMetadata>(
       uint32_t ordinal, FtsContainerWriter *writer, uint32_t *rows)>;
@@ -58,7 +60,8 @@ class FtsRun {
                                  const WriteField &write_field,
                                  const FtsRetirementQueue::Pointer &retirement,
                                  const std::shared_ptr<FtsReadBudget> &budget,
-                                 uint64_t temporary_bytes);
+                                 uint64_t temporary_bytes,
+                                 size_t memory_bytes = 16u << 20);
   static void BindField(format::FieldMetadata *field,
                         const format::Identity &writer, uint32_t ordinal);
   static Result<Ptr> Open(const std::string &segment_path, bool mmap,

@@ -76,11 +76,6 @@ Status CopyPostings(Input &input, const roaring::Roaring &deletions,
     if (!payload) {
       return payload.error();
     }
-    auto positions = (*postings)->current_positions(*input.head->reader, *doc,
-                                                    /*retain_windows=*/true);
-    if (!positions) {
-      return positions.error();
-    }
     if (!*started) {
       auto status = writer->begin_term(term.key);
       if (!status.ok()) {
@@ -90,6 +85,27 @@ Status CopyPostings(Input &input, const roaring::Roaring &deletions,
     }
     const auto target =
         static_cast<uint32_t>(scan_row - deletions.rank(scan_row));
+    if (payload->tf <= 128) {
+      auto raw = (*postings)->current_raw_positions(*input.head->reader, *doc,
+                                                    /*retain_windows=*/true);
+      if (!raw) {
+        return raw.error();
+      }
+      if (raw->supported) {
+        auto status = writer->add_posting_encoded(
+            target, payload->tf, raw->encoded, raw->single_position,
+            payload->expected_length);
+        if (!status.ok()) {
+          return status;
+        }
+        continue;
+      }
+    }
+    auto positions = (*postings)->current_positions(*input.head->reader, *doc,
+                                                    /*retain_windows=*/true);
+    if (!positions) {
+      return positions.error();
+    }
     auto status = writer->add_posting(
         target, payload->tf, [&]() { return (*positions)->next(); },
         payload->expected_length);

@@ -68,6 +68,20 @@ class CustomPosting final : public FtsReadPosting {
     }
     return std::make_unique<CustomPosition>(std::move(*positions));
   }
+  Result<RawPositions> current_raw_positions(const FtsReadTerm &, uint32_t,
+                                             bool retain_windows) override {
+    if (tf_ > 128) {
+      return RawPositions{};
+    }
+    RawPositions result;
+    result.supported = true;
+    auto status = cursor_->raw_positions(retain_windows, &result.encoded,
+                                         &result.single_position);
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
+    }
+    return result;
+  }
   Result<FtsPostingBatch> next_batch() override {
     auto batch = cursor_->next_batch();
     if (batch && batch->count != 0) {
