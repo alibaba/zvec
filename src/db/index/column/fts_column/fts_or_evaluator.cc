@@ -1758,8 +1758,6 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
                               FtsTopK &topk, uint32_t *out_surv_count) {
     const double win_non_ess_sum =
         w_ess_begin > 0 ? win_prefix_[w_ess_begin - 1] : 0.0;
-    const double total_ess_win_upper =
-        win_prefix_[win_count - 1] - win_non_ess_sum;
     const size_t ess_count = win_count - w_ess_begin;
     ess_order_.resize(ess_count);
     for (size_t e = 0; e < ess_count; ++e) {
@@ -1781,9 +1779,12 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     uint32_t ess_postings = 0;
     for (size_t e = 0; e < ess_count; ++e) {
       OrClause &c = active_[ess_order_[e].idx];
-      const double other_win_sum =
-          (total_ess_win_upper - static_cast<double>(ess_order_[e].upper)) +
-          win_non_ess_sum;
+      double other_win_sum = win_non_ess_sum;
+      for (size_t k = 0; k < ess_count; ++k) {
+        if (k != e) {
+          other_win_sum += static_cast<double>(ess_order_[k].upper);
+        }
+      }
       auto status = ensure_positioned(c, base);
       if (!status.ok()) {
         return status;
@@ -2138,7 +2139,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         if (min_g_doc == UINT32_MAX) {
           break;
         }
-        if (min_g_doc >= base + cur_win) {
+        if (min_g_doc > base && min_g_doc - base >= cur_win) {
           base = min_g_doc;
         }
       }

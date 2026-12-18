@@ -1357,3 +1357,38 @@ TEST_F(WalFileTest, TruncatedFileHeaderReturnsError) {
   ASSERT_EQ(wal->open(options), 0);
   EXPECT_NE(wal->prepare_for_read(), 0);
 }
+
+TEST_F(WalFileTest, BackgroundSyncDoesNotRunBeforeReplayFinishes) {
+  const std::string path = "./data.wal.replay_sync";
+  WalOptions options;
+  options.epoch = 3;
+  options.create_new = true;
+  auto wal = WalFile::Create(path);
+  ASSERT_EQ(0, wal->open(options));
+  ASSERT_EQ(0, wal->append("alpha"));
+  ASSERT_EQ(0, wal->append("beta"));
+  ASSERT_EQ(0, wal->close());
+
+  options.create_new = false;
+  options.sync_interval_ms = 5;
+  const auto before_sync = LocalWalFile::TotalSyncCount();
+  ASSERT_EQ(0, wal->open(options));
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_EQ(before_sync, LocalWalFile::TotalSyncCount());
+  ASSERT_EQ(0, wal->prepare_for_read());
+  EXPECT_EQ("alpha", read_record(wal));
+  EXPECT_EQ("beta", read_record(wal));
+  auto end = wal->next();
+  ASSERT_TRUE(end && !*end);
+  EXPECT_EQ(before_sync, LocalWalFile::TotalSyncCount());
+  ASSERT_TRUE(wal->finish_replay().ok());
+  // Once replay finishes and enters APPENDING, background sync resumes.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (LocalWalFile::TotalSyncCount() == before_sync &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_GT(LocalWalFile::TotalSyncCount(), before_sync);
+  EXPECT_EQ(0, wal->remove());
+}

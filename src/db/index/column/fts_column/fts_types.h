@@ -35,7 +35,7 @@ struct FtsResult {
   float score{0.0f};
 
   bool operator>(const FtsResult &other) const {
-    return score > other.score;
+    return score != other.score ? score > other.score : doc_id < other.doc_id;
   }
 };
 
@@ -67,6 +67,10 @@ class FtsTopK {
 
   float threshold() const {
     return limit_ && heap_.size() == limit_ ? heap_.top().score : 0.0f;
+  }
+
+  const IndexFilter *filter() const {
+    return filter_;
   }
 
   std::vector<FtsResult> drain() {

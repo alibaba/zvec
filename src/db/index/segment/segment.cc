@@ -261,6 +261,10 @@ class SegmentImpl : public Segment,
 
   bool all_vector_index_ready() const override;
 
+  bool has_writing_fts() const override {
+    return has_writing_fts_.load(std::memory_order_acquire);
+  }
+
   Status create_scalar_index(const std::vector<std::string> &columns,
                              const IndexParams::Ptr &index_params,
                              SegmentMeta::Ptr *new_segment_meta,
@@ -535,6 +539,7 @@ class SegmentImpl : public Segment,
   // FTS index (uses segment-local doc ID)
   FtsIndexer::Ptr fts_indexer_;
   fts::FtsWritingIndex::Ptr writing_fts_;
+  std::atomic<bool> has_writing_fts_{false};
   std::unique_ptr<fts::PreparedFtsDocument> prepared_fts_;
   bool has_fts_{false};
 
@@ -1127,10 +1132,11 @@ Status SegmentImpl::prepare_append(Doc &doc, bool replay,
     // the published roots and forward rows while the next row is private.
     segment->unlock();
     collection->unlock();
-    auto result = work();
-    collection->lock();
-    segment->lock();
-    return result;
+    AILEGO_DEFER([&] {
+      collection->lock();
+      segment->lock();
+    });
+    return work();
   };
   if (!replay && (finishing_memory_block_ || ready_for_dump_block() ||
                   (writing_fts_ && wal_file_ &&
@@ -3132,10 +3138,6 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_rewrite(
     fields = collection_schema_->fts_fields();
     rows = doc_ids_.size();
   }
-  auto status = checkpoint_for_fts();
-  if (!status.ok()) {
-    return tl::make_unexpected(status);
-  }
   std::vector<std::string> columns;
   for (const auto &field : fields) {
     columns.push_back(field->name());
@@ -3182,6 +3184,7 @@ void SegmentImpl::publish_fts_seal(PreparedFtsSeal prepared) {
     }
     writing_fts_->retire_checkpoint();
     writing_fts_.reset();
+    has_writing_fts_.store(false, std::memory_order_release);
   }
   fts_indexer_ = std::move(prepared.indexer);
   segment_meta_ = std::move(prepared.metadata);
@@ -3255,7 +3258,7 @@ Status SegmentImpl::flush_checkpoint(bool durable,
   }
 
   if (retired_wal_) {
-    return remove_retired_wal();
+    CHECK_RETURN_STATUS(remove_retired_wal());
   }
   if (wal_file_ == nullptr || !wal_file_->has_record()) {
     if (durable) {
@@ -3276,7 +3279,7 @@ Status SegmentImpl::flush_checkpoint(bool durable,
   // Early returns from an insert-triggered checkpoint have no outer flush
   // maintenance pass. Close native handles and release candidate owners first.
   AILEGO_DEFER([&] {
-    if (!committed && version_manager_) {
+    if (version_manager_) {
       version_manager_->fts_retirement()->retry();
     }
   });
@@ -6693,6 +6696,8 @@ Status SegmentImpl::open_fts_indexers(bool create, bool first_fts) {
         return created.error();
       }
       writing_fts_ = std::move(*created);
+      has_writing_fts_.store(writing_fts_ != nullptr,
+                             std::memory_order_release);
       std::vector<std::string> columns;
       for (const auto &field : collection_schema_->fts_fields()) {
         columns.push_back(field->name());
@@ -6748,6 +6753,8 @@ Status SegmentImpl::open_fts_indexers(bool create, bool first_fts) {
             return opened.error();
           }
           writing_fts_ = std::move(*opened);
+          has_writing_fts_.store(writing_fts_ != nullptr,
+                                 std::memory_order_release);
           break;
         }
         if (block.fts_base_) {
@@ -6792,6 +6799,7 @@ Status SegmentImpl::flush_fts_indexers() {
 Status SegmentImpl::close_fts_indexers() {
   prepared_fts_.reset();
   writing_fts_.reset();
+  has_writing_fts_.store(false, std::memory_order_release);
   if (fts_indexer_) {
     if (need_destroyed_ && fts_indexer_->custom_block()) {
       // Compaction retires the whole segment while queries can still pin its
@@ -6904,7 +6912,11 @@ Status SegmentImpl::migrate_fts_writer() {
     (*next)->publish_checkpoint();
     version_manager_->select_fts_runs(true);
     writing_fts_ = std::move(*next);
+    has_writing_fts_.store(writing_fts_ != nullptr, std::memory_order_release);
     segment_meta_ = std::move(next_meta);
+    if (wal_file_) {
+      wal_file_->remove();
+    }
     wal_file_ = std::move(wal);
     wal_sequence_ = 0;
     fts_indexer_->retire_files();

@@ -2883,5 +2883,52 @@ TEST_F(FtsFieldWriterTest, SourceErrorsAndInconsistentTotalsPreventFinish) {
   EXPECT_EQ((*writer)->end_term().code(), StatusCode::UNAVAILABLE);
 }
 
+TEST_F(FtsFieldTest, TopKTieBreakPrefersSmallerDocIdAndVarintBoundExhausts) {
+  // Equal scores must evict larger doc_id first and drain in ascending doc_id.
+  FtsTopK topk(2);
+  topk.add(10, 5.0f);
+  topk.add(20, 5.0f);
+  topk.add(30, 6.0f);
+  auto results = topk.drain();
+  ASSERT_EQ(2u, results.size());
+  EXPECT_EQ(30u, results[0].doc_id);
+  EXPECT_EQ(10u, results[1].doc_id);
+
+  FtsTopK tied(3);
+  tied.add(2, 4.0f);
+  tied.add(5, 4.0f);
+  tied.add(9, 4.0f);
+  results = tied.drain();
+  ASSERT_EQ(3u, results.size());
+  EXPECT_EQ(2u, results[0].doc_id);
+  EXPECT_EQ(5u, results[1].doc_id);
+  EXPECT_EQ(9u, results[2].doc_id);
+
+  // An exhausted kVarint term must report a zero bound past its last document.
+  build({{"a", 10, 1}});
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto reader = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(reader);
+    auto term = (*reader)->lookup("a");
+    ASSERT_TRUE(term);
+    ASSERT_EQ(format::PostingTag::kVarint, term->metadata().posting_tag);
+    auto cursor = (*reader)->postings(*term);
+    ASSERT_TRUE(cursor);
+    auto first = (*cursor)->next();
+    ASSERT_TRUE(first && first->has_value());
+    const uint32_t last_doc = (*cursor)->block_last_doc();
+    auto in_range = (*cursor)->bound(last_doc);
+    ASSERT_TRUE(in_range);
+    EXPECT_GT(in_range->score, 0.0f);
+    EXPECT_EQ(last_doc, in_range->last_doc);
+    auto past_end = (*cursor)->bound(last_doc + 1);
+    ASSERT_TRUE(past_end);
+    EXPECT_EQ(0.0f, past_end->score);
+    EXPECT_EQ(UINT32_MAX, past_end->last_doc);
+  }
+}
+
 }  // namespace
 }  // namespace zvec::fts

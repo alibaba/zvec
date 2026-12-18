@@ -230,6 +230,9 @@ void neon_prefix_sum_gap1_128(const uint32_t *gaps, uint32_t first,
   uint32x4_t carry = vdupq_n_u32(first);
   for (uint32_t i = 0; i < 128; i += 4) {
     uint32x4_t x = load_u32x4(reinterpret_cast<const uint8_t *>(gaps + i));
+    if (i == 0) {
+      x = vsetq_lane_u32(0, x, 0);
+    }
     x = vaddq_u32(x, i == 0 ? first_ones : ones);
     x = vaddq_u32(x, vextq_u32(zero, x, 3));
     x = vaddq_u32(x, vextq_u32(zero, x, 2));

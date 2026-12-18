@@ -21,6 +21,7 @@
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_factory.h>
 #include "core/utility/utility_params.h"
+#include "db/index/column/fts_column/fts_container_publication.h"
 #include "db/index/column/fts_column/fts_dictionary.h"
 #include "db/index/column/fts_column/fts_field.h"
 #include "db/index/column/fts_column/fts_file_lifetime.h"
@@ -1441,6 +1442,53 @@ TEST_F(FtsContainerTest, LargeDictionaryBinarySearchAcrossManyPages) {
     ASSERT_TRUE(next);
     EXPECT_EQ(next->ordinal(), 128u);
   }
+}
+
+TEST_F(FtsContainerTest, DirectoryRetirementDoesNotDoubleChargeRetiredOnly) {
+  const std::string dir = workspace_->directory() + "/retire_dir_charge";
+  ASSERT_TRUE(std::filesystem::create_directories(dir));
+  const std::string child_path = dir + "/child.run";
+  {
+    std::ofstream out(child_path, std::ios::binary);
+    out << std::string(1024, 'z');
+  }
+  auto queue = FtsRetirementQueue::Create();
+  auto dir_owner = queue->track(dir, true, false);
+  auto child_owner = queue->track(child_path, false, true);
+  child_owner->register_bytes(1024, FtsFileOwner::Charge::kRetiredOnly);
+  // Child is tracked as kRetiredOnly (entry.bytes == 0, file_bytes_ == 1024)
+  // and marked for removal; retiring the parent directory must exclude it.
+  dir_owner->retire_from_disk();
+  EXPECT_EQ(0u, queue->retired_bytes());
+  child_owner->retire();
+  EXPECT_EQ(1024u, queue->retired_bytes());
+  child_owner.reset();
+  dir_owner.reset();
+  queue->retry();
+  EXPECT_EQ(0u, queue->retired_bytes());
+}
+
+TEST_F(FtsContainerTest, PublishFtsContainerRejectsUnfinishedEncoder) {
+  auto queue = FtsRetirementQueue::Create();
+  auto budget = std::make_shared<FtsReadBudget>(1024 * 1024);
+  const std::string target = workspace_->directory() + "/unfinished.zfts";
+  auto published =
+      PublishFtsContainer(target, false, queue, budget, 1024 * 1024, 8,
+                          [](FtsContainerWriter *writer) {
+                            auto status = writer->begin_section("field.0.docs");
+                            if (!status.ok()) {
+                              return status;
+                            }
+                            status = writer->append("partial");
+                            if (!status.ok()) {
+                              return status;
+                            }
+                            return writer->end_section();
+                            // Deliberately omit writer->finish(...).
+                          });
+  ASSERT_FALSE(published);
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION, published.error().code());
+  EXPECT_FALSE(std::filesystem::exists(target));
 }
 
 }  // namespace

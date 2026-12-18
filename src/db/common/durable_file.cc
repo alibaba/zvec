@@ -91,7 +91,14 @@ Status SyncDirectoryPath(const std::string &path) {
   do {
     result = ::fsync(fd);
   } while (result < 0 && errno == EINTR);
-  auto status = result == 0 ? Status::OK() : IoError("Sync", path);
+  Status status = Status::OK();
+  if (result != 0) {
+    if (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP) {
+      status = Status::NotSupported("Directory sync unsupported: ", path);
+    } else {
+      status = IoError("Sync", path);
+    }
+  }
   ::close(fd);
   return status;
 }
@@ -189,6 +196,16 @@ DurableFile::Outcome DurableFile::PublishNew(const std::string &prepared,
     return {IoError("Open for publication", prepared), false};
   }
   return Publish(std::move(file), prepared, destination, hook, false);
+}
+
+DurableFile::Outcome DurableFile::PublishNew(ailego::File writer,
+                                             const std::string &prepared,
+                                             const std::string &destination,
+                                             const Hook &hook) {
+  if (!ValidDestination(prepared) || !ValidDestination(destination)) {
+    return {Status::InvalidArgument("Invalid publication paths"), false};
+  }
+  return Publish(std::move(writer), prepared, destination, hook, false);
 }
 
 Status DurableFile::SyncPath(const std::string &path) {

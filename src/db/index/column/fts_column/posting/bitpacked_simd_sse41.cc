@@ -115,12 +115,11 @@ void sse41_unpack_uint32_128(const uint8_t *in, uint8_t bitwidth,
 
 void sse41_prefix_sum_128(const uint32_t *deltas, uint32_t min_doc_id,
                           uint32_t /*count*/, uint32_t *out) {
-  __m128i carry = _mm_set1_epi32(static_cast<int>(min_doc_id) -
-                                 static_cast<int>(deltas[0]));
+  __m128i carry = _mm_set1_epi32(static_cast<int>(min_doc_id - deltas[0]));
 
   for (uint32_t g = 0; g < 32; ++g) {
     __m128i v =
-        _mm_load_si128(reinterpret_cast<const __m128i *>(&deltas[g * 4]));
+        _mm_loadu_si128(reinterpret_cast<const __m128i *>(&deltas[g * 4]));
 
     // In-register prefix-sum for 4 elements
     __m128i shifted1 = _mm_slli_si128(v, 4);
@@ -131,7 +130,7 @@ void sse41_prefix_sum_128(const uint32_t *deltas, uint32_t min_doc_id,
     // Add carry from previous group
     v = _mm_add_epi32(v, carry);
 
-    _mm_store_si128(reinterpret_cast<__m128i *>(&out[g * 4]), v);
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(&out[g * 4]), v);
 
     // Broadcast the last element as carry for next group
     carry = _mm_shuffle_epi32(v, _MM_SHUFFLE(3, 3, 3, 3));
@@ -155,7 +154,7 @@ size_t sse41_find_first_ge(const uint32_t *arr, uint32_t size, uint32_t target,
   }
   // SIMD scan: 4 elements at a time
   for (; i + 4 <= size; i += 4) {
-    __m128i v = _mm_load_si128(reinterpret_cast<const __m128i *>(&arr[i]));
+    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(&arr[i]));
     __m128i sv = _mm_xor_si128(v, sign_bit);
     __m128i cmp = _mm_cmplt_epi32(sv, starget);
     int mask = _mm_movemask_ps(_mm_castsi128_ps(cmp));
@@ -173,7 +172,7 @@ size_t sse41_find_first_ge(const uint32_t *arr, uint32_t size, uint32_t target,
 
 void sse41_prefix_sum_gap1_128(const uint32_t *gaps, uint32_t first,
                                uint32_t *out) {
-  __m128i carry = _mm_set1_epi32(static_cast<int>(first));
+  __m128i carry = _mm_set1_epi32(static_cast<int>(first - gaps[0]));
   const __m128i ones = _mm_set1_epi32(1);
   const __m128i first_ones = _mm_set_epi32(1, 1, 1, 0);
   for (uint32_t g = 0; g < 32; ++g) {
@@ -261,35 +260,47 @@ float sse41_bm25_score_batch(float weight, const uint32_t *tfs,
 #else  // !defined(__SSE4_1__) && !(defined(_MSC_VER) && (defined(_M_X64) ||
        // defined(_M_IX86)))
 
-// Stub implementations when SSE4.1 is not available at compile time.
-// The runtime dispatch layer (bitpacked_simd_dispatch.cc) will never call
-// these on non-SSE4.1 machines, but the linker still needs the symbols.
+#include "bitpacked_simd_scalar.h"
 
+// Delegate to scalar when SSE4.1 is not enabled for this translation unit.
 namespace zvec::fts::simd {
 
-void sse41_max_128(const uint32_t *, const uint32_t *, const uint32_t *, size_t,
-                   uint32_t, uint32_t &max_delta, uint32_t &max_tf,
-                   uint32_t &max_dl) {
-  max_delta = 0;
-  max_tf = 0;
-  max_dl = 0;
+void sse41_max_128(const uint32_t *deltas, const uint32_t *tfs,
+                   const uint32_t *doc_lens, size_t start, uint32_t count,
+                   uint32_t &max_delta, uint32_t &max_tf, uint32_t &max_dl) {
+  scalar_max_128(deltas, tfs, doc_lens, start, count, max_delta, max_tf,
+                 max_dl);
 }
 
-void sse41_pack_uint32_128(const uint32_t *, uint8_t, uint8_t *) {}
-
-void sse41_unpack_uint32_128(const uint8_t *, uint8_t, uint32_t *) {}
-
-void sse41_prefix_sum_128(const uint32_t *, uint32_t, uint32_t, uint32_t *) {}
-
-void sse41_prefix_sum_gap1_128(const uint32_t *, uint32_t, uint32_t *) {}
-
-size_t sse41_find_first_ge(const uint32_t *, uint32_t size, uint32_t, size_t) {
-  return size;
+void sse41_pack_uint32_128(const uint32_t *in, uint8_t bitwidth, uint8_t *out) {
+  scalar_pack_uint32_128(in, bitwidth, out);
 }
 
-float sse41_bm25_score_batch(float, const uint32_t *, const uint32_t *, size_t,
-                             float, float, float, float *) {
-  return 0.0f;
+void sse41_unpack_uint32_128(const uint8_t *in, uint8_t bitwidth,
+                             uint32_t *out) {
+  scalar_unpack_uint32_128(in, bitwidth, out);
+}
+
+void sse41_prefix_sum_128(const uint32_t *deltas, uint32_t min_doc_id,
+                          uint32_t count, uint32_t *out) {
+  scalar_prefix_sum_128(deltas, min_doc_id, count, out);
+}
+
+void sse41_prefix_sum_gap1_128(const uint32_t *gaps, uint32_t first,
+                               uint32_t *out) {
+  scalar_prefix_sum_gap1_128(gaps, first, out);
+}
+
+size_t sse41_find_first_ge(const uint32_t *arr, uint32_t size, uint32_t target,
+                           size_t start) {
+  return scalar_find_first_ge(arr, size, target, start);
+}
+
+float sse41_bm25_score_batch(float weight, const uint32_t *tfs,
+                             const uint32_t *dls, size_t count, float k1,
+                             float b, float avg_dl, float *scores) {
+  return scalar_bm25_score_batch(weight, tfs, dls, count, k1, b, avg_dl,
+                                 scores);
 }
 
 }  // namespace zvec::fts::simd

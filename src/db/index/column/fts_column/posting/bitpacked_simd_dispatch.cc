@@ -28,6 +28,7 @@ static DispatchTable init_dispatch() {
   DispatchTable t{};
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
     defined(_M_IX86)
+#if defined(ZVEC_FTS_HAVE_AVX2) || defined(__AVX2__)
   if (zvec::ailego::internal::CpuFeatures::static_flags_.AVX2) {
     t.max_128 = avx2_max_128;
     t.pack_uint32_128 = avx2_pack_uint32_128;
@@ -38,6 +39,9 @@ static DispatchTable init_dispatch() {
     t.bm25_score_batch = avx2_bm25_score_batch;
     return t;
   }
+#endif
+#if defined(ZVEC_FTS_HAVE_SSE41) || defined(__SSE4_1__) || \
+    (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
   if (zvec::ailego::internal::CpuFeatures::static_flags_.SSE4_1) {
     t.max_128 = sse41_max_128;
     t.pack_uint32_128 = sse41_pack_uint32_128;
@@ -48,6 +52,7 @@ static DispatchTable init_dispatch() {
     t.bm25_score_batch = sse41_bm25_score_batch;
     return t;
   }
+#endif
 #elif defined(ZVEC_FTS_NEON)
   t.max_128 = neon_max_128;
   t.pack_uint32_128 = neon_pack_uint32_128;

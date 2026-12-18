@@ -20,6 +20,7 @@
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_unpacker.h>
+#include "core/utility/file_dumper_control.h"
 #include "core/utility/utility_params.h"
 #include "fts_stream.h"
 
@@ -80,18 +81,26 @@ Status StorageError(int code) {
 FtsContainerWriter::FtsContainerWriter(
     core::IndexDumper::Pointer dumper, uint32_t granule,
     std::unique_ptr<FtsSpool> spool,
-    std::shared_ptr<FtsSpoolWorkspace> workspace)
+    std::shared_ptr<FtsSpoolWorkspace> workspace, bool defer_close)
     : dumper_(std::move(dumper)),
       granule_(granule),
       spool_(std::move(spool)),
       workspace_(std::move(workspace)),
-      output_size_(dumper_->size()) {}
+      output_size_(dumper_->size()),
+      defer_close_(defer_close) {}
 
-FtsContainerWriter::~FtsContainerWriter() = default;
+FtsContainerWriter::~FtsContainerWriter() {
+  if (!finished_ && dumper_) {
+    if (auto *abortable =
+            dynamic_cast<core::AbortableFileDumper *>(dumper_.get())) {
+      abortable->abort();
+    }
+  }
+}
 
 Result<std::unique_ptr<FtsContainerWriter>> FtsContainerWriter::Create(
     core::IndexDumper::Pointer dumper, uint32_t layout_granule,
-    std::shared_ptr<FtsSpoolWorkspace> workspace) {
+    std::shared_ptr<FtsSpoolWorkspace> workspace, bool defer_close) {
   if (!dumper || !workspace || layout_granule < 1024 ||
       layout_granule > 65536 || (layout_granule & (layout_granule - 1)) != 0) {
     return tl::make_unexpected(
@@ -117,9 +126,9 @@ Result<std::unique_ptr<FtsContainerWriter>> FtsContainerWriter::Create(
   if (!spool) {
     return tl::make_unexpected(spool.error());
   }
-  return std::unique_ptr<FtsContainerWriter>(
-      new FtsContainerWriter(std::move(dumper), layout_granule,
-                             std::move(*spool), std::move(workspace)));
+  return std::unique_ptr<FtsContainerWriter>(new FtsContainerWriter(
+      std::move(dumper), layout_granule, std::move(*spool),
+      std::move(workspace), defer_close));
 }
 
 Status FtsContainerWriter::begin_section(const std::string &name) {
@@ -315,8 +324,19 @@ Status FtsContainerWriter::finish(const format::Metadata &metadata) {
   if (!write_bytes(*encoded).ok()) {
     return status_;
   }
-  if (dumper_->append("fts.meta", encoded->size(), 0, 0) != 0 ||
-      dumper_->close() != 0) {
+  if (dumper_->append("fts.meta", encoded->size(), 0, 0) != 0) {
+    return status_ = IoError();
+  }
+  if (defer_close_) {
+    if (auto *abortable =
+            dynamic_cast<core::AbortableFileDumper *>(dumper_.get())) {
+      if (!abortable->finish_and_release(&released_file_)) {
+        return status_ = IoError();
+      }
+    } else if (dumper_->close() != 0) {
+      return status_ = IoError();
+    }
+  } else if (dumper_->close() != 0) {
     return status_ = IoError();
   }
   finished_ = true;

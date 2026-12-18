@@ -1844,18 +1844,22 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
 
   if (current_group.size() > 0) {
     SegmentTask::Ptr task;
+    bool skip_task{false};
     if (current_group.size() == 1 && !purge_deleted_docs) {
       task = SegmentTask::CreateCreateVectorIndexTask(CreateVectorIndexTask{
           current_group[0], "", nullptr, concurrency,
           version_manager_->fts_retirement(),
           custom_fts || version_manager_->uses_commit_record()});
+      skip_task = current_group[0]->all_vector_index_ready();
     } else {
       task = SegmentTask::CreateCompactTask(CompactTask{
           path_, schema, current_group, allocate_segment_id_for_tmp_segment(),
           purge_deleted_docs ? filter : nullptr, !options_.enable_mmap_,
           concurrency});
     }
-    tasks.push_back(task);
+    if (!skip_task) {
+      tasks.push_back(task);
+    }
   }
 
   if (schema->has_fts_field()) {
@@ -2964,7 +2968,10 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
   }
 
   auto segments = get_all_segments_unsafe();
-  if (!query.target_.get_fts_clause()) {
+  const bool need_fts_write_lock =
+      query.target_.get_fts_clause() && writing_segment_ &&
+      writing_segment_->doc_count() > 0 && writing_segment_->has_writing_fts();
+  if (!need_fts_write_lock) {
     write_lock.unlock();
   }
   // FTS expressions still require validation when the collection is empty.
@@ -3059,9 +3066,12 @@ Result<std::vector<DocPtrList>> CollectionImpl::collect_subquery_results(
   }
 
   auto segments = get_all_segments_unsafe();
-  if (std::none_of(
-          query.queries.begin(), query.queries.end(),
-          [](const auto &sub) { return sub.target_.get_fts_clause(); })) {
+  const bool need_fts_write_lock =
+      writing_segment_ && writing_segment_->doc_count() > 0 &&
+      writing_segment_->has_writing_fts() &&
+      std::any_of(query.queries.begin(), query.queries.end(),
+                  [](const auto &sub) { return sub.target_.get_fts_clause(); });
+  if (!need_fts_write_lock) {
     write_lock.unlock();
   }
 

@@ -1243,6 +1243,8 @@ Result<FtsPostingBound> FtsPostingCursor::bound(uint32_t target, float boost) {
     }
   } else if (term.posting_tag == format::PostingTag::kInline) {
     result.last_doc = term.inline_doc;
+  } else if (term.posting_tag == format::PostingTag::kVarint && started_) {
+    result.last_doc = skip_.last_doc;
   }
   if (ordinal < block_count_ && target <= result.last_doc &&
       !owner_->usable_bounds(boost)) {

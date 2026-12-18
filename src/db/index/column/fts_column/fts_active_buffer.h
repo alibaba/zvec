@@ -63,6 +63,8 @@ class FtsActiveBuffer : public std::enable_shared_from_this<FtsActiveBuffer> {
       FtsWritingSchema::Ptr schema, size_t active_bytes, size_t prepare_bytes,
       const std::shared_ptr<FtsWriteBudget> &budget,
       const std::shared_ptr<FtsReadBudget> &read_budget);
+  Result<std::unique_ptr<PreparedFtsDocument>> reserve_spill_prepare(
+      size_t reservation_bytes);
   bool discard(PreparedFtsDocument &document) noexcept;
   struct Impl;
   explicit FtsActiveBuffer(std::unique_ptr<Impl> impl);

@@ -466,5 +466,27 @@ TEST(FtsRecoveryCleanupTest, MetadataPinsSurviveCommitUntilVersionReleased) {
   FileHelper::RemoveDirectory(root);
 }
 
+TEST(FtsRecoveryCleanupTest, ReclaimsOrphanPendingDeleteSnapshot) {
+  const std::string root = "fts_del_pending_cleanup.fixture";
+  FileHelper::RemoveDirectory(root);
+  ASSERT_TRUE(FileHelper::CreateDirectory(root));
+  Version initial;
+  initial.set_schema(CollectionSchema{"del_pending"});
+  auto manager = VersionManager::Create(root, initial);
+  ASSERT_TRUE(manager.has_value());
+  ASSERT_TRUE((*manager)->flush().ok());
+  ASSERT_TRUE((*manager)->commit(initial).ok());
+  const std::string orphan = root + "/del.1.pending";
+  {
+    ailego::File file;
+    ASSERT_TRUE(file.create(orphan, 0));
+  }
+  auto recovered = VersionManager::Recovery(root);
+  ASSERT_TRUE(recovered.has_value());
+  ASSERT_TRUE((*recovered)->reclaim_unreferenced_files().ok());
+  EXPECT_FALSE(std::filesystem::exists(orphan));
+  FileHelper::RemoveDirectory(root);
+}
+
 }  // namespace
 }  // namespace zvec

@@ -107,8 +107,7 @@ void avx2_prefix_sum_128(const uint32_t *deltas, uint32_t min_doc_id,
   // Process 8 elements per iteration (16 groups of 8 = 128 elements).
   // Within each 256-bit register we compute a prefix-sum, then propagate
   // the carry (last element) to the next group.
-  __m256i carry = _mm256_set1_epi32(static_cast<int>(min_doc_id) -
-                                    static_cast<int>(deltas[0]));
+  __m256i carry = _mm256_set1_epi32(static_cast<int>(min_doc_id - deltas[0]));
 
   for (uint32_t g = 0; g < 16; ++g) {
     __m256i v =
@@ -187,7 +186,7 @@ size_t avx2_find_first_ge(const uint32_t *arr, uint32_t size, uint32_t target,
 
 void avx2_prefix_sum_gap1_128(const uint32_t *gaps, uint32_t first,
                               uint32_t *out) {
-  __m256i carry = _mm256_set1_epi32(static_cast<int>(first));
+  __m256i carry = _mm256_set1_epi32(static_cast<int>(first - gaps[0]));
   const __m256i ones = _mm256_set1_epi32(1);
   const __m256i first_ones = _mm256_set_epi32(1, 1, 1, 1, 1, 1, 1, 0);
   const __m256i all_sevens = _mm256_set1_epi32(7);
@@ -308,35 +307,47 @@ float avx2_bm25_score_batch(float weight, const uint32_t *tfs,
 #else  // !defined(__AVX2__) && !(defined(_MSC_VER) && (defined(_M_X64) ||
        // defined(_M_IX86)))
 
-// Stub implementations when AVX2 is not available at compile time.
-// The runtime dispatch layer (bitpacked_simd_dispatch.cc) will never call
-// these on non-AVX2 machines, but the linker still needs the symbols.
+#include "bitpacked_simd_scalar.h"
 
+// Delegate to scalar when AVX2 is not enabled for this translation unit.
 namespace zvec::fts::simd {
 
-void avx2_max_128(const uint32_t *, const uint32_t *, const uint32_t *, size_t,
-                  uint32_t, uint32_t &max_delta, uint32_t &max_tf,
-                  uint32_t &max_dl) {
-  max_delta = 0;
-  max_tf = 0;
-  max_dl = 0;
+void avx2_max_128(const uint32_t *deltas, const uint32_t *tfs,
+                  const uint32_t *doc_lens, size_t start, uint32_t count,
+                  uint32_t &max_delta, uint32_t &max_tf, uint32_t &max_dl) {
+  scalar_max_128(deltas, tfs, doc_lens, start, count, max_delta, max_tf,
+                 max_dl);
 }
 
-void avx2_pack_uint32_128(const uint32_t *, uint8_t, uint8_t *) {}
-
-void avx2_unpack_uint32_128(const uint8_t *, uint8_t, uint32_t *) {}
-
-void avx2_prefix_sum_128(const uint32_t *, uint32_t, uint32_t, uint32_t *) {}
-
-void avx2_prefix_sum_gap1_128(const uint32_t *, uint32_t, uint32_t *) {}
-
-size_t avx2_find_first_ge(const uint32_t *, uint32_t size, uint32_t, size_t) {
-  return size;
+void avx2_pack_uint32_128(const uint32_t *in, uint8_t bitwidth, uint8_t *out) {
+  scalar_pack_uint32_128(in, bitwidth, out);
 }
 
-float avx2_bm25_score_batch(float, const uint32_t *, const uint32_t *, size_t,
-                            float, float, float, float *) {
-  return 0.0f;
+void avx2_unpack_uint32_128(const uint8_t *in, uint8_t bitwidth,
+                            uint32_t *out) {
+  scalar_unpack_uint32_128(in, bitwidth, out);
+}
+
+void avx2_prefix_sum_128(const uint32_t *deltas, uint32_t min_doc_id,
+                         uint32_t count, uint32_t *out) {
+  scalar_prefix_sum_128(deltas, min_doc_id, count, out);
+}
+
+void avx2_prefix_sum_gap1_128(const uint32_t *gaps, uint32_t first,
+                              uint32_t *out) {
+  scalar_prefix_sum_gap1_128(gaps, first, out);
+}
+
+size_t avx2_find_first_ge(const uint32_t *arr, uint32_t size, uint32_t target,
+                          size_t start) {
+  return scalar_find_first_ge(arr, size, target, start);
+}
+
+float avx2_bm25_score_batch(float weight, const uint32_t *tfs,
+                            const uint32_t *dls, size_t count, float k1,
+                            float b, float avg_dl, float *scores) {
+  return scalar_bm25_score_batch(weight, tfs, dls, count, k1, b, avg_dl,
+                                 scores);
 }
 
 }  // namespace zvec::fts::simd

@@ -28,7 +28,9 @@ Result<PublishedFtsContainer> PublishFtsContainer(
       return tl::make_unexpected(status);
     }
   }
-  // Close the writer before renaming or opening the published name on Windows.
+  // Keep the write handle open so DurableFile::PublishNew syncs and closes the
+  // original descriptor before renaming or opening the published name.
+  ailego::File writer_file;
   {
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     if (!dumper || dumper->create(pending) != 0) {
@@ -36,7 +38,7 @@ Result<PublishedFtsContainer> PublishFtsContainer(
           Status{StatusCode::UNAVAILABLE, "Cannot create FTS candidate"});
     }
     auto writer =
-        FtsContainerWriter::Create(std::move(dumper), 4096, *workspace);
+        FtsContainerWriter::Create(std::move(dumper), 4096, *workspace, true);
     if (!writer) {
       return tl::make_unexpected(writer.error());
     }
@@ -44,8 +46,16 @@ Result<PublishedFtsContainer> PublishFtsContainer(
     if (!status.ok()) {
       return tl::make_unexpected(status);
     }
+    if (!(*writer)->finished()) {
+      return tl::make_unexpected(
+          Status::FailedPrecondition("FTS container encoder did not finish"));
+    }
+    writer_file = (*writer)->take_file();
   }
-  auto published = DurableFile::PublishNew(pending, path, hook);
+  auto published =
+      writer_file.is_valid()
+          ? DurableFile::PublishNew(std::move(writer_file), pending, path, hook)
+          : DurableFile::PublishNew(pending, path, hook);
   if (!published.renamed) {
     return tl::make_unexpected(published.status);
   }

@@ -180,6 +180,9 @@ FtsWritingIndex::~FtsWritingIndex() {
       job->wait();
     }
   }
+  if (retirement_) {
+    retirement_->retry();
+  }
 }
 
 uint32_t FtsWritingIndex::rows() const {
@@ -258,9 +261,9 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsWritingIndex::prepare(
     status = publish_merge();
     CHECK_RETURN_STATUS_EXPECTED(status);
   }
-  // The empty row pins an exclusive Prepare lease through run encoding.
+  // Pin an exclusive Prepare lease without allocating an active arena.
   // Account for the spill in that lease instead of trying to reserve twice.
-  auto reservation = active_->prepare(Fields(fields_.size()), spill_bytes);
+  auto reservation = active_->reserve_spill_prepare(spill_bytes);
   if (!reservation) {
     return reservation;
   }
@@ -294,6 +297,7 @@ void FtsWritingIndex::apply(PreparedFtsDocument &doc) {
     if (active_->discard(doc)) {
       io_stats_.flush_output_bytes += doc.spilled_run_->descriptor().file_size;
       io_stats_.flush_spools.add(doc.spilled_run_->spool_stats());
+      std::unique_lock lock(roots_mtx_);
       runs_.push_back(std::move(doc.spilled_run_));
       ++active_begin_;
     }

@@ -59,6 +59,11 @@ class DurableFile {
   static Outcome PublishNew(const std::string &prepared,
                             const std::string &destination,
                             const Hook &hook = {});
+  // Publish an already-open writer produced in private staging, syncing and
+  // closing the original file descriptor before renaming.
+  static Outcome PublishNew(ailego::File writer, const std::string &prepared,
+                            const std::string &destination,
+                            const Hook &hook = {});
   static Status SyncPath(const std::string &path);
 
   // Sync the directory entry before a manifest can reference the file.

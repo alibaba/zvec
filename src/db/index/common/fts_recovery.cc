@@ -53,7 +53,12 @@ bool OwnedRootFile(std::string_view name) {
     StripSuffix(&name, ".pending");
     return Number(name, UINT32_MAX);
   }
-  return name.substr(0, 4) == "del." && Number(name.substr(4), UINT32_MAX);
+  if (name.substr(0, 4) == "del.") {
+    name.remove_prefix(4);
+    StripSuffix(&name, ".pending");
+    return Number(name, UINT32_MAX);
+  }
+  return false;
 }
 
 bool OwnedFtsEntry(std::string_view name, bool directory, bool epoch_wal,

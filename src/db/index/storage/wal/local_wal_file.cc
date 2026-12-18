@@ -189,7 +189,8 @@ int LocalWalFile::open(const WalOptions &options) {
   stopping_ = false;
   removed_ = false;
   sync_failed_ = false;
-  deadline_ = !read_only_ && interval_.count() && appended_
+  deadline_ = !read_only_ && interval_.count() && appended_ &&
+                      state_ == State::APPENDING
                   ? Clock::now() + interval_
                   : Clock::time_point::max();
   if (!read_only_ && interval_.count()) {
@@ -351,7 +352,19 @@ int LocalWalFile::append(std::string_view data) {
   if (!file_.is_valid() || read_only_ || stopping_ || state_ == State::FAILED) {
     return -1;
   }
-  if (state_ != State::APPENDING && start_append() != 0) return -1;
+  if (state_ != State::APPENDING) {
+    wakeup_.wait(lock, [&] { return !syncing_; });
+    if (sync_failed_) {
+      return kRejectedAfterSyncFailure;
+    }
+    if (!file_.is_valid() || read_only_ || stopping_ ||
+        state_ == State::FAILED) {
+      return -1;
+    }
+    if (state_ != State::APPENDING && start_append() != 0) {
+      return -1;
+    }
+  }
 
   std::string_view frame(reinterpret_cast<const char *>(&header),
                          sizeof(header));
@@ -425,7 +438,8 @@ int LocalWalFile::start_append() {
 }
 
 Status LocalWalFile::finish_replay() {
-  std::lock_guard lock(file_mutex_);
+  std::unique_lock lock(file_mutex_);
+  wakeup_.wait(lock, [&] { return !syncing_; });
   if (read_only_ || stopping_ || state_ != State::READING ||
       (!truncated_tail_ && read_offset_ != file_size_)) {
     return Status::FailedPrecondition("Incomplete WAL replay");
@@ -434,6 +448,11 @@ Status LocalWalFile::finish_replay() {
   if (start_append() != 0 || (repair && !sync_file(file_))) {
     state_ = State::FAILED;
     return Status::InternalError("Cannot repair truncated WAL tail");
+  }
+  if (interval_.count() && appended_ > synced_ &&
+      deadline_ == Clock::time_point::max()) {
+    deadline_ = Clock::now() + interval_;
+    wakeup_.notify_all();
   }
   return Status::OK();
 }

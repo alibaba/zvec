@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -187,93 +188,98 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
     const FtsWritingSchema &schema,
     const std::vector<std::optional<std::string_view>> &text,
     size_t budget_bytes) {
-  const auto &fields = schema.fields();
-  if (fields.size() != text.size() || fields.empty() ||
-      fields.size() > format::kMaxFields) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("Invalid FTS document spill configuration"));
-  }
-  uint64_t used_bytes = 0;
-  auto charge = [&](uint64_t bytes) -> Status {
-    if (bytes > budget_bytes || used_bytes > budget_bytes - bytes) {
-      return {StatusCode::RESOURCE_EXHAUSTED,
-              "FTS spilled document budget exceeded"};
+  try {
+    const auto &fields = schema.fields();
+    if (fields.size() != text.size() || fields.empty() ||
+        fields.size() > format::kMaxFields) {
+      return tl::make_unexpected(
+          Status::InvalidArgument("Invalid FTS document spill configuration"));
     }
-    used_bytes += bytes;
-    return Status::OK();
-  };
-  auto status =
-      charge(schema.identity_bytes() +
-             fields.size() * (sizeof(FieldSource) + sizeof(FieldData) + 128));
-  CHECK_RETURN_STATUS_EXPECTED(status);
-  std::vector<std::vector<FtsFieldSource::Ptr>> sources(fields.size());
-  for (size_t i = 0; i < fields.size(); ++i) {
-    auto data = std::make_shared<FieldData>();
-    if (text[i]) {
-      auto tokens =
-          fields[i].analyzer->analyze(*text[i], budget_bytes - used_bytes);
-      if (!tokens) {
-        return tl::make_unexpected(tokens.error());
+    uint64_t used_bytes = 0;
+    auto charge = [&](uint64_t bytes) -> Status {
+      if (bytes > budget_bytes || used_bytes > budget_bytes - bytes) {
+        return {StatusCode::RESOURCE_EXHAUSTED,
+                "FTS spilled document budget exceeded"};
       }
-      if (tokens->size() > UINT32_MAX) {
-        return tl::make_unexpected(
-            Status{StatusCode::RESOURCE_EXHAUSTED,
-                   "FTS document token count exceeds uint32"});
-      }
-      // The token vector stays alive until this field is complete. Borrow
-      // its keys for the lookup table and copy only distinct keys into data.
-      std::unordered_map<std::string_view, size_t> index;
-      uint64_t scratch = tokens->capacity() * sizeof(Token);
-      status = charge(scratch);
-      CHECK_RETURN_STATUS_EXPECTED(status);
-      for (const auto &token : *tokens) {
-        if (token.text.size() > kMaxTokenBytes) {
-          return tl::make_unexpected(Status::InvalidArgument(
-              "FTS token exceeds maximum supported length"));
+      used_bytes += bytes;
+      return Status::OK();
+    };
+    auto status =
+        charge(schema.identity_bytes() +
+               fields.size() * (sizeof(FieldSource) + sizeof(FieldData) + 128));
+    CHECK_RETURN_STATUS_EXPECTED(status);
+    std::vector<std::vector<FtsFieldSource::Ptr>> sources(fields.size());
+    for (size_t i = 0; i < fields.size(); ++i) {
+      auto data = std::make_shared<FieldData>();
+      if (text[i]) {
+        auto tokens =
+            fields[i].analyzer->analyze(*text[i], budget_bytes - used_bytes);
+        if (!tokens) {
+          return tl::make_unexpected(tokens.error());
         }
-        status = charge(token.text.size() + 3 * sizeof(uint32_t));
+        if (tokens->size() > UINT32_MAX) {
+          return tl::make_unexpected(
+              Status{StatusCode::RESOURCE_EXHAUSTED,
+                     "FTS document token count exceeds uint32"});
+        }
+        // The token vector stays alive until this field is complete. Borrow
+        // its keys for the lookup table and copy only distinct keys into data.
+        std::unordered_map<std::string_view, size_t> index;
+        uint64_t scratch = tokens->capacity() * sizeof(Token);
+        status = charge(scratch);
         CHECK_RETURN_STATUS_EXPECTED(status);
-        scratch += token.text.size();
-        auto it = index.find(token.text);
-        if (it == index.end()) {
-          // Include hash node links and buckets, and overlapping old/new
-          // vector allocations during geometric growth.
-          constexpr size_t node = sizeof(decltype(index)::value_type) + 48;
-          status = charge(node + token.text.size() + 3 * sizeof(TermEntry));
-          CHECK_RETURN_STATUS_EXPECTED(status);
-          scratch += node;
-          it = index.emplace(token.text, data->terms.size()).first;
-          data->terms.push_back({token.text, {}});
-        }
-        auto &entry = data->terms[it->second];
-        // Match AppendPosition: preserve primary order and emit auxiliary
-        // occurrences after all primary positions for the same term.
-        if (token.position == UINT32_MAX) {
-          ++entry.auxiliary;
-        } else {
-          if (!entry.positions.empty() &&
-              token.position < entry.positions.back()) {
+        for (const auto &token : *tokens) {
+          if (token.text.size() > kMaxTokenBytes) {
             return tl::make_unexpected(Status::InvalidArgument(
-                "FTS term positions must be nondecreasing"));
+                "FTS token exceeds maximum supported length"));
           }
-          entry.positions.push_back(token.position);
+          status = charge(token.text.size() + 3 * sizeof(uint32_t));
+          CHECK_RETURN_STATUS_EXPECTED(status);
+          scratch += token.text.size();
+          auto it = index.find(token.text);
+          if (it == index.end()) {
+            // Include hash node links and buckets, and overlapping old/new
+            // vector allocations during geometric growth.
+            constexpr size_t node = sizeof(decltype(index)::value_type) + 48;
+            status = charge(node + token.text.size() + 3 * sizeof(TermEntry));
+            CHECK_RETURN_STATUS_EXPECTED(status);
+            scratch += node;
+            it = index.emplace(token.text, data->terms.size()).first;
+            data->terms.push_back({token.text, {}});
+          }
+          auto &entry = data->terms[it->second];
+          // Match AppendPosition: preserve primary order and emit auxiliary
+          // occurrences after all primary positions for the same term.
+          if (token.position == UINT32_MAX) {
+            ++entry.auxiliary;
+          } else {
+            if (!entry.positions.empty() &&
+                token.position < entry.positions.back()) {
+              return tl::make_unexpected(Status::InvalidArgument(
+                  "FTS term positions must be nondecreasing"));
+            }
+            entry.positions.push_back(token.position);
+          }
+        }
+        used_bytes -= scratch;
+        data->length = static_cast<uint32_t>(tokens->size());
+        std::sort(data->terms.begin(), data->terms.end(),
+                  [](const TermEntry &a, const TermEntry &b) {
+                    return format::CompareTerms(a.key, b.key) < 0;
+                  });
+        for (auto &entry : data->terms) {
+          entry.positions.insert(entry.positions.end(), entry.auxiliary,
+                                 UINT32_MAX);
         }
       }
-      used_bytes -= scratch;
-      data->length = static_cast<uint32_t>(tokens->size());
-      std::sort(data->terms.begin(), data->terms.end(),
-                [](const TermEntry &a, const TermEntry &b) {
-                  return format::CompareTerms(a.key, b.key) < 0;
-                });
-      for (auto &entry : data->terms) {
-        entry.positions.insert(entry.positions.end(), entry.auxiliary,
-                               UINT32_MAX);
-      }
+      sources[i].push_back(std::make_shared<FieldSource>(
+          std::move(data), text[i].has_value(), fields[i]));
     }
-    sources[i].push_back(std::make_shared<FieldSource>(
-        std::move(data), text[i].has_value(), fields[i]));
+    return sources;
+  } catch (const std::bad_alloc &) {
+    return tl::make_unexpected(
+        Status{StatusCode::RESOURCE_EXHAUSTED, "FTS spilled document OOM"});
   }
-  return sources;
 }
 
 }  // namespace zvec::fts

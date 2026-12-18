@@ -155,22 +155,23 @@ void FtsFileOwner::retire_from_disk() {
     if (entry.directory) {
       // A pinned or pending child may already be charged independently.
       // Leave its charge in place until that child's own unlink succeeds.
-      auto exclude = [&](const Entry &child) {
-        if (child.bytes && ContainsPath(entry.path, child.path)) {
+      auto exclude = [&](const Entry &child, uint64_t file_bytes) {
+        if ((child.bytes || file_bytes) &&
+            ContainsPath(entry.path, child.path)) {
           excluded.insert(child.path);
         }
       };
       for (const auto &item : queue_->owners_) {
         const auto *owner = item.second.identity;
         if (owner->remove_.load()) {
-          exclude(owner->entry_.front());
+          exclude(owner->entry_.front(), owner->file_bytes_);
         }
       }
       for (const auto &child : queue_->pending_) {
-        exclude(child);
+        exclude(child, 0);
       }
       for (const auto &child : queue_->removing_) {
-        exclude(child);
+        exclude(child, 0);
       }
     }
   }

@@ -20,6 +20,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_dumper.h>
 #include <zvec/core/framework/index_storage.h>
 #include "fts_format.h"
@@ -36,7 +37,7 @@ class FtsContainerWriter {
  public:
   static Result<std::unique_ptr<FtsContainerWriter>> Create(
       core::IndexDumper::Pointer dumper, uint32_t layout_granule,
-      std::shared_ptr<FtsSpoolWorkspace> workspace);
+      std::shared_ptr<FtsSpoolWorkspace> workspace, bool defer_close = false);
   ~FtsContainerWriter();
   FtsContainerWriter(const FtsContainerWriter &) = delete;
   FtsContainerWriter &operator=(const FtsContainerWriter &) = delete;
@@ -46,6 +47,12 @@ class FtsContainerWriter {
   Status end_section();
   // sections must be empty; the writer supplies lengths/checksum references.
   Status finish(const format::Metadata &metadata);
+  bool finished() const {
+    return finished_;
+  }
+  ailego::File take_file() {
+    return std::move(released_file_);
+  }
   const std::shared_ptr<FtsSpoolWorkspace> &workspace() const {
     return workspace_;
   }
@@ -53,7 +60,8 @@ class FtsContainerWriter {
  private:
   FtsContainerWriter(core::IndexDumper::Pointer dumper, uint32_t granule,
                      std::unique_ptr<FtsSpool> spool,
-                     std::shared_ptr<FtsSpoolWorkspace> workspace);
+                     std::shared_ptr<FtsSpoolWorkspace> workspace,
+                     bool defer_close);
   Status checksum_chunk();
   Status checksum_page();
   Status write_bytes(std::string_view bytes);
@@ -75,6 +83,8 @@ class FtsContainerWriter {
   uint32_t directory_crc_{0};
   std::array<uint8_t, 4096> checksum_page_{};
   size_t page_entries_{0};
+  bool defer_close_{false};
+  ailego::File released_file_;
   bool finished_{false};
   Status status_;
 };

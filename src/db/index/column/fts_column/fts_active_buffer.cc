@@ -886,6 +886,31 @@ bool FtsActiveBuffer::discard(PreparedFtsDocument &document) noexcept {
   return true;
 }
 
+Result<std::unique_ptr<PreparedFtsDocument>>
+FtsActiveBuffer::reserve_spill_prepare(size_t reservation_bytes) {
+  auto &data = *impl_->data;
+  if (data.preparing || data.frozen || data.rows == UINT32_MAX) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("Invalid FTS prepare state"));
+  }
+  const size_t limit = std::max(data.prepare_limit, reservation_bytes);
+  auto admission = data.budget->reserve(FtsWriteBudget::Part::Prepare, limit);
+  if (!admission) {
+    return tl::make_unexpected(admission.error());
+  }
+  try {
+    auto doc = std::make_unique<PreparedFtsDocument::Impl>(
+        std::shared_ptr<Data>(shared_from_this(), impl_->data.get()),
+        std::move(*admission));
+    data.preparing = true;
+    return std::unique_ptr<PreparedFtsDocument>(
+        new PreparedFtsDocument(std::move(doc)));
+  } catch (const std::bad_alloc &) {
+    return tl::make_unexpected(
+        Status{StatusCode::RESOURCE_EXHAUSTED, "FTS spill prepare OOM"});
+  }
+}
+
 Result<std::unique_ptr<PreparedFtsDocument>> FtsActiveBuffer::prepare(
     const std::vector<std::optional<std::string_view>> &fields,
     size_t reservation_bytes, Retry *retry) {
@@ -903,58 +928,66 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsActiveBuffer::prepare(
   if (!admission) {
     return tl::make_unexpected(admission.error());
   }
-  auto status = data.start_arena();
-  CHECK_RETURN_STATUS_EXPECTED(status);
-  auto doc = std::make_unique<PreparedFtsDocument::Impl>(
-      std::shared_ptr<Data>(shared_from_this(), impl_->data.get()),
-      std::move(*admission));
-  data.preparing = true;
-  doc->fields.resize(fields.size());
-  const RowLocation loc(data.rows);
-  for (uint32_t i = 0; i < fields.size(); ++i) {
-    auto &pending = doc->fields[i];
-    const auto rows_in_block = uint32_t{1} << loc.block;
-    if (loc.within == 0) {
-      const auto pages = std::max(1u, rows_in_block / RowLocation::kPageRows);
-      pending.new_directory = data.arena.array<FtsDocumentLength *>(pages);
-      if (!pending.new_directory) {
-        if (retry) {
-          *retry = Retry::kRotate;
-        }
-        return tl::make_unexpected(Full());
-      }
-    }
-    if (loc.offset() == 0) {
-      pending.new_page = data.arena.array<FtsDocumentLength>(
-          std::min(rows_in_block, RowLocation::kPageRows));
-      if (!pending.new_page) {
-        if (retry) {
-          *retry = Retry::kRotate;
-        }
-        return tl::make_unexpected(Full());
-      }
-    }
-    if (fields[i]) {
-      pending.document.present = true;
-      auto tokens =
-          data.schema->fields()[i].analyzer->analyze(*fields[i], limit);
-      if (!tokens) {
-        return tl::make_unexpected(tokens.error());
-      }
-      for (const auto &token : *tokens) {
-        status = doc->add(i, token.text, token.position);
-        if (!status.ok()) {
-          if (retry && status.code() == StatusCode::RESOURCE_EXHAUSTED) {
-            *retry =
-                doc->exceeds_prepare_limit ? Retry::kDirect : Retry::kRotate;
+  try {
+    auto status = data.start_arena();
+    CHECK_RETURN_STATUS_EXPECTED(status);
+    auto doc = std::make_unique<PreparedFtsDocument::Impl>(
+        std::shared_ptr<Data>(shared_from_this(), impl_->data.get()),
+        std::move(*admission));
+    data.preparing = true;
+    doc->fields.resize(fields.size());
+    const RowLocation loc(data.rows);
+    for (uint32_t i = 0; i < fields.size(); ++i) {
+      auto &pending = doc->fields[i];
+      const auto rows_in_block = uint32_t{1} << loc.block;
+      if (loc.within == 0) {
+        const auto pages = std::max(1u, rows_in_block / RowLocation::kPageRows);
+        pending.new_directory = data.arena.array<FtsDocumentLength *>(pages);
+        if (!pending.new_directory) {
+          if (retry) {
+            *retry = Retry::kRotate;
           }
-          return tl::make_unexpected(status);
+          return tl::make_unexpected(Full());
+        }
+      }
+      if (loc.offset() == 0) {
+        pending.new_page = data.arena.array<FtsDocumentLength>(
+            std::min(rows_in_block, RowLocation::kPageRows));
+        if (!pending.new_page) {
+          if (retry) {
+            *retry = Retry::kRotate;
+          }
+          return tl::make_unexpected(Full());
+        }
+      }
+      if (fields[i]) {
+        pending.document.present = true;
+        auto tokens =
+            data.schema->fields()[i].analyzer->analyze(*fields[i], limit);
+        if (!tokens) {
+          return tl::make_unexpected(tokens.error());
+        }
+        for (const auto &token : *tokens) {
+          status = doc->add(i, token.text, token.position);
+          if (!status.ok()) {
+            if (retry && status.code() == StatusCode::RESOURCE_EXHAUSTED) {
+              *retry =
+                  doc->exceeds_prepare_limit ? Retry::kDirect : Retry::kRotate;
+            }
+            return tl::make_unexpected(status);
+          }
         }
       }
     }
+    return std::unique_ptr<PreparedFtsDocument>(
+        new PreparedFtsDocument(std::move(doc)));
+  } catch (const std::bad_alloc &) {
+    if (!data.rows && !data.preparing) {
+      data.release_empty_arena();
+    }
+    return tl::make_unexpected(
+        Status{StatusCode::RESOURCE_EXHAUSTED, "FTS active prepare OOM"});
   }
-  return std::unique_ptr<PreparedFtsDocument>(
-      new PreparedFtsDocument(std::move(doc)));
 }
 
 void FtsActiveBuffer::apply(PreparedFtsDocument &document) noexcept {

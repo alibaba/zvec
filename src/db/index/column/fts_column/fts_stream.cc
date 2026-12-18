@@ -18,6 +18,10 @@
 #include <filesystem>
 #include <limits>
 #include <new>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include "fts_temp_directory.h"
@@ -100,9 +104,21 @@ Status FtsSpool::open_backing(bool create) {
                      : path_;
   const auto native = ailego::FileHelper::PathFromUtf8(path);
 #ifdef _WIN32
-  file_ = _wfopen(native.c_str(), create ? L"w+bx" : L"r+b");
+  file_ = _wfopen(native.c_str(), create ? L"w+bxN" : L"r+bN");
 #else
-  file_ = std::fopen(native.c_str(), create ? "w+bx" : "r+b");
+  int flags = O_RDWR | O_CLOEXEC;
+  if (create) {
+    flags |= O_CREAT | O_EXCL;
+  }
+  const int fd = ::open(native.c_str(), flags, 0600);
+  if (fd >= 0) {
+    file_ = ::fdopen(fd, create ? "w+b" : "r+b");
+    if (!file_) {
+      ::close(fd);
+    }
+  } else {
+    file_ = nullptr;
+  }
 #endif
   if (!file_) {
     return IoError();
