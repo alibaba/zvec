@@ -14,12 +14,11 @@
 
 #pragma once
 
-#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include "fts_container.h"
+#include "fts_stream.h"
 
 namespace zvec::fts {
 
@@ -79,17 +78,22 @@ class FtsDictionaryEntry {
 };
 
 // Immutable paged dictionary backed by a flat array of 32-byte block records.
-// Query readers cache sampled 8-byte fence prefixes to minimize block reads.
+// Each record persists the 8-byte big-endian fence prefix of its first term so
+// binary search resolves most steps without reading leaf term blocks.
 class FtsDictionaryReader
     : public std::enable_shared_from_this<FtsDictionaryReader> {
   struct IndexPage {
-    uint64_t first{UINT64_MAX};
-    FtsReadRange bytes;
+    std::optional<FtsSectionWindow> window;
+    void release() {
+      if (window) {
+        window->release_window();
+      }
+    }
   };
 
  public:
   using Pointer = std::shared_ptr<FtsDictionaryReader>;
-  ~FtsDictionaryReader();
+  ~FtsDictionaryReader() = default;
   static Result<Pointer> Open(FtsContainerReader::Pointer container,
                               uint32_t field_ordinal);
   Result<FtsDictionaryEntry> at(uint64_t ordinal);
@@ -127,13 +131,11 @@ class FtsDictionaryReader
 
   FtsContainerReader::Pointer container_;
   const format::SectionMetadata *terms_{nullptr}, *index_{nullptr};
+  FtsSectionWindow::Layout index_layout_;
   std::array<uint64_t, 4> posting_section_lengths_{};
   uint32_t field_{0};
   uint64_t blocks_{0};
   uint64_t count_{0};
-  std::unique_ptr<std::atomic<uint64_t>[]> fence_prefixes_;
-  size_t fence_bytes_{0};
-  uint64_t fence_stride_{1};
 };
 
 }  // namespace zvec::fts

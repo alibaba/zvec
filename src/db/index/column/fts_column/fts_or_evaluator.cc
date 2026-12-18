@@ -146,20 +146,19 @@ inline bool DecodeSkipInline(std::string_view bytes,
   }
 #if defined(_WIN32) || \
     (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-  uint32_t post_end = 0, pos_end = 0;
+  uint32_t post_end = 0;
   std::memcpy(&out->last_doc, bytes.data(), 4);
   std::memcpy(&out->max_score, bytes.data() + 4, 4);
   std::memcpy(&post_end, bytes.data() + 8, 4);
-  std::memcpy(&pos_end, bytes.data() + 12, 4);
+  std::memcpy(&out->positions_end, bytes.data() + 12, 8);
   out->postings_end = post_end;
-  out->positions_end = pos_end;
 #else
   format::Decoder d(bytes);
   out->last_doc = d.u32();
   const uint32_t score_bits = d.u32();
   std::memcpy(&out->max_score, &score_bits, 4);
   out->postings_end = d.u32();
-  out->positions_end = d.u32();
+  out->positions_end = d.u64();
 #endif
   return format::ValidPostingSkip(*out);
 }

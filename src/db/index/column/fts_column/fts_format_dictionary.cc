@@ -71,8 +71,7 @@ Status ValidateTerm(const TermMetadata &term) {
           !EmptyReference(term.skips))) ||
         (term.posting_tag == PostingTag::kPacked &&
          (term.document_frequency < 128 || term.skips.length == 0 ||
-          term.postings.length > UINT32_MAX ||
-          term.positions.length > UINT32_MAX))) {
+          term.postings.length > UINT32_MAX))) {
       return Status::InvalidArgument("Invalid FTS external posting");
     }
   }
@@ -347,22 +346,23 @@ Result<TermMetadata> DecodeTermMetadata(std::string_view bytes) {
 }
 
 Result<std::string> EncodePostingSkip(const PostingSkipEnd &skip) {
-  if (skip.postings_end > UINT32_MAX || skip.positions_end > UINT32_MAX) {
-    return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
-                                      "FTS posting or position stream exceeds "
-                                      "the 4 GiB per-term limit in one field"});
+  if (skip.postings_end > UINT32_MAX) {
+    return tl::make_unexpected(Status{
+        StatusCode::RESOURCE_EXHAUSTED,
+        "FTS posting stream exceeds the 4 GiB per-term limit in one field"});
   }
   if (!ValidPostingSkip(skip)) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS posting skip"));
   }
   std::string bytes;
+  bytes.reserve(kPostingSkipBytes);
   AppendU32(skip.last_doc, &bytes);
   uint32_t score;
   std::memcpy(&score, &skip.max_score, sizeof(score));
   AppendU32(score, &bytes);
   AppendU32(static_cast<uint32_t>(skip.postings_end), &bytes);
-  AppendU32(static_cast<uint32_t>(skip.positions_end), &bytes);
+  AppendU64(skip.positions_end, &bytes);
   return bytes;
 }
 
@@ -376,7 +376,7 @@ Result<PostingSkipEnd> DecodePostingSkip(std::string_view bytes) {
   const auto score = decoder.u32();
   std::memcpy(&skip.max_score, &score, sizeof(score));
   skip.postings_end = decoder.u32();
-  skip.positions_end = decoder.u32();
+  skip.positions_end = decoder.u64();
   if (!decoder.done() || !ValidPostingSkip(skip)) {
     return tl::make_unexpected(Corrupt());
   }

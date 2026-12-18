@@ -14,8 +14,6 @@
 
 #include "fts_dictionary.h"
 #include <algorithm>
-#include <zvec/ailego/buffer/block_eviction_queue.h>
-#include "fts_stream.h"
 #include "fts_types.h"
 
 namespace zvec::fts {
@@ -23,9 +21,8 @@ namespace {
 
 constexpr size_t kIndexHeader = 32;
 constexpr size_t kIndexRecord = 32;
-constexpr size_t kIndexPageRecords = 128;
 constexpr size_t kChunk = format::kDictionaryBlockBytes;
-constexpr std::string_view kIndexMagic = "ZVFTDI03";
+constexpr std::string_view kIndexMagic = "ZVFTDI04";
 
 // Unsigned, big-endian and zero-padded. Unequal prefixes order the full byte
 // strings. Equal prefixes (including trailing NULs) need an exact comparison.
@@ -35,7 +32,7 @@ uint64_t FencePrefix(std::string_view term) {
     value |= static_cast<uint64_t>(static_cast<uint8_t>(term[i]))
              << (56 - 8 * i);
   }
-  return std::max(value, uint64_t{1});
+  return value;
 }
 
 Status Corrupt() {
@@ -79,16 +76,26 @@ void FtsDictionaryWriter::append_metadata(std::string_view encoded) {
 }
 
 Status FtsDictionaryWriter::write_block(const format::DictionaryBlock &block) {
+  static_assert(format::kDictionaryBlockTerms <= UINT16_MAX);
+  static_assert(format::kDictionaryBlockTerms *
+                    (format::kMaxTermMetadataBytes + 2) <=
+                UINT16_MAX);
+  static_assert(format::kDictionaryBlockBytes <= UINT16_MAX);
   auto encoded = format::EncodeDictionary(block);
   if (!encoded) {
     return encoded.error();
   }
   std::string index;
+  index.reserve(kIndexRecord);
   format::AppendU64(block.first_ordinal, &index);
-  format::AppendU32(static_cast<uint32_t>(block.terms.size()), &index);
-  format::AppendU32(metadata_ends_.size() + metadata_values_.size(), &index);
   format::AppendU64(terms_->size(), &index);
-  format::AppendU64(encoded->size(), &index);
+  format::AppendU64(FencePrefix(block.terms.front()), &index);
+  format::AppendU16(static_cast<uint16_t>(block.terms.size()), &index);
+  format::AppendU16(
+      static_cast<uint16_t>(metadata_ends_.size() + metadata_values_.size()),
+      &index);
+  format::AppendU16(static_cast<uint16_t>(encoded->size()), &index);
+  format::AppendU16(0, &index);
   auto status = terms_->append(*encoded);
   if (status.ok()) {
     status = terms_->append(metadata_ends_);
@@ -195,16 +202,10 @@ Result<uint64_t> FtsDictionaryWriter::finish(FtsContainerWriter *container,
 
 struct FtsDictionaryReader::Record {
   uint64_t first{0};
+  uint64_t fence_prefix{0};
   uint32_t count{0}, metadata_bytes{0};
   format::ByteRange bytes;
 };
-
-FtsDictionaryReader::~FtsDictionaryReader() {
-  if (fence_bytes_) {
-    fence_prefixes_.reset();
-    ailego::MemoryLimitPool::get_instance().release_metadata(fence_bytes_);
-  }
-}
 
 Result<FtsDictionaryReader::Pointer> FtsDictionaryReader::Open(
     FtsContainerReader::Pointer container, uint32_t field_ordinal) {
@@ -253,30 +254,12 @@ Result<FtsDictionaryReader::Pointer> FtsDictionaryReader::Open(
       reader->index_->length != kIndexHeader + reader->blocks_ * kIndexRecord) {
     return tl::make_unexpected(Corrupt());
   }
-  if (!reader->container_->is_scan_view() && reader->blocks_ > 1) {
-    auto &pool = ailego::MemoryLimitPool::get_instance();
-    using Slot = std::atomic<uint64_t>;
-    const size_t limit = std::min<size_t>(65536, pool.capacity() / 64);
-    if (limit >= sizeof(Slot)) {
-      uint64_t slots = reader->blocks_;
-      while (slots > limit / sizeof(Slot)) {
-        slots = (slots + 1) / 2;
-        reader->fence_stride_ *= 2;
-      }
-      const size_t bytes = static_cast<size_t>(slots) * sizeof(Slot);
-      if (pool.try_charge_metadata(bytes)) {
-        reader->fence_prefixes_.reset(new (std::nothrow) Slot[slots]);
-        if (reader->fence_prefixes_) {
-          for (size_t i = 0; i < slots; ++i) {
-            std::atomic_init(&reader->fence_prefixes_[i], uint64_t{0});
-          }
-          reader->fence_bytes_ = bytes;
-        } else {
-          pool.release_metadata(bytes);
-        }
-      }
-    }
+  auto index_layout =
+      FtsSectionWindow::Resolve(reader->container_, reader->index_->name);
+  if (!index_layout) {
+    return tl::make_unexpected(index_layout.error());
   }
+  reader->index_layout_ = std::move(*index_layout);
   return reader;
 }
 
@@ -285,27 +268,24 @@ Result<FtsDictionaryReader::Record> FtsDictionaryReader::record(
   if (block >= blocks_) {
     return tl::make_unexpected(Corrupt());
   }
-  const uint64_t first = block / kIndexPageRecords * kIndexPageRecords;
-  if (page->first != first) {
-    page->bytes = {};
-    auto range = container_->read(
-        index_->name, kIndexHeader + first * kIndexRecord,
-        std::min<uint64_t>(kIndexPageRecords, blocks_ - first) * kIndexRecord);
-    if (!range) {
-      return tl::make_unexpected(range.error());
-    }
-    page->bytes = std::move(*range);
-    page->first = first;
+  if (!page->window) {
+    page->window.emplace(FtsSectionWindow(index_layout_));
   }
-  const auto offset = static_cast<size_t>(block - first) * kIndexRecord;
-  format::Decoder decoder(page->bytes.view().substr(offset, kIndexRecord));
+  auto slice =
+      page->window->read(kIndexHeader + block * kIndexRecord, kIndexRecord);
+  if (!slice) {
+    return tl::make_unexpected(slice.error());
+  }
+  format::Decoder decoder(*slice);
   Record result;
   result.first = decoder.u64();
-  result.count = decoder.u32();
-  result.metadata_bytes = decoder.u32();
   result.bytes.offset = decoder.u64();
-  result.bytes.length = decoder.u64();
-  if (!decoder.done() || result.count == 0 ||
+  result.fence_prefix = decoder.u64();
+  result.count = decoder.u16();
+  result.metadata_bytes = decoder.u16();
+  result.bytes.length = decoder.u16();
+  const uint16_t reserved = decoder.u16();
+  if (!decoder.done() || reserved != 0 || result.count == 0 ||
       result.count > format::kDictionaryBlockTerms ||
       !format::ValidRange(result.first, result.count, count_) ||
       result.bytes.length < 16 || result.bytes.length > kChunk ||
@@ -519,7 +499,7 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::at(uint64_t ordinal) {
   if (ordinal < found->first || ordinal - found->first >= found->count) {
     return tl::make_unexpected(Corrupt());
   }
-  page.bytes = {};
+  page.release();
   auto result =
       select(*found, static_cast<size_t>(ordinal - found->first), true);
   if (!result || !*result) {
@@ -531,30 +511,18 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::at(uint64_t ordinal) {
 Result<int> FtsDictionaryReader::compare_fence(uint64_t block, IndexPage *page,
                                                std::string_view term,
                                                uint64_t prefix) {
-  std::atomic<uint64_t> *slot = nullptr;
-  if (fence_prefixes_ && block % fence_stride_ == 0) {
-    slot = &fence_prefixes_[block / fence_stride_];
-    const uint64_t cached = slot->load(std::memory_order_relaxed);
-    if (cached != 0) {
-      if (cached != prefix) {
-        return cached < prefix ? -1 : 1;
-      }
-      slot = nullptr;
-    }
-  }
   auto found = record(block, page);
   if (!found) {
     return tl::make_unexpected(found.error());
+  }
+  if (found->fence_prefix != prefix) {
+    return found->fence_prefix < prefix ? -1 : 1;
   }
   auto first = select(*found, size_t{0}, false);
   if (!first || !*first) {
     return tl::make_unexpected(first ? Corrupt() : first.error());
   }
-  const auto &entry = **first;
-  if (slot) {
-    slot->store(FencePrefix(entry.term_), std::memory_order_relaxed);
-  }
-  return format::CompareTerms(entry.term_, term);
+  return format::CompareTerms((*first)->term_, term);
 }
 
 Result<FtsDictionaryEntry> FtsDictionaryReader::seek_ge(std::string_view term) {
@@ -581,7 +549,7 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::seek_ge(std::string_view term) {
   if (!found) {
     return tl::make_unexpected(found.error());
   }
-  page.bytes = {};
+  page.release();
   auto result = select(*found, term, true);
   if (!result) {
     return tl::make_unexpected(result.error());
@@ -617,7 +585,9 @@ Status FtsDictionaryReader::verify() {
     if (!decoded) {
       return decoded.error();
     }
-    if (found->first != ordinal || found->bytes.offset != end) {
+    if (found->first != ordinal || found->bytes.offset != end ||
+        decoded->terms.empty() ||
+        found->fence_prefix != FencePrefix(decoded->terms.front())) {
       return Corrupt();
     }
     end = found->bytes.offset + found->bytes.length + found->metadata_bytes;

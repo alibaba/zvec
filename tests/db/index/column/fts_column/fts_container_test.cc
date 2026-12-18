@@ -1010,9 +1010,13 @@ TEST_F(FtsContainerTest, DictionaryCachesZeroPrefixesAndComparesTiesExactly) {
     ASSERT_TRUE(reader);
     const auto before = (*file)->start_read_stats().range_reads;
     EXPECT_EQ((*reader)->seek("z").error().code(), StatusCode::NOT_FOUND);
+    const auto first_reads = (*file)->read_stats().range_reads - before;
+    // Persisted fence prefixes resolve zero-prefix fences on the first seek
+    // without reading intermediate leaf blocks.
+    EXPECT_LE(first_reads, 3u);
     const auto warm = (*file)->read_stats().range_reads;
     EXPECT_EQ((*reader)->seek("z").error().code(), StatusCode::NOT_FOUND);
-    EXPECT_LT((*file)->read_stats().range_reads - warm, warm - before);
+    EXPECT_EQ((*file)->read_stats().range_reads - warm, first_reads);
     for (size_t i : {size_t{64}, terms.size() - 1}) {
       auto match = (*reader)->seek(terms[i]);
       ASSERT_TRUE(match);
@@ -1104,8 +1108,9 @@ TEST_F(FtsContainerTest, DictionaryRejectsMalformedDataWithValidChecksums) {
   };
   const Mutation mutations[] = {
       {"term_index", 16, 2, StatusCode::INTERNAL_ERROR},
-      {"term_index", 44, 1, StatusCode::INTERNAL_ERROR},
-      {"term_index", 48, 127, StatusCode::INTERNAL_ERROR},
+      {"term_index", 40, 127, StatusCode::INTERNAL_ERROR},  // terms_offset
+      {"term_index", 58, 1, StatusCode::INTERNAL_ERROR},    // metadata_bytes
+      {"term_index", 62, 1, StatusCode::INTERNAL_ERROR},    // reserved != 0
       {"terms", 0, 1, StatusCode::INTERNAL_ERROR},
       {"terms", 12, 2, StatusCode::NOT_SUPPORTED},
       {"terms", 23, 127, StatusCode::INTERNAL_ERROR},  // invalid end offset
@@ -1442,6 +1447,64 @@ TEST_F(FtsContainerTest, LargeDictionaryBinarySearchAcrossManyPages) {
     ASSERT_TRUE(next);
     EXPECT_EQ(next->ordinal(), 128u);
   }
+}
+
+TEST_F(FtsContainerTest, PersistedFencePrefixAvoidsLeafReadsAndVerifies) {
+  std::vector<std::string> terms;
+  for (uint32_t i = 0; i < 4096; ++i) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "t%06u", i);
+    terms.emplace_back(buf);
+  }
+  write_dictionary(terms);
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap, 256 * 1024);
+    ASSERT_TRUE(file);
+    auto dictionary = FtsDictionaryReader::Open(*file, 0);
+    ASSERT_TRUE(dictionary);
+    // Cold seek over 64 blocks (~6 binary search steps) should touch only the
+    // single term_index page and the final target leaf, not intermediate
+    // leaves.
+    const auto before = (*file)->start_read_stats().range_reads;
+    auto found = (*dictionary)->seek("t002345");
+    ASSERT_TRUE(found);
+    EXPECT_EQ(2345u, found->ordinal());
+    const auto reads = (*file)->read_stats().range_reads - before;
+    // 1 term_index page + 1 target terms leaf + 1 metadata slice (or merged)
+    EXPECT_LE(reads, 4u);
+  }
+  // Corrupting a persisted fence prefix must be caught by verify().
+  format::Metadata metadata;
+  std::vector<std::pair<std::string, std::string>> sections;
+  {
+    auto source = FtsContainerReader::Open(path_, false);
+    ASSERT_TRUE(source);
+    metadata = (*source)->metadata();
+    for (const auto &section : metadata.sections) {
+      auto range = (*source)->read(section.name, 0, section.length);
+      ASSERT_TRUE(range);
+      sections.emplace_back(section.name, range->view());
+    }
+  }
+  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(path_));
+  auto writer = FtsContainerWriter::Create(dumper, 4096, workspace_);
+  ASSERT_TRUE(writer);
+  for (auto &section : sections) {
+    if (section.first == "field.0.term_index") {
+      section.second[48] ^= 0x01;  // Mutate block 0 fence_prefix.
+    }
+    ASSERT_TRUE((*writer)->begin_section(section.first).ok());
+    ASSERT_TRUE((*writer)->append(section.second).ok());
+    ASSERT_TRUE((*writer)->end_section().ok());
+  }
+  metadata.sections.clear();
+  ASSERT_TRUE((*writer)->finish(metadata).ok());
+  auto file = FtsContainerReader::Open(path_, false);
+  ASSERT_TRUE(file);
+  auto dictionary = FtsDictionaryReader::Open(*file, 0);
+  ASSERT_TRUE(dictionary);
+  EXPECT_EQ(StatusCode::INTERNAL_ERROR, (*dictionary)->verify().code());
 }
 
 TEST_F(FtsContainerTest, DirectoryRetirementDoesNotDoubleChargeRetiredOnly) {

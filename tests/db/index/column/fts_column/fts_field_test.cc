@@ -240,9 +240,13 @@ TEST_F(FtsFieldTest, DictionaryReusesFencesAndResolvesEqualPrefixes) {
     ASSERT_TRUE(field);
     auto before = (*file)->start_read_stats().range_reads;
     ASSERT_TRUE((*field)->lookup("20257"));
+    const auto first_reads = (*file)->read_stats().range_reads - before;
+    // Persisted fence prefixes resolve binary search on the very first lookup
+    // without reading intermediate leaf blocks.
+    EXPECT_LE(first_reads, 3u);
     auto first = (*file)->read_stats().range_reads;
     ASSERT_TRUE((*field)->lookup("20257"));
-    EXPECT_LT((*file)->read_stats().range_reads - first, first - before);
+    EXPECT_EQ((*file)->read_stats().range_reads - first, first_reads);
     for (size_t i = 0; i < terms.size(); ++i) {
       auto found = (*field)->lookup(terms[i].text);
       ASSERT_TRUE(found);
@@ -251,13 +255,12 @@ TEST_F(FtsFieldTest, DictionaryReusesFencesAndResolvesEqualPrefixes) {
     EXPECT_FALSE((*field)->lookup("abcdefgh10999a"));
     field->reset();
 
-    // Lookups can grow shared BufferPool metadata that outlives the field.
-    // Measure the reader's reservation on the same, already-warm container.
+    // Persisted fence prefixes need no per-field heap metadata reservation.
     const auto &pool = ailego::MemoryLimitPool::get_instance();
     const auto before_field = pool.metadata_used();
     field = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(field);
-    EXPECT_GT(pool.metadata_used(), before_field);
+    EXPECT_EQ(pool.metadata_used(), before_field);
     field->reset();
     EXPECT_EQ(pool.metadata_used(), before_field);
   }
@@ -1643,12 +1646,13 @@ TEST_F(FtsFieldTest, PackedSkipRequiresIncreasingAndCompleteTermRanges) {
       rewrite("field.0.skips", [&](std::string *bytes) {
         ASSERT_EQ(2 * format::kPostingSkipBytes, bytes->size());
         const size_t last = format::kPostingSkipBytes + offset;
+        const size_t width = offset == 12u ? 8u : 4u;
         if (incomplete_tail) {
           // A nonzero, in-range final end must still match the term extent.
-          bytes->replace(last, 4, *bytes, offset, 4);
+          bytes->replace(last, width, *bytes, offset, width);
         } else {
           // The second block cannot begin at its own end.
-          bytes->replace(offset, 4, *bytes, last, 4);
+          bytes->replace(offset, width, *bytes, last, width);
         }
       });
       for (bool mmap : {false, true}) {

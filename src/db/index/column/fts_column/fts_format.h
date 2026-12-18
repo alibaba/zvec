@@ -32,6 +32,10 @@ using Digest = std::array<uint8_t, 32>;
 
 // Wire primitives deliberately do not serialize host structs. Decode failures
 // are sticky. A caller must check done() after decoding an entire record.
+inline void AppendU16(uint16_t value, std::string *out) {
+  out->push_back(static_cast<char>(value & 0xffu));
+  out->push_back(static_cast<char>((value >> 8) & 0xffu));
+}
 void AppendU32(uint32_t value, std::string *out);
 void AppendU64(uint64_t value, std::string *out);
 void AppendVarint(uint64_t value, std::string *out);
@@ -50,6 +54,17 @@ class Decoder {
     auto result = bytes_.substr(0, static_cast<size_t>(length));
     bytes_.remove_prefix(static_cast<size_t>(length));
     return result;
+  }
+  inline uint16_t u16() {
+    if (!ok_ || bytes_.size() < 2) {
+      ok_ = false;
+      return 0;
+    }
+    const uint16_t value = static_cast<uint16_t>(
+        static_cast<uint8_t>(bytes_[0]) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(bytes_[1])) << 8));
+    bytes_.remove_prefix(2);
+    return value;
   }
   inline uint32_t u32() {
     if (!ok_ || bytes_.size() < 4) {
@@ -300,7 +315,7 @@ struct PostingSkipEnd {
   uint64_t postings_end{0};
   uint64_t positions_end{0};
 };
-constexpr size_t kPostingSkipBytes = 16;
+constexpr size_t kPostingSkipBytes = 20;
 inline bool ValidPostingSkip(const PostingSkipEnd &skip) {
   return skip.last_doc != UINT32_MAX && std::isfinite(skip.max_score) &&
          skip.max_score >= 0 && skip.postings_end != 0 &&

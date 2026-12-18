@@ -527,13 +527,15 @@ TEST(FtsFormatTest, CompactTermRecordsHaveStrictBoundaries) {
   term.document_frequency = UINT32_MAX;
   term.total_frequency = uint64_t{UINT32_MAX} * UINT32_MAX;
   term.inline_tf = 0;
-  term.postings = term.skips = term.positions = {uint64_t{1} << 50, UINT32_MAX};
+  term.postings = term.skips = {uint64_t{1} << 50, UINT32_MAX};
+  term.positions = {uint64_t{1} << 50, uint64_t{UINT32_MAX} + 4096};
   term.position_checkpoints = uint64_t{1} << 50;
   encoded = EncodeTermMetadata(term);
   ASSERT_TRUE(encoded);
   auto decoded = DecodeTermMetadata(*encoded);
   ASSERT_TRUE(decoded);
   EXPECT_EQ(decoded->total_frequency, term.total_frequency);
+  EXPECT_EQ(decoded->positions.length, term.positions.length);
   EXPECT_EQ(decoded->position_checkpoints, term.position_checkpoints);
   term.postings.length = uint64_t{UINT32_MAX} + 1;
   EXPECT_FALSE(EncodeTermMetadata(term));
@@ -634,7 +636,8 @@ TEST(FtsFormatTest, PostingSkipGoldenAndInvalidScoreOrRange) {
   PostingSkipEnd skip{2, 1.0f, 5, 50};
   auto encoded = EncodePostingSkip(skip);
   ASSERT_TRUE(encoded);
-  const std::string valid("\x02\0\0\0\0\0\x80\x3f\x05\0\0\0\x32\0\0\0", 16);
+  const std::string valid("\x02\0\0\0\0\0\x80\x3f\x05\0\0\0\x32\0\0\0\0\0\0\0",
+                          20);
   EXPECT_EQ(*encoded, valid);
   auto decoded = DecodePostingSkip(valid);
   ASSERT_TRUE(decoded);
@@ -661,11 +664,13 @@ TEST(FtsFormatTest, PostingSkipGoldenAndInvalidScoreOrRange) {
     EXPECT_FALSE(DecodePostingSkip(invalid));
   }
   skip.postings_end = UINT32_MAX;
-  skip.positions_end = UINT32_MAX;
-  EXPECT_TRUE(EncodePostingSkip(skip));
-  ++skip.positions_end;
-  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
-            EncodePostingSkip(skip).error().code());
+  skip.positions_end = uint64_t{UINT32_MAX} + 12345;
+  auto large = EncodePostingSkip(skip);
+  ASSERT_TRUE(large);
+  auto large_decoded = DecodePostingSkip(*large);
+  ASSERT_TRUE(large_decoded);
+  EXPECT_EQ(large_decoded->postings_end, skip.postings_end);
+  EXPECT_EQ(large_decoded->positions_end, skip.positions_end);
   skip.positions_end = 1;
   skip.postings_end = uint64_t{UINT32_MAX} + 1;
   EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
