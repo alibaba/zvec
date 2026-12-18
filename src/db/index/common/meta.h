@@ -200,6 +200,14 @@ class SegmentMeta {
     persisted_blocks_ = blocks;
   }
 
+  // Swaps mutable block metadata without touching immutable id_, avoiding data
+  // races with lock-free readers of Segment::id().
+  void swap_block_meta(SegmentMeta &other) noexcept {
+    persisted_blocks_.swap(other.persisted_blocks_);
+    writing_forward_block_.swap(other.writing_forward_block_);
+    indexed_vector_fields_.swap(other.indexed_vector_fields_);
+  }
+
   bool remove_block(BlockID block_id) {
     auto it = std::remove_if(
         persisted_blocks_.begin(), persisted_blocks_.end(),

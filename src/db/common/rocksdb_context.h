@@ -42,7 +42,7 @@ struct RocksdbContext {
   };
   std::unique_ptr<rocksdb::DB> db_{nullptr};
   std::string db_path_;
-  bool read_only_;
+  bool read_only_{false};
   bool enable_hash_skiplist_{false};
   std::vector<rocksdb::ColumnFamilyHandle *> cf_handles_;
   rocksdb::Options create_opts_;
@@ -53,6 +53,8 @@ struct RocksdbContext {
       per_cf_merge_ops_;
   std::mutex mutex_;
 
+  RocksdbContext();
+  ~RocksdbContext();
 
  public:
   // Create a Rocksdb instance

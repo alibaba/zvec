@@ -23,6 +23,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
@@ -78,14 +79,6 @@ Status Version::Load(const std::string &path, Version *version) {
 }
 
 Status Version::Save(const std::string &path, const Version &version) {
-  std::ofstream ofs;
-  ailego::FileHelper::OpenOfstream(ofs, path, std::ios::binary);
-  if (!ofs.is_open()) {
-    LOG_ERROR("Failed to open file: %s, err: %s", path.c_str(),
-              ailego::FileHelper::GetLastErrorString().c_str());
-    return Status::InternalError("Failed to open file: %s", path.c_str());
-  }
-
   ManifestData manifest;
   manifest.schema = std::make_shared<CollectionSchema>(version.schema());
   manifest.enable_mmap = version.enable_mmap();
@@ -102,11 +95,62 @@ Status Version::Save(const std::string &path, const Version &version) {
     return Status::InternalError("Failed to serialize manifest to file");
   }
 
-  ofs.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
-  if (!ofs.good()) {
-    LOG_ERROR("Failed to serialize manifest to file: %s", path.c_str());
+  const std::string staged_path = path + ".tmp";
+  if (FileHelper::FileExists(staged_path) &&
+      !FileHelper::RemoveFile(staged_path)) {
+    LOG_ERROR("Failed to remove stale staged manifest: %s, err: %s",
+              staged_path.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return Status::InternalError("Failed to remove stale staged manifest: ",
+                                 staged_path);
+  }
+
+  // Declared before `writer` so the file handle closes before cleanup on
+  // failure or exception (required on Windows).
+  struct StagedFileGuard {
+    const std::string &staged;
+    bool active = false;
+    ~StagedFileGuard() noexcept {
+      if (!active) return;
+      try {
+        FileHelper::RemoveFile(staged);
+      } catch (...) {
+      }
+    }
+  } staged_guard{staged_path};
+
+  ailego::File writer;
+  if (!writer.create_exclusive(staged_path.c_str())) {
+    LOG_ERROR("Failed to open file: %s, err: %s", staged_path.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return Status::InternalError("Failed to open file: ", path);
+  }
+  staged_guard.active = true;
+
+  if (before_save_for_test) {
+    before_save_for_test();
+  }
+
+  if (writer.write(encoded.data(), encoded.size()) != encoded.size()) {
+    LOG_ERROR("Failed to serialize manifest to file: %s, err: %s",
+              staged_path.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
     return Status::InternalError("Failed to serialize manifest to file");
   }
+
+  if (!writer.close_checked()) {
+    LOG_ERROR("Failed to close staged manifest file: %s, err: %s",
+              staged_path.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return Status::InternalError("Failed to close manifest file: ", path);
+  }
+
+  if (!FileHelper::MoveFile(staged_path, path)) {
+    LOG_ERROR("Failed to publish manifest file: %s, err: %s", path.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return Status::InternalError("Failed to publish manifest file: ", path);
+  }
+  staged_guard.active = false;
 
   return Status::OK();
 }
@@ -280,6 +324,15 @@ Status VersionManager::flush() {
   return save_locked(current_version_);
 }
 
+Status VersionManager::commit(Version candidate) {
+  std::lock_guard lock(mtx_);
+  auto s = save_locked(candidate);
+  CHECK_RETURN_STATUS(s);
+  static_assert(std::is_nothrow_move_assignable_v<Version>);
+  current_version_ = std::move(candidate);
+  return Status::OK();
+}
+
 Status VersionManager::commit_checkpoint(
     const SegmentMeta::Ptr &writing_meta,
     std::optional<uint32_t> delete_snapshot_suffix) {
@@ -310,8 +363,15 @@ Status VersionManager::save_locked(const Version &version) {
   CHECK_RETURN_STATUS(s);
   ++version_id_;
 
+  // Callers still own cleanup guards for the newly committed artifacts.
+  // Nothing after Save may unwind through those guards.
   if (!current_path.empty()) {
-    FileHelper::RemoveFile(current_path);
+    try {
+      FileHelper::RemoveFile(current_path);
+    } catch (...) {
+      // Retiring the previous manifest is best effort, even if path
+      // conversion fails. Recovery selects the newest manifest.
+    }
   }
 
   return Status::OK();
