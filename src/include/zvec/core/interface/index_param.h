@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -52,6 +53,9 @@ struct StorageOptions {
 struct MergeOptions {
   uint32_t write_concurrency = 1;
   ailego::ThreadPool *pool = nullptr;
+  // For unpublished destinations. On cancellation, discard the partial index.
+  // The flag must outlive the synchronous merge and its workers.
+  std::atomic<bool> *stop_flag = nullptr;
 };
 
 using IndexMeta = core::IndexMeta;

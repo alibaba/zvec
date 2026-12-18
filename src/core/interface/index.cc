@@ -63,23 +63,21 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
     }
 
     bool is_valid() const override {
-      if (owner_->error_ != 0 || !source_iter_) {
+      if (owner_->error() != 0 || !source_iter_) {
         return false;
       }
       const bool valid = source_iter_->is_valid();
-      owner_->error_ = source_iter_->status();
-      return owner_->error_ == 0 && valid;
+      owner_->set_error(source_iter_->status());
+      return owner_->error() == 0 && valid;
     }
 
     int status() const override {
-      return owner_->error_;
+      return owner_->error();
     }
 
     uint64_t key() const override {
       const uint64_t result = source_iter_->key();
-      if (owner_->error_ == 0) {
-        owner_->error_ = source_iter_->status();
-      }
+      owner_->set_error(source_iter_->status());
       return result;
     }
 
@@ -91,10 +89,15 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
    private:
     void advance_to_valid_source() {
       data_ = nullptr;
-      if (owner_->error_ != 0) return;
+      if (owner_->stop_flag_ &&
+          owner_->stop_flag_->load(std::memory_order_relaxed)) {
+        owner_->set_error(core::IndexError_Canceled);
+        return;
+      }
+      if (owner_->error() != 0) return;
       while (!source_iter_ || !source_iter_->is_valid()) {
         if (source_iter_ && source_iter_->status() != 0) {
-          owner_->error_ = source_iter_->status();
+          owner_->set_error(source_iter_->status());
           return;
         }
         source_iter_.reset();
@@ -103,22 +106,22 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
         const int iter_ret = core::CreateHolderIterator(
             source_->holder.get(), &source_iter_, core::IndexError_ReadData);
         if (iter_ret != 0) {
-          owner_->error_ = iter_ret;
+          owner_->set_error(iter_ret);
           return;
         }
       }
       if (source_iter_->status() != 0) {
-        owner_->error_ = source_iter_->status();
+        owner_->set_error(source_iter_->status());
         return;
       }
       data_ = source_iter_->data();
       if (source_iter_->status() != 0) {
-        owner_->error_ = source_iter_->status();
+        owner_->set_error(source_iter_->status());
         data_ = nullptr;
         return;
       }
       if (!data_) {
-        owner_->error_ = core::IndexError_ReadData;
+        owner_->set_error(core::IndexError_ReadData);
         return;
       }
       if (source_->quantizer || source_->reformer) {
@@ -128,11 +131,11 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
                             : source_->reformer->revert(
                                   data_, source_->stored_meta, &decoded_);
         if (ret != 0) {
-          owner_->error_ = ret;
+          owner_->set_error(ret);
           return;
         }
         if (decoded_.size() != owner_->element_size()) {
-          owner_->error_ = core::IndexError_Mismatch;
+          owner_->set_error(core::IndexError_Mismatch);
           return;
         }
         data_ = decoded_.data();
@@ -148,8 +151,11 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
   };
 
   MergeSourceIndexHolder(std::vector<Source> sources,
-                         core::IndexQueryMeta source_meta)
-      : sources_(std::move(sources)), source_meta_(std::move(source_meta)) {
+                         core::IndexQueryMeta source_meta,
+                         const std::atomic<bool> *stop_flag)
+      : sources_(std::move(sources)),
+        source_meta_(std::move(source_meta)),
+        stop_flag_(stop_flag) {
     for (const auto &source : sources_) {
       if (source.holder->count() >
           (std::numeric_limits<size_t>::max)() - count_) {
@@ -178,15 +184,27 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
   core::IndexHolder::Iterator::Pointer create_iterator() override {
     return std::make_unique<Iterator>(this);
   }
+  void clear_stop_flag() {
+    stop_flag_ = nullptr;
+  }
   int error() const {
-    return error_;
+    return error_.load(std::memory_order_relaxed);
   }
 
  private:
+  void set_error(int status) {
+    if (status != 0) {
+      int expected = 0;
+      error_.compare_exchange_strong(expected, status,
+                                     std::memory_order_relaxed);
+    }
+  }
+
   std::vector<Source> sources_;
   core::IndexQueryMeta source_meta_;
+  const std::atomic<bool> *stop_flag_;
   size_t count_{0};
-  int error_{0};
+  std::atomic<int> error_{0};
 };
 
 int CreateReformerFromConverterMeta(
@@ -1782,6 +1800,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
       return core::IndexError_Unsupported;
     }
   }
+  if (options.stop_flag && options.stop_flag->load(std::memory_order_relaxed))
+    return core::IndexError_Canceled;
   // ivf need builder
   auto reducer =
       core::IndexFactory::CreateStreamerReducer("MixedStreamerReducer");
@@ -1809,6 +1829,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         static_cast<uint32_t>(local_thread_pool->count());
   }
 
+  reducer->set_stop_flag(options.stop_flag);
   const bool allow_deferred_dump = allow_deferred_dump_reads();
   const bool is_buffer_pool_storage =
       storage_ && (storage_->name() == "BufferStorage" ||
@@ -1871,8 +1892,9 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
       sources.push_back({std::move(provider), index->reformer_,
                          index->turbo_quantizer_, std::move(stored_meta)});
     }
-    auto holder = std::make_shared<MergeSourceIndexHolder>(std::move(sources),
-                                                           input_vector_meta_);
+    auto holder = std::make_shared<MergeSourceIndexHolder>(
+        std::move(sources), input_vector_meta_, options.stop_flag);
+    AILEGO_DEFER([&] { holder->clear_stop_flag(); });
     if (holder->error() != 0) return holder->error();
     if (holder->count() == 0) {
       LOG_ERROR("No vectors available to train quantization");
@@ -1928,7 +1950,10 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
       return core::IndexError_Runtime;
     }
   }
-  if (const int ret = reducer->reduce(filter); ret != 0) {
+  const int ret = reducer->reduce(filter);
+  if (options.stop_flag && options.stop_flag->load(std::memory_order_relaxed))
+    return core::IndexError_Canceled;
+  if (ret != 0) {
     LOG_ERROR("Failed to reduce, ret=%d: %s", ret, core::IndexError::What(ret));
     return ret;
   }
