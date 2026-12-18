@@ -1914,14 +1914,25 @@ Status SegmentImpl::create_all_vector_indexes(
     vector_field_names.insert(field->name());
   }
 
-  for (auto &entry : built_vector_indexers) {
-    vector_indexers->insert(std::move(entry));
-  }
-  for (auto &entry : built_quant_vector_indexers) {
-    quant_vector_indexers->insert(std::move(entry));
-  }
   new_segment_meta->set_indexed_vector_fields(vector_field_names);
-  *segment_meta = new_segment_meta;
+
+  // Stage output map updates locally (declared after local_artifacts) so all
+  // handles close before cleanup if staging throws, then hand off via noexcept
+  // swaps together with cleanup ownership.
+  auto next_vector_indexers = *vector_indexers;
+  for (const auto &entry : built_vector_indexers) {
+    next_vector_indexers.emplace(entry.first, entry.second);
+  }
+  auto next_quant_vector_indexers = *quant_vector_indexers;
+  for (const auto &entry : built_quant_vector_indexers) {
+    next_quant_vector_indexers.emplace(entry.first, entry.second);
+  }
+  static_assert(noexcept(vector_indexers->swap(next_vector_indexers)));
+  static_assert(
+      noexcept(quant_vector_indexers->swap(next_quant_vector_indexers)));
+  vector_indexers->swap(next_vector_indexers);
+  quant_vector_indexers->swap(next_quant_vector_indexers);
+  *segment_meta = std::move(new_segment_meta);
   local_artifacts.release_to(unpublished_artifacts);
 
   return Status::OK();
@@ -2021,8 +2032,6 @@ Status SegmentImpl::create_vector_index(
     block.set_max_doc_id(doc_ids_.back());
     block.set_doc_count(doc_ids_.size());
     new_segment_meta->add_persisted_block(block);
-
-    *segment_meta = new_segment_meta;
 
   } else {
     auto original_index_params =
@@ -2165,16 +2174,30 @@ Status SegmentImpl::create_vector_index(
     block.set_max_doc_id(meta()->max_doc_id());
     block.set_doc_count(meta()->doc_count());
     new_segment_meta->add_persisted_block(block);
-
-    *segment_meta = new_segment_meta;
   }
 
+  // Stage output map updates locally (declared after local_artifacts) so all
+  // handles close before cleanup if staging throws, then hand off via noexcept
+  // swaps together with cleanup ownership.
+  std::optional<std::unordered_map<std::string, VectorColumnIndexer::Ptr>>
+      next_vector_indexers;
   if (new_vector_indexer) {
-    vector_indexers->insert({column, std::move(new_vector_indexer)});
+    next_vector_indexers = *vector_indexers;
+    next_vector_indexers->emplace(column, new_vector_indexer);
   }
+  std::optional<std::unordered_map<std::string, VectorColumnIndexer::Ptr>>
+      next_quant_vector_indexers;
   if (new_quant_indexer) {
-    quant_vector_indexers->insert({column, std::move(new_quant_indexer)});
+    next_quant_vector_indexers = *quant_vector_indexers;
+    next_quant_vector_indexers->emplace(column, new_quant_indexer);
   }
+  if (next_vector_indexers) {
+    vector_indexers->swap(*next_vector_indexers);
+  }
+  if (next_quant_vector_indexers) {
+    quant_vector_indexers->swap(*next_quant_vector_indexers);
+  }
+  *segment_meta = std::move(new_segment_meta);
   local_artifacts.release_to(unpublished_artifacts);
 
   return Status::OK();
@@ -2219,7 +2242,6 @@ Status SegmentImpl::drop_vector_index(
   s = new_vector_indexer->flush();
   CHECK_RETURN_STATUS(s);
 
-  (*vector_indexers)[column] = new_vector_indexer;
   new_segment_meta->remove_vector_persisted_block(column);
 
   BlockMeta block;
@@ -2231,7 +2253,8 @@ Status SegmentImpl::drop_vector_index(
   block.set_doc_count(meta()->doc_count());
   new_segment_meta->add_persisted_block(block);
 
-  *segment_meta = new_segment_meta;
+  (*vector_indexers)[column] = new_vector_indexer;
+  *segment_meta = std::move(new_segment_meta);
   artifact_guard.release_to(unpublished_artifacts);
 
   return Status::OK();
@@ -5328,8 +5351,8 @@ Status SegmentImpl::finish_memory_components(
   using VectorIndexerMap =
       std::unordered_map<std::string, std::vector<VectorColumnIndexer::Ptr>>;
   std::optional<VectorIndexerMap> staged_vector_indexers;
-  std::vector<
-      std::pair<std::vector<VectorColumnIndexer::Ptr> *, VectorColumnIndexer::Ptr *>>
+  std::vector<std::pair<std::vector<VectorColumnIndexer::Ptr> *,
+                        VectorColumnIndexer::Ptr *>>
       vector_targets;
   bool need_staged_vectors = false;
   for (const auto &[column_name, _] : memory_vector_indexers_) {
@@ -5345,9 +5368,12 @@ Status SegmentImpl::finish_memory_components(
   }
   for (auto &[column_name, indexer] : memory_vector_indexers_) {
     auto block_id = memory_vector_block_ids_.at(column_name);
-    next_meta.add_persisted_block(
-        BlockMeta{block_id, BlockType::VECTOR_INDEX, block.min_doc_id_,
-                  block.max_doc_id_, block.doc_count_, {column_name}});
+    next_meta.add_persisted_block(BlockMeta{block_id,
+                                            BlockType::VECTOR_INDEX,
+                                            block.min_doc_id_,
+                                            block.max_doc_id_,
+                                            block.doc_count_,
+                                            {column_name}});
     if (staged_vector_indexers) {
       (*staged_vector_indexers)[column_name].push_back(indexer);
     } else {
@@ -5358,8 +5384,8 @@ Status SegmentImpl::finish_memory_components(
   }
 
   std::optional<VectorIndexerMap> staged_quant_vector_indexers;
-  std::vector<
-      std::pair<std::vector<VectorColumnIndexer::Ptr> *, VectorColumnIndexer::Ptr *>>
+  std::vector<std::pair<std::vector<VectorColumnIndexer::Ptr> *,
+                        VectorColumnIndexer::Ptr *>>
       quant_targets;
   bool need_staged_quant = false;
   for (const auto &[column_name, _] : quant_memory_vector_indexers_) {
@@ -5376,9 +5402,12 @@ Status SegmentImpl::finish_memory_components(
   }
   for (auto &[column_name, indexer] : quant_memory_vector_indexers_) {
     auto block_id = quant_memory_vector_block_ids_.at(column_name);
-    next_meta.add_persisted_block(
-        BlockMeta{block_id, BlockType::VECTOR_INDEX_QUANTIZE, block.min_doc_id_,
-                  block.max_doc_id_, block.doc_count_, {column_name}});
+    next_meta.add_persisted_block(BlockMeta{block_id,
+                                            BlockType::VECTOR_INDEX_QUANTIZE,
+                                            block.min_doc_id_,
+                                            block.max_doc_id_,
+                                            block.doc_count_,
+                                            {column_name}});
     if (staged_quant_vector_indexers) {
       (*staged_quant_vector_indexers)[column_name].push_back(indexer);
     } else {

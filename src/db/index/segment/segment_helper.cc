@@ -116,13 +116,15 @@ Status SegmentHelper::ExecuteCompactTask(
   auto output_segment_path =
       FileHelper::MakeTempSegmentPath(collection_path, output_segment_id);
   UnpublishedArtifactGuard artifact_guard;
+  auto pending_dir =
+      UnpublishedArtifactGuard::prepare_directory(output_segment_path);
   if (FileHelper::DirectoryExists(output_segment_path) ||
       !FileHelper::CreateDirectory(output_segment_path)) {
     LOG_ERROR("Create directory failed: %s", output_segment_path.c_str());
     return Status::InternalError("Create directory failed: %s",
                                  output_segment_path.c_str());
   }
-  artifact_guard.add_directory(output_segment_path);
+  artifact_guard.arm(pending_dir);
 
   std::function<BlockID()> block_id_generator =
       [block_id = BlockID{0}]() mutable { return block_id++; };

@@ -1046,11 +1046,13 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     auto new_segment_id = allocate_segment_id();
     auto new_segment_path = FileHelper::MakeSegmentPath(path_, new_segment_id);
 
+    auto pending_moved_dir =
+        UnpublishedArtifactGuard::prepare_directory(new_segment_path);
     if (!FileHelper::MoveDirectory(tmp_segment_path, new_segment_path)) {
       return Status::InternalError("move segment directory failed");
     }
     task->disarm_unpublished_artifacts();
-    moved_artifacts.add_directory(new_segment_path);
+    moved_artifacts.arm(pending_moved_dir);
     compact_task.output_segment_meta_->set_id(new_segment_id);
 
     auto new_segment =

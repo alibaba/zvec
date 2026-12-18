@@ -515,6 +515,25 @@ TEST(UnpublishedArtifactGuardTest, CleanupContinuesAfterAllocationFailure) {
                                       "good_dir"}));
 }
 
+TEST(UnpublishedArtifactGuardTest,
+     PreparedDirectoryArmsWithoutAllocationAndUnarmedDoesNotRemove) {
+  using Guard = BasicUnpublishedArtifactGuard<ThrowingFileOps>;
+  ThrowingFileOps::removed.clear();
+  {
+    auto unarmed = Guard::prepare_directory("unarmed_dir");
+    (void)unarmed;
+  }
+  EXPECT_TRUE(ThrowingFileOps::removed.empty());
+
+  {
+    Guard guard;
+    auto armed = Guard::prepare_directory("armed_dir");
+    static_assert(noexcept(guard.arm(armed)));
+    guard.arm(armed);
+  }
+  EXPECT_EQ(ThrowingFileOps::removed, (std::vector<std::string>{"armed_dir"}));
+}
+
 #ifndef _WIN32
 namespace {
 int64_t CountPhysicalForwardRows(const std::string &file, bool enable_mmap) {
@@ -962,7 +981,8 @@ class ManifestSaveDeathTest : public testing::TestWithParam<bool> {
     bool found_manifest = false;
     for (const auto &entry : fs::directory_iterator(path_)) {
       const std::string name = entry.path().filename().string();
-      if (name.rfind("manifest.", 0) == 0 && entry.path().extension() != ".tmp") {
+      if (name.rfind("manifest.", 0) == 0 &&
+          entry.path().extension() != ".tmp") {
         found_manifest = true;
         EXPECT_GT(fs::file_size(entry.path()), 0u) << name;
       }
@@ -1002,7 +1022,8 @@ class ManifestSaveDeathTest : public testing::TestWithParam<bool> {
   std::string path_ = "manifest_save_death_test_dir";
 };
 
-TEST_P(ManifestSaveDeathTest, AllocationFailureAfterCreatePreservesDataOnRwOpen) {
+TEST_P(ManifestSaveDeathTest,
+       AllocationFailureAfterCreatePreservesDataOnRwOpen) {
   ASSERT_EXIT(run_child_and_exit(/*crash_in_hook=*/false),
               ::testing::ExitedWithCode(0), "");
   ASSERT_NO_FATAL_FAILURE(verify_immediate_rw_recovery(/*expect_no_tmp=*/true));
@@ -1011,7 +1032,8 @@ TEST_P(ManifestSaveDeathTest, AllocationFailureAfterCreatePreservesDataOnRwOpen)
 TEST_P(ManifestSaveDeathTest, CrashWithStagedTempFilePreservesDataOnRwOpen) {
   ASSERT_EXIT(run_child_and_exit(/*crash_in_hook=*/true),
               ::testing::ExitedWithCode(0), "");
-  ASSERT_NO_FATAL_FAILURE(verify_immediate_rw_recovery(/*expect_no_tmp=*/false));
+  ASSERT_NO_FATAL_FAILURE(
+      verify_immediate_rw_recovery(/*expect_no_tmp=*/false));
 }
 
 INSTANTIATE_TEST_SUITE_P(PersistedStores, ManifestSaveDeathTest,

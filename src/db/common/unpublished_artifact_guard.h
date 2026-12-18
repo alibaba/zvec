@@ -36,6 +36,31 @@ class BasicUnpublishedArtifactGuard {
     }
   }
 
+  // Pre-allocates the list node and path before a filesystem operation so
+  // arming after success cannot throw. Unarmed entries never delete.
+  class PendingDirectory {
+   public:
+    explicit PendingDirectory(std::string path) {
+      entry_.push_back(std::move(path));
+    }
+    PendingDirectory(const PendingDirectory &) = delete;
+    PendingDirectory &operator=(const PendingDirectory &) = delete;
+    PendingDirectory(PendingDirectory &&) noexcept = default;
+    PendingDirectory &operator=(PendingDirectory &&) noexcept = default;
+
+   private:
+    friend class BasicUnpublishedArtifactGuard;
+    std::list<std::string> entry_;
+  };
+
+  static PendingDirectory prepare_directory(std::string path) {
+    return PendingDirectory(std::move(path));
+  }
+
+  void arm(PendingDirectory &pending) noexcept {
+    dirs_.splice(dirs_.end(), pending.entry_);
+  }
+
   void add_file(std::string path) {
     files_.push_back(std::move(path));
   }
