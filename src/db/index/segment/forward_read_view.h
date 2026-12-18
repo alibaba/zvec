@@ -124,6 +124,19 @@ class ForwardColumn final {
     return supports_typed_cpu_reads_;
   }
 
+  // Returns true iff both physical columns have identical non-empty chunk
+  // boundaries, allowing a single locate() result to be shared across them.
+  bool same_chunk_layout(const ForwardColumn &other) const {
+    if (layout_ == Layout::kRowId || other.layout_ == Layout::kRowId) {
+      return false;
+    }
+    if (!chunks_ || !other.chunks_) {
+      return chunks_ == other.chunks_;
+    }
+    return chunks_.get() == other.chunks_.get() ||
+           chunks_->ends == other.chunks_->ends;
+  }
+
   std::optional<Location> locate(uint64_t row) const;
 
   // Arrow compatibility adapter for the interpreted evaluator.
