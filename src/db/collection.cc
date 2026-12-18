@@ -1578,12 +1578,21 @@ Status CollectionImpl::handle_update(Doc &doc) {
     return Status::InternalError("Segment not found");
   }
 
-  auto old_doc = segment->fetch(doc_id, std::nullopt, true);
-  if (!old_doc) {
-    LOG_WARN("doc_id: %zu fetch doc failed", (size_t)doc_id);
-    return Status::InternalError("Fetch doc failed");
+  Doc::Ptr old_doc;
+  try {
+    auto old_doc_res = segment->fetch_doc_result(doc_id, std::nullopt, true);
+    if (!old_doc_res.has_value()) {
+      return old_doc_res.error();
+    }
+    old_doc = std::move(old_doc_res.value());
+    if (!old_doc) {
+      LOG_WARN("doc_id: %zu fetch doc failed", (size_t)doc_id);
+      return Status::InternalError("Fetch doc failed");
+    }
+    old_doc->merge(doc);
+  } catch (const std::bad_alloc &) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot read row for update");
   }
-  old_doc->merge(doc);
   return writing_segment_->update(*old_doc, doc_id);
 }
 
@@ -1988,7 +1997,8 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
 }
 
 Result<std::vector<std::optional<std::string>>>
-CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
+CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const
+    try {
   std::shared_lock lock(schema_handle_mtx_);
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
@@ -2020,7 +2030,11 @@ CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
       resolved.emplace_back(std::nullopt);
       continue;
     }
-    const auto doc = segment->fetch(doc_id, no_fields, false);
+    auto doc_res = segment->fetch_doc_result(doc_id, no_fields, false);
+    if (!doc_res.has_value()) {
+      return tl::make_unexpected(doc_res.error());
+    }
+    const auto &doc = doc_res.value();
     if (!doc) {
       resolved.emplace_back(std::nullopt);
       continue;
@@ -2028,6 +2042,9 @@ CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
     resolved.emplace_back(doc->pk());
   }
   return resolved;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot read document keys"));
 }
 
 Result<DocPtrList> CollectionImpl::query(const MultiQuery &query) const {
@@ -2107,13 +2124,18 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
       DocPtrList docs;
       if (rows.empty()) return docs;
       auto table = read_only_segments_[0]->fetch({USER_ID}, rows);
-      if (!table || table->num_rows() != static_cast<int64_t>(rows.size())) {
+      if (table.status().IsOutOfMemory()) {
+        return tl::make_unexpected(
+            Status(StatusCode::RESOURCE_EXHAUSTED, table.status().message()));
+      }
+      if (!table.ok() ||
+          (*table)->num_rows() != static_cast<int64_t>(rows.size())) {
         return tl::make_unexpected(
             Status::InternalError("Failed to fetch dense query primary keys"));
       }
       docs.reserve(rows.size());
       size_t offset = 0;
-      for (const auto &chunk : table->column(0)->chunks()) {
+      for (const auto &chunk : (*table)->column(0)->chunks()) {
         const auto &keys = static_cast<const arrow::StringArray &>(*chunk);
         for (int64_t i = 0; i < keys.length(); ++i, ++offset) {
           auto doc = std::make_shared<Doc>();
@@ -2278,7 +2300,7 @@ Result<GroupResults> CollectionImpl::group_by_query(
 Result<DocPtrMap> CollectionImpl::fetch(
     const std::vector<std::string> &pks,
     const std::optional<std::vector<std::string>> &output_fields,
-    bool include_vector) const {
+    bool include_vector) const try {
   std::shared_lock lock(schema_handle_mtx_);
 
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
@@ -2333,7 +2355,12 @@ Result<DocPtrMap> CollectionImpl::fetch(
       batch.output.push_back(&entries[i]->second);
     }
     for (auto &batch : batches) {
-      auto docs = batch.segment->fetch_batch(batch.ids, output_fields, false);
+      auto docs_res =
+          batch.segment->fetch_batch_result(batch.ids, output_fields, false);
+      if (!docs_res.has_value()) {
+        return tl::make_unexpected(docs_res.error());
+      }
+      auto &docs = docs_res.value();
       for (size_t row = 0; row < batch.ids.size(); ++row) {
         *batch.output[row] = std::move(docs[row]);
       }
@@ -2355,10 +2382,18 @@ Result<DocPtrMap> CollectionImpl::fetch(
       results.insert({pk, nullptr});
       continue;
     }
-    results.insert({pk, segment->fetch(doc_id, output_fields, include_vector)});
+    auto doc_res =
+        segment->fetch_doc_result(doc_id, output_fields, include_vector);
+    if (!doc_res.has_value()) {
+      return tl::make_unexpected(doc_res.error());
+    }
+    results.insert({pk, std::move(doc_res.value())});
   }
 
   return results;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient memory to fetch documents"));
 }
 
 Result<std::string> CollectionImpl::debug_get_hnsw_storage_mode(

@@ -286,7 +286,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   int parse_general_params(const ailego::Params &params);
 
   //! Prepare params for trainer
-  int prepare_trainer_params(ailego::Params &params);
+  int prepare_trainer_params(ailego::Params &params, bool budgeted);
 
   //! Build the index
   int build_label_index(IndexThreads *threads,

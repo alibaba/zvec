@@ -252,7 +252,8 @@ class ParquetBufferPool {
   // nested values use a pin or an owned decode outside the shard lock.
   template <typename Read>
   bool read_owned_column(const ParquetFileContext &context, int column,
-                         int row_group, Read &&read, int64_t row = -1) {
+                         int row_group, Read &&read, int64_t row = -1,
+                         arrow::Status *failure = nullptr) {
     auto key = context.buffer_id;
     key.column = column;
     key.row_group = row_group;
@@ -270,11 +271,18 @@ class ParquetBufferPool {
     arrow::Status error;
     auto data = acquire(key, &error);
     if (!data) {
-      if (!error.ok()) return false;
+      if (!error.ok()) {
+        if (failure) *failure = error;
+        return false;
+      }
       // An admission miss has no pin to release. Keep the owned column
       // alive only until the caller has copied the selected values.
       auto owned = read_uncached(key);
-      return owned.ok() && read(**owned);
+      if (!owned.ok()) {
+        if (failure) *failure = owned.status();
+        return false;
+      }
+      return read(**owned);
     }
     auto unpin = ailego::ScopeGuard::Make([&] { release(key); });
     return read(*data);

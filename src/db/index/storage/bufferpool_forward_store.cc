@@ -377,17 +377,51 @@ arrow::Status AppendSelectedRows(const arrow::ChunkedArray &column,
       });
 }
 
-bool GatherColumn(const ParquetFileContext &context, int column, int group,
-                  int64_t expected_rows, detail::SelectedRowsPlan &plan,
-                  arrow::ArrayBuilder *builder) {
-  return ParquetBufferPool::get_instance().read_owned_column(
-      context, column, group, [&](const arrow::ChunkedArray &data) {
+template <typename Read>
+arrow::Result<bool> ReadRow(const ParquetFileContext &context, int column,
+                            int group, int64_t expected_rows, int64_t row,
+                            bool allow_inline, Read read) {
+  auto &pool = ParquetBufferPool::get_instance();
+  arrow::Status failure;
+  const bool ok = pool.read_owned_column(
+      context, column, group,
+      [&](const arrow::ChunkedArray &data) {
         if (data.length() != expected_rows) return false;
-        auto status = AppendSelectedRows(data, plan, builder);
-        if (!status.ok())
-          LOG_ERROR("Append forward row failed: %s", status.ToString().c_str());
-        return status.ok();
-      });
+        int64_t local = row;
+        for (const auto &chunk : data.chunks()) {
+          if (local < chunk->length()) return read(*chunk, local);
+          local -= chunk->length();
+        }
+        return false;
+      },
+      allow_inline ? row : -1, &failure);
+  ARROW_RETURN_NOT_OK(failure);
+  return ok;
+}
+
+arrow::Status GatherColumn(const ParquetFileContext &context, int column,
+                           int group, int64_t expected_rows,
+                           detail::SelectedRowsPlan &plan,
+                           arrow::ArrayBuilder *builder) {
+  auto &pool = ParquetBufferPool::get_instance();
+  arrow::Status failure;
+  arrow::Status append_status;
+  const bool ok = pool.read_owned_column(
+      context, column, group,
+      [&](const arrow::ChunkedArray &data) {
+        if (data.length() != expected_rows) return false;
+        append_status = AppendSelectedRows(data, plan, builder);
+        if (!append_status.ok())
+          LOG_ERROR("Append forward row failed: %s",
+                    append_status.ToString().c_str());
+        return append_status.ok();
+      },
+      -1, &failure);
+  ARROW_RETURN_NOT_OK(failure);
+  ARROW_RETURN_NOT_OK(append_status);
+  if (!ok)
+    return arrow::Status::ExecutionError("Failed to gather Parquet column");
+  return arrow::Status::OK();
 }
 
 }  // namespace
@@ -401,6 +435,8 @@ Status BufferPoolForwardStore::open() {
   auto status = CreateRandomAccessFileByUri(file_path_, &file, &path,
                                             /*use_mmap=*/false);
   if (!status.ok()) {
+    if (status.IsOutOfMemory())
+      return Status(StatusCode::RESOURCE_EXHAUSTED, status.message());
     return Status::InternalError("Failed to create random access uri: ",
                                  file_path_, " : ", status.ToString());
   }
@@ -408,6 +444,8 @@ Status BufferPoolForwardStore::open() {
     return Status::InternalError("Unsupported format, file: ", path);
   status = open_parquet(path, file);
   if (!status.ok()) {
+    if (status.IsOutOfMemory())
+      return Status(StatusCode::RESOURCE_EXHAUSTED, status.message());
     return Status::InternalError("Failed to open parquet file: ", path, " : ",
                                  status.ToString());
   }
@@ -489,7 +527,15 @@ int64_t BufferPoolForwardStore::get_row_group_offset(int rg_id) {
 TablePtr BufferPoolForwardStore::fetch_blocks(
     const std::vector<std::string> &columns,
     const std::vector<FetchBlock> &blocks, int row_count) {
-  if (columns.empty() || blocks.empty() || row_count <= 0) return nullptr;
+  return fetch_blocks_result(columns, blocks, row_count).ValueOr(nullptr);
+}
+
+arrow::Result<TablePtr> BufferPoolForwardStore::fetch_blocks_result(
+    const std::vector<std::string> &columns,
+    const std::vector<FetchBlock> &blocks, int row_count) {
+  if (columns.empty() || blocks.empty() || row_count <= 0) {
+    return arrow::Status::Invalid("Invalid fetch_blocks request");
+  }
   struct GatherRow {
     size_t block;
     int group;
@@ -502,18 +548,23 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
   size_t count = 0;
   for (size_t block = 0; block < blocks.size(); ++block) {
     const auto &request = blocks[block];
-    if (!request.store || !request.store->validate(columns)) return nullptr;
+    if (!request.store || !request.store->validate(columns)) {
+      return arrow::Status::Invalid("Invalid store in fetch_blocks");
+    }
     for (const auto &[output, row] : request.rows) {
       if (output < 0 || output >= row_count || seen[output] || row < 0 ||
-          row >= request.store->num_rows_)
-        return nullptr;
+          row >= request.store->num_rows_) {
+        return arrow::Status::IndexError("Invalid row in fetch_blocks");
+      }
       seen[output] = true;
       const int rg = request.store->find_row_group_for_row(row);
       rows[count++] = {block, rg, output,
                        row - request.store->row_group_offsets_[rg]};
     }
   }
-  if (count != rows.size()) return nullptr;
+  if (count != rows.size()) {
+    return arrow::Status::Invalid("Incomplete fetch_blocks rows");
+  }
 
   // Keep the grouped rows for cold columns. For resident columns address the
   // same groups as one virtual chunked array in the requested output order.
@@ -530,7 +581,9 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
     starts.push_back(begin);
     const auto &key = rows[begin];
     const auto length = blocks[key.block].store->row_group_row_nums_[key.group];
-    if (length > std::numeric_limits<int64_t>::max() - offset) return nullptr;
+    if (length > std::numeric_limits<int64_t>::max() - offset) {
+      return arrow::Status::Invalid("Row offset overflow in fetch_blocks");
+    }
     do {
       const auto &row = rows[begin];
       selected[row.output] = static_cast<uint64_t>(offset + row.local);
@@ -591,7 +644,9 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
   for (size_t i = 0; i < columns.size(); ++i) {
     fields.push_back(
         blocks.front().store->physic_schema_->GetFieldByName(columns[i]));
-    if (!fields.back() || !bind_column(i)) return nullptr;
+    if (!fields.back() || !bind_column(i)) {
+      return arrow::Status::Invalid("Column mismatch in fetch_blocks");
+    }
     try {
       arrays[i] = resident(i);
     } catch (const std::bad_alloc &) {
@@ -615,29 +670,29 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
     detail::SelectedRowsPlan reorder_plan(reordered);
     for (size_t i = 0; i < columns.size(); ++i) {
       if (arrays[i]) continue;
-      if (!bind_column(i)) return nullptr;
-      auto builder = arrow::MakeBuilder(fields[i]->type());
-      if (!builder.ok() || !(*builder)->Reserve(row_count).ok()) return nullptr;
+      if (!bind_column(i)) {
+        return arrow::Status::Invalid("Column mismatch in fetch_blocks");
+      }
+      ARROW_ASSIGN_OR_RAISE(auto builder,
+                            arrow::MakeBuilder(fields[i]->type()));
+      ARROW_RETURN_NOT_OK(builder->Reserve(row_count));
       for (size_t g = 0; g < starts.size(); ++g) {
         const auto &key = rows[starts[g]];
         const auto &store = *blocks[key.block].store;
         detail::SelectedRowsPlan row_plan(local[g]);
-        if (!GatherColumn(*store.file_context_, column_ids[key.block],
-                          key.group, store.row_group_row_nums_[key.group],
-                          row_plan, builder->get()))
-          return nullptr;
+        ARROW_RETURN_NOT_OK(GatherColumn(
+            *store.file_context_, column_ids[key.block], key.group,
+            store.row_group_row_nums_[key.group], row_plan, builder.get()));
       }
-      auto result = (*builder)->Finish();
-      if (!result.ok()) return nullptr;
+      ARROW_ASSIGN_OR_RAISE(auto result, builder->Finish());
       if (needs_reordering) {
-        const arrow::ChunkedArray copied(*result);
-        if (!(*builder)->Reserve(row_count).ok() ||
-            !AppendSelectedRows(copied, reorder_plan, builder->get()).ok())
-          return nullptr;
-        result = (*builder)->Finish();
-        if (!result.ok()) return nullptr;
+        const arrow::ChunkedArray copied(result);
+        ARROW_RETURN_NOT_OK(builder->Reserve(row_count));
+        ARROW_RETURN_NOT_OK(
+            AppendSelectedRows(copied, reorder_plan, builder.get()));
+        ARROW_ASSIGN_OR_RAISE(result, builder->Finish());
       }
-      arrays[i] = std::move(*result);
+      arrays[i] = std::move(result);
     }
   }
   return arrow::Table::Make(arrow::schema(std::move(fields)), std::move(arrays),
@@ -646,42 +701,50 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
 
 TablePtr BufferPoolForwardStore::fetch(const std::vector<std::string> &columns,
                                        const std::vector<int> &indices) {
+  return fetch_result(columns, indices).ValueOr(nullptr);
+}
+
+arrow::Result<TablePtr> BufferPoolForwardStore::fetch_result(
+    const std::vector<std::string> &columns, const std::vector<int> &indices) {
   if (!validate(columns)) {
-    return nullptr;
+    return arrow::Status::Invalid("Invalid columns in fetch");
   }
 
   if (indices.empty()) {
     arrow::ArrayVector empty_arrays;
     auto fields = SelectFields(physic_schema_, columns);
     for (const auto &field : fields) {
-      empty_arrays.push_back(arrow::MakeEmptyArray(field->type()).ValueOrDie());
+      ARROW_ASSIGN_OR_RAISE(auto array, arrow::MakeEmptyArray(field->type()));
+      empty_arrays.push_back(std::move(array));
     }
     return arrow::Table::Make(std::make_shared<arrow::Schema>(fields),
                               empty_arrays, 0);
   }
 
-  if (indices.size() > std::numeric_limits<int>::max()) return nullptr;
+  if (indices.size() > std::numeric_limits<int>::max()) {
+    return arrow::Status::Invalid("Row selection exceeds max size");
+  }
   // The caller already supplies the synthetic IDs in output order. Keep
   // them out of the Parquet projection, including for unordered requests.
   if (std::find(columns.begin(), columns.end(), LOCAL_ROW_ID) !=
       columns.end()) {
     arrow::UInt64Builder ids;
-    if (!ids.Reserve(indices.size()).ok()) return nullptr;
+    ARROW_RETURN_NOT_OK(ids.Reserve(indices.size()));
     for (int row : indices) {
-      if (row < 0 || row >= num_rows_) return nullptr;
+      if (row < 0 || row >= num_rows_) {
+        return arrow::Status::IndexError("Row index out of range");
+      }
       ids.UnsafeAppend(static_cast<uint64_t>(row));
     }
-    auto values = ids.Finish();
-    if (!values.ok()) return nullptr;
-    auto local = std::make_shared<arrow::ChunkedArray>(*values);
+    ARROW_ASSIGN_OR_RAISE(auto values, ids.Finish());
+    auto local = std::make_shared<arrow::ChunkedArray>(std::move(values));
     std::vector<std::string> physical;
     for (const auto &name : columns) {
       if (name != LOCAL_ROW_ID) physical.push_back(name);
     }
     TablePtr data;
     if (!physical.empty()) {
-      data = fetch(physical, indices);
-      if (!data) return nullptr;
+      ARROW_ASSIGN_OR_RAISE(data, fetch_result(physical, indices));
     }
     arrow::ChunkedArrayVector arrays;
     arrays.reserve(columns.size());
@@ -702,7 +765,9 @@ TablePtr BufferPoolForwardStore::fetch(const std::vector<std::string> &columns,
   std::vector<Group> groups;
   for (size_t i = 0; i < indices.size(); ++i) {
     const int row = indices[i];
-    if (row < 0 || row >= num_rows_) return nullptr;
+    if (row < 0 || row >= num_rows_) {
+      return arrow::Status::IndexError("Row index out of range");
+    }
     const int rg = find_row_group_for_row(row);
     if (groups.empty() || rg != groups.back().id) {
       if (!groups.empty() && rg < groups.back().id) {
@@ -711,7 +776,8 @@ TablePtr BufferPoolForwardStore::fetch(const std::vector<std::string> &columns,
         request[0].rows.reserve(indices.size());
         for (size_t j = 0; j < indices.size(); ++j)
           request[0].rows.emplace_back(static_cast<int>(j), indices[j]);
-        return fetch_blocks(columns, request, static_cast<int>(indices.size()));
+        return fetch_blocks_result(columns, request,
+                                   static_cast<int>(indices.size()));
       }
       groups.push_back({rg, {}});
     }
@@ -727,26 +793,25 @@ TablePtr BufferPoolForwardStore::fetch(const std::vector<std::string> &columns,
   for (size_t i = 0; i < columns.size(); ++i) {
     column_ids[i] = physic_schema_->GetFieldIndex(columns[i]);
     fields.push_back(physic_schema_->field(column_ids[i]));
-    auto builder = arrow::MakeBuilder(fields.back()->type());
-    if (!builder.ok() || !(*builder)->Reserve(indices.size()).ok())
-      return nullptr;
-    builders.push_back(std::move(*builder));
+    ARROW_ASSIGN_OR_RAISE(auto builder,
+                          arrow::MakeBuilder(fields.back()->type()));
+    ARROW_RETURN_NOT_OK(builder->Reserve(indices.size()));
+    builders.push_back(std::move(builder));
   }
 
   for (const auto &group : groups) {
     detail::SelectedRowsPlan plan(group.rows);
     for (size_t i = 0; i < columns.size(); ++i) {
-      if (!GatherColumn(*file_context_, column_ids[i], group.id,
-                        row_group_row_nums_[group.id], plan, builders[i].get()))
-        return nullptr;
+      ARROW_RETURN_NOT_OK(GatherColumn(*file_context_, column_ids[i], group.id,
+                                       row_group_row_nums_[group.id], plan,
+                                       builders[i].get()));
     }
   }
   arrow::ArrayVector arrays;
   arrays.reserve(columns.size());
   for (auto &builder : builders) {
-    auto array = builder->Finish();
-    if (!array.ok()) return nullptr;
-    arrays.push_back(std::move(*array));
+    ARROW_ASSIGN_OR_RAISE(auto array, builder->Finish());
+    arrays.push_back(std::move(array));
   }
   return arrow::Table::Make(arrow::schema(std::move(fields)), std::move(arrays),
                             indices.size());
@@ -754,12 +819,17 @@ TablePtr BufferPoolForwardStore::fetch(const std::vector<std::string> &columns,
 
 ExecBatchPtr BufferPoolForwardStore::fetch(
     const std::vector<std::string> &columns, int index) {
+  return fetch_result(columns, index).ValueOr(nullptr);
+}
+
+arrow::Result<ExecBatchPtr> BufferPoolForwardStore::fetch_result(
+    const std::vector<std::string> &columns, int index) {
   if (columns.empty()) {
     LOG_ERROR("Empty columns");
-    return nullptr;
+    return arrow::Status::Invalid("Empty columns");
   }
   if (index < 0 || index >= num_rows_) {
-    return nullptr;
+    return arrow::Status::IndexError("Row index out of range");
   }
 
   // Resolving each physical column also validates the projection.
@@ -769,7 +839,7 @@ ExecBatchPtr BufferPoolForwardStore::fetch(
     int idx = physic_schema_->GetFieldIndex(col);
     if (idx == -1) {
       LOG_ERROR("Unknown column: %s", col.c_str());
-      return nullptr;
+      return arrow::Status::Invalid("Unknown column: ", col);
     }
     col_indices.push_back(idx);
   }
@@ -777,35 +847,38 @@ ExecBatchPtr BufferPoolForwardStore::fetch(
   int rg_id = find_row_group_for_row(index);
   int64_t offset = get_row_group_offset(rg_id);
 
-  auto &pool = ParquetBufferPool::get_instance();
   std::vector<arrow::Datum> scalars;
   scalars.reserve(col_indices.size());
   for (int column : col_indices) {
-    const bool copied = pool.read_owned_column(
-        *file_context_, column, rg_id, [&](const arrow::ChunkedArray &data) {
-          if (data.length() != row_group_row_nums_[rg_id]) return false;
-          int64_t row = index - offset;
-          for (const auto &chunk : data.chunks()) {
-            if (row >= chunk->length()) {
-              row -= chunk->length();
-              continue;
-            }
-            auto scalar = ReadOwnedScalar(*chunk, row);
-            if (!scalar) {
-              // Nested scalars can alias child buffers. Copy just this row
-              // before releasing the pin or the temporary decoded column.
-              auto owned = arrow::Concatenate({chunk->Slice(row, 1)});
-              if (!owned.ok()) return false;
-              auto result = (*owned)->GetScalar(0);
-              if (!result.ok()) return false;
-              scalar = std::move(*result);
-            }
-            scalars.emplace_back(std::move(scalar));
-            return true;
-          }
-          return false;
-        });
-    if (!copied) return nullptr;
+    arrow::Status copy_status;
+    ARROW_ASSIGN_OR_RAISE(
+        const bool copied,
+        ReadRow(*file_context_, column, rg_id, row_group_row_nums_[rg_id],
+                index - offset, /*allow_inline=*/false,
+                [&](const arrow::Array &chunk, int64_t row) {
+                  auto scalar = ReadOwnedScalar(chunk, row);
+                  if (!scalar) {
+                    // Nested scalars can alias child buffers. Copy just this
+                    // row.
+                    auto owned = arrow::Concatenate({chunk.Slice(row, 1)});
+                    if (!owned.ok()) {
+                      copy_status = owned.status();
+                      return false;
+                    }
+                    auto result = (*owned)->GetScalar(0);
+                    if (!result.ok()) {
+                      copy_status = result.status();
+                      return false;
+                    }
+                    scalar = std::move(*result);
+                  }
+                  scalars.emplace_back(std::move(scalar));
+                  return true;
+                }));
+    if (!copied) {
+      ARROW_RETURN_NOT_OK(copy_status);
+      return arrow::Status::ExecutionError("Failed to read Parquet row");
+    }
   }
 
   return std::make_shared<arrow::compute::ExecBatch>(std::move(scalars), 1);
@@ -815,10 +888,18 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
     const std::vector<std::string> &columns,
     const std::shared_ptr<arrow::Schema> &schema, int index,
     std::optional<uint64_t> known_doc_id) {
+  return fetch_doc_result(columns, schema, index, known_doc_id)
+      .ValueOr(nullptr);
+}
+
+arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
+    const std::vector<std::string> &columns,
+    const std::shared_ptr<arrow::Schema> &schema, int index,
+    std::optional<uint64_t> known_doc_id) {
   if (index < 0 || index >= num_rows_ || columns.size() < 2 || !schema ||
       schema->num_fields() != static_cast<int>(columns.size()) ||
       columns[0] != GLOBAL_DOC_ID || columns[1] != USER_ID) {
-    return nullptr;
+    return std::shared_ptr<Doc>(nullptr);
   }
   std::vector<int> selected(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
@@ -826,20 +907,20 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
     if (column < 0 || schema->field(i)->name() != columns[i] ||
         !schema->field(i)->type()->Equals(
             physic_schema_->field(column)->type())) {
-      return nullptr;
+      return std::shared_ptr<Doc>(nullptr);
     }
     const auto &field_type = schema->field(i)->type();
     const auto type = field_type->id();
     if ((i == 0 && type != arrow::Type::UINT64) ||
         (i == 1 && type != arrow::Type::STRING)) {
-      return nullptr;
+      return std::shared_ptr<Doc>(nullptr);
     }
     if (type == arrow::Type::LIST) {
       const auto &list_type = static_cast<const arrow::ListType &>(*field_type);
       if (!SupportsDirectDocValues(list_type.value_type()->id()))
-        return nullptr;
+        return std::shared_ptr<Doc>(nullptr);
     } else if (!SupportsDirectDocValues(type)) {
-      return nullptr;
+      return std::shared_ptr<Doc>(nullptr);
     }
     selected[i] = column;
   }
@@ -853,25 +934,17 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
       continue;
     }
     DocFieldValue value;
-    const bool read = ParquetBufferPool::get_instance().read_owned_column(
-        *file_context_, selected[i], group,
-        [&](const arrow::ChunkedArray &column) {
-          if (column.length() != row_group_row_nums_[group]) return false;
-          int64_t row = local_row;
-          for (const auto &chunk : column.chunks()) {
-            if (row >= chunk->length()) {
-              row -= chunk->length();
-              continue;
-            }
-            if (chunk->IsNull(row)) return i >= 2;
-            return ReadDocFieldValue(*chunk, row, scratch, sizeof(scratch),
-                                     columns[i], *doc, value);
-          }
-          return false;
-        },
-        schema->fields()[i]->type()->id() == arrow::Type::LIST ? -1
-                                                               : local_row);
-    if (!read) return nullptr;
+    ARROW_ASSIGN_OR_RAISE(
+        const bool read,
+        ReadRow(*file_context_, selected[i], group, row_group_row_nums_[group],
+                local_row,
+                schema->fields()[i]->type()->id() != arrow::Type::LIST,
+                [&](const arrow::Array &chunk, int64_t row) {
+                  if (chunk.IsNull(row)) return i >= 2;
+                  return ReadDocFieldValue(chunk, row, scratch, sizeof(scratch),
+                                           columns[i], *doc, value);
+                }));
+    if (!read) return std::shared_ptr<Doc>(nullptr);
 
     // String allocation and the Doc's field map stay outside the shard lock.
     std::visit(

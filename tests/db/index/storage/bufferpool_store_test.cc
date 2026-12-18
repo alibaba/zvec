@@ -1134,8 +1134,10 @@ TEST_F(BufferPoolStoreTest, IOErrorPropagationAndScanRetry) {
     auto ok = [](const arrow::ChunkedArray &d) { return d.length() == 4; };
     barrier->calls = 0;
     barrier->fail_on_call = 1;
-    EXPECT_FALSE(
-        ParquetBufferPool::get_instance().read_owned_column(*ctx, 0, 0, ok, 0));
+    arrow::Status failure;
+    EXPECT_FALSE(ParquetBufferPool::get_instance().read_owned_column(
+        *ctx, 0, 0, ok, 0, &failure));
+    EXPECT_TRUE(failure.IsIOError()) << failure.ToString();
     EXPECT_EQ(barrier->calls, 1);
     EXPECT_EQ(Peer::active_loads(), 0u);
     EXPECT_TRUE(

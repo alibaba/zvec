@@ -231,6 +231,64 @@ TEST_F(SharedBuildInputTest, FailedMergePreservesDirectInputAndRetriesCleanly) {
   verify_reopened(*ivf_param, dst, bp, kDim, kCount, 10.0F);
 }
 
+TEST_F(SharedBuildInputTest, IvfMergeUsesTargetBudgetAndCanRetry) {
+  using namespace core_interface;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr uint32_t dim = 256, count = 512;
+  // A dense, consecutive MMAP source has no sparse key table. The BP
+  // destination must still budget its own 512 KiB coarse training matrix.
+  auto source =
+      build_flat_source(directory_ / "coarse.flat", dim, count, 10.f, mmap);
+  for (bool pq : {false, true}) {
+    SCOPED_TRACE(pq);
+    auto options = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(dim)
+                       .with_n_list(3)
+                       .with_n_iters(2);
+    if (pq) options.with_quantizer_param(PqQuantizerParam(4, 4));
+    auto param = options.build();
+    const auto path = directory_ / (pq ? "coarse_pq.ivf" : "coarse.ivf");
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0,
+              target->open(ailego::FileHelper::PathToUtf8(path), {bp, true}));
+    {
+      ailego::MemoryReservation filler;
+      reserve_all_except(&filler, 128UL << 10);
+      EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, {}));
+      EXPECT_FALSE(target->is_trained());
+      EXPECT_FALSE(fs::exists(path));
+    }
+    ASSERT_EQ(0, target->merge({source}, {}));
+    ASSERT_EQ(count, target->get_doc_count());
+    // Fetch returns reconstructed values for PQ. Compare those bytes
+    // across reopen, and also compare raw postings with the source.
+    auto snapshot = [&](const Index::Pointer &index) {
+      std::vector<std::string> rows;
+      for (uint32_t id : {0U, count / 2, count - 1}) {
+        VectorDataBuffer data;
+        EXPECT_EQ(0, index->fetch(id, &data));
+        rows.push_back(std::get<DenseVectorBuffer>(data.vector_buffer).data);
+        EXPECT_EQ(dim * sizeof(float), rows.back().size());
+        if (!pq) EXPECT_EQ(as_bytes(make_row(dim, id, 10.f)), rows.back());
+      }
+      return rows;
+    };
+    auto before = snapshot(target);
+    ASSERT_EQ(0, target->close());
+    auto reopened = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(path),
+                                {bp, false, true}));
+    EXPECT_EQ(count, reopened->get_doc_count());
+    EXPECT_EQ(before, snapshot(reopened));
+    ASSERT_EQ(0, reopened->close());
+  }
+  ASSERT_EQ(0, source->close());
+}
+
 TEST_F(SharedBuildInputTest,
        ExistingTargetOverwritePreservesInodeAndRespectsBufferPoolBudget) {
   using namespace core_interface;
