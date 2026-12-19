@@ -79,6 +79,10 @@ class IVFCentroidIndex {
                               IndexSearcher::Context::Pointer &context,
                               uint32_t *centroid);
 
+  //! Assign a contiguous batch of already transformed build vectors.
+  int search_nearest_centroids(const void *queries, size_t len, uint32_t count,
+                               uint32_t *centroids);
+
   //! Transform Data and Search the nearest point, called while adding record
   uint32_t transform_and_search_nearest_centroid(
       const void *record, const IndexQueryMeta &rmeta,

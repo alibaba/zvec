@@ -147,6 +147,40 @@ TEST(IVFCentroidIndexBudget, SmallFlatPackageUsesAvailableHeadroom) {
     EXPECT_EQ(!tight, index.data() != nullptr);
     if (!tight) EXPECT_GE(pool.external_used() - baseline, index.size());
     EXPECT_GT(index.size(), 768UL << 10);
+
+    std::vector<float> queries(10 * meta.dimension());
+    for (size_t i = 0; i < 10; ++i)
+      queries[i * meta.dimension()] = static_cast<float>((79 * i + 9) % 256);
+    for (uint32_t count : {10U, 3U}) {
+      std::vector<uint32_t> labels(count);
+      ASSERT_EQ(0, index.search_nearest_centroids(
+                       queries.data(), meta.element_size(), count, labels.data()));
+      IndexSearcher::Context::Pointer context;
+      for (uint32_t i = 0; i < count; ++i) {
+        uint32_t scalar = 0;
+        ASSERT_EQ(0, index.search_nearest_centroid(
+                         queries.data() + i * meta.dimension(),
+                         meta.element_size(), context, &scalar));
+        EXPECT_EQ((79 * i + 9) % 256, labels[i]);
+        EXPECT_EQ(scalar, labels[i]);
+      }
+    }
+    if (!tight) {
+      // Scalar assignment can still read the resident index when the extra
+      // batch workspace is denied. Optional work must not stall the builder.
+      MemoryReservation pressure;
+      pressure.add(pool.available());
+      const auto timeouts = pool.stats().capacity_wait_timeouts;
+      uint32_t labels[10]{};
+      EXPECT_EQ(IndexError_NoMemory, index.search_nearest_centroids(
+                                         queries.data(), meta.element_size(),
+                                         10, labels));
+      IndexSearcher::Context::Pointer context;
+      ASSERT_EQ(0, index.search_nearest_centroid(
+                       queries.data(), meta.element_size(), context, labels));
+      EXPECT_EQ(9u, labels[0]);
+      EXPECT_EQ(timeouts, pool.stats().capacity_wait_timeouts);
+    }
     EXPECT_LE(pool.committed(), pool.capacity());
   }
   EXPECT_EQ(baseline, pool.external_used());

@@ -973,21 +973,37 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params, bool budgeted) {
 
 void IVFBuilder::label(const char *vectors, size_t element_size,
                        uint32_t first_id, size_t count) try {
-  IndexSearcher::Context::Pointer context;
+  if (err_code_.load() != 0) return;
+  std::array<uint32_t, kBatchSize> centroids;
+  int ret = IndexError_Unsupported;
+  if (budget_workspace_ && count > 1) {
+    ret = centroid_index_->search_nearest_centroids(
+        vectors, element_size, static_cast<uint32_t>(count), centroids.data());
+  }
+  if (ret == IndexError_Unsupported || ret == IndexError_NotImplemented ||
+      ret == IndexError_NoMemory) {
+    IndexSearcher::Context::Pointer context;
+    for (size_t i = 0; i < count; ++i) {
+      if (err_code_.load() != 0) return;
+      ret = centroid_index_->search_nearest_centroid(
+          vectors + i * element_size, element_size, context, &centroids[i]);
+      if (ret != 0) break;
+    }
+  }
+  if (ret != 0) {
+    record_error(ret);
+    return;
+  }
   std::array<IVFBuildRecords::Record, kBatchSize> records;
   for (size_t i = 0; i < count; ++i) {
-    if (err_code_.load() != 0) return;
-    uint32_t centroid = 0;
-    const int ret = centroid_index_->search_nearest_centroid(
-        vectors + i * element_size, element_size, context, &centroid);
-    if (ret != 0 || centroid >= centroid_index_->centroids_count()) {
-      record_error(ret != 0 ? ret : IndexError_InvalidFormat);
+    if (centroids[i] >= centroid_index_->centroids_count()) {
+      record_error(IndexError_InvalidFormat);
       return;
     }
-    records[i] = {centroid, first_id + static_cast<uint32_t>(i)};
+    records[i] = {centroids[i], first_id + static_cast<uint32_t>(i)};
   }
   if (budget_workspace_) {
-    const int ret = label_records_.write(first_id, records.data(), count);
+    ret = label_records_.write(first_id, records.data(), count);
     if (ret != 0) {
       record_error(ret);
       return;

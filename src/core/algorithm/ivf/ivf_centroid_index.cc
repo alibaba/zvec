@@ -18,6 +18,7 @@
 #include <ailego/pattern/defer.h>
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_framework.h>
+#include <zvec/turbo/batch_topk.h>
 #include "algorithm/flat/flat_utility.h"
 #include "metric/metric_params.h"
 #include "quantizer/distance_quantizer.h"
@@ -336,6 +337,47 @@ int IVFCentroidIndex::search_nearest_centroid(
   if (result.empty()) return IndexError_Runtime;
   *centroid = static_cast<uint32_t>(result.front().key());
   return 0;
+}
+
+int IVFCentroidIndex::search_nearest_centroids(
+    const void *queries, size_t len, uint32_t count, uint32_t *centroids) try {
+  if (!count || len != meta_.element_size()) return IndexError_InvalidArgument;
+  if (builder_class_ != kDefaultBuilder || !quantizer_class_.empty() ||
+      searcher_class_ != meta_.searcher_name() ||
+      meta_.major_order() == IndexMeta::MO_COLUMN) {
+    return IndexError_Unsupported;
+  }
+
+  // Bound the extra per-query Flat top-1 heaps and optional preprocessing
+  // buffer. Release both context and charge before retrying scalar assignment.
+  ailego::MemoryReservation workspace;
+  constexpr size_t kTopOneBytes = sizeof(turbo::BatchTopK) +
+                                  sizeof(IndexDocumentHeap) +
+                                  sizeof(IndexDocument);
+  if (len > SIZE_MAX - kTopOneBytes ||
+      count > SIZE_MAX / (kTopOneBytes + len))
+    return IndexError_Overflow;
+  IndexSearcher::Context::Pointer context;
+  int ret = IndexError_NoMemory;
+  // Batching is optional. Never wait for reclamation to admit its scratch.
+  workspace.add_for_allocation<false>(count * (kTopOneBytes + len), [&] {
+    context = searcher_->create_context();
+    if (!context) return;
+    context->set_topk(1);
+    IndexQueryMeta qmeta(meta_.data_type(), meta_.dimension());
+    ret = searcher_->search_impl(queries, qmeta, count, context);
+  });
+  if (ret != 0) return ret;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto &result = context->result(i);
+    if (result.empty()) return IndexError_Runtime;
+    if (result.front().key() >= centroids_count_)
+      return IndexError_InvalidFormat;
+    centroids[i] = static_cast<uint32_t>(result.front().key());
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 uint32_t IVFCentroidIndex::transform_and_search_nearest_centroid(
