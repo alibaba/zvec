@@ -2066,21 +2066,24 @@ TEST(PlanLifetimeTest, PostManifestCommitOomPreservesCommittedFtsIndex) {
     return max_ver;
   };
 
-  // Use a long temp prefix (>22 bytes) so std::filesystem::path(current_path)
-  // in VersionManager::save_locked() -> RemoveFile() allocates beyond SSO, and
-  // a 227-byte collection name so CollectionSchema copies in reload_fts_index()
-  // allocate a distinctive non-power-of-2 size in [228, 248] across all STLs
-  // (avoiding noexcept third-party destructors).
+  // Use a temp prefix > 22 bytes so std::filesystem::path(current_path) in
+  // VersionManager::save_locked() -> RemoveFile() allocates beyond SSO, and a
+  // 1402-byte padded JSON extra_params on "title" so CollectionSchema cloning
+  // in reload_fts_index() allocates a distinctive non-power-of-2 size in
+  // [1403, 1424] across all STLs — well above Windows UTF-16 file paths inside
+  // RocksDB::Close() (MAX_PATH * 2 = 520).
   ScopedTempDir tmp("fts_post_manifest_commit_oom_recovery");
   ASSERT_TRUE(tmp.ok());
   const std::string col_path = tmp.path() + "/collection_dir";
 
-  const std::string unique_schema_name(227, 'm');
-  CollectionSchema schema(unique_schema_name);
+  auto padded_title_fts = std::make_shared<FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"lowercase"},
+      "{" + std::string(1400, ' ') + "}");
+  CollectionSchema schema("fts_post_manifest_oom");
   schema.set_max_doc_count_per_segment(1000);
   ASSERT_TRUE(schema
                   .add_field(std::make_shared<FieldSchema>(
-                      "title", DataType::STRING, false, fts_params))
+                      "title", DataType::STRING, false, padded_title_fts))
                   .ok());
   ASSERT_TRUE(schema
                   .add_field(std::make_shared<FieldSchema>(
@@ -2200,8 +2203,8 @@ TEST(PlanLifetimeTest, PostManifestCommitOomPreservesCommittedFtsIndex) {
       g_fail_alloc_once_path_nonempty = next_manifest.c_str();
       g_fail_alloc_require_path_missing = prev_manifest.c_str();
       g_fail_alloc_after_path_countdown = 1;
-      g_fail_alloc_after_path_min_size = 228;
-      g_fail_alloc_after_path_max_size = 248;
+      g_fail_alloc_after_path_min_size = 1403;
+      g_fail_alloc_after_path_max_size = 1424;
       try {
         (void)col->create_index("content", fts_params);
       } catch (const std::bad_alloc &) {
@@ -2244,8 +2247,8 @@ TEST(PlanLifetimeTest, PostManifestCommitOomPreservesCommittedFtsIndex) {
       g_fail_alloc_once_path_nonempty = next_manifest.c_str();
       g_fail_alloc_require_path_missing = prev_manifest.c_str();
       g_fail_alloc_after_path_countdown = 1;
-      g_fail_alloc_after_path_min_size = 228;
-      g_fail_alloc_after_path_max_size = 248;
+      g_fail_alloc_after_path_min_size = 1403;
+      g_fail_alloc_after_path_max_size = 1424;
       try {
         (void)col->drop_index("content");
       } catch (const std::bad_alloc &) {

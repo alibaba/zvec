@@ -354,10 +354,10 @@ Status RocksdbContext::close() {
   }
 
   delete_cf_handles();
+  auto db = std::move(db_);
 
-  if (auto s = db_->Close(); s.ok()) {
+  if (auto s = db->Close(); s.ok()) {
     LOG_DEBUG("Closed RocksDB[%s]", db_path_.c_str());
-    db_.reset();
     return Status::OK();
   } else {
     LOG_ERROR("Failed to close RocksDB[%s], code[%d], reason[%s]",
@@ -657,10 +657,10 @@ rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf) {
 
 
 void RocksdbContext::delete_cf_handles() {
-  for (auto cf : cf_handles_) {
+  auto handles = std::move(cf_handles_);
+  for (auto cf : handles) {
     db_->DestroyColumnFamilyHandle(cf);
   }
-  cf_handles_.clear();
 }
 
 
