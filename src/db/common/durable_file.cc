@@ -91,17 +91,43 @@ Status SyncDirectoryPath(const std::string &path) {
   do {
     result = ::fsync(fd);
   } while (result < 0 && errno == EINTR);
-  auto status = result == 0 ? Status::OK() : IoError("Sync", path);
+  Status status = Status::OK();
+  if (result != 0) {
+    if (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP) {
+      status = Status::NotSupported("Directory sync unsupported: ", path);
+    } else {
+      status = IoError("Sync", path);
+    }
+  }
   ::close(fd);
   return status;
 }
 #endif
 
+DurableFile::Outcome AllowUnsupportedDirectorySync(
+    DurableFile::Outcome outcome, const std::string &destination) {
+  const auto &status = outcome.status;
+  if (outcome.renamed && status.code() == StatusCode::NOT_SUPPORTED) {
+    // The file has been synced and published. Only directory sync may be
+    // unavailable, so keep the snapshot usable and warn once per process.
+    static std::once_flag warned;
+    std::call_once(warned, [&] {
+      LOG_WARN(
+          "Directory sync unsupported for [%s], continuing with best-effort "
+          "directory durability: %s",
+          destination.c_str(), status.message().c_str());
+    });
+    return {Status::OK(), true};
+  }
+  return outcome;
+}
+
 }  // namespace
 
 DurableFile::Outcome DurableFile::Replace(const std::string &destination,
                                           std::string_view contents,
-                                          const Hook &hook) {
+                                          const Hook &hook,
+                                          DirectorySync policy) {
   if (!ValidDestination(destination)) {
     return {Status::InvalidArgument("Invalid destination: ", destination),
             false};
@@ -125,6 +151,9 @@ DurableFile::Outcome DurableFile::Replace(const std::string &destination,
   auto outcome = Publish(std::move(writer), pending, destination, hook, true);
   if (!outcome.status.ok() && !outcome.renamed) {
     ailego::File::Delete(pending);
+  }
+  if (policy == DirectorySync::kBestEffort) {
+    return AllowUnsupportedDirectorySync(std::move(outcome), destination);
   }
   return outcome;
 }
@@ -151,7 +180,50 @@ DurableFile::Outcome DurableFile::CreateNew(const std::string &destination,
   if (!status.ok()) {
     return {status, false};
   }
-  return Publish(std::move(writer), staged.path(), destination, hook, false);
+  return AllowUnsupportedDirectorySync(
+      Publish(std::move(writer), staged.path(), destination, hook, false),
+      destination);
+}
+
+DurableFile::Outcome DurableFile::PublishNew(const std::string &prepared,
+                                             const std::string &destination,
+                                             const Hook &hook) {
+  if (!ValidDestination(prepared) || !ValidDestination(destination)) {
+    return {Status::InvalidArgument("Invalid publication paths"), false};
+  }
+  ailego::File file;
+  if (!file.open(prepared, false)) {
+    return {IoError("Open for publication", prepared), false};
+  }
+  return Publish(std::move(file), prepared, destination, hook, false);
+}
+
+DurableFile::Outcome DurableFile::PublishNew(ailego::File writer,
+                                             const std::string &prepared,
+                                             const std::string &destination,
+                                             const Hook &hook) {
+  if (!ValidDestination(prepared) || !ValidDestination(destination)) {
+    return {Status::InvalidArgument("Invalid publication paths"), false};
+  }
+  return Publish(std::move(writer), prepared, destination, hook, false);
+}
+
+Status DurableFile::SyncPath(const std::string &path) {
+  ailego::File file;
+#if defined(_WIN32) || defined(_WIN64)
+  // FlushFileBuffers requires a writable handle.
+  constexpr bool read_only = false;
+#else
+  constexpr bool read_only = true;
+#endif
+  if (!file.open(path, read_only)) {
+    return IoError("Open for sync", path);
+  }
+  auto status = Sync(file, path);
+  if (!file.close_checked() && status.ok()) {
+    return IoError("Close", path);
+  }
+  return status;
 }
 
 Status DurableFile::InstallNew(const std::string &prepared,
@@ -247,18 +319,6 @@ DurableFile::Outcome DurableFile::Publish(ailego::File writer,
   if (status.ok()) {
     status =
         SyncDirectory(ailego::FileHelper::PathToUtf8(ParentDirectory(target)));
-  }
-  if (status.code() == StatusCode::NOT_SUPPORTED) {
-    // The file has been synced and published. Only directory sync may be
-    // unavailable, so keep the snapshot usable and warn once per process.
-    static std::once_flag warned;
-    std::call_once(warned, [&] {
-      LOG_WARN(
-          "Directory sync unsupported for [%s], continuing with best-effort "
-          "directory durability: %s",
-          destination.c_str(), status.message().c_str());
-    });
-    return {Status::OK(), true};
   }
   return {status, true};
 }

@@ -37,7 +37,8 @@ class DocFilter : public IndexFilter {
             std::unique_ptr<arrow::compute::Expression> forward_filter)
       : segment_(std::move(segment)),
         query_info_(std::move(query_info)),
-        delete_filter_(segment_->get_filter()),
+        delete_filter_(
+            segment_->get_filter(query_info_->fts_cond_info() != nullptr)),
         invert_cond_(query_info_->invert_cond()),
         forward_plan_(std::move(forward_plan)),
         forward_filter_expr_(std::move(forward_filter)) {}
@@ -53,6 +54,12 @@ class DocFilter : public IndexFilter {
   std::optional<std::vector<uint64_t>> get_bf_by_keys_and_update(float ratio);
 
   bool empty() const;
+
+  // Deletes, inverted results and materialized forward predicates are
+  // stable membership tests. Keep row-wise predicates on the pushdown path.
+  bool bitmap_only() const {
+    return !forward_filter_expr_;
+  }
 
   TablePtr fetch_group_field(const std::string &field, int row) const {
     if (read_error_ != StatusCode::OK) return nullptr;

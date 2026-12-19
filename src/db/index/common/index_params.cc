@@ -306,6 +306,35 @@ Result<std::shared_ptr<fts::TokenizerPipeline>> AcquireFtsPipeline(
   return prepared->get();
 }
 
+Result<size_t> FtsAnalysisMetadataBytes(const FtsIndexParams &params,
+                                        size_t limit) {
+  size_t total = 1024;
+  auto charge = [&](size_t count, size_t size) {
+    if (total > limit || count > (limit - total) / size) {
+      return false;
+    }
+    total += count * size;
+    return true;
+  };
+  // Include the pipeline, its ordered filters and simultaneous capacities
+  // during identity encoding. A shared analyzer incurs this charge once.
+  bool fits = charge(params.tokenizer_name().size(), 4) &&
+              charge(params.extra_params().size(), 4) &&
+              charge(params.filters().size(), 128);
+  for (const auto &filter : params.filters()) {
+    if (!fits || !charge(filter.size(), 4)) {
+      fits = false;
+      break;
+    }
+  }
+  if (!fits) {
+    return tl::make_unexpected(
+        Status{StatusCode::RESOURCE_EXHAUSTED,
+               "FTS analysis metadata budget exhausted"});
+  }
+  return total;
+}
+
 }  // namespace detail
 
 }  // namespace zvec

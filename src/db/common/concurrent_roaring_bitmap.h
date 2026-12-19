@@ -203,7 +203,8 @@ class ConcurrentRoaringBitmap64 {
   bool contains(size_t pos) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     if (is_32bit_) {
-      return bitmap32_->contains(static_cast<uint32_t>(pos));
+      return pos <= UINT32_MAX &&
+             bitmap32_->contains(static_cast<uint32_t>(pos));
     } else {
       return bitmap64_->contains(static_cast<uint64_t>(pos));
     }
@@ -230,8 +231,15 @@ class ConcurrentRoaringBitmap64 {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     uint64_t max_rank{0}, min_rank{0};
     if (is_32bit_) {
-      max_rank = bitmap32_->rank(max_doc_id);
-      min_rank = min_doc_id <= 0 ? 0 : bitmap32_->rank(min_doc_id - 1);
+      if (min_doc_id > UINT32_MAX) {
+        return 0;
+      }
+      max_rank = bitmap32_->rank(max_doc_id > UINT32_MAX
+                                     ? UINT32_MAX
+                                     : static_cast<uint32_t>(max_doc_id));
+      min_rank = min_doc_id == 0
+                     ? 0
+                     : bitmap32_->rank(static_cast<uint32_t>(min_doc_id - 1));
     } else {
       max_rank = bitmap64_->rank(max_doc_id);
       min_rank = min_doc_id <= 0 ? 0 : bitmap64_->rank(min_doc_id - 1);

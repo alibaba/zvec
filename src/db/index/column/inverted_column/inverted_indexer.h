@@ -22,6 +22,9 @@
 
 namespace zvec {
 
+namespace fts {
+class FtsFileOwner;
+}
 
 class InvertedIndexer {
  public:
@@ -46,10 +49,14 @@ class InvertedIndexer {
                            const std::string &working_dir,
                            const bool create_dir_if_missing,
                            const std::vector<FieldSchema> &fields,
-                           bool read_only) {
+                           bool read_only, Status *open_status = nullptr) {
     Ptr indexer =
         std::make_shared<InvertedIndexer>(collection_name, working_dir, fields);
-    if (indexer->open(create_dir_if_missing, read_only).ok()) {
+    auto status = indexer->open(create_dir_if_missing, read_only);
+    if (open_status) {
+      *open_status = status;
+    }
+    if (status.ok()) {
       return indexer;
     } else {
       return nullptr;
@@ -66,11 +73,21 @@ class InvertedIndexer {
   }
 
 
+  bool read_only() const {
+    return rocksdb_context_.read_only();
+  }
+
   Status flush();
 
   Status create_snapshot(const std::string &snapshot_dir);
 
   Status seal(const std::vector<std::string> &field_names = {});
+
+  // Readers can retain this context after its segment installs another
+  // generation. Release the directory only after the native DB is closed.
+  void pin_directory(std::shared_ptr<fts::FtsFileOwner> owner) {
+    directory_owner_ = std::move(owner);
+  }
 
   Status create_column_indexer(const FieldSchema &field);
 
@@ -110,6 +127,7 @@ class InvertedIndexer {
 
 
  private:
+  std::shared_ptr<fts::FtsFileOwner> directory_owner_;
   const std::string collection_name_;
   const std::string working_dir_;
   std::vector<FieldSchema> fields_;

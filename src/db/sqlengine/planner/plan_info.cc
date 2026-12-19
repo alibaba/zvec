@@ -15,6 +15,8 @@
 #include "plan_info.h"
 #include <arrow/api.h>
 #include <zvec/ailego/pattern/expected.hpp>
+#include "db/common/error_code.h"
+#include "db/sqlengine/common/util.h"
 
 namespace zvec::sqlengine {
 namespace {
@@ -64,8 +66,8 @@ Result<PlanInfo::Reader> PlanInfo::execute_to_reader() {
       kCompletionFactory, {root}, arrow::acero::ExecNodeOptions{}, root.label};
   auto res = arrow::acero::DeclarationToReader(std::move(declaration));
   if (!res.ok()) {
-    return tl::make_unexpected(Status::InternalError(
-        "execute plan_info failed: ", res.status().ToString()));
+    return tl::make_unexpected(
+        FromArrowError(res.status(), "execute plan_info failed: "));
   }
   return res.MoveValueUnsafe();
 }

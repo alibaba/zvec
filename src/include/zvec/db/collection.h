@@ -79,6 +79,12 @@ class ZVEC_API Collection {
 
   virtual Status drop_index(const std::string &column_name) = 0;
 
+  // Optimizing a collection with legacy RocksDB FTS indexes also upgrades
+  // its writer and disk format. Older releases cannot reopen it, even if
+  // later compaction fails. Back up the closed collection directory first.
+  // To downgrade, restore that backup and replay subsequent changes.
+  // Legacy terms over 4,000 bytes must be reindexed before upgrading.
+  // The new writer accepts serialized rows up to 64 MiB minus 84 bytes.
   virtual Status optimize(const OptimizeOptions &options = OptimizeOptions{
                               0}) = 0;
 
