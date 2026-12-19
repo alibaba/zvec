@@ -92,6 +92,34 @@ class TestPyDoc:
         assert doc.vector("dense") == [1, 2, 3]
         assert json.loads(repr(doc))["vectors"]["dense"] == [1, 2, 3]
 
+    def test_missing_field_and_vector_return_none(self):
+        doc = Doc(id="1")
+        assert doc.field("author") is None
+        assert doc.vector("dense") is None
+
+    def test_constructor_copies_fields_and_vectors(self):
+        fields = {"author": "Tom"}
+        dense = [1, 2]
+        sparse = {1: 1.0}
+        vectors = {"dense": dense, "sparse": sparse}
+        doc = Doc(id="1", fields=fields, vectors=vectors)
+
+        fields["author"] = "Jerry"
+        dense.append(3)
+        sparse[2] = 2.0
+        vectors["extra"] = [4]
+
+        assert doc.field("author") == "Tom"
+        assert doc.vector("dense") == [1, 2]
+        assert doc.vector("sparse") == {1: 1.0}
+        assert not doc.has_vector("extra")
+
+        replaced = doc._replace(score=0.5)
+        replaced.fields["author"] = "Jerry"
+        replaced.vector("dense").append(3)
+        assert doc.field("author") == "Tom"
+        assert doc.vector("dense") == [1, 2]
+
 
 # ----------------------------
 # CppDoc Test Case
