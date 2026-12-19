@@ -3055,33 +3055,28 @@ TEST_F(FtsFieldTest, FilteredOrAndTermTopKMatchBatchAcrossModes) {
             or_terms.emplace_back(&entries[i], terms_list[i].second);
           }
 
-          // Exact reference by scanning postings in doc order.
-          std::vector<float> exact_scores(kRows, 0.0f);
-          for (size_t i = 0; i < entries.size(); ++i) {
-            const float weight =
-                terms_list[i].second *
-                stats.idf(entries[i].metadata().document_frequency);
-            auto cur = (*reader)->postings(entries[i]);
-            ASSERT_TRUE(cur);
-            while (true) {
-              auto p = (*cur)->next();
-              ASSERT_TRUE(p);
-              if (!p->has_value()) {
-                break;
-              }
-              if (!filter.is_filtered((*p)->doc)) {
-                exact_scores[(*p)->doc] += BM25Scorer::score_payload(
-                    weight, (*p)->tf, lengths[(*p)->doc], params,
-                    stats.avg_doc_len());
-              }
-            }
+          // Reference via BatchDisjunctionIterator so FP32 evaluation matches
+          // production batch scoring across compilers/targets (no test-side
+          // FMA contraction across clause additions).
+          std::vector<std::pair<FtsReadTerm::Ptr, float>> batch_terms;
+          batch_terms.reserve(terms_list.size());
+          for (const auto &[name, boost] : terms_list) {
+            auto term = (*seg)->lookup(name);
+            ASSERT_TRUE(term && *term);
+            batch_terms.emplace_back(std::move(*term), boost);
           }
-          FtsTopK expected_topk(25);
-          for (uint32_t doc = 0; doc < kRows; ++doc) {
-            if (exact_scores[doc] > 0.0f) {
-              expected_topk.add(doc, exact_scores[doc]);
+          auto batch_iter =
+              CreateBatchDisjunction(std::move(batch_terms), (*seg)->scorer());
+          ASSERT_TRUE(batch_iter && *batch_iter);
+          FtsTopK expected_topk(25, &filter);
+          while (true) {
+            const uint32_t doc = (*batch_iter)->next_doc();
+            if (doc == DocIterator::NO_MORE_DOCS) {
+              break;
             }
+            expected_topk.add(doc, (*batch_iter)->score());
           }
+          ASSERT_TRUE((*batch_iter)->status().ok());
           const auto expected = expected_topk.drain();
 
           FtsTopK actual_topk(25, &filter);
@@ -3092,6 +3087,7 @@ TEST_F(FtsFieldTest, FilteredOrAndTermTopKMatchBatchAcrossModes) {
           const auto actual = actual_topk.drain();
           ASSERT_EQ(expected.size(), actual.size());
           for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_FALSE(filter.is_filtered(actual[i].doc_id));
             EXPECT_EQ(expected[i].doc_id, actual[i].doc_id);
             uint32_t eb = 0, ab = 0;
             std::memcpy(&eb, &expected[i].score, 4);

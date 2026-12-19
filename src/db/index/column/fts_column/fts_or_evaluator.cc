@@ -464,10 +464,21 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
 
   ZVEC_FTS_ALWAYS_INLINE float score_one_fast(float weight, uint32_t tf,
                                               uint32_t dl) const {
-    if (use_lut_ && dl < kOrNormLutSize && tf - 1u < kOrNormLutMaxTf) {
-      return weight * norm_lut_flat_[(tf - 1u) * kOrNormLutSize + dl];
-    }
-    return BM25Scorer::score_payload(weight, tf, dl, params_, avg_dl_);
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    float sc =
+        (use_lut_ && dl < kOrNormLutSize && tf - 1u < kOrNormLutMaxTf)
+            ? weight * norm_lut_flat_[(tf - 1u) * kOrNormLutSize + dl]
+            : BM25Scorer::score_payload(weight, tf, dl, params_, avg_dl_);
+#if !defined(__clang__) && defined(__GNUC__)
+#if defined(__x86_64__) || defined(__i386__)
+    asm("" : "+x"(sc));
+#elif defined(__aarch64__)
+    asm("" : "+w"(sc));
+#endif
+#endif
+    return sc;
   }
 
   ZVEC_FTS_ALWAYS_INLINE float compute_cutoff_lo(size_t rev) const {
