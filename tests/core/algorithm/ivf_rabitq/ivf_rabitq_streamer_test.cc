@@ -638,7 +638,7 @@ TEST_F(IvfRabitqStreamerTest, TestQueryPreparationReusesScratch) {
       EXPECT_EQ(0, reused->g_add());
       EXPECT_EQ(0, reused->g_error());
       EXPECT_EQ(fresh->delta(), reused->delta());
-      EXPECT_EQ(fresh->kbxsumq(), reused->kbxsumq());
+      EXPECT_EQ(fresh->g_kbxsumq(), reused->g_kbxsumq());
       EXPECT_TRUE(std::equal(fresh->lut(),
                              fresh->lut() + reformer->padded_dim() * 8,
                              reused->lut()));
@@ -647,6 +647,34 @@ TEST_F(IvfRabitqStreamerTest, TestQueryPreparationReusesScratch) {
       EXPECT_EQ(fresh->g_add(), reused->g_add());
       EXPECT_EQ(fresh->g_error(), reused->g_error());
     }
+  }
+}
+
+TEST_F(IvfRabitqStreamerTest, TestNonFiniteQueryIsRejected) {
+  auto holder = BuildDirectionalHolder(kDim, 1000UL);
+  for (const std::string metric : {"SquaredEuclidean", "InnerProduct"}) {
+    IndexMeta meta(IndexMeta::DataType::DT_FP32, kDim);
+    meta.set_metric(metric, 0, ailego::Params());
+    std::shared_ptr<IvfRabitqReformer> reformer;
+    BuildLoadedReformer(meta, metric, holder, dir_ + "/NonFinite" + metric,
+                        &reformer);
+    ASSERT_NE(nullptr, reformer);
+
+    IvfRabitqQueryState state;
+    std::vector<float> query(kDim, 1.0f);
+    for (float value : {std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::infinity()}) {
+      query[3] = value;
+      EXPECT_EQ(IndexError_InvalidArgument,
+                reformer->create_query_state(query.data(), &state));
+    }
+    // Finite input that overflows during rotation.
+    query.assign(kDim, std::numeric_limits<float>::max());
+    EXPECT_EQ(IndexError_InvalidArgument,
+              reformer->create_query_state(query.data(), &state));
+    // The state stays usable.
+    query.assign(kDim, 1.0f);
+    EXPECT_EQ(0, reformer->create_query_state(query.data(), &state));
   }
 }
 
