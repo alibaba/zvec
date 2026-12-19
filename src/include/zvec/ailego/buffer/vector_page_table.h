@@ -168,11 +168,11 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
                                version_t version) override {
     if (version == owner_version_ &&
         owner_key < entry_num_.load(std::memory_order_acquire)) {
-      eviction_recovery_needed_.store(true, std::memory_order_release);
       Entry &e = entry_at(owner_key);
-      e.in_evict_queue.store(false, std::memory_order_relaxed);
+      e.in_evict_queue.store(false, std::memory_order_seq_cst);
+      eviction_recovery_needed_.store(true, std::memory_order_release);
       // Reclaim released pages whose queue slot was consumed.
-      if (e.ref_count.load(std::memory_order_acquire) == 0) {
+      if (e.ref_count.load(std::memory_order_seq_cst) == 0) {
         (void)do_evict_block(owner_key, /*force=*/false);
       }
     }
@@ -504,6 +504,9 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
                                  ReadOnlyMetadataEntry *metadata_entries,
                                  size_t count);
   bool do_evict_block(block_id_t block_id, bool force);
+  bool try_requeue_released_block(block_id_t block_id,
+                                  bool reclaim_clean_on_failure,
+                                  bool *recovery_needed = nullptr);
   static version_t next_owner_version();
 
   // Prevent stale queue entries from targeting a reused owner address.
