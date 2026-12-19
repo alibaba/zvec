@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_centroid_index.h"
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <ailego/pattern/defer.h>
@@ -429,7 +430,7 @@ namespace {
 // buffer) and transfers the retained capacity reservation to the index.
 class BudgetedMemoryDumper : public IndexDumper {
  public:
-  BudgetedMemoryDumper() = default;
+  explicit BudgetedMemoryDumper(size_t limit) : limit_(limit) {}
   ~BudgetedMemoryDumper() override = default;
 
   int init(const ailego::Params &) override {
@@ -530,12 +531,16 @@ class BudgetedMemoryDumper : public IndexDumper {
       return 0;
     }
     const size_t needed = buffer_.size() + len;
+    if (needed > limit_) {
+      error_ = IndexError_NoMemory;
+      return 0;
+    }
     if (needed > buffer_.capacity()) {
       size_t next = buffer_.capacity();
       next = next <= std::numeric_limits<size_t>::max() / 2
                  ? next * 2
                  : std::numeric_limits<size_t>::max();
-      next = std::max(next, needed);
+      next = std::min(limit_, std::max(next, needed));
       try {
         ailego::ReserveVectorCapacity(buffer_, memory_, next);
       } catch (const std::bad_alloc &) {
@@ -548,6 +553,7 @@ class BudgetedMemoryDumper : public IndexDumper {
     return len;
   }
 
+  const size_t limit_;
   // Declare memory_ before buffer_ so memory_ is released only after buffer_
   // is destroyed if close() never transfers ownership to IndexMemory.
   ailego::MemoryReservation memory_{};
@@ -561,7 +567,8 @@ class BudgetedMemoryDumper : public IndexDumper {
 }  // namespace
 
 int IVFCentroidIndex::build_index(
-    const IndexCluster::CentroidList &centroid_list, bool budgeted) {
+    const IndexCluster::CentroidList &centroid_list, bool budgeted,
+    const std::string &prefix) {
   IndexBuilder::Pointer builder = IndexFactory::CreateBuilder(builder_class_);
   if (!builder) {
     LOG_ERROR("Failed to create builder %s", builder_class_.c_str());
@@ -610,16 +617,22 @@ int IVFCentroidIndex::build_index(
   ret = builder->build(holder);
   ivf_check_with_msg(ret, "%s build failed, ret=%d", name, ret);
 
-  IndexDumper::Pointer dumper;
-  std::shared_ptr<BudgetedMemoryDumper> budgeted_dumper;
-  if (dump_path_) {
-    dumper = IndexFactory::CreateDumper("FileDumper");
+  const bool can_page =
+      budgeted && !prefix.empty() && ailego::StagedPath::supported();
+  auto dump = [&](const IndexDumper::Pointer &dumper) -> int {
     if (!dumper) return IndexError_NoExist;
-  } else if (budgeted) {
-    budgeted_dumper = std::make_shared<BudgetedMemoryDumper>();
-    if (!budgeted_dumper) {
-      return IndexError_NoMemory;
-    }
+    int status = dumper->create(path_);
+    if (status == 0) status = builder->dump(dumper);
+    return status == 0 ? dumper->close() : status;
+  };
+
+  if (!budgeted) {
+    path_ = IVFUtility::GenerateRandomPath(kTempralPathPrefix);
+    return dump(IndexFactory::CreateDumper("MemoryDumper"));
+  }
+
+  if (!can_page || (builder_class_ == kDefaultBuilder &&
+                    quantizer_class_.empty())) {
     // Pre-size for Flat centroid layout plus metadata/version framing so the
     // common dump uses a single exact allocation. Any larger output still
     // admits growth and overlap before reallocating.
@@ -643,40 +656,35 @@ int IVFCentroidIndex::build_index(
         payload <= std::numeric_limits<size_t>::max() - framing
             ? payload + framing
             : payload;
-    ret = budgeted_dumper->reserve(estimate);
-    ivf_check_error_code(ret);
-    dumper = budgeted_dumper;
-  } else {
-    dumper = IndexFactory::CreateDumper("MemoryDumper");
-    if (!dumper) {
-      LOG_ERROR("Failed to create MemoryDumper");
-      return IndexError_NoExist;
+    // Label assignment repeatedly scans the entire Flat index. Keep small
+    // packages contiguous, leaving headroom for the remaining build stages.
+    size_t limit = std::numeric_limits<size_t>::max();
+    if (can_page) {
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      limit = std::min<size_t>({4UL << 20, pool.capacity() / 64,
+                                pool.prefetch_available() / 2});
+    }
+    if (estimate <= limit) {
+      auto memory = std::make_shared<BudgetedMemoryDumper>(limit);
+      ret = memory->reserve(estimate);
+      if (ret == 0) {
+        path_ = IVFUtility::GenerateRandomPath(kTempralPathPrefix);
+        ret = dump(memory);
+        if (memory->error() != 0) ret = memory->error();
+      }
+      if (ret == 0) {
+        index_memory_ = memory->release_memory();
+        return 0;
+      }
+      // Only retry capacity failures of an unpublished Flat package.
+      if (!can_page || ret != IndexError_NoMemory) return ret;
     }
   }
 
-  ret = dumper->create(path_);
-  if (ret != 0) {
-    LOG_ERROR("IndexDumper create path %s failed", path_.c_str());
-    return ret;
-  }
-
-  ret = builder->dump(dumper);
-  if (budgeted_dumper && budgeted_dumper->error() != 0) {
-    ret = budgeted_dumper->error();
-  }
-  ivf_check_with_msg(ret, "%s dump failed, ret=%d", name, ret);
-
-  ret = dumper->close();
-  if (budgeted_dumper && budgeted_dumper->error() != 0) {
-    ret = budgeted_dumper->error();
-  }
-  ivf_check_error_code(ret);
-
-  if (budgeted_dumper) {
-    index_memory_ = budgeted_dumper->release_memory();
-  }
-
-  return 0;
+  dump_path_ = std::make_unique<ailego::StagedPath>();
+  if (!dump_path_->prepare(prefix)) return IndexError_OpenFile;
+  path_ = dump_path_->path();
+  return dump(IndexFactory::CreateDumper("FileDumper"));
 }
 
 int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list,
@@ -712,23 +720,10 @@ int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list,
   });
 
   index_building_ = true;
-  const size_t width =
-      meta_.element_size() + sizeof(uint64_t) + sizeof(uint32_t);
-  const bool paged =
-      budgeted && !prefix.empty() && ailego::StagedPath::supported() &&
-      (centroid_list.size() > 64 * 1024 / width ||
-       builder_class_ != kDefaultBuilder || !quantizer_class_.empty());
-  if (paged) {
-    dump_path_ = std::make_unique<ailego::StagedPath>();
-    if (!dump_path_->prepare(prefix)) return IndexError_OpenFile;
-    path_ = dump_path_->path();
-  } else {
-    path_ = IVFUtility::GenerateRandomPath(kTempralPathPrefix);
-  }
-
-  int ret = this->build_index(centroid_list, budgeted);
+  int ret = this->build_index(centroid_list, budgeted, prefix);
   ivf_check_error_code(ret);
 
+  const bool paged = !!dump_path_;
   if (paged) {
     if (!dump_file_.open(path_, true, false)) return IndexError_OpenFile;
     size_ = dump_file_.size();

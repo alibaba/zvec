@@ -117,15 +117,51 @@ TEST_F(IVFBuilderTest, BufferedAssignmentAndDumpRetryAfterBudgetPressure) {
   ASSERT_EQ(0, dumper->close());
 }
 
+TEST(IVFCentroidIndexBudget, SmallFlatPackageUsesAvailableHeadroom) {
+  if (!StagedPath::supported()) GTEST_SKIP();
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+
+  IndexMeta meta(IndexMeta::DT_FP32, 768);
+  meta.set_major_order(IndexMeta::MO_ROW);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  IndexCluster::CentroidList centroids;
+  std::vector<float> row(meta.dimension());
+  for (size_t i = 0; i < 256; ++i) {
+    row[0] = static_cast<float>(i);
+    centroids.emplace_back(row.data(), meta.element_size());
+  }
+  const auto prefix = IVFUtility::GenerateRandomPath("ivf-resident-centroids");
+  for (bool tight : {false, true}) {
+    MemoryReservation filler;
+    if (tight) {
+      ASSERT_GT(pool.available(), 1UL << 20);
+      filler.add(pool.available() - (1UL << 20));
+    }
+    IVFCentroidIndex index;
+    ASSERT_EQ(0, index.init(meta, {}));
+    ASSERT_EQ(0, index.build(centroids, true, prefix));
+    EXPECT_EQ(!tight, index.data() != nullptr);
+    if (!tight) EXPECT_GE(pool.external_used() - baseline, index.size());
+    EXPECT_GT(index.size(), 768UL << 10);
+    EXPECT_LE(pool.committed(), pool.capacity());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
 TEST_F(IVFBuilderTest, PagedCentroidPackageSurvivesRepeatedDumps) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
   ASSERT_EQ(0, pool.init(64UL << 20));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
 
-  dimension_ = 4096;
+  dimension_ = 8192;
   index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
-  prepare_index_holder(100, 32);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "48");
+  prepare_index_holder(100, 96);
   const auto path = IVFUtility::GenerateRandomPath("ivf-centroid-package");
   auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
   params_.set(CLUSTER_BUDGET_WORKSPACE, true);
@@ -133,7 +169,7 @@ TEST_F(IVFBuilderTest, PagedCentroidPackageSurvivesRepeatedDumps) {
   IVFBuilder builder;
   ASSERT_EQ(0, builder.init(index_meta_, params_));
   ASSERT_EQ(0, builder.train(threads_, holder_));
-  ASSERT_GT(builder.centroid_index()->size(), 64u * 1024);
+  ASSERT_GT(builder.centroid_index()->size(), pool.capacity() / 64);
   if (StagedPath::supported())
     EXPECT_EQ(nullptr, builder.centroid_index()->data());
   ASSERT_EQ(0, builder.build(threads_, holder_));

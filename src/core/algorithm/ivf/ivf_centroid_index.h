@@ -228,7 +228,7 @@ class IVFCentroidIndex {
   };
 
   int build_index(const IndexCluster::CentroidList &centroid_list,
-                  bool budgeted);
+                  bool budgeted, const std::string &prefix);
 
   //! Prepare trainer for clustering index
   IndexTrainer::Pointer prepare_trainer(
