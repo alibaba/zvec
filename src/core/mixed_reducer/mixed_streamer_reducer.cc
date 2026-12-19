@@ -793,6 +793,14 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
             ? source.quantizer->type() != turbo::QuantizeType::kFp32 ||
                   meta.extra_meta_size() != 0
             : source.reformer != nullptr;
+    // Only buffered IVF opts into deferred, per-reader decoding. Other
+    // builders and arbitrary reformers keep the sequential fallback.
+    source.allow_ordinal_decode =
+        source.need_revert && prefer_ordinal_input && budget_build_input &&
+        target_builder_->name() == "IVFBuilder" &&
+        source.owner->name() == "FlatStreamer" && source.quantizer &&
+        (source.quantizer->type() == turbo::QuantizeType::kFp32 ||
+         source.quantizer->type() == turbo::QuantizeType::kFp16);
     sources.emplace_back(std::move(source));
   }
 

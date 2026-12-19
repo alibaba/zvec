@@ -1754,8 +1754,23 @@ TEST(IVFTraining, CosineUsesAutomaticBudgetBeforePostingTraining) {
       for (float &v : row) v = value(rng);
       ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
     }
-    ASSERT_NO_FATAL_FAILURE(RejectCoarseTraining(index, 64UL << 10));
-    ASSERT_EQ(0, index->train());
+    // A normalized training matrix no longer needs to fit. Force a real
+    // refusal with less than one source page, then retry the same index.
+    ASSERT_NO_FATAL_FAILURE(
+        RejectCoarseTraining(index, ailego::kVectorPageSize / 2));
+    {
+      ailego::MemoryReservation filler;
+      if (!pq) {
+        // Enough for a reader and centroids, below the 163 KiB input.
+        auto &budget = ailego::MemoryLimitPool::get_instance();
+        const size_t room = 128UL << 10;
+        const size_t headroom = budget.capacity() - budget.external_used() -
+                                budget.metadata_used();
+        ASSERT_GT(headroom, room);
+        filler.add(headroom - room);
+      }
+      ASSERT_EQ(0, index->train());
+    }
     auto query = IVFQueryParamBuilder().with_nprobe(3).with_topk(3).build();
     SearchResult before, after;
     ASSERT_EQ(

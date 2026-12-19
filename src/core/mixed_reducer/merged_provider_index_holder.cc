@@ -1857,6 +1857,9 @@ class MergedProviderIndexHolder::OrdinalReader final
                                      map_->keys32[slice.key_offset + rank]))
             : source.first_key + map_->iterator_rank(source, source_index_,
                                                      rank, &group_cache_);
+    // Admit the decoded row before taking a page pin. Each reader owns
+    // its scratch independently of the provider and other training lanes.
+    if (source.need_revert) decoded_.reserve(owner_->element_size());
     const void *raw = nullptr;
     int ret = provider_->get_vector(source_key, block_);
     if (ret == IndexError_NotImplemented) {
@@ -1871,6 +1874,13 @@ class MergedProviderIndexHolder::OrdinalReader final
     }
     if (ret != 0) return fail(ret);
     if (!raw) return fail(IndexError_Runtime);
+    if (source.need_revert) {
+      ret = DecodeRow(source, raw, owner_->element_size(),
+                      owner_->budget_memory_, decoded_);
+      block_ = {};
+      if (ret != 0) return fail(ret);
+      raw = decoded_.value.data();
+    }
     *data = raw;
     *key = ordinal;
     return 0;
@@ -1880,6 +1890,7 @@ class MergedProviderIndexHolder::OrdinalReader final
 
   void reset() override {
     block_ = {};
+    decoded_ = {};
     provider_.reset();
     source_index_ = std::numeric_limits<size_t>::max();
     group_cache_.reset();
@@ -1922,6 +1933,7 @@ class MergedProviderIndexHolder::OrdinalReader final
   std::shared_ptr<const OrdinalMap> map_;
   IndexProvider::Pointer provider_{};
   IndexStorage::MemoryBlock block_{};
+  ailego::BudgetedStringWorkspace decoded_;
   size_t source_index_{std::numeric_limits<size_t>::max()};
   size_t source_begin_{0};
   OrdinalMap::GroupCache group_cache_{};
@@ -1935,9 +1947,8 @@ int MergedProviderIndexHolder::create_ordinal_reader(
   if (status() != 0) {
     return status();
   }
-  // Builders materialize decoded rows from the sequential iterator.
   for (const auto &source : sources_) {
-    if (source.need_revert) {
+    if (source.need_revert && !source.allow_ordinal_decode) {
       return IndexError_NotImplemented;
     }
   }

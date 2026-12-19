@@ -28,6 +28,7 @@
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "utility/budgeted_input_policy.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec::core;
@@ -704,6 +705,86 @@ TEST_F(IVFBuilderTest, HalfFloatOrdinalReaderConvertsLazilyAndRetainsSource) {
   other.reset();
   reader.reset();
   EXPECT_TRUE(weak.expired());
+}
+
+TEST_F(IVFBuilderTest, BudgetedCosineOrdinalRowsMatchSequentialConversion) {
+  class BudgetedSource : public OrdinalTestHolder, public BudgetedInputPolicy {
+   public:
+    using OrdinalTestHolder::OrdinalTestHolder;
+    bool budget_workspace() const override {
+      return true;
+    }
+  };
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  for (auto type : {IndexMeta::DT_FP32, IndexMeta::DT_FP16}) {
+    SCOPED_TRACE(type);
+    prepare_index_holder(100, 7);
+    if (type == IndexMeta::DT_FP16) {
+      auto half = IndexFactory::CreateConverter("HalfFloatConverter");
+      ASSERT_NE(nullptr, half);
+      ASSERT_EQ(0, half->init(index_meta_, Params()));
+      ASSERT_EQ(0, IndexConverter::TrainAndTransform(half, holder_));
+      holder_ = half->result();
+    }
+    auto source = std::make_shared<BudgetedSource>(holder_);
+    IndexMeta meta(type, dimension_);
+    meta.set_metric("Cosine", 0, Params());
+    auto converter = IndexFactory::CreateConverter(
+        type == IndexMeta::DT_FP32 ? "CosineFp32Converter"
+                                   : "CosineHalfFloatConverter");
+    ASSERT_NE(nullptr, converter);
+    ASSERT_EQ(0, converter->init(meta, Params()));
+    ASSERT_EQ(0, IndexConverter::TrainAndTransform(converter, source));
+    auto converted = converter->result();
+    auto *ordinal = dynamic_cast<OrdinalAccessHolder *>(converted.get());
+    ASSERT_NE(nullptr, ordinal);
+    OrdinalAccessHolder::Reader::Pointer reader;
+    ASSERT_EQ(0, ordinal->create_ordinal_reader(&reader));
+    EXPECT_EQ(0u, source->iterations);
+    EXPECT_EQ(0u, source->reads);
+    uint64_t key = 999;
+    const void *data = nullptr;
+    const size_t used = pool.used();
+    {
+      MemoryReservation filler;
+      filler.add(pool.available());
+      EXPECT_EQ(IndexError_NoMemory, reader->read(3, &key, &data));
+      EXPECT_EQ(0u, source->reads);
+    }
+    source->read_error = IndexError_Canceled;
+    EXPECT_EQ(IndexError_Canceled, reader->read(3, &key, &data));
+    EXPECT_EQ(nullptr, data);
+    EXPECT_EQ(999u, key);
+    source->read_error = 0;
+    auto iter = converted->create_iterator();
+    ASSERT_NE(nullptr, iter);
+    for (size_t i = 0; i < source->count(); ++i, iter->next()) {
+      ASSERT_TRUE(iter->is_valid());
+      ASSERT_EQ(0, reader->read(i, &key, &data));
+      EXPECT_EQ(iter->key(), key);
+      EXPECT_EQ(0, std::memcmp(iter->data(), data, converted->element_size()));
+    }
+    EXPECT_GT(pool.used(), used);
+    reader->reset();
+    EXPECT_EQ(used, pool.used());
+
+    auto plain = std::make_shared<OrdinalTestHolder>(holder_);
+    ASSERT_EQ(0, converter->transform(plain));
+    auto *fallback =
+        dynamic_cast<OrdinalAccessHolder *>(converter->result().get());
+    ASSERT_NE(nullptr, fallback);
+    EXPECT_EQ(IndexError_NotImplemented,
+              fallback->create_ordinal_reader(&reader));
+    EXPECT_EQ(0u, plain->reads);
+    converted.reset();
+    source.reset();
+    ASSERT_EQ(0, reader->read(1, &key, &data));
+    EXPECT_EQ(101u, key);
+  }
 }
 
 TEST_F(IVFBuilderTest, HalfFloatOrdinalReaderPreservesErrorsAndFallback) {
