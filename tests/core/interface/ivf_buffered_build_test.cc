@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <future>
+#include <thread>
 #include <gtest/gtest.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/interface/index_factory.h>
@@ -95,6 +97,73 @@ TEST(IVFBufferedBuildTest, FlushWhilePublishedReaderAwaitsRetry) {
   EXPECT_EQ(32u, index->get_doc_count());
   EXPECT_EQ(0, index->flush());
   EXPECT_EQ(0, index->close());
+}
+
+TEST(IVFBufferedBuildTest, CloseReleasesContextsWhileQueryWorkerIsIdle) {
+  constexpr auto storage = StorageOptions::StorageType::kBufferPool;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(8UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto baseline = pool.used();
+
+  for (auto type : {QuantizerType::kNone, QuantizerType::kFP16}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    const auto stamp =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto file = std::string("ivf-idle-worker-") + std::to_string(stamp);
+    auto cleanup = ailego::ScopeGuard::Make([&] {
+      std::error_code ec;
+      std::filesystem::remove(file, ec);
+      EXPECT_FALSE(ec);
+    });
+    auto param = IVFIndexParamBuilder()
+                     .with_dimension(8)
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_quantizer_param(QuantizerParam(type))
+                     .with_n_list(2)
+                     .with_n_iters(2)
+                     .build();
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, index);
+    ASSERT_EQ(0, index->open(file, {storage, true}));
+    for (uint32_t i = 0; i < 32; ++i) {
+      float row[8] = {static_cast<float>(i), 1, 2, 3, 4, 5, 6, 7};
+      ASSERT_EQ(0, index->add(VectorData{DenseVector{row}}, i));
+    }
+    ASSERT_EQ(0, index->train());
+    for (bool reopen : {false, true}) {
+      SCOPED_TRACE(reopen);
+      if (reopen) {
+        ASSERT_EQ(0, index->open(file, {storage, false, true}));
+      }
+      auto search = [&] {
+        float row[8] = {7, 1, 2, 3, 4, 5, 6, 7};
+        auto query = IVFQueryParamBuilder().with_nprobe(2).with_topk(1).build();
+        SearchResult result;
+        ASSERT_EQ(0,
+                  index->search(VectorData{DenseVector{row}}, query, &result));
+        ASSERT_EQ(1u, result.doc_list_.size());
+        EXPECT_EQ(7u, result.doc_list_[0].key());
+      };
+      std::promise<void> done, release;
+      std::thread worker([&] {
+        search();
+        done.set_value();
+        release.get_future().wait();
+      });
+      auto join = ailego::ScopeGuard::Make([&] {
+        release.set_value();
+        worker.join();
+      });
+      // The result is gone, but the worker's thread-local state is still live.
+      done.get_future().wait();
+      ASSERT_EQ(0, index->close());
+      EXPECT_EQ(baseline, pool.used());
+    }
+  }
 }
 
 TEST(IVFBufferedBuildTest, ExternalLabelSortPreservesOriginalVectorOrder) {
@@ -191,8 +260,8 @@ TEST(IVFBufferedBuildTest, ExternalLabelSortPreservesOriginalVectorOrder) {
         ASSERT_EQ(2 * (rows - 7), retained.doc_list_[0].key());
         ASSERT_NE(nullptr, retained.doc_list_[0].vector());
 
-        // Leave the thread's IVF context bound to mmap until the buffered
-        // search rebinds it. Keep both readers open through the retry.
+        // Keep a mapped context live while the buffered reader retries
+        // a query after failing to allocate its result heap.
         auto mapped = IndexFactory::CreateAndInitIndex(*param);
         ASSERT_NE(nullptr, mapped);
         ASSERT_EQ(0, mapped->open(file, {Storage::kMMAP, false, true}));

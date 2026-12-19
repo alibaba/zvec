@@ -186,12 +186,15 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
     ret = loaded.reformer_->load(storage);
     if (ret != 0) return ret;
   }
-  // Keep buffered PQ contexts with the reader so close can release the
-  // codebook even when query threads outlive the index.
+  // Idle contexts retain cloned posting segments and any PQ codebook.
+  // Keep them with the reader so close() can release them across threads.
   const auto &quantizer =
       std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
-  reset_query_contexts(quantizer && quantizer->memory_policy() ==
-                                        ailego::AllocationBudget::kWorkspace);
+  const bool budgeted_quantizer =
+      quantizer &&
+      quantizer->memory_policy() == ailego::AllocationBudget::kWorkspace;
+  reset_query_contexts(storage->name() == "ChunkReadStorage" ||
+                       budgeted_quantizer);
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
   streamer_vector_meta_ = loaded.streamer_vector_meta_;
