@@ -1848,7 +1848,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   const bool allow_deferred_dump = allow_deferred_dump_reads();
   const bool is_buffer_pool_storage =
       storage_ && (storage_->name() == "BufferStorage" ||
-                   storage_->name() == "BufferReadStorage");
+                   storage_->name() == "BufferReadStorage" ||
+                   storage_->name() == "ChunkReadStorage");
   const bool memory_budget_enabled =
       ailego::MemoryLimitPool::get_instance().capacity() != 0;
   const bool budget_build_input =

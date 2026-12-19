@@ -15,6 +15,8 @@
 
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
+#include <zvec/ailego/io/file.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_framework.h>
 #include "utility/budgeted_input_policy.h"
 #include "ivf_params.h"
@@ -34,6 +36,7 @@ class IVFCentroidIndex {
 
   //! Destructor
   ~IVFCentroidIndex() {
+    if (dump_path_ || path_.empty()) return;
     IndexMemory *instance = IndexMemory::Instance();
     if (instance) {
       if (instance->has(path_)) {
@@ -69,10 +72,12 @@ class IVFCentroidIndex {
 
   //! Similarity search
   int search(const void *query, const IndexQueryMeta &qmeta, size_t count,
-             IndexSearcher::Context::Pointer &ctx);
+             IndexSearcher::Context::Pointer &ctx, bool budget = false);
 
   //! Search the nearest point, must be called in local thread pool
-  uint32_t search_nearest_centroid(const void *query, size_t len);
+  int search_nearest_centroid(const void *query, size_t len,
+                              IndexSearcher::Context::Pointer &context,
+                              uint32_t *centroid);
 
   //! Transform Data and Search the nearest point, called while adding record
   uint32_t transform_and_search_nearest_centroid(
@@ -81,7 +86,9 @@ class IVFCentroidIndex {
 
   //! Build Centroid Index From Centroid List
   int build(const IndexCluster::CentroidList &centroid_list,
-            bool budgeted = false);
+            bool budgeted = false, const std::string &prefix = {});
+
+  int read_dump(size_t offset, void *out, size_t bytes);
 
   //! Load Centroid Index From container
   int load(const IndexStorage::Pointer &container, const ailego::Params params);
@@ -237,6 +244,9 @@ class IVFCentroidIndex {
   constexpr static const char *kTempralPathPrefix = "IVF";
 
   //! Members
+  // The reader and file must close before the private path is removed.
+  std::unique_ptr<ailego::StagedPath> dump_path_;
+  ailego::File dump_file_;
   ailego::MemoryReservation index_memory_;
   IndexMeta meta_{};
 

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <turbo/quantizer/quantizer.h>
@@ -139,9 +140,13 @@ class FlatSearcher : public IndexSearcher {
     return magic_;
   }
 
-  //! Retrieve block size of data read
-  uint32_t read_block_size() const {
-    return read_block_size_;
+  //! Retrieve the batch-aligned scan window in bytes
+  uint32_t scan_window_size(uint32_t element_size) const {
+    // Scan complete distance-kernel batches, including in the cache layout.
+    const uint64_t batch = uint64_t{element_size} * BATCH_SIZE;
+    if (!batch || !read_block_size_) return 0;
+    const uint64_t bytes = ((read_block_size_ - 1) / batch + 1) * batch;
+    return bytes <= std::numeric_limits<uint32_t>::max() ? bytes : 0;
   }
 
   // Retrieve index id via primary key, distinguishing missing keys from read

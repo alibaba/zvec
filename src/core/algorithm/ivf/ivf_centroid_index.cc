@@ -20,6 +20,7 @@
 #include "algorithm/flat/flat_utility.h"
 #include "metric/metric_params.h"
 #include "quantizer/distance_quantizer.h"
+#include "utility/utility_params.h"
 
 namespace zvec {
 namespace core {
@@ -272,12 +273,17 @@ int IVFCentroidIndex::init(const IndexMeta &meta,
 }
 
 int IVFCentroidIndex::search(const void *query, const IndexQueryMeta &qmeta,
-                             size_t count,
-                             IndexSearcher::Context::Pointer &ctx) {
+                             size_t count, IndexSearcher::Context::Pointer &ctx,
+                             bool budget) try {
   int ret = 0;
 
   if (reformer_) {
-    std::string buffer;
+    ailego::BudgetedStringWorkspace workspace;
+    const size_t stride =
+        std::max<size_t>(qmeta.element_size(), meta_.element_size());
+    if (stride && count > SIZE_MAX / stride) return IndexError_Overflow;
+    if (budget) workspace.reserve(count * stride);
+    auto &buffer = workspace.value;
     IndexQueryMeta ometa;
     ret = reformer_->transform(query, qmeta, count, &buffer, &ometa);
     if (ret == IndexError_Unsupported || ret == IndexError_NotImplemented) {
@@ -285,8 +291,11 @@ int IVFCentroidIndex::search(const void *query, const IndexQueryMeta &qmeta,
       // query layout when a centroid transform has no batch implementation.
       buffer.clear();
       const auto *input = static_cast<const char *>(query);
+      ailego::BudgetedStringWorkspace row;
+      if (budget) row.reserve(stride);
+      auto &transformed = row.value;
       for (size_t i = 0; i < count; ++i) {
-        std::string transformed;
+        transformed.clear();
         ret = reformer_->transform(input + i * qmeta.element_size(), qmeta,
                                    &transformed, &ometa);
         if (ret != 0) break;
@@ -306,29 +315,26 @@ int IVFCentroidIndex::search(const void *query, const IndexQueryMeta &qmeta,
                      IndexError::What(ret));
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-uint32_t IVFCentroidIndex::search_nearest_centroid(const void *query,
-                                                   size_t len) {
-  //! Called in building index precedure, so transform the query is needless
-  if (len != meta_.element_size()) {
-    LOG_ERROR("Invalid query size actual: %zu, expected: %u", len,
-              meta_.element_size());
-    return kInvalidID;
+int IVFCentroidIndex::search_nearest_centroid(
+    const void *query, size_t len, IndexSearcher::Context::Pointer &context,
+    uint32_t *centroid) {
+  if (len != meta_.element_size()) return IndexError_InvalidArgument;
+  if (!context) {
+    context = searcher_->create_context();
+    if (!context) return IndexError_NoMemory;
   }
-
-  thread_local IndexSearcher::Context::Pointer context(
-      searcher_->create_context());
   context->set_topk(1);
-
   IndexQueryMeta qmeta(meta_.data_type(), meta_.dimension());
   int ret = searcher_->search_impl(query, qmeta, context);
-  if (ret != 0 || context->result().empty()) {
-    LOG_ERROR("Failed to search nearest centroid, with ret %d", ret);
-    return kInvalidID;
-  }
-
-  return static_cast<uint32_t>(context->result()[0].key());
+  if (ret != 0) return ret;
+  const auto &result = context->result();
+  if (result.empty()) return IndexError_Runtime;
+  *centroid = static_cast<uint32_t>(result.front().key());
+  return 0;
 }
 
 uint32_t IVFCentroidIndex::transform_and_search_nearest_centroid(
@@ -606,7 +612,10 @@ int IVFCentroidIndex::build_index(
 
   IndexDumper::Pointer dumper;
   std::shared_ptr<BudgetedMemoryDumper> budgeted_dumper;
-  if (budgeted) {
+  if (dump_path_) {
+    dumper = IndexFactory::CreateDumper("FileDumper");
+    if (!dumper) return IndexError_NoExist;
+  } else if (budgeted) {
     budgeted_dumper = std::make_shared<BudgetedMemoryDumper>();
     if (!budgeted_dumper) {
       return IndexError_NoMemory;
@@ -671,76 +680,76 @@ int IVFCentroidIndex::build_index(
 }
 
 int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list,
-                            bool budgeted) try {
-  searcher_.reset();
-  reformer_.reset();
-  data_ = nullptr;
-  size_ = 0;
-  if (!path_.empty()) {
-    if (IndexMemory *instance = IndexMemory::Instance()) {
-      if (instance->has(path_)) {
+                            bool budgeted, const std::string &prefix) try {
+  auto discard = [&] {
+    searcher_.reset();
+    reformer_.reset();
+    data_ = nullptr;
+    size_ = 0;
+    if (dump_path_) {
+      dump_file_.close();
+      dump_path_.reset();
+    } else if (!path_.empty()) {
+      if (auto *instance = IndexMemory::Instance();
+          instance && instance->has(path_))
         instance->remove(path_);
-      }
     }
     path_.clear();
-  }
-  index_memory_ = {};
-
+    index_memory_ = {};
+  };
+  discard();
   const IndexMeta saved_meta = meta_;
   const size_t saved_centroids_count = centroids_count_;
   const bool saved_index_building = index_building_;
-  index_building_ = true;
-  path_ = IVFUtility::GenerateRandomPath(kTempralPathPrefix);
   bool published = false;
   AILEGO_DEFER([&] {
     if (!published) {
       meta_ = saved_meta;
       centroids_count_ = saved_centroids_count;
       index_building_ = saved_index_building;
-      searcher_.reset();
-      reformer_.reset();
-      data_ = nullptr;
-      size_ = 0;
-      if (!path_.empty()) {
-        if (IndexMemory *instance = IndexMemory::Instance()) {
-          if (instance->has(path_)) {
-            instance->remove(path_);
-          }
-        }
-        path_.clear();
-      }
-      index_memory_ = {};
+      discard();
     }
   });
+
+  index_building_ = true;
+  const size_t width =
+      meta_.element_size() + sizeof(uint64_t) + sizeof(uint32_t);
+  const bool paged =
+      budgeted && !prefix.empty() && ailego::StagedPath::supported() &&
+      (centroid_list.size() > 64 * 1024 / width ||
+       builder_class_ != kDefaultBuilder || !quantizer_class_.empty());
+  if (paged) {
+    dump_path_ = std::make_unique<ailego::StagedPath>();
+    if (!dump_path_->prepare(prefix)) return IndexError_OpenFile;
+    path_ = dump_path_->path();
+  } else {
+    path_ = IVFUtility::GenerateRandomPath(kTempralPathPrefix);
+  }
 
   int ret = this->build_index(centroid_list, budgeted);
   ivf_check_error_code(ret);
 
-  auto rope = IndexMemory::Instance()->open(path_);
-  if (!rope) {
-    LOG_ERROR("Open memory path %s failed.", path_.c_str());
-    return IndexError_NoExist;
+  if (paged) {
+    if (!dump_file_.open(path_, true, false)) return IndexError_OpenFile;
+    size_ = dump_file_.size();
+  } else {
+    auto rope = IndexMemory::Instance()->open(path_);
+    if (!rope || rope->count() != 1) return IndexError_ReadData;
+    (*rope)[0].read(0, &data_, 0);
+    size_ = (*rope)[0].size();
   }
-  if (rope->count() != 1) {
-    LOG_ERROR("Graph Rope block count not equal with 1.");
-    return IndexError_Mismatch;
-  }
-  (*rope)[0].read(0, &data_, 0);
-  size_ = (*rope)[0].size();
 
-  //! Load the index
-  IndexStorage::Pointer container =
-      IndexFactory::CreateStorage("MemoryReadStorage");
-  if (!container) {
-    LOG_ERROR("Failed to create MemoryReadStorage");
-    return IndexError_NoExist;
-  }
-  ret = container->init(ailego::Params());
-  ivf_check_with_msg(ret, "Failed to initialize MemoryReadStorage for %s",
-                     IndexError::What(ret));
+  auto container = IndexFactory::CreateStorage(paged ? "BufferReadStorage"
+                                                     : "MemoryReadStorage");
+  if (!container) return IndexError_NoExist;
+  ailego::Params storage_params;
+  if (paged)
+    storage_params.set(BUFFER_READ_STORAGE_WARMUP_MODE,
+                       BUFFER_READ_STORAGE_WARMUP_NONE);
+  ret = container->init(storage_params);
+  if (ret != 0) return ret;
   ret = container->open(path_, false);
-  ivf_check_with_msg(ret, "Failed to load path in MemoryReadStorage for %s",
-                     IndexError::What(ret));
+  if (ret != 0) return ret;
 
   ailego::Params searcher_params;
   if (!searcher_class_.empty()) {
@@ -757,6 +766,12 @@ int IVFCentroidIndex::build(const IndexCluster::CentroidList &centroid_list,
   return 0;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
+}
+
+int IVFCentroidIndex::read_dump(size_t offset, void *out, size_t bytes) {
+  if (offset > size_ || bytes > size_ - offset) return IndexError_OutOfRange;
+  if (!dump_path_) return IndexError_NoReady;
+  return dump_file_.read(offset, out, bytes) == bytes ? 0 : IndexError_ReadData;
 }
 
 int IVFCentroidIndex::load(const IndexStorage::Pointer &container,

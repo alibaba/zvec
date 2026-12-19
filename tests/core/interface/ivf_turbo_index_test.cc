@@ -2180,7 +2180,6 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   // Observe the actual search context without keeping it alive.
   struct ObservedIndex : IVFIndex {
     using Index::init;
-    using Index::storage_;
     std::weak_ptr<core::IVFEntity> last_entity;
     AllocationProbe *collect_fault{nullptr};
 
@@ -2207,6 +2206,7 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     EXPECT_EQ(0, pool.init(previous));
   });
   const auto baseline = pool.external_used();
+  const auto baseline_used = pool.used();
   constexpr auto storage = StorageOptions::StorageType::kBufferPool;
   auto params = IVFIndexParamBuilder()
                     .with_dimension(kPqDimension)
@@ -2230,7 +2230,7 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   ASSERT_EQ(0, index->train());
   const auto loaded = pool.external_used();
   // A second search must borrow and return the same entity.
-  std::thread repeat([&] {
+  auto repeat = [&] {
     auto query =
         IVFQueryParamBuilder().with_nprobe(3).with_topk(kPqTopK).build();
     SearchResult result;
@@ -2242,18 +2242,20 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     ASSERT_EQ(0, index->search(input, query, &result));
     ASSERT_FALSE(first.expired());
     EXPECT_EQ(first.lock(), observed->last_entity.lock());
-  });
-  repeat.join();
+  };
+  // The first search populates the reader's shared chunks and read slots.
+  // Once warm, another worker must release all its own query memory on exit.
+  std::thread(repeat).join();
   EXPECT_TRUE(observed->last_entity.expired());
-  EXPECT_EQ(loaded, pool.external_used());
+  const auto warmed = pool.external_used();
+  std::thread(repeat).join();
+  EXPECT_TRUE(observed->last_entity.expired());
+  EXPECT_EQ(warmed, pool.external_used());
 
   // Check before the calling thread exits or another fallback replaces its
   // result. The ID-only API must not retain fetched rows after close.
   auto check_fallback = [&](bool linear) {
     SCOPED_TRACE(linear);
-    std::weak_ptr<ailego::VecBufferPool> pages =
-        observed->storage_->vec_buffer_pool();
-    ASSERT_FALSE(pages.expired());
     auto query = IVFQueryParamBuilder()
                      .with_nprobe(3)
                      .with_topk(1)
@@ -2276,7 +2278,8 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
       EXPECT_FLOAT_EQ(expected.doc_list_[0].score(), score);
     }
     ASSERT_EQ(0, index->close());
-    EXPECT_TRUE(pages.expired());
+    // ChunkReadStorage charges the owned result payload to the pool.
+    EXPECT_EQ(baseline_used, pool.used());
   };
   for (bool linear : {false, true}) {
     std::thread(check_fallback, linear).join();
@@ -2323,18 +2326,6 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     EXPECT_EQ(loaded, pool.external_used());
   }
 
-  // Measure the budgeted scratch token allocated by each provider segment
-  // clone. Warm the query context first so its own clones are out of scope.
-  auto segment = observed->storage_->get(core::IVF_INVERTED_BODY_SEG_ID);
-  ASSERT_TRUE(segment);
-  const auto before = pool.external_used();
-  auto clone = segment->clone();
-  ASSERT_TRUE(clone);
-  const auto scratch = pool.external_used() - before;
-  ASSERT_GT(scratch, 0u);
-  clone.reset();
-  segment.reset();
-
   auto query = IVFQueryParamBuilder()
                    .with_nprobe(3)
                    .with_topk(1)
@@ -2348,28 +2339,21 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   ASSERT_EQ(1u, result.reverted_vector_list_.size());
   query->filter = std::make_shared<IndexFilter>();
   query->filter->set([](uint64_t) { return true; });
-  AllocationProbe fault{scratch, false, 1};
-  fault.aligned = true;
-  ASSERT_EQ(0, fault.run(search));
+  // Collection reuses the fetched row. Fail the decoded result allocation
+  // after the hit payload has been transferred out of the query context.
+  AllocationProbe fault{AllocationProbe::VectorBytes<std::string>(1), false, 1};
+  observed->collect_fault = &fault;
+  ASSERT_EQ(0, search());
   EXPECT_EQ(0, fault.hits.load());
   EXPECT_TRUE(result.doc_list_.empty());
   EXPECT_TRUE(result.reverted_vector_list_.empty());
 
   query->filter.reset();
-  // A hit already owns its posting. Decoding must not clone a provider.
-  EXPECT_EQ(0, fault.run(search));
-  EXPECT_EQ(0, fault.hits.load());
-  ASSERT_EQ(1u, result.reverted_vector_list_.size());
-  const auto previous_vector = result.reverted_vector_list_.front();
-  // Only fail the result allocation, after search has fetched the posting.
-  AllocationProbe decode{AllocationProbe::VectorBytes<std::string>(1), false,
-                         1};
-  observed->collect_fault = &decode;
   EXPECT_EQ(core::IndexError_NoMemory, search());
   observed->collect_fault = nullptr;
-  EXPECT_EQ(1, decode.hits.load());
-  ASSERT_EQ(1u, result.reverted_vector_list_.size());
-  EXPECT_EQ(previous_vector, result.reverted_vector_list_.front());
+  EXPECT_TRUE(result.doc_list_.empty());
+  EXPECT_TRUE(result.reverted_vector_list_.empty());
+  EXPECT_EQ(1, fault.hits.load());
   EXPECT_TRUE(observed->last_entity.expired());
   ASSERT_EQ(0, search());
   ASSERT_EQ(1u, result.reverted_vector_list_.size());

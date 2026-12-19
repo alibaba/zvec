@@ -18,8 +18,8 @@
 #include <iostream>
 #include <limits>
 #include <vector>
-#include <gtest/gtest.h>
 #include <ailego/pattern/scope_guard.h>
+#include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
@@ -78,6 +78,87 @@ void IVFBuilderTest::prepare_index_holder(uint32_t base_key, uint32_t num) {
   }
 
   holder_.reset(holder);
+}
+
+TEST_F(IVFBuilderTest, BufferedAssignmentAndDumpRetryAfterBudgetPressure) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  prepare_index_holder(100, 64);
+  params_.set(CLUSTER_BUDGET_WORKSPACE, true);
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, "ivf-buffered-retry");
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(threads_, holder_));
+  {
+    MemoryReservation filler;
+    filler.add(pool.available());
+    EXPECT_EQ(IndexError_NoMemory, builder.build(threads_, holder_));
+  }
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  holder_.reset();
+
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  const auto path = IVFUtility::GenerateRandomPath("ivf-budget-retry");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  ASSERT_EQ(0, dumper->create(path));
+  {
+    MemoryReservation filler;
+    filler.add(pool.available());
+    EXPECT_EQ(IndexError_NoMemory, builder.dump(dumper));
+  }
+  ASSERT_EQ(0, dumper->close());
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, builder.dump(dumper));
+  EXPECT_EQ(64u, builder.stats().dumped_count());
+  ASSERT_EQ(0, dumper->close());
+}
+
+TEST_F(IVFBuilderTest, PagedCentroidPackageSurvivesRepeatedDumps) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  dimension_ = 4096;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  prepare_index_holder(100, 32);
+  const auto path = IVFUtility::GenerateRandomPath("ivf-centroid-package");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  params_.set(CLUSTER_BUDGET_WORKSPACE, true);
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, path + ".train");
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(threads_, holder_));
+  ASSERT_GT(builder.centroid_index()->size(), 64u * 1024);
+  if (StagedPath::supported())
+    EXPECT_EQ(nullptr, builder.centroid_index()->data());
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  for (int pass = 0; pass < 2; ++pass) {
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, builder.dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, false));
+    auto streamer = IndexFactory::CreateStreamer("IVFStreamer");
+    ASSERT_EQ(0, streamer->init(index_meta_, {}));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto provider = streamer->create_provider();
+    ASSERT_NE(nullptr, provider);
+    for (auto it = holder_->create_iterator(); it->is_valid(); it->next()) {
+      const void *row = provider->get_vector(it->key());
+      ASSERT_NE(nullptr, row);
+      ASSERT_EQ(0, std::memcmp(row, it->data(), holder_->element_size()));
+    }
+    provider.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
 }
 
 enum class IteratorErrorOperation { kValidity, kKey, kData };

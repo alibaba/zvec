@@ -224,7 +224,9 @@ TEST(IVFIndexProviderTest, ScanPreservesSegmentReadErrorsAfterBind) {
 TEST(IVFIndexProviderTest, ResultFetchDiscardsPartialHitsAndCanRetry) {
   MappingProvider fixture;
   ASSERT_EQ(0, fixture.load_status);
-  IndexSearcher::Context::Pointer centroid;
+  IndexSearcher::Context::Pointer nested;
+  IndexSearcher::Context::Pointer centroid =
+      std::make_unique<IVFSearcherContext>(fixture.entity, nested);
   IVFSearcherContext context(fixture.entity, centroid);
   context.set_topk(2);
   context.set_fetch_vector(true);

@@ -16,7 +16,9 @@
 #include <array>
 #include <cstring>
 #include <zvec/core/framework/index_helper.h>
+#include <zvec/core/framework/index_scan_windows.h>
 #include <zvec/core/framework/index_searcher.h>
+#include <zvec/core/framework/index_segment_storage.h>
 #include "flat_distance_matrix.h"
 #include "flat_searcher_context.h"
 #include "flat_searcher_provider.h"
@@ -184,6 +186,8 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     return IndexError_Mismatch;
   }
 
+  const auto window = scan_window_size(meta.element_size());
+  if (!window) return IndexError_InvalidArgument;
   IndexStorage::MemoryBlock keys_block;
   if (keys_size && !cntr->vec_buffer_pool()) {
     if (keys_segment->read(0, keys_block, keys_size) != keys_size) {
@@ -236,6 +240,14 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   distance_matrix_ = std::move(distance_matrix);
   measure_ = std::move(measure);
   features_segment_ = std::move(features_segment);
+  if (!column_major_order_) {
+    if (auto *reader =
+            dynamic_cast<IndexScanWindows *>(features_segment_.get()))
+      reader->hint_scan_windows(0, features_size, window);
+    else if (auto *nested = dynamic_cast<IndexSegmentStorage::Segment *>(
+                 features_segment_.get()))
+      nested->hint_scan_windows(0, features_size, window);
+  }
   keys_segment_ = std::move(keys_segment);
   keys_block_ = std::move(keys_block);
   key_id_mapping_ = std::move(key_id_mapping);

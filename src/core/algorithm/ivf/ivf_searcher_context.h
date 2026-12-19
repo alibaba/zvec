@@ -13,6 +13,8 @@
 // limitations under the License.
 #pragma once
 
+#include <cstring>
+#include <limits>
 #include <optional>
 #include <zvec/ailego/container/heap.h>
 #include "ivf_entity.h"
@@ -32,9 +34,8 @@ class IVFSearcherContext : public IndexSearcher::Context {
  public:
   //! Set topk of search result
   void set_topk(uint32_t k) override {
+    // Defer heap allocation until search binds the destination reader.
     topk_ = k;
-    result_heap_.limit(topk_);
-    result_heap_.set_threshold(this->threshold());
   }
 
   //! Retrieve search result
@@ -64,11 +65,11 @@ class IVFSearcherContext : public IndexSearcher::Context {
   }
 
  private:
-  enum class ParamUpdate { Init, Query, Rebind };
+  enum class ParamUpdate { Reader, Query };
 
   int apply_params(const ailego::Params &params, ParamUpdate update) {
-    float scan_ratio = scan_ratio_;
-    uint32_t threshold = bruteforce_threshold_;
+    float scan_ratio = kDefaultScanRatio;
+    uint32_t threshold = kDefaultBfThreshold;
     const bool has_ratio =
         params.get(PARAM_IVF_SEARCHER_SCAN_RATIO, &scan_ratio);
     const bool has_threshold =
@@ -81,29 +82,26 @@ class IVFSearcherContext : public IndexSearcher::Context {
       return IndexError_InvalidArgument;
     }
 
-    if (update == ParamUpdate::Rebind) {
-      // A nested IVF centroid searcher reserves its heap when topk is set.
-      // Resolve the query overrides before applying the destination's limits.
-      scan_ratio = query_scan_ratio_.value_or(scan_ratio);
-      threshold = query_bruteforce_threshold_.value_or(threshold);
-      nprobe = query_nprobe_.value_or(nprobe);
-    }
-    scan_ratio_ = scan_ratio;
-    bruteforce_threshold_ = threshold;
-    set_search_limits(nprobe);
     if (update == ParamUpdate::Query) {
       if (has_ratio) query_scan_ratio_ = scan_ratio;
       if (has_threshold) query_bruteforce_threshold_ = threshold;
       // An omitted nprobe selects scan-ratio mode, including after a rebind.
       query_nprobe_ = nprobe;
+    } else {
+      default_scan_ratio_ = scan_ratio;
+      default_bruteforce_threshold_ = threshold;
+      default_nprobe_ = nprobe;
     }
+    // Apply only the effective limits, including during an in-flight rebind.
+    set_search_limits();
     return 0;
   }
 
-  void set_search_limits(uint32_t nprobe) {
+  void set_search_limits() {
+    uint32_t nprobe = query_nprobe_.value_or(default_nprobe_);
     size_t topk_val =
         std::max(static_cast<uint32_t>(
-                     std::round(entity_->inverted_list_count() * scan_ratio_)),
+                     std::round(entity_->inverted_list_count() * scan_ratio())),
                  1u);
 
     if (nprobe > 0) {
@@ -120,9 +118,9 @@ class IVFSearcherContext : public IndexSearcher::Context {
       max_scan_count_ = static_cast<uint32_t>(entity_->vector_count());
     } else {
       max_scan_count_ = static_cast<uint32_t>(
-          std::ceil(entity_->vector_count() * scan_ratio_));
+          std::ceil(entity_->vector_count() * scan_ratio()));
     }
-    max_scan_count_ = std::max(bruteforce_threshold_, max_scan_count_);
+    max_scan_count_ = std::max(bruteforce_threshold(), max_scan_count_);
   }
 
  public:
@@ -134,7 +132,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
  public:
   //! Initialize the context
   int init(const ailego::Params &params) {
-    return apply_params(params, ParamUpdate::Init);
+    return apply_params(params, ParamUpdate::Reader);
   }
 
   //! Update the magic number
@@ -149,7 +147,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   //! Retrieve scan ratio
   float scan_ratio() const {
-    return scan_ratio_;
+    return query_scan_ratio_.value_or(default_scan_ratio_);
   }
 
   //! Retrieve max scan count
@@ -158,7 +156,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
   }
 
   uint32_t bruteforce_threshold() const {
-    return bruteforce_threshold_;
+    return query_bruteforce_threshold_.value_or(default_bruteforce_threshold_);
   }
 
   //! Retrieve magic number
@@ -168,7 +166,21 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   //! Retrieve Mutable Query Result By Query Index
   IndexDocumentHeap &mutable_result_heap() {
+    if (entity_->uses_buffer_pool() && !result_heap_.container().capacity()) {
+      reserve_heap(result_heap_, result_memory_);
+    }
     return result_heap_;
+  }
+
+  void reserve_heap(IndexDocumentHeap &heap,
+                    ailego::MemoryReservation &memory) const {
+    if (!entity_->uses_buffer_pool()) {
+      heap.limit_on_demand(topk_);
+      return;
+    }
+    if (topk_ > heap.container().max_size()) throw std::bad_alloc();
+    memory.add_for_allocation<false>(size_t{topk_} * sizeof(IndexDocument),
+                                     [&] { heap.limit(topk_); });
   }
 
   void set_fetch_vector(bool v) override {
@@ -179,28 +191,36 @@ class IVFSearcherContext : public IndexSearcher::Context {
     return fetch_vector_;
   }
 
+  //! Reset all the query results
+  void reset_results(size_t qnum) {
+    // A caller can start another query after reset() without an update().
+    // Defer any centroid heap allocation until that query actually runs.
+    clear_results();
+    if (max_scan_count_ == 0) set_search_limits();
+    const bool budget = entity_->uses_buffer_pool();
+    if (results_.get_allocator().enabled() != budget) {
+      results_ = decltype(results_)(decltype(results_)::allocator_type{budget});
+      stats_vec_ =
+          decltype(stats_vec_)(decltype(stats_vec_)::allocator_type{budget});
+    }
+    results_.resize(qnum);
+    stats_vec_.resize(qnum);
+    if (!budget) result_heap_.limit(topk_);
+  }
+
+  // Drop per-query state and pinned documents, keeping the reader and buffers.
   void reset() override {
-    const auto &quantizer = entity_->quantizer();
-    if (!quantizer ||
-        quantizer->memory_policy() != ailego::AllocationBudget::kWorkspace)
-      return;
     entity_->reset_query();
     reset_filter();
     reset_group_by();
-    for (auto &result : results_) result.clear();
-  }
-
-  //! Reset all the query results
-  void reset_results(size_t qnum) {
-    results_.resize(qnum);
-    stats_vec_.resize(qnum);
-    for (size_t i = 0; i < qnum; ++i) {
-      results_[i].clear();
-      stats_vec_[i].clear();
-    }
-    result_heap_.clear();
-    result_heap_.limit(topk_);
-    result_heap_.set_threshold(this->threshold());
+    reset_threshold();
+    fetch_vector_ = false;
+    topk_ = 0;
+    max_scan_count_ = 0;
+    query_scan_ratio_.reset();
+    query_bruteforce_threshold_.reset();
+    query_nprobe_.reset();
+    clear_results();
   }
 
   //! Update context, the context may be shared by different searcher
@@ -209,9 +229,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
                      const ailego::Params &params, uint32_t magic_num) {
     entity_ = new_entity;
     centroid_searcher_ctx_ = std::move(centroid_ctx);
-    scan_ratio_ = kDefaultScanRatio;
-    bruteforce_threshold_ = kDefaultBfThreshold;
-    int ret = apply_params(params, ParamUpdate::Rebind);
+    int ret = init(params);
     ivf_check_error_code(ret);
     magic_ = magic_num;
 
@@ -239,30 +257,70 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   int topk_to_result(uint32_t idx, IndexDocumentHeap &heap) {
     ailego_assert_with(idx < results_.size(), "invalid idx");
-    results_[idx].clear();
+    auto &docs = results_[idx];
+    docs.clear();
     if (ailego_unlikely(heap.size() == 0)) return 0;
-    int size = std::min(topk_, static_cast<uint32_t>(heap.size()));
-    heap.sort();
-    for (int i = 0; i < size; ++i) {
-      auto score = heap[i].score();
-      if (score > this->threshold()) {
-        break;
-      }
 
-      key_t key = heap[i].key();
-      if (fetch_vector_) {
-        IndexStorage::MemoryBlock block;
-        const int ret = entity_->get_vector_by_key(key, block);
-        if (ret != 0) {
-          for (auto &result : results_) result.clear();
-          return ret;
-        }
-        results_[idx].emplace_back(key, score, key, std::move(block));
-      } else {
-        results_[idx].emplace_back(key, score);
+    heap.sort();
+    size_t size = std::min<size_t>(topk_, heap.size());
+    while (size && heap[size - 1].score() > threshold()) --size;
+    if (!size) return 0;
+
+    // A result may outlive this query. Keep its bytes independently so a
+    // large top-k never holds one reader workspace or cache pin per hit.
+    using Block = IndexStorage::MemoryBlock;
+    std::shared_ptr<ailego::BudgetedAlignedBuffer> payload;
+    size_t bytes = 0;
+    if (fetch_vector_ && entity_->uses_buffer_pool()) {
+      bytes = entity_->result_row_size();
+      if (!bytes || size > std::numeric_limits<size_t>::max() / bytes) {
+        return IndexError_InvalidFormat;
       }
+      payload =
+          std::make_shared<ailego::BudgetedAlignedBuffer>(size * bytes, 64);
+    }
+    if (entity_->uses_buffer_pool()) {
+      result_memory_.add_for_allocation<false>(size * sizeof(IndexDocument),
+                                               [&] { docs.reserve(size); });
+    } else {
+      docs.reserve(size);
+    }
+    for (size_t i = 0; i < size; ++i) {
+      const auto key = heap[i].key();
+      const auto score = heap[i].score();
+      if (!fetch_vector_) {
+        docs.emplace_back(key, score);
+        continue;
+      }
+      Block block;
+      const int ret = entity_->get_vector_by_key(key, block);
+      if (ret != 0) {
+        for (auto &result : results_) result.clear();
+        return ret;
+      }
+      if (payload) {
+        auto *row = static_cast<uint8_t *>(payload->data()) + i * bytes;
+        std::memcpy(row, block.data(), bytes);
+        block = Block::MakeSharedView(row, payload);
+      }
+      docs.emplace_back(key, score, key, std::move(block));
     }
     return 0;
+  }
+
+  void clear_results() {
+    if (entity_->uses_buffer_pool() || results_.get_allocator().enabled()) {
+      // The public result list and heap have fixed std::vector types. Drop
+      // their backing before returning the corresponding reservations.
+      for (auto &docs : results_) IndexDocumentList().swap(docs);
+      IndexDocumentHeap().swap(result_heap_);
+      result_memory_ = {};
+    } else {
+      for (auto &docs : results_) docs.clear();
+      result_heap_.clear();
+    }
+    for (auto &stats : stats_vec_) stats.clear();
+    result_heap_.set_threshold(threshold());
   }
 
  private:
@@ -276,16 +334,20 @@ class IVFSearcherContext : public IndexSearcher::Context {
   std::optional<uint32_t> query_bruteforce_threshold_;
   std::optional<uint32_t> query_nprobe_;
   IndexSearcher::Context::Pointer centroid_searcher_ctx_{};
+  ailego::MemoryReservation result_memory_;
   IndexDocumentHeap result_heap_;
-  std::vector<IndexDocumentList> results_{};
-  std::vector<Stats> stats_vec_{};
+  ailego::ConditionalBudgetedVector<IndexDocumentList> results_{
+      ailego::ConditionalBudgetedAllocator<IndexDocumentList>(false)};
+  ailego::ConditionalBudgetedVector<Stats> stats_vec_{
+      ailego::ConditionalBudgetedAllocator<Stats>(false)};
 
   bool fetch_vector_{false};
   uint32_t topk_{0};
   uint32_t magic_{0};
-  float scan_ratio_{kDefaultScanRatio};
+  float default_scan_ratio_{kDefaultScanRatio};
+  uint32_t default_nprobe_{0};
   uint32_t max_scan_count_{0};
-  uint32_t bruteforce_threshold_{kDefaultBfThreshold};
+  uint32_t default_bruteforce_threshold_{kDefaultBfThreshold};
 };
 
 }  // namespace core
