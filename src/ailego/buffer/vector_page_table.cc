@@ -949,7 +949,10 @@ bool VectorPageTable::reclaim_clean_block(block_id_t block_id) {
   }
   if (!read_only_ &&
       metadata_entry_at(block_id).is_dirty.load(std::memory_order_acquire)) {
-    entry.ref_count.store(0, std::memory_order_release);
+    entry.ref_count.store(0, std::memory_order_seq_cst);
+    if (!entry.in_evict_queue.load(std::memory_order_seq_cst)) {
+      eviction_recovery_needed_.store(true, std::memory_order_release);
+    }
     return false;
   }
 

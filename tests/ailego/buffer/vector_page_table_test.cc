@@ -4165,6 +4165,93 @@ TEST_F(BufferPoolTest, ReleaseRequeueFailureRecoversWithoutRecursion) {
   EXPECT_EQ(0u, PoolPayloadBudget::get_instance().stats().page_used);
 }
 
+TEST_F(BufferPoolTest, AbortedCleanReclaimRearmsRecoveryForUnqueuedDirtyPage) {
+  init_table_pool(/*capacity_pages=*/16, /*entry_num=*/1);
+  QueueResidentSampleTestPeer::stop_background();
+  auto &queue = BlockEvictionQueue::get_instance();
+  BlockEvictionQueue::BlockType item;
+  while (queue.evict_single_block(item)) {
+  }
+
+  class QuietLogger final : public Logger {
+   public:
+    int init(const Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *, va_list) override {}
+  };
+  auto prior = LoggerBroker::Register(std::make_shared<QuietLogger>());
+  const auto restore_logger =
+      ScopeGuard::Make([&] { LoggerBroker::Register(std::move(prior)); });
+
+  VectorPageTable table;
+  ASSERT_TRUE(table.init(/*entry_num=*/1));
+  size_t flush_attempts = 0;
+  table.set_flush_callback([&](block_id_t, char *, size_t, size_t) {
+    ++flush_attempts;
+    return 0;
+  });
+
+  // 1. Page fails install-time queue registration, is marked dirty while
+  // pinned, and a recovery pass consumes eviction_recovery_needed_ before the
+  // final release drops ref_count to 0.
+  table.set_evict_priority(/*block_id=*/0, std::numeric_limits<uint8_t>::max());
+  char *buffer = nullptr;
+  ASSERT_TRUE(PoolPayloadBudget::get_instance().try_acquire_buffer(
+      kVectorPageSize, buffer));
+  ASSERT_EQ(buffer, table.set_block_acquired(/*block_id=*/0, buffer, 0));
+  table.mark_dirty(/*block_id=*/0);
+  EXPECT_FALSE(VectorPageTableTestPeer::in_evict_queue(table, /*id=*/0));
+  EXPECT_EQ(0u, table.recover_eviction_queue());
+  EXPECT_FALSE(VectorPageTableTestPeer::eviction_recovery_needed(table));
+
+  // Restore valid priority and model the race: final release decrements
+  // ref_count 1 -> 0, reclaim_clean_block() wins 0 -> kEvictingRefCount before
+  // release's temporary-pin CAS runs, then reclaim_clean_block() sees the
+  // page is dirty and rolls ref_count back to 0.
+  table.set_evict_priority(/*block_id=*/0, 0);
+  EXPECT_EQ(1, VectorPageTableTestPeer::drop_pin_only(table, /*id=*/0));
+  ASSERT_TRUE(VectorPageTableTestPeer::begin_clean_reclaim(table, /*id=*/0));
+  EXPECT_FALSE(VectorPageTableTestPeer::resume_fallback_requeue(
+      table, /*id=*/0, /*reclaim_clean_on_failure=*/true));
+  EXPECT_FALSE(VectorPageTableTestPeer::in_evict_queue(table, /*id=*/0));
+  EXPECT_FALSE(VectorPageTableTestPeer::eviction_recovery_needed(table));
+  VectorPageTableTestPeer::abort_clean_reclaim(table, /*id=*/0);
+
+  // Production reclaim_clean_block() aborts on the dirty page and must re-arm
+  // eviction_recovery_needed_ because the page is not in the eviction queue.
+  EXPECT_FALSE(table.reclaim_clean_block(/*block_id=*/0));
+  EXPECT_EQ(0, VectorPageTableTestPeer::ref_count(table, /*id=*/0));
+  EXPECT_FALSE(VectorPageTableTestPeer::in_evict_queue(table, /*id=*/0));
+  EXPECT_TRUE(VectorPageTableTestPeer::eviction_recovery_needed(table));
+
+  // Ordinary queue reclamation must recover, flush, and evict the page with no
+  // stranded memory.
+  EXPECT_EQ(1u, queue.batch_recycle(1));
+  EXPECT_EQ(1u, flush_attempts);
+  EXPECT_FALSE(table.is_loaded(/*block_id=*/0));
+  EXPECT_EQ(0u, PoolPayloadBudget::get_instance().stats().page_used);
+
+  // 2. When a dirty page is already in the eviction queue, an aborted
+  // reclaim_clean_block() must not spuriously arm eviction_recovery_needed_.
+  ASSERT_TRUE(PoolPayloadBudget::get_instance().try_acquire_buffer(
+      kVectorPageSize, buffer));
+  ASSERT_EQ(buffer, table.set_block_acquired(/*block_id=*/0, buffer, 0));
+  table.mark_dirty(/*block_id=*/0);
+  table.release_block(/*block_id=*/0);
+  EXPECT_TRUE(VectorPageTableTestPeer::in_evict_queue(table, /*id=*/0));
+  EXPECT_FALSE(VectorPageTableTestPeer::eviction_recovery_needed(table));
+  EXPECT_FALSE(table.reclaim_clean_block(/*block_id=*/0));
+  EXPECT_FALSE(VectorPageTableTestPeer::eviction_recovery_needed(table));
+  EXPECT_EQ(1u, queue.batch_recycle(1));
+  EXPECT_EQ(2u, flush_attempts);
+  EXPECT_FALSE(table.is_loaded(/*block_id=*/0));
+  EXPECT_EQ(0u, PoolPayloadBudget::get_instance().stats().page_used);
+}
+
 TEST_F(BufferPoolTest,
        ConcurrentReleaseEvictReloadAndRecoverHasNoLeakOrStranding) {
   constexpr size_t kPages = 4;
