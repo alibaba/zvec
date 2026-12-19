@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <utility>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
@@ -197,9 +198,14 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       }
       single = nullptr;
       view = nullptr;
-      owner.reset();
+      // State owns the slot. Keep it alive through the release even if the
+      // last MemoryBlock outlives the storage.
+      auto keep_alive = std::move(owner);
+      if (auto *slot = std::exchange(read_slot, nullptr))
+        slot->busy.store(false, std::memory_order_release);
     }
     std::shared_ptr<State> owner;
+    ReadSlot *read_slot{nullptr};
     View *view;
     Entry *single;
     size_t single_key{0};
@@ -1380,8 +1386,8 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
       bool expected = false;
       if (candidate->busy.compare_exchange_strong(expected, true,
                                                   std::memory_order_acquire)) {
-        // Nested metadata/key reads commonly retain an earlier result. Keep
-        // its descriptor cached and try another idle slot before allocating.
+        // The last reader may still be dropping its shared_ptr after it
+        // released the slot. Avoid discarding the cached descriptor then.
         if (candidate->block.workspace &&
             candidate->block.workspace.use_count() != 1) {
           candidate->busy.store(false, std::memory_order_release);
@@ -1395,25 +1401,28 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
     auto &block = slot ? slot->block : local;
     auto release_slot = ailego::ScopeGuard::Make([&] {
       if (!slot) return;
-      block.spans.clear();
-      block.lease.reset();
-      block.fallback.reset();
-      block.size = 0;
-      // Descriptor ownership is not a reader. The last MemoryBlock copy
-      // releases its pins immediately, even when this slot caches the Lease.
-      if (block.workspace && block.workspace.use_count() == 1)
-        block.workspace->reset();
+      block.reset();
       slot->busy.store(false, std::memory_order_release);
     });
     const size_t got = read_scatter(offset, block, len);
     if (!got) return 0;
     auto owner = std::static_pointer_cast<State::Lease>(block.lease);
-    if (block.spans.size() == 1) {
+    auto publish = [&](void *data) {
       owner->retain();
-      out = MemoryBlock::MakeReusedScratch(
-          const_cast<uint8_t *>(block.spans.front().data), owner, false);
+      out = MemoryBlock::MakeReusedScratch(data, owner, false);
+      if (slot) {
+        // Hand the slot to the last reader. Its reset must finish before
+        // another thread acquires the slot and reuses the cached Lease.
+        block.spans.clear();
+        block.lease.reset();
+        block.fallback.reset();
+        block.size = 0;
+        owner->read_slot = std::exchange(slot, nullptr);
+      }
       return got;
-    }
+    };
+    if (block.spans.size() == 1)
+      return publish(const_cast<uint8_t *>(block.spans.front().data));
     const size_t page = ailego::MemoryHelper::PageSize();
     if (!state_->ensure_workspace(*owner->view, got + 2 * page)) {
       chunk_read_error = IndexError_NoMemory;
@@ -1427,9 +1436,7 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
       copied += span.size;
     }
     state_->copied.fetch_add(got, std::memory_order_relaxed);
-    owner->retain();
-    out = MemoryBlock::MakeReusedScratch(destination, owner, false);
-    return got;
+    return publish(destination);
   }
   size_t fetch(size_t offset, void *destination, size_t len) const override {
     chunk_read_error = IndexError_ReadData;

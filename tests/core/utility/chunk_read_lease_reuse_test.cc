@@ -227,6 +227,36 @@ TEST_F(ChunkReadLeaseReuseTest, CachedDescriptorDoesNotRetainReaderPins) {
     queue.reclaim_for_allocation(page);
   EXPECT_EQ(0u, storage->stats().cache_bytes);
 }
+TEST_F(ChunkReadLeaseReuseTest, ReusesSlotAfterLastCopyDropsOnAnotherThread) {
+  // Keep the other slot occupied and leave no budget for a new descriptor.
+  IndexStorage::MemoryBlock first, occupied;
+  ASSERT_EQ(64u, segment->read(32, first, 64));
+  ASSERT_EQ(64u, segment->read(page + 48, occupied, 64));
+  auto last = first;
+  first.reset();
+  const size_t remaining = pool.capacity() - pool.used();
+  ASSERT_TRUE(pool.try_charge_external(remaining));
+  auto refund =
+      ailego::ScopeGuard::Make([&] { pool.release_external(remaining); });
+  const auto io_calls = storage->stats().io_calls;
+
+  // Schedule reuse without supplying the synchronization that the slot
+  // itself must provide between the last release and the next read.
+  std::atomic<bool> dropped{false};
+  std::thread releaser([&] {
+    last.reset();
+    dropped.store(true, std::memory_order_relaxed);
+  });
+  while (!dropped.load(std::memory_order_relaxed)) std::this_thread::yield();
+  IndexStorage::MemoryBlock next;
+  const auto bytes = segment->read(96, next, 64);
+  releaser.join();
+
+  ASSERT_EQ(64u, bytes);
+  check(next, 96, 64);
+  check(occupied, page + 48, 64);
+  EXPECT_EQ(io_calls, storage->stats().io_calls);
+}
 TEST_F(ChunkReadLeaseReuseTest, ConcurrentReadersUseIndependentLeases) {
   std::atomic<bool> correct{true};
   std::vector<std::thread> readers;
