@@ -16,17 +16,21 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <unordered_map>
+#include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/config.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "fts_rollover_test_helper.h"
 
 namespace zvec::test {
 namespace {
@@ -538,6 +542,20 @@ TEST_P(BufferedReadFailureTest, ReadFailureIsNotAMissingKeyOrEmptyResult) {
   ASSERT_TRUE(iterator.has_value()) << iterator.error().message();
   expect_error("iteration", (*iterator)->next());
   expect_error("sticky iterator error", (*iterator)->next());
+}
+
+TEST_P(ForwardFilterCollectionTest,
+       ConcurrentFtsSingleStageForwardFilterRolloverNoDeadlock) {
+  ASSERT_EQ(GlobalConfig::Instance().invert_to_forward_scan_ratio(), 0.0f);
+
+  FtsRolloverTestOptions opts;
+  opts.schema_name = "fts_single_stage_rollover";
+  opts.enable_mmap = GetParam();
+  opts.filter_all_readers = true;
+  opts.close_collection = false;
+  opts.on_readers_ready = [&]() { EXPECT_GT(probe_->locked.load(), 0); };
+  opts.after_readers_stopped = [&]() { EXPECT_GT(probe_->locked.load(), 0); };
+  RunConcurrentFtsRolloverNoDeadlockTest(path_, opts, &collection_);
 }
 
 INSTANTIATE_TEST_SUITE_P(Parquet, BufferedReadFailureTest,

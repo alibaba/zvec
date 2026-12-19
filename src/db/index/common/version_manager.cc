@@ -103,6 +103,7 @@ Status Version::Save(const std::string &path, const Version &version) {
   }
 
   ofs.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+  ofs.close();
   if (!ofs.good()) {
     LOG_ERROR("Failed to serialize manifest to file: %s", path.c_str());
     return Status::InternalError("Failed to serialize manifest to file");
@@ -275,9 +276,9 @@ Status VersionManager::remove_persisted_segment_meta(SegmentID id) {
   return current_version_.remove_persisted_segment_meta(id);
 }
 
-Status VersionManager::flush() {
+Status VersionManager::flush(bool *committed) {
   std::lock_guard lock(mtx_);
-  return save_locked(current_version_);
+  return save_locked(current_version_, committed);
 }
 
 Status VersionManager::commit_checkpoint(
@@ -297,7 +298,7 @@ Status VersionManager::commit_checkpoint(
   return Status::OK();
 }
 
-Status VersionManager::save_locked(const Version &version) {
+Status VersionManager::save_locked(const Version &version, bool *committed) {
   std::string current_path;
   if (version_id_ != 0) {
     current_path =
@@ -309,9 +310,20 @@ Status VersionManager::save_locked(const Version &version) {
       version);
   CHECK_RETURN_STATUS(s);
   ++version_id_;
+  if (committed != nullptr) {
+    *committed = true;
+  }
 
   if (!current_path.empty()) {
-    FileHelper::RemoveFile(current_path);
+    try {
+      FileHelper::RemoveFile(current_path);
+    } catch (const std::exception &e) {
+      LOG_WARN("Failed to remove superseded manifest [%s]: %s",
+               current_path.c_str(), e.what());
+    } catch (...) {
+      LOG_WARN("Failed to remove superseded manifest [%s]",
+               current_path.c_str());
+    }
   }
 
   return Status::OK();

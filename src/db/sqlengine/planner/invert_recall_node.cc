@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "db/sqlengine/planner/invert_recall_node.h"
+#include <algorithm>
 #include <arrow/api.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/sqlengine/planner/invert_search.h"
@@ -38,39 +39,77 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
       state.iter_ = state.invert_result_->create_iterator();
     }
 
-    if (!state.iter_->valid()) {
-      // return nullopt to indicate end
-      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          std::nullopt);
-    }
-
-    // collect a batch
     std::vector<int> indices;
     indices.reserve(self->batch_size_);
-    for (int i = 0; state.iter_->valid() && i < self->batch_size_;
-         state.iter_->next()) {
-      if (self->seg_filter_ &&
-          self->seg_filter_->is_filtered(state.iter_->doc_id())) {
-        continue;
+    while (state.iter_->valid()) {
+      indices.clear();
+      bool check_delete = self->seg_filter_ && !self->seg_filter_->is_empty();
+      for (int i = 0; state.iter_->valid() && i < self->batch_size_;
+           state.iter_->next()) {
+        if (check_delete &&
+            self->seg_filter_->is_filtered(state.iter_->doc_id())) {
+          continue;
+        }
+        i++;
+        indices.push_back(state.iter_->doc_id());
       }
-      i++;
-      indices.push_back(state.iter_->doc_id());
-    }
-    if (indices.empty()) {
-      // return nullopt to indicate end
+      if (indices.empty()) {
+        break;
+      }
+
+      // If the first deletion arrived while collecting this batch without
+      // filtering, prune newly deleted ids before fetching.
+      if (!check_delete && self->seg_filter_ &&
+          !self->seg_filter_->is_empty()) {
+        check_delete = true;
+        indices.erase(
+            std::remove_if(
+                indices.begin(), indices.end(),
+                [&](int id) { return self->seg_filter_->is_filtered(id); }),
+            indices.end());
+        if (indices.empty()) {
+          continue;
+        }
+      }
+
+      auto batch =
+          self->segment_->fetch_record_batch(self->fetched_columns_, indices);
+      if (!batch.ok()) {
+        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+            batch.status());
+      }
+
+      // If the first deletion arrived during fetch_record_batch(), prune
+      // deleted ids once and re-fetch the surviving subset if needed.
+      if (!check_delete && self->seg_filter_ &&
+          !self->seg_filter_->is_empty()) {
+        const size_t before = indices.size();
+        indices.erase(
+            std::remove_if(
+                indices.begin(), indices.end(),
+                [&](int id) { return self->seg_filter_->is_filtered(id); }),
+            indices.end());
+        if (indices.empty()) {
+          continue;
+        }
+        if (indices.size() != before) {
+          batch = self->segment_->fetch_record_batch(self->fetched_columns_,
+                                                     indices);
+          if (!batch.ok()) {
+            return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+                batch.status());
+          }
+        }
+      }
+
+      cp::ExecBatch exec_batch(*batch.ValueUnsafe());
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          std::nullopt);
+          std::move(exec_batch));
     }
 
-    auto batch =
-        self->segment_->fetch_record_batch(self->fetched_columns_, indices);
-    if (!batch.ok()) {
-      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          batch.status());
-    }
-    cp::ExecBatch exec_batch(*batch.ValueUnsafe());
+    // return nullopt to indicate end
     return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-        std::move(exec_batch));
+        std::nullopt);
   };
 }
 

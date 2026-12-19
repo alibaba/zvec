@@ -38,6 +38,16 @@ class IndexFilter {
    * @return false if the document is not filtered (should be included)
    */
   virtual bool is_filtered(uint64_t id) const = 0;
+
+  /**
+   * @return true if the filter currently excludes no documents (e.g. a live
+   *         deletion filter backed by an empty DeleteStore). Callers may skip
+   *         per-row filtering while empty and re-check after reading to catch
+   *         a concurrent first deletion.
+   */
+  virtual bool is_empty() const {
+    return false;
+  }
 };
 
 class EasyIndexFilter : public IndexFilter {
