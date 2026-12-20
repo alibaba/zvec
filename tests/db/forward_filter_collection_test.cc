@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <future>
+#include <list>
 #include <mutex>
 #include <new>
 #include <set>
@@ -487,12 +488,35 @@ struct ThrowingFileOps {
     if (path == "bad_file") throw std::bad_alloc();
   }
 
+  static std::error_code RemoveUnpublishedIndex(
+      const std::filesystem::path &path) {
+    if (path == "bad_file") throw std::bad_alloc();
+    if (path == "busy_file") return std::make_error_code(std::errc::io_error);
+    return {};
+  }
+
   static void RemoveDirectory(const std::string &path) {
     removed.push_back(path);
     if (path == "bad_dir") throw std::bad_alloc();
   }
 };
 }  // namespace
+
+TEST(UnpublishedArtifactGuardTest, NestedBuildRetriesOnlyFailedIndexUnlinks) {
+  using Guard = BasicUnpublishedArtifactGuard<ThrowingFileOps>;
+  std::list<std::string> pending;
+  {
+    Guard task;
+    task.set_pending_index_unlinks(&pending);
+    Guard completed(&task);
+    completed.add_file("busy_file");
+    completed.release_to(&task);
+    Guard cancelled(&task);
+    cancelled.add_file("good_file");
+    cancelled.add_file("bad_file");
+  }
+  EXPECT_EQ(pending, (std::list<std::string>{"bad_file", "busy_file"}));
+}
 
 TEST(UnpublishedArtifactGuardTest, CleanupContinuesAfterAllocationFailure) {
   using Guard = BasicUnpublishedArtifactGuard<ThrowingFileOps>;

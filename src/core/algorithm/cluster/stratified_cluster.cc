@@ -15,12 +15,14 @@
 #include <atomic>
 #include <cstdint>
 #include <new>
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include "cluster_params.h"
+#include "holder_cluster.h"
 #include "workspace_cluster.h"
 
 namespace zvec {
@@ -28,21 +30,46 @@ namespace core {
 
 namespace {
 
-bool Budgeted(const ailego::Params &params) {
-  if (params.get_as_bool(CLUSTER_BUDGET_WORKSPACE) ||
-      !params.get_as_string(CLUSTER_TRAINING_STORAGE_PATH).empty())
-    return true;
-  for (const auto *key :
-       {&STRATIFIED_CLUSTER_FIRST_PARAMS, &STRATIFIED_CLUSTER_SECOND_PARAMS}) {
-    const auto *value = params.hypercube().get(*key);
-    if (value && value->compatible<ailego::Params>() &&
-        Budgeted(value->cast<ailego::Params>()))
-      return true;
+using CentroidList = IndexCluster::CentroidList;
+
+// Materialize each row pointer once, independent of worker count. Only the
+// pointer lists need to survive until the last child finishes training.
+int AssignRows(IndexCluster &cluster, const IndexThreads::Pointer &threads,
+               const IndexFeatures &features, CentroidList &cents,
+               ailego::MemoryReservation &assignments) {
+  ailego::MemoryReservation label_memory;
+  std::vector<uint32_t> labels;
+  ailego::ReserveVectorCapacity(labels, label_memory, features.count());
+  int ret = cluster.label(threads, cents, &labels);
+  if (ret) return ret;
+  if (labels.size() != features.count()) return IndexError_Mismatch;
+  ailego::BudgetedVector<size_t> counts(cents.size(), 0);
+  for (auto label : labels) {
+    if (label >= counts.size()) return IndexError_Mismatch;
+    ++counts[label];
   }
-  return false;
+  for (size_t i = 0; i < cents.size(); ++i) {
+    ailego::MemoryReservation memory;
+    auto &rows = *cents[i].mutable_similars();
+    std::vector<const void *>().swap(rows);
+    ailego::ReserveVectorCapacity(rows, memory, counts[i]);
+    assignments.absorb(std::move(memory));
+  }
+  for (size_t i = 0; i < labels.size(); ++i)
+    cents[labels[i]].mutable_similars()->push_back(features.element(i));
+  return 0;
 }
 
-using CentroidList = IndexCluster::CentroidList;
+// Release temporary row-pointer assignments and their vector capacity across
+// every level of a centroid tree before releasing the reservation or features.
+void ClearTreeSimilars(CentroidList &cents) {
+  for (auto &centroid : cents) {
+    std::vector<const void *>().swap(*centroid.mutable_similars());
+    if (!centroid.subitems().empty()) {
+      ClearTreeSimilars(*centroid.mutable_subitems());
+    }
+  }
+}
 
 // A list owns its slots and feature buffers. Keep child reservations separate
 // until the outermost publication, even if an earlier stage built the tree.
@@ -156,6 +183,10 @@ class StratifiedCluster : public WorkspaceCluster {
   //! Initialize Cluster
   int init(const IndexMeta &meta, const ailego::Params &params) override {
     meta_ = meta;
+    has_budget_workspace_ = false;
+    budget_workspace_ = false;
+    has_training_path_ = false;
+    training_path_.clear();
     this->update_params(params);
     return 0;
   }
@@ -235,9 +266,22 @@ class StratifiedCluster : public WorkspaceCluster {
                           IndexFeatures::Pointer features);
 
  private:
+  ailego::Params effective_child_params(const ailego::Params &child) const {
+    ailego::Params merged = child;
+    if (has_budget_workspace_ && !merged.has(CLUSTER_BUDGET_WORKSPACE)) {
+      merged.set(CLUSTER_BUDGET_WORKSPACE, budget_workspace_);
+    }
+    if (has_training_path_ && !merged.has(CLUSTER_TRAINING_STORAGE_PATH) &&
+        (!merged.has(CLUSTER_BUDGET_WORKSPACE) ||
+         merged.get_as_bool(CLUSTER_BUDGET_WORKSPACE))) {
+      merged.set(CLUSTER_TRAINING_STORAGE_PATH, training_path_);
+    }
+    return merged;
+  }
+
   int cluster_candidate(IndexThreads::Pointer threads, CentroidList &candidate,
-                        TreeBudget &budget,
-                        const CentroidList *seeds = nullptr);
+                        TreeBudget &budget, const CentroidList *seeds = nullptr,
+                        bool nested = false);
 
   //! Members
   IndexMeta meta_{};
@@ -247,6 +291,10 @@ class StratifiedCluster : public WorkspaceCluster {
   uint32_t first_cluster_count_{0u};
   uint32_t second_cluster_count_{0u};
   bool auto_tuning_{false};
+  bool has_budget_workspace_{false};
+  bool budget_workspace_{false};
+  bool has_training_path_{false};
+  std::string training_path_{};
   std::string first_cluster_class_{"OptKmeansCluster"};
   std::string second_cluster_class_{"OptKmeansCluster"};
   ailego::Params first_cluster_params_{};
@@ -275,7 +323,8 @@ int StratifiedCluster::cluster_with_workspace(
 int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
                                          CentroidList &candidate,
                                          TreeBudget &budget,
-                                         const CentroidList *seeds) {
+                                         const CentroidList *seeds,
+                                         bool nested) {
   if (!threads) {
     threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
     if (!threads) {
@@ -303,11 +352,13 @@ int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
     first_cluster->suggest(first_cluster_count_);
   }
 
+  const auto first_params = effective_child_params(first_cluster_params_);
+  const auto second_params = effective_child_params(second_cluster_params_);
   const bool active = ailego::MemoryLimitPool::get_instance().capacity() != 0;
-  const bool budget_children = active && Budgeted(second_cluster_params_);
+  const bool budget_children = active && UsesClusterBudget(second_params);
+  const bool charge =
+      budget_children || (active && UsesClusterBudget(first_params));
   if (seeds && !seeds->empty()) {
-    const bool charge =
-        budget_children || (active && Budgeted(first_cluster_params_));
     CopySeeds(*seeds, candidate, charge ? &budget : nullptr);
   }
 
@@ -315,13 +366,19 @@ int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
   // replacement retires the previous list, leaving surviving children intact.
   auto train = [](IndexCluster &cluster, const IndexThreads::Pointer &pool,
                   CentroidList &output, TreeBudget &owner) {
-    if (auto *nested = dynamic_cast<StratifiedCluster *>(&cluster))
-      return nested->cluster_candidate(pool, output, owner);
+    if (auto *nested_cluster = dynamic_cast<StratifiedCluster *>(&cluster))
+      return nested_cluster->cluster_candidate(pool, output, owner, nullptr,
+                                               /*nested=*/true);
     if (auto *child = dynamic_cast<WorkspaceCluster *>(&cluster)) {
+      const uintptr_t before = TreeBudget::key(output);
       ailego::MemoryReservation replacement;
       int ret = child->cluster_with_workspace(pool, output, replacement);
       if (ret != 0) return ret;
-      owner.level.swap(replacement);
+      if (replacement.bytes() || TreeBudget::key(output) != before) {
+        owner.level.swap(replacement);
+      } else if (owner.level.bytes()) {
+        owner.level.retain_at_most(LevelBytes(output));
+      }
     } else {
       int ret = cluster.cluster(pool, output);
       if (ret != 0) return ret;
@@ -341,7 +398,21 @@ int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
     return result;
   }
 
-  result = first_cluster->classify(threads, candidate);
+  ailego::MemoryReservation assignments;
+  // Clear temporary row-pointer vectors before their MemoryReservation is
+  // released (and always release nested assignments before returning to the
+  // parent). Standalone unbudgeted IndexCluster::cluster() keeps its contract.
+  AILEGO_DEFER([&] {
+    if (charge || nested) {
+      ClearTreeSimilars(candidate);
+    }
+  });
+  if (charge && dynamic_cast<WorkspaceCluster *>(first_cluster.get())) {
+    result =
+        AssignRows(*first_cluster, threads, *features_, candidate, assignments);
+  } else {
+    result = first_cluster->classify(threads, candidate);
+  }
   if (result != 0) {
     LOG_ERROR("Failed to classify in first cluster: %s.",
               first_cluster_class_.c_str());
@@ -406,6 +477,12 @@ int StratifiedCluster::cluster_candidate(IndexThreads::Pointer threads,
       if (candidate[i].similars().empty()) continue;
       int ret = cluster_child(i, threads);
       if (ret != 0) return ret;
+      const size_t freed =
+          candidate[i].similars().capacity() * sizeof(const void *);
+      std::vector<const void *>().swap(*candidate[i].mutable_similars());
+      if (assignments.bytes()) {
+        (void)assignments.take(freed);
+      }
     }
     return 0;
   }
@@ -594,6 +671,14 @@ void StratifiedCluster::update_params(const ailego::Params &params) {
   params.get(STRATIFIED_CLUSTER_SECOND_PARAMS, &second_cluster_params_);
   params.get(STRATIFIED_CLUSTER_AUTO_TUNING, &auto_tuning_);
   params.get(STRATIFIED_CLUSTER_SECOND_POOL_COUNT, &second_threads_count_);
+  if (params.has(CLUSTER_BUDGET_WORKSPACE)) {
+    has_budget_workspace_ = true;
+    params.get(CLUSTER_BUDGET_WORKSPACE, &budget_workspace_);
+  }
+  if (params.has(CLUSTER_TRAINING_STORAGE_PATH)) {
+    has_training_path_ = true;
+    params.get(CLUSTER_TRAINING_STORAGE_PATH, &training_path_);
+  }
 }
 
 bool StratifiedCluster::check_centroids(
@@ -626,14 +711,16 @@ int StratifiedCluster::init_sub_clusters(IndexCluster::Pointer *first,
     return IndexError_NoExist;
   }
 
-  int result = first_cluster->init(meta_, first_cluster_params_);
+  int result =
+      first_cluster->init(meta_, effective_child_params(first_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize first cluster: %s.",
               first_cluster_class_.c_str());
     return result;
   }
 
-  result = second_cluster->init(meta_, second_cluster_params_);
+  result = second_cluster->init(meta_,
+                                effective_child_params(second_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize second cluster: %s.",
               second_cluster_class_.c_str());
@@ -662,7 +749,8 @@ int StratifiedCluster::init_first_cluster(IndexCluster::Pointer *first) {
     return IndexError_NoExist;
   }
 
-  int result = first_cluster->init(meta_, first_cluster_params_);
+  int result =
+      first_cluster->init(meta_, effective_child_params(first_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize first cluster: %s.",
               first_cluster_class_.c_str());
@@ -691,7 +779,8 @@ int StratifiedCluster::init_second_cluster(IndexCluster::Pointer *second,
     return IndexError_NoExist;
   }
 
-  int result = second_cluster->init(meta_, second_cluster_params_);
+  int result = second_cluster->init(
+      meta_, effective_child_params(second_cluster_params_));
   if (result != 0) {
     LOG_ERROR("Failed to initialize second cluster: %s.",
               second_cluster_class_.c_str());

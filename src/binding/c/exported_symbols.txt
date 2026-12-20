@@ -5,6 +5,7 @@ _zvec_check_version
 _zvec_clear_error
 _zvec_collection_add_column
 _zvec_collection_alter_column
+_zvec_collection_cancel_optimize
 _zvec_collection_close
 _zvec_collection_create_and_open
 _zvec_collection_create_index

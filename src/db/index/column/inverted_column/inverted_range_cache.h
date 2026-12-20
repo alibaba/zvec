@@ -15,6 +15,7 @@
 #pragma once
 
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -85,7 +86,8 @@ class InvertedRangeCache {
   static Status Build(RocksdbContext &context,
                       rocksdb::ColumnFamilyHandle *ranges, uint32_t max_id,
                       const roaring_bitmap_t *null_bitmap,
-                      std::unique_ptr<InvertedRangeCache> *out);
+                      std::unique_ptr<InvertedRangeCache> *out,
+                      const std::atomic<bool> *stop_flag = nullptr);
 
 
   // Add the complete cache and stale-prefix cleanup to the seal batch.

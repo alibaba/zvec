@@ -445,7 +445,8 @@ class MockSegment : public Segment {
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *quant_vector_indexers,
-      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override {
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr,
+      std::atomic<bool> *stop_flag = nullptr) override {
     return Status::OK();
   }
 
@@ -456,7 +457,8 @@ class MockSegment : public Segment {
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *quant_vector_indexers,
-      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override {
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr,
+      std::atomic<bool> *stop_flag = nullptr) override {
     return Status::OK();
   }
 

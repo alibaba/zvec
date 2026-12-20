@@ -74,7 +74,9 @@ int HnswBuildDumper::close() {
 }
 
 size_t HnswBuildDumper::write(const void *data, size_t bytes) {
-  if (!file_lock_) return 0;
+  if (!file_lock_ ||
+      (stop_flag_ && stop_flag_->load(std::memory_order_relaxed)))
+    return 0;
   const size_t result =
       mapping_.file_.write(mapping_.index_size() + pending_, data, bytes);
   pending_ += result;

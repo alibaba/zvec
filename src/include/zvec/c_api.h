@@ -116,7 +116,8 @@ typedef enum {
   ZVEC_ERROR_UNAVAILABLE = 7,         /**< Unavailable */
   ZVEC_ERROR_INTERNAL_ERROR = 8,      /**< Internal error */
   ZVEC_ERROR_NOT_SUPPORTED = 9,       /**< Unsupported operation */
-  ZVEC_ERROR_UNKNOWN = 10             /**< Unknown error */
+  ZVEC_ERROR_UNKNOWN = 10,            /**< Unknown error */
+  ZVEC_ERROR_CANCELLED = 11           /**< Operation cancelled */
 } zvec_error_code_t;
 
 /**
@@ -892,9 +893,11 @@ typedef uint32_t zvec_quantize_type_t;
 /**
  * @brief Collection handle (opaque pointer)
  *
- * Internally maps to std::shared_ptr<zvec::Collection>*.
+ * Internally owns a std::shared_ptr<zvec::Collection>.
  * Managed by zvec_collection_create/open() and zvec_collection_close().
  */
+// The struct is defined in c_api.cc and keeps the C API's snake_case name.
+// NOLINTNEXTLINE(readability-identifier-naming)
 typedef struct zvec_collection_t zvec_collection_t;
 
 // =============================================================================
@@ -3614,10 +3617,32 @@ ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_collection_drop_index(
 /**
  * @brief Optimize collection (rebuild indexes, merge segments, etc.)
  * @param collection Collection handle
- * @return zvec_error_code_t Error code
+ * @return ZVEC_OK on success, ZVEC_ERROR_CANCELLED after an accepted
+ *         cancellation has finished cleaning up, or another error code.
  */
 ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
 zvec_collection_optimize(zvec_collection_t *collection);
+
+/**
+ * @brief Request cancellation of an active optimize on this handle.
+ * @param collection Collection handle, kept open through both calls.
+ * @return true if this call requested cancellation before commit, false if
+ *         optimize is idle, already cancelling, or past its cancellation point.
+ *         An optimize still waiting for another maintenance operation counts
+ *         as idle and is not affected. A NULL handle also returns false.
+ * @note Optimize finishes any in-progress seal and attempts cleanup before
+ *       returning ZVEC_ERROR_CANCELLED. A later optimize or writable open
+ *       retries removal of unpublished vector index files left by this build.
+ * @note Some steps notice the request only when they finish: synchronous I/O,
+ *       training or building an IVF, IVF_RABITQ or DiskANN index, and training
+ *       the HNSW_RABITQ quantizer. Build tasks queued behind other work in the
+ *       shared optimize thread pool can also delay the return.
+ * @note This function can be called from another thread or a POSIX signal
+ *       handler. Make the handle available to the handler before enabling the
+ *       signal, and keep it alive until all handler invocations have finished.
+ */
+ZVEC_EXPORT bool ZVEC_CALL
+zvec_collection_cancel_optimize(zvec_collection_t *collection);
 
 // =============================================================================
 // Column Management Interface (DDL)

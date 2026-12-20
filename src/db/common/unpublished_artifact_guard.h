@@ -16,17 +16,37 @@ template <typename FileOps>
 class BasicUnpublishedArtifactGuard {
  public:
   BasicUnpublishedArtifactGuard() = default;
+
+  explicit BasicUnpublishedArtifactGuard(
+      const BasicUnpublishedArtifactGuard *parent) noexcept
+      : pending_index_unlinks_(parent ? parent->pending_index_unlinks_
+                                      : nullptr) {}
   BasicUnpublishedArtifactGuard(const BasicUnpublishedArtifactGuard &) = delete;
   BasicUnpublishedArtifactGuard &operator=(
       const BasicUnpublishedArtifactGuard &) = delete;
 
+  // Optimize owns the retry list for the lifetime of all nested build guards.
+  void set_pending_index_unlinks(std::list<std::string> *pending) noexcept {
+    pending_index_unlinks_ = pending;
+  }
+
   ~BasicUnpublishedArtifactGuard() noexcept {
     // Path conversion can allocate. Keep cleaning up even during unwinding.
-    for (auto it = files_.rbegin(); it != files_.rend(); ++it) {
+    for (auto it = files_.end(); it != files_.begin();) {
+      --it;
       try {
-        FileOps::RemoveFile(*it);
+        if (!pending_index_unlinks_) {
+          FileOps::RemoveFile(*it);
+        } else if (!FileOps::RemoveUnpublishedIndex(
+                       ailego::FileHelper::PathFromUtf8(*it))) {
+          it = files_.erase(it);
+        }
       } catch (...) {
       }
+    }
+    if (pending_index_unlinks_) {
+      // Only failed paths remain. Queue them without allocating during unwind.
+      pending_index_unlinks_->splice(pending_index_unlinks_->end(), files_);
     }
     for (auto it = dirs_.rbegin(); it != dirs_.rend(); ++it) {
       try {
@@ -96,6 +116,7 @@ class BasicUnpublishedArtifactGuard {
   }
 
  private:
+  std::list<std::string> *pending_index_unlinks_{nullptr};
   std::list<std::string> files_;
   std::list<std::string> dirs_;
 };

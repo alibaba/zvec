@@ -37,6 +37,10 @@ class IndexMemory {
     Block(size_t sz) : buffer_(sz) {}
 
     //! Constructor
+    explicit Block(std::vector<uint8_t> &&buffer) noexcept
+        : buffer_(std::move(buffer)) {}
+
+    //! Constructor
     Block(const Block &rhs) = default;
 
     //! Constructor
@@ -54,6 +58,11 @@ class IndexMemory {
     //! Retrieve size of buffer
     size_t size() const {
       return buffer_.size();
+    }
+
+    //! Retrieve capacity of buffer
+    size_t capacity() const {
+      return buffer_.capacity();
     }
 
     //! Append data into the block
@@ -166,6 +175,11 @@ class IndexMemory {
     //! Append a new memory block
     Block &append(size_t init_size) {
       return *blocks_.emplace(blocks_.end(), init_size);
+    }
+
+    //! Append a new memory block from an existing buffer
+    Block &append(std::vector<uint8_t> &&buffer) {
+      return *blocks_.emplace(blocks_.end(), std::move(buffer));
     }
 
    private:
