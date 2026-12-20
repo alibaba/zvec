@@ -15,6 +15,7 @@
 
 #include <stdint.h>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/utility/file_helper.h>
@@ -225,6 +226,10 @@ class FileHelper {
   static bool RemoveFile(const std::string &file_path) {
     return ailego::File::Delete(file_path);
   }
+
+  // Missing files, links and directories require no index-file cleanup.
+  static std::error_code RemoveUnpublishedIndex(
+      const std::filesystem::path &file);
 
   //! Move file
   static bool MoveFile(const std::string &src_path,

@@ -130,7 +130,8 @@ Status InvertedIndexer::create_snapshot(const std::string &snapshot_dir) {
 }
 
 
-Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
+Status InvertedIndexer::seal(const std::vector<std::string> &field_names,
+                             std::atomic<bool> *stop_flag) {
   std::vector<InvertedColumnIndexer *> selected;
   std::vector<std::string> column_families;
   // An empty field list selects all fields for sealing.
@@ -160,7 +161,7 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
     if (indexer->is_sealed()) {
       continue;
     }
-    if (auto s = indexer->seal(); !s.ok()) {
+    if (auto s = indexer->seal(stop_flag); !s.ok()) {
       LOG_ERROR("Failed to seal %s: %s", indexer->id().c_str(),
                 s.message().c_str());
       return s;
@@ -173,7 +174,7 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
     return s;
   }
 
-  s = rocksdb_context_.compact(column_families);
+  s = rocksdb_context_.compact(column_families, stop_flag);
   if (s.ok()) {
     LOG_INFO("Sealed %s", id().c_str());
   } else {

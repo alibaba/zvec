@@ -16,6 +16,7 @@
 #pragma once
 
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -107,7 +108,8 @@ struct RocksdbContext {
 
 
   // Compact the database to improve read performance.
-  Status compact(const std::vector<std::string> &column_names = {});
+  Status compact(const std::vector<std::string> &column_names = {},
+                 std::atomic<bool> *stop_flag = nullptr);
 
 
   // Get the size of the SST files
@@ -141,7 +143,8 @@ struct RocksdbContext {
 
   Status flush_unlocked();
 
-  rocksdb::Status compact_cf(rocksdb::ColumnFamilyHandle *cf);
+  rocksdb::Status compact_cf(rocksdb::ColumnFamilyHandle *cf,
+                             std::atomic<bool> *stop_flag);
 
   void delete_cf_handles();
 };

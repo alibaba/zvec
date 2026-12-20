@@ -216,7 +216,8 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
   }
 
   core::HnswBulkBuilder builder(proxima_index_meta_, proxima_index_params_,
-                                turbo_quantizer_, streamer_vector_meta_);
+                                turbo_quantizer_, streamer_vector_meta_,
+                                options.stop_flag);
   for (const auto &index : indexes) {
     if (!index || index.get() == this) return core::IndexError_InvalidArgument;
     const auto &meta = index->index_searcher()->meta();

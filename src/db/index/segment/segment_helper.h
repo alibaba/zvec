@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -105,6 +106,7 @@ struct CreateVectorIndexTask {
   int concurrency_;
 
   // output
+  std::string failed_index_unlink_;
   SegmentMeta::Ptr output_segment_meta_;
   std::unordered_map<std::string, VectorColumnIndexer::Ptr>
       output_vector_indexers_;
@@ -251,12 +253,15 @@ class SegmentTask {
 
 class SegmentHelper {
  public:
-  static Status Execute(SegmentTask::Ptr &task);
+  static Status Execute(SegmentTask::Ptr &task,
+                        std::atomic<bool> *stop_flag = nullptr);
 
  private:
-  static Status ExecuteCompactTask(CompactTask &task);
+  static Status ExecuteCompactTask(CompactTask &task,
+                                   std::atomic<bool> *stop_flag);
 
-  static Status ExecuteCreateVectorIndexTask(CreateVectorIndexTask &task);
+  static Status ExecuteCreateVectorIndexTask(CreateVectorIndexTask &task,
+                                             std::atomic<bool> *stop_flag);
 
   static Status ExecuteCreateScalarIndexTask(CreateScalarIndexTask &task);
 
@@ -275,7 +280,8 @@ class SegmentHelper {
                              roaring::Roaring *delete_row_id_bitmap,
                              std::vector<BlockMeta> *output_block_metas,
                              uint64_t *min_doc_id, uint64_t *max_doc_id,
-                             uint32_t *doc_count);
+                             uint32_t *doc_count,
+                             std::atomic<bool> *stop_flag = nullptr);
 
   static Status ReduceScalarIndex(
       InvertedIndexer::Ptr indexer,
@@ -287,7 +293,8 @@ class SegmentHelper {
       const std::string &output_segment_path, const IndexFilter::Ptr &filter,
       std::function<BlockID()> &block_id_generator, uint64_t min_doc_id,
       uint64_t max_doc_id, uint32_t doc_count, int concurrency,
-      std::vector<BlockMeta> *output_block_metas);
+      std::vector<BlockMeta> *output_block_metas,
+      std::atomic<bool> *stop_flag = nullptr);
 
   // Merges `source_indexers` into a new VectorColumnIndexer at
   // `output_index_path`. When the first indexer is eligible for reuse (see
@@ -299,7 +306,8 @@ class SegmentHelper {
       const std::string &output_index_path, const FieldSchema &index_field,
       std::vector<VectorColumnIndexer::Ptr> source_indexers,
       const IndexFilter::Ptr &filter, int concurrency,
-      VectorColumnIndexer::Ptr *merged_indexer);
+      VectorColumnIndexer::Ptr *merged_indexer,
+      std::atomic<bool> *stop_flag = nullptr);
 
   // Returns a FieldSchema clone whose index_params is ready for building the
   // quantize indexer.
@@ -327,7 +335,8 @@ class SegmentHelper {
                           const std::string &output_segment_path,
                           const roaring::Roaring &delete_row_id_bitmap,
                           std::function<BlockID()> &block_id_generator,
-                          std::vector<BlockMeta> *output_block_metas);
+                          std::vector<BlockMeta> *output_block_metas,
+                          std::atomic<bool> *stop_flag = nullptr);
 
   static arrow::Status FilterRecordBatch(
       const std::shared_ptr<arrow::RecordBatch> &batch,

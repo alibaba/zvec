@@ -30,7 +30,8 @@ const char *GetDefaultMessage(StatusCode code) {
       {StatusCode::UNAVAILABLE, "Unavailable"},
       {StatusCode::INTERNAL_ERROR, "Internal error"},
       {StatusCode::NOT_SUPPORTED, "Not supported"},
-      {StatusCode::UNKNOWN, "Unknown error"}};
+      {StatusCode::UNKNOWN, "Unknown error"},
+      {StatusCode::CANCELLED, "Cancelled"}};
   auto it = kMessages.find(code);
   return it != kMessages.end() ? it->second : "Unknown status code";
 }
