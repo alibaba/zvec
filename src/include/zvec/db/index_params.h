@@ -261,12 +261,12 @@ class ZVEC_API VectorIndexParams : public IndexParams {
     return quantizer_param_.enable_rotate();
   }
 
-  // Controls the auxiliary Flat index used to refine graph candidates.
+  // Legacy graph parameter. Configure new fields on FieldSchema.
   virtual bool use_flat_contiguous_memory() const {
     return false;
   }
 
-  // Only graph indexes with an auxiliary reference Flat override this.
+  // Legacy physical storage override for FP32 fields with an auxiliary Flat.
   virtual DataType flat_data_type() const {
     return DataType::UNDEFINED;
   }

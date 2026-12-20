@@ -15,9 +15,8 @@ import zvec
 @pytest.mark.parametrize(
     "param_type,data_type,metric",
     [
-        (param_type, data_type, zvec.MetricType.L2)
+        (param_type, zvec.DataType.VECTOR_INT8, zvec.MetricType.L2)
         for param_type in (zvec.HnswIndexParam, zvec.VamanaIndexParam)
-        for data_type in (zvec.DataType.VECTOR_FP16, zvec.DataType.VECTOR_INT8)
     ]
     + [
         (zvec.HnswIndexParam, data_type, zvec.MetricType.IP)
@@ -38,8 +37,7 @@ import zvec
 def test_uniform_rejects_unsupported_field_types(
     tmp_path, param_type, data_type, metric, quantizer
 ):
-    # Logical vector type is separate from flat_data_type. Dense FP32 fields
-    # can use FP16/UINT8 Flat storage; Uniform does not accept other field types.
+    # Uniform quantization requires a dense floating-point field and L2.
     schema = zvec.CollectionSchema(
         name="uniform_field_type_validation",
         vectors=[

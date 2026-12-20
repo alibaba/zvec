@@ -22,6 +22,7 @@
 #include <ailego/pattern/defer.h>
 #include <magic_enum/magic_enum.hpp>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
@@ -38,6 +39,57 @@ namespace {
 bool has_group_by_search(const BaseIndexQueryParam::Pointer &search_param) {
   return search_param->group_by_param && search_param->group_by_param->group_by;
 }
+
+void PromoteFp16(const void *vector, size_t dimension, std::string *out) {
+  out->resize(dimension * sizeof(float));
+  ailego::FloatHelper::ToFP32(static_cast<const uint16_t *>(vector), dimension,
+                              reinterpret_cast<float *>(out->data()));
+}
+
+// A native FP16 index may have a reformer (e.g. for cosine normalization).
+// Decode its FP16 values before passing them to a quantizer that consumes FP32.
+class Fp16MergeReformer final : public core::IndexReformer {
+ public:
+  Fp16MergeReformer(core::IndexReformer::Pointer source, uint32_t dimension)
+      : source_(std::move(source)), dimension_(dimension) {
+    set_name("Fp16MergeReformer");
+  }
+
+  int init(const ailego::Params &) override {
+    return 0;
+  }
+  int cleanup() override {
+    return 0;
+  }
+  int load(core::IndexStorage::Pointer) override {
+    return 0;
+  }
+  int unload() override {
+    return 0;
+  }
+
+  int revert(const void *input, const core::IndexQueryMeta &meta,
+             std::string *out) const override {
+    std::string decoded;
+    if (source_) {
+      const int ret = source_->revert(input, meta, &decoded);
+      if (ret != 0) return ret;
+      if (decoded.size() != dimension_ * sizeof(uint16_t)) {
+        return core::IndexError_Mismatch;
+      }
+      input = decoded.data();
+    } else if (meta.data_type() != DataType::DT_FP16 ||
+               meta.element_size() != dimension_ * sizeof(uint16_t)) {
+      return core::IndexError_Mismatch;
+    }
+    PromoteFp16(input, dimension_, out);
+    return 0;
+  }
+
+ private:
+  core::IndexReformer::Pointer source_;
+  uint32_t dimension_;
+};
 
 // A multipass training view over merge sources. Decode through each source's
 // existing quantizer or reformer, just as the merge reducer does. This lets
@@ -593,7 +645,21 @@ int Index::init(const BaseIndexParam &param) {
   is_sparse_ = param.is_sparse;
   is_huge_page_ = param.is_huge_page;
 
-  proxima_index_meta_.set_meta(param.data_type, param.dimension);
+  const auto quantizer_param = param.quantizer_param
+                                   ? param.quantizer_param
+                                   : std::make_shared<QuantizerParam>();
+  const auto type = quantizer_param->type;
+  promote_fp16_input_ =
+      !is_sparse_ && !param.use_external_vector &&
+      param.index_type != IndexType::kDiskAnn &&
+      param.data_type == DataType::DT_FP16 &&
+      (type == QuantizerType::kInt8 || type == QuantizerType::kInt4 ||
+       type == QuantizerType::kUniformUint7 ||
+       type == QuantizerType::kUniformUint8 ||
+       type == QuantizerType::kUniformUint4 || type == QuantizerType::kPQ);
+  proxima_index_meta_.set_meta(
+      promote_fp16_input_ ? DataType::DT_FP32 : param.data_type,
+      param.dimension);
   proxima_index_meta_.set_meta_type(is_sparse_ ? IndexMeta::MetaType::MT_SPARSE
                                                : IndexMeta::MetaType::MT_DENSE);
 
@@ -610,10 +676,6 @@ int Index::init(const BaseIndexParam &param) {
     return core::IndexError_Runtime;
   }
 
-  // an absent quantizer param behaves the same as a kNone one
-  const auto quantizer_param = param.quantizer_param
-                                   ? param.quantizer_param
-                                   : std::make_shared<QuantizerParam>();
   if (create_and_init_converter_reformer(*quantizer_param, param) != 0) {
     LOG_ERROR("Failed to create and init converter");
     return core::IndexError_Runtime;
@@ -1029,7 +1091,10 @@ int Index::fetch(const uint32_t doc_id, VectorDataBuffer *vector_data_buffer) {
   if (is_sparse_) {
     return _sparse_fetch(doc_id, vector_data_buffer);
   }
-  return _dense_fetch(doc_id, vector_data_buffer);
+  const int ret = _dense_fetch(doc_id, vector_data_buffer);
+  if (ret != 0 || !promote_fp16_input_) return ret;
+  return restore_dense_output(
+      &std::get<DenseVectorBuffer>(vector_data_buffer->vector_buffer).data);
 }
 
 int Index::add(const VectorData &vector_data, const uint32_t doc_id) {
@@ -1260,6 +1325,27 @@ int Index::_sparse_fetch(const uint32_t doc_id,
   return 0;
 }
 
+const void *Index::prepare_dense_input(const void *vector,
+                                       std::string *fp32_buffer) const {
+  if (!promote_fp16_input_) return vector;
+  PromoteFp16(vector, input_vector_meta_.dimension(), fp32_buffer);
+  return fp32_buffer->data();
+}
+
+int Index::restore_dense_output(std::string *vector) const {
+  if (!promote_fp16_input_) return 0;
+  if (vector->size() != input_vector_meta_.element_size()) {
+    return core::IndexError_Mismatch;
+  }
+  const size_t dimension = input_vector_meta_.dimension();
+  std::string fp16(dimension * sizeof(uint16_t), '\0');
+  ailego::FloatHelper::ToFP16(reinterpret_cast<const float *>(vector->data()),
+                              dimension,
+                              reinterpret_cast<uint16_t *>(fp16.data()));
+  *vector = std::move(fp16);
+  return 0;
+}
+
 int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
                       core::IndexContext::Pointer &context) {
   if (!std::holds_alternative<DenseVector>(vector_data.vector)) {
@@ -1267,6 +1353,8 @@ int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
     return core::IndexError_Runtime;
   }
   const DenseVector &dense_vector = std::get<DenseVector>(vector_data.vector);
+  std::string fp32_buffer;
+  const void *input = prepare_dense_input(dense_vector.data, &fp32_buffer);
   const auto add = [&](const void *data, const core::IndexQueryMeta &meta) {
     const int ret = streamer_->add_with_id_impl(doc_id, data, meta, context);
     if (ret == 0) return 0;
@@ -1276,22 +1364,21 @@ int Index::_dense_add(const VectorData &vector_data, const uint32_t doc_id,
   if (turbo_quantizer_ != nullptr) {
     auto *new_vector = context->mutable_features();
     new_vector->resize(turbo_quantizer_->quantized_datapoint_vector_length());
-    turbo_quantizer_->quantize_data(dense_vector.data, new_vector->data());
+    turbo_quantizer_->quantize_data(input, new_vector->data());
     return add(new_vector->data(), streamer_vector_meta_);
   }
   if (reformer_ != nullptr) {
     core::IndexQueryMeta new_meta;
     auto *new_vector = context->mutable_features();
     int ret;
-    ret = reformer_->convert(dense_vector.data, input_vector_meta_, new_vector,
-                             &new_meta);
+    ret = reformer_->convert(input, input_vector_meta_, new_vector, &new_meta);
     if (ret != 0) {
       LOG_ERROR("Failed to convert vector");
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     return add(new_vector->data(), new_meta);
   }
-  return add(dense_vector.data, input_vector_meta_);
+  return add(input, input_vector_meta_);
 }
 
 
@@ -1360,25 +1447,30 @@ int Index::_prepare_dense_query(const VectorData &vector_data,
     return core::IndexError_Runtime;
   }
   const DenseVector &dense_vector = std::get<DenseVector>(vector_data.vector);
-  *prepared_query = dense_vector.data;
+  std::string fp32_buffer;
+  const void *input = prepare_dense_input(dense_vector.data, &fp32_buffer);
+  *prepared_query = input;
   // A streamer may replace an incompatible pooled context before searching.
   // Keep the transformed query in caller-owned storage so its data remains
   // valid after this helper returns and throughout the complete search call.
   // Check if need to transform feature
   *prepared_meta = input_vector_meta_;
   if (turbo_quantizer_ != nullptr) {
-    if (turbo_quantizer_->quantize(dense_vector.data, input_vector_meta_,
-                                   query_storage, prepared_meta) != 0) {
+    if (turbo_quantizer_->quantize(input, input_vector_meta_, query_storage,
+                                   prepared_meta) != 0) {
       LOG_ERROR("Failed to quantize query with turbo quantizer");
       return core::IndexError_Runtime;
     }
     *prepared_query = query_storage->data();
   } else if (reformer_ != nullptr) {
-    if (reformer_->transform(dense_vector.data, input_vector_meta_,
-                             query_storage, prepared_meta) != 0) {
+    if (reformer_->transform(input, input_vector_meta_, query_storage,
+                             prepared_meta) != 0) {
       LOG_ERROR("Failed to transform vector");
       return core::IndexError_Runtime;
     }
+    *prepared_query = query_storage->data();
+  } else if (promote_fp16_input_) {
+    *query_storage = std::move(fp32_buffer);
     *prepared_query = query_storage->data();
   }
   return 0;
@@ -1559,6 +1651,8 @@ int Index::_collect_dense_result(
           revert_err = core::IndexError_Runtime;
           return;
         }
+        revert_err = restore_dense_output(&reverted_vector);
+        if (revert_err != 0) return;
         out->push_back(std::move(reverted_vector));
       };
       auto revert_docs = [&](auto &docs, std::vector<std::string> &out) {
@@ -1584,18 +1678,19 @@ int Index::_collect_dense_result(
     return 0;
   }
   if (reformer_) {
+    std::string fp32_buffer;
+    const void *input = prepare_dense_input(dense_vector.data, &fp32_buffer);
     if (has_group_by) {
       for (auto &group : result->group_doc_list_) {
         auto *docs = group.mutable_docs();
-        if (reformer_->normalize(dense_vector.data, input_vector_meta_,
-                                 *docs) != 0) {
+        if (reformer_->normalize(input, input_vector_meta_, *docs) != 0) {
           LOG_ERROR("Failed to normalize vector");
           return core::IndexError_Runtime;
         }
       }
     } else {
-      if (reformer_->normalize(dense_vector.data, input_vector_meta_,
-                               result->doc_list_) != 0) {
+      if (reformer_->normalize(input, input_vector_meta_, result->doc_list_) !=
+          0) {
         LOG_ERROR("Failed to normalize vector");
         return core::IndexError_Runtime;
       }
@@ -1616,6 +1711,8 @@ int Index::_collect_dense_result(
           revert_err = core::IndexError_Runtime;
           return;
         }
+        revert_err = restore_dense_output(&reverted_vector);
+        if (revert_err != 0) return;
         out->push_back(std::move(reverted_vector));
       };
       auto revert_docs = [&](auto &docs, std::vector<std::string> &out) {
@@ -1860,18 +1957,33 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     LOG_ERROR("Failed to init reducer");
     return core::IndexError_Runtime;
   }
+  auto promotes_source = [this](const Index &source) {
+    return promote_fp16_input_ &&
+           source.input_vector_meta_.data_type() == DataType::DT_FP16;
+  };
+  auto merge_reformer =
+      [&](const Index &source) -> core::IndexReformer::Pointer {
+    if (promotes_source(source)) {
+      return std::make_shared<Fp16MergeReformer>(
+          source.reformer_, input_vector_meta_.dimension());
+    }
+    return source.reformer_;
+  };
+
   if (pending_quantizer_training_ ||
       (converter_ != nullptr && reformer_ == nullptr)) {
     std::vector<MergeSourceIndexHolder::Source> sources;
     sources.reserve(indexes.size());
     for (const auto &index : indexes) {
       auto provider = index->create_index_provider();
+      auto reformer = merge_reformer(*index);
       if (!provider || index->is_sparse_ ||
-          index->input_vector_meta_.data_type() !=
-              input_vector_meta_.data_type() ||
+          (index->input_vector_meta_.data_type() !=
+               input_vector_meta_.data_type() &&
+           !promotes_source(*index)) ||
           index->input_vector_meta_.dimension() !=
               input_vector_meta_.dimension() ||
-          (!index->reformer_ && !index->turbo_quantizer_ &&
+          (!reformer && !index->turbo_quantizer_ &&
            (provider->data_type() != input_vector_meta_.data_type() ||
             provider->dimension() != input_vector_meta_.dimension() ||
             provider->element_size() != input_vector_meta_.element_size()))) {
@@ -1889,7 +2001,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
               ? static_cast<uint32_t>(index->turbo_quantizer_->type())
               : 0,
           meta.extra_meta_size()};
-      sources.push_back({std::move(provider), index->reformer_,
+      sources.push_back({std::move(provider), std::move(reformer),
                          index->turbo_quantizer_, std::move(stored_meta)});
     }
     auto holder = std::make_shared<MergeSourceIndexHolder>(
@@ -1938,13 +2050,14 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   auto *session_reducer =
       dynamic_cast<core::SourceSessionStreamerReducer *>(reducer.get());
   for (const auto &index : indexes) {
+    const auto reformer = merge_reformer(*index);
     const int feed_ret =
         session_reducer
             ? session_reducer->feed_streamer_with_reformer_session(
-                  index->streamer_, index->reformer_, index->turbo_quantizer_,
+                  index->streamer_, reformer, index->turbo_quantizer_,
                   index->open_session_)
-            : reducer->feed_streamer_with_reformer(
-                  index->streamer_, index->reformer_, index->turbo_quantizer_);
+            : reducer->feed_streamer_with_reformer(index->streamer_, reformer,
+                                                   index->turbo_quantizer_);
     if (feed_ret != 0) {
       LOG_ERROR("Failed to feed streamer");
       return core::IndexError_Runtime;

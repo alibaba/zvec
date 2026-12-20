@@ -82,10 +82,16 @@ def test_legacy_quantizer_and_ivf_pickle():
 )
 @pytest.mark.parametrize("rotate", [False, True])
 @pytest.mark.parametrize(
-    "metric", [zvec.MetricType.L2, zvec.MetricType.IP, zvec.MetricType.COSINE]
+    "metric,data_type",
+    [
+        (zvec.MetricType.L2, zvec.DataType.VECTOR_FP32),
+        (zvec.MetricType.IP, zvec.DataType.VECTOR_FP32),
+        (zvec.MetricType.COSINE, zvec.DataType.VECTOR_FP32),
+        (zvec.MetricType.L2, zvec.DataType.VECTOR_FP16),
+    ],
 )
 def test_pq_collection_reopen_and_refine(
-    tmp_path, kind, bits, fast_scan, rotate, metric
+    tmp_path, kind, bits, fast_scan, rotate, metric, data_type
 ):
     rng = np.random.default_rng(903)
     vectors = rng.normal(size=(1100, 16)).astype(np.float32)
@@ -103,7 +109,7 @@ def test_pq_collection_reopen_and_refine(
         vectors=[
             zvec.VectorSchema(
                 "vector",
-                zvec.DataType.VECTOR_FP32,
+                data_type,
                 dimension=16,
                 index_param=index_param(
                     kind,
@@ -170,6 +176,9 @@ def test_pq_collection_reopen_and_refine(
         )
         ids = np.array([int(doc.id) for doc in coarse])
         candidates = vectors[ids]
+        if data_type == zvec.DataType.VECTOR_FP16:
+            candidates = candidates.astype(np.float16).astype(np.float32)
+            query = query.astype(np.float16).astype(np.float32)
         if metric == zvec.MetricType.L2:
             scores = np.sum((candidates - query) ** 2, axis=1)
             order = np.argsort(scores)[:10]

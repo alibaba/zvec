@@ -46,12 +46,13 @@ class HnswBuildVectorSource final : public core::VectorSource {
 };
 
 const char *ResolveTurboQuantizerName(const QuantizerParam &quantizer_param,
-                                      const HNSWIndexParam &hnsw_param) {
+                                      const HNSWIndexParam &hnsw_param,
+                                      DataType input_type) {
   // Turbo quantizers currently consume FP32 inputs and own dense, in-index
   // vector storage. External-vector HNSW is also supported: its source stays
   // in the FP32 input layout and the streamer quantizes source vectors only
   // for distance calculation.
-  if (hnsw_param.is_sparse || hnsw_param.data_type != DataType::DT_FP32 ||
+  if (hnsw_param.is_sparse || input_type != DataType::DT_FP32 ||
       hnsw_param.metric_type == MetricType::kMIPSL2sq) {
     return nullptr;
   }
@@ -353,7 +354,8 @@ int HNSWIndex::create_and_init_converter_reformer(
     const QuantizerParam &quantizer_param, const BaseIndexParam &index_param) {
   const auto &hnsw_param = dynamic_cast<const HNSWIndexParam &>(index_param);
   if (quantizer_param.type == QuantizerType::kPQ) {
-    if (hnsw_param.is_sparse || hnsw_param.data_type != DataType::DT_FP32 ||
+    if (hnsw_param.is_sparse ||
+        input_vector_meta_.data_type() != DataType::DT_FP32 ||
         (hnsw_param.metric_type != MetricType::kL2sq &&
          hnsw_param.metric_type != MetricType::kInnerProduct &&
          hnsw_param.metric_type != MetricType::kCosine) ||
@@ -374,7 +376,8 @@ int HNSWIndex::create_and_init_converter_reformer(
   const char *quantizer_name =
       use_legacy_pipeline_
           ? nullptr
-          : ResolveTurboQuantizerName(quantizer_param, hnsw_param);
+          : ResolveTurboQuantizerName(quantizer_param, hnsw_param,
+                                      input_vector_meta_.data_type());
   if (quantizer_name != nullptr) {
     turbo_quantizer_ = core::IndexFactory::CreateQuantizer(quantizer_name);
     if (!turbo_quantizer_) {

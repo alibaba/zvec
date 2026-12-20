@@ -3163,6 +3163,25 @@ ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_field_schema_set_dimension(
     zvec_field_schema_t *schema, uint32_t dimension);
 
 /**
+ * @brief Check whether the field uses contiguous memory for its raw Flat index
+ * @param schema Field schema pointer
+ * @return bool Whether contiguous Flat memory is enabled
+ */
+ZVEC_EXPORT bool ZVEC_CALL
+zvec_field_schema_get_flat_contiguous_memory(const zvec_field_schema_t *schema);
+
+/**
+ * @brief Configure contiguous memory for the raw Flat index of a dense vector
+ * field
+ * @param schema Field schema pointer
+ * @param enabled Whether to use contiguous Flat memory
+ * @return zvec_error_code_t Error code
+ */
+ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
+zvec_field_schema_set_flat_contiguous_memory(zvec_field_schema_t *schema,
+                                             bool enabled);
+
+/**
  * @brief Get index type of the field
  * @param schema Field schema pointer (must not be NULL)
  * @return zvec_index_type_t Index type, ZVEC_INDEX_TYPE_UNDEFINED if no index

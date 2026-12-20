@@ -2272,6 +2272,29 @@ zvec_error_code_t zvec_field_schema_set_dimension(zvec_field_schema_t *schema,
   return ZVEC_OK;
 }
 
+bool zvec_field_schema_get_flat_contiguous_memory(
+    const zvec_field_schema_t *schema) {
+  if (!schema) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Field schema pointer cannot be null");
+    return false;
+  }
+  auto *cpp_schema = reinterpret_cast<const zvec::FieldSchema *>(schema);
+  return cpp_schema->flat_contiguous_memory();
+}
+
+zvec_error_code_t zvec_field_schema_set_flat_contiguous_memory(
+    zvec_field_schema_t *schema, bool enabled) {
+  if (!schema) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Field schema pointer cannot be null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  auto *cpp_schema = reinterpret_cast<zvec::FieldSchema *>(schema);
+  cpp_schema->set_flat_contiguous_memory(enabled);
+  return ZVEC_OK;
+}
+
 zvec_index_type_t zvec_field_schema_get_index_type(const zvec_field_schema_t *schema) {
   if (!schema) {
     SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,

@@ -611,11 +611,10 @@ Attributes:
     quantize_type (QuantizeType): Optional quantization type for vector
         compression (FP16, INT8, INT4, or PQ). Default is `QuantizeType.UNDEFINED` to
         disable quantization.
-    use_flat_contiguous_memory (bool): Whether the Flat reference index used
-        for refine should use contiguous vector memory.
-    flat_data_type (DataType): Physical data type stored by the Flat reference
-        index. Defaults to ``VECTOR_FP32``; ``VECTOR_FP16`` and
-        ``VECTOR_UINT8`` are also supported.
+    use_flat_contiguous_memory (bool): Legacy option. Configure new fields
+        with ``VectorSchema.flat_contiguous_memory``.
+    flat_data_type (DataType): Legacy storage override. Set the precision
+        of new fields with ``VectorSchema.data_type``.
 
 PQ learns its codebook during Collection.optimize(). Before optimization,
 writes remain searchable through Flat. Configure PQ4/PQ8 and optional OPQ
@@ -666,11 +665,10 @@ Examples:
       .def_property_readonly(
           "use_flat_contiguous_memory",
           &HnswIndexParams::use_flat_contiguous_memory,
-          "bool: Whether the Flat reference index uses contiguous memory for "
-          "refine.")
+          "bool: Legacy option. Use VectorSchema.flat_contiguous_memory.")
       .def_property_readonly(
           "flat_data_type", &HnswIndexParams::flat_data_type,
-          "DataType: Physical data type of the Flat reference index.")
+          "DataType: Legacy storage override for FP32 fields.")
       .def(
           "to_dict",
           [](const HnswIndexParams &self) -> py::dict {
@@ -682,9 +680,13 @@ Examples:
             dict["quantize_type"] =
                 quantize_type_to_string(self.quantize_type());
             dict["use_contiguous_memory"] = self.use_contiguous_memory();
-            dict["use_flat_contiguous_memory"] =
-                self.use_flat_contiguous_memory();
-            dict["flat_data_type"] = data_type_to_string(self.flat_data_type());
+            if (self.use_flat_contiguous_memory() ||
+                self.flat_data_type() != DataType::VECTOR_FP32) {
+              dict["use_flat_contiguous_memory"] =
+                  self.use_flat_contiguous_memory();
+              dict["flat_data_type"] =
+                  data_type_to_string(self.flat_data_type());
+            }
             dict["quantizer_param"] =
                 quantizer_param_to_dict(self.quantizer_param());
             return dict;
@@ -692,21 +694,25 @@ Examples:
           "Convert to dictionary with all fields")
       .def("__repr__",
            [](const HnswIndexParams &self) -> std::string {
-             return "{"
-                    "\"metric_type\":" +
-                    metric_type_to_string(self.metric_type()) +
-                    ", \"m\":" + std::to_string(self.m()) +
-                    ", \"ef_construction\":" +
-                    std::to_string(self.ef_construction()) +
-                    ", \"quantize_type\":" +
-                    quantize_type_to_string(self.quantize_type()) +
-                    ", \"use_contiguous_memory\":" +
-                    (self.use_contiguous_memory() ? "true" : "false") +
-                    ", \"use_flat_contiguous_memory\":" +
-                    (self.use_flat_contiguous_memory() ? "true" : "false") +
-                    ", \"flat_data_type\":\"" +
-                    data_type_to_string(self.flat_data_type()) + "\"" +
-                    ", \"quantizer_param\":" +
+             std::string repr =
+                 "{"
+                 "\"metric_type\":" +
+                 metric_type_to_string(self.metric_type()) +
+                 ", \"m\":" + std::to_string(self.m()) +
+                 ", \"ef_construction\":" +
+                 std::to_string(self.ef_construction()) +
+                 ", \"quantize_type\":" +
+                 quantize_type_to_string(self.quantize_type()) +
+                 ", \"use_contiguous_memory\":" +
+                 (self.use_contiguous_memory() ? "true" : "false");
+             if (self.use_flat_contiguous_memory() ||
+                 self.flat_data_type() != DataType::VECTOR_FP32) {
+               repr += ", \"use_flat_contiguous_memory\":";
+               repr += self.use_flat_contiguous_memory() ? "true" : "false";
+               repr += ", \"flat_data_type\":\"" +
+                       data_type_to_string(self.flat_data_type()) + "\"";
+             }
+             return repr + ", \"quantizer_param\":" +
                     py::str(py::cast(self.quantizer_param()))
                         .cast<std::string>() +
                     "}";
@@ -960,11 +966,10 @@ Attributes:
     two_pass_build (bool): If True, build the initial graph with alpha=1.0,
         then run one full-graph pass with the configured alpha. Default is
         True.
-    use_flat_contiguous_memory (bool): Whether the Flat reference index used
-        for refine should use contiguous vector memory.
-    flat_data_type (DataType): Physical data type stored by the Flat reference
-        index. Defaults to ``VECTOR_FP32``; ``VECTOR_FP16`` and
-        ``VECTOR_UINT8`` are also supported.
+    use_flat_contiguous_memory (bool): Legacy option. Configure new fields
+        with ``VectorSchema.flat_contiguous_memory``.
+    flat_data_type (DataType): Legacy storage override. Set the precision
+        of new fields with ``VectorSchema.data_type``.
 
 Examples:
     >>> from zvec.typing import MetricType, QuantizeType
@@ -1029,11 +1034,10 @@ Examples:
       .def_property_readonly(
           "use_flat_contiguous_memory",
           &VamanaIndexParams::use_flat_contiguous_memory,
-          "bool: Whether the Flat reference index uses contiguous memory for "
-          "refine.")
+          "bool: Legacy option. Use VectorSchema.flat_contiguous_memory.")
       .def_property_readonly(
           "flat_data_type", &VamanaIndexParams::flat_data_type,
-          "DataType: Physical data type of the Flat reference index.")
+          "DataType: Legacy storage override for FP32 fields.")
       .def(
           "to_dict",
           [](const VamanaIndexParams &self) -> py::dict {
@@ -1047,9 +1051,13 @@ Examples:
             dict["use_contiguous_memory"] = self.use_contiguous_memory();
             dict["use_id_map"] = self.use_id_map();
             dict["two_pass_build"] = self.two_pass_build();
-            dict["use_flat_contiguous_memory"] =
-                self.use_flat_contiguous_memory();
-            dict["flat_data_type"] = data_type_to_string(self.flat_data_type());
+            if (self.use_flat_contiguous_memory() ||
+                self.flat_data_type() != DataType::VECTOR_FP32) {
+              dict["use_flat_contiguous_memory"] =
+                  self.use_flat_contiguous_memory();
+              dict["flat_data_type"] =
+                  data_type_to_string(self.flat_data_type());
+            }
             dict["quantize_type"] =
                 quantize_type_to_string(self.quantize_type());
             dict["quantizer_param"] =
@@ -1060,30 +1068,31 @@ Examples:
       .def(
           "__repr__",
           [](const VamanaIndexParams &self) -> std::string {
-            return "{"
-                   "\"type\":\"" +
-                   index_type_to_string(self.type()) +
-                   "\", \"metric_type\":\"" +
-                   metric_type_to_string(self.metric_type()) +
-                   "\", \"max_degree\":" + std::to_string(self.max_degree()) +
-                   ", \"search_list_size\":" +
-                   std::to_string(self.search_list_size()) +
-                   ", \"alpha\":" + std::to_string(self.alpha()) +
-                   ", \"saturate_graph\":" +
-                   std::string(self.saturate_graph() ? "true" : "false") +
-                   ", \"use_contiguous_memory\":" +
-                   std::string(self.use_contiguous_memory() ? "true"
-                                                            : "false") +
-                   ", \"use_id_map\":" +
-                   std::string(self.use_id_map() ? "true" : "false") +
-                   ", \"two_pass_build\":" +
-                   std::string(self.two_pass_build() ? "true" : "false") +
-                   ", \"use_flat_contiguous_memory\":" +
-                   std::string(self.use_flat_contiguous_memory() ? "true"
-                                                                 : "false") +
-                   ", \"flat_data_type\":\"" +
-                   data_type_to_string(self.flat_data_type()) + "\"" +
-                   ", \"quantize_type\":\"" +
+            std::string repr =
+                "{"
+                "\"type\":\"" +
+                index_type_to_string(self.type()) + "\", \"metric_type\":\"" +
+                metric_type_to_string(self.metric_type()) +
+                "\", \"max_degree\":" + std::to_string(self.max_degree()) +
+                ", \"search_list_size\":" +
+                std::to_string(self.search_list_size()) +
+                ", \"alpha\":" + std::to_string(self.alpha()) +
+                ", \"saturate_graph\":" +
+                std::string(self.saturate_graph() ? "true" : "false") +
+                ", \"use_contiguous_memory\":" +
+                std::string(self.use_contiguous_memory() ? "true" : "false") +
+                ", \"use_id_map\":" +
+                std::string(self.use_id_map() ? "true" : "false") +
+                ", \"two_pass_build\":" +
+                std::string(self.two_pass_build() ? "true" : "false");
+            if (self.use_flat_contiguous_memory() ||
+                self.flat_data_type() != DataType::VECTOR_FP32) {
+              repr += ", \"use_flat_contiguous_memory\":";
+              repr += self.use_flat_contiguous_memory() ? "true" : "false";
+              repr += ", \"flat_data_type\":\"" +
+                      data_type_to_string(self.flat_data_type()) + "\"";
+            }
+            return repr + ", \"quantize_type\":\"" +
                    quantize_type_to_string(self.quantize_type()) +
                    "\", \"quantizer_param\":{" + "\"enable_rotate\":" +
                    (self.quantizer_param().enable_rotate() ? "true" : "false") +

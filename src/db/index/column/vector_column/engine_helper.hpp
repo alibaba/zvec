@@ -592,7 +592,9 @@ class ProximaEngineHelper {
         auto db_index_params = dynamic_cast<const FlatIndexParams *>(
             field_schema.index_params().get());
         index_param_builder.value()->with_use_contiguous_memory(
-            db_index_params->use_contiguous_memory());
+            db_index_params->use_contiguous_memory() ||
+            (db_index_params->quantize_type() == QuantizeType::UNDEFINED &&
+             field_schema.flat_contiguous_memory()));
         if (db_index_params->storage_data_type() != DataType::UNDEFINED) {
           auto storage_data_type =
               convert_to_engine_data_type(db_index_params->storage_data_type());

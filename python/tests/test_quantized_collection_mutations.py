@@ -22,22 +22,28 @@ from zvec import (
 )
 
 
+_QUANTIZERS = (
+    QuantizeType.INT8,
+    QuantizeType.INT4,
+    QuantizeType.UNIFORM_UINT7,
+    QuantizeType.UNIFORM_UINT8,
+    QuantizeType.UNIFORM_UINT4,
+)
+
+
 @pytest.mark.parametrize(
-    "quantize_type",
-    [
-        QuantizeType.FP16,
-        QuantizeType.INT8,
-        QuantizeType.INT4,
-        QuantizeType.UNIFORM_UINT7,
-        QuantizeType.UNIFORM_UINT8,
-        QuantizeType.UNIFORM_UINT4,
+    "data_type,quantize_type",
+    [(DataType.VECTOR_FP32, QuantizeType.FP16)]
+    + [
+        pytest.param(dtype, quantizer, id=f"{dtype.name}-{quantizer.name}")
+        for dtype in (DataType.VECTOR_FP32, DataType.VECTOR_FP16)
+        for quantizer in _QUANTIZERS
     ],
-    ids=["fp16", "int8", "int4", "uniform_uint7", "uniform_uint8", "uniform_uint4"],
 )
 @pytest.mark.parametrize("index_kind", ["hnsw", "vamana"])
 @pytest.mark.parametrize("use_refiner", [False, True])
 def test_quantized_mutations_remain_searchable(
-    tmp_path, quantize_type, index_kind, use_refiner
+    tmp_path, data_type, quantize_type, index_kind, use_refiner
 ):
     # Non-mmap storage uses the buffer pool configured by library initialization.
     zvec.init()
@@ -46,8 +52,10 @@ def test_quantized_mutations_remain_searchable(
     index_options = dict(
         metric_type=MetricType.L2,
         quantize_type=quantize_type,
-        flat_data_type=DataType.VECTOR_FP16,
     )
+    native_fp16 = data_type == DataType.VECTOR_FP16
+    if not native_fp16:
+        index_options["flat_data_type"] = DataType.VECTOR_FP16
     if index_kind == "hnsw":
         index_param = HnswIndexParam(m=16, ef_construction=64, **index_options)
 
@@ -70,7 +78,11 @@ def test_quantized_mutations_remain_searchable(
         fields=[FieldSchema("ordinal", DataType.INT32, index_param=InvertIndexParam())],
         vectors=[
             VectorSchema(
-                "dense", DataType.VECTOR_FP32, dimension, index_param=index_param
+                "dense",
+                data_type,
+                dimension,
+                index_param=index_param,
+                flat_contiguous_memory=native_fp16,
             )
         ],
     )
@@ -90,6 +102,9 @@ def test_quantized_mutations_remain_searchable(
         ordinals[doc_id] = ordinal
 
     def check(nearest_id="0"):
+        field = collection.schema.vector("dense")
+        assert field.data_type == data_type
+        assert field.flat_contiguous_memory == native_fp16
         query_vector = vectors[nearest_id]
         query = Query(
             "dense", vector=query_vector.tolist(), param=query_param(is_linear=True)
@@ -155,5 +170,13 @@ def test_quantized_mutations_remain_searchable(
             collection = zvec.open(path=path, option=option)
             collection.optimize()
             check(new_id)
+
+        if native_fp16:
+            collection.drop_index("dense")
+            field = collection.schema.vector("dense")
+            assert field.data_type == DataType.VECTOR_FP16
+            assert field.flat_contiguous_memory
+            collection.create_index("dense", index_param)
+            check()
     finally:
         collection.close()
