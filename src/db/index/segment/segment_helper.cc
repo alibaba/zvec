@@ -1127,7 +1127,8 @@ Status SegmentHelper::ExecuteCreateVectorIndexTask(
     UnpublishedArtifactGuard *unpublished_artifacts,
     std::atomic<bool> *stop_flag) {
   Status status;
-  auto *guard = task.retirement_ ? nullptr : unpublished_artifacts;
+  const bool use_retirement = task.durable_ && task.retirement_;
+  auto *guard = use_retirement ? nullptr : unpublished_artifacts;
   if (task.column_to_build_vector_index_ == "") {
     status = task.input_segment_->create_all_vector_indexes(
         task.concurrency_, &task.output_segment_meta_,
@@ -1142,7 +1143,7 @@ Status SegmentHelper::ExecuteCreateVectorIndexTask(
   }
   // Also own completed fields when a later field fails. Reopened candidates
   // share these pins; only a successful or uncertain commit preserves files.
-  if (task.retirement_) {
+  if (use_retirement) {
     for (auto *indexers :
          {&task.output_vector_indexers_, &task.output_quant_vector_indexers_}) {
       for (const auto &entry : *indexers) {

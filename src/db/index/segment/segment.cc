@@ -1336,9 +1336,21 @@ Status SegmentImpl::apply_logged(Doc &doc, PublicationLock *segment,
     CHECK_RETURN_STATUS(size_status);
   }
   bool logged = false;
+  bool published = false;
   AILEGO_DEFER([&] {
-    if (!logged && prepared_fts_) {
-      writing_fts_->cancel(std::move(prepared_fts_));
+    if (!logged) {
+      if (prepared_fts_) {
+        writing_fts_->cancel(std::move(prepared_fts_));
+      }
+      return;
+    }
+    if (!published) {
+      if (prepared_fts_) {
+        writing_fts_->cancel(std::move(prepared_fts_));
+      }
+      if (version_manager_) {
+        version_manager_->mark_requires_recovery();
+      }
     }
   });
   if (doc.get_operator() != Operator::DELETE) {
@@ -1374,8 +1386,8 @@ Status SegmentImpl::apply_logged(Doc &doc, PublicationLock *segment,
     default:
       status = Status::InternalError("Unresolved WAL operation");
   }
-  if (!status.ok() && version_manager_) {
-    version_manager_->mark_requires_recovery();
+  if (status.ok()) {
+    published = true;
   }
   return status;
 }

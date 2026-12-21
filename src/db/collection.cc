@@ -70,6 +70,7 @@
 #include "db/index/segment/segment.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
+#include "db/index/storage/wal/wal_file.h"
 #include "db/sqlengine/analyzer/query_analyzer.h"
 #include "db/sqlengine/sqlengine.h"
 #include "zvec/core/interface/index.h"
@@ -365,6 +366,11 @@ class CollectionImpl : public Collection {
 
   // Called via Impl::release_slot when an iterator is closed or destroyed.
   void decrement_active_iterators();
+
+  Status check_wal_payload_size(const Doc &doc) const;
+
+  Status resolve_update_doc(const Doc &doc, Doc::Ptr *out_doc,
+                            uint64_t *out_doc_id) const;
 
   Status handle_update(Doc &doc, Segment::PublicationLock *publication);
 
@@ -2318,9 +2324,29 @@ Result<WriteResults> CollectionImpl::upsert(std::vector<Doc> &docs) {
   return write_impl(docs, WriteMode::UPSERT);
 }
 
-Status CollectionImpl::handle_update(Doc &doc,
-                                     Segment::PublicationLock *publication) {
-  uint64_t doc_id;
+Status CollectionImpl::check_wal_payload_size(const Doc &doc) const {
+  std::vector<uint8_t> bytes;
+  try {
+    bytes = doc.serialize();
+  } catch (const std::length_error &) {
+    return Status::InvalidArgument("Document exceeds WAL length limit");
+  } catch (const std::bad_alloc &) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED,
+                  "Unable to serialize WAL document");
+  }
+  if (bytes.size() > std::numeric_limits<uint32_t>::max()) {
+    return Status::InvalidArgument("Document exceeds WAL length limit");
+  }
+  if (version_manager_ && version_manager_->use_fts_runs() && schema_ &&
+      schema_->has_fts_field()) {
+    return WalOperation::CheckPayloadSize(bytes.size());
+  }
+  return Status::OK();
+}
+
+Status CollectionImpl::resolve_update_doc(const Doc &doc, Doc::Ptr *out_doc,
+                                          uint64_t *out_doc_id) const {
+  uint64_t doc_id = INVALID_DOC_ID;
   auto s = id_map_->get(doc.pk_ref(), &doc_id);
   CHECK_RETURN_STATUS(s);
   if (doc_id == INVALID_DOC_ID) {
@@ -2352,6 +2378,17 @@ Status CollectionImpl::handle_update(Doc &doc,
   } catch (const std::bad_alloc &) {
     return Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot read row for update");
   }
+  *out_doc = std::move(old_doc);
+  *out_doc_id = doc_id;
+  return Status::OK();
+}
+
+Status CollectionImpl::handle_update(Doc &doc,
+                                     Segment::PublicationLock *publication) {
+  Doc::Ptr old_doc;
+  uint64_t doc_id = INVALID_DOC_ID;
+  auto s = resolve_update_doc(doc, &old_doc, &doc_id);
+  CHECK_RETURN_STATUS(s);
   return writing_segment_->update(*old_doc, doc_id, publication);
 }
 
@@ -2389,7 +2426,36 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
   // the publication lock while encoding private rows or draining a writer.
   Segment::PublicationLock publication(write_mtx_);
   for (auto &&doc : docs) {
+    Doc::Ptr resolved_update;
+    uint64_t resolved_update_id = INVALID_DOC_ID;
     if (need_switch_to_new_segment()) {
+      Status precheck;
+      if (mode == WriteMode::INSERT) {
+        uint64_t existing_id = INVALID_DOC_ID;
+        precheck = id_map_->get(doc.pk_ref(), &existing_id);
+        if (precheck.ok() && existing_id != INVALID_DOC_ID) {
+          precheck = Status::AlreadyExists("doc with id '", doc.pk_ref(),
+                                           "' already exists");
+        }
+        if (precheck.ok()) {
+          precheck = check_wal_payload_size(doc);
+        }
+      } else if (mode == WriteMode::UPSERT) {
+        precheck = check_wal_payload_size(doc);
+      } else if (mode == WriteMode::UPDATE) {
+        precheck =
+            resolve_update_doc(doc, &resolved_update, &resolved_update_id);
+        if (precheck.ok()) {
+          precheck = check_wal_payload_size(*resolved_update);
+        }
+      } else {
+        precheck = Status::InvalidArgument("Invalid write mode");
+      }
+      if (!precheck.ok()) {
+        results.push_back(precheck);
+        CHECK_RETURN_STATUS_EXPECTED(check_write_state());
+        continue;
+      }
       auto s = writing_segment_->drain_fts_before_switch(publication);
       CHECK_RETURN_STATUS_EXPECTED(s);
       s = switch_to_new_segment_for_writing();
@@ -2403,7 +2469,12 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
         s = writing_segment_->upsert(doc, &publication);
         break;
       case WriteMode::UPDATE:
-        s = handle_update(doc, &publication);
+        if (resolved_update) {
+          s = writing_segment_->update(*resolved_update, resolved_update_id,
+                                       &publication);
+        } else {
+          s = handle_update(doc, &publication);
+        }
         break;
       case WriteMode::INSERT:
         s = writing_segment_->insert(doc, &publication);

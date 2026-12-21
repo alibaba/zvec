@@ -2217,6 +2217,85 @@ TEST_P(FtsSegmentPublicationTest,
   EXPECT_FALSE(rows->at("first"));
 }
 
+TEST_P(FtsSegmentPublicationTest,
+       OversizedWalRecordAtFullSegmentDoesNotRollOver) {
+  constexpr int kSegmentLimit = 1000;
+  auto schema = schema_;
+  schema.set_max_doc_count_per_segment(kSegmentLimit);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "payload", DataType::STRING, true))
+                  .ok());
+  auto path = path_ + "/full_segment_wal_limit";
+  CollectionOptions options{false, GetParam()};
+  auto db = Collection::CreateAndOpen(path, schema, options);
+  ASSERT_TRUE(db) << db.error().message();
+
+  for (int base = 0; base < kSegmentLimit; base += 500) {
+    std::vector<Doc> seed;
+    seed.reserve(500);
+    for (int i = base; i < base + 500; ++i) {
+      auto &doc = seed.emplace_back();
+      doc.set_pk("row_" + std::to_string(i));
+      doc.set("text", "tok_" + std::to_string(i));
+    }
+    auto accepted = (*db)->insert(seed);
+    ASSERT_TRUE(accepted && accepted->size() == 500u);
+    for (const auto &row : *accepted) {
+      ASSERT_TRUE(row.ok()) << row.message();
+    }
+  }
+  // Writing segment 0 is now full (doc_count == 1000), and segment 1 does not
+  // exist yet. Oversized INSERT/UPSERT/UPDATE must be rejected before sealing.
+  ASSERT_TRUE(std::filesystem::exists(FileHelper::MakeSegmentPath(path, 0)));
+  ASSERT_FALSE(std::filesystem::exists(FileHelper::MakeSegmentPath(path, 1)));
+
+  std::vector<Doc> oversized(1);
+  oversized.front().set_pk("too-large");
+  oversized.front().set("text", std::string("ignored"));
+  oversized.front().set("payload", std::string(64u << 20, 'x'));
+
+  auto ins = (*db)->insert(oversized);
+  ASSERT_TRUE(ins && ins->size() == 1);
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT, ins->front().code());
+  EXPECT_NE(ins->front().message().find("epoch WAL payload limit"),
+            std::string::npos);
+  EXPECT_FALSE(std::filesystem::exists(FileHelper::MakeSegmentPath(path, 1)));
+
+  auto ups = (*db)->upsert(oversized);
+  ASSERT_TRUE(ups && ups->size() == 1);
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT, ups->front().code());
+  EXPECT_NE(ups->front().message().find("epoch WAL payload limit"),
+            std::string::npos);
+  EXPECT_FALSE(std::filesystem::exists(FileHelper::MakeSegmentPath(path, 1)));
+
+  std::vector<Doc> oversized_update(1);
+  oversized_update.front().set_pk("row_0");
+  oversized_update.front().set("payload", std::string(64u << 20, 'y'));
+  auto upd = (*db)->update(oversized_update);
+  ASSERT_TRUE(upd && upd->size() == 1);
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT, upd->front().code());
+  EXPECT_NE(upd->front().message().find("epoch WAL payload limit"),
+            std::string::npos);
+  EXPECT_FALSE(std::filesystem::exists(FileHelper::MakeSegmentPath(path, 1)));
+
+  // A normal write still rolls over cleanly to segment 1.
+  std::vector<Doc> next(1);
+  next.front().set_pk("row_1000");
+  next.front().set("text", std::string("tok_1000"));
+  auto rolled = (*db)->insert(next);
+  ASSERT_TRUE(rolled && rolled->size() == 1 && rolled->front().ok());
+  EXPECT_TRUE(std::filesystem::exists(FileHelper::MakeSegmentPath(path, 1)));
+
+  auto rows = (*db)->fetch({"row_0", "row_999", "row_1000", "too-large"});
+  ASSERT_TRUE(rows);
+  for (const char *key : {"row_0", "row_999", "row_1000"}) {
+    ASSERT_TRUE(rows->at(key)) << key;
+  }
+  EXPECT_FALSE(rows->at("too-large"));
+  ASSERT_TRUE((*db)->close().ok());
+}
+
 TEST(FtsWritingRecoveryTest, CorruptCompleteEpochLeavesCommittedStateIntact) {
   ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(64 * 1024 * 1024));
   const std::string path = "fts_writing_invalid_epoch.fixture";

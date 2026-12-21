@@ -1822,21 +1822,36 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       ess_order_[j] = key;
     }
 
+    // Precompute O(k) non-negative prefix/suffix sums only when block pruning
+    // can fire (thr_d_ > 0), avoiding both FP64 cancellation and O(k^2) work.
+    const bool prune_blocks = finite_bounds_ && thr_d_ > 0.0;
+    if (prune_blocks) {
+      ess_prefix_.resize(ess_count + 1);
+      ess_suffix_.resize(ess_count + 1);
+      ess_prefix_[0] = 0.0;
+      for (size_t e = 0; e < ess_count; ++e) {
+        ess_prefix_[e + 1] =
+            ess_prefix_[e] + static_cast<double>(ess_order_[e].upper);
+      }
+      ess_suffix_[ess_count] = 0.0;
+      for (size_t e = ess_count; e-- > 0;) {
+        ess_suffix_[e] =
+            ess_suffix_[e + 1] + static_cast<double>(ess_order_[e].upper);
+      }
+    }
+
     uint32_t ess_postings = 0;
     for (size_t e = 0; e < ess_count; ++e) {
       OrClause &c = active_[ess_order_[e].idx];
-      double other_win_sum = win_non_ess_sum;
-      for (size_t k = 0; k < ess_count; ++k) {
-        if (k != e) {
-          other_win_sum += static_cast<double>(ess_order_[k].upper);
-        }
-      }
+      const double other_win_sum =
+          prune_blocks ? (win_non_ess_sum + ess_prefix_[e] + ess_suffix_[e + 1])
+                       : 0.0;
       auto status = ensure_positioned(c, base);
       if (!status.ok()) {
         return status;
       }
       while (!c.eof && c.cur_doc < end) {
-        if (c.pos == 0 && finite_bounds_ && thr_d_ > 0.0 &&
+        if (c.pos == 0 && prune_blocks &&
             (static_cast<double>(c.loaded_block_upper) + other_win_sum) *
                     safety_mul_ <=
                 thr_d_) {
@@ -2362,6 +2377,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   std::vector<WinClause> win_clauses_;
   std::vector<WinClause> ess_order_;
   std::vector<double> win_prefix_;
+  std::vector<double> ess_prefix_;
+  std::vector<double> ess_suffix_;
 
   // At most 32 terms x 4,096 rows, allocated only for reordered windows.
   std::unique_ptr<float[]> contributions_;

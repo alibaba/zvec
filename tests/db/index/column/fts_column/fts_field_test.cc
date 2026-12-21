@@ -2962,7 +2962,11 @@ TEST_F(FtsFieldTest, FilteredOrAndTermTopKMatchBatchAcrossModes) {
     std::vector<uint32_t> lengths(kRows, 0);
     std::vector<
         std::pair<std::string, std::vector<std::pair<uint32_t, uint32_t>>>>
-        postings = {{"alpha", {}}, {"beta", {}}, {"gamma", {}}, {"rare", {}}};
+        postings = {{"alpha", {}},
+                    {"beta", {}},
+                    {"gamma", {}},
+                    {"rare", {}},
+                    {"rare2", {}}};
     for (uint32_t doc = 0; doc < kRows; ++doc) {
       if (doc % 2 == 0) {
         const uint32_t tf = 1 + (doc % 3);
@@ -2981,6 +2985,10 @@ TEST_F(FtsFieldTest, FilteredOrAndTermTopKMatchBatchAcrossModes) {
       if (doc == 17 || doc == 4200) {
         postings[3].second.emplace_back(doc, 1u);
         lengths[doc] += 1u;
+      }
+      if (doc == 20 || doc == 4200 || doc == 4210) {
+        postings[4].second.emplace_back(doc, 2u);
+        lengths[doc] += 2u;
       }
       lengths[doc] += extra_len + 1u;
       field.total_tokens += lengths[doc];
@@ -3037,10 +3045,12 @@ TEST_F(FtsFieldTest, FilteredOrAndTermTopKMatchBatchAcrossModes) {
         const auto stats = (*seg)->scorer()->stats();
         const auto params = (*reader)->scoring_params();
 
-        // Compare single-term and multi-term filtered OR against exact scan.
+        // Compare single-term, sparse OR (total DF <= 256), and multi-term
+        // filtered OR against exact scan.
         for (const auto &terms_list :
              std::vector<std::vector<std::pair<std::string, float>>>{
                  {{"alpha", 1.0f}},
+                 {{"rare", 1.0f}, {"rare2", 1.5f}},
                  {{"alpha", 1.0f}, {"beta", 1.5f}, {"gamma", 2.0f}},
                  {{"rare", 1.0f}, {"gamma", 1.0f}}}) {
           std::vector<FtsDictionaryEntry> entries;
@@ -3067,7 +3077,8 @@ TEST_F(FtsFieldTest, FilteredOrAndTermTopKMatchBatchAcrossModes) {
           }
           auto batch_iter =
               CreateBatchDisjunction(std::move(batch_terms), (*seg)->scorer());
-          ASSERT_TRUE(batch_iter && *batch_iter);
+          ASSERT_TRUE(batch_iter.has_value()) << batch_iter.error().message();
+          ASSERT_NE(nullptr, *batch_iter);
           FtsTopK expected_topk(25, &filter);
           while (true) {
             const uint32_t doc = (*batch_iter)->next_doc();
@@ -3143,6 +3154,178 @@ TEST_F(FtsFieldTest, RawPositionsAndMergeRejectCorruptInlineMultiTfPositions) {
                       (*reader)->metadata(), container->get(), 0);
     ASSERT_FALSE(merged);
     EXPECT_EQ(StatusCode::INTERNAL_ERROR, merged.error().code());
+  }
+}
+
+TEST_F(FtsFieldTest, ReplayWorkspaceRefusalAndWideOrMatchBatchBitExact) {
+  constexpr uint32_t kRows = 6000;
+  constexpr size_t kWideTerms = 40;
+  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(path_));
+  auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
+  ASSERT_TRUE(container);
+  format::FieldMetadata field;
+  field.id[0] = 1;
+  field.incarnation[0] = 1;
+  field.dictionary_generation = 1;
+  field.name = "text";
+  field.present_count = field.scoring_document_count = kRows;
+
+  std::vector<uint32_t> lengths(kRows, 1u);
+  std::vector<
+      std::pair<std::string, std::vector<std::pair<uint32_t, uint32_t>>>>
+      postings;
+  postings.reserve(kWideTerms + 1);
+  // Build 40 terms with varied frequencies and TFs across multiple windows so
+  // both 6-term replay-refusal queries (w_ess_begin != 0 && win_count > 2) and
+  // 40-term wide OR queries exercise block pruning and non-trivial FP32 sums.
+  for (size_t t = 0; t < kWideTerms; ++t) {
+    char name[16];
+    std::snprintf(name, sizeof(name), "term_%02zu", t);
+    postings.push_back({name, {}});
+    const uint32_t stride = static_cast<uint32_t>(2 + (t % 11));
+    const uint32_t phase = static_cast<uint32_t>(t % stride);
+    for (uint32_t doc = phase; doc < kRows; doc += stride) {
+      const uint32_t tf = 1u + ((doc + static_cast<uint32_t>(t)) % 3u);
+      postings.back().second.emplace_back(doc, tf);
+      lengths[doc] += tf;
+    }
+  }
+  postings.push_back({"pad", {}});
+  for (uint32_t doc = 0; doc < kRows; ++doc) {
+    postings.back().second.emplace_back(doc, 1u);
+    field.total_tokens += lengths[doc];
+  }
+  std::sort(postings.begin(), postings.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+
+  auto writer = FtsFieldWriter::Create(kRows, field, {}, workspace_);
+  ASSERT_TRUE(writer);
+  for (uint32_t doc = 0; doc < kRows; ++doc) {
+    ASSERT_TRUE((*writer)->add_document(doc, true, lengths[doc]).ok());
+  }
+  ASSERT_TRUE((*writer)->finish_documents().ok());
+  for (const auto &[term, list] : postings) {
+    ASSERT_TRUE((*writer)->begin_term(term).ok());
+    for (const auto &[doc, tf] : list) {
+      std::vector<uint32_t> pos(tf);
+      for (uint32_t p = 0; p < tf; ++p) {
+        pos[p] = p;
+      }
+      ASSERT_TRUE((*writer)->add_posting(doc, pos.data(), tf).ok());
+    }
+    ASSERT_TRUE((*writer)->end_term().ok());
+  }
+  auto written = (*writer)->finish(container->get(), 0);
+  ASSERT_TRUE(written);
+  format::Metadata meta;
+  meta.base_id[0] = 1;
+  meta.base_generation = 1;
+  meta.row_count = kRows;
+  meta.layout_granule = 4096;
+  meta.fields.push_back(*written);
+  ASSERT_TRUE((*container)->finish(meta).ok());
+
+  const std::vector<std::pair<std::string, float>> replay_query = {
+      {"term_00", 0.15f}, {"term_01", 0.35f}, {"term_02", 0.85f},
+      {"term_03", 2.75f}, {"term_04", 5.50f}, {"term_05", 11.25f},
+  };
+  std::vector<std::pair<std::string, float>> wide_query;
+  wide_query.reserve(kWideTerms);
+  for (size_t t = 0; t < kWideTerms; ++t) {
+    char name[16];
+    std::snprintf(name, sizeof(name), "term_%02zu", t);
+    wide_query.emplace_back(name, 0.25f + 0.37f * static_cast<float>(t));
+  }
+
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap, 4 * 1024 * 1024);
+    ASSERT_TRUE(file);
+    auto reader = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(reader);
+    auto seg = OpenCustomFtsReader(*reader);
+    ASSERT_TRUE(seg);
+    const auto stats = (*seg)->scorer()->stats();
+    const auto params = (*reader)->scoring_params();
+
+    auto check_exact =
+        [&](const std::vector<std::pair<std::string, float>> &terms_list,
+            uint32_t topk_limit, bool force_replay_refusal) {
+          std::vector<FtsDictionaryEntry> entries;
+          std::vector<std::pair<const FtsDictionaryEntry *, float>> or_terms;
+          entries.reserve(terms_list.size());
+          for (const auto &[name, boost] : terms_list) {
+            auto entry = (*reader)->lookup(name);
+            ASSERT_TRUE(entry);
+            entries.push_back(std::move(*entry));
+          }
+          for (size_t i = 0; i < terms_list.size(); ++i) {
+            or_terms.emplace_back(&entries[i], terms_list[i].second);
+          }
+
+          std::vector<std::pair<FtsReadTerm::Ptr, float>> batch_terms;
+          batch_terms.reserve(terms_list.size());
+          for (const auto &[name, boost] : terms_list) {
+            auto term = (*seg)->lookup(name);
+            ASSERT_TRUE(term && *term);
+            batch_terms.emplace_back(std::move(*term), boost);
+          }
+          auto batch_iter =
+              CreateBatchDisjunction(std::move(batch_terms), (*seg)->scorer());
+          ASSERT_TRUE(batch_iter.has_value()) << batch_iter.error().message();
+          ASSERT_NE(nullptr, *batch_iter);
+          FtsTopK expected_topk(topk_limit);
+          while (true) {
+            const uint32_t doc = (*batch_iter)->next_doc();
+            if (doc == DocIterator::NO_MORE_DOCS) {
+              break;
+            }
+            expected_topk.add(doc, (*batch_iter)->score());
+          }
+          ASSERT_TRUE((*batch_iter)->status().ok());
+          const auto expected = expected_topk.drain();
+          ASSERT_EQ(topk_limit, expected.size());
+
+          // Optionally exhaust MemoryLimitPool so OrRunner::enable_replay()
+          // must refuse its optional replay buffer and fall back to ordered
+          // batch scoring.
+          using Allocation = ailego::MemoryLimitPool::PendingAllocation;
+          auto &pool = ailego::MemoryLimitPool::get_instance();
+          Allocation blocker(pool, Allocation::Kind::kExternal);
+          if (force_replay_refusal) {
+            const size_t replay_bytes =
+                terms_list.size() * 4096u * sizeof(float);
+            constexpr size_t kPageHeadroom = 64u * 1024u;
+            ASSERT_GT(replay_bytes, kPageHeadroom);
+            const size_t available = pool.capacity() > pool.used()
+                                         ? pool.capacity() - pool.used()
+                                         : 0;
+            if (available > kPageHeadroom) {
+              ASSERT_TRUE(blocker.reserve(available - kPageHeadroom));
+            }
+            Allocation probe(pool, Allocation::Kind::kExternal);
+            ASSERT_FALSE(probe.reserve(replay_bytes));
+          }
+
+          FtsTopK actual_topk(topk_limit);
+          ASSERT_TRUE(
+              (*reader)
+                  ->collect_or_topk(or_terms, stats, params, actual_topk)
+                  .ok());
+          const auto actual = actual_topk.drain();
+          ASSERT_EQ(expected.size(), actual.size());
+          for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(expected[i].doc_id, actual[i].doc_id);
+            uint32_t eb = 0, ab = 0;
+            std::memcpy(&eb, &expected[i].score, 4);
+            std::memcpy(&ab, &actual[i].score, 4);
+            EXPECT_EQ(eb, ab);
+          }
+        };
+
+    check_exact(replay_query, 15, /*force_replay_refusal=*/false);
+    check_exact(replay_query, 15, /*force_replay_refusal=*/true);
+    check_exact(wide_query, 20, /*force_replay_refusal=*/false);
   }
 }
 
