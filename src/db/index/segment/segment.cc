@@ -2064,10 +2064,10 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
   std::vector<PhysicalRange> primary_ranges;
   const auto &scalar_blocks = get_persist_block_metas(BlockType::SCALAR);
   const auto &scalar_offsets = get_persist_block_offsets(BlockType::SCALAR);
-  const bool can_try_direct =
-      store_schema != nullptr && !store_columns.empty() &&
-      scalar_blocks.size() == scalar_offsets.size() &&
-      scalar_blocks.size() == persist_stores_.size();
+  const bool can_try_direct = store_schema != nullptr &&
+                              !store_columns.empty() &&
+                              scalar_blocks.size() == scalar_offsets.size() &&
+                              scalar_blocks.size() == persist_stores_.size();
 
   auto block_has_all_columns = [&](const BlockMeta &block) {
     if (block.columns_.size() < store_columns.size()) return false;
@@ -2275,9 +2275,9 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
             // Single-row Arrow table staging did not fit, but column-by-column
             // single-doc materialization only keeps one column live at a time.
             table_res = arrow::Status::Invalid("released");
-            auto single_res = fetch_doc_locked(
-                targets[start].row, doc_ids[targets[start].pos], columns,
-                result_schema, false);
+            auto single_res = fetch_doc_locked(targets[start].row,
+                                               doc_ids[targets[start].pos],
+                                               columns, result_schema, false);
             if (!single_res.has_value()) {
               return tl::make_unexpected(single_res.error());
             }

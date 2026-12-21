@@ -537,11 +537,21 @@ class BlockingReadFile : public arrow::io::RandomAccessFile {
   BlockingReadFile(std::shared_ptr<arrow::io::RandomAccessFile> source,
                    std::shared_ptr<ColdReadBarrier> barrier)
       : source_(std::move(source)), barrier_(std::move(barrier)) {}
-  arrow::Status Close() override { return source_->Close(); }
-  bool closed() const override { return source_->closed(); }
-  arrow::Result<int64_t> Tell() const override { return source_->Tell(); }
-  arrow::Status Seek(int64_t pos) override { return source_->Seek(pos); }
-  arrow::Result<int64_t> GetSize() override { return source_->GetSize(); }
+  arrow::Status Close() override {
+    return source_->Close();
+  }
+  bool closed() const override {
+    return source_->closed();
+  }
+  arrow::Result<int64_t> Tell() const override {
+    return source_->Tell();
+  }
+  arrow::Status Seek(int64_t pos) override {
+    return source_->Seek(pos);
+  }
+  arrow::Result<int64_t> GetSize() override {
+    return source_->GetSize();
+  }
   arrow::Result<int64_t> Read(int64_t n, void *out) override {
     return source_->Read(n, out);
   }
@@ -1265,8 +1275,8 @@ TEST_F(BufferPoolStoreTest, ParquetCacheChargesAndOwnsArrayChildren) {
       ASSERT_TRUE(vals->Append(std::string(64, 'x')).ok());
   }
   auto arr = builder.Finish().ValueOrDie();
-  auto tbl = arrow::Table::Make(
-      arrow::schema({arrow::field("v", arr->type())}), {arr});
+  auto tbl = arrow::Table::Make(arrow::schema({arrow::field("v", arr->type())}),
+                                {arr});
   ASSERT_TRUE(WriteParquetTable(parquet_path, *tbl, 128).ok());
   auto input = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
   auto ctx = ParquetFileContext::make(parquet_path, input).ValueOrDie();
@@ -1278,9 +1288,9 @@ TEST_F(BufferPoolStoreTest, ParquetCacheChargesAndOwnsArrayChildren) {
             static_cast<size_t>(arrow::util::TotalBufferSize(*payload.arrow)));
   const auto *buf =
       payload.arrow->chunk(0)->data()->child_data.at(0)->buffers.at(2).get();
-  auto owned = std::find_if(payload.arrow_refs.begin(),
-                            payload.arrow_refs.end(),
-                            [buf](const auto &b) { return b.get() == buf; });
+  auto owned =
+      std::find_if(payload.arrow_refs.begin(), payload.arrow_refs.end(),
+                   [buf](const auto &b) { return b.get() == buf; });
   ASSERT_NE(owned, payload.arrow_refs.end());
   std::weak_ptr<arrow::Buffer> weak = *owned;
   payload.arrow.reset();
@@ -1329,10 +1339,10 @@ TEST_F(BufferPoolStoreTest, ScanLeaseSharingQuotaAndFallback) {
   for (int i = 0; i < 12; ++i)
     ASSERT_TRUE(builder.Append(std::string(131072, 'a' + i)).ok());
   auto arr = builder.Finish().ValueOrDie();
-  auto src = arrow::Table::Make(
-      arrow::schema({arrow::field("a", arrow::utf8()),
-                     arrow::field("b", arrow::utf8())}),
-      {arr, arr});
+  auto src =
+      arrow::Table::Make(arrow::schema({arrow::field("a", arrow::utf8()),
+                                        arrow::field("b", arrow::utf8())}),
+                         {arr, arr});
   const auto path = std::filesystem::absolute(parquet_path).string();
   ASSERT_TRUE(WriteParquetTable(path, *src, 12).ok());
   auto input = arrow::io::ReadableFile::Open(path).ValueOrDie();
@@ -1380,14 +1390,14 @@ TEST_F(BufferPoolStoreTest, ScanLeaseSharingQuotaAndFallback) {
 TEST_F(BufferPoolStoreTest, CachedLargeRowGroupSplitsAndRetainsSlices) {
   arrow::StringBuilder vals;
   for (int r = 0; r < 10003; ++r) {
-    ASSERT_TRUE((r % 7 == 0 ? vals.AppendNull()
-                            : vals.Append(std::string(512, 'x') +
-                                          std::to_string(r)))
+    ASSERT_TRUE((r % 7 == 0
+                     ? vals.AppendNull()
+                     : vals.Append(std::string(512, 'x') + std::to_string(r)))
                     .ok());
   }
-  auto src = arrow::Table::Make(
-      arrow::schema({arrow::field("v", arrow::utf8())}),
-      {vals.Finish().ValueOrDie()});
+  auto src =
+      arrow::Table::Make(arrow::schema({arrow::field("v", arrow::utf8())}),
+                         {vals.Finish().ValueOrDie()});
   ASSERT_TRUE(WriteParquetTable(parquet_path, *src, 10003).ok());
   std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
   {
@@ -1436,9 +1446,9 @@ TEST_F(BufferPoolStoreTest, PointReadsShareColdLoadLimitWithBufferPins) {
     });
   }
   std::unique_lock<std::mutex> lock(barrier->mutex);
-  const bool four =
-      barrier->cv.wait_for(lock, std::chrono::seconds(5),
-                           [&] { return barrier->readers.size() >= 4; });
+  const bool four = barrier->cv.wait_for(lock, std::chrono::seconds(5), [&] {
+    return barrier->readers.size() >= 4;
+  });
   std::atomic<bool> hot_done{false};
   std::thread hot([&] {
     auto h = pool.acquire_buffer(hot_file.buffer_id);
@@ -1480,10 +1490,8 @@ TEST_F(BufferPoolStoreTest, SameKeyWaitersLeaveRoomForAnotherColdLoad) {
   for (auto &r : readers) {
     r = std::async(std::launch::async, [&] {
       return pool.read_owned_column(
-          first, 0, 0, [](const arrow::ChunkedArray &d) {
-            return d.length() > 0;
-          },
-          0);
+          first, 0, 0,
+          [](const arrow::ChunkedArray &d) { return d.length() > 0; }, 0);
     });
   }
   const auto deadline =
