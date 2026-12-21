@@ -497,9 +497,10 @@ class SegmentImpl : public Segment,
   Status remove_retired_wal();
   Status internal_delete(const Doc &doc);
   Status prepare_append(Doc &doc, bool replay,
-                        PublicationLock *segment = nullptr,
+                        std::unique_lock<std::shared_mutex> *segment = nullptr,
                         PublicationLock *collection = nullptr);
-  Status apply_logged(Doc &doc, PublicationLock *segment = nullptr,
+  Status apply_logged(Doc &doc,
+                      std::unique_lock<std::shared_mutex> *segment = nullptr,
                       PublicationLock *collection = nullptr);
 
   Status recover(const WalReplayHooks &hooks);
@@ -1204,7 +1205,7 @@ Status SegmentImpl::insert_vector_indexer(Doc &doc) {
 }
 
 Status SegmentImpl::prepare_append(Doc &doc, bool replay,
-                                   PublicationLock *segment,
+                                   std::unique_lock<std::shared_mutex> *segment,
                                    PublicationLock *collection) {
   auto prepare = [&](auto &&work) -> Status {
     if (!collection || !writing_fts_) {
@@ -1316,7 +1317,8 @@ Status SegmentImpl::internal_delete(const Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::apply_logged(Doc &doc, PublicationLock *segment,
+Status SegmentImpl::apply_logged(Doc &doc,
+                                 std::unique_lock<std::shared_mutex> *segment,
                                  PublicationLock *collection) {
   // Size the complete row before rollover, tokenization or direct-run I/O.
   // Bind the epoch and sequence only after a possible checkpoint.
@@ -1395,7 +1397,7 @@ Status SegmentImpl::apply_logged(Doc &doc, PublicationLock *segment,
 }
 
 Status SegmentImpl::insert(Doc &doc, PublicationLock *publication) {
-  PublicationLock lock(seg_mtx_);
+  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
   CHECK_RETURN_STATUS(check_writable());
 
   uint64_t existing_id;
@@ -1414,7 +1416,7 @@ Status SegmentImpl::insert(Doc &doc, PublicationLock *publication) {
 
 Status SegmentImpl::update(Doc &doc, uint64_t previous_id,
                            PublicationLock *publication) {
-  PublicationLock lock(seg_mtx_);
+  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
   CHECK_RETURN_STATUS(check_writable());
   if (previous_id == INVALID_DOC_ID) {
     auto s = id_map_->get(doc.pk_ref(), &previous_id);
@@ -1432,7 +1434,7 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id,
 }
 
 Status SegmentImpl::upsert(Doc &doc, PublicationLock *publication) {
-  PublicationLock lock(seg_mtx_);
+  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
   CHECK_RETURN_STATUS(check_writable());
 
   // Resolve replacement once, under writer exclusion. Replay must not infer

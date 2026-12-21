@@ -31,6 +31,7 @@
 #include <zvec/db/status.h>
 #include "db/common/constants.h"
 #include "db/common/unpublished_artifact_guard.h"
+#include "db/common/writer_preferring_shared_mutex.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/inverted_column/inverted_column_indexer.h"
@@ -240,7 +241,7 @@ class Segment {
   // Collection writers remain serialized while FTS prepares an invisible row.
   // When supplied, the publication lock can be released during that work and
   // reacquired before WAL, deletion, PK and row publication.
-  using PublicationLock = std::unique_lock<std::shared_mutex>;
+  using PublicationLock = std::unique_lock<WriterPreferringSharedMutex>;
   virtual Status drain_fts_before_switch(PublicationLock &) {
     return Status::OK();
   }

@@ -377,9 +377,9 @@ Status RocksdbContext::close() {
   }
 
   delete_cf_handles();
-  auto db = std::move(db_);
 
-  if (auto s = db->Close(); s.ok()) {
+  if (auto s = db_->Close(); s.ok()) {
+    db_.reset();
     LOG_DEBUG("Closed RocksDB[%s]", db_path_.c_str());
     return Status::OK();
   } else {

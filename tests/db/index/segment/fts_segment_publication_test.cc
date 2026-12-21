@@ -21,6 +21,7 @@
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
+#include "db/common/writer_preferring_shared_mutex.h"
 #include "db/fts_writing_collection.h"
 #include "db/index/column/fts_column/fts_types.h"
 #include "db/index/common/scalar_index_directory.h"
@@ -2987,6 +2988,79 @@ TEST(FtsPublicationRegressionTest,
     ASSERT_TRUE(rows && rows->at("doc_0"));
     ASSERT_TRUE((*reopened)->close().ok());
   }
+}
+
+TEST(FtsPublicationRegressionTest,
+     WriterPreferringSharedMutexPreventsReaderStarvation) {
+  WriterPreferringSharedMutex mtx;
+
+  // Verify basic exclusive/shared try_lock semantics.
+  ASSERT_TRUE(mtx.try_lock_shared());
+  EXPECT_FALSE(mtx.try_lock());
+  ASSERT_TRUE(mtx.try_lock_shared());
+  mtx.unlock_shared();
+  mtx.unlock_shared();
+  ASSERT_TRUE(mtx.try_lock());
+  EXPECT_FALSE(mtx.try_lock_shared());
+  EXPECT_FALSE(mtx.try_lock());
+  mtx.unlock();
+
+  // Two overlapping readers hold the shared lock in a tight loop with a
+  // multi-millisecond critical section. A reader-preferring rwlock starves
+  // exclusive writers; WriterPreferringSharedMutex must hand off promptly.
+  std::atomic<bool> stop{false};
+  std::atomic<int> active_readers{0};
+  std::atomic<bool> writer_active{false};
+  std::atomic<bool> overlap_violation{false};
+  std::atomic<int> ready_readers{0};
+  std::vector<std::thread> readers;
+  AILEGO_DEFER([&] {
+    stop.store(true, std::memory_order_release);
+    for (auto &th : readers) {
+      if (th.joinable()) {
+        th.join();
+      }
+    }
+  });
+  for (int i = 0; i < 2; ++i) {
+    readers.emplace_back([&] {
+      bool signaled = false;
+      while (!stop.load(std::memory_order_acquire)) {
+        std::shared_lock lock(mtx);
+        if (writer_active.load(std::memory_order_acquire)) {
+          overlap_violation.store(true, std::memory_order_release);
+        }
+        active_readers.fetch_add(1, std::memory_order_acq_rel);
+        if (!signaled) {
+          signaled = true;
+          ready_readers.fetch_add(1, std::memory_order_release);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        active_readers.fetch_sub(1, std::memory_order_acq_rel);
+      }
+    });
+  }
+  while (ready_readers.load(std::memory_order_acquire) < 2) {
+    std::this_thread::yield();
+  }
+
+  const auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 15; ++i) {
+    std::unique_lock lock(mtx);
+    writer_active.store(true, std::memory_order_release);
+    if (active_readers.load(std::memory_order_acquire) != 0) {
+      overlap_violation.store(true, std::memory_order_release);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    writer_active.store(false, std::memory_order_release);
+  }
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  stop.store(true, std::memory_order_release);
+  for (auto &th : readers) {
+    th.join();
+  }
+  EXPECT_FALSE(overlap_violation.load(std::memory_order_acquire));
+  EXPECT_LT(elapsed, std::chrono::seconds(5));
 }
 
 }  // namespace

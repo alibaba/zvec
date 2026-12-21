@@ -54,6 +54,7 @@
 #include "db/common/typedef.h"
 #include "db/common/unpublished_artifact_guard.h"
 #include "db/common/utils.h"
+#include "db/common/writer_preferring_shared_mutex.h"
 #include "db/doc_iterator_internal.h"
 #include "db/fts_writing_collection.h"
 #include "db/index/column/fts_column/fts_merge.h"
@@ -420,7 +421,7 @@ class CollectionImpl : public Collection {
   // Writers serialize even when preparing FTS input outside the short
   // publication critical section. Lock order: schema, batch, write, segment.
   std::mutex write_batch_mtx_;
-  mutable std::shared_mutex write_mtx_;
+  mutable WriterPreferringSharedMutex write_mtx_;
   // Serializes maintenance operations (optimize, schema DDL, close and
   // destroy) without holding schema_handle_mtx_, so a maintenance
   // operation waiting for a running optimize never becomes a pending
@@ -946,7 +947,7 @@ Result<CollectionStats> CollectionImpl::stats() const {
   // Shared write_mtx_ before reading the segment list: get_all_segments()
   // reads writing_segment_ and doc_count() below iterates doc_ids_, both
   // of which Insert mutates under the exclusive write_mtx_.
-  std::shared_lock<std::shared_mutex> write_lock(write_mtx_);
+  std::shared_lock write_lock(write_mtx_);
   CHECK_RETURN_STATUS_EXPECTED(check_write_state());
 
   auto segments = get_all_segments_unsafe();
@@ -2842,7 +2843,7 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
   // concurrent write batches. Plain queries tolerate a mid-write view and skip
   // this; delete needs the stronger guarantee.
   auto ret = [&]() -> Result<DocPtrList> {
-    std::shared_lock<std::shared_mutex> write_lock(write_mtx_);
+    std::shared_lock write_lock(write_mtx_);
     CHECK_RETURN_STATUS_EXPECTED(check_write_state());
     return sql_engine_->execute(schema_, std::move(query),
                                 get_all_segments_unsafe());
@@ -4070,7 +4071,7 @@ Segment::Ptr CollectionImpl::find_segment_by_doc_id(
 }
 
 std::vector<Segment::Ptr> CollectionImpl::get_all_segments() const {
-  std::shared_lock<std::shared_mutex> write_lock(write_mtx_);
+  std::shared_lock write_lock(write_mtx_);
   return get_all_segments_unsafe();
 }
 
@@ -4178,7 +4179,7 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
   impl->iterator_columns = std::move(columns.value());
 
   {
-    std::lock_guard<std::shared_mutex> write_lock(write_mtx_);
+    std::lock_guard write_lock(write_mtx_);
 
     CHECK_RETURN_STATUS_EXPECTED(check_write_state());
     if (options_.read_only_) {
