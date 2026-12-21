@@ -1807,6 +1807,17 @@ TEST_P(ParquetReadBudgetTest, WarmBatchPreservesResolvedIdsAndCachedValues) {
   auto warm = collection_->fetch({"p0"});
   ASSERT_TRUE(warm.has_value()) << warm.error().message();
   ASSERT_NE(warm->at("p0"), nullptr);
+  // Default fetch reads each document directly. Combining all strings into
+  // one Arrow array would impose its 32-bit offset limit on the whole request.
+  auto *pool = detail::parquet_memory_pool();
+  const auto before = pool->total_bytes_allocated();
+  auto direct = collection_->fetch({"p0", "p1"});
+  ASSERT_TRUE(direct.has_value()) << direct.error().message();
+  ASSERT_NE(direct->at("p1"), nullptr);
+  EXPECT_EQ(direct->at("p1")->get<std::string>("payload"),
+            std::string(16u << 10, 'b'));
+  EXPECT_EQ(pool->total_bytes_allocated(), before);
+
   // Drop the idle footer. The narrow projection can reuse the resolved ID.
   // A wide copy must fall back to direct reads without evicting the payload.
   ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(1);
@@ -1814,7 +1825,7 @@ TEST_P(ParquetReadBudgetTest, WarmBatchPreservesResolvedIdsAndCachedValues) {
   ASSERT_TRUE(pressure.active());
   for (const auto &fields :
        std::vector<std::vector<std::string>>{{"id"}, {"id", "payload"}}) {
-    auto batch = collection_->fetch({"p0", "p1"}, fields);
+    auto batch = collection_->fetch({"p0", "p1"}, fields, false);
     ASSERT_TRUE(batch.has_value()) << batch.error().message();
     ASSERT_NE(batch->at("p0"), nullptr);
     ASSERT_NE(batch->at("p1"), nullptr);
@@ -1855,7 +1866,7 @@ TEST_P(ParquetReadBudgetTest, BatchFetchRecoversAfterWideRow) {
   ASSERT_TRUE(pressure.active());
   auto *pool = detail::parquet_memory_pool();
   const auto start = pool->total_bytes_allocated();
-  auto result = collection_->fetch(pks);
+  auto result = collection_->fetch(pks, std::nullopt, false);
   ASSERT_TRUE(result.has_value()) << result.error().message();
   ASSERT_EQ(result->size(), pks.size());
   ASSERT_NE(result->at("p0"), nullptr);

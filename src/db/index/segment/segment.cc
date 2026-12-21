@@ -1839,7 +1839,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
     const std::vector<uint64_t> &doc_ids,
     const std::optional<std::vector<std::string>> &output_fields,
     bool include_vector) try {
-  if (doc_ids.size() < 2) {
+  if (include_vector || doc_ids.size() < 2) {
     return Segment::fetch_batch_result(doc_ids, output_fields, include_vector);
   }
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
@@ -1882,9 +1882,6 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
             [](const RowTarget &a, const RowTarget &b) {
               return a.row < b.row || (a.row == b.row && a.pos < b.pos);
             });
-
-  const bool need_vectors =
-      include_vector && !collection_schema_->vector_fields().empty();
 
   // Pre-resolve FieldSchema pointers once under seg_mtx_ to avoid O(B * C)
   // schema lookups in the block loop. Exclude GLOBAL_DOC_ID from storage reads
@@ -2036,7 +2033,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
       for (size_t i = range_begin; i < range_end; ++i) {
         auto single_res =
             fetch_doc_locked(targets[i].row, doc_ids[targets[i].pos], columns,
-                             result_schema, need_vectors);
+                             result_schema, false);
         if (!single_res.has_value()) {
           return tl::make_unexpected(single_res.error());
         }
@@ -2060,11 +2057,6 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
         for (size_t i = 0; i < count; ++i) {
           auto doc = std::make_shared<Doc>();
           doc->set_doc_id(doc_ids[targets[start + i].pos]);
-          if (need_vectors && !populate_doc_vectors_unsafe(
-                                  targets[start + i].row,
-                                  doc_ids[targets[start + i].pos], doc.get())) {
-            doc.reset();
-          }
           result[targets[start + i].pos] = std::move(doc);
         }
         start = range_end;
@@ -2074,7 +2066,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
         if (!result_schema) return fallback();
         auto single_res =
             fetch_doc_locked(targets[start].row, doc_ids[targets[start].pos],
-                             columns, result_schema, need_vectors);
+                             columns, result_schema, false);
         if (!single_res.has_value()) {
           return tl::make_unexpected(single_res.error());
         }
@@ -2146,7 +2138,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
             table_res = arrow::Status::Invalid("released");
             auto single_res = fetch_doc_locked(
                 targets[start].row, doc_ids[targets[start].pos], columns,
-                result_schema, need_vectors);
+                result_schema, false);
             if (!single_res.has_value()) {
               return tl::make_unexpected(single_res.error());
             }
@@ -2196,19 +2188,8 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
           offset += chunk->length();
         }
       }
-      // Release budgeted Arrow buffers before populating vectors or fetching
-      // the next chunk.
+      // Release budgeted Arrow buffers before fetching the next chunk.
       table.reset();
-
-      if (need_vectors) {
-        for (size_t i = 0; i < count; ++i) {
-          if (!populate_doc_vectors_unsafe(targets[start + i].row,
-                                           doc_ids[targets[start + i].pos],
-                                           docs[i].get())) {
-            docs[i].reset();
-          }
-        }
-      }
       for (size_t i = 0; i < count; ++i) {
         result[targets[start + i].pos] = std::move(docs[i]);
       }
