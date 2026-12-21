@@ -628,6 +628,23 @@ class ZVEC_AILEGO_API VecBufferPool {
   VecBufferPool(const std::string &filename, bool writable = false);
   VecBufferPool(const std::string &filename, bool writable,
                 bool share_delete_for_publish, int dir_fd = -1);
+#if !defined(_WIN32)
+  // Preserve both channels of an unlinked scratch file across pool teardown.
+  class ZVEC_AILEGO_API SealedFile {
+   public:
+    explicit SealedFile(const VecBufferPool &source);
+    ~SealedFile();
+    SealedFile(const SealedFile &) = delete;
+    SealedFile &operator=(const SealedFile &) = delete;
+
+   private:
+    friend class VecBufferPool;
+    int data_{-1};
+    int meta_{-1};
+    bool direct_io_{false};
+  };
+  VecBufferPool(const std::string &filename, SealedFile &&file);
+#endif
   ~VecBufferPool();
 
   int init();
@@ -969,6 +986,7 @@ class ZVEC_AILEGO_API VecBufferPool {
   }
 
  private:
+  void finish_open(const std::string &filename);
   bool shrink_unused_tail(size_t new_size, bool already_truncated);
 
   friend class VecBufferPoolHandle;

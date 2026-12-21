@@ -43,6 +43,7 @@
 #include "core/framework/index_file_write_lock.h"
 #include "utility/staged_write_segment.h"
 #include "reusable_read_scratch.h"
+#include "temporary_buffer_storage.h"
 #include "utility_params.h"
 
 #if defined(_MSC_VER)
@@ -125,6 +126,8 @@ inline void bs_store_relaxed(uint64_t *p, uint64_t v) {
 /*! Buffer Storage
  */
 class BufferStorage : public IndexStorage {
+  friend class TemporaryBufferStorage;
+
   struct DirectoryGeneration {
     std::atomic<bool> active{true};
   };
@@ -1716,13 +1719,7 @@ class BufferStorage : public IndexStorage {
         LOG_ERROR("Index file was replaced during open %s", path.c_str());
         return IndexError_OpenFile;
       }
-      auto candidate_handle =
-          std::make_shared<ailego::VecBufferPoolHandle>(candidate_pool);
-      auto generation = std::allocate_shared<DirectoryGeneration>(
-          ailego::BudgetedAllocator<DirectoryGeneration>{});
-      buffer_pool_ = std::move(candidate_pool);
-      buffer_pool_handle_ = std::move(candidate_handle);
-      directory_generation_ = std::move(generation);
+      return attach_pool(path, std::move(candidate_pool));
     } catch (const std::bad_alloc &) {
       LOG_ERROR("Out of memory opening BufferStorage: %s", path.c_str());
       return IndexError_NoMemory;
@@ -1731,6 +1728,17 @@ class BufferStorage : public IndexStorage {
                 error.what());
       return IndexError_OpenFile;
     }
+  }
+
+  int attach_pool(const std::string &path,
+                  ailego::VecBufferPool::Pointer candidate) {
+    const bool writable = candidate->writable();
+    auto handle = std::make_shared<ailego::VecBufferPoolHandle>(candidate);
+    auto generation = std::allocate_shared<DirectoryGeneration>(
+        ailego::BudgetedAllocator<DirectoryGeneration>{});
+    buffer_pool_ = std::move(candidate);
+    buffer_pool_handle_ = std::move(handle);
+    directory_generation_ = std::move(generation);
     int ret;
     try {
       ret = parse_to_mapping();
@@ -2920,6 +2928,58 @@ class BufferStorage : public IndexStorage {
   };
   ailego::BudgetedVector<MetaChain> meta_chains_{};
 };
+
+int TemporaryBufferStorage::seal() try {
+  auto *store = dynamic_cast<BufferStorage *>(storage_.get());
+  if (!store || !store->temporary_ || !store->buffer_pool_ ||
+      !store->buffer_pool_->writable())
+    return IndexError_NoReady;
+  // Only the storage and its handle may own the pool. A borrowed page keeps
+  // the handle alive and would delay retirement past read-only admission.
+  if (store->buffer_pool_.use_count() != 2 ||
+      store->buffer_pool_handle_.use_count() != 1 ||
+      store->has_prepared_writes())
+    return IndexError_Runtime;
+  int ret = store->flush();
+  if (ret != 0) return ret;
+#if defined(_WIN32)
+  const auto path = ailego::FileHelper::PathToUtf8(native_path_);
+  const auto identity = FileIdentity(store->buffer_pool_->file_descriptor());
+#else
+  const auto path = store->file_path();
+  ailego::VecBufferPool::SealedFile file(*store->buffer_pool_);
+#endif
+  // Drop the writable page table and locks before checking the RO budget.
+  segment_.reset();
+  ret = store->close();
+  if (ret != 0) return ret;
+  AILEGO_DEFER([&] {
+    if (!sealed_) store->close_index(/*force=*/true, /*flush_pending=*/false);
+  });
+#if defined(_WIN32)
+  // Reopen without write access after every writer handle has closed.
+  store->temporary_ = false;
+  ret = store->open(path, false);
+  if (!ret &&
+      !(FileIdentity(store->buffer_pool_->file_descriptor()) == identity))
+    return IndexError_OpenFile;
+#else
+  store->file_name_ = path;
+  auto reader = std::make_shared<ailego::VecBufferPool>(path, std::move(file));
+  ret = store->attach_pool(path, std::move(reader));
+#endif
+  if (ret != 0) return ret;
+  if (size_) {
+    segment_ = storage_->get("workspace");
+    if (!segment_) return IndexError_ReadData;
+  }
+  sealed_ = true;
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::runtime_error &) {
+  return IndexError_OpenFile;
+}
 
 INDEX_FACTORY_REGISTER_STORAGE(BufferStorage);
 

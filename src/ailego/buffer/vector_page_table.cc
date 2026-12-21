@@ -1199,6 +1199,34 @@ char *VectorPageTable::set_block_acquired(block_id_t block_id, char *buffer,
 VecBufferPool::VecBufferPool(const std::string &filename, bool writable)
     : VecBufferPool(filename, writable, false) {}
 
+#if !defined(_WIN32)
+VecBufferPool::SealedFile::SealedFile(const VecBufferPool &source)
+    : direct_io_(source.direct_io_enabled_) {
+  if (!source.writable_ || !source.discard_on_close_)
+    throw std::invalid_argument("Expected writable scratch storage");
+  data_ = ::fcntl(source.fd_, F_DUPFD_CLOEXEC, 0);
+  if (data_ < 0) throw std::runtime_error("Failed to duplicate data fd");
+  meta_ = ::fcntl(source.meta_fd_, F_DUPFD_CLOEXEC, 0);
+  if (meta_ < 0) {
+    ::close(data_);
+    throw std::runtime_error("Failed to duplicate metadata fd");
+  }
+}
+
+VecBufferPool::SealedFile::~SealedFile() {
+  if (data_ >= 0) ::close(data_);
+  if (meta_ >= 0) ::close(meta_);
+}
+
+VecBufferPool::VecBufferPool(const std::string &filename, SealedFile &&file)
+    : file_name_(filename), direct_io_enabled_(file.direct_io_) {
+  page_table_.set_adaptive_priority(true);
+  fd_ = std::exchange(file.data_, -1);
+  meta_fd_ = std::exchange(file.meta_, -1);
+  finish_open(filename);
+}
+#endif
+
 VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
                              bool share_delete_for_publish, int dir_fd) {
   file_name_ = filename;
@@ -1291,6 +1319,10 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
     }
     throw std::runtime_error("Failed to open file: " + filename);
   }
+  finish_open(filename);
+}
+
+void VecBufferPool::finish_open(const std::string &filename) {
 #if defined(_MSC_VER)
   struct _stat64 st;
   if (_fstat64(fd_, &st) < 0) {

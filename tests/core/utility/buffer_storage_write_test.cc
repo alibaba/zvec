@@ -138,6 +138,85 @@ TEST_F(BufferStorageWriteTest, TrainingScratchPreservesDataAcrossPageBoundary) {
   EXPECT_EQ(before_ext, pool.external_used());
 }
 
+TEST_F(BufferStorageWriteTest, SealRetiresWriterBeforeReadOnlyAdmission) {
+  const size_t page = ailego::kVectorPageSize;
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_, "zvec-test", 3 * page, &scratch));
+  const std::string payload(page + 17, 'a');
+  ASSERT_EQ(0, scratch->write(page - 8, payload.data(), payload.size()));
+  auto writer = scratch->storage()->vec_buffer_pool();
+  const auto backend = writer->io_backend_type();
+  const auto identity = std::weak_ptr<ailego::VecBufferPool>(writer);
+  ASSERT_NE(0, scratch->seal());
+  writer.reset();
+  auto segment = scratch->storage()->get("workspace");
+  IndexStorage::MemoryBlock pin;
+  ASSERT_EQ(1u, segment->read_immutable(0, pin, 1));
+  ASSERT_NE(0, scratch->seal());
+  pin.reset();
+  segment.reset();
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t held = pool.available();
+  ASSERT_TRUE(pool.try_charge_external(held));
+  AILEGO_DEFER([&] { pool.release_external(held); });
+  ASSERT_EQ(0, scratch->seal());
+  ASSERT_TRUE(identity.expired());
+  auto reader = scratch->storage()->vec_buffer_pool();
+  ASSERT_TRUE(reader);
+  EXPECT_FALSE(reader->writable());
+  EXPECT_TRUE(reader->cache_enabled());
+  EXPECT_EQ(backend, reader->io_backend_type());
+  EXPECT_EQ(0u, reader->stats().page_lock_metadata_bytes);
+#if !defined(_WIN32)
+  const int flags = ::fcntl(reader->file_descriptor(), F_GETFD);
+  ASSERT_NE(-1, flags);
+  EXPECT_TRUE(flags & FD_CLOEXEC);
+  struct stat info {};
+  ASSERT_EQ(0, ::fstat(reader->file_descriptor(), &info));
+  EXPECT_EQ(0u, info.st_nlink);
+#endif
+  EXPECT_NE(0, scratch->seal());
+  EXPECT_NE(0, scratch->write(0, "b", 1));
+  std::string actual(payload.size(), '\0');
+  ASSERT_EQ(0, scratch->read(page - 8, actual.data(), actual.size()));
+  EXPECT_EQ(payload, actual);
+}
+
+TEST_F(BufferStorageWriteTest, SealReparsesMultipleSegments) {
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_, &scratch));
+  const auto &storage = scratch->storage();
+  ASSERT_EQ(0, storage->append("data", 32));
+  ASSERT_EQ(0, storage->append("keys", 8));
+  ASSERT_EQ(3u, storage->get("keys")->write(1, "key", 3));
+  ASSERT_EQ(0, scratch->seal());
+  EXPECT_TRUE(storage->has("data"));
+  auto keys = storage->get("keys");
+  ASSERT_TRUE(keys);
+  char actual[3];
+  ASSERT_EQ(3u, keys->fetch(1, actual, 3));
+  EXPECT_EQ("key", std::string(actual, 3));
+  EXPECT_NE(0, storage->append("other", 8));
+}
+
+TEST_F(BufferStorageWriteTest, SealClosesStorageWhenReparseFails) {
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_, "zvec-test", 32, &scratch));
+  ASSERT_EQ(0, scratch->flush());
+  {
+    ailego::VecBufferPoolHandle handle(scratch->storage()->vec_buffer_pool());
+    std::array<char, 64> invalid{};
+    ASSERT_EQ(0, handle.write_meta(0, invalid.size(), invalid.data()));
+  }
+  ASSERT_NE(0, scratch->seal());
+  EXPECT_FALSE(scratch->storage()->vec_buffer_pool());
+  EXPECT_NE(0, scratch->seal());
+  EXPECT_NE(0, scratch->write(0, "x", 1));
+}
+
 TEST_F(BufferStorageWriteTest, TemporaryAdmissionExcludesWritebackStaging) {
   using Pool = ailego::VecBufferPool;
   auto &pool = ailego::MemoryLimitPool::get_instance();

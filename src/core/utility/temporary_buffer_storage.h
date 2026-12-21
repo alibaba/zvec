@@ -149,6 +149,11 @@ class TemporaryBufferStorage {
     return storage_;
   }
 
+  // Exclusive, one-way transition. Release all segments and pins first.
+  // Flush or descriptor capture failure leaves the writer usable. Once the
+  // writer retires, failure to reopen leaves this scratch storage closed.
+  ZVEC_CORE_API int seal();
+
 #if !defined(_WIN32)
   // Test-only hook invoked after open_temporary() and before the early unlink.
   using BeforeEarlyUnlinkHook = void (*)(int parent_fd,
@@ -176,6 +181,7 @@ class TemporaryBufferStorage {
   }
 
   int read(size_t offset, void *out, size_t bytes) const {
+    if (!segment_) return IndexError_NoReady;
     if (offset > size_ || bytes > size_ - offset || (!out && bytes)) {
       return IndexError_InvalidArgument;
     }
@@ -184,6 +190,8 @@ class TemporaryBufferStorage {
   }
 
   int write(size_t offset, const void *data, size_t bytes) {
+    // BufferStorage accepts writes to read-only segments as no-ops.
+    if (sealed_ || !segment_) return IndexError_NoReady;
     if (offset > size_ || bytes > size_ - offset || (!data && bytes)) {
       return IndexError_InvalidArgument;
     }
@@ -384,6 +392,7 @@ class TemporaryBufferStorage {
   IndexStorage::Pointer storage_;
   IndexStorage::Segment::Pointer segment_;
   size_t size_{0};
+  bool sealed_{false};
 };
 
 }  // namespace zvec::core
