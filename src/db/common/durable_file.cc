@@ -355,11 +355,12 @@ DurableFile::Outcome DurableFile::Publish(ailego::File writer,
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
       const auto error = LastIoError();
       // A sharing violation can leave the writer at its original name.
-      // Retain both versions if the combined rename/flush is still uncertain.
-      const bool unpublished =
-          ailego::File::IdentifyPath(prepared) == writer_id &&
-          !(ailego::File::IdentifyPath(destination) == writer_id);
+      // Retain both versions if the combined rename/flush is still uncertain,
+      // including if OOM prevents proving the file was left unpublished.
+      bool unpublished = false;
       try {
+        unpublished = ailego::File::IdentifyPath(prepared) == writer_id &&
+                      !(ailego::File::IdentifyPath(destination) == writer_id);
         return {IoError("Rename", destination, error), !unpublished};
       } catch (const std::bad_alloc &) {
         return {Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}),
