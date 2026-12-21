@@ -2090,6 +2090,74 @@ TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {
   }
 }
 
+TEST(IVFPqStorage, InternalIdsAllocationFailureCanRetry) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  const std::string path = "ivf_pq_internal_ids_oom.index";
+  test_util::RemoveTestFiles(path);
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  auto params = IVFIndexParamBuilder()
+                    .with_dimension(kPqDimension)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_n_list(3)
+                    .with_n_iters(2)
+                    .with_quantizer_param(PqQuantizerParam(3, 8, false))
+                    .build();
+  auto index = IndexFactory::CreateAndInitIndex(*params);
+  ASSERT_TRUE(index);
+  constexpr auto storage = StorageOptions::StorageType::kBufferPool;
+  ASSERT_EQ(0, index->open(path, {storage, true}));
+  std::mt19937 random(963);
+  std::normal_distribution<float> value;
+  std::array<float, kPqDimension> row;
+  const VectorData input{DenseVector{row.data()}};
+  for (uint32_t i = 0; i < kPqCount; ++i) {
+    for (auto &v : row) v = value(random);
+    ASSERT_EQ(0, index->add(input, i));
+  }
+  ASSERT_EQ(0, index->train());
+
+  constexpr size_t kLimit = 113;
+  auto query = IVFQueryParamBuilder().with_nprobe(3).with_topk(kLimit).build();
+  SearchResult expected;
+  ASSERT_EQ(0, index->search(input, query, &expected));
+  ASSERT_EQ(kLimit, expected.doc_list_.size());
+
+  // Each worker starts with empty thread-local ID and score buffers.
+  const auto heap_bytes =
+      AllocationProbe::VectorBytes<core::IndexDocument>(kLimit);
+  const auto id_bytes = AllocationProbe::VectorBytes<uint64_t>(kLimit);
+  const auto score_bytes = AllocationProbe::VectorBytes<float>(kLimit);
+  for (size_t bytes : {heap_bytes, id_bytes, score_bytes}) {
+    std::thread worker([&] {
+      SCOPED_TRACE(bytes);
+      std::array<int64_t, kLimit> ids;
+      std::array<float, kLimit> scores;
+      auto search = [&] {
+        return index->search_internal_ids(input, query, ids.data(),
+                                          scores.data());
+      };
+      AllocationProbe fault{bytes, false, 1};
+      int status = 0;
+      ASSERT_NO_THROW(status = fault.run(search));
+      EXPECT_EQ(core::IndexError_NoMemory, status);
+      EXPECT_EQ(1, fault.hits.load());
+      ASSERT_EQ(0, search());
+      for (size_t i = 0; i < kLimit; ++i) {
+        EXPECT_EQ(static_cast<int64_t>(expected.doc_list_[i].key()), ids[i]);
+        EXPECT_FLOAT_EQ(expected.doc_list_[i].score(), scores[i]);
+      }
+    });
+    worker.join();
+  }
+  ASSERT_EQ(0, index->close());
+}
+
 TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   // Observe the actual search context without keeping it alive.
   struct ObservedIndex : IVFIndex {
