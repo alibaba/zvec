@@ -95,8 +95,13 @@ int PqFastQuantizer::setup_functions() {
 }
 
 int PqFastQuantizer::init(const IndexMeta &meta, const ailego::Params &params) {
+  return PqTraining::Init(*this, meta, params);
+}
+
+int PqFastQuantizer::configure(const IndexMeta &meta,
+                               const ailego::Params &params) try {
   initialized_ = false;
-  model_ = PqModel{};
+  model_ = PqModel(budget_);
   meta_ = meta;
 
   // Map core IndexMeta::DataType to turbo DataType.
@@ -131,10 +136,6 @@ int PqFastQuantizer::init(const IndexMeta &meta, const ailego::Params &params) {
   num_chunk_ = nsq;
   sub_dim_ = d / nsq;
 
-  // Pre-allocate centroids as byte buffer (filled by train()).
-  model_.centroids.resize(static_cast<size_t>(num_chunk_) * kNumCentroids *
-                          sub_dim_ * element_size());
-
   if (setup_functions() != 0) {
     return kErrUnsupported;
   }
@@ -145,8 +146,11 @@ int PqFastQuantizer::init(const IndexMeta &meta, const ailego::Params &params) {
   params.get("epsilon", &epsilon_);
   params.get("use_zero_mean", &use_zero_mean_);
 
-  int opq_ret = model_.opq.init(original_dim_, input_data_type_, params);
-  if (opq_ret != 0) return opq_ret;
+  int opq_ret = model_.opq.configure(original_dim_, input_data_type_, params);
+  if (opq_ret != 0) {
+    model_ = PqModel(budget_);
+    return opq_ret;
+  }
 
   // Zero-mean centering shifts the space, which breaks the IP LUT
   // decomposition -- keep it for L2 / Cosine (Cosine runs in normalized
@@ -160,14 +164,17 @@ int PqFastQuantizer::init(const IndexMeta &meta, const ailego::Params &params) {
   meta_.set_extra_meta_size(extra_meta_size_);
   initialized_ = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  model_ = PqModel(budget_);
+  return core::IndexError_NoMemory;
 }
 
 void PqFastQuantizer::build_centroid_ptrs_cache(PqModel &model) const {
   const size_t k = kNumCentroids;
   const size_t d = sub_dim_;
-  const uint8_t *base = model.centroids.data();
+  const uint8_t *base = model.centroids->data();
   const size_t type_size = element_size();
-  model.centroid_ptrs_cache.resize(num_chunk_);
+  model.resize_cache(num_chunk_);
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     auto &ptrs = model.centroid_ptrs_cache[m];
     ptrs.resize(k);
@@ -177,15 +184,22 @@ void PqFastQuantizer::build_centroid_ptrs_cache(PqModel &model) const {
   }
 }
 
+int PqTraining::TrainConfigured(PqFastQuantizer &pq,
+                                core::IndexHolder::Pointer holder,
+                                uint32_t workers, ScratchFactory scratch,
+                                ailego::AllocationBudget budget) {
+  return TrainImpl(
+      pq, std::move(holder), workers, scratch, budget, "PqFastQuantizer",
+      [&](PqModel &candidate) { pq.compute_sub_centroid_norms(candidate); });
+}
+
 int PqFastQuantizer::train(IndexHolder::Pointer holder) {
   return train(holder, static_cast<int>(thread_count_));
 }
 
 int PqFastQuantizer::train(IndexHolder::Pointer holder, int thread_count) {
-  return PqTraining::Train(
-      *this, std::move(holder), static_cast<uint32_t>(thread_count),
-      "PqFastQuantizer",
-      [this](PqModel &candidate) { compute_sub_centroid_norms(candidate); });
+  return PqTraining::Train(*this, std::move(holder),
+                           static_cast<uint32_t>(thread_count));
 }
 
 // ---------------------------------------------------------------------------
@@ -198,7 +212,7 @@ void PqFastQuantizer::quantize_data(const void *input, void *output) const {
 
   // For Cosine: normalize FIRST (codebook is trained in normalized space);
   // the original norm is stored after the PQ code for dequantize().
-  std::vector<uint8_t> norm_vec_storage;
+  PqModel::Vector<uint8_t> norm_vec_storage(model_.allocator<uint8_t>());
   float vec_norm = 0.0f;
   const void *vec = input;
 
@@ -222,7 +236,7 @@ void PqFastQuantizer::quantize_data(const void *input, void *output) const {
   }
 
   // Zero-mean centering: subtract centroid before encoding.
-  std::vector<uint8_t> centered_vec_storage;
+  PqModel::Vector<uint8_t> centered_vec_storage(model_.allocator<uint8_t>());
   if (use_zero_mean_) {
     centered_vec_storage.resize(original_dim_ * elem_size);
     std::memcpy(centered_vec_storage.data(), vec, original_dim_ * elem_size);
@@ -241,7 +255,7 @@ void PqFastQuantizer::quantize_data(const void *input, void *output) const {
   }
 
   // OPQ: rotate last, mirroring train().
-  std::vector<float> rotated_vec_storage;
+  PqModel::Vector<float> rotated_vec_storage(model_.allocator<float>());
   vec = model_.opq.apply(vec, &rotated_vec_storage);
 
   // Zero the packed code buffer first: nibble packing ORs codes in, and an
@@ -294,7 +308,7 @@ void PqFastQuantizer::compute_float_lut(const void *input, float *lut) const {
 
   // For Cosine: normalize FIRST (Cosine uses an L2 LUT on normalized data),
   // consistent with train() / quantize_data().
-  std::vector<uint8_t> norm_query_storage;
+  PqModel::Vector<uint8_t> norm_query_storage(model_.allocator<uint8_t>());
   const void *query = input;
 
   if (meta_.metric_name() == "Cosine") {
@@ -315,7 +329,7 @@ void PqFastQuantizer::compute_float_lut(const void *input, float *lut) const {
   }
 
   // Zero-mean centering: subtract centroid before LUT computation.
-  std::vector<uint8_t> centered_query_storage;
+  PqModel::Vector<uint8_t> centered_query_storage(model_.allocator<uint8_t>());
   if (use_zero_mean_) {
     centered_query_storage.resize(original_dim_ * elem_size);
     std::memcpy(centered_query_storage.data(), query,
@@ -336,7 +350,7 @@ void PqFastQuantizer::compute_float_lut(const void *input, float *lut) const {
   }
 
   // OPQ: rotate last, as quantize_data() does.
-  std::vector<float> rotated_query_storage;
+  PqModel::Vector<float> rotated_query_storage(model_.allocator<float>());
   query = model_.opq.apply(query, &rotated_query_storage);
 
   // LUT[m][j] = distance(q_m, c_m[j]) via the metric-aware batch_fn_:
@@ -394,7 +408,7 @@ int PqFastQuantizer::quantize_lut(const float *lut, void *output) const {
   const float delta = std::max(hi - lo, epsilon) / 255.0f;
   const float inv_delta = 1.0f / delta;
 
-  std::vector<uint8_t> u8_lut(lut_size);
+  PqModel::Vector<uint8_t> u8_lut(lut_size, model_.allocator<uint8_t>());
   for (size_t i = 0; i < lut_size; ++i) {
     // Non-finite entries go to the far end: NaN slips through the clamp
     // untouched and would cast to code 0, i.e. the *smallest* distance.
@@ -418,7 +432,8 @@ int PqFastQuantizer::quantize_lut(const float *lut, void *output) const {
 }
 
 void PqFastQuantizer::quantize_query(const void *input, void *output) const {
-  std::vector<float> lut(static_cast<size_t>(num_chunk_) * kNumCentroids);
+  PqModel::Vector<float> lut(static_cast<size_t>(num_chunk_) * kNumCentroids,
+                             model_.allocator<float>());
   compute_float_lut(input, lut.data());
   quantize_lut(lut.data(), output);
 }
@@ -438,7 +453,8 @@ void PqFastQuantizer::compute_sub_centroid_norms(PqModel &model) const {
 
   // ||c_m[j]||^2 = dist(zero, c_m[j]): reuse the L2 batch kernel with a
   // zero query vector instead of hand-rolling a norm loop.
-  std::vector<uint8_t> zero(static_cast<size_t>(sub_dim_) * element_size(), 0);
+  PqModel::Vector<uint8_t> zero(static_cast<size_t>(sub_dim_) * element_size(),
+                                0, model.allocator<uint8_t>());
   for (uint32_t m = 0; m < num_chunk_; ++m) {
     const auto &centroid_ptrs = model.centroid_ptrs_cache[m];
     l2_batch_fn_(const_cast<const void **>(centroid_ptrs.data()), zero.data(),
@@ -460,7 +476,7 @@ int PqFastQuantizer::build_centroid_distance_table(const void *centroids,
     return kErrUnsupported;
   }
   if (centroids == nullptr || centroid_num == 0 || table == nullptr ||
-      num_chunk_ == 0 || model_.centroids.empty() ||
+      num_chunk_ == 0 || !model_.centroids ||
       model_.sub_centroid_norms.empty()) {
     return kErrInvalidArgument;
   }
@@ -476,8 +492,8 @@ int PqFastQuantizer::build_centroid_distance_table(const void *centroids,
   table->resize(centroid_num * row_floats * sizeof(float));
   float *tab = reinterpret_cast<float *>(&(*table)[0]);
 
-  std::vector<float> buf(original_dim_);
-  std::vector<float> rotated;
+  PqModel::Vector<float> buf(original_dim_, model_.allocator<float>());
+  PqModel::Vector<float> rotated(model_.allocator<float>());
   const float *src = reinterpret_cast<const float *>(centroids);
   float dists[kNumCentroids];
   for (size_t i = 0; i < centroid_num; ++i) {
@@ -524,7 +540,7 @@ int PqFastQuantizer::quantize_precomputed_query(const void *query,
   if (use_zero_mean_) {
     return kErrUnsupported;
   }
-  if (query == nullptr || out == nullptr || model_.centroids.empty() ||
+  if (query == nullptr || out == nullptr || !model_.centroids ||
       qmeta.unit_size() != sizeof(float)) {
     return kErrInvalidArgument;
   }
@@ -533,7 +549,7 @@ int PqFastQuantizer::quantize_precomputed_query(const void *query,
   //! out above), then build the term3 table.  It stays UNQUANTIZED here:
   //! merge_query_distance_table() adds the per-list term2 row first and
   //! affine-quantizes the merged table once.
-  std::vector<float> prep(original_dim_);
+  PqModel::Vector<float> prep(original_dim_, model_.allocator<float>());
   int ret = preprocess_query(query, prep.data());
   if (ret != 0) {
     return ret;
@@ -574,7 +590,7 @@ int PqFastQuantizer::merge_query_distance_table(
 
   //! term2 + term3 in the float domain, then affine-quantize once, so the
   //! output keeps the packed-u8 FastScan query format consumed by the scan.
-  std::vector<float> merged(row_floats);
+  PqModel::Vector<float> merged(row_floats, model_.allocator<float>());
   const float *qtab = reinterpret_cast<const float *>(query_table);
   const float *ctab = reinterpret_cast<const float *>(centroid_table.data()) +
                       centroid_id * row_floats;
@@ -602,7 +618,7 @@ int PqFastQuantizer::preprocess_query(const void *input, float *out) const {
     subtract_center(out);
   }
   if (model_.opq.enabled()) {
-    std::vector<float> rotated(original_dim_);
+    PqModel::Vector<float> rotated(original_dim_, model_.allocator<float>());
     model_.opq.rotate(out, rotated.data());
     std::memcpy(out, rotated.data(),
                 static_cast<size_t>(original_dim_) * sizeof(float));
@@ -690,7 +706,8 @@ float PqFastQuantizer::calc_distance_dp_dp(const void * /*dp1*/,
 }
 
 int PqFastQuantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
-                              std::string *out, IndexQueryMeta *ometa) const {
+                              std::string *out, IndexQueryMeta *ometa) const
+    try {
   // Validate unit_size against the input data type.
   size_t expected_unit = 0;
   switch (input_data_type_) {
@@ -715,6 +732,8 @@ int PqFastQuantizer::quantize(const void *query, const IndexQueryMeta &qmeta,
   ometa->set_meta(IndexMeta::DataType::DT_INT4, num_chunk_,
                   static_cast<uint32_t>(type_), 0);
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int PqFastQuantizer::dequantize(const void * /*in*/,
@@ -749,8 +768,23 @@ DistanceImpl PqFastQuantizer::sym_distance(
 // Serialization
 // ---------------------------------------------------------------------------
 int PqFastQuantizer::serialize(std::string *out) const {
-  if (!out) return kErrUnsupported;
+  if (!out || !initialized_) return kErrUnsupported;
+  return SerializeString(
+      serialized_size(),
+      [this](const auto &sink) { return serialize_to(sink); }, out,
+      budget_ == ailego::AllocationBudget::kWorkspace);
+}
 
+size_t PqFastQuantizer::serialized_size() const {
+  if (!initialized_ || !model_.centroids) return 0;
+  return sizeof(QuantizerSerHeader) + sizeof(PqFastSerPayload) +
+         model_.centroids->size() +
+         (use_zero_mean_ ? model_.centroid.size() * sizeof(float) : 0) +
+         model_.opq.serialized_size();
+}
+
+int PqFastQuantizer::serialize_to(const SerializationSink &sink) const {
+  if (!sink || !initialized_ || !model_.centroids) return kErrUnsupported;
   QuantizerSerHeader hdr{};
   hdr.magic = kQuantizerMagic;
   hdr.version = kQuantizerSerVersion;
@@ -768,31 +802,22 @@ int PqFastQuantizer::serialize(std::string *out) const {
   payload.input_data_type = static_cast<uint8_t>(input_data_type_);
   payload.rotate_type = model_.opq.rotate_type();
 
-  // The rotator blob is self-describing (RotatorSerHeader + matrix), so the
-  // payload only needs the type tag to know whether one follows.
-  std::string preprocessor_blob;
-  int opq_ret = model_.opq.serialize(&preprocessor_blob);
-  if (opq_ret != 0) return opq_ret;
-
-  size_t centroids_bytes = model_.centroids.size();  // already byte buffer
-  size_t centroid_bytes =
+  const size_t centroids_bytes = model_.centroids->size();
+  const size_t centroid_bytes =
       use_zero_mean_ ? model_.centroid.size() * sizeof(float) : 0;
-  hdr.payload_size =
-      static_cast<uint32_t>(sizeof(payload) + centroids_bytes + centroid_bytes +
-                            preprocessor_blob.size());
-
-  out->clear();
-  out->append(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
-  out->append(reinterpret_cast<const char *>(&payload), sizeof(payload));
-  out->append(reinterpret_cast<const char *>(model_.centroids.data()),
-              centroids_bytes);
-  // Append zero-mean centroid for centering support.
-  if (use_zero_mean_) {
-    out->append(reinterpret_cast<const char *>(model_.centroid.data()),
-                centroid_bytes);
-  }
-  out->append(preprocessor_blob);
-  return 0;
+  const uint64_t payload_bytes = uint64_t{sizeof(payload)} + centroids_bytes +
+                                 centroid_bytes + model_.opq.serialized_size();
+  if (payload_bytes > std::numeric_limits<uint32_t>::max())
+    return kErrUnsupported;
+  hdr.payload_size = static_cast<uint32_t>(payload_bytes);
+  int ret = sink(&hdr, sizeof(hdr));
+  if (ret == 0) ret = sink(&payload, sizeof(payload));
+  if (ret == 0)
+    ret = WriteSerialized(sink, model_.centroids->data(), centroids_bytes);
+  if (ret == 0 && centroid_bytes)
+    ret = WriteSerialized(sink, model_.centroid.data(), centroid_bytes);
+  if (ret == 0) ret = model_.opq.serialize_to(sink);
+  return ret;
 }
 
 int PqFastQuantizer::deserialize(std::string &in) {
@@ -800,6 +825,10 @@ int PqFastQuantizer::deserialize(std::string &in) {
 }
 
 int PqFastQuantizer::deserialize(const void *data, size_t len) {
+  return PqTraining::Restore(*this, data, len);
+}
+
+int PqFastQuantizer::load_model(const void *data, size_t len) {
   if (!initialized_) return kErrUnsupported;
   if (len < sizeof(QuantizerSerHeader) + sizeof(PqFastSerPayload)) {
     return kErrUnsupported;
@@ -845,8 +874,8 @@ int PqFastQuantizer::deserialize(const void *data, size_t len) {
       centroids_bytes + centroid_bytes) {
     return kErrUnsupported;
   }
-  model_.centroids.resize(centroids_bytes);
-  std::memcpy(model_.centroids.data(), ptr, centroids_bytes);
+  model_.allocate_centroids(centroids_bytes);
+  std::memcpy(model_.centroids->data(), ptr, centroids_bytes);
   ptr += centroids_bytes;
 
   // Restore zero-mean centroid if centering was enabled.

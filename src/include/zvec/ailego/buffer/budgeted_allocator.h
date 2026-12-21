@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <chrono>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
@@ -17,6 +18,12 @@ class BudgetedAllocator {
     size_t charged;
     ProcessRssBudget::MaterializationStamp creation;
   };
+
+  static constexpr size_t allocation_size(size_t n) noexcept {
+    // Count T slots even when T itself is a pointer.
+    // NOLINTNEXTLINE(bugprone-sizeof-expression)
+    return sizeof(Header) + n * sizeof(T);
+  }
 
  public:
   using value_type = T;
@@ -74,9 +81,7 @@ class BudgetedAllocator {
                           MemoryLimitPool::PendingAllocation::Kind kind,
                           std::chrono::milliseconds wait = {}) {
     if (n > max_size()) throw std::bad_alloc();
-    // Count T slots even when T itself is a pointer.
-    // NOLINTNEXTLINE(bugprone-sizeof-expression)
-    const size_t bytes = sizeof(Header) + n * sizeof(T);
+    const size_t bytes = allocation_size(n);
     auto &pool = MemoryLimitPool::get_instance();
     const size_t charge = pool.capacity() ? bytes : 0;
     using Pending = MemoryLimitPool::PendingAllocation;
@@ -91,18 +96,46 @@ class BudgetedAllocator {
     auto *header = new (raw) Header{charge, creation};
     return reinterpret_cast<T *>(header + 1);
   }
+  // Private read buffers share process admission without occupying page
+  // cache slots. Keep the materialization stamp next to the allocation.
+  T *allocate_process(size_t n) {
+    if (n > max_size()) throw std::bad_alloc();
+    const size_t bytes = allocation_size(n);
+    auto &pool = MemoryLimitPool::get_instance();
+    if (!pool.try_reserve_process_backing(bytes)) throw std::bad_alloc();
+    T *data;
+    try {
+      data = allocate_unbudgeted(n);
+    } catch (...) {
+      pool.finish_process_backing(bytes, false);
+      throw;
+    }
+    auto *header = reinterpret_cast<Header *>(data) - 1;
+    header->creation = pool.finish_process_backing(bytes, true);
+    return data;
+  }
+
+  void deallocate_process(T *data, size_t n) noexcept {
+    if (!data) return;
+    auto *header = reinterpret_cast<Header *>(data) - 1;
+    const auto stamp = header->creation;
+    ::operator delete(header, std::align_val_t{alignof(Header)});
+    MemoryLimitPool::get_instance().release_heap_process_backing(
+        allocation_size(n), stamp);
+  }
+
   T *allocate_unbudgeted(size_t n) {
     if (n > max_size()) throw std::bad_alloc();
-    // NOLINTNEXTLINE(bugprone-sizeof-expression)
-    const size_t bytes = sizeof(Header) + n * sizeof(T);
+    const size_t bytes = allocation_size(n);
     void *raw = ::operator new(bytes, std::align_val_t{alignof(Header)});
     auto *header = new (raw) Header{0, {}};
     return reinterpret_cast<T *>(header + 1);
   }
 };
 
-// Allocator that charges MemoryLimitPool only when enabled (e.g. BufferPool
-// build paths) and falls back to plain heap allocation when disabled (MMAP).
+// kProcess admits non-evictable read buffers against the process limit only.
+// kWorkspace also consumes capacity in the shared page pool.
+enum class AllocationBudget : uint8_t { kHeap, kWorkspace, kProcess };
 template <typename T>
 class ConditionalBudgetedAllocator : public BudgetedAllocator<T> {
  public:
@@ -119,35 +152,49 @@ class ConditionalBudgetedAllocator : public BudgetedAllocator<T> {
   };
 
   explicit ConditionalBudgetedAllocator(bool enabled = true) noexcept
-      : enabled_(enabled) {}
+      : budget_(enabled ? AllocationBudget::kWorkspace
+                        : AllocationBudget::kHeap) {}
+  explicit ConditionalBudgetedAllocator(AllocationBudget budget) noexcept
+      : budget_(budget) {}
   template <typename U>
   ConditionalBudgetedAllocator(
       const ConditionalBudgetedAllocator<U> &other) noexcept
-      : enabled_(other.enabled()) {}
+      : budget_(other.budget()) {}
 
   bool enabled() const noexcept {
-    return enabled_;
+    return budget_ != AllocationBudget::kHeap;
+  }
+  AllocationBudget budget() const noexcept {
+    return budget_;
   }
 
   T *allocate(size_t n) {
-    if (!enabled_) {
+    if (budget_ == AllocationBudget::kProcess) return this->allocate_process(n);
+    if (!enabled()) {
       return this->allocate_unbudgeted(n);
     }
     return this->allocate_with_policy(
         n, MemoryLimitPool::PendingAllocation::Kind::kWorkspace);
   }
 
+  void deallocate(T *data, size_t n) noexcept {
+    if (budget_ == AllocationBudget::kProcess)
+      this->deallocate_process(data, n);
+    else
+      BudgetedAllocator<T>::deallocate(data, n);
+  }
+
   template <typename U>
   bool operator==(const ConditionalBudgetedAllocator<U> &other) const noexcept {
-    return enabled_ == other.enabled();
+    return budget_ == other.budget();
   }
   template <typename U>
   bool operator!=(const ConditionalBudgetedAllocator<U> &other) const noexcept {
-    return enabled_ != other.enabled();
+    return !(*this == other);
   }
 
  private:
-  bool enabled_{true};
+  AllocationBudget budget_;
 };
 
 // Used when a synchronous path can proceed with already admitted buffers.
