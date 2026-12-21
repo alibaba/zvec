@@ -17,6 +17,8 @@
 #include <new>
 #include <optional>
 #include <vector>
+#include <arrow/array/array_binary.h>
+#include <arrow/array/array_nested.h>
 #include <arrow/array/array_primitive.h>
 #include <arrow/array/concatenate.h>
 #include <arrow/buffer.h>
@@ -119,14 +121,154 @@ Status validate_invert_result_max_id(const InvertedSearchResult &inv,
   return Status::OK();
 }
 
+// Estimates the output byte footprint of selecting `[start, start + len)` from
+// `arr` (used for child arrays of List/LargeList columns) in O(1) per row.
+bool accumulate_array_slice_bytes(const arrow::Array &arr, int64_t start,
+                                  int64_t len, uint64_t max_batch_bytes,
+                                  uint64_t *accumulated_bytes) {
+  if (len <= 0) {
+    return *accumulated_bytes <= max_batch_bytes;
+  }
+  const auto type_id = arr.type_id();
+  if (type_id == arrow::Type::STRING || type_id == arrow::Type::BINARY) {
+    const auto &bin = static_cast<const arrow::BinaryArray &>(arr);
+    const int64_t data_bytes =
+        static_cast<int64_t>(bin.value_offset(start + len)) -
+        static_cast<int64_t>(bin.value_offset(start));
+    const uint64_t add =
+        static_cast<uint64_t>(std::max<int64_t>(0, data_bytes)) +
+        static_cast<uint64_t>(len) * sizeof(int32_t);
+    *accumulated_bytes += add;
+    return *accumulated_bytes <= max_batch_bytes;
+  }
+  if (type_id == arrow::Type::LARGE_STRING ||
+      type_id == arrow::Type::LARGE_BINARY) {
+    const auto &bin = static_cast<const arrow::LargeBinaryArray &>(arr);
+    const int64_t data_bytes =
+        bin.value_offset(start + len) - bin.value_offset(start);
+    const uint64_t add =
+        static_cast<uint64_t>(std::max<int64_t>(0, data_bytes)) +
+        static_cast<uint64_t>(len) * sizeof(int64_t);
+    *accumulated_bytes += add;
+    return *accumulated_bytes <= max_batch_bytes;
+  }
+  if (type_id == arrow::Type::BOOL) {
+    *accumulated_bytes += static_cast<uint64_t>((len + 7) / 8);
+    return *accumulated_bytes <= max_batch_bytes;
+  }
+  if (type_id == arrow::Type::LIST) {
+    const auto &list_arr = static_cast<const arrow::ListArray &>(arr);
+    const int64_t child_start = list_arr.value_offset(start);
+    const int64_t child_end = list_arr.value_offset(start + len);
+    *accumulated_bytes += static_cast<uint64_t>(len) * sizeof(int32_t);
+    if (*accumulated_bytes > max_batch_bytes) return false;
+    return accumulate_array_slice_bytes(*list_arr.values(), child_start,
+                                        child_end - child_start,
+                                        max_batch_bytes, accumulated_bytes);
+  }
+  if (type_id == arrow::Type::LARGE_LIST) {
+    const auto &list_arr = static_cast<const arrow::LargeListArray &>(arr);
+    const int64_t child_start = list_arr.value_offset(start);
+    const int64_t child_end = list_arr.value_offset(start + len);
+    *accumulated_bytes += static_cast<uint64_t>(len) * sizeof(int64_t);
+    if (*accumulated_bytes > max_batch_bytes) return false;
+    return accumulate_array_slice_bytes(*list_arr.values(), child_start,
+                                        child_end - child_start,
+                                        max_batch_bytes, accumulated_bytes);
+  }
+  const int byte_width = arr.type()->byte_width();
+  if (byte_width > 0) {
+    *accumulated_bytes +=
+        static_cast<uint64_t>(len) * static_cast<uint64_t>(byte_width);
+  }
+  return *accumulated_bytes <= max_batch_bytes;
+}
+
+// Estimates the output byte footprint of selecting `local_offsets` from `arr`
+// before invoking arrow::compute::Take, covering primitive, string/binary, and
+// nested List/LargeList (e.g. ARRAY_STRING / ARRAY_BINARY) columns in O(rows).
+bool estimate_selected_rows_within_budget(
+    const arrow::Array &arr, const std::vector<int64_t> &local_offsets,
+    uint64_t max_batch_bytes, uint64_t *accumulated_bytes) {
+  const auto type_id = arr.type_id();
+  if (type_id == arrow::Type::STRING || type_id == arrow::Type::BINARY) {
+    const auto &bin = static_cast<const arrow::BinaryArray &>(arr);
+    for (int64_t off : local_offsets) {
+      const uint64_t add =
+          static_cast<uint64_t>(std::max<int32_t>(0, bin.value_length(off))) +
+          sizeof(int32_t);
+      *accumulated_bytes += add;
+      if (*accumulated_bytes > max_batch_bytes) return false;
+    }
+    return true;
+  }
+  if (type_id == arrow::Type::LARGE_STRING ||
+      type_id == arrow::Type::LARGE_BINARY) {
+    const auto &bin = static_cast<const arrow::LargeBinaryArray &>(arr);
+    for (int64_t off : local_offsets) {
+      const uint64_t add =
+          static_cast<uint64_t>(std::max<int64_t>(0, bin.value_length(off))) +
+          sizeof(int64_t);
+      *accumulated_bytes += add;
+      if (*accumulated_bytes > max_batch_bytes) return false;
+    }
+    return true;
+  }
+  if (type_id == arrow::Type::LIST) {
+    const auto &list_arr = static_cast<const arrow::ListArray &>(arr);
+    const auto &values = *list_arr.values();
+    for (int64_t off : local_offsets) {
+      *accumulated_bytes += sizeof(int32_t);
+      if (*accumulated_bytes > max_batch_bytes) return false;
+      if (list_arr.IsNull(off)) continue;
+      const int64_t start = list_arr.value_offset(off);
+      const int64_t len = list_arr.value_length(off);
+      if (!accumulate_array_slice_bytes(values, start, len, max_batch_bytes,
+                                        accumulated_bytes)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (type_id == arrow::Type::LARGE_LIST) {
+    const auto &list_arr = static_cast<const arrow::LargeListArray &>(arr);
+    const auto &values = *list_arr.values();
+    for (int64_t off : local_offsets) {
+      *accumulated_bytes += sizeof(int64_t);
+      if (*accumulated_bytes > max_batch_bytes) return false;
+      if (list_arr.IsNull(off)) continue;
+      const int64_t start = list_arr.value_offset(off);
+      const int64_t len = list_arr.value_length(off);
+      if (!accumulate_array_slice_bytes(values, start, len, max_batch_bytes,
+                                        accumulated_bytes)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const int byte_width = arr.type()->byte_width();
+  if (byte_width > 0) {
+    *accumulated_bytes += static_cast<uint64_t>(local_offsets.size()) *
+                          static_cast<uint64_t>(byte_width);
+  } else if (type_id == arrow::Type::BOOL) {
+    *accumulated_bytes += static_cast<uint64_t>((local_offsets.size() + 7) / 8);
+  }
+  return *accumulated_bytes <= max_batch_bytes;
+}
+
 arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
     const ForwardColumn &col, const uint32_t *ids, size_t n,
-    size_t max_batch_bytes, arrow::compute::ExecContext *exec_ctx) {
+    bool enforce_budget, size_t max_batch_bytes,
+    arrow::compute::ExecContext *exec_ctx) {
   if (col.layout() == ForwardColumn::Layout::kRowId) {
+    const uint64_t needed_bytes = static_cast<uint64_t>(n) * sizeof(uint64_t);
+    if (enforce_budget && needed_bytes > max_batch_bytes) {
+      return arrow::Status::CapacityError(
+          "BF gather row_id batch exceeds byte budget");
+    }
     ARROW_ASSIGN_OR_RAISE(
-        auto buf,
-        arrow::AllocateBuffer(static_cast<int64_t>(n * sizeof(uint64_t)),
-                              exec_ctx->memory_pool()));
+        auto buf, arrow::AllocateBuffer(static_cast<int64_t>(needed_bytes),
+                                        exec_ctx->memory_pool()));
     auto *dst = reinterpret_cast<uint64_t *>(buf->mutable_data());
     for (size_t i = 0; i < n; ++i) {
       dst[i] = static_cast<uint64_t>(ids[i]);
@@ -139,8 +281,6 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
   local_offsets.reserve(n);
   std::vector<std::shared_ptr<arrow::Array>> pieces;
   const auto take_opts = arrow::compute::TakeOptions::NoBoundsCheck();
-  const auto layout = col.layout();
-  const bool check_budget = (n > 1 && max_batch_bytes > 0);
   uint64_t accumulated_bytes = 0;
 
   size_t i = 0;
@@ -165,34 +305,16 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
       ++i;
     }
 
-    // Pre-check variable-width binary/string payload bytes from Span offsets
-    // before invoking Take so wide batches split before allocating huge buffers
-    // or overflowing 32-bit offsets during cross-chunk concatenation.
-    if (check_budget && (layout == ForwardColumn::Layout::kBinary ||
-                         layout == ForwardColumn::Layout::kLargeBinary)) {
-      const auto &span = col.spans()[static_cast<size_t>(chunk_idx)];
-      uint64_t run_bytes = 0;
-      if (layout == ForwardColumn::Layout::kBinary && span.offsets != nullptr) {
-        const auto *offs = reinterpret_cast<const int32_t *>(span.offsets);
-        for (int64_t off : local_offsets) {
-          const int64_t abs_idx = span.offset + off;
-          run_bytes += static_cast<uint64_t>(offs[abs_idx + 1] - offs[abs_idx]);
-          if (accumulated_bytes + run_bytes > max_batch_bytes) {
-            return arrow::Status::CapacityError(
-                "BF gather batch exceeds byte budget before Take");
-          }
-        }
-      } else if (layout == ForwardColumn::Layout::kLargeBinary &&
-                 span.offsets != nullptr) {
-        const auto *offs = reinterpret_cast<const int64_t *>(span.offsets);
-        for (int64_t off : local_offsets) {
-          const int64_t abs_idx = span.offset + off;
-          run_bytes += static_cast<uint64_t>(offs[abs_idx + 1] - offs[abs_idx]);
-          if (accumulated_bytes + run_bytes > max_batch_bytes) {
-            return arrow::Status::CapacityError(
-                "BF gather batch exceeds byte budget before Take");
-          }
-        }
+    const arrow::Array &chunk_arr = *col.arrays()[chunk_idx];
+    // Pre-check estimated bytes (including STRING/BINARY and nested
+    // LIST/ARRAY_STRING columns) BEFORE invoking Take so wide batches split
+    // before allocating large buffers or overflowing 32-bit offsets.
+    if (enforce_budget) {
+      uint64_t est_bytes = accumulated_bytes;
+      if (!estimate_selected_rows_within_budget(chunk_arr, local_offsets,
+                                                max_batch_bytes, &est_bytes)) {
+        return arrow::Status::CapacityError(
+            "BF gather batch exceeds byte budget before Take");
       }
     }
 
@@ -201,13 +323,13 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
     arrow::Int64Array idx_arr(static_cast<int64_t>(local_offsets.size()),
                               std::move(idx_buf));
     ARROW_ASSIGN_OR_RAISE(
-        auto piece, arrow::compute::Take(*col.arrays()[chunk_idx], idx_arr,
-                                         take_opts, exec_ctx));
+        auto piece,
+        arrow::compute::Take(chunk_arr, idx_arr, take_opts, exec_ctx));
     const int64_t piece_bytes = arrow::util::TotalBufferSize(*piece);
     if (piece_bytes > 0) {
       accumulated_bytes += static_cast<uint64_t>(piece_bytes);
     }
-    if (check_budget && accumulated_bytes > max_batch_bytes) {
+    if (enforce_budget && accumulated_bytes > max_batch_bytes) {
       return arrow::Status::CapacityError(
           "BF gather batch exceeds byte budget before Concatenate");
     }
@@ -222,7 +344,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
 // Batch-evaluate an uncompilable `bound_expr` directly against a sealed IPC
 // ForwardReadView for BF candidate IDs without per-row scalar execution or
 // full-column concatenation. Handles byte-budget / CapacityError halving
-// backoff before cross-chunk concatenation can overflow Arrow 32-bit offsets.
+// backoff before Take or cross-chunk concatenation can OOM or overflow offsets.
 Status filter_bf_ids_via_forward_view(
     const ForwardReadView &view, const arrow::compute::Expression &bound_expr,
     const std::vector<uint32_t> &ids, std::vector<uint64_t> *surviving) {
@@ -250,16 +372,22 @@ Status filter_bf_ids_via_forward_view(
   size_t off = 0;
   while (off < ids.size()) {
     const size_t n = std::min(batch_limit, ids.size() - off);
+    const bool enforce_budget = (n > 1);
     col_datums.clear();
     int64_t batch_bytes = 0;
     bool capacity_retry = false;
     for (int c = 0; c < num_cols; ++c) {
+      if (enforce_budget &&
+          static_cast<size_t>(batch_bytes) >= kMaxBfGatherBatchBytes) {
+        batch_limit = std::max<size_t>(1, n / 2);
+        capacity_retry = true;
+        break;
+      }
       const size_t remaining_budget =
-          static_cast<size_t>(batch_bytes) < kMaxBfGatherBatchBytes
-              ? (kMaxBfGatherBatchBytes - static_cast<size_t>(batch_bytes))
-              : size_t{0};
+          kMaxBfGatherBatchBytes - static_cast<size_t>(batch_bytes);
       auto arr_res = gather_rows_from_forward_column(
-          *view.column(c), ids.data() + off, n, remaining_budget, &exec_ctx);
+          *view.column(c), ids.data() + off, n, enforce_budget,
+          remaining_budget, &exec_ctx);
       if (!arr_res.ok()) {
         if (arr_res.status().IsCapacityError() && n > 1) {
           batch_limit = std::max<size_t>(1, n / 2);
@@ -272,7 +400,8 @@ Status filter_bf_ids_via_forward_view(
       }
       auto arr = arr_res.MoveValueUnsafe();
       batch_bytes += arrow::util::TotalBufferSize(*arr);
-      if (n > 1 && static_cast<size_t>(batch_bytes) > kMaxBfGatherBatchBytes) {
+      if (enforce_budget &&
+          static_cast<size_t>(batch_bytes) > kMaxBfGatherBatchBytes) {
         batch_limit = std::max<size_t>(1, n / 2);
         capacity_retry = true;
         break;

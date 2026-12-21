@@ -507,12 +507,14 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
     } else {
       // Fallback (Writing/Parquet or complex expressions such as CONTAIN_*):
       // stream inverted IDs in bounded batches and fetch ONLY filter columns,
-      // ramping batch size up on low-selectivity batches while respecting the
-      // persistent 32 MiB byte-budget row cap across batches.
+      // starting conservatively (<= 1024 rows) until the first batch measures
+      // row width, then ramping up while respecting the persistent 32 MiB
+      // byte-budget row cap across batches.
       constexpr size_t kMaxInvertArrowBatch = 16384;
+      constexpr size_t kInitialInvertArrowBatchMax = 1024;
       size_t byte_budget_row_cap = kMaxInvertArrowBatch;
       size_t batch_cap = std::min<size_t>(std::max<size_t>(remaining, 256),
-                                          kMaxInvertArrowBatch);
+                                          kInitialInvertArrowBatchMax);
       std::vector<int> batch_ids;
       batch_ids.reserve(batch_cap);
       std::vector<int> batch_matched;
@@ -1104,12 +1106,18 @@ Status execute_scalar_impl(const CollectionSchema &schema,
     }
   }
 
+  // Unbounded doc-ID scans (delete_by_filter, topn == INT32_MAX) stream
+  // global doc IDs in 4,096-row flushes per worker without accumulating
+  // full-segment local_rows vectors. Bounded scans defer materialization until
+  // after LIFO truncation so parallel windows never amplify Doc memory.
+  const bool stream_parallel_doc_ids =
+      (out_doc_ids != nullptr) &&
+      (topn >= static_cast<size_t>(std::numeric_limits<int32_t>::max()));
+
   struct SlotResult {
     Status status{Status::OK()};
-    // Parallel workers collect only 4-byte local row IDs; actual Doc /
-    // global-doc-ID materialization runs strictly after LIFO truncation so
-    // parallel windows never amplify materialized document memory.
     std::vector<int> local_rows;
+    std::vector<uint64_t> doc_ids;
     std::exception_ptr exception;
   };
 
@@ -1143,8 +1151,13 @@ Status execute_scalar_impl(const CollectionSchema &schema,
             slots[k].status = plans[k].status;
             continue;
           }
-          slots[k].status = run_prepared_scalar_segment(
-              plans[k], remaining, nullptr, nullptr, &slots[k].local_rows);
+          if (stream_parallel_doc_ids) {
+            slots[k].status = run_prepared_scalar_segment(
+                plans[k], remaining, nullptr, &slots[k].doc_ids, nullptr);
+          } else {
+            slots[k].status = run_prepared_scalar_segment(
+                plans[k], remaining, nullptr, nullptr, &slots[k].local_rows);
+          }
         } catch (...) {
           slots[k].exception = std::current_exception();
         }
@@ -1164,20 +1177,43 @@ Status execute_scalar_impl(const CollectionSchema &schema,
     group->wait_finish();
 
     // Merge in strict reverse-segment (LIFO) order, truncating local row IDs
-    // before materializing documents. If a segment errored only after already
-    // collecting >= `need` validated rows from earlier batches, serial
+    // before materializing documents. If a segment errored or threw only after
+    // already collecting >= `need` validated rows from earlier batches, serial
     // execution with `remaining = need` would have stopped before reading the
     // failing batch, so take those `need` rows and succeed cleanly.
     for (size_t k = 0; k < count; ++k) {
       if (current_size() >= topn) {
         return Status::OK();
       }
-      if (slots[k].exception) {
-        std::rethrow_exception(slots[k].exception);
-      }
       const size_t need = topn - current_size();
-      if (!slots[k].status.ok() && slots[k].local_rows.size() < need) {
-        return slots[k].status;
+      if (stream_parallel_doc_ids) {
+        if (slots[k].exception) {
+          std::rethrow_exception(slots[k].exception);
+        }
+        if (!slots[k].status.ok()) {
+          return slots[k].status;
+        }
+        if (!slots[k].doc_ids.empty()) {
+          if (out_doc_ids->empty() && slots[k].doc_ids.size() <= need) {
+            out_doc_ids->swap(slots[k].doc_ids);
+          } else {
+            const size_t take = std::min(need, slots[k].doc_ids.size());
+            out_doc_ids->insert(
+                out_doc_ids->end(), slots[k].doc_ids.begin(),
+                slots[k].doc_ids.begin() + static_cast<std::ptrdiff_t>(take));
+          }
+          std::vector<uint64_t>().swap(slots[k].doc_ids);
+        }
+        continue;
+      }
+
+      if (slots[k].local_rows.size() < need) {
+        if (slots[k].exception) {
+          std::rethrow_exception(slots[k].exception);
+        }
+        if (!slots[k].status.ok()) {
+          return slots[k].status;
+        }
       }
       const size_t take = std::min(need, slots[k].local_rows.size());
       if (take > 0) {
@@ -1190,7 +1226,7 @@ Status execute_scalar_impl(const CollectionSchema &schema,
           ms = materialize_rows_into_docs(*plans[k].segment, *plans[k].seg_info,
                                           slots[k].local_rows, out_docs);
         }
-        slots[k].local_rows.clear();
+        std::vector<int>().swap(slots[k].local_rows);
         if (!ms.ok()) {
           return ms;
         }

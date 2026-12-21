@@ -91,6 +91,9 @@ Status run_bounded_recall_windows(
     auto recall = [&](size_t i) {
       try {
         results[i] = tasks[end - 1 - i]();
+      } catch (const std::bad_alloc &) {
+        results[i] = tl::make_unexpected(Status(
+            StatusCode::RESOURCE_EXHAUSTED, "Ranked recall allocation failed"));
       } catch (...) {
         exceptions[i] = std::current_exception();
       }
@@ -415,7 +418,13 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
 
   // Single-segment fast path: inline synchronous execution, no heap merge.
   if (segments.size() == 1) {
-    auto res = tasks[0]();
+    Result<IndexResults::Ptr> res;
+    try {
+      res = tasks[0]();
+    } catch (const std::bad_alloc &) {
+      return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                        "Ranked recall allocation failed"));
+    }
     tasks[0] = nullptr;
     if (!res) {
       return tl::make_unexpected(res.error());

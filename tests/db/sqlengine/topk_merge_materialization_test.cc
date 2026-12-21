@@ -782,7 +782,7 @@ TEST(TopKMergeMaterializationTest, WorkerAllocationFailureReleasesTasks) {
   ASSERT_FALSE(lease.expired());
   auto docs = RunRankedTasks(std::move(tasks), 1, &pool);
   ASSERT_FALSE(docs.has_value());
-  EXPECT_EQ(docs.error().code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_EQ(docs.error().code(), StatusCode::RESOURCE_EXHAUSTED);
   EXPECT_TRUE(lease.expired());
 }
 

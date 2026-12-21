@@ -874,16 +874,23 @@ Status DocMaterializer::materialize_global_doc_ids(
       return Status::InternalError("Invalid GLOBAL_DOC_ID column type: ",
                                    col.type()->ToString());
     }
-    std::vector<ForwardColumn::Location> locs;
-    auto s = locate_rows_for_column(col, rows, &locs);
-    if (!s.ok()) return s;
+    out_ids->reserve(out_ids->size() + rows.size());
     if (col.supports_typed_cpu_reads() &&
         col.layout() == ForwardColumn::Layout::kFixedWidth &&
         col.byte_width() == static_cast<int>(sizeof(uint64_t))) {
       const auto &spans = col.spans();
-      for (const auto &loc : locs) {
-        const auto &span = spans[static_cast<size_t>(loc.chunk_index)];
-        const int64_t abs_idx = span.offset + loc.offset;
+      for (int row : rows) {
+        if (row < 0) {
+          return Status::InternalError(
+              "Negative local row ID during materialize");
+        }
+        auto loc = col.locate(static_cast<uint64_t>(row));
+        if (!loc) {
+          return Status::InternalError(
+              "Row ID out of range in ForwardReadView: ", row);
+        }
+        const auto &span = spans[static_cast<size_t>(loc->chunk_index)];
+        const int64_t abs_idx = span.offset + loc->offset;
         if (span.validity && !arrow::bit_util::GetBit(span.validity, abs_idx)) {
           return Status::InternalError("Null GLOBAL_DOC_ID encountered");
         }
@@ -891,13 +898,22 @@ Status DocMaterializer::materialize_global_doc_ids(
       }
     } else {
       const auto &arrays = col.arrays();
-      for (const auto &loc : locs) {
+      for (int row : rows) {
+        if (row < 0) {
+          return Status::InternalError(
+              "Negative local row ID during materialize");
+        }
+        auto loc = col.locate(static_cast<uint64_t>(row));
+        if (!loc) {
+          return Status::InternalError(
+              "Row ID out of range in ForwardReadView: ", row);
+        }
         const auto *arr = static_cast<const arrow::UInt64Array *>(
-            arrays[static_cast<size_t>(loc.chunk_index)]);
-        if (arr->IsNull(loc.offset)) {
+            arrays[static_cast<size_t>(loc->chunk_index)]);
+        if (arr->IsNull(loc->offset)) {
           return Status::InternalError("Null GLOBAL_DOC_ID encountered");
         }
-        out_ids->push_back(arr->Value(loc.offset));
+        out_ids->push_back(arr->Value(loc->offset));
       }
     }
     return Status::OK();

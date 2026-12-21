@@ -27,6 +27,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include "db/common/file_helper.h"
+#include "db/common/global_resource.h"
 #include "db/index/column/fts_column/fts_index_results.h"
 #include "db/index/column/fts_column/fts_query_ast.h"
 #include "db/index/common/version_manager.h"
@@ -3653,11 +3654,12 @@ TEST(PlanLifetimeTest, BfUncompilableForwardExprBatchedOverForwardReadView) {
           "vec",
           {static_cast<float>(i % 17), static_cast<float>(i / 17), 0.1f, 0.2f});
       batch.push_back(std::move(d));
-      if (batch.size() == 64 || i + 1 == kNumDocs) {
+      const bool should_flush = ((i + 1) % 200 == 0);
+      if (batch.size() == 64 || should_flush || i + 1 == kNumDocs) {
         auto ins = col->insert(batch);
         ASSERT_TRUE(ins.has_value()) << ins.error().message();
         batch.clear();
-        if ((i + 1) % 200 == 0) {
+        if (should_flush) {
           ASSERT_TRUE(col->flush().ok());
         }
       }
@@ -4052,14 +4054,16 @@ TEST(PlanLifetimeTest,
      ParallelScalarScanDefersMaterializationAndMatchesSerialErrors) {
   ASSERT_TRUE(arrow::compute::Initialize().ok());
 
+  enum class SecondBatchFailure { kNone, kStatusError, kThrowException };
+
   class FailAfterFirstBatchReader : public arrow::RecordBatchReader {
    public:
     FailAfterFirstBatchReader(std::shared_ptr<arrow::Schema> schema,
                               std::shared_ptr<arrow::RecordBatch> first_batch,
-                              bool fail_second_batch)
+                              SecondBatchFailure fail_mode)
         : schema_(std::move(schema)),
           first_batch_(std::move(first_batch)),
-          fail_second_batch_(fail_second_batch) {}
+          fail_mode_(fail_mode) {}
 
     std::shared_ptr<arrow::Schema> schema() const override {
       return schema_;
@@ -4071,8 +4075,11 @@ TEST(PlanLifetimeTest,
         *out = first_batch_;
         return arrow::Status::OK();
       }
-      if (step_ == 1 && fail_second_batch_) {
+      if (step_ == 1 && fail_mode_ != SecondBatchFailure::kNone) {
         ++step_;
+        if (fail_mode_ == SecondBatchFailure::kThrowException) {
+          throw std::runtime_error("simulated batch-2 exception");
+        }
         return arrow::Status::IOError("simulated batch-2 read failure");
       }
       *out = nullptr;
@@ -4082,7 +4089,7 @@ TEST(PlanLifetimeTest,
    private:
     std::shared_ptr<arrow::Schema> schema_;
     std::shared_ptr<arrow::RecordBatch> first_batch_;
-    bool fail_second_batch_;
+    SecondBatchFailure fail_mode_;
     int step_{0};
   };
 
@@ -4090,11 +4097,13 @@ TEST(PlanLifetimeTest,
    public:
     using MockSegment::fetch;
     ParallelTestSegment(std::string prefix, size_t total_rows,
-                        std::vector<int> match_rows, bool fail_second_batch)
+                        std::vector<int> match_rows,
+                        SecondBatchFailure fail_mode, uint64_t gid_base = 0)
         : prefix_(std::move(prefix)),
           total_rows_(total_rows),
           match_rows_(match_rows.begin(), match_rows.end()),
-          fail_second_batch_(fail_second_batch) {}
+          fail_mode_(fail_mode),
+          gid_base_(gid_base) {}
 
     mutable std::atomic<int> fetch_calls{0};
     mutable std::atomic<size_t> fetched_rows{0};
@@ -4112,20 +4121,53 @@ TEST(PlanLifetimeTest,
       return arrow::Status::NotImplemented("non-view segment");
     }
 
-    RecordBatchReaderPtr scan(const std::vector<std::string> &) const override {
+    RecordBatchReaderPtr scan(
+        const std::vector<std::string> &columns) const override {
       // Batch 1 covers the first 64 rows (containing all configured
-      // match_rows).
+      // match_rows). Honor every requested column so single-threaded serial
+      // fallback (`run_single_pass_forward_scan`) works identically to
+      // multi-threaded parallel mode.
       constexpr int64_t kFirstBatchRows = 64;
-      arrow::Int32Builder tag_b;
-      for (int i = 0; i < kFirstBatchRows; ++i) {
-        if (!tag_b.Append(match_rows_.count(i) ? 1 : 0).ok()) return nullptr;
+      arrow::FieldVector fields;
+      arrow::ArrayVector arrays;
+      for (const auto &col : columns) {
+        if (col == USER_ID) {
+          arrow::StringBuilder b;
+          for (int i = 0; i < kFirstBatchRows; ++i) {
+            if (!b.Append(prefix_ + "_" + std::to_string(i)).ok()) {
+              return nullptr;
+            }
+          }
+          std::shared_ptr<arrow::Array> arr;
+          if (!b.Finish(&arr).ok()) return nullptr;
+          fields.push_back(arrow::field(USER_ID, arrow::utf8()));
+          arrays.push_back(std::move(arr));
+        } else if (col == GLOBAL_DOC_ID) {
+          arrow::UInt64Builder b;
+          for (int i = 0; i < kFirstBatchRows; ++i) {
+            if (!b.Append(gid_base_ + static_cast<uint64_t>(i)).ok()) {
+              return nullptr;
+            }
+          }
+          std::shared_ptr<arrow::Array> arr;
+          if (!b.Finish(&arr).ok()) return nullptr;
+          fields.push_back(arrow::field(GLOBAL_DOC_ID, arrow::uint64()));
+          arrays.push_back(std::move(arr));
+        } else if (col == "tag") {
+          arrow::Int32Builder b;
+          for (int i = 0; i < kFirstBatchRows; ++i) {
+            if (!b.Append(match_rows_.count(i) ? 1 : 0).ok()) return nullptr;
+          }
+          std::shared_ptr<arrow::Array> arr;
+          if (!b.Finish(&arr).ok()) return nullptr;
+          fields.push_back(arrow::field("tag", arrow::int32()));
+          arrays.push_back(std::move(arr));
+        }
       }
-      std::shared_ptr<arrow::Array> tag_arr;
-      if (!tag_b.Finish(&tag_arr).ok()) return nullptr;
-      auto sch = arrow::schema({arrow::field("tag", arrow::int32())});
-      auto batch = arrow::RecordBatch::Make(sch, kFirstBatchRows, {tag_arr});
+      auto sch = arrow::schema(fields);
+      auto batch = arrow::RecordBatch::Make(sch, kFirstBatchRows, arrays);
       return std::make_shared<FailAfterFirstBatchReader>(
-          std::move(sch), std::move(batch), fail_second_batch_);
+          std::move(sch), std::move(batch), fail_mode_);
     }
 
     arrow::Result<TablePtr> fetch(
@@ -4148,7 +4190,8 @@ TEST(PlanLifetimeTest,
         } else if (col == GLOBAL_DOC_ID) {
           arrow::UInt64Builder b;
           for (int row : indices) {
-            ARROW_RETURN_NOT_OK(b.Append(static_cast<uint64_t>(row)));
+            ARROW_RETURN_NOT_OK(
+                b.Append(gid_base_ + static_cast<uint64_t>(row)));
           }
           std::shared_ptr<arrow::Array> arr;
           ARROW_RETURN_NOT_OK(b.Finish(&arr));
@@ -4173,7 +4216,8 @@ TEST(PlanLifetimeTest,
     std::string prefix_;
     size_t total_rows_;
     std::unordered_set<int> match_rows_;
-    bool fail_second_batch_;
+    SecondBatchFailure fail_mode_;
+    uint64_t gid_base_;
   };
 
   auto schema = std::make_shared<CollectionSchema>(
@@ -4198,34 +4242,54 @@ TEST(PlanLifetimeTest,
     return qinfo;
   };
 
-  // Total 75,000 rows (>= 65,536 parallel threshold).
-  // seg2 (newest) has 0 hits -> triggers parallel window over {seg1, seg0}.
-  // seg1 yields 4 hits; seg0 yields 1 hit in batch 1 then fails on batch 2.
-  {
-    auto seg0 = std::make_shared<ParallelTestSegment>(
-        "s0", 25000, std::vector<int>{5}, /*fail_second_batch=*/true);
-    auto seg1 = std::make_shared<ParallelTestSegment>(
-        "s1", 25000, std::vector<int>{10, 20, 30, 40},
-        /*fail_second_batch=*/false);
-    auto seg2 = std::make_shared<ParallelTestSegment>(
-        "s2", 25000, std::vector<int>{}, /*fail_second_batch=*/false);
+  const bool has_parallel_pool =
+      GlobalResource::Instance().query_thread_pool() != nullptr &&
+      GlobalResource::Instance().query_thread_pool()->count() > 1;
 
-    // topk = 5: seg1 supplies 4, seg0 supplies 1 from batch 1 -> exact serial
-    // early-stop before batch 2, so query succeeds with 5 docs and seg0
-    // materializes only 1 row.
-    auto res5 =
-        ScalarScanExecutor::execute(*schema, {seg0, seg1, seg2}, make_qinfo(5));
-    ASSERT_TRUE(res5.has_value()) << res5.error().message();
-    ASSERT_EQ(res5->size(), 5u);
-    EXPECT_EQ((*res5)[0]->pk(), "s1_10");
-    EXPECT_EQ((*res5)[3]->pk(), "s1_40");
-    EXPECT_EQ((*res5)[4]->pk(), "s0_5");
-    EXPECT_EQ(seg0->fetched_rows.load(), 1u);
+  // Test both parallel-threshold (25,000 rows/seg = 75,000 >= 65,536) and
+  // forced-serial (1,000 rows/seg = 3,000 < 65,536) regimes for BOTH Status
+  // errors and thrown C++ exceptions after partial batch-1 hits.
+  for (size_t seg_rows : {size_t{25000}, size_t{1000}}) {
+    const bool expect_parallel = (seg_rows * 3 >= 65536) && has_parallel_pool;
+    for (auto fail_mode : {SecondBatchFailure::kStatusError,
+                           SecondBatchFailure::kThrowException}) {
+      SCOPED_TRACE(seg_rows);
+      auto seg0 = std::make_shared<ParallelTestSegment>(
+          "s0", seg_rows, std::vector<int>{5}, fail_mode);
+      auto seg1 = std::make_shared<ParallelTestSegment>(
+          "s1", seg_rows, std::vector<int>{10, 20, 30, 40},
+          SecondBatchFailure::kNone);
+      auto seg2 = std::make_shared<ParallelTestSegment>(
+          "s2", seg_rows, std::vector<int>{}, SecondBatchFailure::kNone);
 
-    // topk = 6: seg1 supplies 4, seg0 needs 2 -> batch 2 error must surface.
-    auto res6 =
-        ScalarScanExecutor::execute(*schema, {seg0, seg1, seg2}, make_qinfo(6));
-    EXPECT_FALSE(res6.has_value());
+      // topk = 5: seg1 supplies 4, seg0 supplies 1 from batch 1 -> exact serial
+      // early-stop before batch 2, so query succeeds with 5 docs even though
+      // seg0 fails/throws on batch 2.
+      auto res5 = ScalarScanExecutor::execute(*schema, {seg0, seg1, seg2},
+                                              make_qinfo(5));
+      ASSERT_TRUE(res5.has_value()) << res5.error().message();
+      ASSERT_EQ(res5->size(), 5u);
+      EXPECT_EQ((*res5)[0]->pk(), "s1_10");
+      EXPECT_EQ((*res5)[3]->pk(), "s1_40");
+      EXPECT_EQ((*res5)[4]->pk(), "s0_5");
+      if (expect_parallel) {
+        EXPECT_EQ(seg0->fetched_rows.load(), 1u);
+      } else {
+        EXPECT_EQ(seg0->fetch_calls.load(), 0);
+      }
+
+      // topk = 6: seg1 supplies 4, seg0 needs 2 -> batch-2 Status or exception
+      // must surface.
+      if (fail_mode == SecondBatchFailure::kThrowException) {
+        EXPECT_THROW((void)ScalarScanExecutor::execute(
+                         *schema, {seg0, seg1, seg2}, make_qinfo(6)),
+                     std::runtime_error);
+      } else {
+        auto res6 = ScalarScanExecutor::execute(*schema, {seg0, seg1, seg2},
+                                                make_qinfo(6));
+        EXPECT_FALSE(res6.has_value());
+      }
+    }
   }
 
   // Deferred materialization memory bound: when seg1 already satisfies topk=5,
@@ -4233,20 +4297,42 @@ TEST(PlanLifetimeTest,
   {
     auto seg0 = std::make_shared<ParallelTestSegment>(
         "s0", 25000, std::vector<int>{1, 2, 3, 4, 5, 6},
-        /*fail_second_batch=*/false);
+        SecondBatchFailure::kNone);
     auto seg1 = std::make_shared<ParallelTestSegment>(
         "s1", 25000, std::vector<int>{1, 2, 3, 4, 5, 6},
-        /*fail_second_batch=*/false);
+        SecondBatchFailure::kNone);
     auto seg2 = std::make_shared<ParallelTestSegment>(
-        "s2", 25000, std::vector<int>{}, /*fail_second_batch=*/false);
+        "s2", 25000, std::vector<int>{}, SecondBatchFailure::kNone);
 
     auto res =
         ScalarScanExecutor::execute(*schema, {seg0, seg1, seg2}, make_qinfo(5));
     ASSERT_TRUE(res.has_value()) << res.error().message();
     ASSERT_EQ(res->size(), 5u);
-    EXPECT_EQ(seg1->fetched_rows.load(), 5u);
+    if (has_parallel_pool) {
+      EXPECT_EQ(seg1->fetched_rows.load(), 5u);
+    }
     EXPECT_EQ(seg0->fetch_calls.load(), 0);
     EXPECT_EQ(seg0->fetched_rows.load(), 0u);
+  }
+
+  // Unbounded delete_by_filter (execute_doc_ids with topn = INT32_MAX) streams
+  // global doc IDs directly in single-pass scan without accumulating full
+  // local_rows or issuing redundant fetch() calls.
+  {
+    auto seg0 = std::make_shared<ParallelTestSegment>(
+        "s0", 25000, std::vector<int>{5, 15}, SecondBatchFailure::kNone, 100);
+    auto seg1 = std::make_shared<ParallelTestSegment>(
+        "s1", 25000, std::vector<int>{10, 20}, SecondBatchFailure::kNone, 200);
+    auto seg2 = std::make_shared<ParallelTestSegment>(
+        "s2", 25000, std::vector<int>{}, SecondBatchFailure::kNone, 300);
+
+    auto ids = ScalarScanExecutor::execute_doc_ids(
+        *schema, {seg0, seg1, seg2},
+        make_qinfo(static_cast<size_t>(std::numeric_limits<int32_t>::max())));
+    ASSERT_TRUE(ids.has_value()) << ids.error().message();
+    EXPECT_EQ(*ids, (std::vector<uint64_t>{210, 220, 105, 115}));
+    EXPECT_EQ(seg0->fetch_calls.load(), 0);
+    EXPECT_EQ(seg1->fetch_calls.load(), 0);
   }
 }
 
@@ -4344,9 +4430,10 @@ TEST(PlanLifetimeTest, InvertArrowFallbackExponentialRampAndByteBudgetCap) {
       });
 
   auto make_qinfo = [&](const std::string &fwd_col, QueryNodeOp op,
-                        const std::string &rhs_val, QueryNodeOp val_op) {
+                        const std::string &rhs_val, QueryNodeOp val_op,
+                        size_t topn = 10) {
     auto qinfo = std::make_shared<QueryInfo>();
-    qinfo->set_query_topn(10);
+    qinfo->set_query_topn(topn);
     qinfo->add_select_item_schema_ptr("tag", schema->get_field("tag"));
     auto inv_cond = std::make_shared<QueryRelNode>();
     inv_cond->set_op(QueryNodeOp::Q_EQ);
@@ -4410,6 +4497,62 @@ TEST(PlanLifetimeTest, InvertArrowFallbackExponentialRampAndByteBudgetCap) {
       EXPECT_LE(sz, 256u)
           << "Expected persistent 32 MiB byte budget to cap wide-column batch";
     }
+  }
+
+  // Subtest C: Large TopK / delete_by_filter (topn = 20,000) on a wide 128 KiB
+  // STRING column must cap initial batch 0 at <= 1024 rows (never 16,384) and
+  // immediately adapt subsequent batches to <= 256 rows (~32 MiB budget).
+  {
+    constexpr size_t kCandidates = 2000;
+    auto seg =
+        std::make_shared<RecordingFallbackSegment>(kCandidates, 128 * 1024);
+    auto res = ScalarScanExecutor::execute(
+        *schema, {seg},
+        make_qinfo("payload", QueryNodeOp::Q_EQ, "nomatch",
+                   QueryNodeOp::Q_STRING_VALUE, /*topn=*/20000));
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_TRUE(res->empty());
+    ASSERT_GE(seg->fetch_sizes.size(), 4u);
+    EXPECT_LE(seg->fetch_sizes[0], 1024u);
+    for (size_t i = 1; i < seg->fetch_sizes.size(); ++i) {
+      EXPECT_LE(seg->fetch_sizes[i], 256u)
+          << "Expected persistent 32 MiB budget after initial wide probe";
+    }
+  }
+}
+
+TEST(PlanLifetimeTest, RankedWorkerBadAllocReturnsResourceExhausted) {
+  QueryInfo output_info;
+  output_info.set_query_topn(4);
+
+  // Single-segment inline path.
+  {
+    std::vector<Segment::Ptr> segments{std::make_shared<MockSegment>()};
+    std::vector<NativeExecutor::RecallTask> tasks{
+        []() -> Result<IndexResults::Ptr> { throw std::bad_alloc(); }};
+    auto res = NativeExecutor::execute_ranked_tasks(
+        std::move(tasks), segments, output_info, /*descending=*/false, nullptr);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  }
+
+  // Multi-segment bounded-window path (both inline and thread-pool dispatch).
+  ailego::ThreadPool pool(2, false);
+  for (ailego::ThreadPool *exec_pool :
+       {static_cast<ailego::ThreadPool *>(nullptr), &pool}) {
+    std::vector<Segment::Ptr> segments{std::make_shared<MockSegment>(),
+                                       std::make_shared<MockSegment>()};
+    std::vector<NativeExecutor::RecallTask> tasks{
+        []() -> Result<IndexResults::Ptr> { throw std::bad_alloc(); },
+        []() -> Result<IndexResults::Ptr> {
+          return std::make_shared<MockIndexResult>(std::vector<idx_t>{0},
+                                                   std::vector<float>{1.0f});
+        }};
+    auto res = NativeExecutor::execute_ranked_tasks(
+        std::move(tasks), segments, output_info,
+        /*descending=*/false, exec_pool);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED);
   }
 }
 
