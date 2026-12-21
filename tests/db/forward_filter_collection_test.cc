@@ -2063,14 +2063,10 @@ TEST_P(ParquetReadBudgetTest, WriteRefusalPrecedesWalAndReplacement) {
   seed.set<std::string>("label", "original");
   ASSERT_NO_FATAL_FAILURE(insert_rows({seed}));
 
-  auto wal_size = [&]() -> uintmax_t {
-    for (const auto &entry :
-         std::filesystem::directory_iterator(path_ + "/0")) {
-      if (entry.path().extension() == ".wal") return entry.file_size();
-    }
-    return 0;
-  };
-  const auto before = wal_size();
+  // Directory entries can report a stale size for an open WAL on Windows.
+  const auto wal = FileHelper::MakeWalPath(path_, 0, 0);
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  const auto before = std::filesystem::file_size(wal);
   ASSERT_GT(before, 0u);
   std::vector<Doc> docs(1);
   docs[0].set<std::string>("label", std::string(128 << 10, 'x'));
@@ -2089,7 +2085,8 @@ TEST_P(ParquetReadBudgetTest, WriteRefusalPrecedesWalAndReplacement) {
       ASSERT_EQ(result->size(), 1u);
       EXPECT_EQ(result->front().code(), StatusCode::RESOURCE_EXHAUSTED)
           << result->front().message();
-      EXPECT_EQ(wal_size(), before);
+      ASSERT_TRUE(collection_->sync_wal().ok());
+      EXPECT_EQ(std::filesystem::file_size(wal), before);
     }
   }
   auto rows = collection_->fetch({"first"});
