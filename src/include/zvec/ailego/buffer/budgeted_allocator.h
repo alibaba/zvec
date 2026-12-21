@@ -52,6 +52,12 @@ class BudgetedAllocator {
   static bool charged(const T *ptr) {
     return ptr && (reinterpret_cast<const Header *>(ptr) - 1)->charged != 0;
   }
+  static size_t charge_bytes(size_t n) noexcept {
+    constexpr size_t limit = std::numeric_limits<size_t>::max();
+    // NOLINTNEXTLINE(bugprone-sizeof-expression)
+    if (n > (limit - sizeof(Header)) / sizeof(T)) return limit;
+    return allocation_size(n);
+  }
   T *allocate(size_t n) {
     return allocate_with_policy(
         n, MemoryLimitPool::PendingAllocation::Kind::kWorkspace);

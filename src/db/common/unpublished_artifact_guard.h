@@ -17,8 +17,9 @@ class BasicUnpublishedArtifactGuard {
  public:
   BasicUnpublishedArtifactGuard() = default;
 
+  // Constructing the empty lists can allocate sentinel nodes on MSVC.
   explicit BasicUnpublishedArtifactGuard(
-      const BasicUnpublishedArtifactGuard *parent) noexcept
+      const BasicUnpublishedArtifactGuard *parent)
       : pending_index_unlinks_(parent ? parent->pending_index_unlinks_
                                       : nullptr) {}
   BasicUnpublishedArtifactGuard(const BasicUnpublishedArtifactGuard &) = delete;

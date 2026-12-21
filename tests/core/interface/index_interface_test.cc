@@ -5990,11 +5990,14 @@ TEST(IndexInterface, CrossIndexColumnMajorExportBudgetPolicyMatrix) {
   }
 
   auto with_headroom = [&](size_t headroom, auto &&fn) {
-    auto &queue = zvec::ailego::BlockEvictionQueue::get_instance();
-    for (int i = 0; i < 16; ++i)
-      queue.reclaim_for_allocation(budget.capacity());
+    // Leave at most headroom even if every cached page is reclaimed during
+    // export. Only metadata and the live holders' workspaces stay charged.
+    auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+    ASSERT_EQ(0u, pool.evictable_cache_used());
+    const size_t fixed = pool.metadata_used() + pool.external_used();
+    ASSERT_GE(pool.capacity(), fixed + headroom);
     zvec::ailego::MemoryReservation hold;
-    if (budget.available() > headroom) hold.add(budget.available() - headroom);
+    ASSERT_NO_THROW(hold.add(pool.capacity() - fixed - headroom));
     fn();
   };
   auto dump_flat = [&](const zvec::core::IndexHolder::Pointer &in,
