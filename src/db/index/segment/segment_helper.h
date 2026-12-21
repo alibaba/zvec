@@ -15,8 +15,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <filesystem>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -66,64 +67,51 @@ inline bool CanReuseInsertTimeQuantizedVectors(
          quantize_type == QuantizeType::INT4;
 }
 
-inline bool ParseZvecBlockId(std::string_view name, BlockID *out) {
-  auto parse_u32 = [](std::string_view digits, BlockID *parsed) -> bool {
-    if (digits.empty()) return false;
-    uint64_t val = 0;
-    for (char ch : digits) {
-      if (ch < '0' || ch > '9') return false;
-      val = val * 10 + static_cast<uint64_t>(ch - '0');
-      if (val > std::numeric_limits<BlockID>::max()) return false;
-    }
-    *parsed = static_cast<BlockID>(val);
-    return true;
-  };
-  auto starts_with = [](std::string_view s, std::string_view prefix) {
-    return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
-  };
-  auto ends_with = [](std::string_view s, std::string_view suffix) {
-    return s.size() >= suffix.size() &&
-           s.substr(s.size() - suffix.size()) == suffix;
-  };
-  if (ends_with(name, ".wal") && name.size() > 4) {
-    return parse_u32(name.substr(0, name.size() - 4), out);
+// Both segment and block names use canonical decimal uint32 IDs.
+inline bool ParseStorageId(std::string_view text, uint32_t *id) {
+  if (text.empty() || (text.size() > 1 && text.front() == '0')) return false;
+  const char *end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, *id);
+  return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+// Only the engine's exact <vector field>.(q)index.<id>.proxima names are
+// candidates. Other files alongside the blocks belong to their owners.
+inline bool ParseVectorBlockFile(const std::filesystem::path &name,
+                                 const CollectionSchema &schema, BlockID *id) {
+  if (name.extension() != ".proxima") return false;
+  auto stem = name.stem();
+  const auto number = ailego::FileHelper::PathToUtf8(stem.extension());
+  if (number.size() < 2 ||
+      !ParseStorageId(std::string_view(number).substr(1), id))
+    return false;
+  const auto prefix = stem.stem();
+  return (prefix.extension() == ".index" || prefix.extension() == ".qindex") &&
+         schema.get_vector_field(ailego::FileHelper::PathToUtf8(prefix.stem()));
+}
+
+inline bool ParseZvecBlockId(const std::filesystem::path &name,
+                             const CollectionSchema &schema, BlockID *out) {
+  const auto ext = name.extension();
+  if (ext == ".proxima") return ParseVectorBlockFile(name, schema, out);
+  const auto stem = name.stem();
+  if (ext == ".wal") {
+    return ParseStorageId(ailego::FileHelper::PathToUtf8(stem), out);
   }
-  if (starts_with(name, "scalar.index.") && ends_with(name, ".rocksdb") &&
-      name.size() > 13 + 8) {
-    return parse_u32(name.substr(13, name.size() - 13 - 8), out);
-  }
-  if (starts_with(name, "scalar.") && ends_with(name, ".ipc") &&
-      name.size() > 7 + 4) {
-    return parse_u32(name.substr(7, name.size() - 7 - 4), out);
-  }
-  if (starts_with(name, "scalar.") && ends_with(name, ".parquet") &&
-      name.size() > 7 + 8) {
-    return parse_u32(name.substr(7, name.size() - 7 - 8), out);
-  }
-  if (starts_with(name, "fts.") && ends_with(name, ".rocksdb") &&
-      name.size() > 4 + 8) {
-    return parse_u32(name.substr(4, name.size() - 4 - 8), out);
-  }
-  if (ends_with(name, ".proxima")) {
-    const std::string_view stem = name.substr(0, name.size() - 8);
-    const size_t qpos = stem.rfind(".qindex.");
-    const size_t ipos = stem.rfind(".index.");
-    size_t id_start = std::string_view::npos;
-    if (qpos != std::string_view::npos && qpos > 0 &&
-        (ipos == std::string_view::npos || qpos > ipos)) {
-      id_start = qpos + 8;
-    } else if (ipos != std::string_view::npos && ipos > 0) {
-      id_start = ipos + 7;
-    }
-    if (id_start != std::string_view::npos && id_start < stem.size()) {
-      return parse_u32(stem.substr(id_start), out);
-    }
+
+  const auto prefix = stem.stem();
+  if (((ext == ".ipc" || ext == ".parquet") && prefix == "scalar") ||
+      (ext == ".rocksdb" && (prefix == "scalar.index" || prefix == "fts"))) {
+    const auto number = ailego::FileHelper::PathToUtf8(stem.extension());
+    return number.size() > 1 &&
+           ParseStorageId(std::string_view(number).substr(1), out);
   }
   return false;
 }
 
 template <typename Iter>
 Status ScanMaxZvecBlockIdFromIterator(Iter it, Iter end, std::error_code &ec,
+                                      const CollectionSchema &schema,
                                       BlockID *max_block_id) {
   if (ec) {
     return Status::InternalError("Failed to enumerate segment directory: ",
@@ -132,9 +120,7 @@ Status ScanMaxZvecBlockIdFromIterator(Iter it, Iter end, std::error_code &ec,
   BlockID scanned_max = *max_block_id;
   for (; it != end; it.increment(ec)) {
     BlockID disk_id = 0;
-    const std::string filename =
-        ailego::FileHelper::PathToUtf8(it->path().filename());
-    if (ParseZvecBlockId(filename, &disk_id)) {
+    if (ParseZvecBlockId(it->path().filename(), schema, &disk_id)) {
       scanned_max = std::max(scanned_max, disk_id);
     }
   }

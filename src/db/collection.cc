@@ -14,7 +14,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -24,7 +23,6 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -2714,30 +2712,6 @@ Status CollectionImpl::recover_idmap_and_delete_store() {
   return Status::OK();
 }
 
-// Both segment and block names use canonical decimal uint32 IDs.
-static bool parse_storage_id(std::string_view text, uint32_t *id) {
-  if (text.empty() || (text.size() > 1 && text.front() == '0')) return false;
-  const char *end = text.data() + text.size();
-  const auto parsed = std::from_chars(text.data(), end, *id);
-  return parsed.ec == std::errc{} && parsed.ptr == end;
-}
-
-// Only the engine's exact <vector field>.(q)index.<id>.proxima names are
-// candidates. Other files alongside the blocks belong to their owners.
-static bool parse_vector_block_file(const std::filesystem::path &name,
-                                    const CollectionSchema &schema,
-                                    BlockID *id) {
-  if (name.extension() != ".proxima") return false;
-  auto stem = name.stem();
-  const auto number = ailego::FileHelper::PathToUtf8(stem.extension());
-  if (number.size() < 2 ||
-      !parse_storage_id(std::string_view(number).substr(1), id))
-    return false;
-  const auto prefix = stem.stem();
-  return (prefix.extension() == ".index" || prefix.extension() == ".qindex") &&
-         schema.get_vector_field(ailego::FileHelper::PathToUtf8(prefix.stem()));
-}
-
 // Called only for sealed segments under exclusive collection ownership, with
 // no concurrent maintenance. The active writer can own unmanifested blocks.
 void CollectionImpl::cleanup_unpublished_indexes(const SegmentMeta &segment) {
@@ -2768,7 +2742,7 @@ void CollectionImpl::cleanup_unpublished_indexes(const SegmentMeta &segment) {
       const auto &file = it->path();
       const auto name = file.filename();
       BlockID id;
-      if (!parse_vector_block_file(name, *schema_, &id)) continue;
+      if (!segment_detail::ParseVectorBlockFile(name, *schema_, &id)) continue;
       const auto file_status = it->symlink_status(ec);
       if (ec) break;
       if (!fs::is_regular_file(file_status)) continue;
@@ -2837,7 +2811,7 @@ void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
       }
 
       SegmentID segment_id = 0;
-      if (parse_storage_id(stem, &segment_id) &&
+      if (segment_detail::ParseStorageId(stem, &segment_id) &&
           (is_tmp || referenced_ids.count(segment_id) == 0)) {
         orphan_names.push_back(name);
       }

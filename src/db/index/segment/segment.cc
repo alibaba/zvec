@@ -6372,7 +6372,8 @@ Status SegmentImpl::scan_max_block_id_from_meta_and_disk(
     std::filesystem::directory_iterator it(
         ailego::FileHelper::PathFromUtf8(seg_dir), ec);
     auto scan_status = segment_detail::ScanMaxZvecBlockIdFromIterator(
-        it, std::filesystem::directory_iterator{}, ec, &max_block_id);
+        it, std::filesystem::directory_iterator{}, ec, *collection_schema_,
+        &max_block_id);
     if (!scan_status.ok()) {
       LOG_ERROR("Segment %u directory scan failed (%s): %s", id(),
                 seg_dir.c_str(), scan_status.message().c_str());
@@ -6458,16 +6459,17 @@ Status SegmentImpl::reclaim_unpublished_vector_artifacts_for_recovery() {
     }
     const std::filesystem::directory_iterator end;
     for (; it != end; it.increment(ec)) {
-      const std::string filename =
-          ailego::FileHelper::PathToUtf8(it->path().filename());
+      const auto filename = it->path().filename();
       BlockID disk_id = 0;
-      if (!segment_detail::ParseZvecBlockId(filename, &disk_id)) {
+      if (!segment_detail::ParseZvecBlockId(filename, *collection_schema_,
+                                            &disk_id)) {
         continue;
       }
       bool reclaimable = false;
       if (static_cast<uint64_t>(disk_id) > min_reclaim_id &&
           committed_ids.count(disk_id) == 0 &&
-          matches_writing_vector_artifact(filename, disk_id)) {
+          matches_writing_vector_artifact(
+              ailego::FileHelper::PathToUtf8(filename), disk_id)) {
         std::error_code type_ec;
         if (it->is_regular_file(type_ec) && !type_ec) {
           reclaimable = true;

@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <list>
@@ -687,6 +688,40 @@ TEST_P(ForwardFilterCollectionTest, FlushRetryViaInsertPreservesPhysicalRows) {
 
 #endif
 
+TEST_P(ForwardFilterCollectionTest, UnrelatedFilesDoNotExhaustWritingBlockIds) {
+  ASSERT_NO_FATAL_FAILURE(create(10000));
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+
+  // Only vec is a vector field. Even for vec, IDs must be canonical.
+  const auto dir = FileHelper::MakeSegmentPath(path_, 0);
+  const std::vector<std::string> names{
+      "other.index.4294967295.proxima", "value.qindex.4294967295.proxima",
+      "vec.index.04294967295.proxima", "04294967295.wal"};
+  for (const auto &name : names) {
+    ASSERT_TRUE(std::ofstream(dir + "/" + name) << "sentinel");
+  }
+
+  auto opened = Collection::Open(path_, CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  collection_ = std::move(*opened);
+  std::vector<Doc> docs{doc(96)};
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_EQ(inserted->size(), 1u);
+  ASSERT_TRUE(inserted->front().ok()) << inserted->front().message();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto rows = collection_->fetch({"pk_96"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("pk_96"), nullptr);
+  EXPECT_EQ(rows->at("pk_96")->get<int32_t>("value"), 96);
+  for (const auto &name : names) {
+    std::string contents;
+    ASSERT_TRUE(std::ifstream(dir + "/" + name) >> contents);
+    EXPECT_EQ(contents, "sentinel");
+  }
+}
+
 TEST_P(ForwardFilterCollectionTest, SegmentSwitchSaveExceptionRetriesOnInsert) {
   ASSERT_NO_FATAL_FAILURE(create(10000));
   // Finish the checkpoint so the next save publishes the segment switch.
@@ -1305,6 +1340,39 @@ TEST_P(ManifestSaveDeathTest, CrashWithStagedTempFilePreservesDataOnRwOpen) {
               ::testing::ExitedWithCode(0), "");
   ASSERT_NO_FATAL_FAILURE(
       verify_immediate_rw_recovery(/*expect_no_tmp=*/false));
+}
+
+TEST_P(ManifestSaveDeathTest, UnrelatedFilesDoNotBlockWalRecovery) {
+  const CollectionOptions options{false, GetParam()};
+  ASSERT_EXIT(
+      {
+        CollectionSchema schema("wal_replay");
+        schema.add_field(
+            std::make_shared<FieldSchema>("value", DataType::INT32, false));
+        auto created = Collection::CreateAndOpen(path_, schema, options);
+        if (!created.has_value()) std::_Exit(2);
+        std::vector<Doc> docs(1);
+        docs[0].set_pk("pending");
+        docs[0].set<int32_t>("value", 42);
+        auto inserted = (*created)->insert(docs);
+        if (!inserted.has_value() || inserted->size() != 1 ||
+            !inserted->front().ok())
+          std::_Exit(3);
+        if (!(*created)->sync_wal().ok()) std::_Exit(4);
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  const auto dir = FileHelper::MakeSegmentPath(path_, 0);
+  ASSERT_TRUE(std::ofstream(dir + "/other.index.4294967295.proxima") << "keep");
+  ASSERT_TRUE(std::ofstream(dir + "/04294967295.wal") << "keep");
+  auto reopened = Collection::Open(path_, options);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  auto rows = (*reopened)->fetch({"pending"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("pending"), nullptr);
+  EXPECT_EQ(rows->at("pending")->get<int32_t>("value"), 42);
+  ASSERT_TRUE((*reopened)->close().ok());
 }
 
 TEST_P(ManifestSaveDeathTest,
@@ -2068,6 +2136,10 @@ TEST_P(ParquetReadBudgetTest,
       },
       ::testing::ExitedWithCode(0), "");
 
+  // Recovery must ignore unrelated names even when it has to reclaim real
+  // uncommitted vector files to make room for WAL replay.
+  const auto unrelated = dir + "/0/other.qindex.4294967295.proxima";
+  ASSERT_TRUE(std::ofstream(unrelated) << "keep");
   auto ro_before = Collection::Open(dir, CollectionOptions{true, false});
   ASSERT_FALSE(ro_before.has_value());
   EXPECT_EQ(ro_before.error().code(), StatusCode::FAILED_PRECONDITION)
@@ -2109,6 +2181,7 @@ TEST_P(ParquetReadBudgetTest,
   ASSERT_TRUE(ro.has_value()) << ro.error().message();
   ASSERT_NO_FATAL_FAILURE(verify_both(ro.value()));
   ASSERT_TRUE(ro.value()->close().ok());
+  EXPECT_TRUE(FileHelper::FileExists(unrelated));
 }
 
 #endif
