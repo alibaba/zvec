@@ -2509,10 +2509,11 @@ TEST_P(ParquetReadBudgetTest,
   };
 
   for (size_t kib : {2048u, 2080u, 2112u, 2144u}) {
+    // A forward scan can read ahead while the first block is still pinned.
+    // Allow for the second block's 512 plain-encoded 2 KiB strings.
     q.filter_ = "id >= 10 AND id < 20";
-    ASSERT_NO_FATAL_FAILURE(check_query(kib));
-    // This fixture can convert range predicates to forward scans. IN keeps
-    // the same rows on the inverted index path through fetch_blocks_result.
+    ASSERT_NO_FATAL_FAILURE(check_query(kib + 512 * 2));
+    // IN exercises fetch_blocks_result under the original copy budget.
     q.filter_ = "id IN (10,11,12,13,14,15,16,17,18,19)";
     ASSERT_NO_FATAL_FAILURE(check_query(kib));
     EXPECT_GT(probe_->fetch_shared_block_scans.load(), 0);
