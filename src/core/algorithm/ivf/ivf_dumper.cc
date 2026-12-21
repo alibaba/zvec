@@ -260,7 +260,10 @@ int IVFDumper::dump_turbo_quantizer(
     size_t padding = 0;
     ret = dump_padding(size, &padding);
     if (ret != 0) return ret;
-    return dumper_->append(IVF_TURBO_QUANTIZER_SEG_ID, size, padding, crc);
+    ret = dumper_->append(IVF_TURBO_QUANTIZER_SEG_ID, size, padding, crc);
+    if (ret != 0) return ret;
+    dumped_size_ += size + padding;
+    return 0;
   }
   std::string state;
   int ret = quantizer->serialize(&state);

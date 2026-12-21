@@ -37,6 +37,7 @@
 #include <zvec/core/interface/index_param_builders.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_builder.h"
+#include "algorithm/ivf/ivf_dumper.h"
 #include "algorithm/ivf/ivf_searcher.h"
 #include "interface/indexes/buffered_input.h"
 #include "tests/ailego/buffer/pool_payload_budget.h"
@@ -2417,6 +2418,18 @@ TEST(IVFPqStorage, PreservesSuppliedTrainingOptionsAndDefersSdc) {
       std::string model;
       ASSERT_EQ(0, pq->serialize(&model));
       ASSERT_EQ(expected, model.size());
+      const std::string path = "ivf_pq_dump_size.index";
+      test_util::RemoveTestFiles(path);
+      auto cleanup =
+          ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+      auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+      ASSERT_TRUE(dumper);
+      ASSERT_EQ(0, dumper->create(path));
+      core::IVFDumper postings(pq->meta(), dumper, 1);
+      ASSERT_EQ(0, postings.dump_turbo_quantizer(pq));
+      EXPECT_EQ(core::IVFUtility::AlignedSize(model.size()),
+                postings.dumped_size());
+      ASSERT_EQ(0, dumper->close());
       auto loaded = core::IndexFactory::CreateQuantizer(name);
       ASSERT_TRUE(loaded);
       ASSERT_EQ(0, loaded->configure(meta, descriptor));
