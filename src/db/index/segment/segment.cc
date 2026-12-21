@@ -2247,7 +2247,10 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
       }
 
       if (!table_res.ok()) {
-        if (table_res.status().IsOutOfMemory()) {
+        // A valid set of strings or lists can exceed Arrow's offset limit
+        // when gathered into one array. Splitting only helps multi-row reads.
+        if (table_res.status().IsOutOfMemory() ||
+            (count > 1 && table_res.status().IsCapacityError())) {
           const size_t footer_bytes =
               detail::parquet_footer_refusal_bytes(table_res.status());
           if (footer_bytes > 0) {

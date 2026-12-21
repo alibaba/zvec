@@ -858,6 +858,65 @@ TEST_F(BufferPoolStoreTest, ReaderPoolAdmitsBackingBeforeGrowth) {
   EXPECT_EQ(budget.external_used(), baseline);
 }
 
+TEST_F(BufferPoolStoreTest, ImpossibleResizeKeepsUnrelatedCachedColumn) {
+  ASSERT_TRUE(WriteContextFile(parquet_path, 0).ok());
+  RecycleCache();
+  auto input = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  auto ctx = ParquetFileContext::make(parquet_path, input).ValueOrDie();
+  auto &cache = ParquetBufferPool::get_instance();
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  auto *pool = detail::parquet_memory_pool();
+  const auto limit = budget.native_allocation_limit();
+  ASSERT_GT(limit, 8u << 20);
+  for (int64_t size : {128 << 10, 4 << 20}) {
+    // Leave the unrelated column idle and eligible for eviction.
+    {
+      auto pin = cache.acquire_buffer(ctx->buffer_id);
+      ASSERT_NE(pin.borrowed_data(), nullptr);
+    }
+    uint8_t *data = nullptr;
+    ASSERT_TRUE(pool->Allocate(size, &data).ok());
+    auto release = ailego::ScopeGuard::Make([&] { pool->Free(data, size); });
+    data[0] = 42;
+    const auto *original = data;
+    const auto held = budget.external_used();
+    const int64_t replacement = limit - size / 2;
+    // A logical trim keeps the full heap allocation or mapping charged.
+    ASSERT_TRUE(pool->Reallocate(size, 64, &data).ok());
+    size = 64;
+    ASSERT_TRUE(pool->Reallocate(size, replacement, &data).IsOutOfMemory());
+    ASSERT_EQ(data, original);
+    EXPECT_EQ(data[0], 42);
+    const auto needed = detail::last_parquet_allocation_failure_bytes();
+    EXPECT_GT(needed, limit);
+    detail::reclaim_parquet_budget(needed);
+    auto hit = cache.try_acquire_buffer(ctx->buffer_id);
+    EXPECT_NE(hit.borrowed_data(), nullptr);
+    EXPECT_EQ(budget.external_used(), held);
+  }
+}
+
+TEST_F(BufferPoolStoreTest, ResizeChecksCombinedHeapChargeAgainstRss) {
+  RecycleCache();
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  auto *pool = detail::parquet_memory_pool();
+  constexpr int64_t kOld = 128 << 10;
+  constexpr int64_t kNew = 192 << 10;
+  uint8_t *data = nullptr;
+  ASSERT_TRUE(pool->Allocate(kOld, &data).ok());
+  auto release = ailego::ScopeGuard::Make([&] { pool->Free(data, kOld); });
+  const auto previous = budget.process_rss_limit();
+  const auto queue_bytes = budget.capacity() - budget.native_allocation_limit();
+  ASSERT_TRUE(budget.configure_process_rss_limit(queue_bytes + (256u << 10)));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { budget.configure_process_rss_limit(previous); });
+  ASSERT_GT(budget.rss_allocation_limit(), kNew);
+  ASSERT_GT(budget.native_allocation_limit(), kOld + kNew);
+  ASSERT_TRUE(pool->Reallocate(kOld, kNew, &data).IsOutOfMemory());
+  EXPECT_GT(detail::last_parquet_allocation_failure_bytes(),
+            budget.rss_allocation_limit());
+}
+
 TEST_F(BufferPoolStoreTest, ReaderPoolHonorsRssPressure) {
   RecycleCache();
   auto &budget = ailego::MemoryLimitPool::get_instance();

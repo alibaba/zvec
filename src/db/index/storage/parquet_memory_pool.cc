@@ -37,6 +37,14 @@ struct Allocation {
   uint8_t *base;
   Budget::WorkspaceBuffer *mapping;
   size_t capacity;
+
+  size_t charge(const uint8_t *data) const {
+    if (mapping) return mapping->bytes + sizeof(Budget::WorkspaceBuffer);
+    using Allocator = ailego::BudgetedAllocator<uint8_t>;
+    if (!Allocator::charged(base)) return 0;
+    // std::align leaves the remainder of the backing in capacity.
+    return Allocator::charge_bytes((data - base) + capacity);
+  }
 };
 
 thread_local size_t g_last_refused_bytes = 0;
@@ -51,6 +59,12 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
  public:
   arrow::Status Allocate(int64_t size, int64_t alignment,
                          uint8_t **out) override {
+    return allocate(size, alignment, out, 0);
+  }
+
+ private:
+  arrow::Status allocate(int64_t size, int64_t alignment, uint8_t **out,
+                         size_t retained) {
     if (size < 0 || alignment <= 0 || (alignment & (alignment - 1)) || !out) {
       return arrow::Status::Invalid("Invalid Parquet buffer request");
     }
@@ -67,9 +81,19 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     Budget::WorkspaceBuffer *mapping = nullptr;
     uint8_t *base;
     constexpr size_t kMapThreshold = 256 * 1024;
+    const bool use_mapping = bytes >= kMapThreshold && budget.capacity();
+    const size_t needed = use_mapping ? Budget::workspace_buffer_charge(bytes)
+                                      : Heap<AllowEvict>::charge_bytes(bytes);
+    // A resize keeps the original backing live through the copy, even after
+    // a logical trim. Neither native nor RSS headroom can reclaim those bytes.
+    if (retained && !budget.can_fit_metadata(needed, retained)) {
+      // Report the full peak so selected-row retries cannot evict for just
+      // the replacement after releasing their decode batch.
+      g_last_refused_bytes = retained + std::min(needed, limit - retained);
+      return arrow::Status::OutOfMemory("Parquet resize exceeds budget");
+    }
     try {
-      if (bytes >= kMapThreshold && budget.capacity()) {
-        const size_t needed = Budget::workspace_buffer_charge(bytes);
+      if (use_mapping) {
         mapping = budget.try_acquire_workspace_buffer(bytes, false);
         if constexpr (AllowEvict) {
           if (!mapping && needed <= budget.native_allocation_limit() &&
@@ -97,7 +121,7 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
         base = Heap<AllowEvict>().allocate(bytes);
       }
     } catch (const std::bad_alloc &) {
-      g_last_refused_bytes = Heap<AllowEvict>::charge_bytes(bytes);
+      g_last_refused_bytes = needed;
       return arrow::Status::OutOfMemory("Parquet allocation refused: ", size);
     }
     // The prefix always leaves room for the header and alignment padding.
@@ -110,6 +134,7 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     return arrow::Status::OK();
   }
 
+ public:
   arrow::Status Reallocate(int64_t old_size, int64_t new_size,
                            int64_t alignment, uint8_t **ptr) override {
     if (!ptr || (old_size && !*ptr) || old_size < 0 || new_size < 0 ||
@@ -124,7 +149,8 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
       return arrow::Status::OK();
     }
     uint8_t *replacement = nullptr;
-    ARROW_RETURN_NOT_OK(Allocate(new_size, alignment, &replacement));
+    const size_t retained = old_size ? header(*ptr)->charge(*ptr) : 0;
+    ARROW_RETURN_NOT_OK(allocate(new_size, alignment, &replacement, retained));
     if (old_size && new_size) {
       std::memcpy(replacement, *ptr, std::min(old_size, new_size));
     }

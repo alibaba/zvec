@@ -640,7 +640,8 @@ arrow::Status GatherColumn(const ParquetFileContext &context, int column,
           if (data.length() != expected_rows) return false;
           append_status =
               AppendSelectedRows(data, plan, builder, &builder_untouched);
-          if (!append_status.ok() && !append_status.IsOutOfMemory())
+          if (!append_status.ok() && !append_status.IsOutOfMemory() &&
+              !append_status.IsCapacityError())
             LOG_ERROR("Append forward row failed: %s",
                       append_status.ToString().c_str());
           return append_status.ok();
@@ -715,7 +716,8 @@ arrow::Result<std::shared_ptr<arrow::Array>> GatherColumnArray(
             append_status = finished.status();
           }
         }
-        if (!append_status.ok() && !append_status.IsOutOfMemory()) {
+        if (!append_status.ok() && !append_status.IsOutOfMemory() &&
+            !append_status.IsCapacityError()) {
           LOG_ERROR("Append forward row failed: %s",
                     append_status.ToString().c_str());
         }
