@@ -1098,9 +1098,9 @@ int Index::search(const VectorData &vector_data,
   QueryContext acquired(*this);
   auto &context = acquired.get();
   if (acquired.status() != 0 || !context) return acquired.status();
-  SearchResult diskann_result;
+  SearchResult pending;
   SearchResult *output = result;
-  if (is_diskann()) result = &diskann_result;
+  if (is_diskann()) result = &pending;
 
   int prepare_ret = _prepare_for_search(vector_data, search_param, context);
   if (prepare_ret != 0) {
@@ -1163,7 +1163,7 @@ int Index::search(const VectorData &vector_data,
         if (context) context->reset();
         return normalize_read_status(ret);
       }
-      result->reverted_vector_list_.clear();
+      result = &pending;
       ret = reference_index->_refine_dense_candidates(vector_data, search_param,
                                                       keys, result);
     } catch (const std::bad_alloc &) {
@@ -1181,7 +1181,7 @@ int Index::search(const VectorData &vector_data,
   if (context) {
     context->reset();
   }
-  if (is_diskann() && ret == 0) *output = std::move(diskann_result);
+  if (ret == 0 && result == &pending) *output = std::move(pending);
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
