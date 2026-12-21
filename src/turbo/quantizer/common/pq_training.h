@@ -21,45 +21,137 @@
 #include <limits>
 #include <new>
 #include <random>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <ailego/pattern/scope_guard.h>
 #include <turbo/algorithm/kmeans.h>
+#include <turbo/quantizer/pq_fast_quantizer/pq_fast_quantizer.h>
+#include <turbo/quantizer/pq_int4_quantizer/pq_int4_quantizer.h>
+#include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <zvec/core/framework/index_threads.h>
 #include "core/utility/lloyd_status.h"
+#include "pq_buffered_training.h"
 #include "pq_model.h"
 #include "pq_training_samples.h"
 
 namespace zvec::turbo {
 
-class PqInt8Quantizer;
-
 struct PqTraining {
-  template <class Pq, class Finish>
+  using ScratchFactory =
+      int (*)(size_t, std::shared_ptr<ailego::LloydClusterMatrixStorage> *);
+
+  template <class Pq>
   static int Train(Pq &pq, core::IndexHolder::Pointer holder, uint32_t workers,
-                   const char *name, Finish finish) {
+                   ScratchFactory scratch = nullptr) {
+    return TrainConfigured(pq, std::move(holder), workers, scratch,
+                           pq.memory_policy());
+  }
+
+  // IVF and DiskANN use ADC on both storage backends. Keep the caller's
+  // training options and let graph users request SDC via prepare_build().
+  static int TrainForBuild(Quantizer &target, core::IndexHolder::Pointer input,
+                           uint32_t workers, ailego::AllocationBudget budget,
+                           ScratchFactory scratch) {
+    auto train = [&](auto &pq) {
+      return TrainConfigured(pq, std::move(input), pq.thread_count_, scratch,
+                             budget, /*precompute_sdc=*/false);
+    };
+    if (auto *pq = dynamic_cast<PqInt8Quantizer *>(&target)) return train(*pq);
+    if (auto *pq = dynamic_cast<PqInt4Quantizer *>(&target)) return train(*pq);
+    if (auto *pq = dynamic_cast<PqFastQuantizer *>(&target))
+      return TrainConfigured(*pq, std::move(input), workers, scratch, budget);
+    return kErrUnsupported;
+  }
+
+  template <class Pq>
+  static int Allocate(const Pq &pq, PqModel &model) {
+    model.allocate_centroids(static_cast<size_t>(pq.original_dim_) *
+                             Pq::kNumCentroids * pq.element_size());
+    return model.opq.initialize_rotation();
+  }
+
+  template <class Pq>
+  static int Init(Pq &pq, const core::IndexMeta &meta,
+                  const ailego::Params &params) {
+    int ret = pq.configure(meta, params);
+    if (ret != 0) return ret;
+    ret = Status([&] { return Allocate(pq, pq.model_); });
+    if (ret != 0) {
+      pq.initialized_ = false;
+      pq.model_ = PqModel(pq.budget_);
+      if constexpr (std::is_same_v<Pq, PqInt8Quantizer>)
+        PqModel::Vector<uint32_t>().swap(pq.chunk_offsets_);
+    }
+    return ret;
+  }
+
+  // Decode into an independent model so that allocation failures cannot
+  // expose a mixture of the new geometry and the old pointer cache.
+  template <class Pq>
+  static int Restore(Pq &pq, const void *data, size_t len) {
+    if (!pq.initialized_ || !data) return kErrUnsupported;
+    return Status([&]() -> int {
+      Pq candidate;
+      candidate.set_memory_policy(pq.budget_);
+      candidate.model_ = PqModel(pq.budget_);
+      candidate.model_.opq = pq.model_.opq;
+      candidate.meta_ = pq.meta_;
+      candidate.initialized_ = true;
+      candidate.thread_count_ = pq.thread_count_;
+      candidate.markov_chain_length_ = pq.markov_chain_length_;
+      candidate.epsilon_ = pq.epsilon_;
+      if constexpr (std::is_same_v<Pq, PqInt8Quantizer>)
+        candidate.precompute_sdc_ = pq.precompute_sdc_;
+      int ret = candidate.load_model(data, len);
+      if (ret != 0) return ret;
+      pq = std::move(candidate);
+      return 0;
+    });
+  }
+
+  template <class Pq, class Finish>
+  static int TrainImpl(Pq &pq, core::IndexHolder::Pointer holder,
+                       uint32_t workers, ScratchFactory scratch,
+                       ailego::AllocationBudget budget, const char *name,
+                       Finish finish) {
     if (!pq.initialized_ || !holder) return kErrUnsupported;
     return Status([&]() -> int {
       auto &live = pq.model_;
-      PqModel candidate;
-      candidate.opq = live.opq.make_training_copy();
+      PqModel candidate(budget);
+      candidate.opq = live.opq.make_training_copy(budget);
       // Only an unused init() buffer can be lent to the first training run.
       // train, deserialize and import all populate the cache on success.
-      bool borrowed = live.centroid_ptrs_cache.empty();
-      if (!borrowed) candidate.centroids.resize(live.centroids.size());
+      bool borrowed = live.centroids && live.centroid_ptrs_cache.empty() &&
+                      live.memory_policy() == budget;
+      if (!live.centroids) {
+        if (int ret = Allocate(pq, candidate); ret != 0) return ret;
+      } else if (!borrowed) {
+        candidate.allocate_centroids(live.centroids->size());
+      }
       auto restore = ailego::ScopeGuard::Make([&] {
         if (borrowed) {
-          std::fill(candidate.centroids.begin(), candidate.centroids.end(), 0);
+          std::fill(candidate.centroids->begin(), candidate.centroids->end(),
+                    0);
           live.centroids.swap(candidate.centroids);
         }
       });
       if (borrowed) live.centroids.swap(candidate.centroids);
-      int ret = TrainSamples(pq, candidate, std::move(holder), workers, name);
+      int ret = TrainSamples(pq, candidate, std::move(holder), workers, scratch,
+                             name);
       if (ret != 0) return ret;
-      // Finish all allocations, including derived tables, before publication.
+      // Finish all allocations before publishing the model and its budget.
       finish(candidate);
+      if constexpr (std::is_same_v<Pq, PqInt8Quantizer>) {
+        auto &offsets = pq.chunk_offsets_;
+        if (offsets.get_allocator().budget() != budget) {
+          offsets = PqModel::Vector<uint32_t>(offsets,
+                                              candidate.allocator<uint32_t>());
+        }
+      }
       static_assert(std::is_nothrow_move_assignable_v<PqModel>);
       live = std::move(candidate);
+      pq.set_memory_policy(budget);
       borrowed = false;
       return 0;
     });
@@ -93,6 +185,21 @@ struct PqTraining {
   }
 
  private:
+  static int TrainConfigured(PqInt8Quantizer &pq,
+                             core::IndexHolder::Pointer holder,
+                             uint32_t workers, ScratchFactory scratch,
+                             ailego::AllocationBudget budget,
+                             bool precompute_sdc = true);
+  static int TrainConfigured(PqInt4Quantizer &pq,
+                             core::IndexHolder::Pointer holder,
+                             uint32_t workers, ScratchFactory scratch,
+                             ailego::AllocationBudget budget,
+                             bool precompute_sdc = true);
+  static int TrainConfigured(PqFastQuantizer &pq,
+                             core::IndexHolder::Pointer holder,
+                             uint32_t workers, ScratchFactory scratch,
+                             ailego::AllocationBudget budget);
+
   template <class Fn>
   static int Status(Fn fn) noexcept {
     try {
@@ -104,9 +211,10 @@ struct PqTraining {
     }
   }
 
-  // PQ4 and FastScan keep the original full-buffer partial shuffle.
+  // PQ4 and FastScan keep the original full-buffer partial shuffle on heap.
   static int Collect(const core::IndexHolder::Pointer &holder, size_t count,
-                     size_t num, size_t stride, std::vector<uint8_t> &data) {
+                     size_t num, size_t stride,
+                     ailego::ConditionalBudgetedVector<uint8_t> &data) {
     core::IndexHolder::Iterator::Pointer iter;
     if (int ret = core::CreateHolderIterator(holder.get(), &iter); ret != 0)
       return ret;
@@ -142,15 +250,22 @@ struct PqTraining {
   template <class Pq>
   static int TrainSamples(Pq &pq, PqModel &model,
                           core::IndexHolder::Pointer holder, uint32_t workers,
-                          const char *name) {
+                          ScratchFactory scratch, const char *name) {
     const size_t count = holder->count();
     const size_t num = std::min(count, Pq::kMaxTrainVectors);
     const size_t stride =
         static_cast<size_t>(pq.original_dim_) * pq.element_size();
     if (!num || !stride) return kErrUnsupported;
-    std::vector<uint8_t> data;
+    const auto budget = model.memory_policy();
+    const bool budgeted = budget == ailego::AllocationBudget::kWorkspace;
+    ailego::ConditionalBudgetedVector<uint8_t> data{
+        ailego::ConditionalBudgetedAllocator<uint8_t>(budget)};
     const bool cosine = pq.meta_.metric_name() == "Cosine";
-    if constexpr (std::is_same_v<Pq, PqInt8Quantizer>) {
+    if (budgeted) {
+      if (!workers) workers = std::max(std::thread::hardware_concurrency(), 1u);
+      workers = std::min(workers, pq.num_chunk_);
+    }
+    if (budgeted || std::is_same_v<Pq, PqInt8Quantizer>) {
       if (num > std::numeric_limits<size_t>::max() / stride ||
           holder->dimension() != pq.original_dim_ ||
           holder->element_size() != stride ||
@@ -159,11 +274,62 @@ struct PqTraining {
                                       : core::IndexMeta::DataType::DT_FP32))
         return kErrUnsupported;
 
+      if (budgeted && scratch) {
+        const size_t regions = model.opq.enabled() ? 4 : 3;
+        if (num * stride > std::numeric_limits<size_t>::max() / regions)
+          return core::IndexError_Overflow;
+        std::shared_ptr<ailego::LloydClusterMatrixStorage> file;
+        int ret = scratch(regions * num * stride, &file);
+        if (ret != 0) return ret;
+        // Small matrices stay resident under the same budget.
+        if (file) {
+          PqBufferedTraining training{name,
+                                      pq.original_dim_,
+                                      {},
+                                      Pq::kNumCentroids,
+                                      Pq::kMaxTrainVectors,
+                                      Pq::kMaxKmeansIters,
+                                      pq.markov_chain_length_,
+                                      pq.epsilon_,
+                                      cosine,
+                                      pq.use_zero_mean_};
+          auto &offsets = training.chunk_offsets;
+          offsets.resize(static_cast<size_t>(pq.num_chunk_) + 1);
+          for (size_t m = 0; m < pq.num_chunk_; ++m)
+            offsets[m + 1] = offsets[m] + pq.chunk_dim(m);
+          core::SingleQueueIndexThreads pool(workers, false);
+          auto run = [&](auto train) {
+            auto group = pool.make_group();
+            if (!group) return static_cast<int>(core::IndexError_Runtime);
+            int status =
+                ForEachChunk(*group, pool.count(), pq.num_chunk_,
+                             [&](size_t m) { return train(m, pool.count()); });
+            if (!status && model.centroid_ptrs_cache.empty())
+              pq.build_centroid_ptrs_cache(model);
+            return status;
+          };
+          auto reconstruct = [&](const float *rotated, size_t n, float *out) {
+            double sum = 0;
+            pq_reconstruct_batch<Pq::kNumCentroids>(
+                rotated, n, pq.original_dim_, model.centroid_ptrs_cache,
+                pq.l2_batch_fn_, [&](size_t m) { return pq.chunk_dim(m); }, out,
+                &sum);
+            return sum;
+          };
+          return pq.input_data_type_ == DataType::kFp16
+                     ? training.train<ailego::Float16>(holder, num, file, model,
+                                                       run, reconstruct)
+                     : training.train<float>(holder, num, file, model, run,
+                                             reconstruct);
+        }
+      }
+
       if (!model.opq.enabled() && !pq.use_zero_mean_ && !cosine) {
-        std::vector<const void *> rows;
+        ailego::ConditionalBudgetedVector<const void *> rows{
+            ailego::ConditionalBudgetedAllocator<const void *>(budget)};
         std::shared_ptr<const void> lifetime;
         int ret = BorrowPqTrainingSamples(holder, Pq::kMaxTrainVectors, stride,
-                                          &rows, &lifetime);
+                                          &rows, &lifetime, budget);
         if (ret == 0) {
           holder.reset();
           return TrainChunks(pq, model, nullptr, num, stride, workers,
@@ -171,8 +337,8 @@ struct PqTraining {
         }
         if (ret != core::IndexError_NotImplemented) return ret;
       }
-      if (int ret = CollectPqTrainingSamplesStatus(holder, Pq::kMaxTrainVectors,
-                                                   stride, &data);
+      if (int ret = ReadPqTrainingSamples(holder, Pq::kMaxTrainVectors, stride,
+                                          &data, budget);
           ret != 0)
         return ret;
     } else {
@@ -212,6 +378,7 @@ struct PqTraining {
                          const void *const *rows = nullptr) {
     core::SingleQueueIndexThreads pool(workers, false);
     auto group = pool.make_group();
+    if (!group) return core::IndexError_Runtime;
     int ret = ForEachChunk(*group, pool.count(), pq.num_chunk_, [&](size_t m) {
       const size_t d = pq.chunk_dim(m);
       size_t offset = m * d;
@@ -220,7 +387,8 @@ struct PqTraining {
       auto train = [&](auto *typed) {
         return TrainChunk(typed, rows, num, stride, offset, d,
                           Pq::kNumCentroids, max_iters, pq.markov_chain_length_,
-                          pq.epsilon_, model.centroids.data());
+                          pq.epsilon_, model.centroids->data(),
+                          model.memory_policy());
       };
       return pq.input_data_type_ == DataType::kFp16
                  ? train(static_cast<const ailego::Float16 *>(data))
@@ -235,45 +403,30 @@ struct PqTraining {
   static int TrainChunk(const T *data, const void *const *rows, size_t num,
                         size_t stride, size_t offset, size_t d, size_t k,
                         uint32_t max_iters, uint32_t chain_length,
-                        double epsilon, uint8_t *centroids) {
-    using Pool = core::SingleQueueIndexThreads;
-    // Non-spherical L2 minimizes PQ reconstruction error for every metric.
-    NumericalKmeans<T, Pool> algorithm(k, d);
-    for (size_t i = 0; i < num; ++i) {
-      const T *row =
-          rows ? static_cast<const T *>(rows[i])
-               : reinterpret_cast<const T *>(
-                     reinterpret_cast<const uint8_t *>(data) + i * stride);
-      algorithm.append(row + offset, d);
-    }
-    Pool local(1, false);
-    Kmc2CentroidsGenerator<NumericalKmeans<T, Pool>, Pool> gen;
-    gen.set_chain_length(chain_length);
-    gen.set_assumption_free(false);
-    auto status = algorithm.init_centroids(local, gen);
-    double cost = 0;
-    // Random initialization without replacement can yield fewer than k
-    // centroids. Keep the original small-sample result without running Lloyd.
-    const auto &cents = algorithm.centroids();
-    const bool small_sample =
-        status == ailego::LloydStatus::kCentroidMismatch && chain_length == 0 &&
-        num < k && cents.count() == num;
-    if (!small_sample) {
-      if (status != ailego::LloydStatus::kOk)
-        return core::LloydIndexStatus(status);
-      for (uint32_t iter = 0; iter < max_iters; ++iter) {
-        double old_cost = cost;
-        status = algorithm.cluster_once(local, &cost);
-        if (status != ailego::LloydStatus::kOk)
-          return core::LloydIndexStatus(status);
-        if (std::abs(cost - old_cost) < epsilon) break;
+                        double epsilon, uint8_t *centroids,
+                        ailego::AllocationBudget budget) {
+    auto fit = [&](auto &algorithm, auto &local) {
+      for (size_t i = 0; i < num; ++i) {
+        const T *row =
+            rows ? static_cast<const T *>(rows[i])
+                 : reinterpret_cast<const T *>(
+                       reinterpret_cast<const uint8_t *>(data) + i * stride);
+        algorithm.append(row + offset, d);
       }
+      return FitPqChunk<T>(algorithm, local, num, offset, d, k, max_iters,
+                           chain_length, epsilon, centroids);
+    };
+    if (budget == ailego::AllocationBudget::kWorkspace) {
+      typename NumericalKmeans<T, PqInlineExecutor>::BudgetedCluster algorithm(
+          k, d);
+      algorithm.prepare_features(num);
+      PqInlineExecutor local;
+      return fit(algorithm, local);
     }
-    for (size_t c = 0; c < cents.count(); ++c) {
-      std::memcpy(centroids + (offset * k + c * d) * sizeof(T), cents[c],
-                  d * sizeof(T));
-    }
-    return 0;
+    using Pool = core::SingleQueueIndexThreads;
+    NumericalKmeans<T, Pool> algorithm(k, d);
+    Pool local(1, false);
+    return fit(algorithm, local);
   }
 };
 
