@@ -610,7 +610,7 @@ Result<TokenizerPipelinePtr> FtsColumnIndexer::write_pipeline() const {
         "FtsColumnIndexer::insert: not opened. field=", field_name_));
   }
 
-  if (is_sealed()) {
+  if (cf_dropped_.load(std::memory_order_acquire)) {
     return tl::make_unexpected(Status::InternalError(
         "FtsColumnIndexer::insert: field is sealed. field=", field_name_));
   }

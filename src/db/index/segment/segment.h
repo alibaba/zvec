@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -26,6 +28,7 @@
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
 #include "db/common/constants.h"
+#include "db/common/unpublished_artifact_guard.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/inverted_column/inverted_column_indexer.h"
@@ -104,23 +107,50 @@ class Segment {
   // accepting inserts until the collection commits the switch.
   virtual void set_initial_doc_id(uint64_t min_doc_id) = 0;
 
+  // True when dump() has already persisted a seal marker on at least one
+  // column indexer, so the segment cannot accept further writes.
+  virtual bool has_sealed_indexer() const {
+    return false;
+  }
+
+  // True after dump() has completed. An optimize may still need to seal
+  // the deferred inverted index after switching writers.
+  virtual bool is_dumped() const {
+    return false;
+  }
+
   // ---- Schema and index mutation -----------------------------------------
+  // Deferred column DDL handle for Prepare -> Commit -> Disarm -> Publish ->
+  // Retire. Prepared state owns unpublished artifacts until disarm() is called.
+  struct PreparedColumnChange {
+    SegmentMeta::Ptr meta;
+    std::function<void()> disarm;
+    std::function<void()> publish;
+    std::function<void()> rebuild_read_state;
+    std::function<void()> release_handles;
+    std::function<void()> retire;
+  };
   virtual Status add_column(FieldSchema::Ptr column_schema,
                             const std::string &expression,
-                            const AddColumnOptions &options) = 0;
+                            const AddColumnOptions &options,
+                            PreparedColumnChange *prepared = nullptr) = 0;
 
   virtual Status alter_column(const std::string &column_name,
                               const FieldSchema::Ptr &new_column_schema,
-                              const AlterColumnOptions &options) = 0;
+                              const AlterColumnOptions &options,
+                              PreparedColumnChange *prepared = nullptr) = 0;
 
-  virtual Status drop_column(const std::string &column_name) = 0;
+  virtual Status drop_column(const std::string &column_name,
+                             PreparedColumnChange * = nullptr) = 0;
 
   virtual Status create_all_vector_indexes(
       int concurrency, SegmentMeta::Ptr *new_segment_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) = 0;
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr,
+      std::atomic<bool> *stop_flag = nullptr) = 0;
 
   virtual Status create_vector_index(
       const std::string &column, const IndexParams::Ptr &index_params,
@@ -128,12 +158,15 @@ class Segment {
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) = 0;
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr,
+      std::atomic<bool> *stop_flag = nullptr) = 0;
 
   virtual Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *vector_indexers) = 0;
+          *vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status reload_vector_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
@@ -151,25 +184,28 @@ class Segment {
   virtual Status create_scalar_index(
       const std::vector<std::string> &columns,
       const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status drop_scalar_index(
       const std::vector<std::string> &columns,
       SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status reload_scalar_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
       const InvertedIndexer::Ptr &scalar_indexer) = 0;
 
-  virtual Status create_fts_index(const std::string &column,
-                                  const IndexParams::Ptr &index_params,
-                                  SegmentMeta::Ptr *new_segment_meta,
-                                  FtsIndexer::Ptr *output_fts_indexer) = 0;
+  virtual Status create_fts_index(
+      const std::string &column, const IndexParams::Ptr &index_params,
+      SegmentMeta::Ptr *new_segment_meta, FtsIndexer::Ptr *output_fts_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
-  virtual Status drop_fts_index(const std::string &column,
-                                SegmentMeta::Ptr *new_segment_meta,
-                                FtsIndexer::Ptr *output_fts_indexer) = 0;
+  virtual Status drop_fts_index(
+      const std::string &column, SegmentMeta::Ptr *new_segment_meta,
+      FtsIndexer::Ptr *output_fts_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status reload_fts_index(const CollectionSchema &schema,
                                   const SegmentMeta::Ptr &segment_meta,

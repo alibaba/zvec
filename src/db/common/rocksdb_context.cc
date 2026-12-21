@@ -77,6 +77,9 @@ Status RocksdbContext::create(Args args) {
     }
     cf_descriptors.emplace_back(column_name, cf_options);
   }
+  // Reserve capacity for all handles (including default CF) before creating
+  // column families so transferring raw handles cannot throw and leak them.
+  cf_handles_.reserve(args.column_names.size() + 1);
   std::vector<rocksdb::ColumnFamilyHandle *> created;
   if (!cf_descriptors.empty()) {
     s = db->CreateColumnFamilies(cf_descriptors, &created);
@@ -337,6 +340,26 @@ void RocksdbContext::prepare_options(
 }
 
 
+RocksdbContext::RocksdbContext() = default;
+
+
+RocksdbContext::~RocksdbContext() {
+  try {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (db_ != nullptr) {
+      delete_cf_handles();
+      db_->Close();
+      db_.reset();
+    }
+  } catch (...) {
+    if (db_ != nullptr) {
+      delete_cf_handles();
+      db_.reset();
+    }
+  }
+}
+
+
 Status RocksdbContext::close() {
   std::lock_guard<std::mutex> lock(mutex_);
 
@@ -356,8 +379,8 @@ Status RocksdbContext::close() {
   delete_cf_handles();
 
   if (auto s = db_->Close(); s.ok()) {
-    LOG_DEBUG("Closed RocksDB[%s]", db_path_.c_str());
     db_.reset();
+    LOG_DEBUG("Closed RocksDB[%s]", db_path_.c_str());
     return Status::OK();
   } else {
     LOG_ERROR("Failed to close RocksDB[%s], code[%d], reason[%s]",
@@ -618,8 +641,10 @@ rocksdb::Status collect_compaction_ranges(
 }  // namespace
 
 
-rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf) {
+rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf,
+                                           std::atomic<bool> *stop_flag) {
   rocksdb::CompactRangeOptions options;
+  options.canceled = stop_flag;
   auto s = db_->CompactRange(options, cf, nullptr, nullptr);
   if (!s.ok()) {
     return s;
@@ -657,14 +682,19 @@ rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf) {
 
 
 void RocksdbContext::delete_cf_handles() {
-  for (auto cf : cf_handles_) {
-    db_->DestroyColumnFamilyHandle(cf);
+  if (db_ != nullptr) {
+    for (auto cf : cf_handles_) {
+      if (cf != nullptr) {
+        db_->DestroyColumnFamilyHandle(cf);
+      }
+    }
   }
   cf_handles_.clear();
 }
 
 
-Status RocksdbContext::compact(const std::vector<std::string> &column_names) {
+Status RocksdbContext::compact(const std::vector<std::string> &column_names,
+                               std::atomic<bool> *stop_flag) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (read_only_) {
     LOG_ERROR("Cannot compact RocksDB[%s] in read-only mode", db_path_.c_str());
@@ -691,7 +721,9 @@ Status RocksdbContext::compact(const std::vector<std::string> &column_names) {
   }
 
   for (auto *cf : selected) {
-    if (auto s = compact_cf(cf); !s.ok()) {
+    if (auto s = compact_cf(cf, stop_flag); !s.ok()) {
+      if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+        return Status::Cancelled();
       LOG_ERROR("Failed to compact cf[%s] of RocksDB[%s], code[%d], reason[%s]",
                 cf->GetName().c_str(), db_path_.c_str(), s.code(),
                 s.ToString().c_str());

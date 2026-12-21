@@ -123,6 +123,13 @@ add_executable(db-example db/main.cc)
 target_link_libraries(db-example PRIVATE zvec-lib)
 list(APPEND ZVEC_EXAMPLE_TARGETS db-example)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(Threads REQUIRED)
+    add_executable(cancel-optimize-example db/cancel_optimize.cc)
+    target_link_libraries(cancel-optimize-example PRIVATE zvec-lib Threads::Threads)
+    list(APPEND ZVEC_EXAMPLE_TARGETS cancel-optimize-example)
+endif()
+
 add_executable(ailego-example ailego/main.cc)
 target_link_libraries(ailego-example PRIVATE zvec-ailego-lib)
 list(APPEND ZVEC_EXAMPLE_TARGETS ailego-example)

@@ -184,7 +184,8 @@ Used by the `Status` class to indicate success or failure reason.
       .value("UNAVAILABLE", StatusCode::UNAVAILABLE)
       .value("INTERNAL_ERROR", StatusCode::INTERNAL_ERROR)
       .value("NOT_SUPPORTED", StatusCode::NOT_SUPPORTED)
-      .value("UNKNOWN", StatusCode::UNKNOWN);
+      .value("UNKNOWN", StatusCode::UNKNOWN)
+      .value("CANCELLED", StatusCode::CANCELLED);
 
   // bind status
   py::class_<Status>(m, "Status", R"pbdoc(

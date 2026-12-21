@@ -239,7 +239,8 @@ rocksdb::Status InvertedColumnIndexer::index_array_len(uint32_t array_id,
 }
 
 
-Status InvertedColumnIndexer::generate_statistical_indexes() {
+Status InvertedColumnIndexer::generate_statistical_indexes(
+    const std::atomic<bool> *stop_flag) {
   if (read_only_) {
     return Status::PermissionDenied();
   }
@@ -351,6 +352,8 @@ Status InvertedColumnIndexer::generate_statistical_indexes() {
   });
 
   while (iter_term->Valid()) {
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+      return Status::Cancelled();
     term_count++;
     s = InvertedIndexCodec::Deserialize(iter_term->value().data(),
                                         iter_term->value().size(), &bitmap_cur);
@@ -452,7 +455,9 @@ Status InvertedColumnIndexer::generate_statistical_indexes() {
 }
 
 
-Status InvertedColumnIndexer::seal() {
+Status InvertedColumnIndexer::seal(const std::atomic<bool> *stop_flag) {
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+    return Status::Cancelled();
   if (read_only_) {
     return Status::PermissionDenied();
   }
@@ -465,18 +470,22 @@ Status InvertedColumnIndexer::seal() {
 
   std::unique_ptr<InvertedRangeCache> cache;
   if (enable_range_optimization_) {
-    status = generate_statistical_indexes();
+    status = generate_statistical_indexes(stop_flag);
     if (!status.ok()) {
       LOG_ERROR("Failed to generate statistical indexes in %s", id().c_str());
       return status;
+    }
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+      return Status::Cancelled();
     }
     // The default CF can persist the seal marker independently of ranges.
     // Readers that see the marker must find the complete set of ranges.
     if (auto rs = ctx_.db_->Flush(ctx_.flush_opts_, cf_ranges_); !rs.ok()) {
       return Status::InternalError("Failed to flush ranges: ", rs.ToString());
     }
-    status = InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
-                                       null_bitmap_.bitmap(), &cache);
+    status =
+        InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
+                                  null_bitmap_.bitmap(), &cache, stop_flag);
     if (!status.ok()) {
       LOG_ERROR("Failed to build range prefixes for %s: %s", id().c_str(),
                 status.c_str());
@@ -488,6 +497,9 @@ Status InvertedColumnIndexer::seal() {
     if (!rs.ok()) {
       return Status::InternalError("Failed to update range prefixes: ",
                                    rs.ToString());
+    }
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+      return Status::Cancelled();
     }
     // WAL is disabled and column families can flush independently. The
     // marker must never outlive the statistics and prefixes it publishes.
