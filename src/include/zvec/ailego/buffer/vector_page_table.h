@@ -504,8 +504,10 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
                                  ReadOnlyMetadataEntry *metadata_entries,
                                  size_t count);
   bool do_evict_block(block_id_t block_id, bool force);
+  // Requires kEvictingRefCount. On deferred or failed writeback the caller
+  // still owns the transition and must restore the resident page.
+  bool finish_eviction(block_id_t block_id, bool force);
   bool try_requeue_released_block(block_id_t block_id,
-                                  bool reclaim_clean_on_failure,
                                   bool *recovery_needed = nullptr);
   static version_t next_owner_version();
 

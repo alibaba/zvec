@@ -840,7 +840,6 @@ bool VectorPageTable::cancel_block_load(block_id_t block_id) {
 }
 
 bool VectorPageTable::try_requeue_released_block(block_id_t block_id,
-                                                 bool reclaim_clean_on_failure,
                                                  bool *recovery_needed) {
   assert(block_id < entry_num_.load(std::memory_order_relaxed));
   Entry &e = entry_at(block_id);
@@ -882,31 +881,17 @@ bool VectorPageTable::try_requeue_released_block(block_id_t block_id,
   }
 
   if (requeue_failed) {
-    if (reclaim_clean_on_failure &&
-        (read_only_ || !metadata_entry_at(block_id).is_dirty.load(
-                           std::memory_order_acquire))) {
-      int sole_pin = 1;
-      if (e.ref_count.compare_exchange_strong(sole_pin, kEvictingRefCount,
-                                              std::memory_order_acq_rel,
-                                              std::memory_order_relaxed)) {
-        if (read_only_ || !metadata_entry_at(block_id).is_dirty.load(
-                              std::memory_order_acquire)) {
-          char *buffer = e.buffer.exchange(nullptr, std::memory_order_acq_rel);
-          if (buffer != nullptr) {
-            MemoryLimitPool::get_instance().release_buffer(buffer,
-                                                           kVectorPageSize);
-          }
-          inc_evict(e.evict_priority.load(std::memory_order_relaxed));
-          e.in_evict_queue.store(false, std::memory_order_relaxed);
-          e.ref_count.store(kUnloadedRefCount, std::memory_order_release);
-          return false;
-        }
-        e.ref_count.store(0, std::memory_order_release);
-        mark_recovery_needed();
-        return false;
-      }
+    // Queue metadata competes with pages for the same budget. Both release
+    // and recovery must be able to make progress without another enqueue.
+    int sole_pin = 1;
+    if (e.ref_count.compare_exchange_strong(sole_pin, kEvictingRefCount,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_relaxed)) {
+      if (finish_eviction(block_id, /*force=*/false)) return false;
+      e.ref_count.store(0, std::memory_order_release);
+    } else {
+      e.ref_count.fetch_sub(1, std::memory_order_release);
     }
-    e.ref_count.fetch_sub(1, std::memory_order_release);
     mark_recovery_needed();
     return false;
   }
@@ -927,8 +912,7 @@ void VectorPageTable::release_block(block_id_t block_id) {
     if (e.in_evict_queue.load(std::memory_order_relaxed)) {
       return;
     }
-    (void)try_requeue_released_block(block_id,
-                                     /*reclaim_clean_on_failure=*/true);
+    (void)try_requeue_released_block(block_id);
   }
 }
 
@@ -989,9 +973,7 @@ size_t VectorPageTable::recover_eviction_queue() {
     const size_t next = next_loaded_block(block_id);
     if (!entry.in_evict_queue.load(std::memory_order_acquire) &&
         entry.ref_count.load(std::memory_order_acquire) == 0 &&
-        try_requeue_released_block(block_id,
-                                   /*reclaim_clean_on_failure=*/false,
-                                   &still_needs_recovery)) {
+        try_requeue_released_block(block_id, &still_needs_recovery)) {
       ++recovered;
     }
     block_id = next;
@@ -1019,6 +1001,70 @@ VectorPageTable::resident_pages_by_priority() const {
     block_id = next;
   }
   return resident;
+}
+
+bool VectorPageTable::finish_eviction(block_id_t block_id, bool force) {
+  Entry &e = entry_at(block_id);
+  char *buffer = e.buffer.load(std::memory_order_acquire);
+  if (buffer && is_block_dirty(block_id)) {
+    auto &metadata = metadata_entry_at(block_id);
+    if (!force && writeback_callback_) {
+      bool scheduled = false;
+      try {
+        scheduled = writeback_callback_(block_id);
+      } catch (...) {
+        LogWritebackFailure([&] {
+          LOG_ERROR(
+              "VectorPageTable::evict_block: writeback callback threw for "
+              "block_id=%zu",
+              static_cast<size_t>(block_id));
+        });
+      }
+      if (scheduled) return false;
+    }
+    int flush_rc = -1;
+    if (flush_callback_) {
+      try {
+        flush_rc = flush_callback_(block_id, buffer, kVectorPageSize,
+                                   metadata.file_offset);
+      } catch (...) {
+        LogWritebackFailure([&] {
+          LOG_ERROR(
+              "VectorPageTable::evict_block: flush callback threw for "
+              "block_id=%zu",
+              static_cast<size_t>(block_id));
+        });
+      }
+    } else {
+      LogWritebackFailure([&] {
+        LOG_ERROR(
+            "VectorPageTable::evict_block: dirty block %zu has no flush "
+            "callback",
+            static_cast<size_t>(block_id));
+      });
+    }
+    if (flush_rc != 0 && !force) return false;
+    if (flush_rc == 0) {
+      metadata.is_dirty.store(false, std::memory_order_relaxed);
+      inc_dirty_flush();
+    } else {
+      LogWritebackFailure([&] {
+        LOG_ERROR(
+            "VectorPageTable::force_evict_block: discarding dirty block %zu "
+            "after flush failure during teardown",
+            static_cast<size_t>(block_id));
+      });
+    }
+  }
+  buffer = e.buffer.exchange(nullptr, std::memory_order_acq_rel);
+  if (buffer) {
+    MemoryLimitPool::get_instance().release_buffer(buffer, kVectorPageSize);
+  }
+  inc_evict(e.evict_priority.load(std::memory_order_relaxed));
+  // Clear old membership before publishing the unloaded sentinel.
+  e.in_evict_queue.store(false, std::memory_order_relaxed);
+  e.ref_count.store(kUnloadedRefCount, std::memory_order_release);
+  return true;
 }
 
 bool VectorPageTable::do_evict_block(block_id_t block_id, bool force) {
@@ -1074,95 +1120,21 @@ bool VectorPageTable::do_evict_block(block_id_t block_id, bool force) {
         return false;
       }
     }
-    char *buffer = e.buffer.load(std::memory_order_acquire);
-    if (buffer && is_block_dirty(block_id)) {
-      auto &metadata = metadata_entry_at(block_id);
-      if (!force && writeback_callback_) {
-        bool scheduled = false;
-        try {
-          scheduled = writeback_callback_(block_id);
-        } catch (...) {
-          LogWritebackFailure([&] {
-            LOG_ERROR(
-                "VectorPageTable::evict_block: writeback callback threw for "
-                "block_id=%zu",
-                static_cast<size_t>(block_id));
-          });
-        }
-        if (scheduled) {
-          // Persistence belongs to the pool's writeback worker. Keep this
-          // page resident and queued until the worker makes it clean.
-          e.ref_count.store(0, std::memory_order_release);
-          BlockEvictionQueue::BlockType block;
-          block.owner = this;
-          block.owner_key = block_id;
-          block.version = owner_version_;
-          if (!BlockEvictionQueue::get_instance().add_single_block(
-                  block, static_cast<int>(e.evict_priority.load(
-                             std::memory_order_relaxed)))) {
-            e.in_evict_queue.store(false, std::memory_order_relaxed);
-            eviction_recovery_needed_.store(true, std::memory_order_release);
-          }
-          return false;
-        }
-      }
-      int flush_rc = -1;
-      if (flush_callback_) {
-        try {
-          flush_rc = flush_callback_(block_id, buffer, kVectorPageSize,
-                                     metadata.file_offset);
-        } catch (...) {
-          LogWritebackFailure([&] {
-            LOG_ERROR(
-                "VectorPageTable::evict_block: flush callback threw for "
-                "block_id=%zu",
-                static_cast<size_t>(block_id));
-          });
-        }
-      } else {
-        LogWritebackFailure([&] {
-          LOG_ERROR(
-              "VectorPageTable::evict_block: dirty block %zu has no flush "
-              "callback",
-              static_cast<size_t>(block_id));
-        });
-      }
-      if (flush_rc != 0 && !force) {
-        // Keep a dirty page resident when writeback fails.
-        e.ref_count.store(0, std::memory_order_release);
-        BlockEvictionQueue::BlockType block;
-        block.owner = this;
-        block.owner_key = block_id;
-        block.version = owner_version_;
-        if (!BlockEvictionQueue::get_instance().add_single_block(
-                block, static_cast<int>(
-                           e.evict_priority.load(std::memory_order_relaxed)))) {
-          e.in_evict_queue.store(false, std::memory_order_relaxed);
-          eviction_recovery_needed_.store(true, std::memory_order_release);
-        }
-        return false;
-      }
-      if (flush_rc == 0) {
-        metadata.is_dirty.store(false, std::memory_order_relaxed);
-        inc_dirty_flush();
-      } else {
-        LogWritebackFailure([&] {
-          LOG_ERROR(
-              "VectorPageTable::force_evict_block: discarding dirty block %zu "
-              "after flush failure during teardown",
-              static_cast<size_t>(block_id));
-        });
-      }
+    if (finish_eviction(block_id, force)) return true;
+
+    // Keep the queue item until the worker finishes or a flush can retry.
+    e.ref_count.store(0, std::memory_order_release);
+    BlockEvictionQueue::BlockType block;
+    block.owner = this;
+    block.owner_key = block_id;
+    block.version = owner_version_;
+    if (!BlockEvictionQueue::get_instance().add_single_block(
+            block, static_cast<int>(
+                       e.evict_priority.load(std::memory_order_relaxed)))) {
+      e.in_evict_queue.store(false, std::memory_order_relaxed);
+      eviction_recovery_needed_.store(true, std::memory_order_release);
     }
-    buffer = e.buffer.exchange(nullptr, std::memory_order_acq_rel);
-    if (buffer) {
-      MemoryLimitPool::get_instance().release_buffer(buffer, kVectorPageSize);
-    }
-    inc_evict(e.evict_priority.load(std::memory_order_relaxed));
-    // Clear old membership before publishing the unloaded sentinel.
-    e.in_evict_queue.store(false, std::memory_order_relaxed);
-    e.ref_count.store(kUnloadedRefCount, std::memory_order_release);
-    return true;
+    return false;
   }
 
   // Clean-only reclaim can abandon its eviction transition when a writer has
