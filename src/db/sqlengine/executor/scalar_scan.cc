@@ -170,14 +170,23 @@ struct MatchedRowCollector {
   const Segment *segment{nullptr};
   size_t limit{0};
   std::vector<uint64_t> *out_doc_ids{nullptr};
+  std::vector<int> *out_local_rows{nullptr};
   std::vector<int> rows;
   size_t total_collected{0};
   Status status{Status::OK()};
 
   MatchedRowCollector(const Segment *seg, size_t max_rows,
-                      std::vector<uint64_t> *doc_ids, size_t reserve_hint)
-      : segment(seg), limit(max_rows), out_doc_ids(doc_ids) {
-    rows.reserve(reserve_hint);
+                      std::vector<uint64_t> *doc_ids,
+                      std::vector<int> *local_rows, size_t reserve_hint)
+      : segment(seg),
+        limit(max_rows),
+        out_doc_ids(doc_ids),
+        out_local_rows(local_rows) {
+    target_rows().reserve(target_rows().size() + reserve_hint);
+  }
+
+  std::vector<int> &target_rows() {
+    return out_local_rows ? *out_local_rows : rows;
   }
 
   size_t remaining() const {
@@ -188,12 +197,13 @@ struct MatchedRowCollector {
     if (!status.ok() || total_collected >= limit) {
       return false;
     }
-    rows.push_back(row);
+    auto &dst = target_rows();
+    dst.push_back(row);
     ++total_collected;
-    if (out_doc_ids && rows.size() >= kDocIdFlushBatch) {
-      status = DocMaterializer::materialize_global_doc_ids(*segment, rows,
+    if (!out_local_rows && out_doc_ids && dst.size() >= kDocIdFlushBatch) {
+      status = DocMaterializer::materialize_global_doc_ids(*segment, dst,
                                                            out_doc_ids);
-      rows.clear();
+      dst.clear();
       if (!status.ok()) {
         return false;
       }
@@ -204,6 +214,9 @@ struct MatchedRowCollector {
   Status finish(const QueryInfo &seg_info, DocPtrList *out_docs) {
     if (!status.ok()) {
       return status;
+    }
+    if (out_local_rows) {
+      return Status::OK();
     }
     if (out_doc_ids) {
       status = DocMaterializer::materialize_global_doc_ids(*segment, rows,
@@ -239,12 +252,14 @@ Status validate_invert_max_id(const InvertedSearchResult &inv,
 
 // Evaluates a batch of candidate row IDs fetched from `segment` against
 // `forward_filter` using Arrow Compute (fallback for Writing/Parquet or
-// predicates outside row_interpreter). Backs off on Arrow CapacityError so
-// wide filter columns never fail due to the 2 GiB StringBuilder offset limit.
+// predicates outside row_interpreter). Backs off on Arrow CapacityError and
+// persists the 32 MiB byte-budget row cap across calls via
+// `byte_budget_row_cap` so wide filter columns stay memory-bounded.
 Status filter_candidate_ids_via_arrow(
     const Segment &segment, const std::vector<std::string> &filter_cols,
     const cp::Expression &forward_filter, const std::vector<int> &candidate_ids,
-    size_t max_take, std::vector<int> *out_matched) {
+    size_t max_take, size_t max_batch_rows, size_t *byte_budget_row_cap,
+    std::vector<int> *out_matched) {
   if (candidate_ids.empty() || max_take == 0) {
     return Status::OK();
   }
@@ -254,7 +269,10 @@ Status filter_candidate_ids_via_arrow(
   std::optional<cp::Expression> bound;
   std::vector<uint32_t> local_offsets;
 
-  size_t batch_limit = candidate_ids.size();
+  size_t cap = (byte_budget_row_cap && *byte_budget_row_cap > 0)
+                   ? *byte_budget_row_cap
+                   : max_batch_rows;
+  size_t batch_limit = std::min(candidate_ids.size(), cap);
   size_t off = 0;
   while (off < candidate_ids.size() && out_matched->size() < max_take) {
     const size_t n = std::min(batch_limit, candidate_ids.size() - off);
@@ -270,6 +288,9 @@ Status filter_candidate_ids_via_arrow(
     if (!table_res.ok()) {
       if (table_res.status().IsCapacityError() && n > 1) {
         batch_limit = std::max<size_t>(1, n / 2);
+        if (byte_budget_row_cap) {
+          *byte_budget_row_cap = std::min(*byte_budget_row_cap, batch_limit);
+        }
         continue;
       }
       return status_from_arrow(table_res.status(),
@@ -282,8 +303,8 @@ Status filter_candidate_ids_via_arrow(
     if (!bound.has_value()) {
       auto bind_res = forward_filter.Bind(*table->schema());
       if (!bind_res.ok()) {
-        return Status::InternalError("Bind forward filter failed: ",
-                                     bind_res.status().ToString());
+        return status_from_arrow(bind_res.status(),
+                                 "Bind forward filter failed: ");
       }
       bound = bind_res.MoveValueUnsafe();
       if (!bound->type() || bound->type()->id() != arrow::Type::BOOL) {
@@ -316,23 +337,29 @@ Status filter_candidate_ids_via_arrow(
     const int64_t table_bytes = arrow::util::TotalBufferSize(*table);
     table.reset();
     off += n;
-    if (off < candidate_ids.size() && table_bytes > 0) {
+    if (table_bytes > 0) {
       const size_t bytes = static_cast<size_t>(table_bytes);
       const size_t avg_row_bytes = std::max<size_t>(1, (bytes + n - 1) / n);
-      const size_t target_rows = kTargetFilterBatchBytes / avg_row_bytes;
-      batch_limit =
-          std::clamp<size_t>(target_rows, size_t{1}, candidate_ids.size());
+      const size_t target_rows = std::clamp<size_t>(
+          kTargetFilterBatchBytes / avg_row_bytes, size_t{1}, max_batch_rows);
+      if (byte_budget_row_cap) {
+        *byte_budget_row_cap = target_rows;
+      }
+      batch_limit = std::min(candidate_ids.size(), target_rows);
     }
   }
   return Status::OK();
 }
 
 // Runs InvertScan on a single segment, producing up to `remaining` matching
-// local row IDs (and materializing into either `out_docs` or `out_doc_ids`).
+// local row IDs (and either materializing into `out_docs`/`out_doc_ids` or
+// returning raw local row IDs via `out_local_rows` for deferred parallel
+// materialization).
 Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
                                const cp::Expression *forward_filter,
                                size_t remaining, DocPtrList *out_docs,
-                               std::vector<uint64_t> *out_doc_ids) {
+                               std::vector<uint64_t> *out_doc_ids,
+                               std::vector<int> *out_local_rows = nullptr) {
   if (remaining == 0) {
     return Status::OK();
   }
@@ -374,6 +401,7 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
   }
 
   MatchedRowCollector collector(segment.get(), remaining, out_doc_ids,
+                                out_local_rows,
                                 std::min<size_t>(remaining, 1024));
 
   if (!forward_filter) {
@@ -410,8 +438,8 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
       view_rows = prepared->num_rows;
       auto bind_res = forward_filter->Bind(*prepared->schema);
       if (!bind_res.ok()) {
-        return Status::InternalError("Bind forward filter failed: ",
-                                     bind_res.status().ToString());
+        return status_from_arrow(bind_res.status(),
+                                 "Bind forward filter failed: ");
       }
       auto bound = bind_res.MoveValueUnsafe();
       if (!bound.type() || bound.type()->id() != arrow::Type::BOOL) {
@@ -479,9 +507,10 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
     } else {
       // Fallback (Writing/Parquet or complex expressions such as CONTAIN_*):
       // stream inverted IDs in bounded batches and fetch ONLY filter columns,
-      // ramping batch size up on low-selectivity batches to avoid repeated
-      // small Parquet fetches and expression binds.
+      // ramping batch size up on low-selectivity batches while respecting the
+      // persistent 32 MiB byte-budget row cap across batches.
       constexpr size_t kMaxInvertArrowBatch = 16384;
+      size_t byte_budget_row_cap = kMaxInvertArrowBatch;
       size_t batch_cap = std::min<size_t>(std::max<size_t>(remaining, 256),
                                           kMaxInvertArrowBatch);
       std::vector<int> batch_ids;
@@ -498,18 +527,24 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
         batch_matched.clear();
         batch_status = filter_candidate_ids_via_arrow(
             *segment, filter_cols, *forward_filter, batch_ids,
-            collector.remaining(), &batch_matched);
+            collector.remaining(), kMaxInvertArrowBatch, &byte_budget_row_cap,
+            &batch_matched);
         batch_ids.clear();
-        if (!batch_status.ok()) return false;
+        // Flush already-validated matches from completed sub-batches before
+        // returning an error so deferred parallel merging preserves exact
+        // serial early-stop semantics when an older segment errors late.
         for (int row : batch_matched) {
           if (!collector.push(row)) {
             return false;
           }
         }
+        if (!batch_status.ok()) return false;
         if (collector.status.ok() && collector.remaining() > 0 &&
             batch_matched.size() * 4 < evaluated &&
-            batch_cap < kMaxInvertArrowBatch) {
-          batch_cap = std::min<size_t>(batch_cap * 2, kMaxInvertArrowBatch);
+            batch_cap < byte_budget_row_cap) {
+          batch_cap = std::min<size_t>(batch_cap * 2, byte_budget_row_cap);
+        } else if (batch_cap > byte_budget_row_cap) {
+          batch_cap = byte_budget_row_cap;
         }
         return collector.status.ok() && collector.remaining() > 0;
       };
@@ -551,12 +586,14 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
 
 // Single-pass scan path for Writing/Parquet segments (and MockSegment):
 // avoids double-reading row groups or calling arrow::compute::Filter to copy
-// full output batches. Also handles the internal ID-only path cleanly.
-Status run_single_pass_forward_scan(const Segment::Ptr &segment,
-                                    QueryInfo &seg_info,
-                                    const cp::Expression *forward_filter,
-                                    size_t remaining, DocPtrList *out_docs,
-                                    std::vector<uint64_t> *out_doc_ids) {
+// full output batches. When `out_local_rows` is non-null (parallel
+// multi-segment scan phase), scans ONLY filter columns and returns local row
+// IDs so documents are materialized only after LIFO truncation.
+Status run_single_pass_forward_scan(
+    const Segment::Ptr &segment, QueryInfo &seg_info,
+    const cp::Expression *forward_filter, size_t remaining,
+    DocPtrList *out_docs, std::vector<uint64_t> *out_doc_ids,
+    std::vector<int> *out_local_rows = nullptr) {
   std::vector<std::string> scan_cols;
   std::unordered_set<std::string> seen;
   auto add_col = [&](const std::string &col) {
@@ -564,16 +601,27 @@ Status run_single_pass_forward_scan(const Segment::Ptr &segment,
       scan_cols.push_back(col);
     }
   };
-  if (out_doc_ids) {
-    add_col(GLOBAL_DOC_ID);
-  } else {
-    for (const auto &col : seg_info.get_selected_scalar_field_names()) {
-      add_col(col);
+  if (out_local_rows) {
+    if (forward_filter) {
+      for (const auto &col : seg_info.get_forward_filter_field_names()) {
+        add_col(col);
+      }
     }
-  }
-  if (forward_filter) {
-    for (const auto &col : seg_info.get_forward_filter_field_names()) {
-      add_col(col);
+    if (scan_cols.empty()) {
+      add_col(GLOBAL_DOC_ID);
+    }
+  } else {
+    if (out_doc_ids) {
+      add_col(GLOBAL_DOC_ID);
+    } else {
+      for (const auto &col : seg_info.get_selected_scalar_field_names()) {
+        add_col(col);
+      }
+    }
+    if (forward_filter) {
+      for (const auto &col : seg_info.get_forward_filter_field_names()) {
+        add_col(col);
+      }
     }
   }
 
@@ -590,8 +638,8 @@ Status run_single_pass_forward_scan(const Segment::Ptr &segment,
   if (forward_filter) {
     auto bind_res = forward_filter->Bind(*reader->schema());
     if (!bind_res.ok()) {
-      return Status::InternalError("Bind forward filter failed: ",
-                                   bind_res.status().ToString());
+      return status_from_arrow(bind_res.status(),
+                               "Bind forward filter failed: ");
     }
     bound_expr = bind_res.MoveValueUnsafe();
     if (!bound_expr->type() || bound_expr->type()->id() != arrow::Type::BOOL) {
@@ -625,7 +673,16 @@ Status run_single_pass_forward_scan(const Segment::Ptr &segment,
       return st;
     }
     if (!selected_offsets.empty()) {
-      if (out_doc_ids) {
+      if (out_local_rows) {
+        for (uint32_t off : selected_offsets) {
+          const uint64_t row = base_row + off;
+          if (row <=
+              static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            out_local_rows->push_back(static_cast<int>(row));
+            ++produced;
+          }
+        }
+      } else if (out_doc_ids) {
         auto id_col = batch->GetColumnByName(GLOBAL_DOC_ID);
         if (!id_col) {
           return Status::InternalError("Column not found in scan batch: [",
@@ -650,6 +707,7 @@ Status run_single_pass_forward_scan(const Segment::Ptr &segment,
           }
           out_doc_ids->push_back(id_arr->Value(idx));
         }
+        produced += selected_offsets.size();
       } else {
         auto ms = DocMaterializer::materialize_batch_rows(
             *segment, seg_info, *batch, base_row, selected_offsets.data(),
@@ -657,8 +715,8 @@ Status run_single_pass_forward_scan(const Segment::Ptr &segment,
         if (!ms.ok()) {
           return ms;
         }
+        produced += selected_offsets.size();
       }
-      produced += selected_offsets.size();
     }
     base_row += static_cast<uint64_t>(num_rows);
   }
@@ -672,7 +730,8 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
                                 QueryInfo &seg_info,
                                 const cp::Expression *forward_filter,
                                 size_t remaining, DocPtrList *out_docs,
-                                std::vector<uint64_t> *out_doc_ids) {
+                                std::vector<uint64_t> *out_doc_ids,
+                                std::vector<int> *out_local_rows = nullptr) {
   if (remaining == 0) {
     return Status::OK();
   }
@@ -697,7 +756,8 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
   }
   if (!prepared.ok() || !prepared->view) {
     return run_single_pass_forward_scan(segment, seg_info, forward_filter,
-                                        remaining, out_docs, out_doc_ids);
+                                        remaining, out_docs, out_doc_ids,
+                                        out_local_rows);
   }
 
   auto state = prepared.MoveValueUnsafe();
@@ -721,7 +781,7 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
   }
 
   MatchedRowCollector collector(
-      segment.get(), remaining, out_doc_ids,
+      segment.get(), remaining, out_doc_ids, out_local_rows,
       std::min<size_t>(remaining, std::min<size_t>(total_rows, 1024)));
 
   if (!forward_filter) {
@@ -731,10 +791,12 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
     if (!del_ptr) {
       const size_t take =
           static_cast<size_t>(std::min<uint64_t>(remaining, limit));
-      if (!out_doc_ids) {
-        collector.rows.resize(take);
+      if (!out_doc_ids || out_local_rows) {
+        auto &dst = collector.target_rows();
+        const size_t base = dst.size();
+        dst.resize(base + take);
         for (size_t i = 0; i < take; ++i) {
-          collector.rows[i] = static_cast<int>(i);
+          dst[base + i] = static_cast<int>(i);
         }
         collector.total_collected = take;
       } else {
@@ -760,8 +822,8 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
     if (remaining <= 256) {
       auto bind_res = forward_filter->Bind(*state.schema);
       if (!bind_res.ok()) {
-        return Status::InternalError("Bind forward filter failed: ",
-                                     bind_res.status().ToString());
+        return status_from_arrow(bind_res.status(),
+                                 "Bind forward filter failed: ");
       }
       auto bound = bind_res.MoveValueUnsafe();
       if (!bound.type() || bound.type()->id() != arrow::Type::BOOL) {
@@ -818,8 +880,8 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
       }
       auto bind_res = forward_filter->Bind(*reader->schema());
       if (!bind_res.ok()) {
-        return Status::InternalError("Bind forward filter failed: ",
-                                     bind_res.status().ToString());
+        return status_from_arrow(bind_res.status(),
+                                 "Bind forward filter failed: ");
       }
       auto bound = bind_res.MoveValueUnsafe();
       if (!bound.type() || bound.type()->id() != arrow::Type::BOOL) {
@@ -912,7 +974,8 @@ PreparedScalarSegment prepare_scalar_segment(
 
 Status run_prepared_scalar_segment(PreparedScalarSegment &plan,
                                    size_t remaining, DocPtrList *out_docs,
-                                   std::vector<uint64_t> *out_doc_ids) {
+                                   std::vector<uint64_t> *out_doc_ids,
+                                   std::vector<int> *out_local_rows = nullptr) {
   if (!plan.status.ok()) {
     return plan.status;
   }
@@ -920,10 +983,12 @@ Status run_prepared_scalar_segment(PreparedScalarSegment &plan,
       plan.forward_filter.has_value() ? &(*plan.forward_filter) : nullptr;
   if (plan.seg_info->invert_cond()) {
     return run_invert_scan_segment(plan.segment, *plan.seg_info, filter_ptr,
-                                   remaining, out_docs, out_doc_ids);
+                                   remaining, out_docs, out_doc_ids,
+                                   out_local_rows);
   }
   return run_forward_scan_segment(plan.segment, *plan.seg_info, filter_ptr,
-                                  remaining, out_docs, out_doc_ids);
+                                  remaining, out_docs, out_doc_ids,
+                                  out_local_rows);
 }
 
 Status execute_scalar_impl(const CollectionSchema &schema,
@@ -1041,8 +1106,10 @@ Status execute_scalar_impl(const CollectionSchema &schema,
 
   struct SlotResult {
     Status status{Status::OK()};
-    DocPtrList docs;
-    std::vector<uint64_t> doc_ids;
+    // Parallel workers collect only 4-byte local row IDs; actual Doc /
+    // global-doc-ID materialization runs strictly after LIFO truncation so
+    // parallel windows never amplify materialized document memory.
+    std::vector<int> local_rows;
     std::exception_ptr exception;
   };
 
@@ -1077,8 +1144,7 @@ Status execute_scalar_impl(const CollectionSchema &schema,
             continue;
           }
           slots[k].status = run_prepared_scalar_segment(
-              plans[k], remaining, out_docs ? &slots[k].docs : nullptr,
-              out_doc_ids ? &slots[k].doc_ids : nullptr);
+              plans[k], remaining, nullptr, nullptr, &slots[k].local_rows);
         } catch (...) {
           slots[k].exception = std::current_exception();
         }
@@ -1097,9 +1163,11 @@ Status execute_scalar_impl(const CollectionSchema &schema,
     }
     group->wait_finish();
 
-    // Merge in strict reverse-segment (LIFO) order, honoring topn early-stop
-    // before surfacing errors from older segments that serial execution would
-    // never have reached.
+    // Merge in strict reverse-segment (LIFO) order, truncating local row IDs
+    // before materializing documents. If a segment errored only after already
+    // collecting >= `need` validated rows from earlier batches, serial
+    // execution with `remaining = need` would have stopped before reading the
+    // failing batch, so take those `need` rows and succeed cleanly.
     for (size_t k = 0; k < count; ++k) {
       if (current_size() >= topn) {
         return Status::OK();
@@ -1107,23 +1175,25 @@ Status execute_scalar_impl(const CollectionSchema &schema,
       if (slots[k].exception) {
         std::rethrow_exception(slots[k].exception);
       }
-      if (!slots[k].status.ok()) {
+      const size_t need = topn - current_size();
+      if (!slots[k].status.ok() && slots[k].local_rows.size() < need) {
         return slots[k].status;
       }
-      const size_t need = topn - current_size();
-      if (out_doc_ids) {
-        const size_t take = std::min(need, slots[k].doc_ids.size());
-        out_doc_ids->insert(
-            out_doc_ids->end(), slots[k].doc_ids.begin(),
-            slots[k].doc_ids.begin() + static_cast<std::ptrdiff_t>(take));
-        slots[k].doc_ids.clear();
-      } else {
-        const size_t take = std::min(need, slots[k].docs.size());
-        out_docs->reserve(out_docs->size() + take);
-        for (size_t j = 0; j < take; ++j) {
-          out_docs->push_back(std::move(slots[k].docs[j]));
+      const size_t take = std::min(need, slots[k].local_rows.size());
+      if (take > 0) {
+        slots[k].local_rows.resize(take);
+        Status ms;
+        if (out_doc_ids) {
+          ms = DocMaterializer::materialize_global_doc_ids(
+              *plans[k].segment, slots[k].local_rows, out_doc_ids);
+        } else {
+          ms = materialize_rows_into_docs(*plans[k].segment, *plans[k].seg_info,
+                                          slots[k].local_rows, out_docs);
         }
-        slots[k].docs.clear();
+        slots[k].local_rows.clear();
+        if (!ms.ok()) {
+          return ms;
+        }
       }
     }
 

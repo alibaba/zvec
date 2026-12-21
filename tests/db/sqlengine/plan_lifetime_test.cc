@@ -34,6 +34,7 @@
 #include "db/sqlengine/executor/flat_bitset.h"
 #include "db/sqlengine/executor/group_key_reader.h"
 #include "db/sqlengine/executor/native_executor.h"
+#include "db/sqlengine/executor/scalar_scan.h"
 #include "db/sqlengine/planner/doc_filter.h"
 #include "db/sqlengine/sqlengine.h"
 #include "zvec/db/collection.h"
@@ -3656,6 +3657,9 @@ TEST(PlanLifetimeTest, BfUncompilableForwardExprBatchedOverForwardReadView) {
         auto ins = col->insert(batch);
         ASSERT_TRUE(ins.has_value()) << ins.error().message();
         batch.clear();
+        if ((i + 1) % 200 == 0) {
+          ASSERT_TRUE(col->flush().ok());
+        }
       }
     }
     ASSERT_TRUE(col->flush().ok());
@@ -3863,6 +3867,7 @@ TEST(PlanLifetimeTest, SmallTopkForwardScanProbeBoundaryNoSkipOrDuplicate) {
       }
     }
     ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->optimize().ok());
     ASSERT_TRUE(col->close().ok());
   }
 
@@ -3904,6 +3909,7 @@ TEST(PlanLifetimeTest, SmallTopkForwardScanProbeBoundaryNoSkipOrDuplicate) {
     auto del = col->delete_({"p8191"});
     ASSERT_TRUE(del.has_value()) << del.error().message();
     ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->optimize().ok());
     ASSERT_TRUE(col->close().ok());
   }
   {
@@ -3984,6 +3990,7 @@ TEST(PlanLifetimeTest,
       }
     }
     ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->optimize().ok());
     ASSERT_TRUE(col->close().ok());
   }
 
@@ -4038,6 +4045,371 @@ TEST(PlanLifetimeTest,
     ASSERT_TRUE(st.has_value());
     EXPECT_EQ(st->doc_count, static_cast<uint64_t>(kTotalDocs - 4));
     ASSERT_TRUE(col->close().ok());
+  }
+}
+
+TEST(PlanLifetimeTest,
+     ParallelScalarScanDefersMaterializationAndMatchesSerialErrors) {
+  ASSERT_TRUE(arrow::compute::Initialize().ok());
+
+  class FailAfterFirstBatchReader : public arrow::RecordBatchReader {
+   public:
+    FailAfterFirstBatchReader(std::shared_ptr<arrow::Schema> schema,
+                              std::shared_ptr<arrow::RecordBatch> first_batch,
+                              bool fail_second_batch)
+        : schema_(std::move(schema)),
+          first_batch_(std::move(first_batch)),
+          fail_second_batch_(fail_second_batch) {}
+
+    std::shared_ptr<arrow::Schema> schema() const override {
+      return schema_;
+    }
+
+    arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch> *out) override {
+      if (step_ == 0) {
+        ++step_;
+        *out = first_batch_;
+        return arrow::Status::OK();
+      }
+      if (step_ == 1 && fail_second_batch_) {
+        ++step_;
+        return arrow::Status::IOError("simulated batch-2 read failure");
+      }
+      *out = nullptr;
+      return arrow::Status::OK();
+    }
+
+   private:
+    std::shared_ptr<arrow::Schema> schema_;
+    std::shared_ptr<arrow::RecordBatch> first_batch_;
+    bool fail_second_batch_;
+    int step_{0};
+  };
+
+  class ParallelTestSegment : public MockSegment {
+   public:
+    using MockSegment::fetch;
+    ParallelTestSegment(std::string prefix, size_t total_rows,
+                        std::vector<int> match_rows, bool fail_second_batch)
+        : prefix_(std::move(prefix)),
+          total_rows_(total_rows),
+          match_rows_(match_rows.begin(), match_rows.end()),
+          fail_second_batch_(fail_second_batch) {}
+
+    mutable std::atomic<int> fetch_calls{0};
+    mutable std::atomic<size_t> fetched_rows{0};
+
+    const IndexFilter::Ptr get_filter() override {
+      return nullptr;
+    }
+
+    uint64_t doc_count_snapshot() const override {
+      return total_rows_;
+    }
+
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &, bool) override {
+      return arrow::Status::NotImplemented("non-view segment");
+    }
+
+    RecordBatchReaderPtr scan(const std::vector<std::string> &) const override {
+      // Batch 1 covers the first 64 rows (containing all configured
+      // match_rows).
+      constexpr int64_t kFirstBatchRows = 64;
+      arrow::Int32Builder tag_b;
+      for (int i = 0; i < kFirstBatchRows; ++i) {
+        if (!tag_b.Append(match_rows_.count(i) ? 1 : 0).ok()) return nullptr;
+      }
+      std::shared_ptr<arrow::Array> tag_arr;
+      if (!tag_b.Finish(&tag_arr).ok()) return nullptr;
+      auto sch = arrow::schema({arrow::field("tag", arrow::int32())});
+      auto batch = arrow::RecordBatch::Make(sch, kFirstBatchRows, {tag_arr});
+      return std::make_shared<FailAfterFirstBatchReader>(
+          std::move(sch), std::move(batch), fail_second_batch_);
+    }
+
+    arrow::Result<TablePtr> fetch(
+        const std::vector<std::string> &columns,
+        const std::vector<int> &indices) const override {
+      fetch_calls.fetch_add(1, std::memory_order_relaxed);
+      fetched_rows.fetch_add(indices.size(), std::memory_order_relaxed);
+      arrow::FieldVector fields;
+      arrow::ArrayVector arrays;
+      for (const auto &col : columns) {
+        if (col == USER_ID) {
+          arrow::StringBuilder b;
+          for (int row : indices) {
+            ARROW_RETURN_NOT_OK(b.Append(prefix_ + "_" + std::to_string(row)));
+          }
+          std::shared_ptr<arrow::Array> arr;
+          ARROW_RETURN_NOT_OK(b.Finish(&arr));
+          fields.push_back(arrow::field(USER_ID, arrow::utf8()));
+          arrays.push_back(std::move(arr));
+        } else if (col == GLOBAL_DOC_ID) {
+          arrow::UInt64Builder b;
+          for (int row : indices) {
+            ARROW_RETURN_NOT_OK(b.Append(static_cast<uint64_t>(row)));
+          }
+          std::shared_ptr<arrow::Array> arr;
+          ARROW_RETURN_NOT_OK(b.Finish(&arr));
+          fields.push_back(arrow::field(GLOBAL_DOC_ID, arrow::uint64()));
+          arrays.push_back(std::move(arr));
+        } else if (col == "tag") {
+          arrow::Int32Builder b;
+          for (int row : indices) {
+            ARROW_RETURN_NOT_OK(b.Append(match_rows_.count(row) ? 1 : 0));
+          }
+          std::shared_ptr<arrow::Array> arr;
+          ARROW_RETURN_NOT_OK(b.Finish(&arr));
+          fields.push_back(arrow::field("tag", arrow::int32()));
+          arrays.push_back(std::move(arr));
+        }
+      }
+      return arrow::Table::Make(arrow::schema(fields), arrays,
+                                static_cast<int64_t>(indices.size()));
+    }
+
+   private:
+    std::string prefix_;
+    size_t total_rows_;
+    std::unordered_set<int> match_rows_;
+    bool fail_second_batch_;
+  };
+
+  auto schema = std::make_shared<CollectionSchema>(
+      "parallel_defer_and_err",
+      std::vector<FieldSchema::Ptr>{
+          std::make_shared<FieldSchema>("tag", DataType::INT32, false)});
+
+  auto make_qinfo = [&](size_t topk) {
+    auto qinfo = std::make_shared<QueryInfo>();
+    qinfo->set_query_topn(topk);
+    qinfo->add_select_item_schema_ptr("tag", schema->get_field("tag"));
+    qinfo->add_forward_filter_schema_ptr("tag", schema->get_field("tag"));
+    auto cond = std::make_shared<QueryRelNode>();
+    cond->set_op(QueryNodeOp::Q_EQ);
+    auto lhs = std::make_shared<QueryIDNode>("tag");
+    lhs->set_op(QueryNodeOp::Q_ID);
+    auto rhs = std::make_shared<QueryConstantNode>("1");
+    rhs->set_op(QueryNodeOp::Q_INT_VALUE);
+    cond->set_left(lhs);
+    cond->set_right(rhs);
+    qinfo->set_filter_cond(cond);
+    return qinfo;
+  };
+
+  // Total 75,000 rows (>= 65,536 parallel threshold).
+  // seg2 (newest) has 0 hits -> triggers parallel window over {seg1, seg0}.
+  // seg1 yields 4 hits; seg0 yields 1 hit in batch 1 then fails on batch 2.
+  {
+    auto seg0 = std::make_shared<ParallelTestSegment>(
+        "s0", 25000, std::vector<int>{5}, /*fail_second_batch=*/true);
+    auto seg1 = std::make_shared<ParallelTestSegment>(
+        "s1", 25000, std::vector<int>{10, 20, 30, 40},
+        /*fail_second_batch=*/false);
+    auto seg2 = std::make_shared<ParallelTestSegment>(
+        "s2", 25000, std::vector<int>{}, /*fail_second_batch=*/false);
+
+    // topk = 5: seg1 supplies 4, seg0 supplies 1 from batch 1 -> exact serial
+    // early-stop before batch 2, so query succeeds with 5 docs and seg0
+    // materializes only 1 row.
+    auto res5 =
+        ScalarScanExecutor::execute(*schema, {seg0, seg1, seg2}, make_qinfo(5));
+    ASSERT_TRUE(res5.has_value()) << res5.error().message();
+    ASSERT_EQ(res5->size(), 5u);
+    EXPECT_EQ((*res5)[0]->pk(), "s1_10");
+    EXPECT_EQ((*res5)[3]->pk(), "s1_40");
+    EXPECT_EQ((*res5)[4]->pk(), "s0_5");
+    EXPECT_EQ(seg0->fetched_rows.load(), 1u);
+
+    // topk = 6: seg1 supplies 4, seg0 needs 2 -> batch 2 error must surface.
+    auto res6 =
+        ScalarScanExecutor::execute(*schema, {seg0, seg1, seg2}, make_qinfo(6));
+    EXPECT_FALSE(res6.has_value());
+  }
+
+  // Deferred materialization memory bound: when seg1 already satisfies topk=5,
+  // seg0 must never materialize any documents (fetch_calls == 0).
+  {
+    auto seg0 = std::make_shared<ParallelTestSegment>(
+        "s0", 25000, std::vector<int>{1, 2, 3, 4, 5, 6},
+        /*fail_second_batch=*/false);
+    auto seg1 = std::make_shared<ParallelTestSegment>(
+        "s1", 25000, std::vector<int>{1, 2, 3, 4, 5, 6},
+        /*fail_second_batch=*/false);
+    auto seg2 = std::make_shared<ParallelTestSegment>(
+        "s2", 25000, std::vector<int>{}, /*fail_second_batch=*/false);
+
+    auto res =
+        ScalarScanExecutor::execute(*schema, {seg0, seg1, seg2}, make_qinfo(5));
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), 5u);
+    EXPECT_EQ(seg1->fetched_rows.load(), 5u);
+    EXPECT_EQ(seg0->fetch_calls.load(), 0);
+    EXPECT_EQ(seg0->fetched_rows.load(), 0u);
+  }
+}
+
+TEST(PlanLifetimeTest, InvertArrowFallbackExponentialRampAndByteBudgetCap) {
+  ASSERT_TRUE(arrow::compute::Initialize().ok());
+
+  class ManyInvertIndexer : public InvertedColumnIndexer {
+   public:
+    explicit ManyInvertIndexer(size_t count)
+        : InvertedColumnIndexer(ctx_), count_(count) {}
+
+    InvertedSearchResult::Ptr search(const std::string &,
+                                     CompareOp) const override {
+      roaring_bitmap_t *bm = roaring_bitmap_create();
+      for (size_t i = 0; i < count_; ++i) {
+        roaring_bitmap_add(bm, static_cast<uint32_t>(i));
+      }
+      return std::make_shared<InvertedSearchResult>(bm);
+    }
+
+   private:
+    RocksdbContext ctx_;
+    size_t count_;
+  };
+
+  class RecordingFallbackSegment : public MockSegment {
+   public:
+    using MockSegment::fetch;
+    RecordingFallbackSegment(size_t count, size_t payload_bytes)
+        : count_(count),
+          payload_bytes_(payload_bytes),
+          inv_(std::make_shared<ManyInvertIndexer>(count)) {}
+
+    mutable std::vector<size_t> fetch_sizes;
+
+    const IndexFilter::Ptr get_filter() override {
+      return nullptr;
+    }
+
+    uint64_t doc_count_snapshot() const override {
+      return count_;
+    }
+
+    InvertedColumnIndexer::Ptr get_scalar_indexer(
+        const std::string &field_name) const override {
+      return field_name == "tag" ? inv_ : nullptr;
+    }
+
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &, bool) override {
+      return arrow::Status::NotImplemented("parquet fallback");
+    }
+
+    arrow::Result<TablePtr> fetch(
+        const std::vector<std::string> &columns,
+        const std::vector<int> &indices) const override {
+      fetch_sizes.push_back(indices.size());
+      if (columns.size() == 1 && columns[0] == "fwd_num") {
+        arrow::Int32Builder b;
+        for (size_t i = 0; i < indices.size(); ++i) {
+          ARROW_RETURN_NOT_OK(b.Append(0));
+        }
+        std::shared_ptr<arrow::Array> arr;
+        ARROW_RETURN_NOT_OK(b.Finish(&arr));
+        return arrow::Table::Make(
+            arrow::schema({arrow::field("fwd_num", arrow::int32())}),
+            {std::move(arr)}, static_cast<int64_t>(indices.size()));
+      }
+      arrow::StringBuilder b;
+      const std::string pad(payload_bytes_, 'a');
+      for (size_t i = 0; i < indices.size(); ++i) {
+        ARROW_RETURN_NOT_OK(b.Append(pad));
+      }
+      std::shared_ptr<arrow::Array> arr;
+      ARROW_RETURN_NOT_OK(b.Finish(&arr));
+      return arrow::Table::Make(
+          arrow::schema({arrow::field("payload", arrow::utf8())}),
+          {std::move(arr)}, static_cast<int64_t>(indices.size()));
+    }
+
+   private:
+    size_t count_;
+    size_t payload_bytes_;
+    InvertedColumnIndexer::Ptr inv_;
+  };
+
+  auto inv_params = std::make_shared<InvertIndexParams>(true);
+  auto schema = std::make_shared<CollectionSchema>(
+      "invert_ramp_budget",
+      std::vector<FieldSchema::Ptr>{
+          std::make_shared<FieldSchema>("tag", DataType::INT32, false,
+                                        inv_params),
+          std::make_shared<FieldSchema>("fwd_num", DataType::INT32, false),
+          std::make_shared<FieldSchema>("payload", DataType::STRING, false),
+      });
+
+  auto make_qinfo = [&](const std::string &fwd_col, QueryNodeOp op,
+                        const std::string &rhs_val, QueryNodeOp val_op) {
+    auto qinfo = std::make_shared<QueryInfo>();
+    qinfo->set_query_topn(10);
+    qinfo->add_select_item_schema_ptr("tag", schema->get_field("tag"));
+    auto inv_cond = std::make_shared<QueryRelNode>();
+    inv_cond->set_op(QueryNodeOp::Q_EQ);
+    auto il = std::make_shared<QueryIDNode>("tag");
+    il->set_op(QueryNodeOp::Q_ID);
+    auto ir = std::make_shared<QueryConstantNode>("1");
+    ir->set_op(QueryNodeOp::Q_INT_VALUE);
+    inv_cond->set_left(il);
+    inv_cond->set_right(ir);
+    qinfo->set_invert_cond(inv_cond);
+
+    qinfo->add_forward_filter_schema_ptr(fwd_col, schema->get_field(fwd_col));
+    auto fwd_cond = std::make_shared<QueryRelNode>();
+    fwd_cond->set_op(op);
+    auto fl = std::make_shared<QueryIDNode>(fwd_col);
+    fl->set_op(QueryNodeOp::Q_ID);
+    auto fr = std::make_shared<QueryConstantNode>(rhs_val);
+    fr->set_op(val_op);
+    fwd_cond->set_left(fl);
+    fwd_cond->set_right(fr);
+    qinfo->set_filter_cond(fwd_cond);
+    return qinfo;
+  };
+
+  // Subtest A: Narrow INT32 filter column with 0 matches ramps exponentially
+  // 256 -> 512 -> 1024 -> 2048 -> 4096 -> 8192 -> 16384.
+  {
+    constexpr size_t kCandidates = 40000;
+    auto seg = std::make_shared<RecordingFallbackSegment>(kCandidates, 0);
+    auto res = ScalarScanExecutor::execute(
+        *schema, {seg},
+        make_qinfo("fwd_num", QueryNodeOp::Q_EQ, "999",
+                   QueryNodeOp::Q_INT_VALUE));
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_TRUE(res->empty());
+    ASSERT_GE(seg->fetch_sizes.size(), 7u);
+    EXPECT_EQ(seg->fetch_sizes[0], 256u);
+    EXPECT_EQ(seg->fetch_sizes[1], 512u);
+    EXPECT_EQ(seg->fetch_sizes[2], 1024u);
+    EXPECT_EQ(seg->fetch_sizes[3], 2048u);
+    EXPECT_EQ(seg->fetch_sizes[4], 4096u);
+    EXPECT_EQ(seg->fetch_sizes[5], 8192u);
+    EXPECT_EQ(seg->fetch_sizes[6], 16384u);
+  }
+
+  // Subtest B: Wide 128 KiB STRING filter column (~32 MiB / 128 KiB = 256
+  // rows) persists its byte-budget cap across batches so exponential ramp never
+  // inflates fetches toward 16384 rows (which would take 2 GiB).
+  {
+    constexpr size_t kCandidates = 1500;
+    auto seg =
+        std::make_shared<RecordingFallbackSegment>(kCandidates, 128 * 1024);
+    auto res = ScalarScanExecutor::execute(
+        *schema, {seg},
+        make_qinfo("payload", QueryNodeOp::Q_EQ, "nomatch",
+                   QueryNodeOp::Q_STRING_VALUE));
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_TRUE(res->empty());
+    ASSERT_GE(seg->fetch_sizes.size(), 5u);
+    for (size_t sz : seg->fetch_sizes) {
+      EXPECT_LE(sz, 256u)
+          << "Expected persistent 32 MiB byte budget to cap wide-column batch";
+    }
   }
 }
 

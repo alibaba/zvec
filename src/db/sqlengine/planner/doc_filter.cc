@@ -40,6 +40,62 @@ Status status_from_arrow(const arrow::Status &status, const char *prefix) {
 
 constexpr size_t kMaxBfFetchBatchRows = 4096;
 constexpr size_t kTargetBfFetchBatchBytes = 32 * 1024 * 1024;  // 32 MiB
+// Cap per-batch gathered bytes well below Arrow's 2 GiB 32-bit offset limit so
+// cross-chunk arrow::Concatenate never overflows offsets (which returns Invalid
+// in Arrow 21 rather than CapacityError) and first-batch memory stays bounded.
+constexpr size_t kMaxBfGatherBatchBytes = 64 * 1024 * 1024;  // 64 MiB
+
+Status append_matching_bf_ids_from_datum(const arrow::Datum &datum,
+                                         const uint32_t *batch_ids,
+                                         size_t expected_rows,
+                                         std::vector<uint64_t> *surviving) {
+  if (datum.is_scalar()) {
+    if (datum.type()->id() != arrow::Type::BOOL) {
+      return Status::InternalError("Forward filter expression is not boolean");
+    }
+    const auto &scalar = datum.scalar_as<arrow::BooleanScalar>();
+    if (scalar.is_valid && scalar.value) {
+      for (size_t i = 0; i < expected_rows; ++i) {
+        surviving->push_back(batch_ids[i]);
+      }
+    }
+    return Status::OK();
+  }
+  if (datum.is_array()) {
+    if (datum.type()->id() != arrow::Type::BOOL) {
+      return Status::InternalError("Forward filter expression is not boolean");
+    }
+    auto bool_arr =
+        std::static_pointer_cast<arrow::BooleanArray>(datum.make_array());
+    if (bool_arr->length() != static_cast<int64_t>(expected_rows)) {
+      return Status::InternalError("BF forward filter length mismatch");
+    }
+    for (size_t pos = 0; pos < expected_rows; pos += 64) {
+      const size_t chunk = std::min<size_t>(64, expected_rows - pos);
+      uint64_t word = bit_detail::load_arrow_bool_match_word(
+          *bool_arr, static_cast<int64_t>(pos), chunk);
+      while (word != 0) {
+        const uint32_t bit = bit_detail::ctz64(word);
+        surviving->push_back(batch_ids[pos + bit]);
+        word &= (word - 1);
+      }
+    }
+    return Status::OK();
+  }
+  return Status::InternalError("Forward filter expression is not boolean");
+}
+
+size_t compute_next_bf_batch_limit(size_t current_rows, int64_t batch_bytes,
+                                   size_t max_rows) {
+  if (current_rows == 0 || batch_bytes <= 0) {
+    return max_rows;
+  }
+  const size_t bytes = static_cast<size_t>(batch_bytes);
+  const size_t avg_row_bytes =
+      std::max<size_t>(1, (bytes + current_rows - 1) / current_rows);
+  const size_t target_rows = kTargetBfFetchBatchBytes / avg_row_bytes;
+  return std::clamp<size_t>(target_rows, size_t{1}, max_rows);
+}
 
 Status validate_invert_result_max_id(const InvertedSearchResult &inv,
                                      uint64_t num_rows) {
@@ -65,7 +121,7 @@ Status validate_invert_result_max_id(const InvertedSearchResult &inv,
 
 arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
     const ForwardColumn &col, const uint32_t *ids, size_t n,
-    arrow::compute::ExecContext *exec_ctx) {
+    size_t max_batch_bytes, arrow::compute::ExecContext *exec_ctx) {
   if (col.layout() == ForwardColumn::Layout::kRowId) {
     ARROW_ASSIGN_OR_RAISE(
         auto buf,
@@ -83,6 +139,9 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
   local_offsets.reserve(n);
   std::vector<std::shared_ptr<arrow::Array>> pieces;
   const auto take_opts = arrow::compute::TakeOptions::NoBoundsCheck();
+  const auto layout = col.layout();
+  const bool check_budget = (n > 1 && max_batch_bytes > 0);
+  uint64_t accumulated_bytes = 0;
 
   size_t i = 0;
   while (i < n) {
@@ -105,6 +164,38 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
       local_offsets.push_back(loc->offset);
       ++i;
     }
+
+    // Pre-check variable-width binary/string payload bytes from Span offsets
+    // before invoking Take so wide batches split before allocating huge buffers
+    // or overflowing 32-bit offsets during cross-chunk concatenation.
+    if (check_budget && (layout == ForwardColumn::Layout::kBinary ||
+                         layout == ForwardColumn::Layout::kLargeBinary)) {
+      const auto &span = col.spans()[static_cast<size_t>(chunk_idx)];
+      uint64_t run_bytes = 0;
+      if (layout == ForwardColumn::Layout::kBinary && span.offsets != nullptr) {
+        const auto *offs = reinterpret_cast<const int32_t *>(span.offsets);
+        for (int64_t off : local_offsets) {
+          const int64_t abs_idx = span.offset + off;
+          run_bytes += static_cast<uint64_t>(offs[abs_idx + 1] - offs[abs_idx]);
+          if (accumulated_bytes + run_bytes > max_batch_bytes) {
+            return arrow::Status::CapacityError(
+                "BF gather batch exceeds byte budget before Take");
+          }
+        }
+      } else if (layout == ForwardColumn::Layout::kLargeBinary &&
+                 span.offsets != nullptr) {
+        const auto *offs = reinterpret_cast<const int64_t *>(span.offsets);
+        for (int64_t off : local_offsets) {
+          const int64_t abs_idx = span.offset + off;
+          run_bytes += static_cast<uint64_t>(offs[abs_idx + 1] - offs[abs_idx]);
+          if (accumulated_bytes + run_bytes > max_batch_bytes) {
+            return arrow::Status::CapacityError(
+                "BF gather batch exceeds byte budget before Take");
+          }
+        }
+      }
+    }
+
     auto idx_buf = arrow::Buffer::Wrap(
         local_offsets.data(), static_cast<int64_t>(local_offsets.size()));
     arrow::Int64Array idx_arr(static_cast<int64_t>(local_offsets.size()),
@@ -112,6 +203,14 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
     ARROW_ASSIGN_OR_RAISE(
         auto piece, arrow::compute::Take(*col.arrays()[chunk_idx], idx_arr,
                                          take_opts, exec_ctx));
+    const int64_t piece_bytes = arrow::util::TotalBufferSize(*piece);
+    if (piece_bytes > 0) {
+      accumulated_bytes += static_cast<uint64_t>(piece_bytes);
+    }
+    if (check_budget && accumulated_bytes > max_batch_bytes) {
+      return arrow::Status::CapacityError(
+          "BF gather batch exceeds byte budget before Concatenate");
+    }
     if (pieces.empty() && i == n) {
       return piece;
     }
@@ -122,7 +221,8 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
 
 // Batch-evaluate an uncompilable `bound_expr` directly against a sealed IPC
 // ForwardReadView for BF candidate IDs without per-row scalar execution or
-// full-column concatenation. Handles Arrow CapacityError via halving backoff.
+// full-column concatenation. Handles byte-budget / CapacityError halving
+// backoff before cross-chunk concatenation can overflow Arrow 32-bit offsets.
 Status filter_bf_ids_via_forward_view(
     const ForwardReadView &view, const arrow::compute::Expression &bound_expr,
     const std::vector<uint32_t> &ids, std::vector<uint64_t> *surviving) {
@@ -139,15 +239,8 @@ Status filter_bf_ids_via_forward_view(
       return status_from_arrow(eval_res.status(),
                                "Execute BF forward filter expression failed: ");
     }
-    auto datum = eval_res.MoveValueUnsafe();
-    if (!datum.is_scalar() || datum.type()->id() != arrow::Type::BOOL) {
-      return Status::InternalError("Forward filter expression is not boolean");
-    }
-    const auto &scalar = datum.scalar_as<arrow::BooleanScalar>();
-    if (scalar.is_valid && scalar.value) {
-      surviving->assign(ids.begin(), ids.end());
-    }
-    return Status::OK();
+    return append_matching_bf_ids_from_datum(eval_res.MoveValueUnsafe(),
+                                             ids.data(), ids.size(), surviving);
   }
 
   size_t batch_limit = std::min(ids.size(), kMaxBfFetchBatchRows);
@@ -161,8 +254,12 @@ Status filter_bf_ids_via_forward_view(
     int64_t batch_bytes = 0;
     bool capacity_retry = false;
     for (int c = 0; c < num_cols; ++c) {
+      const size_t remaining_budget =
+          static_cast<size_t>(batch_bytes) < kMaxBfGatherBatchBytes
+              ? (kMaxBfGatherBatchBytes - static_cast<size_t>(batch_bytes))
+              : size_t{0};
       auto arr_res = gather_rows_from_forward_column(
-          *view.column(c), ids.data() + off, n, &exec_ctx);
+          *view.column(c), ids.data() + off, n, remaining_budget, &exec_ctx);
       if (!arr_res.ok()) {
         if (arr_res.status().IsCapacityError() && n > 1) {
           batch_limit = std::max<size_t>(1, n / 2);
@@ -175,6 +272,11 @@ Status filter_bf_ids_via_forward_view(
       }
       auto arr = arr_res.MoveValueUnsafe();
       batch_bytes += arrow::util::TotalBufferSize(*arr);
+      if (n > 1 && static_cast<size_t>(batch_bytes) > kMaxBfGatherBatchBytes) {
+        batch_limit = std::max<size_t>(1, n / 2);
+        capacity_retry = true;
+        break;
+      }
       col_datums.emplace_back(std::move(arr));
     }
     if (capacity_retry) {
@@ -189,49 +291,16 @@ Status filter_bf_ids_via_forward_view(
       return status_from_arrow(eval_res.status(),
                                "Execute BF forward filter expression failed: ");
     }
-    auto datum = eval_res.MoveValueUnsafe();
-    if (datum.is_scalar()) {
-      if (datum.type()->id() != arrow::Type::BOOL) {
-        return Status::InternalError(
-            "Forward filter expression is not boolean");
-      }
-      const auto &scalar = datum.scalar_as<arrow::BooleanScalar>();
-      if (scalar.is_valid && scalar.value) {
-        for (size_t i = 0; i < n; ++i) {
-          surviving->push_back(ids[off + i]);
-        }
-      }
-    } else if (datum.is_array()) {
-      if (datum.type()->id() != arrow::Type::BOOL) {
-        return Status::InternalError(
-            "Forward filter expression is not boolean");
-      }
-      auto bool_arr =
-          std::static_pointer_cast<arrow::BooleanArray>(datum.make_array());
-      if (bool_arr->length() != static_cast<int64_t>(n)) {
-        return Status::InternalError("Forward filter result length mismatch");
-      }
-      for (size_t base = 0; base < n; base += 64) {
-        const size_t cnt = std::min<size_t>(64, n - base);
-        uint64_t word = bit_detail::load_arrow_bool_match_word(
-            *bool_arr, static_cast<int64_t>(base), cnt);
-        while (word != 0) {
-          const uint32_t bit = bit_detail::ctz64(word);
-          surviving->push_back(ids[off + base + bit]);
-          word &= (word - 1);
-        }
-      }
-    } else {
-      return Status::InternalError("Forward filter expression is not boolean");
+    auto s = append_matching_bf_ids_from_datum(eval_res.MoveValueUnsafe(),
+                                               ids.data() + off, n, surviving);
+    if (!s.ok()) {
+      return s;
     }
 
     off += n;
     if (off < ids.size() && batch_bytes > 0) {
-      const size_t bytes = static_cast<size_t>(batch_bytes);
-      const size_t avg_row_bytes = std::max<size_t>(1, (bytes + n - 1) / n);
-      const size_t target_rows = kTargetBfFetchBatchBytes / avg_row_bytes;
       batch_limit =
-          std::clamp<size_t>(target_rows, size_t{1}, kMaxBfFetchBatchRows);
+          compute_next_bf_batch_limit(n, batch_bytes, kMaxBfFetchBatchRows);
     }
   }
   return Status::OK();
@@ -290,8 +359,8 @@ Status filter_bf_ids_via_arrow_batch(
     if (!bound_expr.has_value()) {
       auto bind_res = unbound_expr.Bind(*table->schema());
       if (!bind_res.ok()) {
-        return Status::InternalError("Bind forward filter failed: ",
-                                     bind_res.status().ToString());
+        return status_from_arrow(bind_res.status(),
+                                 "Bind forward filter failed: ");
       }
       bound_expr = bind_res.MoveValueUnsafe();
       if (!bound_expr->type() ||
@@ -320,44 +389,11 @@ Status filter_bf_ids_via_arrow_batch(
         return status_from_arrow(
             eval_res.status(), "Execute BF forward filter expression failed: ");
       }
-      auto datum = eval_res.MoveValueUnsafe();
-      if (datum.is_scalar()) {
-        if (datum.type()->id() != arrow::Type::BOOL) {
-          return Status::InternalError(
-              "Forward filter expression is not boolean");
-        }
-        const auto &scalar = datum.scalar_as<arrow::BooleanScalar>();
-        if (scalar.is_valid && scalar.value) {
-          for (int64_t i = 0; i < rows; ++i) {
-            surviving->push_back(
-                ids[off + local_base + static_cast<size_t>(i)]);
-          }
-        }
-      } else if (datum.is_array()) {
-        if (datum.type()->id() != arrow::Type::BOOL) {
-          return Status::InternalError(
-              "Forward filter expression is not boolean");
-        }
-        auto bool_arr =
-            std::static_pointer_cast<arrow::BooleanArray>(datum.make_array());
-        if (bool_arr->length() != rows) {
-          return Status::InternalError("BF forward filter length mismatch");
-        }
-        for (int64_t pos = 0; pos < rows; pos += 64) {
-          const size_t chunk =
-              static_cast<size_t>(std::min<int64_t>(64, rows - pos));
-          uint64_t word =
-              bit_detail::load_arrow_bool_match_word(*bool_arr, pos, chunk);
-          while (word != 0) {
-            const uint32_t bit = bit_detail::ctz64(word);
-            surviving->push_back(
-                ids[off + local_base + static_cast<size_t>(pos) + bit]);
-            word &= (word - 1);
-          }
-        }
-      } else {
-        return Status::InternalError(
-            "Forward filter expression is not boolean");
+      auto as = append_matching_bf_ids_from_datum(
+          eval_res.MoveValueUnsafe(), ids.data() + off + local_base,
+          static_cast<size_t>(rows), surviving);
+      if (!as.ok()) {
+        return as;
       }
       local_base += static_cast<size_t>(rows);
     }
@@ -367,11 +403,8 @@ Status filter_bf_ids_via_arrow_batch(
     off += n;
 
     if (off < ids.size() && table_bytes > 0) {
-      const size_t bytes = static_cast<size_t>(table_bytes);
-      const size_t avg_row_bytes = std::max<size_t>(1, (bytes + n - 1) / n);
-      const size_t target_rows = kTargetBfFetchBatchBytes / avg_row_bytes;
       batch_limit =
-          std::clamp<size_t>(target_rows, size_t{1}, kMaxBfFetchBatchRows);
+          compute_next_bf_batch_limit(n, table_bytes, kMaxBfFetchBatchRows);
     }
   }
   return Status::OK();
@@ -468,8 +501,8 @@ Status DocFilter::prepare_per_candidate_forward(bool with_deletion) {
   }
   auto bind_res = forward_filter_expr_->Bind(*schema);
   if (!bind_res.ok()) {
-    return Status::InternalError("Bind forward filter expression failed: ",
-                                 bind_res.status().ToString());
+    return status_from_arrow(bind_res.status(),
+                             "Bind forward filter expression failed: ");
   }
   auto bound = bind_res.MoveValueUnsafe();
   if (!bound.type() || bound.type()->id() != arrow::Type::BOOL) {
@@ -515,8 +548,8 @@ Status DocFilter::evaluate_precomputed_via_arrow() {
   refresh_live_deletion();
   auto bind_res = forward_filter_expr_->Bind(*reader->schema());
   if (!bind_res.ok()) {
-    return Status::InternalError("Bind forward filter expression failed: ",
-                                 bind_res.status().ToString());
+    return status_from_arrow(bind_res.status(),
+                             "Bind forward filter expression failed: ");
   }
   auto bound = bind_res.MoveValueUnsafe();
   if (!bound.type() || bound.type()->id() != arrow::Type::BOOL) {
@@ -625,9 +658,8 @@ Status DocFilter::prepare_precomputed_forward(bool with_deletion) {
       if (total_rows > 0 && inv_count * 32 < total_rows) {
         auto bind_res = forward_filter_expr_->Bind(*state.schema);
         if (!bind_res.ok()) {
-          return Status::InternalError(
-              "Bind forward filter expression failed: ",
-              bind_res.status().ToString());
+          return status_from_arrow(bind_res.status(),
+                                   "Bind forward filter expression failed: ");
         }
         auto bound = bind_res.MoveValueUnsafe();
         if (!bound.type() || bound.type()->id() != arrow::Type::BOOL) {
