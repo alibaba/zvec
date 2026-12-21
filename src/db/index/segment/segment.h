@@ -137,6 +137,18 @@ class Segment {
     std::function<void()> release_handles;
     std::function<void()> retire;
   };
+
+  virtual Status check_add_column_block_id_headroom(
+      const FieldSchema::Ptr & /*column_schema*/) const {
+    return Status::OK();
+  }
+
+  virtual Status check_alter_column_block_id_headroom(
+      const std::string & /*column_name*/,
+      const FieldSchema::Ptr & /*new_column_schema*/) const {
+    return Status::OK();
+  }
+
   virtual Status add_column(FieldSchema::Ptr column_schema,
                             const std::string &expression,
                             const AddColumnOptions &options,

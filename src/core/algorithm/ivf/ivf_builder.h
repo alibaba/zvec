@@ -300,7 +300,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   int validate_borrowed_source(bool check_layout = true) const;
 
   //! Prepare the quantizer for inverted index
-  int prepare_quantizer(IndexThreads *threads);
+  int prepare_quantizer(IndexThreads *threads, bool budgeted);
 
   //! Quantize the centrods list
   int quantize_centroids();

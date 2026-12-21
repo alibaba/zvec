@@ -220,7 +220,9 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
                                 options.stop_flag);
   for (const auto &index : indexes) {
     if (!index || index.get() == this) return core::IndexError_InvalidArgument;
-    const auto &meta = index->index_searcher()->meta();
+    auto source = index->index_searcher();
+    if (!source) return core::IndexError_NoReady;
+    const auto &meta = source->meta();
     // Borrow encoded records only when they mean exactly the same thing to
     // both indexes, including cosine's normalized values and norm tail.
     if (meta.quantizer_name() != "Fp32Quantizer" ||

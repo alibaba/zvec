@@ -61,6 +61,10 @@ class BufferPoolForwardStore
       const std::vector<std::string> &columns,
       const std::vector<int> &indices) override;
 
+  arrow::Result<TablePtr> fetch_result(const std::vector<std::string> &columns,
+                                       const std::vector<int> &indices,
+                                       bool allow_copy_oom_stream_retry);
+
   struct FetchBlock {
     BufferPoolForwardStore *store;
     // (request output position, block-local row)
@@ -75,7 +79,8 @@ class BufferPoolForwardStore
 
   static arrow::Result<TablePtr> fetch_blocks_result(
       const std::vector<std::string> &columns,
-      const std::vector<FetchBlock> &blocks, int row_count);
+      const std::vector<FetchBlock> &blocks, int row_count,
+      bool allow_copy_oom_stream_retry = true);
 
   /// Fetch specific columns and row indices from the data source
   /// \param columns The list of column names to fetch
@@ -100,6 +105,15 @@ class BufferPoolForwardStore
       const std::vector<std::string> &columns,
       const std::shared_ptr<arrow::Schema> &schema, int index,
       std::optional<uint64_t> known_doc_id = std::nullopt);
+
+  // Materializes a column subset for one row directly into `doc`, releasing
+  // each column's Arrow buffers before reading the next. Used by both single-
+  // and multi-file buffered direct-doc fetches. Returns OK(false) when the
+  // fast path is inapplicable, or an error Status on read failure.
+  arrow::Result<bool> fetch_doc_fields_result(
+      const std::vector<std::string> &columns,
+      const std::vector<std::shared_ptr<arrow::Field>> &fields, int index,
+      std::optional<uint64_t> known_doc_id, Doc *doc);
 
   /// Scan specified columns from the data source
   /// \param columns The list of column names to scan

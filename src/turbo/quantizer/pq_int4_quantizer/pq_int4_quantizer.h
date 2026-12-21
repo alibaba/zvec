@@ -21,8 +21,8 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_meta.h>
 // Rooted at src/ so this header stays includable from core (ivf_entity).
-#include <turbo/quantizer/common/pq_model.h>
 #include <turbo/quantizer/common/pq_quantizer/precompute_table_quantizer.h>
+#include <turbo/quantizer/common/pq_sdc.h>
 #include <turbo/quantizer/quantizer.h>
 
 namespace zvec {
@@ -45,9 +45,8 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
  public:
   PqInt4Quantizer() : Quantizer(QuantizeType::kPQ) {}
 
-  ~PqInt4Quantizer() override = default;
-
   int init(const IndexMeta &meta, const ailego::Params &params) override;
+  int configure(const IndexMeta &meta, const ailego::Params &params) override;
 
   const IndexMeta &meta() const override {
     return meta_;
@@ -74,10 +73,7 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   // Rebuild the centroid-pair table for SDC before graph inserts.
   // Read-only ADC queries use their own LUT and do not need this table.
   int prepare_build() override {
-    if (!model_.dist_table || model_.dist_table->empty()) {
-      compute_dist_table(model_);
-    }
-    return 0;
+    return PqSdc::Prepare(*this);
   }
 
   size_t quantized_datapoint_vector_length() const override {
@@ -117,6 +113,11 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   DistanceImpl distance(const void *query,
                         const IndexQueryMeta &qmeta) const override;
 
+  DistanceImpl distance_owned(DistanceImpl::Query query,
+                              const IndexQueryMeta &) const override {
+    return DistanceImpl(adc_fn_, batch_adc_fn_, std::move(query), num_chunk_);
+  }
+
   DistanceImpl sym_distance(const void *query,
                             const IndexQueryMeta &qmeta) const;
 
@@ -149,6 +150,8 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   }
 
   int serialize(std::string *out) const override;
+  size_t serialized_size() const override;
+  int serialize_to(const SerializationSink &sink) const override;
 
   int deserialize(std::string &in) override;
 
@@ -156,6 +159,8 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
  private:
   friend struct PqTraining;
+  friend struct PqSdc;
+  int load_model(const void *data, size_t len);
   size_t chunk_dim(size_t) const {
     return sub_dim_;
   }
@@ -177,9 +182,6 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   //! Subtract the pre-computed global mean from a single vector.
   template <typename T>
   void subtract_center(T *vec) const;
-
-  //! Compute the centroid-to-centroid distance table for SDC.
-  void compute_dist_table(PqModel &model) const;
 
   //! Compute ||c_m[j]||^2 for every sub-centroid, consumed by
   //! build_centroid_distance_table().  Built in train() and deserialize().

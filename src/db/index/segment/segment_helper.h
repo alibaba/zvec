@@ -13,15 +13,21 @@
 // limitations under the License.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <variant>
 #include <roaring.hh>
 #include <arrow/record_batch.h>
 #include <arrow/status.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/db/index_params.h>
 #include "db/common/unpublished_artifact_guard.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
@@ -59,6 +65,73 @@ inline bool CanReuseInsertTimeQuantizedVectors(
   return quantize_type == QuantizeType::FP16 ||
          quantize_type == QuantizeType::INT8 ||
          quantize_type == QuantizeType::INT4;
+}
+
+// Both segment and block names use canonical decimal uint32 IDs.
+inline bool ParseStorageId(std::string_view text, uint32_t *id) {
+  if (text.empty() || (text.size() > 1 && text.front() == '0')) return false;
+  const char *end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, *id);
+  return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+// Only the engine's exact <vector field>.(q)index.<id>.proxima names are
+// candidates. Other files alongside the blocks belong to their owners.
+inline bool ParseVectorBlockFile(const std::filesystem::path &name,
+                                 const CollectionSchema &schema, BlockID *id) {
+  if (name.extension() != ".proxima") return false;
+  auto stem = name.stem();
+  const auto number = ailego::FileHelper::PathToUtf8(stem.extension());
+  if (number.size() < 2 ||
+      !ParseStorageId(std::string_view(number).substr(1), id))
+    return false;
+  const auto prefix = stem.stem();
+  return (prefix.extension() == ".index" || prefix.extension() == ".qindex") &&
+         schema.get_vector_field(ailego::FileHelper::PathToUtf8(prefix.stem()));
+}
+
+inline bool ParseZvecBlockId(const std::filesystem::path &name,
+                             const CollectionSchema &schema, BlockID *out) {
+  const auto ext = name.extension();
+  if (ext == ".proxima") return ParseVectorBlockFile(name, schema, out);
+  const auto stem = name.stem();
+  if (ext == ".wal") {
+    return ParseStorageId(ailego::FileHelper::PathToUtf8(stem), out);
+  }
+
+  const auto prefix = stem.stem();
+  if (((ext == ".ipc" || ext == ".parquet") && prefix == "scalar") ||
+      (ext == ".rocksdb" && (prefix == "scalar.index" || prefix == "fts"))) {
+    const auto number = ailego::FileHelper::PathToUtf8(stem.extension());
+    return number.size() > 1 &&
+           ParseStorageId(std::string_view(number).substr(1), out);
+  }
+  return false;
+}
+
+template <typename Iter>
+Status ScanMaxZvecBlockIdFromIterator(Iter it, Iter end, std::error_code &ec,
+                                      const CollectionSchema &schema,
+                                      BlockID *max_block_id) {
+  if (ec) {
+    return Status::InternalError("Failed to enumerate segment directory: ",
+                                 ec.message());
+  }
+  BlockID scanned_max = *max_block_id;
+  for (; it != end; it.increment(ec)) {
+    BlockID disk_id = 0;
+    if (ParseZvecBlockId(it->path().filename(), schema, &disk_id)) {
+      scanned_max = std::max(scanned_max, disk_id);
+    }
+  }
+  // directory_iterator::increment(ec) transitions `it` to `end` on error, so
+  // mid-iteration failures must be checked after the loop exits.
+  if (ec) {
+    return Status::InternalError("Failed to iterate segment directory: ",
+                                 ec.message());
+  }
+  *max_block_id = scanned_max;
+  return Status::OK();
 }
 
 }  // namespace segment_detail
