@@ -931,6 +931,8 @@ Status MemForwardStore::flush_locked(bool consume) try {
   }
   return Status::OK();
 } catch (const std::bad_alloc &) {
+  // Only the buffered Parquet writer translates allocation failures to status.
+  if (format_ != FileFormat::PARQUET) throw;
   reset_writer();
   return Status(StatusCode::RESOURCE_EXHAUSTED,
                 "Insufficient memory to flush forward store");
@@ -966,6 +968,7 @@ Status MemForwardStore::close(bool keep_batches) {
     }
     return Status::OK();
   } catch (const std::bad_alloc &) {
+    if (format_ != FileFormat::PARQUET) throw;
     reset_writer();
     return Status(StatusCode::RESOURCE_EXHAUSTED,
                   "Insufficient memory to close forward store");
