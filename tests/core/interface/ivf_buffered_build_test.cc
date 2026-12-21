@@ -21,6 +21,7 @@ class CollectPressureIVFIndex : public IVFIndex {
  public:
   using Index::init;
   bool apply_pressure{false};
+  bool drop_vector{false};
 
  protected:
   int _collect_dense_result(const VectorData &query,
@@ -29,9 +30,14 @@ class CollectPressureIVFIndex : public IVFIndex {
                             SearchResult *result,
                             core::IndexContext::Pointer &context) override {
     ailego::MemoryReservation filler;
+    if (drop_vector && !context->result().empty()) {
+      // A missing fetched row must not be hidden by another storage read.
+      auto &doc = context->mutable_result(0)->front();
+      doc = core::IndexDocument(doc.key(), doc.score());
+    }
     if (apply_pressure) {
       // The hit payload is already allocated. Leave no room for the
-      // provider's per-row copy, even after reclaiming cold cache entries.
+      // decoding workspace, even after reclaiming cold cache entries.
       auto &pool = ailego::MemoryLimitPool::get_instance();
       auto &queue = ailego::BlockEvictionQueue::get_instance();
       for (int i = 0; i < 16; ++i)
@@ -93,10 +99,30 @@ TEST(IVFBufferedBuildTest, FlushWhilePublishedReaderAwaitsRetry) {
   ASSERT_EQ(32u, index->get_doc_count());
   EXPECT_EQ(core::IndexError_NoReady, index->flush());
   ASSERT_EQ(0, probe->set_header_offset(0));
+  {
+    ailego::MemoryReservation filler;
+    filler.add(pool.available());
+    EXPECT_EQ(core::IndexError_NoMemory, index->train());
+    EXPECT_FALSE(index->is_trained());
+    EXPECT_EQ(32u, index->get_doc_count());
+  }
   ASSERT_EQ(0, index->train());
   EXPECT_EQ(32u, index->get_doc_count());
   EXPECT_EQ(0, index->flush());
   EXPECT_EQ(0, index->close());
+
+  auto reader = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, reader);
+  const StorageOptions options{StorageOptions::StorageType::kBufferPool, false,
+                               true};
+  {
+    ailego::MemoryReservation filler;
+    filler.add(pool.available());
+    EXPECT_EQ(core::IndexError_NoMemory, reader->open(file, options));
+  }
+  ASSERT_EQ(0, reader->open(file, options));
+  EXPECT_EQ(32u, reader->get_doc_count());
+  EXPECT_EQ(0, reader->close());
 }
 
 TEST(IVFBufferedBuildTest, CloseReleasesContextsWhileQueryWorkerIsIdle) {
@@ -147,6 +173,18 @@ TEST(IVFBufferedBuildTest, CloseReleasesContextsWhileQueryWorkerIsIdle) {
                   index->search(VectorData{DenseVector{row}}, query, &result));
         ASSERT_EQ(1u, result.doc_list_.size());
         EXPECT_EQ(7u, result.doc_list_[0].key());
+
+        query->fetch_vector = true;
+        query->is_linear = !reopen;
+        if (reopen) {
+          query->bf_pks = std::make_shared<std::vector<uint64_t>>(1, 7);
+        }
+        int64_t id = -1;
+        float score = -1;
+        ASSERT_EQ(0, index->search_internal_ids(VectorData{DenseVector{row}},
+                                                query, &id, &score));
+        EXPECT_EQ(7, id);
+        EXPECT_FLOAT_EQ(result.doc_list_[0].score(), score);
       };
       std::promise<void> done, release;
       std::thread worker([&] {
@@ -309,6 +347,12 @@ TEST(IVFBufferedBuildTest, ExternalLabelSortPreservesOriginalVectorOrder) {
                         .with_fetch_vector(true)
                         .build();
       SearchResult result;
+      probe->drop_vector = true;
+      EXPECT_EQ(core::IndexError_ReadData,
+                reader->search(query, params, &result));
+      EXPECT_TRUE(result.doc_list_.empty());
+      EXPECT_TRUE(result.reverted_vector_list_.empty());
+      probe->drop_vector = false;
       probe->apply_pressure = true;
       EXPECT_EQ(core::IndexError_NoMemory,
                 reader->search(query, params, &result));
@@ -317,7 +361,13 @@ TEST(IVFBufferedBuildTest, ExternalLabelSortPreservesOriginalVectorOrder) {
       probe->apply_pressure = false;
       ASSERT_EQ(0, reader->search(query, params, &result));
       EXPECT_EQ(64u, result.doc_list_.size());
-      EXPECT_EQ(64u, result.reverted_vector_list_.size());
+      ASSERT_EQ(64u, result.reverted_vector_list_.size());
+      for (size_t i = 0; i < result.doc_list_.size(); ++i) {
+        fill(rows - result.doc_list_[i].key() / 2, row);
+        const auto &decoded = result.reverted_vector_list_[i];
+        ASSERT_EQ(sizeof(row), decoded.size());
+        EXPECT_EQ(0, std::memcmp(row, decoded.data(), sizeof(row)));
+      }
       ASSERT_EQ(0, reader->close());
     }
     ASSERT_TRUE(std::filesystem::remove(directory / "index"));
