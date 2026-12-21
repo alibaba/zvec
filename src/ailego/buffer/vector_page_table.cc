@@ -928,8 +928,7 @@ void VectorPageTable::handle_unqueued_block(block_id_t block_id,
     return;
   }
   // A failed priority rewrite can still use the low queue's producer.
-  if (enqueue_failed && demote_for_eviction(entry) &&
-      requeue_exclusive(block_id)) {
+  if (demote_for_eviction(entry) && requeue_exclusive(block_id)) {
     return;
   }
   // Queue metadata competes with the page for the last bytes of the pool.

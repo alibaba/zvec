@@ -330,6 +330,7 @@ class BufferPoolTest : public ::testing::Test {
                      slab_headers_for_pages(capacity_pages) +
                      VectorPageTable::metadata_bytes_for_entries(entry_num)));
   }
+  void check_failed_priority_rewrite(bool pinned);
   void TearDown() override {
     for (const auto &p : files_) std::remove(p.c_str());
     files_.clear();
@@ -4263,7 +4264,7 @@ TEST_F(BufferPoolTest, FailedRequeueWaitsForAbortedCleanReclaim) {
   EXPECT_FALSE(VectorPageTableTestPeer::in_evict_queue(table, 0));
 }
 
-TEST_F(BufferPoolTest, FailedPriorityRewritePreservesReclaimBudget) {
+void BufferPoolTest::check_failed_priority_rewrite(bool pinned) {
   init_table_pool(/*capacity_pages=*/2, /*entry_num=*/2);
   QueueResidentSampleTestPeer::stop_background();
   auto &queue = BlockEvictionQueue::get_instance();
@@ -4284,9 +4285,22 @@ TEST_F(BufferPoolTest, FailedPriorityRewritePreservesReclaimBudget) {
       table.promote_evict_priority(0, VectorPageTable::kNormalPriority));
   while (queue.add_single_block({}, VectorPageTable::kNormalPriority)) {
   }
+  if (pinned) {
+    ASSERT_NE(nullptr, table.acquire_block(0, /*record_reuse=*/false));
+  }
   const auto denied = memory.stats().high_watermark_hits;
   EXPECT_EQ(1u, queue.batch_recycle(1));
   EXPECT_GT(memory.stats().high_watermark_hits, denied);
+  if (pinned) {
+    EXPECT_EQ(1u, table.stats().evict);
+    EXPECT_FALSE(VectorPageTableTestPeer::in_evict_queue(table, 0));
+    // A batch read uses the reclaimed buffer for its miss before releasing
+    // the hit, so the normal queue still cannot grow on the last release.
+    char *miss = nullptr;
+    EXPECT_TRUE(memory.try_acquire_buffer(kVectorPageSize, miss));
+    table.release_block(0);
+    if (miss) memory.release_buffer(miss, kVectorPageSize);
+  }
   const auto stats = table.stats();
   EXPECT_EQ(1u, stats.evict);
   EXPECT_TRUE(table.is_loaded(0));
@@ -4302,6 +4316,14 @@ TEST_F(BufferPoolTest, FailedPriorityRewritePreservesReclaimBudget) {
   BlockEvictionQueue::BlockType discarded;
   while (queue.evict_single_block(discarded)) {
   }
+}
+
+TEST_F(BufferPoolTest, FailedPriorityRewritePreservesReclaimBudget) {
+  check_failed_priority_rewrite(/*pinned=*/false);
+}
+
+TEST_F(BufferPoolTest, FailedPriorityRewriteWithPinnedHit) {
+  check_failed_priority_rewrite(/*pinned=*/true);
 }
 
 TEST_F(BufferPoolTest, FailedClockRequeueStillFreesCleanPage) {
