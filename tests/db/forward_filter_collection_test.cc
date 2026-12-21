@@ -64,6 +64,10 @@ class ForwardAccessProbe final : public ailego::Logger {
       ++fetch_shared_block_scans;
       return;
     }
+    if (message.find("Batch fetch direct pending range") != std::string::npos) {
+      ++direct_pending_ranges;
+      return;
+    }
     if (message.find("Forward filter view:") != std::string::npos) {
       ++views;
       return;
@@ -98,6 +102,7 @@ class ForwardAccessProbe final : public ailego::Logger {
     return locked.load() + views.load();
   }
   std::atomic<int> fetch_shared_block_scans{0};
+  std::atomic<int> direct_pending_ranges{0};
   std::atomic<int> locked{0}, views{0}, row_interpreter{0}, arrow{0};
   std::mutex mutex;
   std::condition_variable cv;
@@ -503,8 +508,8 @@ TEST_P(ForwardFilterCollectionTest, ScalarBatchFetchWithPendingRows) {
     EXPECT_EQ(row->doc_id(), id);
     EXPECT_EQ(row->get<int32_t>("value"), id);
   }
-  // With no persisted blocks a point read repeats the layout check per key.
-  EXPECT_EQ(probe_->fetch_shared_block_scans.load(), GetParam() ? 1 : 2);
+  // Buffered point reads already know the writing store's row range.
+  EXPECT_EQ(probe_->fetch_shared_block_scans.load(), GetParam() ? 1 : 0);
 
   ASSERT_TRUE(collection_->flush().ok());
   std::vector<Doc> docs{doc(100), doc(101)};
@@ -522,7 +527,26 @@ TEST_P(ForwardFilterCollectionTest, ScalarBatchFetchWithPendingRows) {
   }
   if (GetParam()) {
     EXPECT_EQ(probe_->fetch_shared_block_scans.load(), 1);
+    return;
   }
+
+  // After two flushes, resolve all pending keys once using the new base row.
+  ASSERT_TRUE(collection_->flush().ok());
+  std::vector<Doc> tail{doc(102), doc(103), doc(104)};
+  auto appended = collection_->insert(tail);
+  ASSERT_TRUE(appended.has_value()) << appended.error().message();
+  for (const auto &status : *appended) ASSERT_TRUE(status.ok());
+  probe_->direct_pending_ranges = 0;
+  probe_->fetch_shared_block_scans = 0;
+  auto rows = collection_->fetch({"pk_104", "pk_102", "pk_103"}, fields, false);
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  for (int id : {104, 102, 103}) {
+    const auto &row = rows->at("pk_" + std::to_string(id));
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->get<int32_t>("value"), id);
+  }
+  EXPECT_EQ(probe_->direct_pending_ranges.load(), 1);
+  EXPECT_EQ(probe_->fetch_shared_block_scans.load(), 0);
 }
 
 TEST_P(ForwardFilterCollectionTest, AppendAfterPreparationIsEvaluatedLive) {

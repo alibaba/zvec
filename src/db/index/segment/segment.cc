@@ -2154,7 +2154,8 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
     size_t range_end = targets.size();
     int block_row_begin = primary_row_end;
     BaseForwardStore *direct_store = nullptr;
-    if (end_it != primary_ranges.end()) {
+    const bool pending = end_it == primary_ranges.end();
+    if (!pending) {
       block_row_begin = end_it->begin;
       direct_store = end_it->store;
       const int block_end = end_it->end;
@@ -2163,20 +2164,15 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
         ++range_end;
       }
     } else if (!store_columns.empty()) {
-      // Keep point reads for the writing MemForwardStore so cross-batch
-      // lookups hit MemForwardStore::locate_single_source() rather than
-      // triggering an unbudgeted Arrow Take concatenation across all batches.
-      for (size_t i = range_begin; i < range_end; ++i) {
-        auto single_res =
-            fetch_doc_locked(targets[i].row, doc_ids[targets[i].pos], columns,
-                             result_schema, false);
-        if (!single_res.has_value()) {
-          return tl::make_unexpected(single_res.error());
-        }
-        result[targets[i].pos] = std::move(single_res.value());
+      const auto &writing = segment_meta_->writing_forward_block();
+      if (!memory_store_ || !writing || !block_has_all_columns(*writing) ||
+          static_cast<uint32_t>(targets.back().row - primary_row_end) >=
+              writing->doc_count()) {
+        return fallback();
       }
-      range_begin = range_end;
-      continue;
+      direct_store = memory_store_.get();
+      LOG_DEBUG("Batch fetch direct pending range of %zu rows",
+                range_end - range_begin);
     }
 
     size_t chunk_size = range_end - range_begin;
@@ -2218,7 +2214,9 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
         }
         continue;
       }
-      const size_t count = std::min(chunk_size, range_end - start);
+      // Keep each MemForwardStore Take within one source batch, even on retry.
+      const size_t count =
+          pending ? 1 : std::min(chunk_size, range_end - start);
       chunk_rows.resize(count);
 
       arrow::Result<TablePtr> table_res =
