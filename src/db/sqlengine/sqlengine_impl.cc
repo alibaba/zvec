@@ -156,6 +156,11 @@ Result<GroupResults> SQLEngineImpl::execute_group_by(
                           *fts_clause, group_by_query.target_.query_params_);
       if (!parsed) return tl::make_unexpected(parsed.error());
     }
+    auto group_field = QueryAnalyzer::validate_group_by_field(
+        *collection, group_by_query.group_by_field_name_);
+    if (!group_field) {
+      return tl::make_unexpected(group_field.error());
+    }
     return GroupResults{};
   }
 

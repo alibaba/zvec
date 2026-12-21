@@ -23,7 +23,13 @@
 namespace zvec {
 
 FtsIndexer::~FtsIndexer() {
-  close();
+  try {
+    close();
+  } catch (const std::exception &e) {
+    LOG_ERROR("FtsIndexer: exception during destructor close: %s", e.what());
+  } catch (...) {
+    LOG_ERROR("FtsIndexer: unknown exception during destructor close");
+  }
 }
 
 FtsIndexer::Ptr FtsIndexer::CreateAndOpen(const std::string &working_dir,
