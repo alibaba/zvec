@@ -531,9 +531,14 @@ int IVFIndex::_collect_dense_result(
     core::IndexContext::Pointer &context) {
   // Legacy indexes may have a quantizer descriptor but no Turbo codes.
   const auto &streamer = static_cast<const core::IVFStreamer &>(*streamer_);
-  if (!streamer.quantizer() || !context->fetch_vector()) {
-    return Index::_collect_dense_result(query, query_meta, search_param, result,
-                                        context);
+  const bool fetch_vector = context->fetch_vector();
+  if (!streamer.quantizer() || !fetch_vector) {
+    const int ret = Index::_collect_dense_result(query, query_meta,
+                                                 search_param, result, context);
+    if (ret == 0 && !fetch_vector) {
+      result->reverted_vector_list_.clear();
+    }
+    return ret;
   }
   // Only publish a result after every fetched posting has been decoded.
   SearchResult pending;
