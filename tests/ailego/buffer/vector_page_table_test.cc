@@ -4269,6 +4269,44 @@ TEST_F(BufferPoolTest, FailedPriorityRewriteSharesBudgetWithRecovery) {
   }
 }
 
+TEST_F(BufferPoolTest, PinnedQueueDoesNotStarveRecoveryAtScanLimit) {
+  // Both recycle() and batch_recycle(1) scan at most 20 items. The pinned
+  // pages alone can fill that sample even with two CLOCK turns per page.
+  constexpr size_t kPinned = 12;
+  init_table_pool(kPinned + 1, kPinned + 1);
+  QueueResidentSampleTestPeer::stop_background();
+  auto &queue = BlockEvictionQueue::get_instance();
+  auto &memory = MemoryLimitPool::get_instance();
+  for (bool foreground : {false, true}) {
+    SCOPED_TRACE(foreground);
+    VectorPageTable table;
+    ASSERT_TRUE(table.init(kPinned + 1));
+    for (block_id_t id = 0; id <= kPinned; ++id) {
+      char *buffer = nullptr;
+      ASSERT_TRUE(memory.try_acquire_buffer(kVectorPageSize, buffer));
+      ASSERT_EQ(buffer, table.set_block_acquired(id, buffer, 0));
+    }
+    // Reject the priority rewrite and the CLOCK requeue of the only
+    // released page. Every other popped item goes back to the same queue.
+    table.release_block(0);
+    ASSERT_TRUE(
+        table.promote_evict_priority(0, VectorPageTable::kHighPriority));
+    table.set_evict_priority(0, std::numeric_limits<uint8_t>::max());
+    ASSERT_TRUE(memory.is_page_full());
+    if (foreground) {
+      queue.recycle();
+    } else {
+      EXPECT_EQ(1u, queue.batch_recycle(1));
+    }
+    EXPECT_EQ(1u, table.stats().second_chance);
+    EXPECT_FALSE(table.is_loaded(0));
+    EXPECT_FALSE(memory.is_page_full());
+    EXPECT_EQ(kPinned * kVectorPageSize, memory.stats().page_used);
+    for (block_id_t id = 1; id <= kPinned; ++id) table.release_block(id);
+    EXPECT_EQ(kPinned, queue.batch_recycle(kPinned + 1));
+  }
+}
+
 TEST_F(BufferPoolTest, RecoverySharesBudgetWithCacheAndRequeuedPages) {
   init_table_pool(/*capacity_pages=*/32, /*entry_num=*/4);
   QueueResidentSampleTestPeer::stop_background();

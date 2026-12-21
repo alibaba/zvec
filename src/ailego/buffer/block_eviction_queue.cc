@@ -1302,16 +1302,15 @@ void BlockEvictionQueue::recycle() {
   // Page allocations can hit their admission limit before the process-wide
   // pool is full because part of the budget is reserved for external cache
   // consumers. Stop immediately after enough room for one page is reclaimed.
-  while (MemoryLimitPool::get_instance().is_page_full() &&
-         attempts < max_attempts) {
+  while (MemoryLimitPool::get_instance().is_page_full()) {
     if (!evict_block(item, attempts, max_attempts, age_protected)) {
-      if (attempts >= max_attempts) {
-        break;
-      }
+      // Pinned entries can exhaust the CLOCK sample on every retry. Give
+      // unqueued pages one recovery pass without extending the sample.
       if (recovered || !MemoryLimitPool::get_instance().is_page_full()) break;
       const auto progress = recover_owner_queues(/*max_evictions=*/1);
       if (!progress.requeued && !progress.evicted) break;
       attempts += progress.evicted;
+      if (attempts >= max_attempts) break;
       // A direct eviction may have stopped recovery mid-table. Recheck page
       // admission before spending another attempt on the remaining entries.
       recovered = progress.evicted == 0;
@@ -1425,14 +1424,13 @@ size_t BlockEvictionQueue::batch_recycle_impl(size_t count, size_t scan_count,
     }
   };
   reset_scan();
-  while (evicted < count && attempts < max_attempts) {
+  while (evicted < count) {
     if (bytes && reclaimed >= bytes) break;
     BlockType item;
     if (!evict_block(item, attempts, max_attempts, age_protected,
                      &scan_remaining)) {
-      if (attempts >= max_attempts) {
-        break;
-      }
+      // The scan limit bounds dequeues. Recovery can still reclaim
+      // unqueued pages within the remaining page and byte budgets.
       if (recovered) break;
       size_t remaining = count - evicted;
       const size_t page = MemoryLimitPool::page_buffer_size();
@@ -1442,7 +1440,7 @@ size_t BlockEvictionQueue::batch_recycle_impl(size_t count, size_t scan_count,
       const auto progress = recover_owner_queues(remaining);
       evicted += progress.evicted;
       if (bytes) reclaimed += progress.evicted * page;
-      if (!progress.requeued) break;
+      if (!progress.requeued || attempts >= max_attempts) break;
       recovered = true;
       reset_scan();
       continue;
