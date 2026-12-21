@@ -377,12 +377,19 @@ Status RocksdbContext::close() {
   }
 
   delete_cf_handles();
+  auto db = std::move(db_);
 
-  if (auto s = db_->Close(); s.ok()) {
-    db_.reset();
+  if (auto s = db->Close(); s.ok()) {
     LOG_DEBUG("Closed RocksDB[%s]", db_path_.c_str());
     return Status::OK();
   } else {
+    if (s.IsAborted()) {
+      // RocksDB documents Aborted() (e.g. unreleased snapshots) as the only
+      // retryable Close() status; retain db_ so callers can retry close().
+      // Other failures may already tear down internal handles, so let `db`
+      // drop here to avoid crashing on subsequent flush or close attempts.
+      db_ = std::move(db);
+    }
     LOG_ERROR("Failed to close RocksDB[%s], code[%d], reason[%s]",
               db_path_.c_str(), s.code(), s.ToString().c_str());
     return Status::InternalError();

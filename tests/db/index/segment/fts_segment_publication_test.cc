@@ -3063,5 +3063,39 @@ TEST(FtsPublicationRegressionTest,
   EXPECT_LT(elapsed, std::chrono::seconds(5));
 }
 
+TEST(FtsPublicationRegressionTest,
+     OptimizeAfterCloseOrDestroyReturnsErrorWithoutCrash) {
+  auto open_collection = [](const std::string &path) {
+    FileHelper::RemoveDirectory(path);
+    CollectionSchema schema("opt_closed_destroy");
+    schema.add_field(std::make_shared<FieldSchema>(
+        "text", DataType::STRING, false, std::make_shared<FtsIndexParams>()));
+    return Collection::CreateAndOpen(path, schema,
+                                     CollectionOptions{false, true});
+  };
+
+  {
+    const std::string path = "fts_opt_after_close.fixture";
+    AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
+    auto col = open_collection(path);
+    ASSERT_TRUE(col.has_value()) << col.error().message();
+    ASSERT_TRUE((*col)->close().ok());
+    auto opt = (*col)->optimize();
+    EXPECT_FALSE(opt.ok());
+    EXPECT_NE(StatusCode::CANCELLED, opt.code());
+  }
+
+  {
+    const std::string path = "fts_opt_after_destroy.fixture";
+    AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
+    auto col = open_collection(path);
+    ASSERT_TRUE(col.has_value()) << col.error().message();
+    ASSERT_TRUE((*col)->destroy().ok());
+    auto opt = (*col)->optimize();
+    EXPECT_FALSE(opt.ok());
+    EXPECT_NE(StatusCode::CANCELLED, opt.code());
+  }
+}
+
 }  // namespace
 }  // namespace zvec

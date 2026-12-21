@@ -1445,9 +1445,10 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
   AILEGO_DEFER(
       [&]() { optimize_stop_.store(true, std::memory_order_relaxed); });
   auto result = optimize_locked(options, publishing);
-  // An uncertain commit freezes the collection until reopen; never mask it as
-  // a safe cancellation.
-  if (version_manager_->requires_recovery()) {
+  // A closed/destroyed collection or an uncertain commit freezes the handle
+  // until reopen; never dereference a cleared version_manager_ or mask the
+  // error as a safe cancellation.
+  if (!version_manager_ || version_manager_->requires_recovery()) {
     return result;
   }
   // An accepted request also wins if a builder reports an ordinary error

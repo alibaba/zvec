@@ -2225,7 +2225,9 @@ namespace {
 struct CloseCalls {
   size_t flushes{0};
   size_t closes{0};
-  bool fail_close{false};
+  bool destroyed{false};
+  std::optional<rocksdb::Status> next_close_error;
+  bool close_underlying_on_error{false};
   bool fail_flush{false};
 };
 
@@ -2234,11 +2236,20 @@ class ObserveCloseDB : public rocksdb::StackableDB {
   ObserveCloseDB(rocksdb::DB *db, std::shared_ptr<CloseCalls> calls)
       : rocksdb::StackableDB(db), calls_(std::move(calls)) {}
 
+  ~ObserveCloseDB() override {
+    calls_->destroyed = true;
+  }
+
   rocksdb::Status Close() override {
     ++calls_->closes;
-    if (calls_->fail_close) {
-      calls_->fail_close = false;
-      return rocksdb::Status::IOError("injected close failure");
+    if (calls_->next_close_error.has_value()) {
+      auto err = *calls_->next_close_error;
+      calls_->next_close_error.reset();
+      if (calls_->close_underlying_on_error) {
+        calls_->close_underlying_on_error = false;
+        (void)rocksdb::StackableDB::Close();
+      }
+      return err;
     }
     return rocksdb::StackableDB::Close();
   }
@@ -2292,11 +2303,30 @@ TEST_F(FtsCloseTest, UnpinnedCloseFlushesOnce) {
 }
 
 TEST_F(FtsCloseTest, CloseFailureIsReturnedAndRetryable) {
-  calls_->fail_close = true;
+  calls_->next_close_error =
+      rocksdb::Status::Aborted("injected retryable close failure");
   ASSERT_FALSE(indexer_->close().ok());
   EXPECT_EQ(1u, calls_->closes);
+  EXPECT_FALSE(calls_->destroyed);
   EXPECT_TRUE(indexer_->close().ok());
   EXPECT_EQ(2u, calls_->closes);
+  EXPECT_TRUE(calls_->destroyed);
+}
+
+TEST_F(FtsCloseTest, NonAbortedCloseFailureReleasesDbAndDoesNotRetryFlush) {
+  calls_->next_close_error =
+      rocksdb::Status::IOError("injected non-retryable close failure");
+  calls_->close_underlying_on_error = true;
+  ASSERT_FALSE(indexer_->close().ok());
+  EXPECT_EQ(1u, calls_->closes);
+  EXPECT_EQ(flushes_per_pass_, calls_->flushes);
+  EXPECT_TRUE(calls_->destroyed);
+  EXPECT_FALSE(indexer_->close().ok());
+  EXPECT_EQ(1u, calls_->closes);
+  EXPECT_EQ(flushes_per_pass_, calls_->flushes);
+  indexer_.reset();
+  EXPECT_EQ(1u, calls_->closes);
+  EXPECT_EQ(flushes_per_pass_, calls_->flushes);
 }
 
 TEST_F(FtsCloseTest, FlushFailureIsReturnedAndRetryable) {
