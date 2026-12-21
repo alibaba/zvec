@@ -18,6 +18,8 @@
 #include <optional>
 #include <vector>
 #include <arrow/array/array_primitive.h>
+#include <arrow/array/concatenate.h>
+#include <arrow/buffer.h>
 #include <arrow/compute/api.h>
 #include <arrow/scalar.h>
 #include <arrow/table.h>
@@ -57,6 +59,180 @@ Status validate_invert_result_max_id(const InvertedSearchResult &inv,
       max_id > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
     return Status::InternalError("Inverted candidate row ID out of range: id=",
                                  max_id, " num_rows=", num_rows);
+  }
+  return Status::OK();
+}
+
+arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
+    const ForwardColumn &col, const uint32_t *ids, size_t n,
+    arrow::compute::ExecContext *exec_ctx) {
+  if (col.layout() == ForwardColumn::Layout::kRowId) {
+    ARROW_ASSIGN_OR_RAISE(
+        auto buf,
+        arrow::AllocateBuffer(static_cast<int64_t>(n * sizeof(uint64_t)),
+                              exec_ctx->memory_pool()));
+    auto *dst = reinterpret_cast<uint64_t *>(buf->mutable_data());
+    for (size_t i = 0; i < n; ++i) {
+      dst[i] = static_cast<uint64_t>(ids[i]);
+    }
+    return std::make_shared<arrow::UInt64Array>(static_cast<int64_t>(n),
+                                                std::move(buf));
+  }
+
+  std::vector<int64_t> local_offsets;
+  local_offsets.reserve(n);
+  std::vector<std::shared_ptr<arrow::Array>> pieces;
+  const auto take_opts = arrow::compute::TakeOptions::NoBoundsCheck();
+
+  size_t i = 0;
+  while (i < n) {
+    auto first_loc = col.locate(ids[i]);
+    if (!first_loc) {
+      return arrow::Status::IndexError("Forward row out of range");
+    }
+    const int chunk_idx = first_loc->chunk_index;
+    local_offsets.clear();
+    local_offsets.push_back(first_loc->offset);
+    ++i;
+    while (i < n) {
+      auto loc = col.locate(ids[i]);
+      if (!loc) {
+        return arrow::Status::IndexError("Forward row out of range");
+      }
+      if (loc->chunk_index != chunk_idx) {
+        break;
+      }
+      local_offsets.push_back(loc->offset);
+      ++i;
+    }
+    auto idx_buf = arrow::Buffer::Wrap(
+        local_offsets.data(), static_cast<int64_t>(local_offsets.size()));
+    arrow::Int64Array idx_arr(static_cast<int64_t>(local_offsets.size()),
+                              std::move(idx_buf));
+    ARROW_ASSIGN_OR_RAISE(
+        auto piece, arrow::compute::Take(*col.arrays()[chunk_idx], idx_arr,
+                                         take_opts, exec_ctx));
+    if (pieces.empty() && i == n) {
+      return piece;
+    }
+    pieces.push_back(std::move(piece));
+  }
+  return arrow::Concatenate(pieces, exec_ctx->memory_pool());
+}
+
+// Batch-evaluate an uncompilable `bound_expr` directly against a sealed IPC
+// ForwardReadView for BF candidate IDs without per-row scalar execution or
+// full-column concatenation. Handles Arrow CapacityError via halving backoff.
+Status filter_bf_ids_via_forward_view(
+    const ForwardReadView &view, const arrow::compute::Expression &bound_expr,
+    const std::vector<uint32_t> &ids, std::vector<uint64_t> *surviving) {
+  if (ids.empty()) {
+    return Status::OK();
+  }
+  arrow::compute::ExecContext exec_ctx(arrow::default_memory_pool());
+  const int num_cols = view.num_columns();
+  if (num_cols == 0) {
+    arrow::compute::ExecBatch empty_batch({}, 1);
+    auto eval_res = arrow::compute::ExecuteScalarExpression(
+        bound_expr, empty_batch, &exec_ctx);
+    if (!eval_res.ok()) {
+      return status_from_arrow(eval_res.status(),
+                               "Execute BF forward filter expression failed: ");
+    }
+    auto datum = eval_res.MoveValueUnsafe();
+    if (!datum.is_scalar() || datum.type()->id() != arrow::Type::BOOL) {
+      return Status::InternalError("Forward filter expression is not boolean");
+    }
+    const auto &scalar = datum.scalar_as<arrow::BooleanScalar>();
+    if (scalar.is_valid && scalar.value) {
+      surviving->assign(ids.begin(), ids.end());
+    }
+    return Status::OK();
+  }
+
+  size_t batch_limit = std::min(ids.size(), kMaxBfFetchBatchRows);
+  std::vector<arrow::Datum> col_datums;
+  col_datums.reserve(static_cast<size_t>(num_cols));
+
+  size_t off = 0;
+  while (off < ids.size()) {
+    const size_t n = std::min(batch_limit, ids.size() - off);
+    col_datums.clear();
+    int64_t batch_bytes = 0;
+    bool capacity_retry = false;
+    for (int c = 0; c < num_cols; ++c) {
+      auto arr_res = gather_rows_from_forward_column(
+          *view.column(c), ids.data() + off, n, &exec_ctx);
+      if (!arr_res.ok()) {
+        if (arr_res.status().IsCapacityError() && n > 1) {
+          batch_limit = std::max<size_t>(1, n / 2);
+          capacity_retry = true;
+          break;
+        }
+        return status_from_arrow(
+            arr_res.status(),
+            "Gather forward filter columns failed for BF candidates: ");
+      }
+      auto arr = arr_res.MoveValueUnsafe();
+      batch_bytes += arrow::util::TotalBufferSize(*arr);
+      col_datums.emplace_back(std::move(arr));
+    }
+    if (capacity_retry) {
+      continue;
+    }
+
+    arrow::compute::ExecBatch exec_batch(std::move(col_datums),
+                                         static_cast<int64_t>(n));
+    auto eval_res = arrow::compute::ExecuteScalarExpression(
+        bound_expr, exec_batch, &exec_ctx);
+    if (!eval_res.ok()) {
+      return status_from_arrow(eval_res.status(),
+                               "Execute BF forward filter expression failed: ");
+    }
+    auto datum = eval_res.MoveValueUnsafe();
+    if (datum.is_scalar()) {
+      if (datum.type()->id() != arrow::Type::BOOL) {
+        return Status::InternalError(
+            "Forward filter expression is not boolean");
+      }
+      const auto &scalar = datum.scalar_as<arrow::BooleanScalar>();
+      if (scalar.is_valid && scalar.value) {
+        for (size_t i = 0; i < n; ++i) {
+          surviving->push_back(ids[off + i]);
+        }
+      }
+    } else if (datum.is_array()) {
+      if (datum.type()->id() != arrow::Type::BOOL) {
+        return Status::InternalError(
+            "Forward filter expression is not boolean");
+      }
+      auto bool_arr =
+          std::static_pointer_cast<arrow::BooleanArray>(datum.make_array());
+      if (bool_arr->length() != static_cast<int64_t>(n)) {
+        return Status::InternalError("Forward filter result length mismatch");
+      }
+      for (size_t base = 0; base < n; base += 64) {
+        const size_t cnt = std::min<size_t>(64, n - base);
+        uint64_t word = bit_detail::load_arrow_bool_match_word(
+            *bool_arr, static_cast<int64_t>(base), cnt);
+        while (word != 0) {
+          const uint32_t bit = bit_detail::ctz64(word);
+          surviving->push_back(ids[off + base + bit]);
+          word &= (word - 1);
+        }
+      }
+    } else {
+      return Status::InternalError("Forward filter expression is not boolean");
+    }
+
+    off += n;
+    if (off < ids.size() && batch_bytes > 0) {
+      const size_t bytes = static_cast<size_t>(batch_bytes);
+      const size_t avg_row_bytes = std::max<size_t>(1, (bytes + n - 1) / n);
+      const size_t target_rows = kTargetBfFetchBatchBytes / avg_row_bytes;
+      batch_limit =
+          std::clamp<size_t>(target_rows, size_t{1}, kMaxBfFetchBatchRows);
+    }
   }
   return Status::OK();
 }
@@ -419,23 +595,9 @@ Status DocFilter::evaluate_precomputed_via_arrow() {
     }
   }
 
-  // Intersect static_mask_ with roaring inverted bitmap so is_filtered() needs
-  // only a single static bit test on the hot path. Keep `invert_result_` alive
-  // so out-of-bitmap concurrent inserts can still be distinguished from real
-  // out-of-bounds candidates.
-  if (invert_roaring != nullptr) {
-    static_mask_.for_each_set_bit([this, invert_roaring](uint64_t row) {
-      if (row > std::numeric_limits<uint32_t>::max() ||
-          !roaring_bitmap_contains(invert_roaring,
-                                   static_cast<uint32_t>(row))) {
-        static_mask_.clear(row);
-      }
-      return true;
-    });
-    invert_roaring_ = nullptr;
-    invert_filter_.reset();
-  }
-
+  // Keep `static_mask_` and `invert_roaring_`/`invert_filter_` separate so
+  // `is_filtered()` checks both lazily only on the candidates actually visited
+  // by vector/FTS search, avoiding O(|forward_matches|) eager roaring lookups.
   has_static_mask_ = true;
   if (!static_mask_.any()) {
     all_filtered_ = true;
@@ -447,9 +609,9 @@ Status DocFilter::evaluate_precomputed_via_arrow() {
 
 Status DocFilter::prepare_precomputed_forward(bool with_deletion) {
   const auto &columns = query_info_->get_forward_filter_field_names();
-  // Fast path: when inverted index already narrowed candidates significantly on
-  // a sealed IPC segment with a compilable row predicate, evaluate only the
-  // inverted candidates instead of scanning all segment rows.
+  // Fast path: when inverted index already narrowed candidates very tightly on
+  // a sealed IPC segment with a compilable row predicate (~<3% of rows),
+  // evaluate only the inverted candidates instead of SIMD-scanning all rows.
   if (invert_result_ && !columns.empty()) {
     auto prepared = segment_->prepare_forward_read(columns, with_deletion);
     if (!prepared.ok() && prepared.status().IsOutOfMemory()) {
@@ -460,7 +622,7 @@ Status DocFilter::prepare_precomputed_forward(bool with_deletion) {
       auto state = prepared.MoveValueUnsafe();
       const uint64_t total_rows = state.num_rows;
       const size_t inv_count = invert_result_->count();
-      if (total_rows > 0 && inv_count * 8 < total_rows) {
+      if (total_rows > 0 && inv_count * 32 < total_rows) {
         auto bind_res = forward_filter_expr_->Bind(*state.schema);
         if (!bind_res.ok()) {
           return Status::InternalError(
@@ -666,12 +828,26 @@ Status DocFilter::compute_filter(float bf_ratio) {
                     "Inverted candidate row ID out of range: id=", id,
                     " num_rows=", forward_rows_);
               }
-              auto matched = is_matched_by_forward_filter(id);
-              if (!matched.has_value()) {
-                return matched.error();
+            }
+            constexpr size_t kSmallBfScalarLimit = 16;
+            if (ids.size() <= kSmallBfScalarLimit) {
+              for (uint32_t id : ids) {
+                auto matched = is_matched_by_forward_filter(id);
+                if (!matched.has_value()) {
+                  return matched.error();
+                }
+                if (matched.value()) {
+                  surviving.push_back(id);
+                }
               }
-              if (matched.value()) {
-                surviving.push_back(id);
+            } else {
+              const auto &expr = bound_forward_filter_.has_value()
+                                     ? *bound_forward_filter_
+                                     : *forward_filter_expr_;
+              auto bs = filter_bf_ids_via_forward_view(*forward_view_, expr,
+                                                       ids, &surviving);
+              if (!bs.ok()) {
+                return bs;
               }
             }
           } else {

@@ -3615,5 +3615,431 @@ TEST(PlanLifetimeTest,
   ASSERT_TRUE(col->close().ok());
 }
 
+TEST(PlanLifetimeTest, BfUncompilableForwardExprBatchedOverForwardReadView) {
+  ScopedTempDir tmp("bf_uncompilable_fwd_view");
+  ASSERT_TRUE(tmp.ok());
+  const std::string col_path = tmp.path() + "/col";
+
+  auto inv_params = std::make_shared<InvertIndexParams>(true);
+  auto hnsw_params = std::make_shared<HnswIndexParams>(MetricType::L2, 8, 32);
+  CollectionSchema schema(
+      "bf_uncompilable",
+      {
+          std::make_shared<FieldSchema>("inv_bucket", DataType::INT32, false,
+                                        inv_params),
+          std::make_shared<FieldSchema>("tags", DataType::ARRAY_INT32, false),
+          std::make_shared<FieldSchema>("text", DataType::STRING, false),
+          std::make_shared<FieldSchema>("vec", DataType::VECTOR_FP32, 4, false,
+                                        hnsw_params),
+      });
+  schema.set_max_doc_count_per_segment(10000);
+
+  constexpr int kNumDocs = 600;
+  {
+    auto created = Collection::CreateAndOpen(
+        col_path, schema, CollectionOptions{false, true, 64 * 1024 * 1024, 0});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = created.value();
+    // Insert in small batches so sealed IPC spans multiple chunks.
+    std::vector<Doc> batch;
+    for (int i = 0; i < kNumDocs; ++i) {
+      Doc d;
+      d.set_pk("p" + std::to_string(i));
+      d.set<int32_t>("inv_bucket", i % 100);
+      d.set<std::vector<int32_t>>("tags", {i % 10, (i * 3 + 1) % 10});
+      d.set<std::string>("text", "item_" + std::to_string(i % 100) + "_end");
+      d.set<std::vector<float>>(
+          "vec",
+          {static_cast<float>(i % 17), static_cast<float>(i / 17), 0.1f, 0.2f});
+      batch.push_back(std::move(d));
+      if (batch.size() == 64 || i + 1 == kNumDocs) {
+        auto ins = col->insert(batch);
+        ASSERT_TRUE(ins.has_value()) << ins.error().message();
+        batch.clear();
+      }
+    }
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->optimize().ok());
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  auto opened = Collection::Open(col_path, CollectionOptions{true, true});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = opened.value();
+
+  const std::vector<float> qvec{0.f, 0.f, 0.1f, 0.2f};
+  std::string raw_qvec(qvec.size() * sizeof(float), '\0');
+  std::memcpy(raw_qvec.data(), qvec.data(), raw_qvec.size());
+
+  auto run_vec = [&](const std::string &filter) {
+    SearchQuery q;
+    q.topk_ = 100;
+    q.filter_ = filter;
+    q.target_.field_name_ = "vec";
+    q.target_.set_vector(raw_qvec);
+    q.target_.query_params_ = std::make_shared<HnswQueryParams>(64);
+    q.output_fields_ = std::vector<std::string>{"inv_bucket"};
+    return col->query(q);
+  };
+
+  // inv_bucket < 10 -> 60 candidates (10% <= BF threshold, > 16 -> batched
+  // ForwardReadView Take path across multiple chunks).
+  {
+    auto res = run_vec("inv_bucket < 10 and tags contain_any (1, 2)");
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    std::unordered_set<std::string> got, expected;
+    for (const auto &doc : *res) got.insert(doc->pk());
+    for (int i = 0; i < kNumDocs; ++i) {
+      int t0 = i % 10;
+      int t1 = (i * 3 + 1) % 10;
+      if ((i % 100) < 10 && (t0 == 1 || t0 == 2 || t1 == 1 || t1 == 2)) {
+        expected.insert("p" + std::to_string(i));
+      }
+    }
+    EXPECT_GT(expected.size(), 16u);
+    EXPECT_EQ(got, expected);
+  }
+  {
+    auto res = run_vec("inv_bucket < 10 and text like 'item___end'");
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    std::unordered_set<std::string> got, expected;
+    for (const auto &doc : *res) got.insert(doc->pk());
+    for (int i = 0; i < kNumDocs; ++i) {
+      if ((i % 100) < 10) {
+        expected.insert("p" + std::to_string(i));
+      }
+    }
+    EXPECT_EQ(got.size(), 60u);
+    EXPECT_EQ(got, expected);
+  }
+  // inv_bucket = 1 -> 6 candidates (<= 16 -> small BF scalar path).
+  {
+    auto res = run_vec("inv_bucket = 1 and tags contain_any (1)");
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    std::unordered_set<std::string> got, expected;
+    for (const auto &doc : *res) got.insert(doc->pk());
+    for (int i = 0; i < kNumDocs; ++i) {
+      if ((i % 100) == 1) expected.insert("p" + std::to_string(i));
+    }
+    EXPECT_EQ(got.size(), 6u);
+    EXPECT_EQ(got, expected);
+  }
+
+  ASSERT_TRUE(col->close().ok());
+}
+
+TEST(PlanLifetimeTest, HybridInvPlusForwardLazyDualCheckAndEmptyIntersection) {
+  ScopedTempDir tmp("hybrid_lazy_dual_check");
+  ASSERT_TRUE(tmp.ok());
+  const std::string col_path = tmp.path() + "/col";
+
+  auto inv_params = std::make_shared<InvertIndexParams>(true);
+  auto fts_params = std::make_shared<FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"lowercase"}, "");
+  auto hnsw_params = std::make_shared<HnswIndexParams>(MetricType::L2, 8, 32);
+  CollectionSchema schema(
+      "hybrid_lazy",
+      {
+          std::make_shared<FieldSchema>("inv_bucket", DataType::INT32, false,
+                                        inv_params),
+          std::make_shared<FieldSchema>("fwd_val", DataType::INT32, false),
+          std::make_shared<FieldSchema>("content", DataType::STRING, false,
+                                        fts_params),
+          std::make_shared<FieldSchema>("vec", DataType::VECTOR_FP32, 4, false,
+                                        hnsw_params),
+      });
+  schema.set_max_doc_count_per_segment(10000);
+
+  constexpr int kNumDocs = 400;
+  {
+    auto created = Collection::CreateAndOpen(
+        col_path, schema, CollectionOptions{false, true, 64 * 1024 * 1024, 0});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = created.value();
+    std::vector<Doc> docs;
+    for (int i = 0; i < kNumDocs; ++i) {
+      Doc d;
+      d.set_pk("p" + std::to_string(i));
+      d.set<int32_t>("inv_bucket", i % 100);
+      d.set<int32_t>("fwd_val", (i % 100) < 30 ? 10 : 50);
+      d.set<std::string>("content", (i % 4 == 0) ? "rarehit doc" : "common");
+      d.set<std::vector<float>>(
+          "vec",
+          {static_cast<float>(i % 19), static_cast<float>(i / 19), 0.5f, 0.1f});
+      docs.push_back(std::move(d));
+    }
+    auto ins = col->insert(docs);
+    ASSERT_TRUE(ins.has_value()) << ins.error().message();
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->optimize().ok());
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  auto opened = Collection::Open(col_path, CollectionOptions{true, true});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = opened.value();
+
+  const std::vector<float> qvec{0.f, 0.f, 0.5f, 0.1f};
+  std::string raw_qvec(qvec.size() * sizeof(float), '\0');
+  std::memcpy(raw_qvec.data(), qvec.data(), raw_qvec.size());
+
+  // 30% inv (> 10% BF) + high forward selectivity: every returned doc must
+  // satisfy both predicates via lazy dual-check.
+  {
+    SearchQuery q;
+    q.topk_ = 20;
+    q.filter_ = "inv_bucket < 30 and fwd_val < 20";
+    q.target_.field_name_ = "vec";
+    q.target_.set_vector(raw_qvec);
+    q.target_.query_params_ = std::make_shared<HnswQueryParams>(64);
+    q.output_fields_ = std::vector<std::string>{"inv_bucket", "fwd_val"};
+    auto res = col->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), 20u);
+    for (const auto &doc : *res) {
+      EXPECT_LT(doc->get<int32_t>("inv_bucket").value(), 30);
+      EXPECT_LT(doc->get<int32_t>("fwd_val").value(), 20);
+    }
+  }
+  // Disjoint non-empty inv (30%) and non-empty fwd (70%): intersection is
+  // empty and must return 0 docs cleanly for both HNSW and FTS.
+  {
+    SearchQuery q;
+    q.topk_ = 10;
+    q.filter_ = "inv_bucket < 30 and fwd_val >= 50";
+    q.target_.field_name_ = "vec";
+    q.target_.set_vector(raw_qvec);
+    q.target_.query_params_ = std::make_shared<HnswQueryParams>(64);
+    auto res = col->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_TRUE(res->empty());
+  }
+  {
+    SearchQuery q;
+    q.topk_ = 10;
+    q.filter_ = "inv_bucket < 30 and fwd_val >= 50";
+    q.target_.field_name_ = "content";
+    q.target_.clause_ = FtsClause{"rarehit", ""};
+    auto res = col->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    EXPECT_TRUE(res->empty());
+  }
+
+  ASSERT_TRUE(col->close().ok());
+}
+
+TEST(PlanLifetimeTest, SmallTopkForwardScanProbeBoundaryNoSkipOrDuplicate) {
+  ScopedTempDir tmp("small_topk_probe_boundary");
+  ASSERT_TRUE(tmp.ok());
+  const std::string col_path = tmp.path() + "/col";
+
+  CollectionSchema schema(
+      "probe_boundary",
+      {
+          std::make_shared<FieldSchema>("special", DataType::INT32, false),
+          std::make_shared<FieldSchema>("row_num", DataType::INT32, false),
+      });
+  schema.set_max_doc_count_per_segment(50000);
+
+  constexpr int kNumDocs = 12000;
+  const std::unordered_set<int> kHitRows{100, 8191, 8192, 8193, 11999};
+  {
+    auto created = Collection::CreateAndOpen(
+        col_path, schema, CollectionOptions{false, true, 64 * 1024 * 1024, 0});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = created.value();
+    std::vector<Doc> batch;
+    batch.reserve(1024);
+    for (int i = 0; i < kNumDocs; ++i) {
+      Doc d;
+      d.set_pk("p" + std::to_string(i));
+      d.set<int32_t>("special", kHitRows.count(i) ? 1 : 0);
+      d.set<int32_t>("row_num", i);
+      batch.push_back(std::move(d));
+      if (batch.size() == 1024 || i + 1 == kNumDocs) {
+        auto ins = col->insert(batch);
+        ASSERT_TRUE(ins.has_value()) << ins.error().message();
+        batch.clear();
+      }
+    }
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  auto query_rows = [&](const Collection::Ptr &col, int topk) {
+    SearchQuery q;
+    q.topk_ = topk;
+    q.filter_ = "special = 1";
+    q.output_fields_ = std::vector<std::string>{"row_num"};
+    auto res = col->query(q);
+    EXPECT_TRUE(res.has_value())
+        << (res.has_value() ? "" : res.error().message());
+    std::vector<int32_t> out;
+    if (res.has_value()) {
+      for (const auto &doc : *res) {
+        out.push_back(doc->get<int32_t>("row_num").value());
+      }
+    }
+    return out;
+  };
+
+  {
+    auto opened = Collection::Open(col_path, CollectionOptions{true, true});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto col = opened.value();
+    // Crosses the 8192-row row_interpreter -> Arrow Compute SIMD switch.
+    EXPECT_EQ(query_rows(col, 10),
+              (std::vector<int32_t>{100, 8191, 8192, 8193, 11999}));
+    EXPECT_EQ(query_rows(col, 3), (std::vector<int32_t>{100, 8191, 8192}));
+    EXPECT_EQ(query_rows(col, 2), (std::vector<int32_t>{100, 8191}));
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  // Delete the exact boundary row 8191 and re-verify with live deletion active.
+  {
+    auto opened = Collection::Open(
+        col_path, CollectionOptions{false, true, 64 * 1024 * 1024, 0});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto col = opened.value();
+    auto del = col->delete_({"p8191"});
+    ASSERT_TRUE(del.has_value()) << del.error().message();
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->close().ok());
+  }
+  {
+    auto opened = Collection::Open(col_path, CollectionOptions{true, true});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto col = opened.value();
+    EXPECT_EQ(query_rows(col, 10),
+              (std::vector<int32_t>{100, 8192, 8193, 11999}));
+    ASSERT_TRUE(col->close().ok());
+  }
+}
+
+TEST(PlanLifetimeTest,
+     ParallelMultiSegmentScalarScanPreservesLifoOrderAndDeleteByFilter) {
+  ScopedTempDir tmp("parallel_multiseg_scalar_lifo");
+  ASSERT_TRUE(tmp.ok());
+  const std::string col_path = tmp.path() + "/col";
+
+  // 4 segments x 17,000 rows = 68,000 rows (>= 65,536 parallel threshold).
+  constexpr int kSegDocs = 17000;
+  constexpr int kNumSegs = 4;
+  constexpr int kTotalDocs = kSegDocs * kNumSegs;
+
+  CollectionSchema schema(
+      "parallel_ms",
+      {
+          std::make_shared<FieldSchema>("id", DataType::INT32, false),
+          std::make_shared<FieldSchema>("tag", DataType::INT32, false),
+      });
+  schema.set_max_doc_count_per_segment(kSegDocs);
+
+  // Place markers across segments:
+  //   tag == 10 (Case A: 0 hits in newest seg 3; hits in seg 2, 1, 0)
+  //   tag == 20 (Case B: 2 partial hits in newest seg 3; hits in seg 2, 1)
+  //   tag == 30 (Case C: 1 hit in each of the 4 segments for delete_by_filter)
+  const std::unordered_set<int> kTag10{
+      0 * kSegDocs + 5, 0 * kSegDocs + 9,                    // seg 0
+      1 * kSegDocs + 2, 1 * kSegDocs + 4, 1 * kSegDocs + 8,  // seg 1
+      2 * kSegDocs + 3, 2 * kSegDocs + 7,                    // seg 2
+  };
+  const std::unordered_set<int> kTag20{
+      1 * kSegDocs + 10, 1 * kSegDocs + 20,  // seg 1
+      2 * kSegDocs + 10, 2 * kSegDocs + 20,  // seg 2
+      3 * kSegDocs + 10, 3 * kSegDocs + 20,  // seg 3 (newest)
+  };
+  const std::unordered_set<int> kTag30{
+      0 * kSegDocs + 50,
+      1 * kSegDocs + 50,
+      2 * kSegDocs + 50,
+      3 * kSegDocs + 50,
+  };
+
+  {
+    auto created = Collection::CreateAndOpen(
+        col_path, schema, CollectionOptions{false, true, 64 * 1024 * 1024, 0});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = created.value();
+    std::vector<Doc> batch;
+    batch.reserve(1024);
+    for (int i = 0; i < kTotalDocs; ++i) {
+      Doc d;
+      d.set_pk("p" + std::to_string(i));
+      d.set<int32_t>("id", i);
+      int32_t tag = 0;
+      if (kTag10.count(i)) {
+        tag = 10;
+      } else if (kTag20.count(i)) {
+        tag = 20;
+      } else if (kTag30.count(i)) {
+        tag = 30;
+      }
+      d.set<int32_t>("tag", tag);
+      batch.push_back(std::move(d));
+      if (batch.size() == 1024 || i + 1 == kTotalDocs) {
+        auto ins = col->insert(batch);
+        ASSERT_TRUE(ins.has_value()) << ins.error().message();
+        batch.clear();
+      }
+    }
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  auto query_ids = [&](const Collection::Ptr &col, const std::string &filter,
+                       int topk) {
+    SearchQuery q;
+    q.topk_ = topk;
+    q.filter_ = filter;
+    q.output_fields_ = std::vector<std::string>{"id"};
+    auto res = col->query(q);
+    EXPECT_TRUE(res.has_value())
+        << (res.has_value() ? "" : res.error().message());
+    std::vector<int32_t> out;
+    if (res.has_value()) {
+      for (const auto &doc : *res) {
+        out.push_back(doc->get<int32_t>("id").value());
+      }
+    }
+    return out;
+  };
+
+  {
+    auto opened = Collection::Open(col_path, CollectionOptions{true, true});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto col = opened.value();
+
+    // Case A: 0 hits in seg 3 -> parallel window across seg 2, 1, 0 in LIFO
+    // order, truncated cleanly to topk=5.
+    EXPECT_EQ(query_ids(col, "tag = 10", 5),
+              (std::vector<int32_t>{2 * kSegDocs + 3, 2 * kSegDocs + 7,
+                                    1 * kSegDocs + 2, 1 * kSegDocs + 4,
+                                    1 * kSegDocs + 8}));
+    // Case B: partial hits in seg 3 -> parallel window across seg 2, 1, 0 in
+    // LIFO order, truncated cleanly to topk=5.
+    EXPECT_EQ(query_ids(col, "tag = 20", 5),
+              (std::vector<int32_t>{3 * kSegDocs + 10, 3 * kSegDocs + 20,
+                                    2 * kSegDocs + 10, 2 * kSegDocs + 20,
+                                    1 * kSegDocs + 10}));
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  // Case C: parallel delete_by_filter deletes all 4 matching docs across all 4
+  // segments.
+  {
+    auto opened = Collection::Open(
+        col_path, CollectionOptions{false, true, 64 * 1024 * 1024, 0});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto col = opened.value();
+    ASSERT_TRUE(col->delete_by_filter("tag = 30").ok());
+    EXPECT_TRUE(query_ids(col, "tag = 30", 10).empty());
+    auto st = col->stats();
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->doc_count, static_cast<uint64_t>(kTotalDocs - 4));
+    ASSERT_TRUE(col->close().ok());
+  }
+}
+
 }  // namespace
 }  // namespace zvec::sqlengine
