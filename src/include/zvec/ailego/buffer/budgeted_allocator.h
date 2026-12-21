@@ -56,8 +56,7 @@ class BudgetedAllocator {
     constexpr size_t limit = std::numeric_limits<size_t>::max();
     // NOLINTNEXTLINE(bugprone-sizeof-expression)
     if (n > (limit - sizeof(Header)) / sizeof(T)) return limit;
-    // NOLINTNEXTLINE(bugprone-sizeof-expression)
-    return sizeof(Header) + n * sizeof(T);
+    return allocation_size(n);
   }
   T *allocate(size_t n) {
     return allocate_with_policy(
