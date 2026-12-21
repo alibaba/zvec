@@ -927,6 +927,11 @@ void VectorPageTable::handle_unqueued_block(block_id_t block_id,
   } else if (!enqueue_failed && requeue_exclusive(block_id)) {
     return;
   }
+  // A failed priority rewrite can still use the low queue's producer.
+  if (enqueue_failed && demote_for_eviction(entry) &&
+      requeue_exclusive(block_id)) {
+    return;
+  }
   // Queue metadata competes with the page for the last bytes of the pool.
   if (!finish_eviction(block_id, /*force=*/false)) publish_recoverable(entry);
 }
@@ -1101,6 +1106,30 @@ bool VectorPageTable::finish_eviction(block_id_t block_id, bool force) {
   return true;
 }
 
+bool VectorPageTable::demote_for_eviction(Entry &entry) {
+  if (!adaptive_priority_enabled_) return false;
+  uint8_t expected_priority = kNormalPriority;
+  if (!entry.evict_priority.compare_exchange_strong(
+          expected_priority, kLowPriority, std::memory_order_relaxed)) {
+    return false;
+  }
+  inc_priority_demotion(kLowPriority);
+  const uint8_t ghost_state = entry.ghost_state.load(std::memory_order_relaxed);
+  if (ghost_state == kGhostAdmitted) {
+    // A ghost-admitted page that was not reused is stale. Do not let it
+    // renew itself indefinitely through repeated reloads.
+    entry.ghost_state.store(kNoGhostHistory, std::memory_order_relaxed);
+  } else if (ghost_state != kEvictedHot) {
+    entry.ghost_state.store(kEvictedHot, std::memory_order_relaxed);
+    ghost_hot_marks_.fetch_add(1, std::memory_order_relaxed);
+  }
+  // Demotion already gives the page another queue turn. A real reuse can
+  // set CLOCK again; an unconditional second chance only amplifies CPU
+  // work during sustained pressure.
+  entry.referenced.store(false, std::memory_order_relaxed);
+  return true;
+}
+
 bool VectorPageTable::do_evict_block(block_id_t block_id, bool force) {
   assert(block_id < entry_num_.load(std::memory_order_relaxed));
   Entry &e = entry_at(block_id);
@@ -1112,27 +1141,8 @@ bool VectorPageTable::do_evict_block(block_id_t block_id, bool force) {
       e.referenced.store(false, std::memory_order_relaxed);
       inc_second_chance();
       spare = true;
-    } else if (!force && adaptive_priority_enabled_) {
-      uint8_t expected_priority = kNormalPriority;
-      if (e.evict_priority.compare_exchange_strong(
-              expected_priority, kLowPriority, std::memory_order_relaxed,
-              std::memory_order_relaxed)) {
-        inc_priority_demotion(kLowPriority);
-        uint8_t ghost_state = e.ghost_state.load(std::memory_order_relaxed);
-        if (ghost_state == kGhostAdmitted) {
-          // A ghost-admitted page that was not reused is stale. Do not let it
-          // renew itself indefinitely through repeated reloads.
-          e.ghost_state.store(kNoGhostHistory, std::memory_order_relaxed);
-        } else if (ghost_state != kEvictedHot) {
-          e.ghost_state.store(kEvictedHot, std::memory_order_relaxed);
-          ghost_hot_marks_.fetch_add(1, std::memory_order_relaxed);
-        }
-        // Demotion already gives the page another queue turn. A real reuse can
-        // set CLOCK again; an unconditional second chance only amplifies CPU
-        // work during sustained pressure.
-        e.referenced.store(false, std::memory_order_relaxed);
-        spare = true;
-      }
+    } else if (!force) {
+      spare = demote_for_eviction(e);
     }
     // A second chance requires a queue slot. If it cannot be allocated,
     // make a real eviction attempt while we still own the page.

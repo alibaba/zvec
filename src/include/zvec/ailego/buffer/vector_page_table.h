@@ -510,6 +510,7 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
                                  ReadOnlyMetadataEntry *metadata_entries,
                                  size_t count);
   bool do_evict_block(block_id_t block_id, bool force);
+  bool demote_for_eviction(Entry &entry);
   static bool claim_released(Entry &entry, int next, int &previous);
   void handle_unqueued_block(block_id_t block_id, bool enqueue_failed);
   bool enqueue_block(block_id_t block_id);

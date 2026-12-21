@@ -4263,6 +4263,47 @@ TEST_F(BufferPoolTest, FailedRequeueWaitsForAbortedCleanReclaim) {
   EXPECT_FALSE(VectorPageTableTestPeer::in_evict_queue(table, 0));
 }
 
+TEST_F(BufferPoolTest, FailedPriorityRewritePreservesReclaimBudget) {
+  init_table_pool(/*capacity_pages=*/2, /*entry_num=*/2);
+  QueueResidentSampleTestPeer::stop_background();
+  auto &queue = BlockEvictionQueue::get_instance();
+  auto &memory = MemoryLimitPool::get_instance();
+  VectorPageTable table;
+  ASSERT_TRUE(table.init(2));
+  for (block_id_t id = 0; id < 2; ++id) {
+    char *buffer = nullptr;
+    ASSERT_TRUE(memory.try_acquire_buffer(kVectorPageSize, buffer));
+    ASSERT_EQ(buffer,
+              table.set_block_acquired(id, buffer, id * kVectorPageSize));
+    table.release_block(id);
+  }
+
+  // Both items are still in the low queue. Exhaust only the normal queue
+  // so moving the promoted page fails but returning it to probation works.
+  ASSERT_TRUE(
+      table.promote_evict_priority(0, VectorPageTable::kNormalPriority));
+  while (queue.add_single_block({}, VectorPageTable::kNormalPriority)) {
+  }
+  const auto denied = memory.stats().high_watermark_hits;
+  EXPECT_EQ(1u, queue.batch_recycle(1));
+  EXPECT_GT(memory.stats().high_watermark_hits, denied);
+  const auto stats = table.stats();
+  EXPECT_EQ(1u, stats.evict);
+  EXPECT_TRUE(table.is_loaded(0));
+  EXPECT_FALSE(table.is_loaded(1));
+  EXPECT_EQ(VectorPageTable::kLowPriority, table.eviction_priority(0));
+  EXPECT_EQ(1u, stats.priority_demotions[VectorPageTable::kLowPriority]);
+  EXPECT_EQ(1u, stats.ghost_hot_marks);
+
+  // The demoted page must remain reachable through ordinary eviction.
+  EXPECT_EQ(1u, queue.batch_recycle(1));
+  EXPECT_FALSE(table.is_loaded(0));
+  EXPECT_EQ(0u, memory.stats().page_used);
+  BlockEvictionQueue::BlockType discarded;
+  while (queue.evict_single_block(discarded)) {
+  }
+}
+
 TEST_F(BufferPoolTest, FailedClockRequeueStillFreesCleanPage) {
   init_table_pool(/*capacity_pages=*/1, /*entry_num=*/1);
   QueueResidentSampleTestPeer::stop_background();
