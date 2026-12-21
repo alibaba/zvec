@@ -1002,7 +1002,8 @@ TEST(MergedProviderIndexHolderTest, BufferedIvfDecodesFilteredFlatRowsOnDemand) 
   ASSERT_EQ(0, reducer.set_target_streamer_wiht_info(
                    builder, source, nullptr, nullptr,
                    IndexQueryMeta(IndexMeta::DT_FP32, kDimension)));
-  ASSERT_EQ(0, reducer.feed_streamer_with_reformer(source, nullptr, quantizer));
+  ASSERT_EQ(0, reducer.feed_streamer_with_reformer_session(
+                   source, nullptr, quantizer, {nullptr, /*read_only=*/true}));
   IndexFilter filter;
   filter.set([](uint64_t key) { return key == 9; });
   ASSERT_EQ(0, reducer.reduce(filter));
