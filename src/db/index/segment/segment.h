@@ -343,6 +343,13 @@ class Segment {
     }
     return docs;
   }
+
+  // A buffered writer with an incomplete WAL record must be reopened.
+  // The caller holds the collection write lock (shared or exclusive), its
+  // exclusive schema lock, or the segment writer lock.
+  virtual Status check_wal_applied() const {
+    return Status::OK();
+  }
 };
 
 }  // namespace zvec

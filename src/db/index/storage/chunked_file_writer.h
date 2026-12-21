@@ -27,6 +27,10 @@ class ChunkedFileWriter {
  public:
   using Ptr = std::unique_ptr<ChunkedFileWriter>;
 
+  static arrow::Result<Ptr> OpenChecked(
+      const std::string &file_path,
+      const std::shared_ptr<arrow::Schema> &schema, FileFormat format);
+
   static std::unique_ptr<ChunkedFileWriter> Open(
       const std::string &file_path,
       const std::shared_ptr<arrow::Schema> &schema, FileFormat format);

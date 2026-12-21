@@ -308,6 +308,11 @@ class ZVEC_API Doc {
   }
 
  private:
+  friend class MemForwardStore;
+  friend class SegmentImpl;
+
+  size_t serialized_size() const;
+  std::vector<uint8_t> serialize_with_capacity(size_t capacity) const;
   static void serialize_value(std::vector<uint8_t> &buffer, const Value &value);
 
   static void write_to_buffer(std::vector<uint8_t> &buffer, const void *src,

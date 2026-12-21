@@ -475,10 +475,61 @@ void Doc::serialize_value(std::vector<uint8_t> &buffer, const Value &value) {
 }
 
 
+size_t Doc::serialized_size() const {
+  size_t bytes = sizeof(uint32_t) + sizeof(score_) + sizeof(doc_id_) +
+                 sizeof(op_) + sizeof(uint32_t);
+  auto add = [&bytes](size_t count, size_t width = 1) {
+    if (width && count > (std::numeric_limits<size_t>::max() - bytes) / width)
+      throw std::length_error("Serialized document size overflow");
+    bytes += count * width;
+  };
+  add(pk_.size());
+  for (const auto &[name, value] : fields_) {
+    add(sizeof(uint32_t) + sizeof(uint8_t));
+    add(name.size());
+    std::visit(
+        [&add](const auto &v) {
+          using T = std::decay_t<decltype(v)>;
+          if constexpr (std::is_same_v<T, std::monostate>) {
+            return;
+          } else if constexpr (std::is_arithmetic_v<T>) {
+            add(sizeof(T));
+          } else if constexpr (std::is_same_v<T, std::string>) {
+            add(sizeof(uint32_t));
+            add(v.size());
+          } else if constexpr (std::is_same_v<T, std::vector<std::string>>) {
+            add(sizeof(uint32_t));
+            for (const auto &text : v) {
+              add(sizeof(uint32_t));
+              add(text.size());
+            }
+          } else if constexpr (std::is_same_v<T,
+                                              std::pair<std::vector<uint32_t>,
+                                                        std::vector<float>>> ||
+                               std::is_same_v<
+                                   T, std::pair<std::vector<uint32_t>,
+                                                std::vector<float16_t>>>) {
+            add(2 * sizeof(uint32_t));
+            add(v.first.size(), sizeof(uint32_t));
+            add(v.second.size(), sizeof(typename T::second_type::value_type));
+          } else {
+            add(sizeof(uint32_t));
+            add(v.size(), sizeof(typename T::value_type));
+          }
+        },
+        value);
+  }
+  return bytes;
+}
+
 std::vector<uint8_t> Doc::serialize() const {
+  return serialize_with_capacity(64);
+}
+
+std::vector<uint8_t> Doc::serialize_with_capacity(size_t capacity) const {
   std::vector<uint8_t> buffer;
   const auto pk_len = checked_length(pk_.size());
-  buffer.reserve(64);
+  buffer.reserve(capacity);
   write_to_buffer(buffer, &pk_len, sizeof(pk_len));
   write_to_buffer(buffer, pk_.data(), pk_len);
 

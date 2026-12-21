@@ -16,12 +16,15 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <vector>
 #include <arrow/compute/api.h>
 #include <arrow/table_builder.h>
 #include <arrow/util/async_generator.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/db/doc.h>
 #include <zvec/db/status.h>
 #include "base_forward_store.h"
@@ -54,8 +57,11 @@ class MemForwardStore : public BaseForwardStore {
   /// Check if the store is full
   /// \return true if the store has reached its maximum capacity
   bool is_full() {
-    // A completed file awaiting reader admission cannot accept more rows.
-    return (!writer_ && !batches_.empty()) || total_bytes() >= max_buffer_size_;
+    // Never spend a preflighted row's workspace on subsequent inserts, or
+    // append to a completed file awaiting reader admission.
+    return finalized_ || oversized_ ||
+           (!writer_ && !encoder_ && !batches_.empty()) ||
+           total_bytes() >= max_buffer_size_;
   }
 
   /// Open the store
@@ -84,7 +90,7 @@ class MemForwardStore : public BaseForwardStore {
   }
 
   /// Get the total bytes of the store
-  uint32_t total_bytes() const {
+  size_t total_bytes() const {
     return total_cache_bytes_ + total_rb_bytes_;
   }
 
@@ -123,13 +129,39 @@ class MemForwardStore : public BaseForwardStore {
   TablePtr get_table() override;
 
  private:
+  friend class SegmentImpl;
+
+  struct PreparedInsert {
+    explicit PreparedInsert(std::shared_mutex &mutex) : lock(mutex) {}
+    // Hold the store lock through publication. Destroy buffers before unlock.
+    std::unique_lock<std::shared_mutex> lock;
+    ailego::MemoryReservation memory;
+    Doc doc;
+    RecordBatchPtr batch;
+    size_t cache_bytes{0};
+    size_t batch_bytes{0};
+    size_t group_bound{0};
+    bool oversized{false};
+  };
+
+  using Pending = std::unique_ptr<PreparedInsert>;
+
+  Result<Pending> prepare_insert(const Doc &doc, uint64_t doc_id);
+  Status check_flush_workspace(const PreparedInsert *row = nullptr,
+                               size_t wal_bytes = 0) const;
+  void commit_insert(Pending prepared);
+  Status open_writer();
+  void reset_writer();
+  struct ParquetEncoder;
+  Status drain_replay_batches();
+
   /// Create a RecordBatchBuilder for this store
   /// \return A new RecordBatchBuilder
-  RecordBatchBuilderPtr create_builder();
+  RecordBatchBuilderPtr create_builder(bool writing = false);
 
   /// Convert internal data to a RecordBatch
   /// \return A Result containing the RecordBatch or an error status
-  arrow::Result<RecordBatchPtr> convert_to_record_batch();
+  arrow::Result<RecordBatchPtr> convert_to_record_batch(bool writing = false);
 
   /// Convert internal data to a Table
   /// \param columns The list of column names to include
@@ -141,14 +173,17 @@ class MemForwardStore : public BaseForwardStore {
   /// Convert internal data to a RecordBatchBuilder
   /// \param builder The builder to populate
   /// \return arrow::Status indicating success or failure
-  arrow::Status convert_to_builder(RecordBatchBuilderPtr &builder);
+  arrow::Status convert_to_builder(RecordBatchBuilderPtr &builder,
+                                   const Doc *incoming = nullptr,
+                                   bool writing = false);
 
   /// Append a single document to a builder
   /// \param doc The document to append
   /// \param builder The builder to append into
   /// \return arrow::Status indicating success or failure
   arrow::Status append_doc_to_builder(const Doc &doc,
-                                      RecordBatchBuilderPtr &builder);
+                                      RecordBatchBuilderPtr &builder,
+                                      std::optional<uint64_t> doc_id = {});
 
   /// Locate the single source holding every requested row
   /// \param indices The requested row ids
@@ -174,7 +209,7 @@ class MemForwardStore : public BaseForwardStore {
   bool validate(const std::vector<std::string> &columns) const;
 
   /// flush() without locking; callers must hold cache_mtx_ exclusively
-  Status flush_locked();
+  Status flush_locked(bool consume = false);
 
  private:
   /// Guards cache_, batches_ and num_rows_, which insert(), flush() and close()
@@ -182,10 +217,11 @@ class MemForwardStore : public BaseForwardStore {
   std::shared_mutex cache_mtx_;
 
   /// Cache of documents waiting to be flushed
-  std::vector<Doc> cache_;
+  ailego::MemoryReservation cache_memory_;
+  ailego::ConditionalBudgetedVector<Doc> cache_;
 
   /// Batches of data that have been flushed
-  std::vector<RecordBatchPtr> batches_;
+  ailego::ConditionalBudgetedVector<RecordBatchPtr> batches_;
 
   /// Collection schema
   std::shared_ptr<CollectionSchema> schema_;
@@ -194,10 +230,17 @@ class MemForwardStore : public BaseForwardStore {
   std::shared_ptr<arrow::Schema> physic_schema_;
 
   /// Total RecordBatch bytes in the store
-  uint32_t total_rb_bytes_{0};
+  size_t total_rb_bytes_{0};
+  bool oversized_{false};
+
+  // Physical Arrow slots are present even for fields omitted from the WAL.
+  size_t row_width_{0};
+  size_t variable_columns_{0};
+  size_t group_bound_{0};
+  size_t group_footer_bytes_{0};
 
   /// Total cache doc bytes
-  uint32_t total_cache_bytes_{0};
+  size_t total_cache_bytes_{0};
 
   /// Total number of rows in the store
   uint32_t num_rows_{0};
@@ -213,6 +256,8 @@ class MemForwardStore : public BaseForwardStore {
 
   /// Writer for chunked files
   ChunkedFileWriter::Ptr writer_;
+  std::shared_ptr<ParquetEncoder> encoder_;
+  bool finalized_{false};
 
 
   /// Maximum size of cache, default 1MB

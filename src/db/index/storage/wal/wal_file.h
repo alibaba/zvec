@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/db/status.h>
 
 
@@ -60,7 +61,9 @@ class WalFile {
   // 1. Success with a string containing the CRC-verified payload.
   // 2. Success with std::nullopt at EOF or for an incomplete final record.
   // 3. An error status if the read fails or a record is corrupt.
-  virtual Result<std::optional<std::string>> next() = 0;
+  // The caller keeps the optional reservation until the payload is released.
+  virtual Result<std::optional<std::string>> next(
+      ailego::MemoryReservation *memory = nullptr) = 0;
 
  public:
   //! Open and initialize WalFile

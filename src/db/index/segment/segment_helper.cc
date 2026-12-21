@@ -40,6 +40,7 @@
 #include "db/index/common/index_filter.h"
 #include "db/index/common/meta.h"
 #include "db/index/storage/forward_writer.h"
+#include "db/index/storage/parquet_memory_pool.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_meta.h"
@@ -195,6 +196,13 @@ Status SegmentHelper::ReduceScalar(
     roaring::Roaring *delete_row_id_bitmap,
     std::vector<BlockMeta> *output_block_metas, uint64_t *min_doc_id,
     uint64_t *max_doc_id, uint32_t *doc_count, std::atomic<bool> *stop_flag) {
+  auto failure = [](const char *context, const arrow::Status &status) {
+    return Status(status.IsOutOfMemory() ? StatusCode::RESOURCE_EXHAUSTED
+                                         : StatusCode::INTERNAL_ERROR,
+                  context + status.message());
+  };
+  auto *pool = forward_use_parquet ? detail::parquet_memory_pool()
+                                   : arrow::default_memory_pool();
   // forward
   auto forward_block_id = block_id_generator();
   auto forward_path = FileHelper::MakeForwardBlockPath(
@@ -252,12 +260,7 @@ Status SegmentHelper::ReduceScalar(
         return Status::Cancelled();
       auto batch = reader->Next();
       if (!batch.ok()) {
-        if (batch.status().IsOutOfMemory()) {
-          return Status(StatusCode::RESOURCE_EXHAUSTED,
-                        "reader next failed: " + batch.status().message());
-        }
-        return Status::InternalError("reader next failed: ",
-                                     batch.status().message());
+        return failure("reader next failed: ", batch.status());
       }
 
       auto batch_value = batch.ValueOrDie();
@@ -271,10 +274,9 @@ Status SegmentHelper::ReduceScalar(
       std::shared_ptr<arrow::RecordBatch> filtered_batch;
       auto as =
           FilterRecordBatch(batch_value, filter, row_id_offset, &filtered_batch,
-                            delete_row_id_bitmap, min_doc_id, max_doc_id);
+                            delete_row_id_bitmap, min_doc_id, max_doc_id, pool);
       if (!as.ok()) {
-        return Status::InternalError("filter record batch failed: ",
-                                     as.message());
+        return failure("filter record batch failed: ", as);
       }
 
       row_id_offset += batch_value->num_rows();
@@ -286,7 +288,7 @@ Status SegmentHelper::ReduceScalar(
       // forward
       as = forward_writer->insert_batch(filtered_batch);
       if (!as.ok()) {
-        return Status::InternalError("writer insert failed: ", as.message());
+        return failure("writer insert failed: ", as);
       }
 
       // invert index
@@ -307,7 +309,7 @@ Status SegmentHelper::ReduceScalar(
   // flush forward
   auto as = forward_writer->finalize();
   if (!as.ok()) {
-    return Status::InternalError("writer finalize failed: ", as.message());
+    return failure("writer finalize failed: ", as);
   }
 
   BlockMeta forward_meta;
@@ -972,7 +974,7 @@ arrow::Status SegmentHelper::FilterRecordBatch(
     const IndexFilter::Ptr filter, uint32_t row_id_offset,
     std::shared_ptr<arrow::RecordBatch> *filterd,
     roaring::Roaring *delete_row_id_bitmap, uint64_t *min_doc_id,
-    uint64_t *max_doc_id) {
+    uint64_t *max_doc_id, arrow::MemoryPool *pool) {
   if (!filter) {
     *filterd = batch;
     for (int64_t i = 0; i < batch->num_rows(); ++i) {
@@ -989,7 +991,7 @@ arrow::Status SegmentHelper::FilterRecordBatch(
     return arrow::Status::OK();
   }
 
-  std::vector<uint64_t> selected_indices;
+  arrow::UInt64Builder builder(pool);
   for (int64_t i = 0; i < batch->num_rows(); ++i) {
     auto result = batch->column(0)->GetScalar(i);
     if (!result.ok()) {
@@ -998,7 +1000,7 @@ arrow::Status SegmentHelper::FilterRecordBatch(
     uint64_t doc_id =
         std::dynamic_pointer_cast<arrow::UInt64Scalar>(*result)->value;
     if (!filter->is_filtered(doc_id)) {
-      selected_indices.push_back(i);
+      ARROW_RETURN_NOT_OK(builder.Append(i));
       *min_doc_id = std::min(*min_doc_id, doc_id);
       *max_doc_id = std::max(*max_doc_id, doc_id);
     } else {
@@ -1006,12 +1008,11 @@ arrow::Status SegmentHelper::FilterRecordBatch(
     }
   }
 
-  if (selected_indices.empty()) {
+  if (!builder.length()) {
     return arrow::Status::OK();
   }
 
-  arrow::UInt64Builder builder;
-  ARROW_RETURN_NOT_OK(builder.AppendValues(selected_indices));
+  arrow::compute::ExecContext context(pool);
   std::shared_ptr<arrow::Array> selection_array;
   ARROW_RETURN_NOT_OK(builder.Finish(&selection_array));
 
@@ -1019,13 +1020,14 @@ arrow::Status SegmentHelper::FilterRecordBatch(
   for (int i = 0; i < batch->num_columns(); ++i) {
     arrow::Datum out;
     ARROW_ASSIGN_OR_RAISE(
-        out, arrow::compute::Take(batch->column(i), selection_array));
+        out, arrow::compute::Take(batch->column(i), selection_array,
+                                  arrow::compute::TakeOptions::Defaults(),
+                                  &context));
     filtered_columns.push_back(out.make_array());
   }
 
   auto filtered_batch = arrow::RecordBatch::Make(
-      batch->schema(), static_cast<int64_t>(selected_indices.size()),
-      filtered_columns);
+      batch->schema(), selection_array->length(), filtered_columns);
 
   *filterd = filtered_batch;
 
