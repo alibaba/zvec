@@ -1517,6 +1517,28 @@ TEST_F(BufferPoolStoreTest, SameKeyWaitersLeaveRoomForAnotherColdLoad) {
   EXPECT_EQ(status, std::future_status::ready);
 }
 
+TEST_F(BufferPoolStoreTest, ShortParquetReadDoesNotPopulateCache) {
+  ASSERT_TRUE(WriteContextFile(parquet_path, 100).ok());
+  RecycleCache();
+  auto file = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  std::unique_ptr<parquet::arrow::FileReader> reader;
+  auto ctx = ParquetFileContext::make(parquet_path, file, &reader).ValueOrDie();
+  auto &pool = ParquetBufferPool::get_instance();
+
+  // The open reader still has a valid footer when the column hits early EOF.
+  std::filesystem::resize_file(parquet_path, 0);
+  auto failed = pool.read_for_scan(*ctx, 0, 0, reader);
+  EXPECT_TRUE(failed.status().IsIOError()) << failed.status().ToString();
+  auto cached = pool.try_acquire_buffer(ctx->buffer_id);
+  EXPECT_EQ(cached.borrowed_data(), nullptr);
+
+  ASSERT_TRUE(WriteContextFile(parquet_path, 100).ok());
+  auto retry = pool.read_for_scan(*ctx, 0, 0, reader);
+  ASSERT_TRUE(retry.ok()) << retry.status().ToString();
+  ASSERT_EQ((*retry)->length(), 4);
+  EXPECT_EQ((*retry)->GetScalar(0).ValueOrDie()->ToString(), "100");
+}
+
 TEST_F(BufferPoolStoreTest, IOErrorPropagationAndScanRetry) {
   ASSERT_TRUE(WriteContextFile(parquet_path, 100).ok());
   auto file = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();

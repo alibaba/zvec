@@ -336,6 +336,21 @@ namespace {
 struct ParquetReadFailure {
   arrow::Status status;
 };
+
+arrow::Result<std::shared_ptr<arrow::ChunkedArray>> ReadFullColumn(
+    parquet::arrow::FileReader &reader, const ParquetBufferID &key) {
+  std::shared_ptr<arrow::ChunkedArray> column;
+  ARROW_RETURN_NOT_OK(
+      reader.RowGroup(key.row_group)->Column(key.column)->Read(&column));
+  // With a cached footer, early EOF can produce a successful short read.
+  // Reject it before the cache publishes the column to subsequent readers.
+  const auto group =
+      reader.parquet_reader()->metadata()->RowGroup(key.row_group);
+  if (!column || column->length() != group->num_rows()) {
+    return arrow::Status::IOError("Unexpected Parquet row group length");
+  }
+  return column;
+}
 }  // namespace
 
 bool detail::ParquetBufferLoader::load(const ParquetBufferID &buffer_id,
@@ -345,10 +360,9 @@ bool detail::ParquetBufferLoader::load(const ParquetBufferID &buffer_id,
   if (!reader_result.ok()) throw ParquetReadFailure{reader_result.status()};
   auto reader = std::move(*reader_result);
 
-  int row_group = buffer_id.row_group;
-  int column = buffer_id.column;
-  auto s = reader->RowGroup(row_group)->Column(column)->Read(&payload.arrow);
-  if (!s.ok()) throw ParquetReadFailure{std::move(s)};
+  auto column = ReadFullColumn(*reader, buffer_id);
+  if (!column.ok()) throw ParquetReadFailure{column.status()};
+  payload.arrow = std::move(*column);
 
   size = 0;
   payload.arrow_refs.clear();
@@ -517,11 +531,7 @@ ParquetBufferPool::read_uncached(
   if (!reader) {
     ARROW_ASSIGN_OR_RAISE(reader, key.open_reader());
   }
-  std::shared_ptr<arrow::ChunkedArray> owned;
-  ARROW_RETURN_NOT_OK(
-      reader->RowGroup(key.row_group)->Column(key.column)->Read(&owned));
-  if (!owned) return arrow::Status::Invalid("Missing decoded Parquet column");
-  return owned;
+  return ReadFullColumn(*reader, key);
 }
 
 namespace {
