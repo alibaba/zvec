@@ -35,10 +35,6 @@ ZVEC_HELPER_DLL_EXPORT void *zvec_test_dso_block_eviction_queue() {
   return &zvec::ailego::BlockEvictionQueue::get_instance();
 }
 
-ZVEC_HELPER_DLL_EXPORT size_t zvec_test_dso_batch_recycle(size_t count) {
-  return zvec::ailego::BlockEvictionQueue::get_instance().batch_recycle(count);
-}
-
 ZVEC_HELPER_DLL_EXPORT bool zvec_test_dso_charge_external(size_t bytes) {
   return zvec::ailego::MemoryLimitPool::get_instance().try_charge_external(
       bytes);

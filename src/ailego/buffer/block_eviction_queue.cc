@@ -18,17 +18,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
-#include <typeinfo>
 #include <utility>
 #include <ailego/pattern/scope_guard.h>
 #include <ailego/utility/memory_helper.h>
 #include <ailego/utility/mobile_memory.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
-#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 
@@ -1276,9 +1273,10 @@ bool BlockEvictionQueue::evict_block(
         item.owner->eviction_priority(item.owner_key);
     if (item.priority != current_priority) {
       item.priority = current_priority;
-      if (add_single_block(item, static_cast<int>(current_priority))) continue;
-      // We still own the popped membership. Let the caller evict this item
-      // normally so it charges the release before starting recovery.
+      if (!add_single_block(item, static_cast<int>(current_priority))) {
+        item.owner->eviction_requeue_failed(item.owner_key, item.version);
+      }
+      continue;
     }
     return true;
   }
@@ -1302,18 +1300,16 @@ void BlockEvictionQueue::recycle() {
   // Page allocations can hit their admission limit before the process-wide
   // pool is full because part of the budget is reserved for external cache
   // consumers. Stop immediately after enough room for one page is reclaimed.
-  while (MemoryLimitPool::get_instance().is_page_full()) {
+  while (MemoryLimitPool::get_instance().is_page_full() &&
+         attempts < max_attempts) {
     if (!evict_block(item, attempts, max_attempts, age_protected)) {
-      // Pinned entries can exhaust the CLOCK sample on every retry. Give
-      // unqueued pages one recovery pass without extending the sample.
-      if (recovered || !MemoryLimitPool::get_instance().is_page_full()) break;
-      const auto progress = recover_owner_queues(/*max_evictions=*/1);
-      if (!progress.requeued && !progress.evicted) break;
-      attempts += progress.evicted;
-      if (attempts >= max_attempts) break;
-      // A direct eviction may have stopped recovery mid-table. Recheck page
-      // admission before spending another attempt on the remaining entries.
-      recovered = progress.evicted == 0;
+      if (attempts >= max_attempts) {
+        break;
+      }
+      if (recovered || recover_owner_queues() == 0) {
+        break;
+      }
+      recovered = true;
       continue;
     }
     {
@@ -1354,11 +1350,8 @@ size_t BlockEvictionQueue::recycle_inactive(size_t max_attempts) {
         continue;
       }
     }
-    // A failed requeue transfers the popped item to ordinary eviction. Its
-    // release counts against the batch, even though the inactive probe missed.
-    if (!add_single_block(item, static_cast<int>(priority)) &&
-        item.owner->evict_block(item.owner_key)) {
-      ++evicted;
+    if (!add_single_block(item, static_cast<int>(priority))) {
+      item.owner->eviction_requeue_failed(item.owner_key, item.version);
     }
   }
   return evicted;
@@ -1424,23 +1417,17 @@ size_t BlockEvictionQueue::batch_recycle_impl(size_t count, size_t scan_count,
     }
   };
   reset_scan();
-  while (evicted < count) {
+  while (evicted < count && attempts < max_attempts) {
     if (bytes && reclaimed >= bytes) break;
     BlockType item;
     if (!evict_block(item, attempts, max_attempts, age_protected,
                      &scan_remaining)) {
-      // The scan limit bounds dequeues. Recovery can still reclaim
-      // unqueued pages within the remaining page and byte budgets.
-      if (recovered) break;
-      size_t remaining = count - evicted;
-      const size_t page = MemoryLimitPool::page_buffer_size();
-      if (bytes) {
-        remaining = std::min(remaining, (bytes - reclaimed - 1) / page + 1);
+      if (attempts >= max_attempts) {
+        break;
       }
-      const auto progress = recover_owner_queues(remaining);
-      evicted += progress.evicted;
-      if (bytes) reclaimed += progress.evicted * page;
-      if (!progress.requeued || attempts >= max_attempts) break;
+      if (recovered || recover_owner_queues() == 0) {
+        break;
+      }
       recovered = true;
       reset_scan();
       continue;
@@ -1467,31 +1454,12 @@ size_t BlockEvictionQueue::batch_recycle_impl(size_t count, size_t scan_count,
 }
 
 size_t BlockEvictionQueue::recover_owner_queues() {
-  return recover_owner_queues(std::numeric_limits<size_t>::max()).requeued;
-}
-
-BlockEvictionQueue::RecoveryProgress BlockEvictionQueue::recover_owner_queues(
-    size_t max_evictions) {
   std::shared_lock<std::shared_mutex> lock(valid_owners_mutex_);
-  RecoveryProgress total;
+  size_t recovered = 0;
   for (EvictableBlockOwner *owner : valid_owners_) {
-    if (total.evicted == max_evictions) break;
-    // Keep the original virtual dispatch for other owners and subclasses.
-    // Separate images embedding the static archive can have distinct RTTI
-    // addresses for the same concrete page table (notably on Mach-O).
-    const auto &type = typeid(*owner);
-    if (type == typeid(VectorPageTable) ||
-        std::strcmp(type.name(), typeid(VectorPageTable).name()) == 0) {
-      auto *table = static_cast<VectorPageTable *>(owner);
-      const auto progress =
-          table->recover_eviction_queue_impl(max_evictions - total.evicted);
-      total.requeued += progress.requeued;
-      total.evicted += progress.evicted;
-    } else {
-      total.requeued += owner->recover_eviction_queue();
-    }
+    recovered += owner->recover_eviction_queue();
   }
-  return total;
+  return recovered;
 }
 
 size_t BlockEvictionQueue::cleanup_dead_entries(size_t max_attempts) {

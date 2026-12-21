@@ -15,16 +15,13 @@
 #include <atomic>
 #include <cstddef>
 #include <future>
-#include <limits>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
-#include <zvec/ailego/buffer/vector_page_table.h>
 
 extern "C" {
 void *zvec_test_dso_memory_limit_pool();
 void *zvec_test_dso_block_eviction_queue();
-size_t zvec_test_dso_batch_recycle(size_t count);
 bool zvec_test_dso_charge_external(size_t bytes);
 void zvec_test_dso_release_external(size_t bytes);
 bool zvec_test_dso_is_background_worker();
@@ -46,32 +43,6 @@ TEST(CrossDsoBufferPoolTest, SharesAddressesAndAccountingState) {
   EXPECT_EQ(page, pool.external_used());
   zvec_test_dso_release_external(page);
   EXPECT_EQ(0u, pool.external_used());
-}
-
-TEST(CrossDsoBufferPoolTest, ComponentHonorsHostPageRecoveryBudget) {
-  auto &pool = MemoryLimitPool::get_instance();
-  ASSERT_EQ(0, pool.init(64UL << 20));
-  auto cleanup = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(0)); });
-  std::atomic<bool> fail{true};
-  VectorPageTable table;
-  ASSERT_TRUE(table.init(2));
-  table.set_flush_callback(
-      [&](block_id_t, char *, size_t, size_t) { return fail ? -1 : 0; });
-  for (block_id_t id = 0; id < 2; ++id) {
-    table.set_evict_priority(id, std::numeric_limits<uint8_t>::max());
-    char *buffer = nullptr;
-    ASSERT_TRUE(pool.try_acquire_buffer(kVectorPageSize, buffer));
-    ASSERT_EQ(buffer, table.set_block_acquired(id, buffer, 0));
-    table.mark_dirty(id);
-    table.release_block(id);
-  }
-  // The component must recognize the host's page table across the DSO
-  // boundary. Dispatching to the legacy virtual would reclaim both at once.
-  fail = false;
-  EXPECT_EQ(1u, zvec_test_dso_batch_recycle(1));
-  EXPECT_EQ(kVectorPageSize, pool.stats().page_used);
-  EXPECT_EQ(1u, zvec_test_dso_batch_recycle(1));
-  EXPECT_EQ(0u, pool.stats().page_used);
 }
 
 TEST(CrossDsoBufferPoolTest, SharesWorkerIdentityAcrossLocallyBoundImages) {

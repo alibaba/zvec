@@ -48,7 +48,7 @@ extern ZVEC_AILEGO_API const size_t kVectorPageSize;
 class IoUringRing;
 #endif
 
-class ZVEC_AILEGO_API VectorPageTable final : public EvictableBlockOwner {
+class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   // Keep every field used by the resident hit/release path in one compact
   // object. Each cache line holds several complete entries, so pinning a
   // page also brings its resident pointer into cache.
@@ -168,11 +168,7 @@ class ZVEC_AILEGO_API VectorPageTable final : public EvictableBlockOwner {
                                version_t version) override {
     if (version == owner_version_ &&
         owner_key < entry_num_.load(std::memory_order_acquire)) {
-      Entry &e = entry_at(owner_key);
-      // This notification cannot report reclaimed pages. Leave eviction to
-      // the budgeted recovery pass or the last pin's release.
-      e.in_evict_queue.store(false, std::memory_order_seq_cst);
-      eviction_recovery_needed_.store(true, std::memory_order_seq_cst);
+      handle_unqueued_block(owner_key, /*enqueue_failed=*/true);
     }
   }
 
@@ -419,7 +415,6 @@ class ZVEC_AILEGO_API VectorPageTable final : public EvictableBlockOwner {
 
  private:
   friend struct VectorPageTableTestPeer;
-  friend class BlockEvictionQueue;
   friend class VecBufferPool;
 
   //! Reclaim loaded entries during teardown without scanning untouched pages.
@@ -448,6 +443,18 @@ class ZVEC_AILEGO_API VectorPageTable final : public EvictableBlockOwner {
   static constexpr int kUnloadedRefCount = std::numeric_limits<int>::min();
   static constexpr int kLoadingRefCount = kUnloadedRefCount + 1;
   static constexpr int kEvictingRefCount = std::numeric_limits<int>::min() / 2;
+  // A failed requeue asks the exclusive owner to recheck membership.
+  static constexpr int kEvictingUnqueuedRefCount = kEvictingRefCount + 1;
+  // Only the dirty check is allowed here. Last releasers retry this state.
+  static constexpr int kReclaimingCleanRefCount = kEvictingRefCount + 2;
+  // Resident and unpinned. Unlike ordinary zero, recovery may claim it.
+  static constexpr int kRecoverableRefCount = -1;
+
+  static bool is_evicting_state(int state) {
+    return state == kEvictingRefCount || state == kEvictingUnqueuedRefCount ||
+           state == kReclaimingCleanRefCount;
+  }
+
   static constexpr uint8_t kNoGhostHistory = 0;
   static constexpr uint8_t kEvictedHot = 1;
   static constexpr uint8_t kGhostAdmitted = 2;
@@ -503,16 +510,16 @@ class ZVEC_AILEGO_API VectorPageTable final : public EvictableBlockOwner {
                                  ReadOnlyMetadataEntry *metadata_entries,
                                  size_t count);
   bool do_evict_block(block_id_t block_id, bool force);
-  // Requires kEvictingRefCount. On deferred or failed writeback the caller
-  // still owns the transition and must restore the resident page.
+  static bool claim_released(Entry &entry, int next, int &previous);
+  void handle_unqueued_block(block_id_t block_id, bool enqueue_failed);
+  bool enqueue_block(block_id_t block_id);
+  // Both return false with exclusive ownership still held.
+  bool requeue_exclusive(block_id_t block_id);
+  static bool release_queued_block(Entry &entry);
+  void publish_recoverable(Entry &entry);
+  // Deferred or failed writeback leaves the caller in control of the page.
   bool finish_eviction(block_id_t block_id, bool force);
-  enum class RequeueResult { kNone, kRequeued, kEvicted };
-  bool try_requeue_released_block(block_id_t block_id,
-                                  bool *recovery_needed = nullptr);
-  RequeueResult requeue_released_block(block_id_t block_id,
-                                       bool *recovery_needed);
-  BlockEvictionQueue::RecoveryProgress recover_eviction_queue_impl(
-      size_t max_evictions);
+  void unload_block(Entry &entry);
   static version_t next_owner_version();
 
   // Prevent stale queue entries from targeting a reused owner address.

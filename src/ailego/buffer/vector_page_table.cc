@@ -619,19 +619,32 @@ void VectorPageTable::discard_unused_tail(size_t new_entry_num) {
 char *VectorPageTable::acquire_block(block_id_t block_id, bool record_reuse) {
   assert(block_id < entry_num_.load(std::memory_order_relaxed));
   Entry &e = entry_at(block_id);
-  // Pin only resident pages; negative values are transition sentinels.
+  // Pinning a recoverable page also transfers responsibility to its last pin.
   int count = e.ref_count.load(std::memory_order_acquire);
-  while (ailego_likely(count >= 0)) {
-    if (e.ref_count.compare_exchange_weak(count, count + 1,
+  for (;;) {
+    int pinned;
+    if (ailego_likely(count >= 0)) {
+      pinned = count + 1;
+    } else if (count == kRecoverableRefCount) {
+      pinned = 1;
+    } else {
+      return nullptr;
+    }
+    if (e.ref_count.compare_exchange_weak(count, pinned,
                                           std::memory_order_acquire,
                                           std::memory_order_relaxed)) {
       if (record_reuse) {
         const uint32_t sample = next_hit_sample();
+        // Every hit-counter sample is also a reuse-policy sample.
+        constexpr uint32_t kReuseMask = kReusePolicySampleRate - 1;
+        static_assert(((kHitSampleRate - 1) & kReuseMask) == kReuseMask);
+        if ((sample & kReuseMask) != 0) {
+          return e.buffer.load(std::memory_order_acquire);
+        }
         // Reuse policy is approximate: a genuinely hot page is sampled
         // quickly, while the common hit path avoids repeated atomic metadata
         // updates. Also stop policy work after pressure has subsided.
-        if ((sample & (kReusePolicySampleRate - 1)) == 0 &&
-            adaptive_priority_enabled_ &&
+        if (adaptive_priority_enabled_ &&
             has_evicted_.load(std::memory_order_relaxed)) {
           const uint8_t ghost_state =
               e.ghost_state.load(std::memory_order_relaxed);
@@ -643,7 +656,7 @@ char *VectorPageTable::acquire_block(block_id_t block_id, bool record_reuse) {
           // one sampled reuse can validate its renewed hot history.
           const bool needs_policy_update =
               ghost_state == kGhostAdmitted || priority < kNormalPriority;
-          if (needs_policy_update &&
+          if (ailego_unlikely(needs_policy_update) &&
               MemoryLimitPool::get_instance().under_cache_pressure()) {
             // A sampled reuse after ghost admission validates that the page is
             // still hot. Its next protected residency may leave another ghost.
@@ -672,7 +685,6 @@ char *VectorPageTable::acquire_block(block_id_t block_id, bool record_reuse) {
       return e.buffer.load(std::memory_order_acquire);
     }
   }
-  return nullptr;
 }
 
 VectorPageTable::LoadClaimResult VectorPageTable::try_claim_block_load(
@@ -681,7 +693,7 @@ VectorPageTable::LoadClaimResult VectorPageTable::try_claim_block_load(
   Entry &entry = entry_at(block_id);
   int state = entry.ref_count.load(std::memory_order_acquire);
   while (true) {
-    if (state >= 0) {
+    if (state >= 0 || state == kRecoverableRefCount) {
       return LoadClaimResult::kResident;
     }
     if (state == kLoadingRefCount) {
@@ -709,7 +721,7 @@ bool VectorPageTable::wait_for_block_transition(block_id_t block_id) const {
   static constexpr auto kHardTimeout = std::chrono::seconds(30);
   while (true) {
     const int state = entry.ref_count.load(std::memory_order_acquire);
-    if (state != kLoadingRefCount && state != kEvictingRefCount) {
+    if (state != kLoadingRefCount && !is_evicting_state(state)) {
       return true;
     }
 
@@ -790,16 +802,11 @@ char *VectorPageTable::publish_claimed_block(block_id_t block_id, char *buffer,
   }
   register_loaded_block(block_id);
   entry.buffer.store(buffer, std::memory_order_release);
-  entry.in_evict_queue.store(true, std::memory_order_relaxed);
+  // The install pin must be visible to a concurrent failure notification.
   entry.ref_count.store(1, std::memory_order_release);
+  entry.in_evict_queue.store(true, std::memory_order_release);
 
-  BlockEvictionQueue::BlockType block;
-  block.owner = this;
-  block.owner_key = block_id;
-  block.version = owner_version_;
-  if (!BlockEvictionQueue::get_instance().add_single_block(
-          block, static_cast<int>(
-                     entry.evict_priority.load(std::memory_order_relaxed)))) {
+  if (!enqueue_block(block_id)) {
     // The final release will take the rare fallback registration path.
     eviction_requeue_failed(block_id, owner_version_);
   }
@@ -839,89 +846,98 @@ bool VectorPageTable::cancel_block_load(block_id_t block_id) {
                                                  std::memory_order_relaxed);
 }
 
-bool VectorPageTable::try_requeue_released_block(block_id_t block_id,
-                                                 bool *recovery_needed) {
-  return requeue_released_block(block_id, recovery_needed) ==
-         RequeueResult::kRequeued;
+bool VectorPageTable::enqueue_block(block_id_t block_id) {
+  BlockEvictionQueue::BlockType block;
+  block.owner = this;
+  block.owner_key = block_id;
+  block.version = owner_version_;
+  return BlockEvictionQueue::get_instance().add_single_block(
+      block, entry_at(block_id).evict_priority.load(std::memory_order_relaxed));
 }
 
-VectorPageTable::RequeueResult VectorPageTable::requeue_released_block(
-    block_id_t block_id, bool *recovery_needed) {
-  assert(block_id < entry_num_.load(std::memory_order_relaxed));
-  Entry &e = entry_at(block_id);
-  // Temporarily pin the released page (0 -> 1) so eviction or reload cannot
-  // interleave with queue-membership inspection and registration.
-  int expected_ref = 0;
-  if (!e.ref_count.compare_exchange_strong(expected_ref, 1,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_relaxed)) {
-    return RequeueResult::kNone;
+bool VectorPageTable::release_queued_block(Entry &entry) {
+  for (;;) {
+    int expected = kEvictingRefCount;
+    if (entry.ref_count.compare_exchange_strong(expected, 0,
+                                                std::memory_order_acq_rel)) {
+      return true;
+    }
+    // A consumer can pop the item before enqueue returns. Rearm first so
+    // another removal can interrupt this exit too. A delayed notification
+    // from an earlier attempt need not invalidate the current membership.
+    assert(expected == kEvictingUnqueuedRefCount);
+    entry.ref_count.exchange(kEvictingRefCount, std::memory_order_acq_rel);
+    if (!entry.in_evict_queue.load(std::memory_order_relaxed)) return false;
+  }
+}
+
+bool VectorPageTable::requeue_exclusive(block_id_t block_id) {
+  Entry &entry = entry_at(block_id);
+  entry.in_evict_queue.store(true, std::memory_order_release);
+  if (enqueue_block(block_id)) return release_queued_block(entry);
+  entry.in_evict_queue.store(false, std::memory_order_relaxed);
+  return false;
+}
+
+void VectorPageTable::publish_recoverable(Entry &entry) {
+  // Never expose a zero count between the failed attempt and the handoff.
+  entry.ref_count.store(kRecoverableRefCount, std::memory_order_release);
+  eviction_recovery_needed_.exchange(true, std::memory_order_release);
+}
+
+void VectorPageTable::handle_unqueued_block(block_id_t block_id,
+                                            bool enqueue_failed) {
+  Entry &entry = entry_at(block_id);
+  int state = 0;
+  if (enqueue_failed) {
+    // Order removal against the install pin, then publish it through the
+    // ref-count release sequence even when a pin or transition is active.
+    entry.in_evict_queue.exchange(false, std::memory_order_acquire);
+    state = entry.ref_count.fetch_add(0, std::memory_order_acq_rel);
   }
 
-  const auto mark_recovery_needed = [&]() {
-    if (recovery_needed != nullptr) {
-      *recovery_needed = true;
-    } else {
-      eviction_recovery_needed_.store(true, std::memory_order_seq_cst);
-    }
-  };
-
-  bool queued = false;
-  bool requeue_failed = false;
-  bool expected_in_queue = false;
-  if (e.in_evict_queue.compare_exchange_strong(expected_in_queue, true,
-                                               std::memory_order_acq_rel,
-                                               std::memory_order_relaxed)) {
-    BlockEvictionQueue::BlockType block;
-    block.owner = this;
-    block.owner_key = block_id;
-    block.version = owner_version_;
-    if (BlockEvictionQueue::get_instance().add_single_block(
-            block, static_cast<int>(
-                       e.evict_priority.load(std::memory_order_relaxed)))) {
-      queued = true;
-    } else {
-      e.in_evict_queue.store(false, std::memory_order_seq_cst);
-      requeue_failed = true;
-    }
-  }
-
-  if (requeue_failed) {
-    // Queue metadata competes with pages for the same budget. Both release
-    // and recovery must be able to make progress without another enqueue.
-    int sole_pin = 1;
-    if (e.ref_count.compare_exchange_strong(sole_pin, kEvictingRefCount,
-                                            std::memory_order_acq_rel,
-                                            std::memory_order_relaxed)) {
-      if (finish_eviction(block_id, /*force=*/false)) {
-        return RequeueResult::kEvicted;
+  unsigned spins = 0;
+  for (;;) {
+    if (state == 0) {
+      if (entry.ref_count.compare_exchange_strong(state, kEvictingRefCount,
+                                                  std::memory_order_acq_rel)) {
+        break;
       }
-      e.ref_count.store(0, std::memory_order_release);
+    } else if (state == kReclaimingCleanRefCount) {
+      // Clean reclaim cannot write back a redirtied page on our behalf.
+      if (++spins > 1024) {
+        std::this_thread::sleep_for(std::chrono::microseconds(1));
+      } else if (spins > 64) {
+        std::this_thread::yield();
+      }
+      state = entry.ref_count.load(std::memory_order_acquire);
+    } else if (enqueue_failed && state == kEvictingRefCount) {
+      if (entry.ref_count.compare_exchange_weak(
+              state, kEvictingUnqueuedRefCount, std::memory_order_acq_rel)) {
+        return;
+      }
     } else {
-      e.ref_count.fetch_sub(1, std::memory_order_release);
+      return;
     }
-    mark_recovery_needed();
-    return RequeueResult::kNone;
   }
 
-  const int prev_ref = e.ref_count.fetch_sub(1, std::memory_order_seq_cst);
-  if (prev_ref == 1 && !e.in_evict_queue.load(std::memory_order_seq_cst)) {
-    mark_recovery_needed();
+  // A delayed release may have acquired a different, already queued page.
+  if (entry.in_evict_queue.load(std::memory_order_acquire)) {
+    if (release_queued_block(entry)) return;
+  } else if (!enqueue_failed && requeue_exclusive(block_id)) {
+    return;
   }
-  return queued ? RequeueResult::kRequeued : RequeueResult::kNone;
+  // Queue metadata competes with the page for the last bytes of the pool.
+  if (!finish_eviction(block_id, /*force=*/false)) publish_recoverable(entry);
 }
 
 void VectorPageTable::release_block(block_id_t block_id) {
   assert(block_id < entry_num_.load(std::memory_order_relaxed));
-  Entry &e = entry_at(block_id);
-
-  // Pair with membership removal and the recovery scan. If the scan consumes
-  // the flag while we are still pinned, the last release must see the removal.
-  if (e.ref_count.fetch_sub(1, std::memory_order_seq_cst) == 1) {
-    if (e.in_evict_queue.load(std::memory_order_seq_cst)) {
-      return;
-    }
-    (void)try_requeue_released_block(block_id);
+  Entry &entry = entry_at(block_id);
+  if (entry.ref_count.fetch_sub(1, std::memory_order_release) != 1) return;
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (!entry.in_evict_queue.load(std::memory_order_relaxed)) {
+    handle_unqueued_block(block_id, /*enqueue_failed=*/false);
   }
 }
 
@@ -933,22 +949,37 @@ bool VectorPageTable::force_evict_block(block_id_t block_id) {
   return do_evict_block(block_id, /*force=*/true);
 }
 
+bool VectorPageTable::claim_released(Entry &entry, int next, int &previous) {
+  previous = 0;
+  while (!entry.ref_count.compare_exchange_weak(previous, next,
+                                                std::memory_order_acq_rel)) {
+    if (previous != 0 && previous != kRecoverableRefCount) return false;
+  }
+  return true;
+}
+
 bool VectorPageTable::reclaim_clean_block(block_id_t block_id) {
   assert(block_id < entry_num_.load(std::memory_order_relaxed));
   Entry &entry = entry_at(block_id);
-  int expected = 0;
-  if (!entry.ref_count.compare_exchange_strong(expected, kEvictingRefCount)) {
-    return false;
-  }
+  int previous;
+  if (!claim_released(entry, kReclaimingCleanRefCount, previous)) return false;
+
   if (!read_only_ &&
       metadata_entry_at(block_id).is_dirty.load(std::memory_order_acquire)) {
-    entry.ref_count.store(0, std::memory_order_seq_cst);
-    if (!entry.in_evict_queue.load(std::memory_order_seq_cst)) {
-      eviction_recovery_needed_.store(true, std::memory_order_seq_cst);
+    if (previous == kRecoverableRefCount) {
+      publish_recoverable(entry);
+    } else {
+      entry.ref_count.exchange(0, std::memory_order_acq_rel);
     }
     return false;
   }
+  // Stop the short dirty-check wait before returning memory to the pool.
+  entry.ref_count.store(kEvictingRefCount, std::memory_order_release);
+  unload_block(entry);
+  return true;
+}
 
+void VectorPageTable::unload_block(Entry &entry) {
   char *buffer = entry.buffer.exchange(nullptr, std::memory_order_acq_rel);
   if (buffer != nullptr) {
     MemoryLimitPool::get_instance().release_buffer(buffer, kVectorPageSize);
@@ -956,7 +987,6 @@ bool VectorPageTable::reclaim_clean_block(block_id_t block_id) {
   inc_evict(entry.evict_priority.load(std::memory_order_relaxed));
   entry.in_evict_queue.store(false, std::memory_order_relaxed);
   entry.ref_count.store(kUnloadedRefCount, std::memory_order_release);
-  return true;
 }
 
 void VectorPageTable::force_evict_all_loaded(bool discard_dirty) {
@@ -971,43 +1001,28 @@ void VectorPageTable::force_evict_all_loaded(bool discard_dirty) {
 }
 
 size_t VectorPageTable::recover_eviction_queue() {
-  return recover_eviction_queue_impl(std::numeric_limits<size_t>::max())
-      .requeued;
-}
-
-BlockEvictionQueue::RecoveryProgress
-VectorPageTable::recover_eviction_queue_impl(size_t max_evictions) {
-  BlockEvictionQueue::RecoveryProgress progress;
-  if (!max_evictions ||
-      !eviction_recovery_needed_.exchange(false, std::memory_order_seq_cst)) {
-    return progress;
+  if (!eviction_recovery_needed_.exchange(false, std::memory_order_acq_rel)) {
+    return 0;
   }
-  bool still_needs_recovery = false;
+  size_t recovered = 0;
   size_t block_id = loaded_head_.load(std::memory_order_acquire);
   while (block_id != kInvalidLoadedBlock) {
     Entry &entry = entry_at(block_id);
     const size_t next = next_loaded_block(block_id);
-    if (!entry.in_evict_queue.load(std::memory_order_seq_cst) &&
-        entry.ref_count.load(std::memory_order_seq_cst) == 0) {
-      const auto result =
-          requeue_released_block(block_id, &still_needs_recovery);
-      if (result == RequeueResult::kRequeued) {
-        ++progress.requeued;
-      } else if (result == RequeueResult::kEvicted) {
-        if (++progress.evicted == max_evictions) {
-          // The exchange consumed the flag for the whole table, including
-          // any entries we have not visited yet.
-          if (next != kInvalidLoadedBlock) still_needs_recovery = true;
-          break;
-        }
+    // Ordinary zero belongs to the last release or a failed requeue.
+    int expected = kRecoverableRefCount;
+    if (entry.ref_count.load(std::memory_order_relaxed) == expected &&
+        entry.ref_count.compare_exchange_strong(expected, kEvictingRefCount,
+                                                std::memory_order_acq_rel)) {
+      if (requeue_exclusive(block_id)) {
+        ++recovered;
+      } else {
+        publish_recoverable(entry);
       }
     }
     block_id = next;
   }
-  if (still_needs_recovery) {
-    eviction_recovery_needed_.store(true, std::memory_order_seq_cst);
-  }
-  return progress;
+  return recovered;
 }
 
 std::array<size_t, VectorPageTable::kPriorityCount>
@@ -1082,40 +1097,22 @@ bool VectorPageTable::finish_eviction(block_id_t block_id, bool force) {
       });
     }
   }
-  buffer = e.buffer.exchange(nullptr, std::memory_order_acq_rel);
-  if (buffer) {
-    MemoryLimitPool::get_instance().release_buffer(buffer, kVectorPageSize);
-  }
-  inc_evict(e.evict_priority.load(std::memory_order_relaxed));
-  // Clear old membership before publishing the unloaded sentinel.
-  e.in_evict_queue.store(false, std::memory_order_relaxed);
-  e.ref_count.store(kUnloadedRefCount, std::memory_order_release);
+  unload_block(e);
   return true;
 }
 
 bool VectorPageTable::do_evict_block(block_id_t block_id, bool force) {
   assert(block_id < entry_num_.load(std::memory_order_relaxed));
   Entry &e = entry_at(block_id);
-  int expected = 0;
-  if (e.ref_count.compare_exchange_strong(expected, kEvictingRefCount)) {
+  int expected;
+  if (claim_released(e, kEvictingRefCount, expected)) {
+    bool spare = false;
     // CLOCK gives recently referenced pages one more queue turn.
     if (!force && e.referenced.load(std::memory_order_relaxed)) {
       e.referenced.store(false, std::memory_order_relaxed);
       inc_second_chance();
-      // Preserve logical membership while moving the page to the tail.
-      e.ref_count.store(0, std::memory_order_release);
-      BlockEvictionQueue::BlockType block;
-      block.owner = this;
-      block.owner_key = block_id;
-      block.version = owner_version_;
-      if (!BlockEvictionQueue::get_instance().add_single_block(
-              block, static_cast<int>(
-                         e.evict_priority.load(std::memory_order_relaxed)))) {
-        eviction_requeue_failed(block_id, owner_version_);
-      }
-      return false;  // spared, not reclaimed
-    }
-    if (!force && adaptive_priority_enabled_) {
+      spare = true;
+    } else if (!force && adaptive_priority_enabled_) {
       uint8_t expected_priority = kNormalPriority;
       if (e.evict_priority.compare_exchange_strong(
               expected_priority, kLowPriority, std::memory_order_relaxed,
@@ -1134,32 +1131,14 @@ bool VectorPageTable::do_evict_block(block_id_t block_id, bool force) {
         // set CLOCK again; an unconditional second chance only amplifies CPU
         // work during sustained pressure.
         e.referenced.store(false, std::memory_order_relaxed);
-        e.ref_count.store(0, std::memory_order_release);
-        BlockEvictionQueue::BlockType block;
-        block.owner = this;
-        block.owner_key = block_id;
-        block.version = owner_version_;
-        if (!BlockEvictionQueue::get_instance().add_single_block(
-                block, static_cast<int>(kLowPriority))) {
-          eviction_requeue_failed(block_id, owner_version_);
-        }
-        return false;
+        spare = true;
       }
     }
+    // A second chance requires a queue slot. If it cannot be allocated,
+    // make a real eviction attempt while we still own the page.
+    if (spare && requeue_exclusive(block_id)) return false;
     if (finish_eviction(block_id, force)) return true;
-
-    // Keep the queue item until the worker finishes or a flush can retry.
-    e.ref_count.store(0, std::memory_order_release);
-    BlockEvictionQueue::BlockType block;
-    block.owner = this;
-    block.owner_key = block_id;
-    block.version = owner_version_;
-    if (!BlockEvictionQueue::get_instance().add_single_block(
-            block, static_cast<int>(
-                       e.evict_priority.load(std::memory_order_relaxed)))) {
-      e.in_evict_queue.store(false, std::memory_order_seq_cst);
-      eviction_recovery_needed_.store(true, std::memory_order_seq_cst);
-    }
+    if (spare || !requeue_exclusive(block_id)) publish_recoverable(e);
     return false;
   }
 
@@ -1167,19 +1146,13 @@ bool VectorPageTable::do_evict_block(block_id_t block_id, bool force) {
   // dirtied the page again. Keep the existing queue item reachable across
   // that transition; otherwise the released dirty page can become stranded.
   // Unloaded/loading entries have no published residency to retain.
-  if (expected < 0 && (expected != kEvictingRefCount ||
+  if (expected < 0 && (!is_evicting_state(expected) ||
                        !e.in_evict_queue.load(std::memory_order_relaxed))) {
     return false;
   }
 
   // Move pinned or temporarily evicting pages to the tail.
-  BlockEvictionQueue::BlockType block;
-  block.owner = this;
-  block.owner_key = block_id;
-  block.version = owner_version_;
-  if (!BlockEvictionQueue::get_instance().add_single_block(
-          block,
-          static_cast<int>(e.evict_priority.load(std::memory_order_relaxed)))) {
+  if (!enqueue_block(block_id)) {
     // Let release_block() retry registration when the last pin is dropped.
     eviction_requeue_failed(block_id, owner_version_);
   }
