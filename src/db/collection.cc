@@ -2687,6 +2687,11 @@ Status CollectionImpl::recovery() {
   // a shared lock and must not modify the collection.
   if (!options_.read_only_) {
     cleanup_orphan_segment_dirs(v);
+    // Segment::Open reserves IDs for files still on disk. Remove unpublished
+    // sealed indexes first so only surviving artifacts reserve their IDs.
+    for (const auto &meta : segment_metas) {
+      cleanup_unpublished_indexes(*meta);
+    }
   }
 
   SegmentOptions seg_options;
@@ -2722,12 +2727,6 @@ Status CollectionImpl::recovery() {
   if (!options_.read_only_ && writing_segment_->has_sealed_indexer()) {
     s = switch_to_new_segment_for_writing();
     CHECK_RETURN_STATUS(s);
-  }
-
-  if (!options_.read_only_) {
-    for (const auto &meta : segment_metas) {
-      cleanup_unpublished_indexes(*meta);
-    }
   }
 
   return Status::OK();

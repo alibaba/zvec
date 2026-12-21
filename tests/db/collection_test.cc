@@ -4686,7 +4686,7 @@ TEST_F(CollectionTest, WritableRecoveryRemovesUnpublishedVectorIndexes) {
   ASSERT_EQ(published.size(), 2u);
 
   // Unlink failed after the build, leaving both outputs beside live blocks.
-  const std::vector<fs::path> orphans{sealed / "vec.index.123.proxima",
+  const std::vector<fs::path> orphans{sealed / "vec.index.4294967295.proxima",
                                       sealed / "vec.qindex.124.proxima"};
   const std::vector<fs::path> keep{sealed / "vec.index.0123.proxima",
                                    sealed / "vec.index.4294967296.proxima",
@@ -4740,6 +4740,10 @@ TEST_F(CollectionTest, WritableRecoveryRemovesUnpublishedVectorIndexes) {
     ASSERT_NE(fetched->at(doc.pk()), nullptr);
     EXPECT_EQ(*fetched->at(doc.pk()), doc);
   }
+  // Reclaim the last block ID for DDL on this open, without a second reopen.
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  auto added = collection_->add_column(extra, "");
+  ASSERT_TRUE(added.ok()) << added.message();
   std::vector<Doc> next{TestHelper::CreateDoc(kRows, schema)};
   ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(next), 1));
   ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
