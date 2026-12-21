@@ -43,6 +43,18 @@
 #include "db/index/storage/parquet_memory_pool.h"
 #include "fts_rollover_test_helper.h"
 
+namespace zvec::ailego {
+struct MemoryLimitPoolTestPeer {
+  static auto pause_background_eviction(MemoryLimitPool &pool) {
+    const bool running = pool.bg_running_.load();
+    if (running) pool.stop_background_evictor();
+    return ScopeGuard::Make([&pool, running] {
+      if (running) pool.start_background_evictor();
+    });
+  }
+};
+}  // namespace zvec::ailego
+
 namespace zvec::test {
 namespace {
 // Observe forward access preparation and stop at a deterministic point without
@@ -2068,6 +2080,10 @@ TEST_P(ParquetReadBudgetTest,
   // rows can fail while block 1 is pinned. Streaming just those four rows
   // fits, but decoding block 0 again would exceed the same total budget.
   auto &mem = ailego::MemoryLimitPool::get_instance();
+  // Keep block 0 warm until the query reaches it. Foreground allocations can
+  // still reclaim it once the completed prefix has been copied.
+  auto resume_eviction =
+      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(mem);
   auto check_query = [&](size_t kib) {
     SCOPED_TRACE(kib);
     SCOPED_TRACE(q.filter_);
