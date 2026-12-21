@@ -13,15 +13,20 @@
 // limitations under the License.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <variant>
 #include <roaring.hh>
 #include <arrow/record_batch.h>
 #include <arrow/status.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/db/index_params.h>
 #include "db/common/unpublished_artifact_guard.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
@@ -59,6 +64,88 @@ inline bool CanReuseInsertTimeQuantizedVectors(
   return quantize_type == QuantizeType::FP16 ||
          quantize_type == QuantizeType::INT8 ||
          quantize_type == QuantizeType::INT4;
+}
+
+inline bool ParseZvecBlockId(std::string_view name, BlockID *out) {
+  auto parse_u32 = [](std::string_view digits, BlockID *parsed) -> bool {
+    if (digits.empty()) return false;
+    uint64_t val = 0;
+    for (char ch : digits) {
+      if (ch < '0' || ch > '9') return false;
+      val = val * 10 + static_cast<uint64_t>(ch - '0');
+      if (val > std::numeric_limits<BlockID>::max()) return false;
+    }
+    *parsed = static_cast<BlockID>(val);
+    return true;
+  };
+  auto starts_with = [](std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
+  };
+  auto ends_with = [](std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() &&
+           s.substr(s.size() - suffix.size()) == suffix;
+  };
+  if (ends_with(name, ".wal") && name.size() > 4) {
+    return parse_u32(name.substr(0, name.size() - 4), out);
+  }
+  if (starts_with(name, "scalar.index.") && ends_with(name, ".rocksdb") &&
+      name.size() > 13 + 8) {
+    return parse_u32(name.substr(13, name.size() - 13 - 8), out);
+  }
+  if (starts_with(name, "scalar.") && ends_with(name, ".ipc") &&
+      name.size() > 7 + 4) {
+    return parse_u32(name.substr(7, name.size() - 7 - 4), out);
+  }
+  if (starts_with(name, "scalar.") && ends_with(name, ".parquet") &&
+      name.size() > 7 + 8) {
+    return parse_u32(name.substr(7, name.size() - 7 - 8), out);
+  }
+  if (starts_with(name, "fts.") && ends_with(name, ".rocksdb") &&
+      name.size() > 4 + 8) {
+    return parse_u32(name.substr(4, name.size() - 4 - 8), out);
+  }
+  if (ends_with(name, ".proxima")) {
+    const std::string_view stem = name.substr(0, name.size() - 8);
+    const size_t qpos = stem.rfind(".qindex.");
+    const size_t ipos = stem.rfind(".index.");
+    size_t id_start = std::string_view::npos;
+    if (qpos != std::string_view::npos && qpos > 0 &&
+        (ipos == std::string_view::npos || qpos > ipos)) {
+      id_start = qpos + 8;
+    } else if (ipos != std::string_view::npos && ipos > 0) {
+      id_start = ipos + 7;
+    }
+    if (id_start != std::string_view::npos && id_start < stem.size()) {
+      return parse_u32(stem.substr(id_start), out);
+    }
+  }
+  return false;
+}
+
+template <typename Iter>
+Status ScanMaxZvecBlockIdFromIterator(Iter it, Iter end, std::error_code &ec,
+                                      BlockID *max_block_id) {
+  if (ec) {
+    return Status::InternalError("Failed to enumerate segment directory: ",
+                                 ec.message());
+  }
+  BlockID scanned_max = *max_block_id;
+  for (; it != end; it.increment(ec)) {
+    BlockID disk_id = 0;
+    const std::string filename =
+        ailego::FileHelper::PathToUtf8(it->path().filename());
+    if (ParseZvecBlockId(filename, &disk_id)) {
+      scanned_max = std::max(scanned_max, disk_id);
+    }
+  }
+  // directory_iterator::increment(ec) transitions `it` to `end` on error, so
+  // mid-iteration failures must be checked after the loop exits.
+  if (ec) {
+    return Status::InternalError("Failed to iterate segment directory: ",
+                                 ec.message());
+  }
+  *max_block_id = scanned_max;
+  return Status::OK();
 }
 
 }  // namespace segment_detail

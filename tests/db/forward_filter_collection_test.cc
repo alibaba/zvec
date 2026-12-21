@@ -24,6 +24,7 @@
 #include <new>
 #include <set>
 #include <thread>
+#include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/collection.h>
@@ -1419,6 +1420,242 @@ TEST_P(BufferedReadFailureTest, ReadFailureIsNotAMissingKeyOrEmptyResult) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Parquet, BufferedReadFailureTest,
+                         testing::Values(false));
+
+class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
+ protected:
+  void open_buffered(const CollectionSchema &schema) {
+    auto created = Collection::CreateAndOpen(path_, schema,
+                                             CollectionOptions{false, false});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    collection_ = std::move(*created);
+  }
+
+  void insert_rows(std::vector<Doc> docs) {
+    auto result = collection_->insert(docs);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    for (const auto &s : *result) ASSERT_TRUE(s.ok()) << s.message();
+  }
+
+  void create_one_row() {
+    CollectionSchema schema("one_row");
+    schema.add_field(
+        std::make_shared<FieldSchema>("value", DataType::INT32, false));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+    Doc row;
+    row.set_pk("first");
+    row.set<int32_t>("value", 42);
+    ASSERT_NO_FATAL_FAILURE(insert_rows({row}));
+  }
+};
+
+TEST_P(ParquetReadBudgetTest, CrossSegmentDdlFailurePreservesPublishedFiles) {
+  // Exhaust block IDs only on segment 1. Neither a destructive rewrite
+  // nor a newly staged snapshot may change segment 0 after a failed DDL.
+  for (bool mmap : {true, false}) {
+    SCOPED_TRACE(mmap);
+    CollectionSchema schema("ddl_failure");
+    schema.set_max_doc_count_per_segment(1000);
+    for (const auto *name : {"value", "other"})
+      schema.add_field(std::make_shared<FieldSchema>(
+          name, DataType::INT32, false,
+          std::make_shared<InvertIndexParams>(true)));
+    const std::string dir = path_ + (mmap ? "_mmap" : "_buffered");
+    FileHelper::RemoveDirectory(dir);
+    AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+    const CollectionOptions options{false, mmap};
+    {
+      auto created = Collection::CreateAndOpen(dir, schema, options);
+      ASSERT_TRUE(created.has_value()) << created.error().message();
+      collection_ = std::move(*created);
+      std::vector<Doc> docs(1004);
+      for (int i = 0; i < 1004; ++i) {
+        docs[i].set_pk("p" + std::to_string(i));
+        docs[i].set<int32_t>("value", i);
+        docs[i].set<int32_t>("other", i * 10);
+      }
+      ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+      ASSERT_TRUE(collection_->flush().ok());
+      if (mmap) {
+        auto field =
+            std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+        ASSERT_TRUE(collection_->add_column(field, "value * 2", {1}).ok());
+      } else {
+        ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+      }
+      ASSERT_TRUE(collection_->close().ok());
+      collection_.reset();
+    }
+    auto files = [&]() {
+      std::set<std::string> names;
+      for (const auto &file : std::filesystem::directory_iterator(dir + "/0"))
+        names.insert(file.path().filename().string());
+      return names;
+    };
+    const auto before = files();
+    ASSERT_TRUE(FileHelper::DirectoryExists(dir + "/1"));
+    ASSERT_TRUE(FileHelper::CreateDirectory(
+        dir + "/1/scalar.index.4294967295.rocksdb"));
+    auto opened = Collection::Open(dir, options);
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    if (mmap) {
+      auto altered =
+          std::make_shared<FieldSchema>("extra", DataType::INT64, true);
+      EXPECT_EQ((*opened)->alter_column("extra", "", altered, {1}).code(),
+                StatusCode::INTERNAL_ERROR);
+    } else {
+      EXPECT_EQ((*opened)->drop_index("value").code(),
+                StatusCode::INTERNAL_ERROR);
+    }
+    EXPECT_EQ(files(), before);
+    ASSERT_TRUE((*opened)->close().ok());
+    auto ro = Collection::Open(dir, CollectionOptions{true, mmap});
+    ASSERT_TRUE(ro.has_value()) << ro.error().message();
+    auto rows = (*ro)->fetch({"p1", "p1003"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    for (int i : {1, 1003}) {
+      const auto &doc = rows->at("p" + std::to_string(i));
+      ASSERT_NE(doc, nullptr);
+      EXPECT_EQ(doc->get<int32_t>("value"), i);
+      EXPECT_EQ(doc->get<int32_t>(mmap ? "extra" : "other"),
+                i * (mmap ? 2 : 10));
+    }
+    ASSERT_TRUE((*ro)->close().ok());
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, AutoFlushRejectsWritesBeforeUnrecoverableWal) {
+  ASSERT_NO_FATAL_FAILURE(create_one_row());
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+  ASSERT_TRUE(FileHelper::CreateDirectory(
+      path_ + "/0/scalar.index.4294967294.rocksdb"));
+  auto opened = Collection::Open(
+      path_, CollectionOptions{false, false, /*max_buffer_size=*/1});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  collection_ = std::move(*opened);
+  Doc second;
+  second.set_pk("second");
+  second.set<int32_t>("value", 43);
+  ASSERT_NO_FATAL_FAILURE(insert_rows({second}));
+  // Flushing the pending row consumes the last available block ID.
+  second.set_pk("third");
+  std::vector<Doc> next{second};
+  auto res = collection_->insert(next);
+  ASSERT_TRUE(res.has_value()) << res.error().message();
+  ASSERT_EQ(res->size(), 1u);
+  EXPECT_EQ(res->front().code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_FALSE(FileHelper::FileExists(path_ + "/0/4294967295.wal"));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto rows = collection_->fetch({"first", "second"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("second"), nullptr);
+  EXPECT_EQ(rows->at("second")->get<int32_t>("value"), 43);
+}
+
+#if GTEST_HAS_DEATH_TEST
+TEST_P(ParquetReadBudgetTest,
+       WritingSegmentQuantizedCrashRecoveryAtBlockIdBoundary) {
+  const std::string dir = path_ + "_crash_quant";
+  FileHelper::RemoveDirectory(dir);
+  AILEGO_DEFER([&]() { FileHelper::RemoveDirectory(dir); });
+
+  auto make_schema = []() {
+    CollectionSchema schema("crash_quant");
+    schema.set_max_doc_count_per_segment(4096);
+    schema.add_field(
+        std::make_shared<FieldSchema>("value", DataType::INT32, false));
+    schema.add_field(std::make_shared<FieldSchema>(
+        "vec", DataType::VECTOR_FP32, 4, false,
+        std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100,
+                                          QuantizeType::FP16)));
+    return schema;
+  };
+  auto make_doc = [](const std::string &pk, int32_t value) {
+    Doc doc;
+    doc.set_pk(pk);
+    doc.set<int32_t>("value", value);
+    doc.set<std::vector<float>>("vec",
+                                {static_cast<float>(value), 1.0f, 2.0f, 3.0f});
+    return doc;
+  };
+
+  constexpr uint32_t kMarkerId = std::numeric_limits<uint32_t>::max() - 3;
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        FileHelper::RemoveDirectory(dir);
+        auto created = Collection::CreateAndOpen(
+            dir, make_schema(), CollectionOptions{false, false});
+        if (!created.has_value()) std::_Exit(11);
+        std::vector<Doc> seed{make_doc("pk_0", 10)};
+        auto ins0 = created.value()->insert(seed);
+        if (!ins0.has_value() || ins0->size() != 1 || !(*ins0)[0].ok()) {
+          std::_Exit(12);
+        }
+        if (!created.value()->flush().ok()) std::_Exit(13);
+        if (!created.value()->close().ok()) std::_Exit(14);
+        const std::string marker =
+            dir + "/0/scalar.index." + std::to_string(kMarkerId) + ".rocksdb";
+        if (!FileHelper::CreateDirectory(marker)) std::_Exit(15);
+        auto reopened = Collection::Open(dir, CollectionOptions{false, false});
+        if (!reopened.has_value()) std::_Exit(16);
+        std::vector<Doc> pending{make_doc("pk_1", 20)};
+        auto ins1 = reopened.value()->insert(pending);
+        if (!ins1.has_value() || ins1->size() != 1 || !(*ins1)[0].ok()) {
+          std::_Exit(17);
+        }
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  auto ro_before = Collection::Open(dir, CollectionOptions{true, false});
+  ASSERT_FALSE(ro_before.has_value());
+  EXPECT_EQ(ro_before.error().code(), StatusCode::FAILED_PRECONDITION)
+      << ro_before.error().message();
+
+  auto verify_both = [](const Collection::Ptr &col) {
+    auto fetched = col->fetch({"pk_0", "pk_1"});
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    ASSERT_EQ(fetched->size(), 2u);
+    for (const auto &[pk, val] : std::vector<std::pair<std::string, int32_t>>{
+             {"pk_0", 10}, {"pk_1", 20}}) {
+      auto it = fetched->find(pk);
+      ASSERT_NE(it, fetched->end());
+      ASSERT_NE(it->second, nullptr);
+      EXPECT_EQ(it->second->get<int32_t>("value"), val);
+      auto vec = it->second->get<std::vector<float>>("vec");
+      ASSERT_TRUE(vec.has_value());
+      ASSERT_EQ(vec->size(), 4u);
+      EXPECT_FLOAT_EQ((*vec)[0], static_cast<float>(val));
+    }
+  };
+
+  {
+    auto recovered = Collection::Open(dir, CollectionOptions{false, false});
+    ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+    auto col = recovered.value();
+    ASSERT_NO_FATAL_FAILURE(verify_both(col));
+    ASSERT_TRUE(col->flush().ok());
+
+    std::vector<Doc> extra{make_doc("pk_2", 30)};
+    auto ins2 = col->insert(extra);
+    ASSERT_TRUE(ins2.has_value()) << ins2.error().message();
+    EXPECT_EQ((*ins2)[0].code(), StatusCode::INTERNAL_ERROR)
+        << (*ins2)[0].message();
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->close().ok());
+  }
+  auto ro = Collection::Open(dir, CollectionOptions{true, false});
+  ASSERT_TRUE(ro.has_value()) << ro.error().message();
+  ASSERT_NO_FATAL_FAILURE(verify_both(ro.value()));
+  ASSERT_TRUE(ro.value()->close().ok());
+}
+
+#endif
+
+INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 
 INSTANTIATE_TEST_SUITE_P(PersistedStores, ForwardFilterCollectionTest,
