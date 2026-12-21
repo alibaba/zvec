@@ -169,12 +169,10 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
     if (version == owner_version_ &&
         owner_key < entry_num_.load(std::memory_order_acquire)) {
       Entry &e = entry_at(owner_key);
+      // This notification cannot report reclaimed pages. Leave eviction to
+      // the budgeted recovery pass or the last pin's release.
       e.in_evict_queue.store(false, std::memory_order_seq_cst);
       eviction_recovery_needed_.store(true, std::memory_order_seq_cst);
-      // Reclaim released pages whose queue slot was consumed.
-      if (e.ref_count.load(std::memory_order_seq_cst) == 0) {
-        (void)do_evict_block(owner_key, /*force=*/false);
-      }
     }
   }
 

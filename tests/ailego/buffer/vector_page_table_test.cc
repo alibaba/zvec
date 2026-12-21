@@ -4194,6 +4194,81 @@ TEST_F(BufferPoolTest, DirtyReleaseMakesProgressWithNoQueueMemory) {
 }
 #endif
 
+TEST_F(BufferPoolTest, FailedPriorityRewriteSharesBudgetWithRecovery) {
+  init_vec_pool(/*capacity_pages=*/2, /*file_pages=*/1, /*writable=*/false,
+                VectorPageTable::metadata_bytes_for_entries(2));
+  QueueResidentSampleTestPeer::stop_background();
+  VecBufferPool reader(new_file(1), /*writable=*/false);
+  ASSERT_EQ(0, reader.init());
+  auto prior = LoggerBroker::Register(nullptr);
+  const auto restore =
+      ScopeGuard::Make([&] { LoggerBroker::Register(std::move(prior)); });
+  auto &queue = BlockEvictionQueue::get_instance();
+  auto &memory = MemoryLimitPool::get_instance();
+  constexpr auto rejected = std::numeric_limits<uint8_t>::max();
+  enum class Path {
+    kBatch,
+    kBytes,
+    kForeground,
+    kReadClaim,
+    kInactive,
+    kClock
+  };
+  for (auto path : {Path::kBatch, Path::kBytes, Path::kForeground,
+                    Path::kReadClaim, Path::kInactive, Path::kClock}) {
+    SCOPED_TRACE(static_cast<int>(path));
+    VectorPageTable table;
+    ASSERT_TRUE(table.init(2));
+    bool fail = true;
+    size_t writes = 0;
+    table.set_flush_callback([&](block_id_t, char *, size_t, size_t) {
+      if (fail) return -1;
+      ++writes;
+      return 0;
+    });
+
+    // Page 0 has a queue item. Reject page 1's registration and fail its
+    // first flush so the same pass also has a recovery candidate.
+    if (path == Path::kInactive)
+      table.set_evict_priority(0, VectorPageTable::kHighPriority);
+    table.set_evict_priority(1, rejected);
+    for (block_id_t id = 0; id < 2; ++id) {
+      char *buffer = nullptr;
+      ASSERT_TRUE(memory.try_acquire_buffer(kVectorPageSize, buffer));
+      ASSERT_EQ(buffer, table.set_block_acquired(id, buffer, 0));
+      table.mark_dirty(id);
+      table.release_block(id);
+    }
+    ASSERT_TRUE(VectorPageTableTestPeer::in_evict_queue(table, 0));
+    ASSERT_FALSE(VectorPageTableTestPeer::in_evict_queue(table, 1));
+    ASSERT_TRUE(memory.is_page_full());
+    if (path == Path::kClock) {
+      ASSERT_TRUE(
+          table.promote_evict_priority(0, VectorPageTable::kHighPriority));
+    }
+    table.set_evict_priority(0, rejected);
+    fail = false;
+    if (path == Path::kForeground) {
+      queue.recycle();
+      EXPECT_FALSE(memory.is_page_full());
+    } else if (path == Path::kReadClaim) {
+      char *claimed = nullptr;
+      ASSERT_EQ(VecBufferPool::ReadPageClaim::kClaimed,
+                reader.claim_read_page(0, claimed));
+      reader.cancel_read_page(0, claimed);
+    } else if (path == Path::kBytes) {
+      EXPECT_EQ(1u, queue.reclaim_for_allocation(1));
+    } else {
+      EXPECT_EQ(1u, queue.batch_recycle(1, path == Path::kInactive));
+    }
+    EXPECT_EQ(1u, writes);
+    EXPECT_EQ(kVectorPageSize, memory.stats().page_used);
+    EXPECT_EQ(1u, queue.batch_recycle(1));
+    EXPECT_EQ(2u, writes);
+    EXPECT_EQ(0u, memory.stats().page_used);
+  }
+}
+
 TEST_F(BufferPoolTest, RecoverySharesBudgetWithCacheAndRequeuedPages) {
   init_table_pool(/*capacity_pages=*/32, /*entry_num=*/4);
   QueueResidentSampleTestPeer::stop_background();

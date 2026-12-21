@@ -1276,10 +1276,9 @@ bool BlockEvictionQueue::evict_block(
         item.owner->eviction_priority(item.owner_key);
     if (item.priority != current_priority) {
       item.priority = current_priority;
-      if (!add_single_block(item, static_cast<int>(current_priority))) {
-        item.owner->eviction_requeue_failed(item.owner_key, item.version);
-      }
-      continue;
+      if (add_single_block(item, static_cast<int>(current_priority))) continue;
+      // We still own the popped membership. Let the caller evict this item
+      // normally so it charges the release before starting recovery.
     }
     return true;
   }
@@ -1309,7 +1308,7 @@ void BlockEvictionQueue::recycle() {
       if (attempts >= max_attempts) {
         break;
       }
-      if (recovered) break;
+      if (recovered || !MemoryLimitPool::get_instance().is_page_full()) break;
       const auto progress = recover_owner_queues(/*max_evictions=*/1);
       if (!progress.requeued && !progress.evicted) break;
       attempts += progress.evicted;
@@ -1356,8 +1355,11 @@ size_t BlockEvictionQueue::recycle_inactive(size_t max_attempts) {
         continue;
       }
     }
-    if (!add_single_block(item, static_cast<int>(priority))) {
-      item.owner->eviction_requeue_failed(item.owner_key, item.version);
+    // A failed requeue transfers the popped item to ordinary eviction. Its
+    // release counts against the batch, even though the inactive probe missed.
+    if (!add_single_block(item, static_cast<int>(priority)) &&
+        item.owner->evict_block(item.owner_key)) {
+      ++evicted;
     }
   }
   return evicted;
