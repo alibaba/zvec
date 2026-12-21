@@ -202,6 +202,7 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
 
  private:
   friend class MemoryLimitPool;
+  friend class VectorPageTable;
   struct ProcessQueueTraits : EvictionQueueTraits {
     static void *malloc_lifetime(size_t bytes);
   };
@@ -217,7 +218,12 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
                    bool &age_protected,
                    std::array<size_t, kQueueCount> *scan_remaining = nullptr);
 
+  struct RecoveryProgress {
+    size_t requeued{0};
+    size_t evicted{0};
+  };
   size_t recover_owner_queues();
+  RecoveryProgress recover_owner_queues(size_t max_evictions);
 
   size_t recycle_inactive(size_t max_attempts);
   size_t batch_recycle_impl(size_t count, size_t scan_count, bool age_protected,

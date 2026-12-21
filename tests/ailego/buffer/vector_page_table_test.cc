@@ -183,7 +183,7 @@ struct VectorPageTableTestPeer {
   // Model a release thread descheduled between decrementing ref_count to 0 and
   // entering the fallback requeue path.
   static int drop_pin_only(VectorPageTable &table, block_id_t id) {
-    return table.entry_at(id).ref_count.fetch_sub(1, std::memory_order_release);
+    return table.entry_at(id).ref_count.fetch_sub(1, std::memory_order_seq_cst);
   }
 
   static bool resume_fallback_requeue(VectorPageTable &table, block_id_t id,
@@ -4082,6 +4082,72 @@ TEST_F(BufferPoolTest,
 
 #if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__) && \
     (!defined(__APPLE__) || !TARGET_OS_IPHONE)
+TEST_F(BufferPoolTest, RecoveryHonorsSharedPageAndByteBudgets) {
+  // Start without preallocated queue producers. Reserve all data buffers
+  // before publication so even valid priorities need unavailable metadata.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  const auto run = [](bool foreground) {
+    constexpr size_t kPages = 8;
+    auto &memory = MemoryLimitPool::get_instance();
+    auto &queue = BlockEvictionQueue::get_instance();
+    ASSERT_EQ(0, memory.init(memory.queue_allocated() +
+                             2 * VectorPageTable::metadata_bytes_for_entries(
+                                     kPages / 2) +
+                             (kPages + 1) * kVectorPageSize));
+    QueueResidentSampleTestPeer::stop_background();
+    bool fail = true;
+    size_t writes = 0;
+    VectorPageTable tables[2];
+    for (auto &table : tables) {
+      ASSERT_TRUE(table.init(kPages / 2));
+      table.set_flush_callback([&](block_id_t, char *, size_t, size_t) {
+        if (fail) return -1;
+        ++writes;
+        return 0;
+      });
+    }
+    std::array<char *, kPages> buffers{};
+    ASSERT_EQ(kPages, memory.batch_acquire_buffers(kVectorPageSize,
+                                                   buffers.data(), kPages));
+    for (size_t i = 0; i < kPages; ++i) {
+      auto &table = tables[i % 2];
+      const auto id = i / 2;
+      ASSERT_EQ(buffers[i], table.set_block_acquired(id, buffers[i], 0));
+      table.mark_dirty(id);
+      table.release_block(id);
+      ASSERT_FALSE(VectorPageTableTestPeer::in_evict_queue(table, id));
+    }
+    ASSERT_EQ(kPages * kVectorPageSize, memory.stats().page_used);
+    fail = false;
+    if (foreground) {
+      ASSERT_TRUE(memory.is_page_full());
+      queue.recycle();
+      EXPECT_FALSE(memory.is_page_full());
+    } else {
+      EXPECT_EQ(1u, queue.batch_recycle(1));
+    }
+    EXPECT_EQ(1u, writes);
+    EXPECT_EQ(7 * kVectorPageSize, memory.stats().page_used);
+    EXPECT_EQ(2u, queue.reclaim_for_allocation(kVectorPageSize + 1));
+    EXPECT_EQ(3u, writes);
+    EXPECT_EQ(5 * kVectorPageSize, memory.stats().page_used);
+    EXPECT_EQ(3u, queue.batch_recycle(3));
+    EXPECT_EQ(6u, writes);
+    EXPECT_EQ(2u, queue.batch_recycle(kPages));
+    EXPECT_EQ(kPages, writes);
+    EXPECT_EQ(0u, memory.stats().page_used);
+  };
+  for (bool foreground : {false, true}) {
+    ASSERT_EXIT(
+        {
+          run(foreground);
+          std::_Exit(HasFailure() ? 1 : 0);
+        },
+        testing::ExitedWithCode(0), "")
+        << "foreground=" << foreground;
+  }
+}
+
 TEST_F(BufferPoolTest, DirtyReleaseMakesProgressWithNoQueueMemory) {
   // Re-exec for each mode. PoolPayloadBudget and earlier tests preallocate
   // producer metadata that would let enqueue succeed even at full capacity.
@@ -4127,6 +4193,126 @@ TEST_F(BufferPoolTest, DirtyReleaseMakesProgressWithNoQueueMemory) {
   }
 }
 #endif
+
+TEST_F(BufferPoolTest, RecoverySharesBudgetWithCacheAndRequeuedPages) {
+  init_table_pool(/*capacity_pages=*/32, /*entry_num=*/4);
+  QueueResidentSampleTestPeer::stop_background();
+  auto prior = LoggerBroker::Register(nullptr);
+  const auto restore =
+      ScopeGuard::Make([&] { LoggerBroker::Register(std::move(prior)); });
+  auto &queue = BlockEvictionQueue::get_instance();
+  auto &memory = PoolPayloadBudget::get_instance();
+  VectorPageTable table;
+  ASSERT_TRUE(table.init(4));
+  bool fail = true;
+  size_t writes = 0;
+  table.set_flush_callback([&](block_id_t, char *, size_t, size_t) {
+    if (fail) return -1;
+    ++writes;
+    return 0;
+  });
+  for (block_id_t id = 0; id < 4; ++id) {
+    table.set_evict_priority(id, std::numeric_limits<uint8_t>::max());
+    char *buffer = nullptr;
+    ASSERT_TRUE(memory.try_acquire_buffer(kVectorPageSize, buffer));
+    ASSERT_EQ(buffer, table.set_block_acquired(id, buffer, 0));
+    table.mark_dirty(id);
+    table.release_block(id);
+  }
+
+  // One cache item covers three pages of the byte request. Only one of the
+  // four unqueued pages may be reclaimed even though three count slots remain.
+  SizedExternalCache cache;
+  ASSERT_NE(nullptr, cache.acquire(3 * kVectorPageSize));
+  cache.release(3 * kVectorPageSize);
+  fail = false;
+  EXPECT_EQ(2u, queue.reclaim_for_allocation(4 * kVectorPageSize));
+  EXPECT_EQ(0u, cache.entry_count());
+  EXPECT_EQ(1u, writes);
+  EXPECT_EQ(3 * kVectorPageSize, memory.stats().page_used);
+
+  // Recovery walks the loaded list newest first. Requeue two pages, evict
+  // the oldest directly, then spend just one slot on the new queue entries.
+  table.set_evict_priority(2, 0);
+  table.set_evict_priority(1, 0);
+  EXPECT_EQ(2u, queue.batch_recycle(2));
+  EXPECT_FALSE(table.is_loaded(0));
+  EXPECT_EQ(3u, writes);
+  EXPECT_EQ(kVectorPageSize, memory.stats().page_used);
+  EXPECT_EQ(1u, queue.batch_recycle(2));
+  EXPECT_EQ(4u, writes);
+  EXPECT_EQ(0u, memory.stats().page_used);
+}
+
+TEST_F(BufferPoolTest, LastReleaseAfterRecoveryHandsOffTemporaryPin) {
+  init_table_pool(/*capacity_pages=*/16, /*entry_num=*/1);
+  QueueResidentSampleTestPeer::stop_background();
+  VectorPageTable table;
+  ASSERT_TRUE(table.init(1));
+  table.set_evict_priority(0, std::numeric_limits<uint8_t>::max());
+  char *buffer = nullptr;
+  ASSERT_TRUE(PoolPayloadBudget::get_instance().try_acquire_buffer(
+      kVectorPageSize, buffer));
+  ASSERT_EQ(buffer, table.set_block_acquired(0, buffer, 0));
+  ASSERT_EQ(1, VectorPageTableTestPeer::drop_pin_only(table, 0));
+
+  // Acquire a real pin inside the failed enqueue, while recovery owns the
+  // temporary pin and membership is still true. No production hook is needed.
+  class PinOnFailure final : public Logger {
+   public:
+    explicit PinOnFailure(VectorPageTable &table) : table_(table) {}
+    int init(const Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (!std::strstr(format, "invalid eviction priority")) return;
+      EXPECT_TRUE(VectorPageTableTestPeer::in_evict_queue(table_, 0));
+      std::promise<char *> pinned;
+      auto ready = pinned.get_future();
+      reader = std::thread([this, pin = std::move(pinned)]() mutable {
+        char *page = table_.acquire_block(0, /*record_reuse=*/false);
+        table_.set_evict_priority(0, 0);
+        pin.set_value(page);
+        // Avoid an acquire/release handoff that would publish the membership
+        // removal to the reader independently of the page-table protocol.
+        while (!resume.load(std::memory_order_relaxed))
+          std::this_thread::yield();
+        if (page) table_.release_block(0);
+      });
+      EXPECT_NE(nullptr, ready.get());
+      EXPECT_EQ(2, VectorPageTableTestPeer::ref_count(table_, 0));
+    }
+
+    std::atomic<bool> resume{false};
+    std::thread reader;
+
+   private:
+    VectorPageTable &table_;
+  };
+  auto logger = std::make_shared<PinOnFailure>(table);
+  {
+    auto prior = LoggerBroker::Register(logger);
+    const auto restore =
+        ScopeGuard::Make([&] { LoggerBroker::Register(std::move(prior)); });
+    EXPECT_EQ(0u, table.recover_eviction_queue());
+  }
+  ASSERT_TRUE(logger->reader.joinable());
+  EXPECT_EQ(1, VectorPageTableTestPeer::ref_count(table, 0));
+  EXPECT_FALSE(VectorPageTableTestPeer::in_evict_queue(table, 0));
+  EXPECT_TRUE(VectorPageTableTestPeer::eviction_recovery_needed(table));
+
+  // A second scan consumes the flag while the other pin is still held.
+  EXPECT_EQ(0u, table.recover_eviction_queue());
+  EXPECT_FALSE(VectorPageTableTestPeer::eviction_recovery_needed(table));
+  logger->resume.store(true, std::memory_order_relaxed);
+  logger->reader.join();
+  EXPECT_TRUE(VectorPageTableTestPeer::in_evict_queue(table, 0));
+  EXPECT_EQ(1u, BlockEvictionQueue::get_instance().batch_recycle(1));
+  EXPECT_FALSE(table.is_loaded(0));
+}
 
 TEST_F(BufferPoolTest, ReleaseRequeueFailureRecoversWithoutRecursion) {
   init_table_pool(/*capacity_pages=*/16, /*entry_num=*/1);

@@ -18,14 +18,17 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
+#include <typeinfo>
 #include <utility>
 #include <ailego/pattern/scope_guard.h>
 #include <ailego/utility/memory_helper.h>
 #include <ailego/utility/mobile_memory.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 
@@ -1306,10 +1309,13 @@ void BlockEvictionQueue::recycle() {
       if (attempts >= max_attempts) {
         break;
       }
-      if (recovered || recover_owner_queues() == 0) {
-        break;
-      }
-      recovered = true;
+      if (recovered) break;
+      const auto progress = recover_owner_queues(/*max_evictions=*/1);
+      if (!progress.requeued && !progress.evicted) break;
+      attempts += progress.evicted;
+      // A direct eviction may have stopped recovery mid-table. Recheck page
+      // admission before spending another attempt on the remaining entries.
+      recovered = progress.evicted == 0;
       continue;
     }
     {
@@ -1425,9 +1431,16 @@ size_t BlockEvictionQueue::batch_recycle_impl(size_t count, size_t scan_count,
       if (attempts >= max_attempts) {
         break;
       }
-      if (recovered || recover_owner_queues() == 0) {
-        break;
+      if (recovered) break;
+      size_t remaining = count - evicted;
+      const size_t page = MemoryLimitPool::page_buffer_size();
+      if (bytes) {
+        remaining = std::min(remaining, (bytes - reclaimed - 1) / page + 1);
       }
+      const auto progress = recover_owner_queues(remaining);
+      evicted += progress.evicted;
+      if (bytes) reclaimed += progress.evicted * page;
+      if (!progress.requeued) break;
       recovered = true;
       reset_scan();
       continue;
@@ -1454,12 +1467,31 @@ size_t BlockEvictionQueue::batch_recycle_impl(size_t count, size_t scan_count,
 }
 
 size_t BlockEvictionQueue::recover_owner_queues() {
+  return recover_owner_queues(std::numeric_limits<size_t>::max()).requeued;
+}
+
+BlockEvictionQueue::RecoveryProgress BlockEvictionQueue::recover_owner_queues(
+    size_t max_evictions) {
   std::shared_lock<std::shared_mutex> lock(valid_owners_mutex_);
-  size_t recovered = 0;
+  RecoveryProgress total;
   for (EvictableBlockOwner *owner : valid_owners_) {
-    recovered += owner->recover_eviction_queue();
+    if (total.evicted == max_evictions) break;
+    // Keep the original virtual dispatch for other owners and subclasses.
+    // Separate images embedding the static archive can have distinct RTTI
+    // addresses for the same concrete page table (notably on Mach-O).
+    const auto &type = typeid(*owner);
+    if (type == typeid(VectorPageTable) ||
+        std::strcmp(type.name(), typeid(VectorPageTable).name()) == 0) {
+      auto *table = static_cast<VectorPageTable *>(owner);
+      const auto progress =
+          table->recover_eviction_queue_impl(max_evictions - total.evicted);
+      total.requeued += progress.requeued;
+      total.evicted += progress.evicted;
+    } else {
+      total.requeued += owner->recover_eviction_queue();
+    }
   }
-  return recovered;
+  return total;
 }
 
 size_t BlockEvictionQueue::cleanup_dead_entries(size_t max_attempts) {

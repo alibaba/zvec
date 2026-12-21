@@ -170,7 +170,7 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
         owner_key < entry_num_.load(std::memory_order_acquire)) {
       Entry &e = entry_at(owner_key);
       e.in_evict_queue.store(false, std::memory_order_seq_cst);
-      eviction_recovery_needed_.store(true, std::memory_order_release);
+      eviction_recovery_needed_.store(true, std::memory_order_seq_cst);
       // Reclaim released pages whose queue slot was consumed.
       if (e.ref_count.load(std::memory_order_seq_cst) == 0) {
         (void)do_evict_block(owner_key, /*force=*/false);
@@ -421,6 +421,7 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
 
  private:
   friend struct VectorPageTableTestPeer;
+  friend class BlockEvictionQueue;
   friend class VecBufferPool;
 
   //! Reclaim loaded entries during teardown without scanning untouched pages.
@@ -507,8 +508,13 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   // Requires kEvictingRefCount. On deferred or failed writeback the caller
   // still owns the transition and must restore the resident page.
   bool finish_eviction(block_id_t block_id, bool force);
+  enum class RequeueResult { kNone, kRequeued, kEvicted };
   bool try_requeue_released_block(block_id_t block_id,
                                   bool *recovery_needed = nullptr);
+  RequeueResult requeue_released_block(block_id_t block_id,
+                                       bool *recovery_needed);
+  BlockEvictionQueue::RecoveryProgress recover_eviction_queue_impl(
+      size_t max_evictions);
   static version_t next_owner_version();
 
   // Prevent stale queue entries from targeting a reused owner address.
