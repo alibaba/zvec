@@ -116,11 +116,14 @@ TEST_F(BufferStorageWriteTest, TrainingScratchPreservesDataAcrossPageBoundary) {
                    file_path_, "zvec-test", bytes, &scratch));
   const size_t pages = (bytes + 4096U - 1) / ailego::kVectorPageSize + 1;
   const size_t mandatory_meta =
-      ailego::VecBufferPool::metadata_bytes_for_page_count(pages, true);
+      ailego::VecBufferPool::metadata_bytes_for_page_count(pages, true, true);
   // Temporary discard-on-close storage must not lock optional Linux io_uring
   // writeback staging or spawn a background writeback thread (which would
   // charge and retain WorkerMemoryLease under a configured process RSS limit).
   EXPECT_LT(pool.metadata_used() - before_meta, mandatory_meta + io_staging);
+  const auto stats = scratch->storage()->vec_buffer_pool()->stats();
+  EXPECT_EQ(0u, stats.writeback_staging_bytes);
+  EXPECT_EQ(0u, stats.writeback_io_staging_bytes);
   EXPECT_LT(pool.external_used() - before_ext, 256UL << 10);
   std::array<char, 32> row{}, actual{};
   std::iota(row.begin(), row.end(), 1);
@@ -133,6 +136,72 @@ TEST_F(BufferStorageWriteTest, TrainingScratchPreservesDataAcrossPageBoundary) {
   EXPECT_EQ(row, actual);
   scratch.reset();
   EXPECT_EQ(before_ext, pool.external_used());
+}
+
+TEST_F(BufferStorageWriteTest, TemporaryAdmissionExcludesWritebackStaging) {
+  using Pool = ailego::VecBufferPool;
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t page = ailego::kVectorPageSize;
+  const size_t temporary = Pool::metadata_bytes_for_page_count(1, true, true);
+  const size_t persistent = Pool::metadata_bytes_for_page_count(1, true);
+  ASSERT_EQ(temporary + Pool::kWritebackBatchPages * page, persistent);
+  const size_t budget = TemporaryBufferStorage::EstimatedOverheadBytes(page);
+  ASSERT_LT(budget, persistent);
+  ASSERT_GT(pool.available(), budget);
+  const size_t held = pool.available() - budget;
+  ASSERT_TRUE(pool.try_charge_external(held));
+  AILEGO_DEFER([&] { pool.release_external(held); });
+  EXPECT_EQ(nullptr, open_writable());
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_, "zvec-test", page, &scratch));
+  ASSERT_EQ(0, scratch->write(0, "x", 1));
+  EXPECT_EQ(0, scratch->flush());
+}
+
+TEST_F(BufferStorageWriteTest, TemporaryFlushCoalescesRunsAndShortTail) {
+  const size_t page = ailego::kVectorPageSize;
+  const size_t count = ailego::VecBufferPool::kWritebackBatchPages + 5;
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_, "zvec-test", (count + 1) * page, &scratch));
+  auto segment = scratch->storage()->get("workspace");
+  ASSERT_TRUE(segment);
+  const size_t start = (page - segment->data_offset() % page) % page;
+  auto cache = scratch->storage()->vec_buffer_pool();
+  const auto before = cache->stats();
+  for (size_t i = 0; i < count; ++i) {
+    if (i == 3) continue;
+    ASSERT_EQ(0, scratch->write(start + i * page, "x", 1));
+  }
+  ASSERT_EQ(0, scratch->flush());
+  const auto after = cache->stats();
+  EXPECT_EQ(count - 1, after.writeback_pages - before.writeback_pages);
+  EXPECT_EQ(3u, after.writeback_batches - before.writeback_batches);
+}
+
+TEST_F(BufferStorageWriteTest, TemporaryFlushWithNoStagingHeadroom) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t page = ailego::kVectorPageSize;
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_, "zvec-test", 3 * page, &scratch));
+  auto segment = scratch->storage()->get("workspace");
+  ASSERT_TRUE(segment);
+  const size_t start = (page - segment->data_offset() % page) % page;
+  auto cache = scratch->storage()->vec_buffer_pool();
+  // Keep both dirty pages resident while denying optional staging.
+  std::array<IndexStorage::MemoryBlock, 2> pins;
+  for (size_t i = 0; i < pins.size(); ++i) {
+    ASSERT_EQ(0, scratch->write(start + i * page, "y", 1));
+    ASSERT_EQ(1u, segment->read_immutable(start + i * page, pins[i], 1));
+  }
+  const size_t held = pool.available();
+  ASSERT_TRUE(pool.try_charge_external(held));
+  AILEGO_DEFER([&] { pool.release_external(held); });
+  const auto before = cache->stats();
+  ASSERT_EQ(0, scratch->flush());
+  EXPECT_EQ(2u, cache->stats().writeback_batches - before.writeback_batches);
 }
 
 #if !defined(_WIN32)

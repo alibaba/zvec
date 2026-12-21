@@ -48,10 +48,9 @@ class TemporaryBufferStorage {
   TemporaryBufferStorage &operator=(const TemporaryBufferStorage &) = delete;
 
   // Minimum Buffer Pool overhead for a single-segment temporary workspace:
-  // file header + segment page table + mandatory writeback staging + one
+  // file header + segment page table + striped page locks + one
   // resident page + conservative page-aligned cold-start overhead (storage
-  // descriptors, eviction queue, and page allocator structures). Temporary
-  // discard-on-close pools skip optional Linux io_uring writeback staging.
+  // descriptors, eviction queue, and page allocator structures).
   static size_t EstimatedOverheadBytes(size_t payload_bytes) {
     if (payload_bytes == 0) return 0;
     auto sat_add = [](size_t a, size_t b) {
@@ -63,7 +62,8 @@ class TemporaryBufferStorage {
     const size_t file_bytes = sat_add(payload_bytes, kHeaderBytes);
     const size_t page_count = (file_bytes - 1) / ailego::kVectorPageSize + 1;
     const size_t metadata =
-        ailego::VecBufferPool::metadata_bytes_for_page_count(page_count, true);
+        ailego::VecBufferPool::metadata_bytes_for_page_count(page_count, true,
+                                                             true);
     const size_t page = ailego::MemoryLimitPool::page_buffer_size();
     constexpr size_t kColdStartMinBytes = 192UL << 10;
     const size_t cold_start =

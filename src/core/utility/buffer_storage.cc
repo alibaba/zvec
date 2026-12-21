@@ -1760,8 +1760,8 @@ class BufferStorage : public IndexStorage {
     const size_t page_count =
         file_size == 0 ? 0 : (file_size - 1) / ailego::kVectorPageSize + 1;
     const size_t metadata_bytes =
-        ailego::VecBufferPool::metadata_bytes_for_page_count(page_count,
-                                                             writable);
+        ailego::VecBufferPool::metadata_bytes_for_page_count(
+            page_count, writable, temporary_);
     auto &pool = ailego::MemoryLimitPool::get_instance();
     const size_t available = pool.available();
     size_t cache_budget = available;

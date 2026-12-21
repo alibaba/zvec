@@ -622,6 +622,8 @@ class ZVEC_AILEGO_API VecBufferPool {
   //! covering `page_count` pages.
   static size_t metadata_bytes_for_page_count(size_t page_count,
                                               bool writable = false);
+  static size_t metadata_bytes_for_page_count(size_t page_count, bool writable,
+                                              bool discard_on_close);
 
   VecBufferPool(const std::string &filename, bool writable = false);
   VecBufferPool(const std::string &filename, bool writable,

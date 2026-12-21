@@ -1328,6 +1328,12 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
 
 size_t VecBufferPool::metadata_bytes_for_page_count(size_t page_count,
                                                     bool writable) {
+  return metadata_bytes_for_page_count(page_count, writable, false);
+}
+
+size_t VecBufferPool::metadata_bytes_for_page_count(size_t page_count,
+                                                    bool writable,
+                                                    bool discard_on_close) {
   const size_t page_table_bytes = VectorPageTable::metadata_bytes_for_entries(
       page_count, writable, !writable);
   if (page_table_bytes == std::numeric_limits<size_t>::max()) {
@@ -1340,8 +1346,9 @@ size_t VecBufferPool::metadata_bytes_for_page_count(size_t page_count,
   const size_t mutex_count = writable ? kMutexBucketCount : 0;
   const size_t mutex_bytes = BudgetedMappedBuffer::mapping_size(
       mutex_count * sizeof(std::shared_mutex));
-  const size_t staging_bytes =
-      writable ? kBlockingAioBatchSize * kVectorPageSize : 0;
+  const size_t staging_bytes = writable && !discard_on_close
+                                   ? kBlockingAioBatchSize * kVectorPageSize
+                                   : 0;
   if (mutex_bytes > std::numeric_limits<size_t>::max() - staging_bytes)
     return std::numeric_limits<size_t>::max();
   const size_t writable_bytes = mutex_bytes + staging_bytes;
@@ -1400,8 +1407,9 @@ int VecBufferPool::init() {
   const size_t mutex_count = writable_ ? kMutexBucketCount : 0;
   const size_t mutex_charge = BudgetedMappedBuffer::mapping_size(
       mutex_count * sizeof(std::shared_mutex));
-  const size_t staging_charge =
-      writable_ ? kBlockingAioBatchSize * kVectorPageSize : 0;
+  const size_t staging_charge = writable_ && !discard_on_close_
+                                    ? kBlockingAioBatchSize * kVectorPageSize
+                                    : 0;
   const size_t writable_metadata_charge = mutex_charge + staging_charge;
   auto &pool = MemoryLimitPool::get_instance();
   using Pending = MemoryLimitPool::PendingAllocation;
@@ -1467,7 +1475,7 @@ int VecBufferPool::init() {
         "VecBufferPool::init: page_table_ init failed for file[%s], "
         "file_size=%zu, block_num=%zu, required_metadata=%zu",
         file_name_.c_str(), physical_end, block_num,
-        metadata_bytes_for_page_count(block_num, writable_));
+        metadata_bytes_for_page_count(block_num, writable_, discard_on_close_));
     return -1;
   }
   block_mutexes_ = std::move(mutexes);
@@ -1478,8 +1486,7 @@ int VecBufferPool::init() {
 #if defined(__linux__) && !defined(__ANDROID__)
   // An optional io_uring stage owns its reservation. Skip it for temporary
   // discard-on-close scratch files so optional writeback staging cannot
-  // preempt mandatory training workspace; temporary files still coalesce
-  // contiguous dirty pages through the mandatory writeback_staging_ buffer.
+  // preempt mandatory training workspace. Explicit flushes can borrow staging.
   // Leave enough room for the initial data page and slab header before trying
   // the optional path.
   const size_t io_staging_charge = kBlockingAioBatchSize * kVectorPageSize;
@@ -3026,15 +3033,22 @@ int VecBufferPool::flush_all() {
   size_t failed_batches = 0;
   // A writable pool may be destroyed while handling an allocation failure.
   std::array<block_id_t, kBlockingAioBatchSize> dirty_pages;
+  BudgetedMappedBuffer scratch;
+  char *staging = writeback_staging_;
   size_t count = 0;
   for (size_t page_id = 0; page_id < total; ++page_id) {
     if (page_table_.is_block_dirty(page_id)) {
       dirty_pages[count++] = page_id;
     }
     if (count == dirty_pages.size() || (page_id + 1 == total && count != 0)) {
+      // Only the last batch can be short, so the first covers every run.
+      // Try once before pinning. A null buffer selects single-page writes.
+      if (!total_dirty && !staging && count > 1 &&
+          scratch.try_resize(count * kVectorPageSize)) {
+        staging = scratch.data();
+      }
       total_dirty += count;
-      if (!flush_writeback_batch(dirty_pages.data(), count,
-                                 writeback_staging_)) {
+      if (!flush_writeback_batch(dirty_pages.data(), count, staging)) {
         rc = -1;
         ++failed_batches;
         if (writeback_quarantined()) break;
