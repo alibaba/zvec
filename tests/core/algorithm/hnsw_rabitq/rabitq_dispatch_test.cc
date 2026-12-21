@@ -22,7 +22,6 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <rabitqlib/core/data_layout.hpp>
-#include <rabitqlib/core/detail/simd/rotator_dispatch.hpp>
 #include <rabitqlib/core/rotator.hpp>
 #include <rabitqlib/utils/cpu_features.hpp>
 #include <rabitqlib/utils/space.hpp>
@@ -50,9 +49,67 @@ TEST(RabitqDispatchTest, ScoresPackedExcodesThroughPublicDispatch) {
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
+namespace {
+
+// Scalar FHT/Kac rotation, the reference for the SIMD kernels. It applies the
+// same floating-point operations in the same order as RaBitQ-Library and Turbo
+// (butterflies from the smallest stride up, then the scale), so every output
+// that is not NaN must match bit for bit.
+void flip_signs(const uint8_t *signs, float *data, size_t size) {
+  for (size_t i = 0; i < size; ++i) {
+    if ((signs[i / 8] >> (i % 8)) & 1) data[i] = -data[i];
+  }
+}
+
+void scaled_hadamard(float *data, size_t size, float scale) {
+  for (size_t stride = 1; stride < size; stride *= 2) {
+    for (size_t block = 0; block < size; block += 2 * stride) {
+      for (size_t i = block; i < block + stride; ++i) {
+        const float left = data[i];
+        const float right = data[i + stride];
+        data[i] = left + right;
+        data[i + stride] = left - right;
+      }
+    }
+  }
+  for (size_t i = 0; i < size; ++i) data[i] *= scale;
+}
+
+void kac_step(float *data, size_t size, float scale) {
+  const size_t half = size / 2;
+  for (size_t i = 0; i < half; ++i) {
+    const float left = data[i];
+    const float right = data[i + half];
+    data[i] = (left + right) * scale;
+    data[i + half] = (left - right) * scale;
+  }
+}
+
+// `signs` holds four rounds of `padded` sign bits.
+std::vector<float> reference_rotate(const float *input, size_t dim,
+                                    size_t padded, const uint8_t *signs) {
+  size_t trunc = 1;
+  while (trunc * 2 <= dim) trunc *= 2;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(trunc));
+  std::vector<float> output(padded, 0.0f);
+  std::copy_n(input, dim, output.data());
+  for (size_t round = 0; round < 4; ++round) {
+    flip_signs(signs + round * (padded / 8), output.data(), padded);
+    // Odd rounds transform the tail; without padding both windows coincide.
+    const size_t start = round % 2 == 0 ? 0 : padded - trunc;
+    scaled_hadamard(output.data() + start, trunc, scale);
+    if (trunc != padded) {
+      kac_step(output.data(), padded, round == 3 ? 0.25f : 1.0f);
+    }
+  }
+  return output;
+}
+
+}  // namespace
+
 TEST(RabitqDispatchTest, RestoredFhtRotationMatchesNativeResults) {
-  if (!rabitqlib::cpu::has_avx512_core() || !rabitqlib::cpu::has_avx2()) {
-    GTEST_SKIP() << "Requires AVX-512 dispatch and the AVX2 reference";
+  if (!rabitqlib::cpu::has_avx512_core()) {
+    GTEST_SKIP() << "Requires AVX-512 dispatch";
   }
   std::mt19937 random(7812);
   std::normal_distribution<float> gaussian;
@@ -68,21 +125,19 @@ TEST(RabitqDispatchTest, RestoredFhtRotationMatchesNativeResults) {
     const size_t padded = shape.second;
     SCOPED_TRACE(::testing::Message()
                  << "dim " << dim << ", padded " << padded);
-    const size_t trunc = size_t{1} << rabitqlib::floor_log2(dim);
-    const float factor = 1.0f / std::sqrt(static_cast<float>(trunc));
     auto restored = rabitqlib::rotator_impl::make_rotator_for_loading(
         dim, rabitqlib::RotatorType::FhtKacRotator, padded);
     std::vector<uint8_t> signs(restored->dump_bytes());
     for (auto &byte : signs) byte = static_cast<uint8_t>(random());
     restored->load(reinterpret_cast<const char *>(signs.data()));
 
-    std::vector<float> query(dim + 1), expected(padded),
-        actual(padded + 2, 42.0f), in_place(padded + 2, 42.0f);
+    std::vector<float> query(dim + 1), actual(padded + 2, 42.0f),
+        in_place(padded + 2, 42.0f);
     float *input = query.data() + 1;
     auto check = [&](const char *sample) {
       SCOPED_TRACE(sample);
-      rabitqlib::simd::fht_rotate_avx2(input, expected.data(), dim, padded,
-                                       trunc, factor, signs.data());
+      const std::vector<float> expected =
+          reference_rotate(input, dim, padded, signs.data());
       restored->rotate(input, actual.data() + 1);
       ASSERT_EQ(actual.front(), 42.0f);
       ASSERT_EQ(actual.back(), 42.0f);
