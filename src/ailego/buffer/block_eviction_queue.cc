@@ -3124,12 +3124,21 @@ bool MemoryLimitPool::unmap_cache_mapping(CacheBuffer *buffer) {
   return true;
 }
 
+size_t MemoryLimitPool::workspace_buffer_charge(size_t bytes) noexcept {
+  constexpr size_t limit = std::numeric_limits<size_t>::max();
+  if (!bytes) return 0;
+  const size_t page = MemoryHelper::PageSize();
+  if (bytes > limit - (page - 1)) return limit;
+  const size_t aligned = (bytes + page - 1) / page * page;
+  if (aligned > limit - sizeof(WorkspaceBuffer)) return limit;
+  return aligned + sizeof(WorkspaceBuffer);
+}
+
 MemoryLimitPool::WorkspaceBuffer *MemoryLimitPool::try_acquire_workspace_buffer(
     size_t bytes, bool required) {
-  const size_t page = MemoryHelper::PageSize();
-  if (!bytes || bytes > std::numeric_limits<size_t>::max() - (page - 1))
-    return nullptr;
-  bytes = (bytes + page - 1) / page * page;
+  const size_t charge = workspace_buffer_charge(bytes);
+  if (!charge || charge == std::numeric_limits<size_t>::max()) return nullptr;
+  bytes = charge - sizeof(WorkspaceBuffer);
   PendingAllocation pending(
       *this, required ? PendingAllocation::Kind::kWorkspace
                       : PendingAllocation::Kind::kLockedExternal);

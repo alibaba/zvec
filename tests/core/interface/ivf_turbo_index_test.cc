@@ -1470,11 +1470,15 @@ TEST(IVFTraining, KmeansMultiThreadFallbackAcrossPageBoundaryInputs) {
         row[dim - 1] = 1.0f;
         ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
       }
+      // Start each budget step with cold input. Flush and reclaim ingestion
+      // pages before measuring waits, then give training exactly room bytes.
+      ASSERT_EQ(0, index->flush());
       const size_t headroom =
           pool.capacity() - pool.external_used() - pool.metadata_used();
       ASSERT_GT(headroom, room);
       ailego::MemoryReservation filler;
-      filler.add(headroom - room);
+      ASSERT_NO_THROW(filler.add(headroom));
+      filler.retain_at_most(headroom - room);
       const auto timeouts_before = pool.stats().capacity_wait_timeouts;
       const int ret = index->train();
       if (ever_succeeded) {
