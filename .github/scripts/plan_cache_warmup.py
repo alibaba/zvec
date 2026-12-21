@@ -5,8 +5,9 @@ Policy:
 - ``workflow_dispatch`` with ``force=true`` always runs.
 - Scheduled runs on Monday or Thursday (Asia/Shanghai, UTC+8) always run to
   keep all platform caches safely within GitHub's 7-day unused-cache TTL.
-- Other scheduled runs execute only when build-relevant files have changed on
-  ``main`` since the last completed successful ``cache-warmup.yml`` run.
+- Other scheduled runs execute when the latest completed warmup run on ``main``
+  did not succeed (e.g. failed or cancelled), or when build-relevant files have
+  changed on ``main`` since the last successful ``cache-warmup.yml`` run.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -84,12 +85,48 @@ def is_build_relevant(path: str) -> bool:
     return not norm.startswith(_IGNORED_PREFIXES)
 
 
-def _decide_from_diff(
+class WarmupHistory(NamedTuple):
+    latest_completed_conclusion: str | None = None
+    last_success_sha: str | None = None
+
+
+def forced_run_reason(
+    *,
+    event_name: str,
+    force: bool,
+    now_utc: datetime,
+) -> str | None:
+    """Return a reason to force a warmup unconditionally, or None."""
+    if event_name == "push":
+        return "push trigger on watched dependency/workflow paths"
+
+    if event_name == "workflow_dispatch" and force:
+        return "manual workflow_dispatch with force=true"
+
+    cst_now = now_utc.astimezone(_CST)
+    if event_name == "schedule" and cst_now.isoweekday() in _FORCED_WEEKDAYS_CST:
+        day_label = cst_now.strftime("%Y-%m-%d %a")
+        return f"scheduled Mon/Thu forced TTL refresh ({day_label} CST)"
+
+    return None
+
+
+def _decide_from_history(
     *,
     head_sha: str,
+    latest_completed_conclusion: str | None,
     last_success_sha: str | None,
     changed_files: Sequence[str] | None,
 ) -> tuple[bool, str]:
+    if latest_completed_conclusion not in (None, "success"):
+        return (
+            True,
+            (
+                f"previous completed warmup run concluded "
+                f"'{latest_completed_conclusion}'; retrying"
+            ),
+        )
+
     if not last_success_sha:
         return True, "no previous successful warmup run found on main"
 
@@ -133,37 +170,62 @@ def decide_warmup(
     head_sha: str,
     last_success_sha: str | None,
     changed_files: Sequence[str] | None,
+    latest_completed_conclusion: str | None = None,
 ) -> tuple[bool, str]:
     """Return ``(should_run, reason)`` for the current cache warmup run."""
-    if event_name == "push":
-        return True, "push trigger on watched dependency/workflow paths"
+    forced = forced_run_reason(
+        event_name=event_name,
+        force=force,
+        now_utc=now_utc,
+    )
+    if forced is not None:
+        return True, forced
 
-    if event_name == "workflow_dispatch" and force:
-        return True, "manual workflow_dispatch with force=true"
-
-    cst_now = now_utc.astimezone(_CST)
-    if event_name == "schedule" and cst_now.isoweekday() in _FORCED_WEEKDAYS_CST:
-        day_label = cst_now.strftime("%Y-%m-%d %a")
-        return True, f"scheduled Mon/Thu forced TTL refresh ({day_label} CST)"
-
-    return _decide_from_diff(
+    return _decide_from_history(
         head_sha=head_sha,
+        latest_completed_conclusion=latest_completed_conclusion,
         last_success_sha=last_success_sha,
         changed_files=changed_files,
     )
 
 
-def fetch_last_successful_sha(
+def extract_warmup_history(
+    runs: Sequence[dict[str, Any]],
+    *,
+    current_run_id: int | None = None,
+) -> WarmupHistory:
+    """Extract the latest completed conclusion and latest successful SHA."""
+    latest_completed_conclusion: str | None = None
+    last_success_sha: str | None = None
+    for run in runs:
+        if current_run_id is not None and int(run.get("id", -1)) == current_run_id:
+            continue
+        conclusion = str(run.get("conclusion") or "")
+        if latest_completed_conclusion is None:
+            latest_completed_conclusion = conclusion or "unknown"
+        if conclusion == "success" and last_success_sha is None:
+            sha = run.get("head_sha")
+            if isinstance(sha, str) and sha:
+                last_success_sha = sha
+        if latest_completed_conclusion is not None and last_success_sha is not None:
+            break
+    return WarmupHistory(
+        latest_completed_conclusion=latest_completed_conclusion,
+        last_success_sha=last_success_sha,
+    )
+
+
+def fetch_recent_warmup_history(
     *,
     repo: str,
     workflow: str,
     branch: str,
     current_run_id: int | None,
     token: str,
-) -> str | None:
-    """Fetch the ``head_sha`` of the latest successful run of ``workflow``."""
+) -> WarmupHistory:
+    """Fetch recent completed runs of ``workflow`` on ``branch``."""
     query = urllib.parse.urlencode(
-        {"branch": branch, "status": "success", "per_page": 10}
+        {"branch": branch, "status": "completed", "per_page": 20}
     )
     url = f"{_API_BASE}/repos/{repo}/actions/workflows/{workflow}/runs?{query}"
     req = urllib.request.Request(
@@ -179,15 +241,12 @@ def fetch_last_successful_sha(
             payload: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         _emit(f"WARNING: failed to query previous warmup runs: {exc}")
-        return None
+        return WarmupHistory()
 
-    for run in payload.get("workflow_runs", []):
-        if current_run_id is not None and int(run.get("id", -1)) == current_run_id:
-            continue
-        sha = run.get("head_sha")
-        if isinstance(sha, str) and sha:
-            return sha
-    return None
+    return extract_warmup_history(
+        payload.get("workflow_runs", []),
+        current_run_id=current_run_id,
+    )
 
 
 def git_changed_files(base_sha: str, head_sha: str) -> list[str] | None:
@@ -220,17 +279,20 @@ def _write_step_summary(
     reason: str,
     event_name: str,
     head_sha: str,
+    latest_completed_conclusion: str | None,
     last_success_sha: str | None,
 ) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
     decision = "RUN" if should_run else "SKIP"
+    conclusion_label = latest_completed_conclusion or "none"
     prev_label = last_success_sha[:12] if last_success_sha else "none"
     content = (
         f"### Cache Warmup Plan: **{decision}**\n\n"
         f"- Event: `{event_name}`\n"
         f"- Current SHA: `{head_sha[:12]}`\n"
+        f"- Latest completed run conclusion: `{conclusion_label}`\n"
         f"- Previous successful run SHA: `{prev_label}`\n"
         f"- Reason: {reason}\n"
     )
@@ -260,33 +322,40 @@ def main(argv: list[str] | None = None) -> int:
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", "")
 
     # Fast-path decisions that do not need GitHub API or git diff.
-    need_diff = args.event != "push" and not (
-        args.event == "workflow_dispatch" and force
+    need_history = (
+        forced_run_reason(
+            event_name=args.event,
+            force=force,
+            now_utc=now_utc,
+        )
+        is None
     )
-    cst_now = now_utc.astimezone(_CST)
-    if args.event == "schedule" and cst_now.isoweekday() in _FORCED_WEEKDAYS_CST:
-        need_diff = False
 
-    last_success_sha: str | None = None
+    history = WarmupHistory()
     changed_files: list[str] | None = None
-    if need_diff and args.repo and token:
-        last_success_sha = fetch_last_successful_sha(
+    if need_history and args.repo and token:
+        history = fetch_recent_warmup_history(
             repo=args.repo,
             workflow=args.workflow,
             branch=args.branch,
             current_run_id=args.current_run_id,
             token=token,
         )
-        if last_success_sha and last_success_sha != args.head_sha:
-            changed_files = git_changed_files(last_success_sha, args.head_sha)
+        if (
+            history.latest_completed_conclusion in (None, "success")
+            and history.last_success_sha
+            and history.last_success_sha != args.head_sha
+        ):
+            changed_files = git_changed_files(history.last_success_sha, args.head_sha)
 
     should_run, reason = decide_warmup(
         event_name=args.event,
         force=force,
         now_utc=now_utc,
         head_sha=args.head_sha,
-        last_success_sha=last_success_sha,
+        last_success_sha=history.last_success_sha,
         changed_files=changed_files,
+        latest_completed_conclusion=history.latest_completed_conclusion,
     )
 
     _emit(f"Warmup plan: should_run={should_run} ({reason})")
@@ -296,7 +365,8 @@ def main(argv: list[str] | None = None) -> int:
         reason=reason,
         event_name=args.event,
         head_sha=args.head_sha,
-        last_success_sha=last_success_sha,
+        latest_completed_conclusion=history.latest_completed_conclusion,
+        last_success_sha=history.last_success_sha,
     )
     return 0
 

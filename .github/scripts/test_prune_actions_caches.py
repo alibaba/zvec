@@ -12,6 +12,7 @@ from prune_actions_caches import (
     classify_cache_category,
     format_summary_markdown,
     match_prefix,
+    resolve_dry_run,
     select_caches_to_delete,
 )
 
@@ -130,6 +131,50 @@ class PruneActionsCachesTest(unittest.TestCase):
         assert "Cache Prune Summary (`all`, dry-run)" in summary
         assert "`main` compiler caches" in summary
         assert "`main` Arrow caches" in summary
+
+    def test_deduplicates_duplicate_cache_ids_from_pagination(self) -> None:
+        newest = _entry(2, "sccache-v1-windows-2022-x64-new", "2026-12-20T19:30:00Z")
+        oldest = _entry(1, "sccache-v1-windows-2022-x64-old", "2026-12-19T19:30:00Z")
+        solo = _entry(
+            9, "sccache-v1-windows-2025-vs2026-x64-solo", "2026-12-20T19:30:00Z"
+        )
+
+        deleted = select_caches_to_delete(
+            [newest, dict(newest), oldest, solo, dict(solo)],
+            WAVE1_PREFIXES,
+        )
+        assert [int(e["id"]) for e in deleted] == [1]
+
+    def test_resolve_dry_run_restricts_live_deletes_to_main(self) -> None:
+        dry_run, reason = resolve_dry_run(
+            dry_run=False,
+            current_ref="refs/heads/main",
+            target_ref="refs/heads/main",
+        )
+        assert not dry_run
+        assert reason is None
+
+        dry_run, reason = resolve_dry_run(
+            dry_run=True,
+            current_ref="refs/heads/main",
+            target_ref="refs/heads/main",
+        )
+        assert dry_run
+        assert reason is None
+
+        for current_ref, target_ref in (
+            ("refs/heads/feature", "refs/heads/main"),
+            ("refs/pull/1023/merge", "refs/heads/main"),
+            ("", "refs/heads/main"),
+            ("refs/heads/main", "refs/heads/feature"),
+        ):
+            dry_run, reason = resolve_dry_run(
+                dry_run=False,
+                current_ref=current_ref,
+                target_ref=target_ref,
+            )
+            assert dry_run
+            assert reason is not None
 
 
 if __name__ == "__main__":

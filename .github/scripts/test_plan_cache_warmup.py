@@ -5,7 +5,13 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timezone
 
-from plan_cache_warmup import decide_warmup, is_build_relevant
+from plan_cache_warmup import (
+    WarmupHistory,
+    decide_warmup,
+    extract_warmup_history,
+    forced_run_reason,
+    is_build_relevant,
+)
 
 
 class PlanCacheWarmupTest(unittest.TestCase):
@@ -129,6 +135,79 @@ class PlanCacheWarmupTest(unittest.TestCase):
             changed_files=None,
         )
         assert should_run
+
+    def test_forced_run_reason_helper(self) -> None:
+        tue_cst = datetime(2026, 12, 21, 19, 17, tzinfo=timezone.utc)
+        mon_cst = datetime(2026, 12, 20, 19, 17, tzinfo=timezone.utc)
+
+        assert forced_run_reason(event_name="push", force=False, now_utc=tue_cst)
+        assert forced_run_reason(
+            event_name="workflow_dispatch", force=True, now_utc=tue_cst
+        )
+        assert forced_run_reason(event_name="schedule", force=False, now_utc=mon_cst)
+        assert (
+            forced_run_reason(event_name="schedule", force=False, now_utc=tue_cst)
+            is None
+        )
+        assert (
+            forced_run_reason(
+                event_name="workflow_dispatch", force=False, now_utc=tue_cst
+            )
+            is None
+        )
+
+    def test_retries_when_latest_completed_run_failed_or_cancelled(self) -> None:
+        # 2026-12-24 19:17 UTC == 2026-12-25 03:17 CST (Friday, non-forced day)
+        fri_cst = datetime(2026, 12, 24, 19, 17, tzinfo=timezone.utc)
+
+        for conclusion in ("failure", "cancelled", "timed_out"):
+            should_run, reason = decide_warmup(
+                event_name="schedule",
+                force=False,
+                now_utc=fri_cst,
+                head_sha="same12345678",
+                last_success_sha="same12345678",
+                changed_files=[],
+                latest_completed_conclusion=conclusion,
+            )
+            assert should_run
+            assert conclusion in reason
+
+        should_run, _ = decide_warmup(
+            event_name="schedule",
+            force=False,
+            now_utc=fri_cst,
+            head_sha="same12345678",
+            last_success_sha="same12345678",
+            changed_files=[],
+            latest_completed_conclusion="success",
+        )
+        assert not should_run
+
+    def test_extract_warmup_history_scans_completed_runs(self) -> None:
+        runs = [
+            {"id": 103, "conclusion": "failure", "head_sha": "sha_cur"},
+            {"id": 102, "conclusion": "failure", "head_sha": "sha_thu"},
+            {"id": 101, "conclusion": "success", "head_sha": "sha_mon"},
+        ]
+        assert extract_warmup_history(runs, current_run_id=103) == WarmupHistory(
+            latest_completed_conclusion="failure",
+            last_success_sha="sha_mon",
+        )
+
+        runs_recovered = [
+            {"id": 202, "conclusion": "success", "head_sha": "sha_fri"},
+            {"id": 201, "conclusion": "failure", "head_sha": "sha_thu"},
+        ]
+        assert extract_warmup_history(runs_recovered) == WarmupHistory(
+            latest_completed_conclusion="success",
+            last_success_sha="sha_fri",
+        )
+
+        assert extract_warmup_history([]) == WarmupHistory(
+            latest_completed_conclusion=None,
+            last_success_sha=None,
+        )
 
 
 if __name__ == "__main__":

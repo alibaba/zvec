@@ -68,6 +68,7 @@ PREFIX_GROUPS: dict[str, tuple[str, ...]] = {
 _API_BASE = "https://api.github.com"
 _API_VERSION = "2022-11-28"
 _HTTP_NOT_FOUND = 404
+_MAIN_REF = "refs/heads/main"
 _PER_PAGE = 100
 
 
@@ -102,27 +103,51 @@ def match_prefix(key: str, prefixes: tuple[str, ...]) -> str | None:
     return matched
 
 
+def resolve_dry_run(
+    *,
+    dry_run: bool,
+    current_ref: str,
+    target_ref: str = _MAIN_REF,
+) -> tuple[bool, str | None]:
+    """Enforce dry-run unless both execution and target refs are ``refs/heads/main``."""
+    if dry_run:
+        return True, None
+    if target_ref != _MAIN_REF:
+        return True, f"target ref '{target_ref}' is not '{_MAIN_REF}'"
+    if current_ref != _MAIN_REF:
+        ref_label = current_ref or "<unset>"
+        return True, f"current ref '{ref_label}' is not '{_MAIN_REF}'"
+    return False, None
+
+
 def select_caches_to_delete(
     caches: list[dict[str, Any]],
     prefixes: tuple[str, ...],
     *,
-    ref: str = "refs/heads/main",
+    ref: str = _MAIN_REF,
     keep: int = 1,
 ) -> list[dict[str, Any]]:
     """Select superseded compiler caches to delete on ``ref``.
 
     Entries not on ``ref`` or not matching any prefix in ``prefixes`` are
-    ignored. Within each prefix group, the ``keep`` newest entries (by
-    ``created_at``, tie-broken by numeric ``id``) are preserved.
+    ignored. Duplicate cache IDs (which can appear across paginated API
+    responses) are deduplicated before selection so the newest cache is never
+    deleted alongside itself. Within each prefix group, the ``keep`` newest
+    entries (by ``created_at``, tie-broken by numeric ``id``) are preserved.
     """
     if keep < 1:
         msg = f"keep must be >= 1, got {keep}"
         raise ValueError(msg)
 
+    seen_ids: set[int] = set()
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for entry in caches:
         if entry.get("ref") != ref:
             continue
+        cache_id = int(entry["id"])
+        if cache_id in seen_ids:
+            continue
+        seen_ids.add(cache_id)
         key = str(entry.get("key", ""))
         prefix = match_prefix(key, prefixes)
         if prefix is not None:
@@ -226,15 +251,28 @@ def _github_request(
 
 
 def list_all_caches(repo: str, token: str) -> list[dict[str, Any]]:
-    """List all active GitHub Actions caches for ``repo`` via pagination."""
+    """List all active GitHub Actions caches for ``repo``, deduplicated by ID."""
     all_caches: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
     page = 1
     while True:
-        query = urllib.parse.urlencode({"per_page": _PER_PAGE, "page": page})
+        query = urllib.parse.urlencode(
+            {
+                "per_page": _PER_PAGE,
+                "page": page,
+                "sort": "created_at",
+                "direction": "desc",
+            }
+        )
         url = f"{_API_BASE}/repos/{repo}/actions/caches?{query}"
         payload = _github_request("GET", url, token) or {}
         batch = list(payload.get("actions_caches", []))
-        all_caches.extend(batch)
+        for entry in batch:
+            cache_id = int(entry["id"])
+            if cache_id in seen_ids:
+                continue
+            seen_ids.add(cache_id)
+            all_caches.append(entry)
         if len(batch) < _PER_PAGE:
             break
         page += 1
@@ -268,8 +306,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--ref",
-        default="refs/heads/main",
-        help="Git ref to prune (default: refs/heads/main)",
+        default=_MAIN_REF,
+        help=f"Git ref to prune (default: {_MAIN_REF})",
+    )
+    parser.add_argument(
+        "--current-ref",
+        default=os.environ.get("GITHUB_REF", ""),
+        help="Execution git ref (defaults to GITHUB_REF); non-main forces --dry-run",
     )
     parser.add_argument(
         "--keep",
@@ -294,6 +337,14 @@ def main(argv: list[str] | None = None) -> int:
         _emit("ERROR: --repo (or GITHUB_REPOSITORY) and GITHUB_TOKEN are required")
         return 1
 
+    dry_run, dry_run_reason = resolve_dry_run(
+        dry_run=args.dry_run,
+        current_ref=args.current_ref,
+        target_ref=args.ref,
+    )
+    if dry_run_reason:
+        _emit(f"Forcing --dry-run ({dry_run_reason}).")
+
     prefixes = PREFIX_GROUPS[args.group]
     caches = list_all_caches(args.repo, token)
     to_delete = select_caches_to_delete(
@@ -306,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     _emit(
         f"Scanned {len(caches)} active caches in {args.repo}; "
         f"selected {len(to_delete)} superseded entries for group '{args.group}' "
-        f"on {args.ref} (dry_run={args.dry_run})."
+        f"on {args.ref} (dry_run={dry_run})."
     )
 
     deleted: list[dict[str, Any]] = []
@@ -314,7 +365,7 @@ def main(argv: list[str] | None = None) -> int:
         cache_id = int(entry["id"])
         key = str(entry["key"])
         size_str = format_mib(int(entry.get("size_in_bytes", 0)))
-        if args.dry_run:
+        if dry_run:
             _emit(f"  [dry-run] would delete id={cache_id} ({size_str}): {key}")
             deleted.append(entry)
             continue
@@ -325,13 +376,13 @@ def main(argv: list[str] | None = None) -> int:
         else:
             _emit(f"  skipped id={cache_id} (already gone): {key}")
 
-    deleted_ids = {int(e["id"]) for e in deleted} if not args.dry_run else set()
+    deleted_ids = {int(e["id"]) for e in deleted} if not dry_run else set()
     remaining = [c for c in caches if int(c["id"]) not in deleted_ids]
 
     if args.summary:
         summary_md = format_summary_markdown(
             group=args.group,
-            dry_run=args.dry_run,
+            dry_run=dry_run,
             deleted=deleted,
             remaining=remaining,
         )
