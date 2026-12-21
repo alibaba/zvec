@@ -1375,6 +1375,82 @@ TEST_P(ManifestSaveDeathTest, UnrelatedFilesDoNotBlockWalRecovery) {
   ASSERT_TRUE((*reopened)->close().ok());
 }
 
+TEST_P(ManifestSaveDeathTest, RepeatedWalReplayReclaimsWritingVectorFiles) {
+  const CollectionOptions options{false, GetParam()};
+  const auto dir = FileHelper::MakeSegmentPath(path_, 0);
+  const auto unrelated = dir + "/other.index.99.proxima";
+  ASSERT_EXIT(
+      {
+        CollectionSchema schema("repeated_replay");
+        schema.add_field(std::make_shared<FieldSchema>(
+            "vec", DataType::VECTOR_FP32, 4, false,
+            std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100,
+                                              QuantizeType::FP16)));
+        auto created = Collection::CreateAndOpen(path_, schema, options);
+        if (!created) std::_Exit(2);
+        for (int i = 0; i < 2; ++i) {
+          std::vector<Doc> docs(1);
+          docs[0].set_pk(i == 0 ? "committed" : "pending");
+          docs[0].set<std::vector<float>>(
+              "vec", {static_cast<float>(i), 1.0f, 2.0f, 3.0f});
+          auto inserted = (*created)->insert(docs);
+          if (!inserted || inserted->size() != 1 || !inserted->front().ok())
+            std::_Exit(3);
+          if (i == 0 && !(*created)->flush().ok()) std::_Exit(4);
+        }
+        if (!(*created)->sync_wal().ok()) std::_Exit(5);
+        if (!(std::ofstream(unrelated) << "keep")) std::_Exit(6);
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  auto vector_files = [&] {
+    std::set<std::string> files;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      if (entry.path().extension() == ".proxima")
+        files.insert(entry.path().filename().string());
+    }
+    return files;
+  };
+  const auto initial = vector_files();
+  // One raw and one quantized index for each block, plus the unrelated file.
+  if (!::testing::internal::InDeathTestChild()) {
+    ASSERT_EQ(initial.size(), 5u);
+  }
+  for (int crash = 0; crash < 2; ++crash) {
+    ASSERT_EXIT(
+        {
+          auto recovered = Collection::Open(path_, options);
+          if (!recovered) std::_Exit(7);
+          // Exit before close can checkpoint the replayed WAL.
+          std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+    if (!::testing::internal::InDeathTestChild()) {
+      EXPECT_EQ(vector_files(), initial);
+    }
+  }
+  auto recovered = Collection::Open(path_, options);
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+  ASSERT_TRUE((*recovered)->close().ok());
+  EXPECT_EQ(vector_files(), initial);
+
+  auto ro = Collection::Open(path_, CollectionOptions{true, GetParam()});
+  ASSERT_TRUE(ro.has_value()) << ro.error().message();
+  auto rows = (*ro)->fetch({"committed", "pending"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  for (int i = 0; i < 2; ++i) {
+    const auto &row = rows->at(i == 0 ? "committed" : "pending");
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->get<std::vector<float>>("vec"),
+              (std::vector<float>{static_cast<float>(i), 1.0f, 2.0f, 3.0f}));
+  }
+  ASSERT_TRUE((*ro)->close().ok());
+  std::string contents;
+  ASSERT_TRUE(std::ifstream(unrelated) >> contents);
+  EXPECT_EQ(contents, "keep");
+}
+
 TEST_P(ManifestSaveDeathTest,
        FailedSegmentSwitchRetriesBeforeSyncedWriteSurvivesCrash) {
   ASSERT_EXIT(run_failed_switch_write_and_exit(/*exit_before_retry=*/false),

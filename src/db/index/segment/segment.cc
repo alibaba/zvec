@@ -5961,10 +5961,9 @@ Status SegmentImpl::recover() {
   for (bool replay : {false, true}) {
     if (replay) {
       if (wal_has_write && !memory_store_ &&
-          !has_block_id_headroom(needed_writing_lifecycle_block_ids())) {
-        // A crash between writing-vector creation and flush can leave
-        // unpublished .proxima files near UINT32_MAX that pushed
-        // block_id_allocator_ past the headroom needed to replay this WAL.
+          !collection_schema_->vector_fields().empty()) {
+        // After validation, reclaim the previous writer's unpublished indexes
+        // before replay allocates another set of IDs above the on-disk maximum.
         auto reclaim_s = reclaim_unpublished_vector_artifacts_for_recovery();
         if (!reclaim_s.ok()) {
           return recovery_error(0, reclaim_s);
@@ -6390,17 +6389,8 @@ Status SegmentImpl::reclaim_unpublished_vector_artifacts_for_recovery() {
     return Status::OK();
   }
   const size_t needed = needed_writing_lifecycle_block_ids();
-  if (needed == 0 || has_block_id_headroom(needed)) {
-    return Status::OK();
-  }
-
-  // Only unpublished vector artifacts above both the current writing block and
-  // the headroom boundary (UINT32_MAX - needed) can block this WAL replay;
-  // older low-ID orphans are left untouched for dedicated GC.
   const uint64_t max_id = std::numeric_limits<BlockID>::max();
   const uint64_t target_max_id = max_id >= needed ? max_id - needed : 0;
-  const uint64_t min_reclaim_id =
-      std::max<uint64_t>(writing_block->id(), target_max_id);
 
   std::unordered_set<BlockID> committed_ids;
   uint64_t max_non_reclaimed_id = writing_block->id();
@@ -6466,12 +6456,14 @@ Status SegmentImpl::reclaim_unpublished_vector_artifacts_for_recovery() {
         continue;
       }
       bool reclaimable = false;
-      if (static_cast<uint64_t>(disk_id) > min_reclaim_id &&
-          committed_ids.count(disk_id) == 0 &&
+      // Writing indexes are allocated after their forward block. Leave older
+      // files and every ID referenced by the manifest untouched.
+      if (disk_id > writing_block->id() && committed_ids.count(disk_id) == 0 &&
           matches_writing_vector_artifact(
               ailego::FileHelper::PathToUtf8(filename), disk_id)) {
         std::error_code type_ec;
-        if (it->is_regular_file(type_ec) && !type_ec) {
+        if (std::filesystem::is_regular_file(it->symlink_status(type_ec)) &&
+            !type_ec) {
           reclaimable = true;
         }
       }
@@ -6492,8 +6484,7 @@ Status SegmentImpl::reclaim_unpublished_vector_artifacts_for_recovery() {
       return Status::OK();
     }
     for (const auto &stale_path : stale_files) {
-      std::error_code remove_ec;
-      std::filesystem::remove(stale_path, remove_ec);
+      const auto remove_ec = FileHelper::RemoveUnpublishedIndex(stale_path);
       if (remove_ec) {
         LOG_WARN(
             "Failed to remove unpublished vector artifact '%s' during WAL "
