@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -98,7 +99,7 @@ class FtsIndexer {
   static Result<fts::format::FieldMetadata> RewriteField(
       const fts::FtsFieldSource::Ptr &source, uint32_t rows,
       fts::format::FieldMetadata identity, fts::FtsContainerWriter *writer,
-      uint32_t ordinal);
+      uint32_t ordinal, const std::atomic<bool> *stop_flag = nullptr);
 
   using OpenMergeSource = std::function<Result<fts::FtsFieldSource::Ptr>(
       size_t segment, const FieldSchema::Ptr &field,
@@ -111,7 +112,8 @@ class FtsIndexer {
       const roaring::Roaring &deletions, fts::FtsMergePolicy policy,
       const fts::FtsRetirementQueue::Pointer &retirement,
       const DurableFile::Hook &hook = {},
-      uint64_t temporary_bytes = UINT64_C(4) << 30);
+      uint64_t temporary_bytes = UINT64_C(4) << 30,
+      const std::atomic<bool> *stop_flag = nullptr);
 
   // A single run starting at parent row zero already uses the sealed field
   // codecs and domain. Copy its sections and issue a fresh base generation.

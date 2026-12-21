@@ -2650,5 +2650,344 @@ INSTANTIATE_TEST_SUITE_P(BothBackends, FtsCheckpointRecoveryDeathTest,
                          testing::Values(false, true));
 #endif
 
+TEST(FtsPublicationRegressionTest,
+     PendingSegmentSwitchRetrySerializesWithConcurrentQueriesAndSyncWal) {
+  const std::string path = "fts_pending_switch_concurrent_retry.fixture";
+  FileHelper::RemoveDirectory(path);
+  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
+
+  CollectionSchema schema("pending_switch_retry");
+  schema.set_max_doc_count_per_segment(1000);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "val", DataType::INT32, false))
+                  .ok());
+  auto db =
+      Collection::CreateAndOpen(path, schema, CollectionOptions{false, true});
+  ASSERT_TRUE(db) << db.error().message();
+
+  for (int base = 0; base < 1000; base += 500) {
+    std::vector<Doc> batch;
+    batch.reserve(500);
+    for (int i = base; i < base + 500; ++i) {
+      Doc d;
+      d.set_pk("pk_" + std::to_string(i));
+      d.set<int32_t>("val", i);
+      batch.push_back(std::move(d));
+    }
+    auto res = (*db)->insert(batch);
+    ASSERT_TRUE(res && res->size() == 500u);
+    for (const auto &st : *res) {
+      ASSERT_TRUE(st.ok()) << st.message();
+    }
+  }
+
+  // Block creation of segment 1 after segment 0 seals during rollover so
+  // writing_segment_->has_sealed_indexer() stays true for the next write.
+  const std::string seg1_path = FileHelper::MakeSegmentPath(path, 1);
+  ASSERT_FALSE(std::filesystem::exists(seg1_path));
+  {
+    ailego::File blocker;
+    ASSERT_TRUE(blocker.create(seg1_path, 0));
+  }
+  {
+    std::vector<Doc> trigger(1);
+    trigger.front().set_pk("pk_1000");
+    trigger.front().set<int32_t>("val", 1000);
+    auto failed = (*db)->insert(trigger);
+    ASSERT_FALSE(failed.has_value());
+  }
+  ASSERT_TRUE(std::filesystem::remove(seg1_path));
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> query_errors{0};
+  std::atomic<int> duplicate_pks{0};
+  std::atomic<int> sync_errors{0};
+
+  std::thread reader([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      SearchQuery q;
+      q.topk_ = 2000;
+      q.filter_ = "val >= 0";
+      auto res = (*db)->query(q);
+      if (!res.has_value()) {
+        ++query_errors;
+        continue;
+      }
+      std::unordered_set<std::string> seen;
+      seen.reserve(res->size());
+      for (const auto &doc : *res) {
+        if (!doc || !seen.insert(doc->pk()).second) {
+          ++duplicate_pks;
+        }
+      }
+    }
+  });
+  std::thread wal_syncer([&] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      auto st = (*db)->sync_wal();
+      if (!st.ok()) {
+        ++sync_errors;
+      }
+    }
+  });
+
+  // Retry the rollover write while readers and sync_wal run concurrently.
+  for (int i = 1000; i < 1050; ++i) {
+    std::vector<Doc> batch(1);
+    batch.front().set_pk("pk_" + std::to_string(i));
+    batch.front().set<int32_t>("val", i);
+    auto res = (*db)->insert(batch);
+    ASSERT_TRUE(res && res->size() == 1 && res->front().ok())
+        << (res ? res->front().message() : res.error().message());
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  reader.join();
+  wal_syncer.join();
+
+  EXPECT_EQ(0, query_errors.load());
+  EXPECT_EQ(0, duplicate_pks.load());
+  EXPECT_EQ(0, sync_errors.load());
+  ASSERT_TRUE((*db)->flush().ok());
+  auto fetched = (*db)->fetch({"pk_0", "pk_999", "pk_1000", "pk_1049"});
+  ASSERT_TRUE(fetched);
+  for (const char *pk : {"pk_0", "pk_999", "pk_1000", "pk_1049"}) {
+    ASSERT_TRUE(fetched->at(pk)) << pk;
+  }
+  ASSERT_TRUE((*db)->close().ok());
+}
+
+TEST(FtsPublicationRegressionTest,
+     ColumnDdlUncertainManifestCommitPreservesNewFilesForReopen) {
+  for (bool test_alter : {false, true}) {
+    SCOPED_TRACE(test_alter ? "alter_column" : "add_column");
+    const std::string path = test_alter ? "fts_ddl_uncertain_alter.fixture"
+                                        : "fts_ddl_uncertain_add.fixture";
+    FileHelper::RemoveDirectory(path);
+    AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
+
+    // Non-FTS collection uses numbered manifests (uses_commit_record() ==
+    // false).
+    CollectionSchema schema("ddl_uncertain");
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "base", DataType::INT32, false))
+                    .ok());
+    auto db =
+        Collection::CreateAndOpen(path, schema, CollectionOptions{false, true});
+    ASSERT_TRUE(db) << db.error().message();
+
+    std::vector<Doc> docs;
+    for (int i = 0; i < 5; ++i) {
+      Doc d;
+      d.set_pk("row_" + std::to_string(i));
+      d.set<int32_t>("base", i + 10);
+      docs.push_back(std::move(d));
+    }
+    auto ins = (*db)->insert(docs);
+    ASSERT_TRUE(ins && ins->size() == 5u);
+    ASSERT_TRUE((*db)->flush().ok());
+    // Ensure segment 0 is persisted so add_column / alter_column writes new
+    // column files on persisted segments via PreparedColumnBatch.
+    ASSERT_TRUE((*db)->optimize().ok());
+
+    bool injected = false;
+    AILEGO_DEFER([&] { Version::save_hook_for_test = {}; });
+    Version::save_hook_for_test = [&](DurableFile::Stage stage,
+                                      const std::string &target) -> Status {
+      if (stage == DurableFile::Stage::kDirectorySync &&
+          target.find("manifest.") != std::string::npos && !injected) {
+        injected = true;
+        return Status::InternalError("Injected post-rename directory sync EIO");
+      }
+      return Status::OK();
+    };
+
+    Status ddl_status;
+    if (!test_alter) {
+      ddl_status = (*db)->add_column(
+          std::make_shared<FieldSchema>("added", DataType::INT64, true),
+          "base + 1");
+    } else {
+      ddl_status = (*db)->alter_column(
+          "base", "",
+          std::make_shared<FieldSchema>("base", DataType::INT64, false));
+    }
+    Version::save_hook_for_test = {};
+    ASSERT_TRUE(injected);
+    EXPECT_EQ(StatusCode::INTERNAL_ERROR, ddl_status.code());
+
+    // Collection is frozen due to uncertain commit until reopen.
+    std::vector<Doc> blocked(1);
+    blocked.front().set_pk("blocked");
+    blocked.front().set<int32_t>("base", 99);
+    auto blocked_res = (*db)->insert(blocked);
+    ASSERT_FALSE(blocked_res.has_value());
+    EXPECT_EQ(StatusCode::FAILED_PRECONDITION, blocked_res.error().code());
+
+    db->reset();
+
+    // Reopen selects the renamed manifest and must find the preserved new
+    // column files intact.
+    auto reopened = Collection::Open(path, CollectionOptions{false, true});
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    auto rows = (*reopened)->fetch({"row_0", "row_4"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    ASSERT_TRUE(rows->at("row_0"));
+    ASSERT_TRUE(rows->at("row_4"));
+    if (!test_alter) {
+      EXPECT_EQ(11, rows->at("row_0")->get<int64_t>("added").value());
+      EXPECT_EQ(15, rows->at("row_4")->get<int64_t>("added").value());
+    } else {
+      EXPECT_EQ(10, rows->at("row_0")->get<int64_t>("base").value());
+      EXPECT_EQ(14, rows->at("row_4")->get<int64_t>("base").value());
+    }
+    ASSERT_TRUE((*reopened)->close().ok());
+  }
+}
+
+TEST(FtsPublicationRegressionTest,
+     OptimizeCancelRespectsMigrationBoundaryAndNeverMasksRequiresRecovery) {
+  auto make_legacy_fts = [](const std::string &path) {
+    FileHelper::RemoveDirectory(path);
+    CollectionSchema schema("legacy_opt_cancel");
+    EXPECT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "text", DataType::STRING, false,
+                        std::make_shared<FtsIndexParams>("whitespace")))
+                    .ok());
+    return internal::CreateLegacyFtsCollection(path, schema,
+                                               CollectionOptions{false, true});
+  };
+
+  // Part 1a: cancel_optimize() invoked during legacy FTS switch preparation
+  // (when prepare_fts_seal() writes the pre-seal numbered manifest checkpoint)
+  // aborts cleanly before versions->commit(), leaving no manifest.current.
+  {
+    const std::string path = "fts_opt_cancel_before_upgrade.fixture";
+    AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
+    auto db = make_legacy_fts(path);
+    ASSERT_TRUE(db.has_value()) << db.error().message();
+    std::vector<Doc> seed(1);
+    seed.front().set_pk("seed_doc");
+    seed.front().set("text", std::string("legacyrow"));
+    auto seeded = (*db)->insert(seed);
+    ASSERT_TRUE(seeded && seeded->size() == 1 && seeded->front().ok());
+
+    bool cancelled_in_hook = false;
+    AILEGO_DEFER([&] { Version::save_hook_for_test = {}; });
+    Version::save_hook_for_test = [&](DurableFile::Stage stage,
+                                      const std::string &target) -> Status {
+      if (stage == DurableFile::Stage::kRename &&
+          target.find("manifest.") != std::string::npos &&
+          target.find("manifest.current") == std::string::npos &&
+          !cancelled_in_hook) {
+        cancelled_in_hook = (*db)->cancel_optimize();
+      }
+      return Status::OK();
+    };
+    auto opt = (*db)->optimize();
+    Version::save_hook_for_test = {};
+    EXPECT_TRUE(cancelled_in_hook);
+    EXPECT_EQ(StatusCode::CANCELLED, opt.code()) << opt.message();
+    EXPECT_FALSE(std::filesystem::exists(path + "/manifest.current"));
+
+    // Collection remains usable and legacy after cancellation.
+    std::vector<Doc> docs(1);
+    docs.front().set_pk("after_cancel");
+    docs.front().set("text", std::string("survivor"));
+    auto ins = (*db)->insert(docs);
+    ASSERT_TRUE(ins && ins->size() == 1 && ins->front().ok());
+    SearchQuery q;
+    q.topk_ = 5;
+    q.target_.field_name_ = "text";
+    q.target_.clause_ = FtsClause{"survivor", ""};
+    auto hits = (*db)->query(q);
+    ASSERT_TRUE(hits && hits->size() == 1u);
+    ASSERT_TRUE((*db)->close().ok());
+  }
+
+  // Part 1b: For an empty legacy collection with no Phase 2 work, once
+  // migrate_fts_writer() crosses its atomic commit fence, cancel_optimize()
+  // returns false and optimize() completes with OK instead of CANCELLED.
+  {
+    const std::string path = "fts_opt_cancel_after_fence.fixture";
+    AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
+    auto db = make_legacy_fts(path);
+    ASSERT_TRUE(db.has_value()) << db.error().message();
+    ASSERT_TRUE((*db)->flush().ok());
+
+    bool hook_ran = false;
+    bool cancel_returned = true;
+    AILEGO_DEFER([&] { Version::save_hook_for_test = {}; });
+    Version::save_hook_for_test = [&](DurableFile::Stage stage,
+                                      const std::string &target) -> Status {
+      if (stage == DurableFile::Stage::kRename &&
+          target.find("manifest.current") != std::string::npos && !hook_ran) {
+        hook_ran = true;
+        cancel_returned = (*db)->cancel_optimize();
+      }
+      return Status::OK();
+    };
+    auto opt = (*db)->optimize();
+    Version::save_hook_for_test = {};
+    EXPECT_TRUE(hook_ran);
+    EXPECT_FALSE(cancel_returned);
+    EXPECT_TRUE(opt.ok()) << opt.message();
+    EXPECT_TRUE(std::filesystem::exists(path + "/manifest.current"));
+    ASSERT_TRUE((*db)->close().ok());
+  }
+
+  // Part 2: If an upgrade commit becomes uncertain (requires_recovery() ==
+  // true) while cancel_optimize() is called, optimize() must return the real
+  // commit error rather than masking it as Status::Cancelled().
+  {
+    const std::string path = "fts_opt_cancel_requires_recovery.fixture";
+    AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
+    auto db = make_legacy_fts(path);
+    ASSERT_TRUE(db.has_value()) << db.error().message();
+    std::vector<Doc> docs(1);
+    docs.front().set_pk("doc_0");
+    docs.front().set("text", std::string("alpha"));
+    auto ins = (*db)->insert(docs);
+    ASSERT_TRUE(ins && ins->size() == 1 && ins->front().ok());
+    ASSERT_TRUE((*db)->flush().ok());
+
+    bool injected = false;
+    AILEGO_DEFER([&] { Version::save_hook_for_test = {}; });
+    Version::save_hook_for_test = [&](DurableFile::Stage stage,
+                                      const std::string &target) -> Status {
+      if (stage == DurableFile::Stage::kDirectorySync &&
+          target.find("manifest.current") != std::string::npos && !injected) {
+        injected = true;
+        (void)(*db)->cancel_optimize();
+        return Status::InternalError("Injected authority dir sync EIO");
+      }
+      return Status::OK();
+    };
+    auto opt = (*db)->optimize();
+    Version::save_hook_for_test = {};
+    ASSERT_TRUE(injected);
+    EXPECT_EQ(StatusCode::INTERNAL_ERROR, opt.code()) << opt.message();
+    EXPECT_NE(StatusCode::CANCELLED, opt.code());
+
+    // Writes must remain blocked until reopen.
+    std::vector<Doc> more(1);
+    more.front().set_pk("doc_1");
+    more.front().set("text", std::string("beta"));
+    auto blocked = (*db)->insert(more);
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(StatusCode::FAILED_PRECONDITION, blocked.error().code());
+    db->reset();
+
+    auto reopened = Collection::Open(path, CollectionOptions{false, true});
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    auto rows = (*reopened)->fetch({"doc_0"});
+    ASSERT_TRUE(rows && rows->at("doc_0"));
+    ASSERT_TRUE((*reopened)->close().ok());
+  }
+}
+
 }  // namespace
 }  // namespace zvec

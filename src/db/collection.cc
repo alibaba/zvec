@@ -255,14 +255,16 @@ class CollectionImpl : public Collection {
   bool need_switch_to_new_segment() const;
 
   Status check_legacy_fts_terms() const;
-  Status migrate_legacy_fts_writer();
+  Status migrate_legacy_fts_writer(std::atomic<bool> *stop_flag = nullptr,
+                                   bool *publishing = nullptr);
   bool use_fts_runs_after_schema_change(const CollectionSchema &schema) const;
   Status admit_fts_schema(const FieldSchemaPtrList &fields,
                           fts::FtsWritingSchema::Ptr *analysis) const;
   Status check_legacy_fts_index_change(const CollectionSchema &candidate,
                                        const std::string &column) const;
   Status switch_to_new_segment_for_writing(
-      const CollectionSchema::Ptr &schema = nullptr, bool upgrade_fts = false);
+      const CollectionSchema::Ptr &schema = nullptr, bool upgrade_fts = false,
+      const std::atomic<bool> *stop_flag = nullptr);
 
   bool has_pending_segment_switch() const;
 
@@ -582,7 +584,11 @@ Status CollectionImpl::check_legacy_fts_terms() const {
   return Status::OK();
 }
 
-Status CollectionImpl::migrate_legacy_fts_writer() {
+Status CollectionImpl::migrate_legacy_fts_writer(std::atomic<bool> *stop_flag,
+                                                 bool *publishing) {
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    return Status::Cancelled();
+  }
   CHECK_RETURN_STATUS(check_legacy_fts_terms());
   fts::FtsWritingSchema::Ptr analysis;
   auto admission = admit_fts_schema(schema_->fts_fields(), &analysis);
@@ -590,11 +596,14 @@ Status CollectionImpl::migrate_legacy_fts_writer() {
   // The first authoritative manifest references every historical segment.
   if (!version_manager_->uses_commit_record()) {
     for (const auto &segment : get_all_persist_segments()) {
+      if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+        return Status::Cancelled();
+      }
       auto status = segment->checkpoint_for_fts();
       CHECK_RETURN_STATUS(status);
     }
   }
-  return writing_segment_->migrate_fts_writer();
+  return writing_segment_->migrate_fts_writer(stop_flag, publishing);
 }
 
 Status internal::SnapshotFtsWritingCollection(Collection &source,
@@ -1435,6 +1444,11 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
   AILEGO_DEFER(
       [&]() { optimize_stop_.store(true, std::memory_order_relaxed); });
   auto result = optimize_locked(options, publishing);
+  // An uncertain commit freezes the collection until reopen; never mask it as
+  // a safe cancellation.
+  if (version_manager_->requires_recovery()) {
+    return result;
+  }
   // An accepted request also wins if a builder reports an ordinary error
   // while unwinding, or if there was no work to commit.
   if (optimize_stop_.exchange(true, std::memory_order_relaxed) && !publishing) {
@@ -1466,7 +1480,9 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
         schema_->has_fts_field() && !version_manager_->use_fts_runs();
     if (upgrade && !has_pending_segment_switch() &&
         writing_segment_->doc_count() == 0) {
-      auto status = migrate_legacy_fts_writer();
+      bool *final_publish =
+          get_all_persist_segments().empty() ? &publishing : nullptr;
+      auto status = migrate_legacy_fts_writer(&optimize_stop_, final_publish);
       CHECK_RETURN_STATUS(status);
     } else if (upgrade) {
       auto s = publish_pending_segment_switch();
@@ -1474,10 +1490,12 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
       if (writing_segment_->has_record()) {
         // Seal the legacy index directly and publish the new run writer in
         // the same manifest. There is no intermediate run to import and copy.
-        s = switch_to_new_segment_for_writing(nullptr, true);
+        s = switch_to_new_segment_for_writing(nullptr, true, &optimize_stop_);
         CHECK_RETURN_STATUS(s);
       } else {
-        s = migrate_legacy_fts_writer();
+        bool *final_publish =
+            get_all_persist_segments().empty() ? &publishing : nullptr;
+        s = migrate_legacy_fts_writer(&optimize_stop_, final_publish);
         CHECK_RETURN_STATUS(s);
       }
     } else {
@@ -1489,6 +1507,10 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
         get_all_persist_segments();  // will not return writing segment
     if (persist_segments.empty() && schema_->has_fts_field() &&
         !version_manager_->prefer_sealed_fts()) {
+      if (optimize_stop_.exchange(true, std::memory_order_relaxed)) {
+        return Status::Cancelled();
+      }
+      publishing = true;
       auto candidate = version_manager_->get_current_version();
       candidate.set_prefer_sealed_fts(true);
       auto s = version_manager_->checkpoint(candidate);
@@ -1499,7 +1521,7 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
   // Phase 2: lock-free optimize. Readers and writers proceed freely.
   for (auto it = pending_index_unlinks_.begin();
        it != pending_index_unlinks_.end();) {
-    if (optimize_stop_.load(std::memory_order_relaxed))
+    if (!publishing && optimize_stop_.load(std::memory_order_relaxed))
       return Status::Cancelled();
     const auto ec = FileHelper::RemoveUnpublishedIndex(
         ailego::FileHelper::PathFromUtf8(*it));
@@ -2406,14 +2428,6 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
     CHECK_RETURN_STATUS_EXPECTED(s);
   }
 
-  std::lock_guard writer(write_batch_mtx_);
-  CHECK_RETURN_STATUS_EXPECTED(check_write_state());
-
-  {
-    auto s = publish_pending_segment_switch();
-    CHECK_RETURN_STATUS_EXPECTED(s);
-  }
-
   WriteResults results;
   // validate write batch size
   if (docs.size() > kMaxWriteBatchSize) {
@@ -2422,9 +2436,16 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
         kMaxWriteBatchSize));
   }
 
+  std::lock_guard writer(write_batch_mtx_);
   // Keep a batch together under reader contention. FTS preparation releases
   // the publication lock while encoding private rows or draining a writer.
   Segment::PublicationLock publication(write_mtx_);
+  CHECK_RETURN_STATUS_EXPECTED(check_write_state());
+
+  {
+    auto s = publish_pending_segment_switch();
+    CHECK_RETURN_STATUS_EXPECTED(s);
+  }
   for (auto &&doc : docs) {
     Doc::Ptr resolved_update;
     uint64_t resolved_update_id = INVALID_DOC_ID;
@@ -2625,11 +2646,15 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   }
   const bool next_use_fts_runs = new_version.use_fts_runs();
   auto s = version_manager_->checkpoint(new_version);
+  if (s.ok() || version_manager_->requires_recovery()) {
+    // Disarm/preserve candidate files whenever the new manifest was persisted
+    // or its outcome is uncertain, so reopening never references deleted files.
+    if (on_committed) {
+      on_committed();
+    }
+  }
   CHECK_RETURN_STATUS(s);
   committed = true;
-  if (on_committed) {
-    on_committed();
-  }
   // Drop candidate's previous manifest/delete pins so retired manifests are
   // reclaimed immediately, matching non-throwing post-commit cleanup semantics.
   new_version = Version{};
@@ -2682,12 +2707,16 @@ Status CollectionImpl::ensure_writing_segment_sealed_for_maintenance() {
 }
 
 Status CollectionImpl::switch_to_new_segment_for_writing(
-    const CollectionSchema::Ptr &schema, bool upgrade_fts) {
+    const CollectionSchema::Ptr &schema, bool upgrade_fts,
+    const std::atomic<bool> *stop_flag) {
   CHECK_RETURN_STATUS(check_write_state());
   auto s = commit_pending_segment_switch();
   CHECK_RETURN_STATUS(s);
   fts::FtsWritingSchema::Ptr analysis;
   if (upgrade_fts) {
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+      return Status::Cancelled();
+    }
     CHECK_RETURN_STATUS(check_legacy_fts_terms());
     auto admission = admit_fts_schema(schema_->fts_fields(), &analysis);
     CHECK_RETURN_STATUS(admission);
@@ -2715,7 +2744,8 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
           }
           return SegmentManager::FtsSuccessor{*next,
                                               segment_id_allocator_.load()};
-        });
+        },
+        {}, stop_flag);
     if (switched.ok() && upgrade_fts) {
       version_manager_->select_fts_runs(true);
     }

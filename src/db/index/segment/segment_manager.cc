@@ -27,13 +27,16 @@ namespace zvec {
 
 Status SegmentManager::switch_fts_writer(
     Segment::Ptr *writing, const VersionManager::Ptr &versions,
-    const PrepareFtsSuccessor &prepare_successor,
-    const DurableFile::Hook &hook) {
+    const PrepareFtsSuccessor &prepare_successor, const DurableFile::Hook &hook,
+    const std::atomic<bool> *stop_flag) {
   if (!writing || !*writing || !versions || !prepare_successor) {
     return Status::InvalidArgument("Missing FTS switch resource");
   }
   if (versions->requires_recovery()) {
     return Status::FailedPrecondition("Uncertain manifest; reopen required");
+  }
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    return Status::Cancelled();
   }
   // An aborted switch must free its private successor before a retry.
   AILEGO_DEFER([&] { versions->fts_retirement()->retry(); });
@@ -95,6 +98,10 @@ Status SegmentManager::switch_fts_writer(
     candidate.set_prefer_sealed_fts(true);
   }
   candidate.set_next_segment_id(successor->next_segment_id);
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    discard_successor();
+    return Status::Cancelled();
+  }
   status = versions->commit(candidate, hook);
   if (!status.ok()) {
     if (versions->requires_recovery()) {

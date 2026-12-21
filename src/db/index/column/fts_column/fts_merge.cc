@@ -22,6 +22,10 @@ Status Corrupt() {
   return Status::InternalError("Inconsistent FTS merge source");
 }
 
+bool IsCancelled(const std::atomic<bool> *stop_flag) {
+  return stop_flag != nullptr && stop_flag->load(std::memory_order_relaxed);
+}
+
 struct Input {
   FtsFieldSource::Ptr source;
   uint64_t offset;
@@ -47,7 +51,8 @@ Status Advance(Input *input) {
 
 Status CopyPostings(Input &input, const roaring::Roaring &deletions,
                     FtsFieldWriter *writer, bool *started,
-                    const FtsSourceTerm &term) {
+                    const FtsSourceTerm &term,
+                    const std::atomic<bool> *stop_flag) {
   auto postings = input.head->reader->postings();
   if (!postings) {
     return postings.error();
@@ -55,6 +60,9 @@ Status CopyPostings(Input &input, const roaring::Roaring &deletions,
   uint64_t count = 0;
   uint32_t previous = 0;
   for (;;) {
+    if ((count & 4095u) == 0 && IsCancelled(stop_flag)) {
+      return Status::Cancelled();
+    }
     auto doc = (*postings)->next();
     if (!doc) {
       return doc.error();
@@ -146,7 +154,11 @@ Result<format::FieldMetadata> MergeFtsField(
     const std::vector<FtsFieldSource::Ptr> &inputs,
     const roaring::Roaring &deletions, FtsMergePolicy policy,
     format::FieldMetadata metadata, FtsContainerWriter *container,
-    uint32_t field_ordinal, BM25Params params) {
+    uint32_t field_ordinal, BM25Params params,
+    const std::atomic<bool> *stop_flag) {
+  if (IsCancelled(stop_flag)) {
+    return tl::make_unexpected(Status::Cancelled());
+  }
   if (!container || inputs.empty() ||
       (policy == FtsMergePolicy::kCoalesceRuns && !deletions.isEmpty()) ||
       (policy == FtsMergePolicy::kRewrite &&
@@ -193,6 +205,9 @@ Result<format::FieldMetadata> MergeFtsField(
   for (const auto &input : cursors) {
     uint64_t tokens = 0, present = 0;
     for (uint64_t row = 0; row < input.source->statistics().rows; ++row) {
+      if ((row & 4095u) == 0 && IsCancelled(stop_flag)) {
+        return tl::make_unexpected(Status::Cancelled());
+      }
       auto doc = input.source->document(static_cast<uint32_t>(row));
       if (!doc) {
         return tl::make_unexpected(doc.error());
@@ -220,6 +235,9 @@ Result<format::FieldMetadata> MergeFtsField(
   uint32_t output_row = 0;
   for (auto &input : cursors) {
     for (uint64_t row = 0; row < input.source->statistics().rows; ++row) {
+      if ((row & 4095u) == 0 && IsCancelled(stop_flag)) {
+        return tl::make_unexpected(Status::Cancelled());
+      }
       if (deletions.contains(static_cast<uint32_t>(input.offset + row))) {
         continue;
       }
@@ -247,7 +265,11 @@ Result<format::FieldMetadata> MergeFtsField(
   if (!status.ok()) {
     return tl::make_unexpected(status);
   }
+  uint64_t merged_terms = 0;
   for (;;) {
+    if ((merged_terms++ & 255u) == 0 && IsCancelled(stop_flag)) {
+      return tl::make_unexpected(Status::Cancelled());
+    }
     size_t minimum = cursors.size();
     for (size_t i = 0; i < cursors.size(); ++i) {
       if (!cursors[i].head) {
@@ -275,7 +297,7 @@ Result<format::FieldMetadata> MergeFtsField(
                                cursors[minimum].head->key) == 0) {
         matching.push_back(i);
         status = CopyPostings(cursors[i], deletions, writer->get(), &started,
-                              *cursors[minimum].head);
+                              *cursors[minimum].head, stop_flag);
         if (!status.ok()) {
           return tl::make_unexpected(status);
         }

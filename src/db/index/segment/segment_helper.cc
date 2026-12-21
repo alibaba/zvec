@@ -106,7 +106,7 @@ Status SegmentHelper::Execute(SegmentTask::Ptr &task,
         &fts_task.output_fts_indexer_, &artifacts);
   } else if (std::holds_alternative<RewriteFtsTask>(task_info)) {
     auto &rewrite = std::get<RewriteFtsTask>(task_info);
-    auto prepared = rewrite.input_segment_->prepare_fts_rewrite();
+    auto prepared = rewrite.input_segment_->prepare_fts_rewrite({}, stop_flag);
     if (!prepared) {
       return prepared.error();
     }
@@ -1111,7 +1111,8 @@ Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
         }
         return input_segments[i]->open_fts_source(field->name(), workspace);
       },
-      delete_row_id_bitmap, fts::FtsMergePolicy::kCompact, retirement);
+      delete_row_id_bitmap, fts::FtsMergePolicy::kCompact, retirement, {},
+      UINT64_C(4) << 30, stop_flag);
   if (!prepared) {
     return prepared.error();
   }

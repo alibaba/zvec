@@ -577,7 +577,11 @@ Result<FtsWritingDescriptor> FtsWritingIndex::checkpoint(uint64_t epoch) {
 }
 
 Status FtsWritingIndex::import_legacy(const FtsIndexer &legacy,
-                                      const FtsIndexer::CustomTarget &target) {
+                                      const FtsIndexer::CustomTarget &target,
+                                      const std::atomic<bool> *stop_flag) {
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    return Status::Cancelled();
+  }
   if (rows() || frozen_ || !runs_.empty() || target.segment_id != segment_ ||
       target.block.id() != block_) {
     return Status::FailedPrecondition(
@@ -605,7 +609,11 @@ Status FtsWritingIndex::import_legacy(const FtsIndexer &legacy,
   }
   auto imported = FtsRun::WriteFields(
       directory_, mmap_, segment_, block_, 0, fields_.size(),
-      [&](uint32_t ordinal, FtsContainerWriter *writer, uint32_t *rows) {
+      [&](uint32_t ordinal, FtsContainerWriter *writer,
+          uint32_t *rows) -> Result<format::FieldMetadata> {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+          return tl::make_unexpected(Status::Cancelled());
+        }
         format::FieldMetadata field;
         field.name = fields_[ordinal]->name();
         field.analysis_identity =

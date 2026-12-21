@@ -366,7 +366,8 @@ class Segment {
   // FTS source intact. Preserve its files when a commit result is uncertain.
   virtual Result<PreparedFtsSeal> prepare_fts_seal(
       const DurableFile::Hook &hook = {}) = 0;
-  virtual Status migrate_fts_writer() {
+  virtual Status migrate_fts_writer(std::atomic<bool> * = nullptr,
+                                    bool * = nullptr) {
     return Status::NotSupported(
         "FTS writing migration requires a local segment");
   }
@@ -392,7 +393,8 @@ class Segment {
 
   // Pure format conversion: no purge, row remapping or statistics change.
   virtual Result<PreparedFtsSeal> prepare_fts_rewrite(
-      const DurableFile::Hook &hook = {}) = 0;
+      const DurableFile::Hook &hook = {},
+      const std::atomic<bool> *stop_flag = nullptr) = 0;
 
   // Schema and generation resources are allocated before the version commit.
   // A null indexer represents dropping the final FTS field.

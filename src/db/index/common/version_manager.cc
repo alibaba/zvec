@@ -104,13 +104,25 @@ Result<std::string> EncodeVersion(const Version &version, bool gated = false) {
   return bytes;
 }
 
-DurableFile::Hook WrapTestSaveHook(const DurableFile::Hook &hook) {
-  if (!Version::before_save_for_test) {
+DurableFile::Hook WrapTestSaveHook(const DurableFile::Hook &hook,
+                                   bool include_before_save = true) {
+  const bool use_before =
+      include_before_save && Version::before_save_for_test != nullptr;
+  const bool use_stage_hook = static_cast<bool>(Version::save_hook_for_test);
+  if (!use_before && !use_stage_hook) {
     return hook;
   }
-  return [hook](DurableFile::Stage stage, const std::string &path) -> Status {
-    if (stage == DurableFile::Stage::kRename && Version::before_save_for_test) {
+  return [hook, include_before_save](DurableFile::Stage stage,
+                                     const std::string &path) -> Status {
+    if (include_before_save && stage == DurableFile::Stage::kRename &&
+        Version::before_save_for_test) {
       Version::before_save_for_test();
+    }
+    if (Version::save_hook_for_test) {
+      auto status = Version::save_hook_for_test(stage, path);
+      if (!status.ok()) {
+        return status;
+      }
     }
     return hook ? hook(stage, path) : Status::OK();
   };
@@ -689,7 +701,8 @@ Status VersionManager::commit_locked(const Version &candidate,
     // The old authority is still durable. A prepared file is not a commit.
     return outcome.status;
   }
-  outcome = DurableFile::Replace(authority_path, record, hook,
+  outcome = DurableFile::Replace(authority_path, record,
+                                 WrapTestSaveHook(hook, false),
                                  DurableFile::DirectorySync::kRequired);
   if (!outcome.status.ok()) {
     requires_recovery_ = outcome.renamed;

@@ -68,6 +68,9 @@ class Version {
   // Scoped to the calling thread so a test cannot fail unrelated flushes.
   // Runs after the staged manifest file is created and before publication.
   inline static thread_local void (*before_save_for_test)() = nullptr;
+  // Optional stage-level durable-file hook on the calling thread for testing
+  // post-rename sync errors and commit/cancel races.
+  inline static thread_local DurableFile::Hook save_hook_for_test = {};
 
  public:
   void set_schema(const CollectionSchema &schema) {

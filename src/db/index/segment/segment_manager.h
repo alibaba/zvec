@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <shared_mutex>
 #include <unordered_map>
@@ -48,7 +49,8 @@ class SegmentManager {
   Status switch_fts_writer(Segment::Ptr *writing,
                            const VersionManager::Ptr &versions,
                            const PrepareFtsSuccessor &prepare_successor,
-                           const DurableFile::Hook &hook = {});
+                           const DurableFile::Hook &hook = {},
+                           const std::atomic<bool> *stop_flag = nullptr);
 
   class PreparedUpdate {
     friend class SegmentManager;

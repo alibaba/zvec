@@ -321,7 +321,8 @@ class SegmentImpl : public Segment,
       const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace) const override;
 
   Result<PreparedFtsSeal> prepare_fts_rewrite(
-      const DurableFile::Hook &hook) override;
+      const DurableFile::Hook &hook,
+      const std::atomic<bool> *stop_flag) override;
 
   void publish_fts_index(CollectionSchema::Ptr schema,
                          PreparedFtsSeal prepared) override;
@@ -482,7 +483,8 @@ class SegmentImpl : public Segment,
   Status insert_scalar_indexer(Doc &doc);
   Status insert_fts_indexer(Doc &doc);
   Status prepare_fts_document(Doc &doc);
-  Status migrate_fts_writer() override;
+  Status migrate_fts_writer(std::atomic<bool> *stop_flag,
+                            bool *publishing) override;
   Status copy_checkpoint(const std::string &destination) override;
   void publish_fts_checkpoint();
   void preserve_fts_checkpoint();
@@ -3380,7 +3382,10 @@ Result<fts::FtsFieldSource::Ptr> SegmentImpl::open_fts_source(
 }
 
 Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_rewrite(
-    const DurableFile::Hook &hook) {
+    const DurableFile::Hook &hook, const std::atomic<bool> *stop_flag) {
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    return tl::make_unexpected(Status::Cancelled());
+  }
   SegmentMeta::Ptr metadata;
   FieldSchemaPtrList fields;
   uint64_t rows;
@@ -3412,7 +3417,7 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_rewrite(
         return open_fts_source(field->name(), workspace);
       },
       {}, fts::FtsMergePolicy::kRewrite, version_manager_->fts_retirement(),
-      hook);
+      hook, UINT64_C(4) << 30, stop_flag);
   if (!prepared) {
     return tl::make_unexpected(prepared.error());
   }
@@ -7183,7 +7188,8 @@ Status SegmentImpl::prepare_fts_document(Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::migrate_fts_writer() {
+Status SegmentImpl::migrate_fts_writer(std::atomic<bool> *stop_flag,
+                                       bool *publishing) {
   std::lock_guard lock(seg_mtx_);
   if (writing_fts_) {
     return Status::OK();
@@ -7191,6 +7197,9 @@ Status SegmentImpl::migrate_fts_writer() {
   if (sealed_ || !fts_indexer_ || !version_manager_ || options_.read_only_) {
     return Status::FailedPrecondition(
         "Migration requires a legacy writing FTS index");
+  }
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    return Status::Cancelled();
   }
   auto status = flush_checkpoint(true);
   CHECK_RETURN_STATUS(status);
@@ -7221,8 +7230,12 @@ Status SegmentImpl::migrate_fts_writer() {
       return next.error();
     }
     status = (*next)->import_legacy(
-        *fts_indexer_, {seg_path_, id(), block, options_.enable_mmap_});
+        *fts_indexer_, {seg_path_, id(), block, options_.enable_mmap_},
+        stop_flag);
     CHECK_RETURN_STATUS(status);
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+      return Status::Cancelled();
+    }
     auto epoch = NextWalEpoch(seg_path_, 0);
     if (!epoch) {
       return epoch.error();
@@ -7252,6 +7265,18 @@ Status SegmentImpl::migrate_fts_writer() {
     candidate.reset_writing_segment_meta(next_meta);
     candidate.set_use_fts_runs(true);
     candidate.set_prefer_sealed_fts(true);
+    if (stop_flag) {
+      if (publishing != nullptr) {
+        // No Phase 2 work follows: decide the race with cancel_optimize()
+        // atomically before committing this irreversible format upgrade.
+        if (stop_flag->exchange(true, std::memory_order_relaxed)) {
+          return Status::Cancelled();
+        }
+        *publishing = true;
+      } else if (stop_flag->load(std::memory_order_relaxed)) {
+        return Status::Cancelled();
+      }
+    }
     status = version_manager_->commit(candidate);
     if (status.ok() || version_manager_->requires_recovery()) {
       epoch_owner->preserve();

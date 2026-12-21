@@ -3329,5 +3329,231 @@ TEST_F(FtsFieldTest, ReplayWorkspaceRefusalAndWideOrMatchBatchBitExact) {
   }
 }
 
+TEST_F(FtsFieldTest, MergeFtsFieldHonorsCooperativeCancellationAcrossPhases) {
+  constexpr uint32_t kRows = 5000;
+  constexpr uint32_t kTerms = 300;
+  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(path_));
+  auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
+  ASSERT_TRUE(container);
+  format::FieldMetadata field;
+  field.id[0] = 1;
+  field.incarnation[0] = 1;
+  field.dictionary_generation = 1;
+  field.name = "text";
+  field.present_count = field.scoring_document_count = kRows;
+
+  std::vector<uint32_t> lengths(kRows, 0);
+  std::vector<
+      std::pair<std::string, std::vector<std::pair<uint32_t, uint32_t>>>>
+      postings;
+  postings.push_back({"common", {}});
+  for (uint32_t doc = 0; doc < kRows; ++doc) {
+    postings.back().second.emplace_back(doc, 1u);
+    lengths[doc] += 1u;
+  }
+  for (uint32_t t = 0; t < kTerms; ++t) {
+    char name[16];
+    std::snprintf(name, sizeof(name), "t_%03u", t);
+    postings.push_back({name, {{t, 1u}}});
+    lengths[t] += 1u;
+  }
+  for (uint32_t doc = 0; doc < kRows; ++doc) {
+    field.total_tokens += lengths[doc];
+  }
+  std::sort(postings.begin(), postings.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+
+  auto writer = FtsFieldWriter::Create(kRows, field, {}, workspace_);
+  ASSERT_TRUE(writer);
+  for (uint32_t doc = 0; doc < kRows; ++doc) {
+    ASSERT_TRUE((*writer)->add_document(doc, true, lengths[doc]).ok());
+  }
+  ASSERT_TRUE((*writer)->finish_documents().ok());
+  for (const auto &[term, list] : postings) {
+    ASSERT_TRUE((*writer)->begin_term(term).ok());
+    const uint32_t pos = 0;
+    for (const auto &[doc, tf] : list) {
+      ASSERT_TRUE((*writer)->add_posting(doc, &pos, tf).ok());
+    }
+    ASSERT_TRUE((*writer)->end_term().ok());
+  }
+  auto written = (*writer)->finish(container->get(), 0);
+  ASSERT_TRUE(written);
+  format::Metadata meta;
+  meta.base_id[0] = 1;
+  meta.base_generation = 1;
+  meta.row_count = kRows;
+  meta.layout_granule = 4096;
+  meta.fields.push_back(*written);
+  ASSERT_TRUE((*container)->finish(meta).ok());
+
+  auto file = FtsContainerReader::Open(path_, true);
+  ASSERT_TRUE(file);
+  auto reader = FtsFieldReader::Open(*file, 0);
+  ASSERT_TRUE(reader);
+  auto base_source = OpenCustomFtsFieldSource(*reader);
+  ASSERT_TRUE(base_source);
+
+  enum class CancelPhase { kDocScan, kTermMerge, kPostingCopy };
+  struct CancellingPosting final : public FtsReadPosting {
+    FtsReadPosting::Ptr inner;
+    std::atomic<bool> *stop;
+    size_t *posting_reads;
+    bool trigger;
+    Result<uint32_t> next() override {
+      if (++(*posting_reads) == 100 && trigger) {
+        stop->store(true, std::memory_order_relaxed);
+      }
+      return inner->next();
+    }
+    Result<uint32_t> advance(uint32_t target) override {
+      return inner->advance(target);
+    }
+    Result<FtsReadPayload> payload() override {
+      return inner->payload();
+    }
+    Result<MergePayload> merge_payload() override {
+      return inner->merge_payload();
+    }
+    Result<FtsReadPosition::Ptr> current_positions(
+        const FtsReadTerm &term, uint32_t doc, bool retain_windows) override {
+      return inner->current_positions(term, doc, retain_windows);
+    }
+    Result<RawPositions> current_raw_positions(const FtsReadTerm &term,
+                                               uint32_t doc,
+                                               bool retain_windows) override {
+      return inner->current_raw_positions(term, doc, retain_windows);
+    }
+    Result<Bound> bound(uint32_t target, float boost) override {
+      return inner->bound(target, boost);
+    }
+  };
+  struct CancellingTerm final : public FtsReadTerm {
+    FtsReadTerm::Ptr inner;
+    std::atomic<bool> *stop;
+    size_t *posting_reads;
+    bool trigger;
+    uint64_t df() const override {
+      return inner->df();
+    }
+    float max_score(float boost) const override {
+      return inner->max_score(boost);
+    }
+    Result<FtsReadPosting::Ptr> postings() const override {
+      auto p = inner->postings();
+      if (!p) {
+        return p;
+      }
+      auto wrapped = std::make_unique<CancellingPosting>();
+      wrapped->inner = std::move(*p);
+      wrapped->stop = stop;
+      wrapped->posting_reads = posting_reads;
+      wrapped->trigger = trigger;
+      return FtsReadPosting::Ptr(std::move(wrapped));
+    }
+    Result<FtsReadPosition::Ptr> positions(uint32_t doc) const override {
+      return inner->positions(doc);
+    }
+  };
+  struct CancellingTerms final : public FtsSourceTerms {
+    FtsSourceTerms::Ptr inner;
+    CancelPhase phase;
+    std::atomic<bool> *stop;
+    size_t *term_reads;
+    size_t *posting_reads;
+    Result<std::optional<FtsSourceTerm>> next() override {
+      auto item = inner->next();
+      if (!item || !item->has_value()) {
+        return item;
+      }
+      if (++(*term_reads) == 10 && phase == CancelPhase::kTermMerge) {
+        stop->store(true, std::memory_order_relaxed);
+      }
+      if (phase == CancelPhase::kPostingCopy && (*item)->key == "common") {
+        auto wrapped = std::make_shared<CancellingTerm>();
+        wrapped->inner = std::move((*item)->reader);
+        wrapped->stop = stop;
+        wrapped->posting_reads = posting_reads;
+        wrapped->trigger = true;
+        (*item)->reader = std::move(wrapped);
+      }
+      return item;
+    }
+  };
+  struct CancellingSource final : public FtsFieldSource {
+    FtsFieldSource::Ptr inner;
+    CancelPhase phase;
+    std::atomic<bool> *stop;
+    size_t *doc_reads;
+    size_t *term_reads;
+    size_t *posting_reads;
+    const FtsSourceStatistics &statistics() const override {
+      return inner->statistics();
+    }
+    const format::FieldMetadata &metadata() const override {
+      return inner->metadata();
+    }
+    uint64_t term_workspace_limit() const override {
+      return inner->term_workspace_limit();
+    }
+    Result<FtsDocumentLength> document(uint32_t row) override {
+      if (++(*doc_reads) == 100 && phase == CancelPhase::kDocScan) {
+        stop->store(true, std::memory_order_relaxed);
+      }
+      return inner->document(row);
+    }
+    Result<FtsSourceTerms::Ptr> terms() const override {
+      auto t = inner->terms();
+      if (!t) {
+        return t;
+      }
+      auto wrapped = std::make_unique<CancellingTerms>();
+      wrapped->inner = std::move(*t);
+      wrapped->phase = phase;
+      wrapped->stop = stop;
+      wrapped->term_reads = term_reads;
+      wrapped->posting_reads = posting_reads;
+      return FtsSourceTerms::Ptr(std::move(wrapped));
+    }
+  };
+
+  for (CancelPhase phase : {CancelPhase::kDocScan, CancelPhase::kTermMerge,
+                            CancelPhase::kPostingCopy}) {
+    std::atomic<bool> stop{false};
+    size_t doc_reads = 0;
+    size_t term_reads = 0;
+    size_t posting_reads = 0;
+    auto wrapped = std::make_shared<CancellingSource>();
+    wrapped->inner = *base_source;
+    wrapped->phase = phase;
+    wrapped->stop = &stop;
+    wrapped->doc_reads = &doc_reads;
+    wrapped->term_reads = &term_reads;
+    wrapped->posting_reads = &posting_reads;
+
+    const std::string out_path = path_ + ".cancel";
+    AILEGO_DEFER([&] { std::filesystem::remove(out_path); });
+    auto out_dumper = core::IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, out_dumper->create(out_path));
+    auto out_container =
+        FtsContainerWriter::Create(out_dumper, 4096, workspace_);
+    ASSERT_TRUE(out_container);
+    roaring::Roaring deleted;
+    auto merged = MergeFtsField({wrapped}, deleted, FtsMergePolicy::kCompact,
+                                (*reader)->metadata(), out_container->get(), 0,
+                                {}, &stop);
+    ASSERT_FALSE(merged.has_value());
+    EXPECT_EQ(StatusCode::CANCELLED, merged.error().code());
+    if (phase == CancelPhase::kDocScan) {
+      EXPECT_LT(doc_reads, kRows);
+    } else if (phase == CancelPhase::kTermMerge) {
+      EXPECT_LT(term_reads, kTerms);
+    } else {
+      EXPECT_LT(posting_reads, kRows);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace zvec::fts

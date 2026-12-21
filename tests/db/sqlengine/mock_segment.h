@@ -539,7 +539,7 @@ class MockSegment : public Segment {
   }
 
   Result<PreparedFtsSeal> prepare_fts_rewrite(
-      const DurableFile::Hook &) override {
+      const DurableFile::Hook &, const std::atomic<bool> *) override {
     return tl::make_unexpected(Status::NotSupported("Mock FTS rewrite"));
   }
 

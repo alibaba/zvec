@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <atomic>
 #include <future>
 #include <shared_mutex>
 #include "fts_active_buffer.h"
@@ -51,7 +52,8 @@ class FtsWritingIndex {
   Result<FtsColumnIndexerPtr> reader(const std::string &field) const;
   Status flush();
   Status import_legacy(const FtsIndexer &legacy,
-                       const FtsIndexer::CustomTarget &target);
+                       const FtsIndexer::CustomTarget &target,
+                       const std::atomic<bool> *stop_flag = nullptr);
   // Consume a private single-field DDL builder into its final container.
   // After this call the active buffer is frozen and accepts no more rows.
   Result<format::FieldMetadata> finish_rebuilt_field(

@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <roaring.hh>
 #include "fts_source.h"
@@ -74,6 +75,7 @@ Result<format::FieldMetadata> MergeFtsField(
     const std::vector<FtsFieldSource::Ptr> &inputs,
     const roaring::Roaring &deletions, FtsMergePolicy policy,
     format::FieldMetadata metadata, FtsContainerWriter *container,
-    uint32_t field_ordinal, BM25Params params = {});
+    uint32_t field_ordinal, BM25Params params = {},
+    const std::atomic<bool> *stop_flag = nullptr);
 
 }  // namespace zvec::fts
