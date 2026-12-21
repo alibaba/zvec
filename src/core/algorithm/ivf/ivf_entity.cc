@@ -1510,7 +1510,7 @@ int IVFEntity::read_posting_vector(size_t id,
     if (inverted_->read(loc.offset, vector_block, rd_size) != rd_size) {
       LOG_ERROR("Failed to read data, off=%zu size=%zu",
                 static_cast<size_t>(loc.offset), rd_size);
-      return IndexError_ReadData;
+      return inverted_->read_error();
     }
     for (size_t c = 0; c < cols; ++c) {
       vector_.replace(

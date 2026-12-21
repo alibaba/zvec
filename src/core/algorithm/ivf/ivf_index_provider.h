@@ -133,8 +133,9 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     return buffers.back().data;
   }
 
-  // Copy storage-owned and column-major scratch bytes before releasing the
-  // shared read lock. Decoded bytes already belong to the output buffer.
+ public:
+  // Convert an already fetched row to the provider's output layout.
+  // Callers using column-major scratch must hold the read lock until copied.
   static int CopyVector(const IVFEntity::Pointer &entity, const void *data,
                         size_t size, std::string *buffer) {
     if (!data) return IndexError_ReadData;
@@ -165,6 +166,7 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     return 0;
   }
 
+ private:
   class SortedIterator : public IndexProvider::Iterator {
    public:
     SortedIterator(const IVFEntity::Pointer &entity,

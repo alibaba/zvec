@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
+#include "ivf_searcher_context.h"
 #include "ivf_test_segment_storage.h"
 
 using namespace zvec::core;
@@ -218,6 +219,33 @@ TEST(IVFIndexProviderTest, ScanPreservesSegmentReadErrorsAfterBind) {
   EXPECT_EQ(IndexError_NoMemory, fixture.entity->retrieve_keys(&heap));
   fixture.keys->read_failure = 0;
   EXPECT_EQ(0, fixture.entity->retrieve_keys(&heap));
+}
+
+TEST(IVFIndexProviderTest, ResultFetchDiscardsPartialHitsAndCanRetry) {
+  MappingProvider fixture;
+  ASSERT_EQ(0, fixture.load_status);
+  IndexSearcher::Context::Pointer centroid;
+  IVFSearcherContext context(fixture.entity, centroid);
+  context.set_topk(2);
+  context.set_fetch_vector(true);
+  context.reset_results(1);
+  auto &heap = context.mutable_result_heap();
+  heap.emplace(1, 0.0f);
+  heap.emplace(kVectorCount + 1, 1.0f);
+  EXPECT_EQ(IndexError_NoExist, context.topk_to_result(0));
+  EXPECT_TRUE(context.result().empty());
+
+  heap.clear();
+  heap.emplace(1, 0.0f);
+  for (int error : {IndexError_NoMemory, IndexError_ReadData}) {
+    fixture.features->read_failure = error;
+    EXPECT_EQ(error, context.topk_to_result(0));
+    EXPECT_TRUE(context.result().empty());
+    fixture.features->read_failure = 0;
+    ASSERT_EQ(0, context.topk_to_result(0));
+    ASSERT_EQ(1u, context.result().size());
+    EXPECT_NE(nullptr, context.result()[0].vector());
+  }
 }
 
 TEST(IVFIndexProviderTest, FetchPreservesSegmentReadErrorsAndRecovers) {

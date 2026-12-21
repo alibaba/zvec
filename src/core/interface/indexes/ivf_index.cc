@@ -22,6 +22,7 @@
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/ivf/ivf_index_provider.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
 #include "utility/ordinal_access_holder.h"
@@ -245,7 +246,7 @@ int IVFIndex::open(const std::string &file_path,
     if (ret != 0) {
       LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path.c_str(),
                 core::IndexError::What(ret));
-      return core::IndexError_Runtime;
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     ret = load_streamer(storage);
     if (ret != 0) return ret;
@@ -452,7 +453,7 @@ int IVFIndex::dump_and_open() {
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
               core::IndexError::What(ret));
-    return core::IndexError_Runtime;
+    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
   ret = load_streamer(storage_);
   if (ret != 0) return ret;
@@ -528,24 +529,30 @@ int IVFIndex::_collect_dense_result(
     const VectorData &query, const core::IndexQueryMeta &query_meta,
     const BaseIndexQueryParam::Pointer &search_param, SearchResult *result,
     core::IndexContext::Pointer &context) {
-  int ret = Index::_collect_dense_result(query, query_meta, search_param,
-                                         result, context);
   // Legacy indexes may have a quantizer descriptor but no Turbo codes.
   const auto &streamer = static_cast<const core::IVFStreamer &>(*streamer_);
-  if (ret != 0 || !context->fetch_vector() || !streamer.quantizer()) return ret;
-  result->reverted_vector_list_.clear();
-  if (result->doc_list_.empty()) return 0;
-  auto provider = streamer.create_provider();
-  if (!provider) return core::IndexError_NoReady;
-  result->reverted_vector_list_.reserve(result->doc_list_.size());
-  for (const auto &doc : result->doc_list_) {
-    core::IndexStorage::MemoryBlock vector;
-    ret = provider->get_vector(doc.key(), vector);
-    if (ret != 0) return ret;
-    result->reverted_vector_list_.emplace_back(
-        static_cast<const char *>(vector.data()),
-        input_vector_meta_.element_size());
+  if (!streamer.quantizer() || !context->fetch_vector()) {
+    return Index::_collect_dense_result(query, query_meta, search_param, result,
+                                        context);
   }
+  // Only publish a result after every fetched posting has been decoded.
+  SearchResult pending;
+  int ret = Index::_collect_dense_result(query, query_meta, search_param,
+                                         &pending, context);
+  if (ret != 0) return ret;
+  const auto &entity =
+      static_cast<const core::IVFSearcherContext &>(*context).entity();
+  const size_t bytes = input_vector_meta_.element_size();
+  pending.reverted_vector_list_.reserve(pending.doc_list_.size());
+  for (const auto &doc : pending.doc_list_) {
+    auto &vector = pending.reverted_vector_list_.emplace_back();
+    ret = core::IVFIndexProvider::CopyVector(entity, doc.vector(), bytes,
+                                             &vector);
+    if (ret != 0) return ret;
+    if (vector.size() < bytes) return core::IndexError_InvalidFormat;
+    vector.resize(bytes);
+  }
+  *result = std::move(pending);
   return 0;
 }
 

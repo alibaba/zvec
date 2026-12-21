@@ -2039,10 +2039,23 @@ TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {
                 target->merge({index}, IndexFilter{}));
       EXPECT_EQ(0u, target->get_doc_count());
       ASSERT_EQ(0, target->close());
+
+      // The dump is already published. Fail storage admission on the retry.
+      ailego::MemoryReservation filler;
+      filler.add(pool.available());
+      EXPECT_EQ(core::IndexError_NoMemory, index->train());
+      EXPECT_FALSE(index->is_trained());
+      EXPECT_EQ(kPqCount, index->get_doc_count());
     }
     ASSERT_EQ(0, index->train());
+    ASSERT_EQ(kPqCount, index->get_doc_count());
     ASSERT_EQ(0, index->close());
     EXPECT_EQ(baseline, pool.external_used());
+    {
+      ailego::MemoryReservation filler;
+      filler.add(pool.available());
+      EXPECT_EQ(core::IndexError_NoMemory, index->open(path, {storage, false}));
+    }
 
     // Loading a saved model needs one codebook and one rotation, no QR.
     const auto matrix =
@@ -2165,6 +2178,7 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     using Index::init;
     using Index::storage_;
     std::weak_ptr<core::IVFEntity> last_entity;
+    AllocationProbe *collect_fault{nullptr};
 
     int _collect_dense_result(const VectorData &query,
                               const core::IndexQueryMeta &meta,
@@ -2172,8 +2186,11 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
                               SearchResult *result,
                               core::IndexContext::Pointer &context) override {
       last_entity = static_cast<core::IVFSearcherContext &>(*context).entity();
-      return IVFIndex::_collect_dense_result(query, meta, params, result,
-                                             context);
+      auto collect = [&] {
+        return IVFIndex::_collect_dense_result(query, meta, params, result,
+                                               context);
+      };
+      return collect_fault ? collect_fault->run(collect) : collect();
     }
   };
   auto &pool = ailego::PoolPayloadBudget::get_instance();
@@ -2335,8 +2352,20 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   EXPECT_TRUE(result.reverted_vector_list_.empty());
 
   query->filter.reset();
-  EXPECT_EQ(core::IndexError_NoMemory, fault.run(search));
-  EXPECT_EQ(1, fault.hits.load());
+  // A hit already owns its posting. Decoding must not clone a provider.
+  EXPECT_EQ(0, fault.run(search));
+  EXPECT_EQ(0, fault.hits.load());
+  ASSERT_EQ(1u, result.reverted_vector_list_.size());
+  const auto previous_vector = result.reverted_vector_list_.front();
+  // Only fail the result allocation, after search has fetched the posting.
+  AllocationProbe decode{AllocationProbe::VectorBytes<std::string>(1), false,
+                         1};
+  observed->collect_fault = &decode;
+  EXPECT_EQ(core::IndexError_NoMemory, search());
+  observed->collect_fault = nullptr;
+  EXPECT_EQ(1, decode.hits.load());
+  ASSERT_EQ(1u, result.reverted_vector_list_.size());
+  EXPECT_EQ(previous_vector, result.reverted_vector_list_.front());
   EXPECT_TRUE(observed->last_entity.expired());
   ASSERT_EQ(0, search());
   ASSERT_EQ(1u, result.reverted_vector_list_.size());
