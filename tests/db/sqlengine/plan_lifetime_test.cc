@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 #include "db/common/file_helper.h"
 #include "db/index/column/fts_column/fts_query_ast.h"
+#include "db/index/common/version_manager.h"
 #include "db/sqlengine/planner/plan_info.h"
 #include "db/sqlengine/sqlengine.h"
 #include "zvec/db/collection.h"
@@ -2189,8 +2190,9 @@ TEST(PlanLifetimeTest, PostManifestCommitOomPreservesCommittedFtsIndex) {
   }
 
   // 3. Post-commit std::bad_alloc unwinding create_index("content") after the
-  // new manifest is durably written and old manifest removed: fts_committed is
-  // already true so fts_rollback does NOT delete the committed FTS directory.
+  // new manifest is durably written and old manifest removed: unpublished
+  // artifacts are already disarmed so rollback does NOT delete the committed
+  // FTS directory.
   {
     const uint64_t cur_ver = latest_manifest_version(col_path);
     const std::string prev_manifest =
@@ -2233,8 +2235,9 @@ TEST(PlanLifetimeTest, PostManifestCommitOomPreservesCommittedFtsIndex) {
   }
 
   // 4. Post-commit std::bad_alloc unwinding drop_index("content") after the
-  // new manifest is durably written and old manifest removed: fts_committed is
-  // already true so fts_rollback does NOT delete the committed snapshot dir.
+  // new manifest is durably written and old manifest removed: unpublished
+  // artifacts are already disarmed so rollback does NOT delete the committed
+  // snapshot directory.
   {
     const uint64_t cur_ver = latest_manifest_version(col_path);
     const std::string prev_manifest =
@@ -2278,6 +2281,149 @@ TEST(PlanLifetimeTest, PostManifestCommitOomPreservesCommittedFtsIndex) {
     EXPECT_EQ(res->size(), 5u);
   }
   ASSERT_TRUE(col->close().ok());
+}
+
+TEST(PlanLifetimeTest,
+     PreManifestCommitOomAllowsSubsequentWriteCheckpointAndReopen) {
+  auto base_fts_params = std::make_shared<FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"lowercase"}, "");
+  auto rebuild_fts_params = std::make_shared<FtsIndexParams>(
+      "whitespace", std::vector<std::string>{}, "");
+
+  auto list_subdirs = [](const std::string &dir) {
+    std::set<std::string> names;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      if (entry.is_directory()) {
+        names.insert(entry.path().filename().string());
+      }
+    }
+    return names;
+  };
+
+  auto has_tmp_manifest = [](const std::string &dir) {
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      if (entry.path().extension() == ".tmp") {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto run_case = [&](const std::string &name, bool rebuild) {
+    SCOPED_TRACE(name);
+    ScopedTempDir tmp(name);
+    ASSERT_TRUE(tmp.ok());
+    const std::string col_path = tmp.path() + "/col";
+
+    CollectionSchema schema(name);
+    schema.set_max_doc_count_per_segment(1000);
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "title", DataType::STRING, false, base_fts_params))
+                    .ok());
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "extra", DataType::STRING, false))
+                    .ok());
+
+    auto created = Collection::CreateAndOpen(col_path, schema,
+                                             CollectionOptions{false, true});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = std::move(created.value());
+
+    {
+      Doc d;
+      d.set_pk("pk_0");
+      d.set<std::string>("title", "alpha");
+      d.set<std::string>("extra", "gamma");
+      std::vector<Doc> docs;
+      docs.push_back(std::move(d));
+      auto ins = col->insert(docs);
+      ASSERT_TRUE(ins.has_value()) << ins.error().message();
+      ASSERT_EQ(ins->size(), 1u);
+      ASSERT_TRUE((*ins)[0].ok()) << (*ins)[0].message();
+    }
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->create_index("extra", base_fts_params).ok());
+
+    const std::string seg0_path = FileHelper::MakeSegmentPath(col_path, 0);
+    ASSERT_TRUE(FileHelper::DirectoryExists(seg0_path));
+    const auto seg0_dirs_before = list_subdirs(seg0_path);
+
+    // Inject std::bad_alloc inside Version::Save before manifest publication.
+    // VersionManager::commit() must leave current_version_ unchanged while
+    // UnpublishedArtifactGuard removes the candidate FTS directory.
+    {
+      auto clear_hook = ailego::ScopeGuard::Make(
+          []() { Version::before_save_for_test = nullptr; });
+      Version::before_save_for_test = []() {
+        Version::before_save_for_test = nullptr;
+        throw std::bad_alloc();
+      };
+      if (rebuild) {
+        EXPECT_THROW((void)col->create_index("extra", rebuild_fts_params),
+                     std::bad_alloc);
+      } else {
+        EXPECT_THROW((void)col->drop_index("extra"), std::bad_alloc);
+      }
+      EXPECT_EQ(Version::before_save_for_test, nullptr);
+    }
+
+    EXPECT_EQ(list_subdirs(seg0_path), seg0_dirs_before);
+    EXPECT_FALSE(has_tmp_manifest(col_path));
+
+    // A subsequent write + checkpoint must NOT publish a manifest pointing to
+    // the removed candidate FTS directory; reopen must succeed with the
+    // original schema and both documents searchable via FTS.
+    {
+      Doc d;
+      d.set_pk("pk_1");
+      d.set<std::string>("title", rebuild ? "ALPHA" : "alpha");
+      d.set<std::string>("extra", rebuild ? "GAMMA" : "gamma");
+      std::vector<Doc> docs;
+      docs.push_back(std::move(d));
+      auto ins = col->insert(docs);
+      ASSERT_TRUE(ins.has_value()) << ins.error().message();
+      ASSERT_EQ(ins->size(), 1u);
+      ASSERT_TRUE((*ins)[0].ok()) << (*ins)[0].message();
+    }
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+
+    auto reopened = Collection::Open(col_path, CollectionOptions{false, true});
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    col = std::move(reopened.value());
+
+    auto cur_schema = col->schema();
+    ASSERT_TRUE(cur_schema.has_value()) << cur_schema.error().message();
+    ASSERT_NE(cur_schema->get_field("title")->index_params(), nullptr);
+    ASSERT_NE(cur_schema->get_field("extra")->index_params(), nullptr);
+    EXPECT_EQ(*cur_schema->get_field("title")->index_params(),
+              *base_fts_params);
+    EXPECT_EQ(*cur_schema->get_field("extra")->index_params(),
+              *base_fts_params);
+
+    auto query_fts = [&](const std::string &field, const std::string &term) {
+      SearchQuery q;
+      q.topk_ = 10;
+      q.target_.field_name_ = field;
+      q.target_.clause_ = FtsClause{term, ""};
+      return col->query(q);
+    };
+    auto title_res = query_fts("title", "alpha");
+    ASSERT_TRUE(title_res.has_value()) << title_res.error().message();
+    EXPECT_EQ(title_res->size(), 2u);
+
+    auto extra_res = query_fts("extra", "gamma");
+    ASSERT_TRUE(extra_res.has_value()) << extra_res.error().message();
+    EXPECT_EQ(extra_res->size(), 2u);
+
+    ASSERT_TRUE(col->close().ok());
+  };
+
+  run_case("fts_pre_commit_oom_drop", /*rebuild=*/false);
+  run_case("fts_pre_commit_oom_rebuild", /*rebuild=*/true);
 }
 
 TEST(PlanLifetimeTest,
