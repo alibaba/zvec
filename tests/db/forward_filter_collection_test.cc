@@ -514,6 +514,7 @@ struct ThrowingFileOps {
 
 TEST(UnpublishedArtifactGuardTest, NestedBuildRetriesOnlyFailedIndexUnlinks) {
   using Guard = BasicUnpublishedArtifactGuard<ThrowingFileOps>;
+  static_assert(!noexcept(Guard(nullptr)));
   std::list<std::string> pending;
   {
     Guard task;
@@ -685,6 +686,33 @@ TEST_P(ForwardFilterCollectionTest, FlushRetryViaInsertPreservesPhysicalRows) {
 }
 
 #endif
+
+TEST_P(ForwardFilterCollectionTest, SegmentSwitchSaveExceptionRetriesOnInsert) {
+  ASSERT_NO_FATAL_FAILURE(create(10000));
+  // Finish the checkpoint so the next save publishes the segment switch.
+  ASSERT_TRUE(collection_->flush().ok());
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  Version::before_save_for_test = [] { throw std::bad_alloc(); };
+  EXPECT_THROW(collection_->add_column(extra, "value * 2", {1}),
+               std::bad_alloc);
+  Version::before_save_for_test = nullptr;
+
+  // The installed writer and its pending version must survive unwinding.
+  std::vector<Doc> docs{doc(96)};
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_EQ(inserted->size(), 1u);
+  ASSERT_TRUE(inserted->at(0).ok()) << inserted->at(0).message();
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto rows = collection_->fetch({"pk_61", "pk_96"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("pk_61"), nullptr);
+  ASSERT_NE(rows->at("pk_96"), nullptr);
+  EXPECT_EQ(rows->at("pk_61")->get<int32_t>("value"), -1);
+  EXPECT_EQ(rows->at("pk_96")->get<int32_t>("value"), 96);
+}
 
 TEST_P(ForwardFilterCollectionTest,
        FailedSegmentCreateDuringSwitchPreservesRowAndRecoversOnUpsert) {

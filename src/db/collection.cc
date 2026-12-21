@@ -1876,6 +1876,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   bool installed = false;
   AILEGO_DEFER([&]() {
     if (!installed) {
+      pending_segment_switch_version_.reset();
       retire_writing_segment(new_segment.value());
     }
   });
@@ -1889,11 +1890,13 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   version.reset_writing_segment_meta(new_segment.value()->meta());
   version.set_next_segment_id(segment_id_allocator_.load());
 
+  // Moving Version into an empty optional can allocate on MSVC. Do it while
+  // the old writer is still installed and the new one can safely be retired.
+  pending_segment_switch_version_.emplace(std::move(version));
   s = segment_manager_->add_segment(writing_segment_);
   CHECK_RETURN_STATUS(s);
   writing_segment_->remove_writing_forward_block();
   writing_segment_ = new_segment.value();
-  pending_segment_switch_version_ = std::move(version);
   installed = true;
 
   return commit_pending_segment_switch();
