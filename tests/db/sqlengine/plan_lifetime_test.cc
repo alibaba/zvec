@@ -2596,5 +2596,111 @@ TEST(PlanLifetimeTest,
   ASSERT_TRUE(col->close().ok());
 }
 
+TEST(PlanLifetimeTest,
+     PostRenameDirectorySyncErrorWithOomPreservesCheckpointRecovery) {
+  ScopedTempDir tmp("fts_post_rename_sync_oom_recovery");
+  ASSERT_TRUE(tmp.ok());
+  const std::string col_path = tmp.path() + "/col";
+
+  CollectionSchema schema("fts_post_rename_sync_oom");
+  ASSERT_TRUE(
+      schema
+          .add_field(std::make_shared<FieldSchema>(
+              "content", DataType::STRING, false,
+              std::make_shared<FtsIndexParams>(
+                  "whitespace", std::vector<std::string>{"lowercase"}, "")))
+          .ok());
+  auto created = Collection::CreateAndOpen(col_path, schema,
+                                           CollectionOptions{false, true});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  auto col = std::move(created.value());
+
+  {
+    std::vector<Doc> docs(2);
+    docs[0].set_pk("p0");
+    docs[0].set<std::string>("content", "alpha baseline");
+    docs[1].set_pk("p1");
+    docs[1].set<std::string>("content", "beta deleted");
+    auto ins = col->insert(docs);
+    ASSERT_TRUE(ins.has_value()) << ins.error().message();
+    for (const auto &st : *ins) {
+      ASSERT_TRUE(st.ok()) << st.message();
+    }
+    ASSERT_TRUE(col->flush().ok());
+  }
+
+  // Stage a delete snapshot plus a new FTS run and WAL epoch for the next
+  // checkpoint.
+  auto del = col->delete_({"p1"});
+  ASSERT_TRUE(del.has_value() && del->size() == 1u && del->front().ok());
+  {
+    std::vector<Doc> docs(1);
+    docs[0].set_pk("p2");
+    docs[0].set<std::string>("content", "gamma checkpoint");
+    auto ins = col->insert(docs);
+    ASSERT_TRUE(ins.has_value() && ins->size() == 1u && ins->front().ok());
+  }
+
+  // Fail directory sync after manifest.current has been renamed with a long
+  // (> SSO) error message, while arming OOM on any >= 2048-byte allocation.
+  // Any copy of Status on the return path would throw std::bad_alloc and
+  // bypass requires_recovery_ + file preservation.
+  bool injected = false;
+  Status flush_status;
+  {
+    auto disarm = ailego::ScopeGuard::Make([]() {
+      g_fail_min_alloc_bytes = 0;
+      Version::save_hook_for_test = {};
+    });
+    Version::save_hook_for_test = [&](DurableFile::Stage stage,
+                                      const std::string &target) -> Status {
+      if (stage == DurableFile::Stage::kDirectorySync &&
+          target.find("manifest.current") != std::string::npos && !injected) {
+        injected = true;
+        Status err = Status::InternalError(std::string(2048, 'e'));
+        g_fail_min_alloc_bytes = 2048;
+        return err;
+      }
+      return Status::OK();
+    };
+    flush_status = col->flush();
+  }
+  ASSERT_TRUE(injected);
+  EXPECT_EQ(flush_status.code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_EQ(flush_status.message().size(), 2048u);
+
+  // Uncertain commit must freeze further writes until reopen.
+  {
+    std::vector<Doc> docs(1);
+    docs[0].set_pk("p3");
+    docs[0].set<std::string>("content", "delta blocked");
+    auto blocked = col->insert(docs);
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(blocked.error().code(), StatusCode::FAILED_PRECONDITION);
+  }
+  col.reset();
+
+  // Reopen must recover cleanly with all committed checkpoint files intact.
+  auto reopened = Collection::Open(col_path, CollectionOptions{false, true});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  col = std::move(reopened.value());
+
+  auto fetched = col->fetch({"p0", "p1", "p2"});
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  EXPECT_NE(fetched->at("p0"), nullptr);
+  EXPECT_EQ(fetched->at("p1"), nullptr);
+  EXPECT_NE(fetched->at("p2"), nullptr);
+
+  SearchQuery q;
+  q.topk_ = 10;
+  q.target_.field_name_ = "content";
+  q.target_.clause_ = FtsClause{"gamma", ""};
+  auto res = col->query(q);
+  ASSERT_TRUE(res.has_value()) << res.error().message();
+  ASSERT_EQ(res->size(), 1u);
+  EXPECT_EQ(res->front()->pk(), "p2");
+  ASSERT_TRUE(col->close().ok());
+}
+
 }  // namespace
 }  // namespace zvec::sqlengine

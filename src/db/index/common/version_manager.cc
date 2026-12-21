@@ -609,7 +609,7 @@ Status VersionManager::checkpoint_locked(const Version &candidate,
       hook);
   if (!outcome.status.ok()) {
     requires_recovery_ = outcome.renamed;
-    return outcome.status;
+    return std::move(outcome.status);
   }
   publish_version(&prepared, *id);
   return Status::OK();
@@ -683,7 +683,7 @@ Status VersionManager::commit_locked(const Version &candidate,
                                         DurableFile::DirectorySync::kRequired);
       if (!gated.status.ok()) {
         requires_recovery_ = gated.renamed;
-        return gated.status;
+        return std::move(gated.status);
       }
     }
     current_version_.requires_commit_record_ = true;
@@ -694,7 +694,7 @@ Status VersionManager::commit_locked(const Version &candidate,
                                         DurableFile::DirectorySync::kRequired);
     if (!outcome.status.ok()) {
       requires_recovery_ = outcome.renamed;
-      return outcome.status;
+      return std::move(outcome.status);
     }
     explicit_authority_ = true;
   }
@@ -704,14 +704,14 @@ Status VersionManager::commit_locked(const Version &candidate,
                            DurableFile::DirectorySync::kRequired);
   if (!outcome.status.ok()) {
     // The old authority is still durable. A prepared file is not a commit.
-    return outcome.status;
+    return std::move(outcome.status);
   }
   outcome = DurableFile::Replace(authority_path, record,
                                  WrapTestSaveHook(hook, false),
                                  DurableFile::DirectorySync::kRequired);
   if (!outcome.status.ok()) {
     requires_recovery_ = outcome.renamed;
-    return outcome.status;
+    return std::move(outcome.status);
   }
   explicit_authority_ = true;
   publish_version(&prepared, *id);

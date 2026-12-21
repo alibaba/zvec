@@ -398,6 +398,11 @@ Status RocksdbContext::close() {
 
 
 Status RocksdbContext::flush_unlocked() {
+  if (db_ == nullptr) {
+    LOG_ERROR("RocksDB[%s] is not opened", db_path_.c_str());
+    return Status::InternalError();
+  }
+
   if (read_only_) {
     LOG_ERROR("Cannot flush RocksDB[%s] in read-only mode", db_path_.c_str());
     return Status::PermissionDenied();

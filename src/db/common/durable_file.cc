@@ -169,7 +169,7 @@ DurableFile::Outcome DurableFile::Replace(const std::string &destination,
   }
   auto status = Before(hook, Stage::kWrite, destination);
   if (!status.ok()) {
-    return {status, false};
+    return {std::move(status), false};
   }
   const std::string pending = destination + ".pending";
   // Unlink a stale private name instead of truncating the inode it points to.
@@ -197,7 +197,7 @@ DurableFile::Outcome DurableFile::Replace(const std::string &destination,
   ailego::File writer;
   status = WriteContents(writer, pending, contents);
   if (!status.ok()) {
-    return {status, false};
+    return {std::move(status), false};
   }
   pending_guard.active = true;
   auto outcome = Publish(std::move(writer), pending, destination, hook, true);
@@ -219,7 +219,7 @@ DurableFile::Outcome DurableFile::CreateNew(const std::string &destination,
   }
   auto status = Before(hook, Stage::kWrite, destination);
   if (!status.ok()) {
-    return {status, false};
+    return {std::move(status), false};
   }
   ailego::StagedPath staged;
   if (!staged.prepare(destination)) {
@@ -230,7 +230,7 @@ DurableFile::Outcome DurableFile::CreateNew(const std::string &destination,
   ailego::File writer;
   status = WriteContents(writer, staged.path(), contents);
   if (!status.ok()) {
-    return {status, false};
+    return {std::move(status), false};
   }
   return AllowUnsupportedDirectorySync(
       Publish(std::move(writer), staged.path(), destination, hook, false),
@@ -336,16 +336,16 @@ DurableFile::Outcome DurableFile::Publish(ailego::File writer,
     status = IoError("Close", prepared);
   }
   if (!status.ok()) {
-    return {status, false};
+    return {std::move(status), false};
   }
   status = Before(hook, Stage::kRename, destination);
   if (!status.ok()) {
-    return {status, false};
+    return {std::move(status), false};
   }
   if (!replace) {
     status = InstallNew(prepared, destination);
     if (!status.ok()) {
-      return {status, false};
+      return {std::move(status), false};
     }
   } else {
 #if defined(_WIN32) || defined(_WIN64)
@@ -359,7 +359,12 @@ DurableFile::Outcome DurableFile::Publish(ailego::File writer,
       const bool unpublished =
           ailego::File::IdentifyPath(prepared) == writer_id &&
           !(ailego::File::IdentifyPath(destination) == writer_id);
-      return {IoError("Rename", destination, error), !unpublished};
+      try {
+        return {IoError("Rename", destination, error), !unpublished};
+      } catch (const std::bad_alloc &) {
+        return {Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}),
+                !unpublished};
+      }
     }
 #else
     std::error_code error;
@@ -379,7 +384,7 @@ DurableFile::Outcome DurableFile::Publish(ailego::File writer,
     // callers mark recovery required instead of deleting committed files.
     status = Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
   }
-  return {status, true};
+  return {std::move(status), true};
 }
 
 Status DurableFile::SyncDirectory(const std::string &path) {
