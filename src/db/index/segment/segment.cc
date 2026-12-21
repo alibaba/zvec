@@ -835,7 +835,7 @@ void SegmentImpl::doc_id_range(uint64_t *min_id, uint64_t *max_id) const {
 }
 
 uint64_t SegmentImpl::doc_count_snapshot() const {
-  std::shared_lock<std::shared_mutex> lock(doc_ids_mtx_);
+  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
   return doc_ids_.size();
 }
 

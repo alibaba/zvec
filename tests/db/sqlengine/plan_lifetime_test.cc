@@ -54,6 +54,7 @@ thread_local std::size_t g_fail_alloc_after_path_min_size = 0;
 thread_local std::size_t g_fail_alloc_after_path_max_size = 0;
 std::atomic<std::size_t> g_fail_worker_alloc_min_bytes{0};
 std::size_t g_fail_worker_alloc_max_bytes = 0;
+std::atomic<bool> g_fail_all_worker_allocs{false};
 std::thread::id g_worker_alloc_exclude_tid{};
 
 bool PathExists(const char *path) {
@@ -78,6 +79,10 @@ bool PathExistsNonEmpty(const char *path) {
 }  // namespace
 
 void *operator new(std::size_t size) {
+  if (g_fail_all_worker_allocs.load(std::memory_order_acquire) &&
+      std::this_thread::get_id() != g_worker_alloc_exclude_tid) {
+    throw std::bad_alloc();
+  }
   if (const std::size_t worker_min =
           g_fail_worker_alloc_min_bytes.load(std::memory_order_acquire);
       worker_min != 0 && size >= worker_min &&
@@ -4554,6 +4559,117 @@ TEST(PlanLifetimeTest, RankedWorkerBadAllocReturnsResourceExhausted) {
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED);
   }
+
+  // Persistent OOM inside worker thread: every operator new on worker threads
+  // throws std::bad_alloc. The worker catch path must perform zero heap
+  // allocations so it never throws a second exception into ThreadPool::worker
+  // (which would call std::terminate()).
+  {
+    std::vector<Segment::Ptr> segments{std::make_shared<MockSegment>(),
+                                       std::make_shared<MockSegment>()};
+    std::vector<NativeExecutor::RecallTask> tasks{
+        []() -> Result<IndexResults::Ptr> {
+          auto p = std::make_unique<int>(42);
+          (void)p;
+          return std::make_shared<MockIndexResult>(std::vector<idx_t>{0},
+                                                   std::vector<float>{1.0f});
+        },
+        []() -> Result<IndexResults::Ptr> {
+          auto p = std::make_unique<int>(7);
+          (void)p;
+          return std::make_shared<MockIndexResult>(std::vector<idx_t>{0},
+                                                   std::vector<float>{1.0f});
+        }};
+    g_worker_alloc_exclude_tid = std::this_thread::get_id();
+    g_fail_all_worker_allocs.store(true, std::memory_order_release);
+    AILEGO_DEFER([&] {
+      g_fail_all_worker_allocs.store(false, std::memory_order_release);
+    });
+    auto res = NativeExecutor::execute_ranked_tasks(
+        std::move(tasks), segments, output_info, /*descending=*/false, &pool);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  }
+}
+
+TEST(PlanLifetimeTest,
+     ConcurrentInsertWithInvertQueryNeverFailsDocCountSnapshot) {
+  ScopedTempDir tmp("concurrent_insert_inv_snapshot");
+  ASSERT_TRUE(tmp.ok());
+  const std::string col_path = tmp.path() + "/col";
+
+  auto inv_params = std::make_shared<InvertIndexParams>(true);
+  auto vec_params = std::make_shared<FlatIndexParams>(MetricType::L2);
+  CollectionSchema schema(
+      "concurrent_inv_snap",
+      {
+          std::make_shared<FieldSchema>("tag", DataType::INT32, false,
+                                        inv_params),
+          std::make_shared<FieldSchema>("vec", DataType::VECTOR_FP32, 4, false,
+                                        vec_params),
+      });
+  schema.set_max_doc_count_per_segment(10000);
+
+  auto created = Collection::CreateAndOpen(
+      col_path, schema, CollectionOptions{false, true, 64 * 1024 * 1024, 0});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  auto col = created.value();
+
+  std::atomic<bool> done{false};
+  std::atomic<int> reader_errors{0};
+  std::string first_error;
+  std::mutex err_mtx;
+
+  const std::vector<float> qvec{1.f, 0.f, 0.f, 0.f};
+  std::string raw_qvec(qvec.size() * sizeof(float), '\0');
+  std::memcpy(raw_qvec.data(), qvec.data(), raw_qvec.size());
+
+  auto reader_fn = [&](bool with_vec) {
+    while (!done.load(std::memory_order_acquire)) {
+      SearchQuery q;
+      q.topk_ = 16;
+      q.filter_ = "tag = 1";
+      q.output_fields_ = std::vector<std::string>{"tag"};
+      if (with_vec) {
+        q.target_.field_name_ = "vec";
+        q.target_.set_vector(raw_qvec);
+      }
+      auto res = col->query(q);
+      if (!res.has_value()) {
+        if (reader_errors.fetch_add(1, std::memory_order_relaxed) == 0) {
+          std::lock_guard<std::mutex> lock(err_mtx);
+          first_error = res.error().message();
+        }
+      }
+    }
+  };
+
+  std::thread t_scalar(reader_fn, false);
+  std::thread t_vec(reader_fn, true);
+  AILEGO_DEFER([&] {
+    done.store(true, std::memory_order_release);
+    if (t_scalar.joinable()) t_scalar.join();
+    if (t_vec.joinable()) t_vec.join();
+  });
+
+  for (int i = 0; i < 400; ++i) {
+    Doc d;
+    d.set_pk("pk_" + std::to_string(i));
+    d.set<int32_t>("tag", 1);
+    d.set<std::vector<float>>("vec", {static_cast<float>(i), 0.f, 0.f, 0.f});
+    std::vector<Doc> one;
+    one.push_back(std::move(d));
+    auto ins = col->insert(one);
+    ASSERT_TRUE(ins.has_value()) << ins.error().message();
+    ASSERT_EQ(ins->size(), 1u);
+    ASSERT_TRUE((*ins)[0].ok()) << (*ins)[0].message();
+  }
+  done.store(true, std::memory_order_release);
+  t_scalar.join();
+  t_vec.join();
+
+  EXPECT_EQ(reader_errors.load(), 0) << "First query error: " << first_error;
+  ASSERT_TRUE(col->close().ok());
 }
 
 }  // namespace

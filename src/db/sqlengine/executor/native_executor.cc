@@ -82,18 +82,19 @@ Status run_bounded_recall_windows(
 
   std::vector<Result<IndexResults::Ptr>> results(window);
   std::vector<std::exception_ptr> exceptions(window);
+  std::vector<uint8_t> oom(window, 0);
 
   for (size_t end = tasks.size(); end > 0;) {
     const size_t count = std::min(window, end);
     for (size_t i = 0; i < count; ++i) {
       exceptions[i] = nullptr;
+      oom[i] = 0;
     }
     auto recall = [&](size_t i) {
       try {
         results[i] = tasks[end - 1 - i]();
       } catch (const std::bad_alloc &) {
-        results[i] = tl::make_unexpected(Status(
-            StatusCode::RESOURCE_EXHAUSTED, "Ranked recall allocation failed"));
+        oom[i] = 1;
       } catch (...) {
         exceptions[i] = std::current_exception();
       }
@@ -106,7 +107,7 @@ Status run_bounded_recall_windows(
         }
       } catch (...) {
         // Drain all submitted workers that still reference
-        // `results`/`exceptions`.
+        // `results`/`exceptions`/`oom`.
         group->wait_finish();
         throw;
       }
@@ -118,6 +119,9 @@ Status run_bounded_recall_windows(
     }
 
     for (size_t i = 0; i < count; ++i) {
+      if (oom[i]) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED, std::string());
+      }
       if (exceptions[i]) {
         std::rethrow_exception(exceptions[i]);
       }
@@ -422,8 +426,8 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
     try {
       res = tasks[0]();
     } catch (const std::bad_alloc &) {
-      return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                        "Ranked recall allocation failed"));
+      return tl::make_unexpected(
+          Status(StatusCode::RESOURCE_EXHAUSTED, std::string()));
     }
     tasks[0] = nullptr;
     if (!res) {

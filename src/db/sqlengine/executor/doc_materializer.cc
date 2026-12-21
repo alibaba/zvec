@@ -874,7 +874,6 @@ Status DocMaterializer::materialize_global_doc_ids(
       return Status::InternalError("Invalid GLOBAL_DOC_ID column type: ",
                                    col.type()->ToString());
     }
-    out_ids->reserve(out_ids->size() + rows.size());
     if (col.supports_typed_cpu_reads() &&
         col.layout() == ForwardColumn::Layout::kFixedWidth &&
         col.byte_width() == static_cast<int>(sizeof(uint64_t))) {

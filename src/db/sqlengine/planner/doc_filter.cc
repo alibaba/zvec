@@ -160,21 +160,31 @@ bool accumulate_array_slice_bytes(const arrow::Array &arr, int64_t start,
     const auto &list_arr = static_cast<const arrow::ListArray &>(arr);
     const int64_t child_start = list_arr.value_offset(start);
     const int64_t child_end = list_arr.value_offset(start + len);
-    *accumulated_bytes += static_cast<uint64_t>(len) * sizeof(int32_t);
+    const int64_t child_len = std::max<int64_t>(0, child_end - child_start);
+    // Include both output offsets and Arrow ListTake's temporary int32
+    // child-indices buffer (`child_len * sizeof(int32_t)`).
+    *accumulated_bytes += static_cast<uint64_t>(len) * sizeof(int32_t) +
+                          static_cast<uint64_t>(child_len) * sizeof(int32_t);
     if (*accumulated_bytes > max_batch_bytes) return false;
     return accumulate_array_slice_bytes(*list_arr.values(), child_start,
-                                        child_end - child_start,
-                                        max_batch_bytes, accumulated_bytes);
+                                        child_len, max_batch_bytes,
+                                        accumulated_bytes);
   }
   if (type_id == arrow::Type::LARGE_LIST) {
     const auto &list_arr = static_cast<const arrow::LargeListArray &>(arr);
     const int64_t child_start = list_arr.value_offset(start);
     const int64_t child_end = list_arr.value_offset(start + len);
-    *accumulated_bytes += static_cast<uint64_t>(len) * sizeof(int64_t);
+    const int64_t child_len = std::max<int64_t>(0, child_end - child_start);
+    if (static_cast<uint64_t>(len) > max_batch_bytes / sizeof(int64_t) ||
+        static_cast<uint64_t>(child_len) > max_batch_bytes / sizeof(int64_t)) {
+      return false;
+    }
+    *accumulated_bytes += static_cast<uint64_t>(len) * sizeof(int64_t) +
+                          static_cast<uint64_t>(child_len) * sizeof(int64_t);
     if (*accumulated_bytes > max_batch_bytes) return false;
     return accumulate_array_slice_bytes(*list_arr.values(), child_start,
-                                        child_end - child_start,
-                                        max_batch_bytes, accumulated_bytes);
+                                        child_len, max_batch_bytes,
+                                        accumulated_bytes);
   }
   const int byte_width = arr.type()->byte_width();
   if (byte_width > 0) {
@@ -222,7 +232,11 @@ bool estimate_selected_rows_within_budget(
       if (*accumulated_bytes > max_batch_bytes) return false;
       if (list_arr.IsNull(off)) continue;
       const int64_t start = list_arr.value_offset(off);
-      const int64_t len = list_arr.value_length(off);
+      const int64_t len = std::max<int64_t>(0, list_arr.value_length(off));
+      // Arrow's ListTake materializes a temporary int32 child-indices array
+      // covering every selected child element before invoking Take on values().
+      *accumulated_bytes += static_cast<uint64_t>(len) * sizeof(int32_t);
+      if (*accumulated_bytes > max_batch_bytes) return false;
       if (!accumulate_array_slice_bytes(values, start, len, max_batch_bytes,
                                         accumulated_bytes)) {
         return false;
@@ -238,7 +252,12 @@ bool estimate_selected_rows_within_budget(
       if (*accumulated_bytes > max_batch_bytes) return false;
       if (list_arr.IsNull(off)) continue;
       const int64_t start = list_arr.value_offset(off);
-      const int64_t len = list_arr.value_length(off);
+      const int64_t len = std::max<int64_t>(0, list_arr.value_length(off));
+      if (static_cast<uint64_t>(len) > max_batch_bytes / sizeof(int64_t)) {
+        return false;
+      }
+      *accumulated_bytes += static_cast<uint64_t>(len) * sizeof(int64_t);
+      if (*accumulated_bytes > max_batch_bytes) return false;
       if (!accumulate_array_slice_bytes(values, start, len, max_batch_bytes,
                                         accumulated_bytes)) {
         return false;
@@ -259,7 +278,7 @@ bool estimate_selected_rows_within_budget(
 arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
     const ForwardColumn &col, const uint32_t *ids, size_t n,
     bool enforce_budget, size_t max_batch_bytes,
-    arrow::compute::ExecContext *exec_ctx) {
+    arrow::compute::ExecContext *exec_ctx, uint64_t *out_effective_bytes) {
   if (col.layout() == ForwardColumn::Layout::kRowId) {
     const uint64_t needed_bytes = static_cast<uint64_t>(n) * sizeof(uint64_t);
     if (enforce_budget && needed_bytes > max_batch_bytes) {
@@ -273,6 +292,9 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
     for (size_t i = 0; i < n; ++i) {
       dst[i] = static_cast<uint64_t>(ids[i]);
     }
+    if (out_effective_bytes) {
+      *out_effective_bytes = needed_bytes;
+    }
     return std::make_shared<arrow::UInt64Array>(static_cast<int64_t>(n),
                                                 std::move(buf));
   }
@@ -282,6 +304,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
   std::vector<std::shared_ptr<arrow::Array>> pieces;
   const auto take_opts = arrow::compute::TakeOptions::NoBoundsCheck();
   uint64_t accumulated_bytes = 0;
+  uint64_t peak_effective_bytes = 0;
 
   size_t i = 0;
   while (i < n) {
@@ -306,9 +329,10 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
     }
 
     const arrow::Array &chunk_arr = *col.arrays()[chunk_idx];
-    // Pre-check estimated bytes (including STRING/BINARY and nested
-    // LIST/ARRAY_STRING columns) BEFORE invoking Take so wide batches split
-    // before allocating large buffers or overflowing 32-bit offsets.
+    // Pre-check estimated bytes (including STRING/BINARY, nested
+    // LIST/ARRAY_STRING, and Arrow ListTake temporary child-index buffers)
+    // BEFORE invoking Take so wide batches split before allocating large
+    // buffers or overflowing 32-bit offsets.
     if (enforce_budget) {
       uint64_t est_bytes = accumulated_bytes;
       if (!estimate_selected_rows_within_budget(chunk_arr, local_offsets,
@@ -316,6 +340,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
         return arrow::Status::CapacityError(
             "BF gather batch exceeds byte budget before Take");
       }
+      peak_effective_bytes = std::max(peak_effective_bytes, est_bytes);
     }
 
     auto idx_buf = arrow::Buffer::Wrap(
@@ -328,15 +353,22 @@ arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
     const int64_t piece_bytes = arrow::util::TotalBufferSize(*piece);
     if (piece_bytes > 0) {
       accumulated_bytes += static_cast<uint64_t>(piece_bytes);
+      peak_effective_bytes = std::max(peak_effective_bytes, accumulated_bytes);
     }
     if (enforce_budget && accumulated_bytes > max_batch_bytes) {
       return arrow::Status::CapacityError(
           "BF gather batch exceeds byte budget before Concatenate");
     }
     if (pieces.empty() && i == n) {
+      if (out_effective_bytes) {
+        *out_effective_bytes = peak_effective_bytes;
+      }
       return piece;
     }
     pieces.push_back(std::move(piece));
+  }
+  if (out_effective_bytes) {
+    *out_effective_bytes = peak_effective_bytes;
   }
   return arrow::Concatenate(pieces, exec_ctx->memory_pool());
 }
@@ -385,9 +417,10 @@ Status filter_bf_ids_via_forward_view(
       }
       const size_t remaining_budget =
           kMaxBfGatherBatchBytes - static_cast<size_t>(batch_bytes);
+      uint64_t col_effective_bytes = 0;
       auto arr_res = gather_rows_from_forward_column(
           *view.column(c), ids.data() + off, n, enforce_budget,
-          remaining_budget, &exec_ctx);
+          remaining_budget, &exec_ctx, &col_effective_bytes);
       if (!arr_res.ok()) {
         if (arr_res.status().IsCapacityError() && n > 1) {
           batch_limit = std::max<size_t>(1, n / 2);
@@ -399,7 +432,9 @@ Status filter_bf_ids_via_forward_view(
             "Gather forward filter columns failed for BF candidates: ");
       }
       auto arr = arr_res.MoveValueUnsafe();
-      batch_bytes += arrow::util::TotalBufferSize(*arr);
+      batch_bytes +=
+          std::max<int64_t>(arrow::util::TotalBufferSize(*arr),
+                            static_cast<int64_t>(col_effective_bytes));
       if (enforce_budget &&
           static_cast<size_t>(batch_bytes) > kMaxBfGatherBatchBytes) {
         batch_limit = std::max<size_t>(1, n / 2);

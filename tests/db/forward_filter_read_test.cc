@@ -92,6 +92,49 @@ arrow::Status EnsureContainOpRegistered() {
   }();
   return status;
 }
+
+thread_local std::vector<int64_t> *g_recorded_bf_batch_sizes = nullptr;
+
+arrow::Status RecordBfBatchEval(cp::KernelContext *ctx,
+                                const cp::ExecSpan &batch,
+                                cp::ExecResult *out) {
+  if (g_recorded_bf_batch_sizes) {
+    g_recorded_bf_batch_sizes->push_back(batch.length);
+  }
+  arrow::BooleanBuilder builder(ctx->memory_pool());
+  ARROW_RETURN_NOT_OK(builder.Reserve(batch.length));
+  for (int64_t i = 0; i < batch.length; ++i) {
+    builder.UnsafeAppend((i % 2) == 0);
+  }
+  std::shared_ptr<arrow::Array> arr;
+  ARROW_RETURN_NOT_OK(builder.Finish(&arr));
+  out->value = std::move(arr->data());
+  return arrow::Status::OK();
+}
+
+arrow::Status EnsureTestRecordBfBatchOpRegistered() {
+  static const arrow::Status status = []() {
+    auto init = EnsureContainOpRegistered();
+    if (!init.ok()) {
+      return init;
+    }
+    auto func = std::make_shared<cp::ScalarFunction>(
+        "test_record_bf_batch", cp::Arity::Unary(), cp::FunctionDoc::Empty());
+    for (const auto &type :
+         {arrow::list(arrow::boolean()), arrow::list(arrow::utf8())}) {
+      cp::ScalarKernel kernel({type}, arrow::boolean(), RecordBfBatchEval);
+      kernel.mem_allocation = cp::MemAllocation::NO_PREALLOCATE;
+      kernel.null_handling = cp::NullHandling::COMPUTED_NO_PREALLOCATE;
+      ARROW_RETURN_NOT_OK(func->AddKernel(std::move(kernel)));
+    }
+    auto reg = cp::GetFunctionRegistry()->AddFunction(std::move(func));
+    if (reg.ok() || reg.IsKeyError()) {
+      return arrow::Status::OK();
+    }
+    return reg;
+  }();
+  return status;
+}
 }  // namespace
 
 class ForwardFilterReadTest : public testing::TestWithParam<bool> {
@@ -2806,6 +2849,107 @@ TEST_P(IpcForwardFilterReadTest,
     }
     EXPECT_EQ(*bf, expected);
   }
+
+  // Part E: Single-chunk ARRAY_BOOL (64 rows x 1,048,576 bools = 8 MiB
+  // bit-packed payload, 256 MiB temporary int32 child-indices in Arrow
+  // ListTake). Post-Take TotalBufferSize is only 8 MiB (<< 64 MiB), so this
+  // can ONLY split if pre-Take nested estimation includes child-index overhead.
+  {
+    ASSERT_TRUE(EnsureTestRecordBfBatchOpRegistered().ok());
+    constexpr int kRows = 64;
+    constexpr int64_t kBoolsPerRow = 1024 * 1024;
+    constexpr int64_t kTotalBools = static_cast<int64_t>(kRows) * kBoolsPerRow;
+    auto bool_buf_res = arrow::AllocateBuffer((kTotalBools + 7) / 8);
+    ASSERT_TRUE(bool_buf_res.ok());
+    std::memset((*bool_buf_res)->mutable_data(), 0xAA,
+                static_cast<size_t>((*bool_buf_res)->size()));
+    auto bool_arr = std::make_shared<arrow::BooleanArray>(
+        kTotalBools, std::move(*bool_buf_res));
+    auto off_buf_res = arrow::AllocateBuffer(
+        (kRows + 1) * static_cast<int64_t>(sizeof(int32_t)));
+    ASSERT_TRUE(off_buf_res.ok());
+    auto *offsets = reinterpret_cast<int32_t *>((*off_buf_res)->mutable_data());
+    for (int r = 0; r <= kRows; ++r) {
+      offsets[r] = static_cast<int32_t>(r * kBoolsPerRow);
+    }
+    auto list_arr = std::make_shared<arrow::ListArray>(
+        arrow::list(arrow::boolean()), kRows, std::move(*off_buf_res),
+        std::move(bool_arr));
+    auto tbl = arrow::Table::Make(
+        arrow::schema({arrow::field("flags", arrow::list(arrow::boolean()))}),
+        {std::make_shared<arrow::ChunkedArray>(std::move(list_arr))}, kRows);
+    auto seg = std::make_shared<MultiChunkViewSegment>(tbl, kRows);
+    auto [qinfo, field_keepalive] =
+        make_bf_qinfo("flags", DataType::ARRAY_BOOL);
+    auto expr = std::make_unique<cp::Expression>(
+        cp::call("test_record_bf_batch", {cp::field_ref("flags")}));
+
+    std::vector<int64_t> batch_sizes;
+    g_recorded_bf_batch_sizes = &batch_sizes;
+    sqlengine::DocFilter filter(seg, qinfo, std::move(expr),
+                                sqlengine::ForwardFilterMode::kPrecomputed);
+    auto st = filter.compute_filter(1.0f);
+    g_recorded_bf_batch_sizes = nullptr;
+    ASSERT_TRUE(st.ok()) << st.message();
+    ASSERT_GE(batch_sizes.size(), 4u);
+    int64_t total_seen = 0;
+    for (int64_t sz : batch_sizes) {
+      EXPECT_LE(sz, 16)
+          << "Expected pre-Take child-index budget to split ARRAY_BOOL batch";
+      total_seen += sz;
+    }
+    EXPECT_EQ(total_seen, kRows);
+  }
+
+  // Part F: Single-chunk 128 MiB ARRAY_STRING (128 rows x 1 MiB string in ONE
+  // chunk). Proves pre-Take estimation rejects n=128 BEFORE Arrow Take
+  // allocates a 128 MiB throwaway copy (without pre-Take, n=128 allocates
+  // >= 128 MiB before post-Take discards it, pushing total allocations >= 256
+  // MiB instead of ~128 MiB).
+  {
+    ASSERT_TRUE(EnsureTestRecordBfBatchOpRegistered().ok());
+    constexpr int kRows = 128;
+    const std::string payload(1024 * 1024, 'z');
+    auto val_builder = std::make_shared<arrow::StringBuilder>();
+    arrow::ListBuilder lb(arrow::default_memory_pool(), val_builder);
+    for (int r = 0; r < kRows; ++r) {
+      ASSERT_TRUE(lb.Append().ok());
+      ASSERT_TRUE(val_builder->Append(payload).ok());
+    }
+    std::shared_ptr<arrow::Array> single_chunk;
+    ASSERT_TRUE(lb.Finish(&single_chunk).ok());
+    auto tbl = arrow::Table::Make(
+        arrow::schema({arrow::field("tags", arrow::list(arrow::utf8()))}),
+        {std::make_shared<arrow::ChunkedArray>(std::move(single_chunk))},
+        kRows);
+    auto seg = std::make_shared<MultiChunkViewSegment>(tbl, kRows);
+    auto [qinfo, field_keepalive] =
+        make_bf_qinfo("tags", DataType::ARRAY_STRING);
+    auto expr = std::make_unique<cp::Expression>(
+        cp::call("test_record_bf_batch", {cp::field_ref("tags")}));
+
+    std::vector<int64_t> batch_sizes;
+    g_recorded_bf_batch_sizes = &batch_sizes;
+    const int64_t alloc_before =
+        arrow::default_memory_pool()->total_bytes_allocated();
+    sqlengine::DocFilter filter(seg, qinfo, std::move(expr),
+                                sqlengine::ForwardFilterMode::kPrecomputed);
+    auto st = filter.compute_filter(1.0f);
+    const int64_t alloc_after =
+        arrow::default_memory_pool()->total_bytes_allocated();
+    g_recorded_bf_batch_sizes = nullptr;
+    ASSERT_TRUE(st.ok()) << st.message();
+    ASSERT_GE(batch_sizes.size(), 2u);
+    int64_t total_seen = 0;
+    for (int64_t sz : batch_sizes) {
+      EXPECT_LE(sz, 64)
+          << "Expected pre-Take nested budget to split 128 MiB ARRAY_STRING";
+      total_seen += sz;
+    }
+    EXPECT_EQ(total_seen, kRows);
+    EXPECT_LT(alloc_after - alloc_before, 192LL * 1024 * 1024)
+        << "Pre-Take check should avoid allocating a throwaway 128 MiB Take";
+  }
 }
 
 TEST_P(IpcForwardFilterReadTest,
@@ -2945,6 +3089,129 @@ TEST_P(IpcForwardFilterReadTest,
   EXPECT_EQ(seg->scan_calls.load(), 1);
   EXPECT_EQ(run_topk(10), (std::vector<int32_t>{100, 8191, 8192, 8193, 11999}));
   EXPECT_EQ(seg->scan_calls.load(), 1);
+}
+
+TEST_P(IpcForwardFilterReadTest,
+       ParallelIpcDeleteByFilterCrosses4096FlushBatch) {
+  ASSERT_TRUE(arrow::compute::Initialize().ok());
+
+  class SealedViewDeleteSegment : public MockSegment {
+   public:
+    SealedViewDeleteSegment(size_t total_rows, size_t hit_count,
+                            uint64_t gid_base) {
+      arrow::UInt64Builder gid_b;
+      arrow::Int32Builder tag_b;
+      EXPECT_TRUE(gid_b.Reserve(static_cast<int64_t>(total_rows)).ok());
+      EXPECT_TRUE(tag_b.Reserve(static_cast<int64_t>(total_rows)).ok());
+      for (size_t i = 0; i < total_rows; ++i) {
+        gid_b.UnsafeAppend(gid_base + static_cast<uint64_t>(i));
+        tag_b.UnsafeAppend(i < hit_count ? 1 : 0);
+      }
+      std::shared_ptr<arrow::Array> gid_arr, tag_arr;
+      EXPECT_TRUE(gid_b.Finish(&gid_arr).ok());
+      EXPECT_TRUE(tag_b.Finish(&tag_arr).ok());
+      table_ = arrow::Table::Make(
+          arrow::schema({arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
+                         arrow::field("tag", arrow::int32())}),
+          {std::move(gid_arr), std::move(tag_arr)},
+          static_cast<int64_t>(total_rows));
+    }
+
+    mutable std::atomic<int> gid_materialize_flushes{0};
+
+    const IndexFilter::Ptr get_filter() override {
+      return nullptr;
+    }
+
+    uint64_t doc_count_snapshot() const override {
+      return static_cast<uint64_t>(table_->num_rows());
+    }
+
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &columns, bool) override {
+      if (columns.size() == 1 && columns[0] == GLOBAL_DOC_ID) {
+        gid_materialize_flushes.fetch_add(1, std::memory_order_relaxed);
+      }
+      std::vector<int> col_indices;
+      col_indices.reserve(columns.size());
+      for (const auto &name : columns) {
+        const int idx = table_->schema()->GetFieldIndex(name);
+        if (idx < 0) {
+          return arrow::Status::Invalid("Unknown column: ", name);
+        }
+        col_indices.push_back(idx);
+      }
+      ARROW_ASSIGN_OR_RAISE(auto sub, table_->SelectColumns(col_indices));
+      auto view = make_owned_view(std::move(sub));
+      if (!view) {
+        return arrow::Status::Invalid("Failed to build ForwardReadView");
+      }
+      ForwardReadState st;
+      st.schema = view->schema();
+      st.num_rows = static_cast<uint64_t>(view->num_rows());
+      st.view = std::move(view);
+      return st;
+    }
+
+    RecordBatchReaderPtr scan(
+        const std::vector<std::string> &columns) const override {
+      std::vector<int> col_indices;
+      col_indices.reserve(columns.size());
+      for (const auto &name : columns) {
+        const int idx = table_->schema()->GetFieldIndex(name);
+        if (idx < 0) return nullptr;
+        col_indices.push_back(idx);
+      }
+      auto sub = table_->SelectColumns(col_indices);
+      if (!sub.ok()) return nullptr;
+      return std::make_shared<arrow::TableBatchReader>(*sub);
+    }
+
+   private:
+    TablePtr table_;
+  };
+
+  auto schema = std::make_shared<CollectionSchema>(
+      "parallel_ipc_delete_4096",
+      std::vector<FieldSchema::Ptr>{
+          std::make_shared<FieldSchema>("tag", DataType::INT32, false)});
+  auto qinfo = std::make_shared<sqlengine::QueryInfo>();
+  qinfo->set_query_topn(
+      static_cast<size_t>(std::numeric_limits<int32_t>::max()));
+  qinfo->add_select_item_schema_ptr("tag", schema->get_field("tag"));
+  qinfo->add_forward_filter_schema_ptr("tag", schema->get_field("tag"));
+  auto cond = std::make_shared<sqlengine::QueryRelNode>();
+  cond->set_op(sqlengine::QueryNodeOp::Q_EQ);
+  auto lhs = std::make_shared<sqlengine::QueryIDNode>("tag");
+  lhs->set_op(sqlengine::QueryNodeOp::Q_ID);
+  auto rhs = std::make_shared<sqlengine::QueryConstantNode>("1");
+  rhs->set_op(sqlengine::QueryNodeOp::Q_INT_VALUE);
+  cond->set_left(lhs);
+  cond->set_right(rhs);
+  qinfo->set_filter_cond(cond);
+
+  // 3 segments x 25,000 rows = 75,000 rows (>= 65,536 parallel threshold).
+  // seg1 & seg0 each match 5,000 rows, crossing MatchedRowCollector's 4,096-row
+  // flush threshold twice (4,096 + 904) via ForwardReadView fast path.
+  constexpr size_t kSegRows = 25000;
+  constexpr size_t kHitsPerSeg = 5000;
+  auto seg0 =
+      std::make_shared<SealedViewDeleteSegment>(kSegRows, kHitsPerSeg, 100000);
+  auto seg1 =
+      std::make_shared<SealedViewDeleteSegment>(kSegRows, kHitsPerSeg, 200000);
+  auto seg2 = std::make_shared<SealedViewDeleteSegment>(kSegRows, 0, 300000);
+
+  auto ids = sqlengine::ScalarScanExecutor::execute_doc_ids(
+      *schema, {seg0, seg1, seg2}, qinfo);
+  ASSERT_TRUE(ids.has_value()) << ids.error().message();
+  ASSERT_EQ(ids->size(), kHitsPerSeg * 2);
+  for (size_t i = 0; i < kHitsPerSeg; ++i) {
+    EXPECT_EQ((*ids)[i], 200000u + i);
+    EXPECT_EQ((*ids)[kHitsPerSeg + i], 100000u + i);
+  }
+  EXPECT_EQ(seg1->gid_materialize_flushes.load(), 2);
+  EXPECT_EQ(seg0->gid_materialize_flushes.load(), 2);
+  EXPECT_EQ(seg2->gid_materialize_flushes.load(), 0);
 }
 
 TEST_P(ForwardFilterReadTest,
