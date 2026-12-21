@@ -454,6 +454,75 @@ TEST_P(ForwardFilterCollectionTest, WritableFlushSwitchOptimizeAndDdlHybrid) {
   expect_sealed_access();
 }
 
+TEST_P(ForwardFilterCollectionTest, ScalarBatchFetchAcrossColumnFiles) {
+  ASSERT_NO_FATAL_FAILURE(create(10000));
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  ASSERT_TRUE(collection_->add_column(extra, "").ok());
+
+  const std::vector<std::string> keys{"pk_7", "pk_2", "pk_7", "pk_4"};
+  const std::vector<std::string> fields{"label", "value", "extra"};
+  probe_->fetch_shared_block_scans = 0;
+  auto rows = collection_->fetch(keys, fields, false);
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_EQ(rows->size(), 3u);
+  for (int id : {7, 2, 4}) {
+    const auto &row = rows->at("pk_" + std::to_string(id));
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->doc_id(), id);
+    EXPECT_EQ(row->get<int32_t>("value"), id);
+    EXPECT_EQ(row->get<std::string>("label"), "common document");
+    EXPECT_FALSE(row->has("extra"));
+  }
+  // IPC must gather one row at a time across files so a whole request's
+  // strings never have to fit one Arrow array. Parquet keeps its batch.
+  EXPECT_EQ(probe_->fetch_shared_block_scans.load(), GetParam() ? 3 : 1);
+
+  // The extra file alone must not disable batching for the original fields.
+  probe_->fetch_shared_block_scans = 0;
+  auto original =
+      collection_->fetch(keys, std::vector<std::string>{"label"}, false);
+  ASSERT_TRUE(original.has_value()) << original.error().message();
+  ASSERT_EQ(original->size(), rows->size());
+  ASSERT_NE(original->at("pk_7"), nullptr);
+  EXPECT_EQ(original->at("pk_7")->get<std::string>("label"), "common document");
+  EXPECT_EQ(probe_->fetch_shared_block_scans.load(), 1);
+}
+
+TEST_P(ForwardFilterCollectionTest, ScalarBatchFetchWithPendingRows) {
+  ASSERT_NO_FATAL_FAILURE(create(10000));
+  const std::vector<std::string> fields{"value"};
+  probe_->fetch_shared_block_scans = 0;
+  auto pending = collection_->fetch({"pk_7", "pk_2", "pk_7"}, fields, false);
+  ASSERT_TRUE(pending.has_value()) << pending.error().message();
+  ASSERT_EQ(pending->size(), 2u);
+  for (int id : {7, 2}) {
+    const auto &row = pending->at("pk_" + std::to_string(id));
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->doc_id(), id);
+    EXPECT_EQ(row->get<int32_t>("value"), id);
+  }
+  // With no persisted blocks a point read repeats the layout check per key.
+  EXPECT_EQ(probe_->fetch_shared_block_scans.load(), GetParam() ? 1 : 2);
+
+  ASSERT_TRUE(collection_->flush().ok());
+  std::vector<Doc> docs{doc(100), doc(101)};
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_EQ(inserted->size(), docs.size());
+  for (const auto &status : *inserted) ASSERT_TRUE(status.ok());
+  probe_->fetch_shared_block_scans = 0;
+  auto mixed = collection_->fetch({"pk_101", "pk_2", "pk_100"}, fields, false);
+  ASSERT_TRUE(mixed.has_value()) << mixed.error().message();
+  for (int id : {101, 2, 100}) {
+    const auto &row = mixed->at("pk_" + std::to_string(id));
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->get<int32_t>("value"), id);
+  }
+  if (GetParam()) {
+    EXPECT_EQ(probe_->fetch_shared_block_scans.load(), 1);
+  }
+}
+
 TEST_P(ForwardFilterCollectionTest, AppendAfterPreparationIsEvaluatedLive) {
   ASSERT_NO_FATAL_FAILURE(create(10000));
   probe_->block = true;
