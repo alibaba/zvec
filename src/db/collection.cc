@@ -2400,8 +2400,14 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
     auto segments = get_all_segments();
 
     auto execute_query = [&](const SearchQuery &pending) -> Result<DocPtrList> {
-      auto engine = sqlengine::SQLEngine::create(std::make_shared<Profiler>());
-      return engine->execute(schema_, pending, segments);
+      try {
+        auto engine =
+            sqlengine::SQLEngine::create(std::make_shared<Profiler>());
+        return engine->execute(schema_, pending, segments);
+      } catch (const std::bad_alloc &) {
+        return tl::make_unexpected(
+            Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
+      }
     };
 
     std::vector<Result<DocPtrList>> results(pending_queries.size());

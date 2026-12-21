@@ -43,6 +43,9 @@ thread_local const char *g_fail_alloc_require_path_missing = nullptr;
 thread_local std::size_t g_fail_alloc_after_path_countdown = 0;
 thread_local std::size_t g_fail_alloc_after_path_min_size = 0;
 thread_local std::size_t g_fail_alloc_after_path_max_size = 0;
+std::atomic<std::size_t> g_fail_worker_alloc_min_bytes{0};
+std::size_t g_fail_worker_alloc_max_bytes = 0;
+std::thread::id g_worker_alloc_exclude_tid{};
 
 bool PathExists(const char *path) {
 #if defined(_WIN32)
@@ -66,6 +69,17 @@ bool PathExistsNonEmpty(const char *path) {
 }  // namespace
 
 void *operator new(std::size_t size) {
+  if (const std::size_t worker_min =
+          g_fail_worker_alloc_min_bytes.load(std::memory_order_acquire);
+      worker_min != 0 && size >= worker_min &&
+      size <= g_fail_worker_alloc_max_bytes &&
+      std::this_thread::get_id() != g_worker_alloc_exclude_tid) {
+    std::size_t expected = worker_min;
+    if (g_fail_worker_alloc_min_bytes.compare_exchange_strong(
+            expected, 0, std::memory_order_acq_rel)) {
+      throw std::bad_alloc();
+    }
+  }
   if (g_fail_alloc_once_path_nonempty != nullptr &&
       (g_fail_alloc_after_path_min_size == 0 ||
        size >= g_fail_alloc_after_path_min_size) &&
@@ -2426,6 +2440,101 @@ TEST(PlanLifetimeTest,
     verify_docs(res.value(), {{"p0", 0}, {"p1", 1}});
     ASSERT_TRUE(col->close().ok());
   }
+}
+
+TEST(PlanLifetimeTest,
+     SingleSegmentMultiQueryWorkerCopyOomReturnsResourceExhausted) {
+  ScopedTempDir tmp("single_seg_multiquery_worker_oom");
+  ASSERT_TRUE(tmp.ok());
+  const std::string col_path = tmp.path() + "/col";
+
+  CollectionSchema schema("single_seg_multiquery_worker_oom");
+  schema.set_max_doc_count_per_segment(1000);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "tag", DataType::INT32, false))
+                  .ok());
+  ASSERT_TRUE(
+      schema
+          .add_field(std::make_shared<FieldSchema>(
+              "content", DataType::STRING, false,
+              std::make_shared<FtsIndexParams>(
+                  "whitespace", std::vector<std::string>{"lowercase"}, "")))
+          .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<FlatIndexParams>(MetricType::L2)))
+                  .ok());
+
+  auto created = Collection::CreateAndOpen(col_path, schema,
+                                           CollectionOptions{false, true});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  auto col = std::move(created.value());
+
+  std::vector<Doc> docs;
+  for (int i = 0; i < 5; ++i) {
+    Doc d;
+    d.set_pk("p" + std::to_string(i));
+    d.set<int32_t>("tag", i);
+    d.set<std::string>("content", i < 2 ? "hit" : "miss");
+    d.set<std::vector<float>>("vec", {static_cast<float>(i), 0.f, 0.f, 0.f});
+    docs.push_back(std::move(d));
+  }
+  auto ins = col->insert(docs);
+  ASSERT_TRUE(ins.has_value()) << ins.error().message();
+  for (const auto &st : *ins) {
+    ASSERT_TRUE(st.ok()) << st.message();
+  }
+  ASSERT_TRUE(col->flush().ok());
+
+  const std::vector<float> zero_vec = {0.f, 0.f, 0.f, 0.f};
+  std::string raw_zero_vec(zero_vec.size() * sizeof(float), '\0');
+  std::memcpy(raw_zero_vec.data(), zero_vec.data(), raw_zero_vec.size());
+
+  // Use a 1531-byte filter string so copying SearchQuery::filter_ into
+  // SQLEngine::execute() by value on a single-segment query worker allocates a
+  // distinctive non-power-of-2 size in [1532, 1568] across all STLs.
+  MultiQuery mq;
+  SubQuery sq_vec;
+  sq_vec.target_.field_name_ = "vec";
+  sq_vec.target_.set_vector(raw_zero_vec);
+  sq_vec.num_candidates_ = 2;
+  SubQuery sq_fts;
+  sq_fts.target_.field_name_ = "content";
+  sq_fts.target_.clause_ = FtsClause{"hit", ""};
+  sq_fts.num_candidates_ = 2;
+  mq.queries = {sq_vec, sq_fts};
+  mq.topk = 2;
+  mq.filter = "tag >= 0" + std::string(1523, ' ');
+  mq.output_fields = std::vector<std::string>{"tag"};
+
+  {
+    auto disarm = ailego::ScopeGuard::Make([]() {
+      g_fail_worker_alloc_min_bytes.store(0, std::memory_order_release);
+    });
+    g_worker_alloc_exclude_tid = std::this_thread::get_id();
+    g_fail_worker_alloc_max_bytes = 1568;
+    g_fail_worker_alloc_min_bytes.store(1532, std::memory_order_release);
+
+    auto res = col->query(mq);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(g_fail_worker_alloc_min_bytes.load(std::memory_order_acquire),
+              0u);
+  }
+
+  // Subsequent MultiQuery on the same collection succeeds cleanly.
+  auto retry_res = col->query(mq);
+  ASSERT_TRUE(retry_res.has_value()) << retry_res.error().message();
+  ASSERT_EQ(retry_res->size(), 2u);
+  std::unordered_set<std::string> pks;
+  for (const auto &doc : *retry_res) {
+    ASSERT_NE(doc, nullptr);
+    pks.insert(doc->pk());
+  }
+  EXPECT_EQ(pks, (std::unordered_set<std::string>{"p0", "p1"}));
+  ASSERT_TRUE(col->close().ok());
 }
 
 }  // namespace
