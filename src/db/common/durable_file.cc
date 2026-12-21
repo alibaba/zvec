@@ -78,8 +78,8 @@ Status WriteContents(ailego::File &file, const std::string &path,
 }
 
 #if !defined(_WIN32) && !defined(_WIN64)
-Status SyncDirectoryPath(const std::string &path) {
-  const auto native = ailego::FileHelper::PathFromUtf8(path);
+Status SyncDirectoryNative(const std::filesystem::path &native,
+                           const std::string &path) {
   int fd;
   do {
     fd = ::open(native.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
@@ -100,6 +100,41 @@ Status SyncDirectoryPath(const std::string &path) {
     }
   }
   ::close(fd);
+  return status;
+}
+
+Status SyncDirectoryPath(const std::string &path) {
+  return SyncDirectoryNative(ailego::FileHelper::PathFromUtf8(path), path);
+}
+#else
+Status SyncDirectoryNative(const std::filesystem::path &native,
+                           const std::string &path) {
+  HANDLE directory = ::CreateFileW(
+      native.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (directory == INVALID_HANDLE_VALUE) {
+    return IoError("Open directory", path);
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  Status status;
+  if (!::GetFileInformationByHandle(directory, &info)) {
+    status = IoError("Inspect directory", path);
+  } else if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    status = Status::InvalidArgument("Expected directory: ", path);
+  } else if (!::FlushFileBuffers(directory)) {
+    // Probe the operation on the validated directory instead of assuming
+    // support from the volume name. Keep permission and device errors fatal.
+    const auto error = LastIoError();
+    if (error.value() == ERROR_INVALID_FUNCTION ||
+        error.value() == ERROR_NOT_SUPPORTED ||
+        error.value() == ERROR_INVALID_PARAMETER) {
+      status = Status::NotSupported(error.message());
+    } else {
+      status = IoError("Directory sync", path, error);
+    }
+  }
+  ::CloseHandle(directory);
   return status;
 }
 #endif
@@ -143,14 +178,31 @@ DurableFile::Outcome DurableFile::Replace(const std::string &destination,
                                   ailego::FileHelper::GetLastErrorString()),
             false};
   }
+  // Declared before `writer` so the file handle closes before cleanup on
+  // failure or exception (required on Windows).
+  struct PendingGuard {
+    const std::string &path;
+    bool active = false;
+    ~PendingGuard() noexcept {
+      if (!active) {
+        return;
+      }
+      try {
+        ailego::File::Delete(path);
+      } catch (...) {
+      }
+    }
+  } pending_guard{pending};
+
   ailego::File writer;
   status = WriteContents(writer, pending, contents);
   if (!status.ok()) {
     return {status, false};
   }
+  pending_guard.active = true;
   auto outcome = Publish(std::move(writer), pending, destination, hook, true);
-  if (!outcome.status.ok() && !outcome.renamed) {
-    ailego::File::Delete(pending);
+  if (outcome.status.ok() || outcome.renamed) {
+    pending_guard.active = false;
   }
   if (policy == DirectorySync::kBestEffort) {
     return AllowUnsupportedDirectorySync(std::move(outcome), destination);
@@ -260,8 +312,10 @@ DurableFile::Outcome DurableFile::Publish(ailego::File writer,
                                           const Hook &hook, bool replace) {
   const auto source = ailego::FileHelper::PathFromUtf8(prepared);
   const auto target = ailego::FileHelper::PathFromUtf8(destination);
+  const auto target_parent = ParentDirectory(target);
+  const auto target_parent_utf8 = ailego::FileHelper::PathToUtf8(target_parent);
   if (!writer.is_valid() || source == target ||
-      (replace && ParentDirectory(source) != ParentDirectory(target))) {
+      (replace && ParentDirectory(source) != target_parent)) {
     return {Status::InvalidArgument("Invalid publication paths"), false};
   }
   const auto writer_id = writer.identity();
@@ -317,42 +371,14 @@ DurableFile::Outcome DurableFile::Publish(ailego::File writer,
   }
   status = Before(hook, Stage::kDirectorySync, destination);
   if (status.ok()) {
-    status =
-        SyncDirectory(ailego::FileHelper::PathToUtf8(ParentDirectory(target)));
+    status = SyncDirectoryNative(target_parent, target_parent_utf8);
   }
   return {status, true};
 }
 
 Status DurableFile::SyncDirectory(const std::string &path) {
 #if defined(_WIN32) || defined(_WIN64)
-  const auto native = ailego::FileHelper::PathFromUtf8(path);
-  HANDLE directory = ::CreateFileW(
-      native.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-  if (directory == INVALID_HANDLE_VALUE) {
-    return IoError("Open directory", path);
-  }
-  BY_HANDLE_FILE_INFORMATION info{};
-  Status status;
-  if (!::GetFileInformationByHandle(directory, &info)) {
-    status = IoError("Inspect directory", path);
-  } else if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-    status = Status::InvalidArgument("Expected directory: ", path);
-  } else if (!::FlushFileBuffers(directory)) {
-    // Probe the operation on the validated directory instead of assuming
-    // support from the volume name. Keep permission and device errors fatal.
-    const auto error = LastIoError();
-    if (error.value() == ERROR_INVALID_FUNCTION ||
-        error.value() == ERROR_NOT_SUPPORTED ||
-        error.value() == ERROR_INVALID_PARAMETER) {
-      status = Status::NotSupported(error.message());
-    } else {
-      status = IoError("Directory sync", path, error);
-    }
-  }
-  ::CloseHandle(directory);
-  return status;
+  return SyncDirectoryNative(ailego::FileHelper::PathFromUtf8(path), path);
 #else
   return SyncDirectoryPath(path);
 #endif

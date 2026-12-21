@@ -23,6 +23,8 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
@@ -102,6 +104,18 @@ Result<std::string> EncodeVersion(const Version &version, bool gated = false) {
   return bytes;
 }
 
+DurableFile::Hook WrapTestSaveHook(const DurableFile::Hook &hook) {
+  if (!Version::before_save_for_test) {
+    return hook;
+  }
+  return [hook](DurableFile::Stage stage, const std::string &path) -> Status {
+    if (stage == DurableFile::Stage::kRename && Version::before_save_for_test) {
+      Version::before_save_for_test();
+    }
+    return hook ? hook(stage, path) : Status::OK();
+  };
+}
+
 DurableFile::Outcome SaveNumberedManifest(const std::string &path,
                                           std::string_view encoded,
                                           const DurableFile::Hook &hook = {}) {
@@ -109,7 +123,7 @@ DurableFile::Outcome SaveNumberedManifest(const std::string &path,
   const auto policy = !encoded.empty() && encoded.front() == '\0'
                           ? DurableFile::DirectorySync::kRequired
                           : DurableFile::DirectorySync::kBestEffort;
-  return DurableFile::Replace(path, encoded, hook, policy);
+  return DurableFile::Replace(path, encoded, WrapTestSaveHook(hook), policy);
 }
 
 fts::format::Digest Digest(std::string_view bytes) {
@@ -668,8 +682,9 @@ Status VersionManager::commit_locked(const Version &candidate,
     explicit_authority_ = true;
   }
 
-  auto outcome = DurableFile::Replace(manifest_path, *encoded, hook,
-                                      DurableFile::DirectorySync::kRequired);
+  auto outcome =
+      DurableFile::Replace(manifest_path, *encoded, WrapTestSaveHook(hook),
+                           DurableFile::DirectorySync::kRequired);
   if (!outcome.status.ok()) {
     // The old authority is still durable. A prepared file is not a commit.
     return outcome.status;

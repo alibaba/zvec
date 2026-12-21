@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -22,6 +23,7 @@
 #include <arrow/record_batch.h>
 #include <arrow/status.h>
 #include <zvec/db/index_params.h>
+#include "db/common/unpublished_artifact_guard.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/common/meta.h"
@@ -306,24 +308,46 @@ class SegmentTask {
   // custom generation produced by an otherwise ordinary compaction task.
   bool requires_commit_record() const;
 
+  UnpublishedArtifactGuard &unpublished_artifacts() {
+    return unpublished_artifacts_;
+  }
+
+  void disarm_unpublished_artifacts() noexcept {
+    unpublished_artifacts_.disarm();
+  }
+
  private:
+  // Destroyed after task_info_, so open indexer handles close before cleanup.
+  UnpublishedArtifactGuard unpublished_artifacts_;
   TaskInfo task_info_;
 };
 
 class SegmentHelper {
  public:
-  static Status Execute(SegmentTask::Ptr &task);
+  static Status Execute(SegmentTask::Ptr &task,
+                        std::atomic<bool> *stop_flag = nullptr);
 
  private:
-  static Status ExecuteCompactTask(CompactTask &task);
+  static Status ExecuteCompactTask(
+      CompactTask &task, UnpublishedArtifactGuard *unpublished_artifacts,
+      std::atomic<bool> *stop_flag);
 
-  static Status ExecuteCreateVectorIndexTask(CreateVectorIndexTask &task);
+  static Status ExecuteCreateVectorIndexTask(
+      CreateVectorIndexTask &task,
+      UnpublishedArtifactGuard *unpublished_artifacts,
+      std::atomic<bool> *stop_flag);
 
-  static Status ExecuteCreateScalarIndexTask(CreateScalarIndexTask &task);
+  static Status ExecuteCreateScalarIndexTask(
+      CreateScalarIndexTask &task,
+      UnpublishedArtifactGuard *unpublished_artifacts);
 
-  static Status ExecuteDropVectorIndexTask(DropVectorIndexTask &task);
+  static Status ExecuteDropVectorIndexTask(
+      DropVectorIndexTask &task,
+      UnpublishedArtifactGuard *unpublished_artifacts);
 
-  static Status ExecuteDropScalarIndexTask(DropScalarIndexTask &task);
+  static Status ExecuteDropScalarIndexTask(
+      DropScalarIndexTask &task,
+      UnpublishedArtifactGuard *unpublished_artifacts);
 
  public:
   static Status ReduceScalar(const CollectionSchema::Ptr schema,
@@ -336,7 +360,8 @@ class SegmentHelper {
                              roaring::Roaring *delete_row_id_bitmap,
                              std::vector<BlockMeta> *output_block_metas,
                              uint64_t *min_doc_id, uint64_t *max_doc_id,
-                             uint32_t *doc_count);
+                             uint32_t *doc_count,
+                             std::atomic<bool> *stop_flag = nullptr);
 
   static Status ReduceScalarIndex(
       InvertedIndexer::Ptr indexer,
@@ -348,7 +373,8 @@ class SegmentHelper {
       const std::string &output_segment_path, const IndexFilter::Ptr &filter,
       std::function<BlockID()> &block_id_generator, uint64_t min_doc_id,
       uint64_t max_doc_id, uint32_t doc_count, int concurrency,
-      std::vector<BlockMeta> *output_block_metas);
+      std::vector<BlockMeta> *output_block_metas,
+      std::atomic<bool> *stop_flag = nullptr);
 
   // Merges `source_indexers` into a new VectorColumnIndexer at
   // `output_index_path`. When the first indexer is eligible for reuse (see
@@ -360,7 +386,8 @@ class SegmentHelper {
       const std::string &output_index_path, const FieldSchema &index_field,
       std::vector<VectorColumnIndexer::Ptr> source_indexers,
       const IndexFilter::Ptr &filter, int concurrency,
-      VectorColumnIndexer::Ptr *merged_indexer);
+      VectorColumnIndexer::Ptr *merged_indexer,
+      std::atomic<bool> *stop_flag = nullptr);
 
   // Returns a FieldSchema clone whose index_params is ready for building the
   // quantize indexer.
@@ -388,7 +415,8 @@ class SegmentHelper {
                           const FtsIndexer::CustomTarget &target,
                           const roaring::Roaring &delete_row_id_bitmap,
                           std::function<BlockID()> &block_id_generator,
-                          std::vector<BlockMeta> *output_block_metas);
+                          std::vector<BlockMeta> *output_block_metas,
+                          std::atomic<bool> *stop_flag = nullptr);
 
   static arrow::Status FilterRecordBatch(
       const std::shared_ptr<arrow::RecordBatch> &batch,

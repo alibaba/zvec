@@ -190,6 +190,10 @@ class FtsIndexer {
     return indexers_.find(field_name) != indexers_.end();
   }
 
+  bool has_sealed_field() const {
+    return has_sealed_field_;
+  }
+
  private:
   friend class FtsSealRetryTest;
 
@@ -209,6 +213,7 @@ class FtsIndexer {
   std::optional<BlockMeta> custom_block_;
   fts::FtsFileOwner::Pointer file_owner_;
   fts::FtsContainerReader::Pointer container_;
+  bool has_sealed_field_{false};
 };
 
 }  // namespace zvec

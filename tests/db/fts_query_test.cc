@@ -1052,14 +1052,15 @@ TEST_F(FtsQueryTest, ReopenedLegacyVectorDdlSkipsRawAndQuantizedOrphans) {
     return FileHelper::MakeQuantizeVectorIndexPath(kTestPath, "vec", segment,
                                                    id);
   };
-  const std::vector<std::string> occupied{raw(next), quant(next + 2),
-                                          raw(next + 4)};
-  for (const auto &path : occupied) {
+  auto collection = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(collection);
+  // Simulate pre-existing / non-reclaimed occupied raw and quantized paths
+  // present when vector DDL allocates its output block IDs.
+  const std::vector<std::string> create_occupied{raw(next), quant(next + 2)};
+  for (const auto &path : create_occupied) {
     std::ofstream out(path, std::ios::binary);
     ASSERT_TRUE(out << "keep");
   }
-  auto collection = Collection::Open(kTestPath, {});
-  ASSERT_TRUE(collection);
   // Changing IP to L2 rebuilds the raw Flat block as well as the quantized
   // graph.
   auto status =
@@ -1069,28 +1070,42 @@ TEST_F(FtsQueryTest, ReopenedLegacyVectorDdlSkipsRawAndQuantizedOrphans) {
   ASSERT_TRUE(status.ok()) << status.message();
   ASSERT_TRUE(std::filesystem::is_regular_file(raw(next + 1)));
   ASSERT_TRUE(std::filesystem::is_regular_file(quant(next + 3)));
+  for (const auto &path : create_occupied) {
+    std::string contents;
+    std::ifstream(path) >> contents;
+    EXPECT_EQ("keep", contents);
+  }
   ASSERT_TRUE((*collection)->close().ok());
   collection->reset();
 
   collection = Collection::Open(kTestPath, {});
   ASSERT_TRUE(collection) << collection.error().message();
+  // Writable recovery cleans up unpublished .proxima leftovers from earlier.
+  for (const auto &path : create_occupied) {
+    EXPECT_FALSE(std::filesystem::exists(path));
+  }
+  {
+    std::ofstream out(raw(next + 4), std::ios::binary);
+    ASSERT_TRUE(out << "keep");
+  }
   status = (*collection)->drop_index("vec");
   ASSERT_TRUE(status.ok()) << status.message();
   ASSERT_TRUE(std::filesystem::is_regular_file(raw(next + 5)));
+  {
+    std::string contents;
+    std::ifstream(raw(next + 4)) >> contents;
+    EXPECT_EQ("keep", contents);
+  }
   ASSERT_TRUE((*collection)->close().ok());
   collection->reset();
   collection = Collection::Open(kTestPath, {});
   ASSERT_TRUE(collection) << collection.error().message();
+  EXPECT_FALSE(std::filesystem::exists(raw(next + 4)));
   auto found = (*collection)->fetch({docs.back().pk()});
   ASSERT_TRUE(found);
   ASSERT_TRUE(found->at(docs.back().pk()));
   EXPECT_EQ(docs.back().get<std::vector<float>>("vec"),
             found->at(docs.back().pk())->get<std::vector<float>>("vec"));
-  for (const auto &path : occupied) {
-    std::string contents;
-    std::ifstream(path) >> contents;
-    EXPECT_EQ("keep", contents);
-  }
 }
 
 TEST_F(FtsQueryTest, ReopenedSingleSegmentOptimizeSkipsOccupiedVectorName) {

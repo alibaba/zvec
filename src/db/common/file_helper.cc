@@ -57,6 +57,17 @@ std::string FileHelper::MakeFtsRunPath(const std::string &seg_path,
   return GenerationPath(seg_path, block_id, generation, id, ".run");
 }
 
+std::error_code FileHelper::RemoveUnpublishedIndex(
+    const std::filesystem::path &file) {
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(file, ec);
+  if (status.type() == std::filesystem::file_type::not_found) return {};
+  if (!ec && std::filesystem::is_regular_file(status)) {
+    std::filesystem::remove(file, ec);
+  }
+  return ec;
+}
+
 bool FileHelper::CopyFile(const std::string &src_file_path,
                           const std::string &dst_file_path) {
   std::string dst_file_path_tmp = dst_file_path + ".tmp";

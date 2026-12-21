@@ -16,17 +16,27 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <future>
+#include <list>
 #include <mutex>
+#include <new>
 #include <set>
 #include <thread>
+#include <unordered_map>
+#include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/config.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/unpublished_artifact_guard.h"
+#include "db/index/common/version_manager.h"
+#include "db/index/storage/bufferpool_forward_store.h"
+#include "db/index/storage/mmap_forward_store.h"
+#include "fts_rollover_test_helper.h"
 
 namespace zvec::test {
 namespace {
@@ -472,6 +482,877 @@ TEST_P(ForwardFilterCollectionTest, AppendAfterPreparationIsEvaluatedLive) {
   EXPECT_EQ(probe_->views.load(), 0);
 }
 
+namespace {
+struct ThrowingFileOps {
+  inline static thread_local std::vector<std::string> removed;
+
+  static void RemoveFile(const std::string &path) {
+    removed.push_back(path);
+    if (path == "bad_file") throw std::bad_alloc();
+  }
+
+  static std::error_code RemoveUnpublishedIndex(
+      const std::filesystem::path &path) {
+    if (path == "bad_file") throw std::bad_alloc();
+    if (path == "busy_file") return std::make_error_code(std::errc::io_error);
+    return {};
+  }
+
+  static void RemoveDirectory(const std::string &path) {
+    removed.push_back(path);
+    if (path == "bad_dir") throw std::bad_alloc();
+  }
+};
+}  // namespace
+
+TEST(UnpublishedArtifactGuardTest, NestedBuildRetriesOnlyFailedIndexUnlinks) {
+  using Guard = BasicUnpublishedArtifactGuard<ThrowingFileOps>;
+  std::list<std::string> pending;
+  {
+    Guard task;
+    task.set_pending_index_unlinks(&pending);
+    Guard completed(&task);
+    completed.add_file("busy_file");
+    completed.release_to(&task);
+    Guard cancelled(&task);
+    cancelled.add_file("good_file");
+    cancelled.add_file("bad_file");
+  }
+  EXPECT_EQ(pending, (std::list<std::string>{"bad_file", "busy_file"}));
+}
+
+TEST(UnpublishedArtifactGuardTest, CleanupContinuesAfterAllocationFailure) {
+  using Guard = BasicUnpublishedArtifactGuard<ThrowingFileOps>;
+  ThrowingFileOps::removed.clear();
+  {
+    Guard parent;
+    parent.add_file("good_file");
+    parent.add_directory("good_dir");
+    {
+      Guard child;
+      child.add_file("bad_file");
+      child.add_directory("bad_dir");
+      static_assert(noexcept(child.release_to(&parent)));
+      child.release_to(&parent);
+    }
+    EXPECT_TRUE(ThrowingFileOps::removed.empty());
+  }
+  EXPECT_EQ(ThrowingFileOps::removed,
+            (std::vector<std::string>{"bad_file", "good_file", "bad_dir",
+                                      "good_dir"}));
+}
+
+TEST(UnpublishedArtifactGuardTest,
+     PreparedDirectoryArmsWithoutAllocationAndUnarmedDoesNotRemove) {
+  using Guard = BasicUnpublishedArtifactGuard<ThrowingFileOps>;
+  ThrowingFileOps::removed.clear();
+  {
+    auto unarmed = Guard::prepare_directory("unarmed_dir");
+    (void)unarmed;
+  }
+  EXPECT_TRUE(ThrowingFileOps::removed.empty());
+
+  {
+    Guard guard;
+    auto armed = Guard::prepare_directory("armed_dir");
+    static_assert(noexcept(guard.arm(armed)));
+    guard.arm(armed);
+  }
+  EXPECT_EQ(ThrowingFileOps::removed, (std::vector<std::string>{"armed_dir"}));
+}
+
+#ifndef _WIN32
+namespace {
+int64_t CountPhysicalForwardRows(const std::string &file, bool enable_mmap) {
+  BaseForwardStore::Ptr store;
+  if (enable_mmap) {
+    store = std::make_shared<MmapForwardStore>(file);
+  } else {
+    store = std::make_shared<BufferPoolForwardStore>(file);
+  }
+  auto s = store->open();
+  if (!s.ok()) return -1;
+  auto reader = store->scan({GLOBAL_DOC_ID});
+  if (!reader) return -1;
+  int64_t rows = 0;
+  std::shared_ptr<arrow::RecordBatch> batch;
+  while (true) {
+    auto rs = reader->ReadNext(&batch);
+    if (!rs.ok()) return -1;
+    if (!batch) break;
+    rows += batch->num_rows();
+  }
+  return rows;
+}
+}  // namespace
+
+TEST_P(ForwardFilterCollectionTest, FlushRetryPreservesDeleteSnapshot) {
+  ASSERT_NO_FATAL_FAILURE(create(10000));
+  // Hide the open writer's path. The write and close succeed, but the
+  // persisted reader cannot open it until the original name is restored.
+  namespace fs = std::filesystem;
+  fs::path file;
+  for (const auto &entry : fs::directory_iterator(path_ + "/0")) {
+    if (entry.path().extension() == (GetParam() ? ".ipc" : ".parquet")) {
+      file = entry.path();
+    }
+  }
+  ASSERT_FALSE(file.empty());
+  const auto hidden = file.string() + ".hidden";
+  fs::rename(file, hidden);
+  const auto failed = collection_->flush();
+  fs::rename(hidden, file);
+  ASSERT_FALSE(failed.ok());
+  auto pending = collection_->fetch({"pk_60", "pk_61"});
+  ASSERT_TRUE(pending.has_value()) << pending.error().message();
+  ASSERT_NE(pending->at("pk_61"), nullptr);
+  EXPECT_EQ(pending->at("pk_61")->get<int32_t>("value"), -1);
+  EXPECT_TRUE(!pending->count("pk_60") || !pending->at("pk_60"));
+  ASSERT_TRUE(collection_->flush().ok());
+  auto before = keys(collection_->query(query("")));
+  ASSERT_EQ(before.size(), 8u);
+  ASSERT_EQ(before.count("pk_60"), 0u);
+  ASSERT_EQ(before.count("pk_61"), 1u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto after = collection_->query(query(""));
+  ASSERT_TRUE(after.has_value()) << after.error().message();
+  EXPECT_EQ(keys(after), before);
+  for (const auto &row : *after) {
+    EXPECT_NE(row->pk(), "pk_60");
+    if (row->pk() == "pk_61") EXPECT_EQ(row->get<int32_t>("value"), -1);
+  }
+  // 96 initial inserts + 1 upsert replacement for pk_61 (delete is tombstone).
+  EXPECT_EQ(CountPhysicalForwardRows(file.string(), GetParam()), 97);
+}
+
+TEST_P(ForwardFilterCollectionTest, FlushRetryViaInsertPreservesPhysicalRows) {
+  ASSERT_NO_FATAL_FAILURE(create(10000));
+  namespace fs = std::filesystem;
+  fs::path file;
+  for (const auto &entry : fs::directory_iterator(path_ + "/0")) {
+    if (entry.path().extension() == (GetParam() ? ".ipc" : ".parquet")) {
+      file = entry.path();
+    }
+  }
+  ASSERT_FALSE(file.empty());
+  const auto hidden = file.string() + ".hidden";
+  fs::rename(file, hidden);
+  const auto failed = collection_->flush();
+  fs::rename(hidden, file);
+  ASSERT_FALSE(failed.ok());
+
+  auto pending = collection_->fetch({"pk_60", "pk_61"});
+  ASSERT_TRUE(pending.has_value()) << pending.error().message();
+  ASSERT_NE(pending->at("pk_61"), nullptr);
+  EXPECT_EQ(pending->at("pk_61")->get<int32_t>("value"), -1);
+  EXPECT_TRUE(!pending->count("pk_60") || !pending->at("pk_60"));
+
+  // Retry through insert() without an intervening explicit flush().
+  std::vector<Doc> extra{doc(96)};
+  auto inserted = collection_->insert(extra);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_EQ(inserted->size(), 1u);
+  ASSERT_TRUE(inserted->at(0).ok()) << inserted->at(0).message();
+
+  auto live = collection_->fetch({"pk_60", "pk_61", "pk_96"});
+  ASSERT_TRUE(live.has_value()) << live.error().message();
+  EXPECT_TRUE(!live->count("pk_60") || !live->at("pk_60"));
+  ASSERT_NE(live->at("pk_61"), nullptr);
+  EXPECT_EQ(live->at("pk_61")->get<int32_t>("value"), -1);
+  ASSERT_NE(live->at("pk_96"), nullptr);
+  EXPECT_EQ(live->at("pk_96")->get<int32_t>("value"), 96);
+
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto reopened = collection_->fetch({"pk_60", "pk_61", "pk_96"});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  EXPECT_TRUE(!reopened->count("pk_60") || !reopened->at("pk_60"));
+  ASSERT_NE(reopened->at("pk_61"), nullptr);
+  EXPECT_EQ(reopened->at("pk_61")->get<int32_t>("value"), -1);
+  ASSERT_NE(reopened->at("pk_96"), nullptr);
+  EXPECT_EQ(reopened->at("pk_96")->get<int32_t>("value"), 96);
+
+  // Original block must contain the exact 97 rows without duplicate batches.
+  EXPECT_EQ(CountPhysicalForwardRows(file.string(), GetParam()), 97);
+}
+
+#endif
+
+TEST_P(ForwardFilterCollectionTest,
+       FailedSegmentCreateDuringSwitchPreservesRowAndRecoversOnUpsert) {
+  namespace fs = std::filesystem;
+  CollectionSchema schema("switch_create_failure");
+  schema.set_max_doc_count_per_segment(1000);
+  schema.add_field(
+      std::make_shared<FieldSchema>("value", DataType::INT32, false,
+                                    std::make_shared<InvertIndexParams>(true)));
+  auto created = Collection::CreateAndOpen(
+      path_, schema, CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  collection_ = std::move(*created);
+
+  std::vector<Doc> seed(3);
+  for (int i = 0; i < 3; ++i) {
+    seed[i].set_pk("p" + std::to_string(i + 1));
+    seed[i].set<int32_t>("value", i + 1);
+  }
+  auto inserted = collection_->insert(seed);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  for (const auto &status : *inserted) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+
+  // Segment IDs are allocated monotonically (shared with lock-free optimize):
+  // pre-create directory 1 so add_column() fails in CreateAndOpen() after
+  // dump() seals segment 0, and directory 2 so the first upsert() retry is
+  // rejected before a subsequent retry succeeds on segment 3.
+  const auto blocker_1 = fs::path(path_) / "1";
+  const auto blocker_2 = fs::path(path_) / "2";
+  ASSERT_TRUE(fs::create_directory(blocker_1));
+  ASSERT_TRUE(fs::create_directory(blocker_2));
+
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, false);
+  ASSERT_FALSE(collection_->add_column(extra, "value * 2", {1}).ok());
+
+  auto query_filter = [&](const std::string &filter) {
+    SearchQuery q;
+    q.topk_ = 16;
+    q.filter_ = filter;
+    q.output_fields_ = std::vector<std::string>{"value"};
+    return collection_->query(q);
+  };
+
+  // While next segment creation remains blocked, upsert() must fail before
+  // touching the WAL, ID map, or delete store, leaving the old row intact.
+  std::vector<Doc> replacement(1);
+  replacement[0].set_pk("p3");
+  replacement[0].set<int32_t>("value", 777);
+  auto rejected = collection_->upsert(replacement);
+  ASSERT_FALSE(rejected.has_value());
+
+  auto fetched_old = collection_->fetch({"p3"});
+  ASSERT_TRUE(fetched_old.has_value()) << fetched_old.error().message();
+  ASSERT_NE(fetched_old->at("p3"), nullptr);
+  EXPECT_EQ(fetched_old->at("p3")->get<int32_t>("value"), 3);
+
+  auto old_inv = query_filter("value = 3");
+  ASSERT_TRUE(old_inv.has_value()) << old_inv.error().message();
+  ASSERT_EQ(old_inv->size(), 1u);
+  EXPECT_EQ(old_inv->at(0)->pk(), "p3");
+
+  auto absent_new = query_filter("value = 777");
+  ASSERT_TRUE(absent_new.has_value()) << absent_new.error().message();
+  EXPECT_TRUE(absent_new->empty());
+
+  // Clean up blockers and retry upsert() without reopening: the switch must
+  // resume without dumping segment 0 twice, and the updated row must be
+  // queryable through the inverted index.
+  ASSERT_TRUE(fs::remove(blocker_1));
+  ASSERT_TRUE(fs::remove(blocker_2));
+  auto retried = collection_->upsert(replacement);
+  ASSERT_TRUE(retried.has_value()) << retried.error().message();
+  ASSERT_EQ(retried->size(), 1u);
+  ASSERT_TRUE(retried->at(0).ok()) << retried->at(0).message();
+
+  auto check_updated = [&]() {
+    auto fetched = collection_->fetch({"p3"});
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    ASSERT_NE(fetched->at("p3"), nullptr);
+    EXPECT_EQ(fetched->at("p3")->get<int32_t>("value"), 777);
+
+    auto match_new = query_filter("value = 777");
+    ASSERT_TRUE(match_new.has_value()) << match_new.error().message();
+    ASSERT_EQ(match_new->size(), 1u);
+    EXPECT_EQ(match_new->at(0)->pk(), "p3");
+
+    auto match_old = query_filter("value = 3");
+    ASSERT_TRUE(match_old.has_value()) << match_old.error().message();
+    EXPECT_TRUE(match_old->empty());
+
+    auto match_range = query_filter("value >= 2");
+    ASSERT_TRUE(match_range.has_value()) << match_range.error().message();
+    std::set<std::string> pks;
+    for (const auto &doc : *match_range) {
+      pks.insert(doc->pk());
+    }
+    EXPECT_EQ(pks, (std::set<std::string>{"p2", "p3"}));
+  };
+
+  ASSERT_NO_FATAL_FAILURE(check_updated());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+
+  auto reopened = Collection::Open(path_, CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  collection_ = std::move(*reopened);
+  ASSERT_NO_FATAL_FAILURE(check_updated());
+}
+
+class ManifestFailureTest : public ForwardFilterCollectionTest {
+ protected:
+  void SetUp() override;
+  std::set<std::string> files() const;
+  void check_save_exception(bool compact);
+};
+
+void ManifestFailureTest::SetUp() {
+  ASSERT_NO_FATAL_FAILURE(ForwardFilterCollectionTest::SetUp());
+  CollectionSchema schema("ddl_failure");
+  schema.set_max_doc_count_per_segment(1000);
+  for (const auto *name : {"value", "other"}) {
+    schema.add_field(std::make_shared<FieldSchema>(
+        name, DataType::INT32, false,
+        std::make_shared<InvertIndexParams>(true)));
+  }
+  auto created = Collection::CreateAndOpen(
+      path_, schema, CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  collection_ = std::move(*created);
+  std::vector<Doc> docs(1004);
+  for (int i = 0; i < 1004; ++i) {
+    docs[i].set_pk("p" + std::to_string(i));
+    docs[i].set<int32_t>("value", i);
+    docs[i].set<int32_t>("other", i - 1000);
+  }
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  for (const auto &s : *inserted) ASSERT_TRUE(s.ok()) << s.message();
+  // Force a real compaction even though the first segment was full.
+  std::vector<std::string> deleted;
+  for (int i = 100; i < 600; ++i) deleted.push_back("p" + std::to_string(i));
+  ASSERT_TRUE(collection_->delete_(deleted).has_value());
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  auto added = collection_->add_column(extra, "value * 2", {1});
+  ASSERT_TRUE(added.ok()) << added.message();
+}
+
+std::set<std::string> ManifestFailureTest::files() const {
+  namespace fs = std::filesystem;
+  std::set<std::string> names;
+  for (const auto &entry : fs::directory_iterator(path_)) {
+    if (!entry.is_directory() || entry.path().stem() == "idmap") continue;
+    names.insert(entry.path().string());
+    for (const auto &file : fs::directory_iterator(entry.path())) {
+      names.insert(file.path().string());
+    }
+  }
+  return names;
+}
+
+void ManifestFailureTest::check_save_exception(bool compact) {
+  const auto before = files();
+  Version::before_save_for_test = [] {
+    Version::before_save_for_test = nullptr;
+    throw std::bad_alloc();
+  };
+  EXPECT_THROW(compact ? collection_->optimize(OptimizeOptions{1})
+                       : collection_->drop_index("value"),
+               std::bad_alloc);
+  Version::before_save_for_test = nullptr;
+  ASSERT_EQ(files(), before);
+
+  // A subsequent checkpoint must not reference the discarded artifacts.
+  std::vector<Doc> docs(1);
+  docs[0].set_pk("after");
+  docs[0].set<int32_t>("value", 7);
+  docs[0].set<int32_t>("other", 9);
+  docs[0].set<int32_t>("extra", 14);
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_TRUE(inserted->at(0).ok());
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto schema = collection_->schema();
+  ASSERT_TRUE(schema.has_value());
+  ASSERT_NE(schema->get_field("value"), nullptr);
+  EXPECT_TRUE(schema->get_field("value")->has_invert_index());
+  auto rows = collection_->fetch({"p1", "p1003", "after"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  for (const auto *pk : {"p1", "p1003", "after"}) {
+    ASSERT_NE(rows->at(pk), nullptr);
+  }
+  EXPECT_EQ(rows->at("p1")->get<int32_t>("value"), 1);
+  EXPECT_EQ(rows->at("p1003")->get<int32_t>("value"), 1003);
+  EXPECT_EQ(rows->at("after")->get<int32_t>("value"), 7);
+}
+
+TEST_P(ManifestFailureTest, OptimizeSaveException) {
+  check_save_exception(true);
+}
+
+TEST_P(ManifestFailureTest, DropIndexSaveException) {
+  check_save_exception(false);
+}
+
+INSTANTIATE_TEST_SUITE_P(PersistedStores, ManifestFailureTest, testing::Bool());
+
+TEST_P(ManifestFailureTest, CrossSegmentDdlFailurePreservesPublishedFiles) {
+  namespace fs = std::filesystem;
+  const auto before = files();
+  uint32_t next = 0;
+  for (const auto &entry : fs::directory_iterator(path_)) {
+    if (entry.path().stem() == "manifest") {
+      next = std::max(
+          next,
+          static_cast<uint32_t>(
+              std::stoul(entry.path().extension().string().substr(1)) + 1));
+    }
+  }
+  ASSERT_GT(next, 0u);
+  auto check_rows = [&]() {
+    auto rows = collection_->fetch({"p1", "p1003"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    for (int i : {1, 1003}) {
+      const auto &doc = rows->at("p" + std::to_string(i));
+      ASSERT_NE(doc, nullptr);
+      EXPECT_EQ(doc->get<int32_t>("value"), i);
+      EXPECT_EQ(doc->get<int32_t>("extra"), i * 2);
+      EXPECT_EQ(doc->get<int32_t>("other"), i - 1000);
+    }
+  };
+  // Only the second segment divides by zero. With one worker the first
+  // segment has already finished staging its column and index snapshot.
+  auto another =
+      std::make_shared<FieldSchema>("another", DataType::INT32, true,
+                                    std::make_shared<InvertIndexParams>(true));
+  const auto failed = collection_->add_column(another, "100 / other", {1});
+  ASSERT_FALSE(failed.ok());
+  ASSERT_NE(failed.message().find("evaluate expression failed"),
+            std::string::npos)
+      << failed.message();
+  ASSERT_EQ(files(), before);
+  ASSERT_NO_FATAL_FAILURE(check_rows());
+
+  auto fail_commit = [&](auto operation) {
+    // A directory in place of the next manifest rejects publication only
+    // after all segments and index snapshots have been prepared.
+    const auto path =
+        FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, next);
+    ASSERT_TRUE(fs::create_directory(path));
+    const auto s = operation();
+    ASSERT_TRUE(fs::remove(path));
+    ASSERT_FALSE(s.ok());
+    ASSERT_NE(s.message().find(path), std::string::npos) << s.message();
+    ASSERT_EQ(files(), before);
+    ASSERT_NO_FATAL_FAILURE(check_rows());
+  };
+  ASSERT_NO_FATAL_FAILURE(
+      fail_commit([&]() { return collection_->optimize(OptimizeOptions{1}); }));
+  ASSERT_NO_FATAL_FAILURE(
+      fail_commit([&]() { return collection_->drop_index("value"); }));
+  ASSERT_NO_FATAL_FAILURE(fail_commit([&]() {
+    return collection_->alter_column(
+        "extra", "",
+        std::make_shared<FieldSchema>("extra", DataType::INT64, true), {1});
+  }));
+  ASSERT_NO_FATAL_FAILURE(
+      fail_commit([&]() { return collection_->drop_column("extra"); }));
+  ASSERT_NO_FATAL_FAILURE(fail_commit(
+      [&]() { return collection_->add_column(another, "value + 1", {2}); }));
+  auto retried = collection_->add_column(another, "value + 1", {2});
+  ASSERT_TRUE(retried.ok()) << retried.message();
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_rows());
+  auto rows = collection_->fetch({"p1003"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("p1003"), nullptr);
+  EXPECT_EQ(rows->at("p1003")->get<int32_t>("another"), 1004);
+}
+
+TEST_P(ManifestFailureTest,
+       CrossSegmentDdlPublishSurvivesReadStateAndRetireLogExceptions) {
+  class ThrowingPublishLogger final : public ailego::Logger {
+   public:
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format,
+             va_list args) override {
+      char text[4096];
+      vsnprintf(text, sizeof(text), format, args);
+      const std::string message(text);
+      if (message.find("Prepared persisted forward read state:") !=
+          std::string::npos) {
+        ++read_state_throws;
+        throw std::bad_alloc();
+      }
+      if (message.find("Closed ") != std::string::npos) {
+        ++closed_throws;
+        throw std::bad_alloc();
+      }
+      if (message.find("Failed to remove retired") != std::string::npos) {
+        ++retire_warn_throws;
+        throw std::bad_alloc();
+      }
+    }
+    std::atomic<int> read_state_throws{0};
+    std::atomic<int> closed_throws{0};
+    std::atomic<int> retire_warn_throws{0};
+  };
+
+  auto logger = std::make_shared<ThrowingPublishLogger>();
+  auto saved_logger = ailego::LoggerBroker::Register(logger);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+
+  auto computed =
+      std::make_shared<FieldSchema>("computed", DataType::INT32, true,
+                                    std::make_shared<InvertIndexParams>(true));
+  const auto added = collection_->add_column(computed, "value * 3", {1});
+  ailego::LoggerBroker::Register(saved_logger);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_DEBUG);
+
+  ASSERT_TRUE(added.ok()) << added.message();
+  EXPECT_GT(logger->closed_throws.load(), 0);
+  if (GetParam()) {
+    EXPECT_GE(logger->read_state_throws.load(), 2);
+  }
+
+  // Both persisted segments must observe the committed column in memory before
+  // any reopen.
+  auto live = collection_->fetch({"p1", "p1003"});
+  ASSERT_TRUE(live.has_value()) << live.error().message();
+  ASSERT_NE(live->at("p1"), nullptr);
+  ASSERT_NE(live->at("p1003"), nullptr);
+  EXPECT_EQ(live->at("p1")->get<int32_t>("computed"), 3);
+  EXPECT_EQ(live->at("p1003")->get<int32_t>("computed"), 3009);
+
+  // Also verify drop_column retirement tolerates a failing removal and
+  // throwing warning logger, and still retires the remaining segment's files.
+  std::vector<std::string> extra_block_files;
+  {
+    auto vm = VersionManager::Recovery(path_);
+    ASSERT_TRUE(vm.has_value()) << vm.error().message();
+    for (const auto &seg_meta :
+         vm.value()->get_current_version().persisted_segment_metas()) {
+      for (const auto &block : seg_meta->persisted_blocks()) {
+        if (block.type() == BlockType::SCALAR && block.columns().size() == 1u &&
+            block.contain_column("extra")) {
+          extra_block_files.push_back(FileHelper::MakeForwardBlockPath(
+              path_, seg_meta->id(), block.id(), !GetParam()));
+        }
+      }
+    }
+  }
+  ASSERT_EQ(extra_block_files.size(), 2u);
+#ifndef _WIN32
+  // Pre-remove the first segment's retired file so FileHelper::RemoveFile
+  // returns false during retire_prepared_column() and triggers LOG_WARN.
+  ASSERT_TRUE(FileHelper::RemoveFile(extra_block_files[0]));
+#endif
+
+  saved_logger = ailego::LoggerBroker::Register(logger);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  const auto dropped = collection_->drop_column("extra");
+  ailego::LoggerBroker::Register(saved_logger);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_DEBUG);
+  ASSERT_TRUE(dropped.ok()) << dropped.message();
+#ifndef _WIN32
+  EXPECT_GT(logger->retire_warn_throws.load(), 0);
+#endif
+  EXPECT_FALSE(FileHelper::FileExists(extra_block_files[1]));
+
+  auto after_drop = collection_->fetch({"p1", "p1003"});
+  ASSERT_TRUE(after_drop.has_value()) << after_drop.error().message();
+  ASSERT_NE(after_drop->at("p1"), nullptr);
+  ASSERT_NE(after_drop->at("p1003"), nullptr);
+  EXPECT_EQ(after_drop->at("p1")->get<int32_t>("computed"), 3);
+  EXPECT_EQ(after_drop->at("p1003")->get<int32_t>("computed"), 3009);
+  EXPECT_FALSE(after_drop->at("p1")->has("extra"));
+  EXPECT_FALSE(after_drop->at("p1003")->has("extra"));
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto reopened = collection_->fetch({"p1", "p1003"});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  EXPECT_EQ(reopened->at("p1")->get<int32_t>("computed"), 3);
+  EXPECT_EQ(reopened->at("p1003")->get<int32_t>("computed"), 3009);
+}
+
+#if GTEST_HAS_DEATH_TEST
+
+class ManifestSaveDeathTest : public testing::TestWithParam<bool> {
+ protected:
+  void SetUp() override {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    if (!::testing::internal::InDeathTestChild()) {
+      FileHelper::RemoveDirectory(path_);
+    }
+  }
+  void TearDown() override {
+    if (!::testing::internal::InDeathTestChild()) {
+      FileHelper::RemoveDirectory(path_);
+    }
+  }
+
+  void run_child_and_exit(bool crash_in_hook) const {
+    CollectionSchema schema("manifest_death_test");
+    schema.set_max_doc_count_per_segment(1000);
+    schema.add_field(std::make_shared<FieldSchema>(
+        "value", DataType::INT32, false,
+        std::make_shared<InvertIndexParams>(true)));
+    auto created = Collection::CreateAndOpen(
+        path_, schema, CollectionOptions{false, GetParam()});
+    if (!created.has_value()) std::_Exit(2);
+    auto collection = std::move(*created);
+
+    // Keep del.0 and idmap.0 intact (no deletions) so an empty manifest would
+    // be accepted on read-write recovery and delete every segment as an orphan.
+    std::vector<Doc> docs(1004);
+    for (int i = 0; i < 1004; ++i) {
+      docs[i].set_pk("p" + std::to_string(i));
+      docs[i].set<int32_t>("value", i);
+    }
+    auto inserted = collection->insert(docs);
+    if (!inserted.has_value()) std::_Exit(3);
+    for (const auto &s : *inserted) {
+      if (!s.ok()) std::_Exit(4);
+    }
+    if (!collection->flush().ok()) std::_Exit(5);
+    auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+    if (!collection->add_column(extra, "value * 2", {1}).ok()) std::_Exit(8);
+
+    if (!FileHelper::FileExists(
+            FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, 0)) ||
+        !FileHelper::DirectoryExists(
+            FileHelper::MakeFilePath(path_, FileID::ID_FILE, 0))) {
+      std::_Exit(6);
+    }
+
+    if (crash_in_hook) {
+      Version::before_save_for_test = [] { std::_Exit(0); };
+    } else {
+      Version::before_save_for_test = [] {
+        Version::before_save_for_test = nullptr;
+        throw std::bad_alloc();
+      };
+    }
+
+    try {
+      auto s = collection->drop_index("value");
+      (void)s;
+      std::_Exit(7);
+    } catch (const std::bad_alloc &) {
+      // Exit immediately without close()/flush() so no later checkpoint can
+      // overwrite the failed manifest state.
+      std::_Exit(0);
+    }
+  }
+
+  void verify_immediate_rw_recovery(bool expect_no_tmp) const {
+    namespace fs = std::filesystem;
+    bool found_manifest = false;
+    for (const auto &entry : fs::directory_iterator(path_)) {
+      const std::string name = entry.path().filename().string();
+      if (name.rfind("manifest.", 0) == 0 &&
+          entry.path().extension() != ".tmp") {
+        found_manifest = true;
+        EXPECT_GT(fs::file_size(entry.path()), 0u) << name;
+      }
+      if (expect_no_tmp) {
+        EXPECT_NE(entry.path().extension(), ".tmp") << name;
+      }
+    }
+    ASSERT_TRUE(found_manifest);
+
+    auto reopened =
+        Collection::Open(path_, CollectionOptions{false, GetParam()});
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    auto collection = std::move(*reopened);
+    auto schema = collection->schema();
+    ASSERT_TRUE(schema.has_value());
+    ASSERT_NE(schema->get_field("value"), nullptr);
+    EXPECT_TRUE(schema->get_field("value")->has_invert_index());
+
+    auto rows = collection->fetch({"p1", "p1003"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    ASSERT_NE(rows->at("p1"), nullptr);
+    ASSERT_NE(rows->at("p1003"), nullptr);
+    EXPECT_EQ(rows->at("p1")->get<int32_t>("value"), 1);
+    EXPECT_EQ(rows->at("p1003")->get<int32_t>("value"), 1003);
+
+    // Ensure subsequent writes and checkpoints still succeed after recovery.
+    std::vector<Doc> more(1);
+    more[0].set_pk("after_recovery");
+    more[0].set<int32_t>("value", 42);
+    auto ins = collection->insert(more);
+    ASSERT_TRUE(ins.has_value()) << ins.error().message();
+    ASSERT_TRUE(ins->at(0).ok()) << ins->at(0).message();
+    ASSERT_TRUE(collection->flush().ok());
+    ASSERT_TRUE(collection->close().ok());
+  }
+
+  void run_failed_switch_write_and_exit(bool exit_before_retry) const {
+    namespace fs = std::filesystem;
+    CollectionSchema schema("switch_death_test");
+    schema.set_max_doc_count_per_segment(1000);
+    schema.add_field(std::make_shared<FieldSchema>(
+        "value", DataType::INT32, false,
+        std::make_shared<InvertIndexParams>(true)));
+    auto created = Collection::CreateAndOpen(
+        path_, schema, CollectionOptions{false, GetParam()});
+    if (!created.has_value()) std::_Exit(2);
+    auto collection = std::move(*created);
+
+    std::vector<Doc> docs(4);
+    for (int i = 0; i < 4; ++i) {
+      docs[i].set_pk("p" + std::to_string(i));
+      docs[i].set<int32_t>("value", i);
+    }
+    auto inserted = collection->insert(docs);
+    if (!inserted.has_value()) std::_Exit(3);
+    for (const auto &s : *inserted) {
+      if (!s.ok()) std::_Exit(4);
+    }
+    if (!collection->flush().ok()) std::_Exit(5);
+
+    uint32_t next_manifest = 0;
+    for (const auto &entry : fs::directory_iterator(path_)) {
+      if (entry.path().stem() == "manifest") {
+        next_manifest = std::max(
+            next_manifest,
+            static_cast<uint32_t>(
+                std::stoul(entry.path().extension().string().substr(1)) + 1));
+      }
+    }
+    if (next_manifest == 0) std::_Exit(6);
+    const std::string blocked =
+        FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, next_manifest);
+    if (!fs::create_directory(blocked)) std::_Exit(7);
+
+    // Fail the segment switch manifest save once during add_column().
+    auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+    const auto failed = collection->add_column(extra, "value * 2", {1});
+    if (failed.ok()) std::_Exit(8);
+
+    if (exit_before_retry) {
+      std::_Exit(0);
+    }
+
+    // While manifest publication remains blocked, writes and sync_wal must
+    // fail rather than acknowledge rows on an unpublished segment.
+    std::vector<Doc> rejected(1);
+    rejected[0].set_pk("rejected");
+    rejected[0].set<int32_t>("value", 999);
+    if (collection->insert(rejected).has_value()) std::_Exit(9);
+    if (collection->sync_wal().ok()) std::_Exit(10);
+
+    // Once manifest saving recovers, insert() retries the pending switch
+    // before appending and sync_wal() makes the row durable across crash.
+    if (!fs::remove(blocked)) std::_Exit(11);
+    std::vector<Doc> after(1);
+    after[0].set_pk("after_switch");
+    after[0].set<int32_t>("value", 777);
+    auto after_ins = collection->insert(after);
+    if (!after_ins.has_value() || after_ins->size() != 1u ||
+        !after_ins->at(0).ok()) {
+      std::_Exit(12);
+    }
+    if (!collection->sync_wal().ok()) std::_Exit(13);
+    std::_Exit(0);
+  }
+
+  std::string path_ = "manifest_save_death_test_dir";
+};
+
+TEST_P(ManifestSaveDeathTest,
+       AllocationFailureAfterCreatePreservesDataOnRwOpen) {
+  ASSERT_EXIT(run_child_and_exit(/*crash_in_hook=*/false),
+              ::testing::ExitedWithCode(0), "");
+  ASSERT_NO_FATAL_FAILURE(verify_immediate_rw_recovery(/*expect_no_tmp=*/true));
+}
+
+TEST_P(ManifestSaveDeathTest, CrashWithStagedTempFilePreservesDataOnRwOpen) {
+  ASSERT_EXIT(run_child_and_exit(/*crash_in_hook=*/true),
+              ::testing::ExitedWithCode(0), "");
+  ASSERT_NO_FATAL_FAILURE(
+      verify_immediate_rw_recovery(/*expect_no_tmp=*/false));
+}
+
+TEST_P(ManifestSaveDeathTest,
+       FailedSegmentSwitchRetriesBeforeSyncedWriteSurvivesCrash) {
+  ASSERT_EXIT(run_failed_switch_write_and_exit(/*exit_before_retry=*/false),
+              ::testing::ExitedWithCode(0), "");
+  auto reopened = Collection::Open(path_, CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  auto collection = std::move(*reopened);
+
+  auto rows = collection->fetch({"p0", "p3", "rejected", "after_switch"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("p0"), nullptr);
+  ASSERT_NE(rows->at("p3"), nullptr);
+  ASSERT_NE(rows->at("after_switch"), nullptr);
+  EXPECT_EQ(rows->at("p0")->get<int32_t>("value"), 0);
+  EXPECT_EQ(rows->at("p3")->get<int32_t>("value"), 3);
+  EXPECT_EQ(rows->at("after_switch")->get<int32_t>("value"), 777);
+  EXPECT_TRUE(!rows->count("rejected") || !rows->at("rejected"));
+  ASSERT_TRUE(collection->close().ok());
+}
+
+TEST_P(ManifestSaveDeathTest,
+       FailedSegmentSwitchCrashBeforeRetryRecoversOnRwOpen) {
+  namespace fs = std::filesystem;
+  ASSERT_EXIT(run_failed_switch_write_and_exit(/*exit_before_retry=*/true),
+              ::testing::ExitedWithCode(0), "");
+
+  bool removed_blocker = false;
+  for (const auto &entry : fs::directory_iterator(path_)) {
+    if (entry.is_directory() && entry.path().stem() == "manifest") {
+      ASSERT_TRUE(fs::remove(entry.path()));
+      removed_blocker = true;
+    }
+  }
+  ASSERT_TRUE(removed_blocker);
+
+  auto reopened = Collection::Open(path_, CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  auto collection = std::move(*reopened);
+
+  std::vector<Doc> after(1);
+  after[0].set_pk("after_crash");
+  after[0].set<int32_t>("value", 777);
+  auto inserted = collection->insert(after);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_EQ(inserted->size(), 1u);
+  ASSERT_TRUE(inserted->at(0).ok()) << inserted->at(0).message();
+
+  auto query_filter = [&](const std::string &filter) {
+    SearchQuery q;
+    q.topk_ = 16;
+    q.filter_ = filter;
+    q.output_fields_ = std::vector<std::string>{"value"};
+    return collection->query(q);
+  };
+
+  auto old_match = query_filter("value = 3");
+  ASSERT_TRUE(old_match.has_value()) << old_match.error().message();
+  ASSERT_EQ(old_match->size(), 1u);
+  EXPECT_EQ(old_match->at(0)->pk(), "p3");
+
+  auto new_match = query_filter("value = 777");
+  ASSERT_TRUE(new_match.has_value()) << new_match.error().message();
+  ASSERT_EQ(new_match->size(), 1u);
+  EXPECT_EQ(new_match->at(0)->pk(), "after_crash");
+
+  auto range_match = query_filter("value >= 2");
+  ASSERT_TRUE(range_match.has_value()) << range_match.error().message();
+  std::set<std::string> pks;
+  for (const auto &doc : *range_match) {
+    pks.insert(doc->pk());
+  }
+  EXPECT_EQ(pks, (std::set<std::string>{"p2", "p3", "after_crash"}));
+
+  ASSERT_TRUE(collection->close().ok());
+}
+
+INSTANTIATE_TEST_SUITE_P(PersistedStores, ManifestSaveDeathTest,
+                         testing::Bool());
+
+#endif  // GTEST_HAS_DEATH_TEST
+
 class BufferedReadFailureTest : public ForwardFilterCollectionTest {};
 
 TEST_P(BufferedReadFailureTest, ReadFailureIsNotAMissingKeyOrEmptyResult) {
@@ -538,6 +1419,20 @@ TEST_P(BufferedReadFailureTest, ReadFailureIsNotAMissingKeyOrEmptyResult) {
   ASSERT_TRUE(iterator.has_value()) << iterator.error().message();
   expect_error("iteration", (*iterator)->next());
   expect_error("sticky iterator error", (*iterator)->next());
+}
+
+TEST_P(ForwardFilterCollectionTest,
+       ConcurrentFtsSingleStageForwardFilterRolloverNoDeadlock) {
+  ASSERT_EQ(GlobalConfig::Instance().invert_to_forward_scan_ratio(), 0.0f);
+
+  FtsRolloverTestOptions opts;
+  opts.schema_name = "fts_single_stage_rollover";
+  opts.enable_mmap = GetParam();
+  opts.filter_all_readers = true;
+  opts.close_collection = false;
+  opts.on_readers_ready = [&]() { EXPECT_GT(probe_->locked.load(), 0); };
+  opts.after_readers_stopped = [&]() { EXPECT_GT(probe_->locked.load(), 0); };
+  RunConcurrentFtsRolloverNoDeadlockTest(path_, opts, &collection_);
 }
 
 INSTANTIATE_TEST_SUITE_P(Parquet, BufferedReadFailureTest,

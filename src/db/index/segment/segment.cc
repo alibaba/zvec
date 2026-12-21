@@ -26,6 +26,7 @@
 #include <new>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -99,7 +100,7 @@ class SegmentImpl : public Segment,
   void publish_fts_seal(PreparedFtsSeal prepared) override;
   Status checkpoint_for_fts(const DurableFile::Hook &hook = {}) override;
   Status drain_fts_before_switch(PublicationLock &publication) override;
-  Result<PreparedColumnChange> prepare_column_change(
+  Result<PreparedColumnCopy> prepare_column_change(
       SegmentID target,
       const std::function<Status(Segment *)> &change) override;
 
@@ -134,19 +135,25 @@ class SegmentImpl : public Segment,
   }
 
   virtual ~SegmentImpl() {
-    auto s = close();
-    if (!s.ok()) {
-      LOG_ERROR("Failed to close segment[%d] during destruction: %s", id(),
-                s.message().c_str());
+    try {
+      auto s = close();
+      if (!s.ok()) {
+        LOG_ERROR("Failed to close segment[%d] during destruction: %s", id(),
+                  s.message().c_str());
+      }
+    } catch (...) {
     }
     if (need_destroyed_) {
-      s = cleanup();
-      if (!s.ok()) {
-        LOG_WARN(
-            "Cleanup of retired segment[%d] failed during destruction: "
-            "%s; the directory will be left for cleanup on a future "
-            "read-write open",
-            id(), s.message().c_str());
+      try {
+        auto s = cleanup();
+        if (!s.ok()) {
+          LOG_WARN(
+              "Cleanup of retired segment[%d] failed during destruction: "
+              "%s; the directory will be left for cleanup on a future "
+              "read-write open",
+              id(), s.message().c_str());
+        }
+      } catch (...) {
       }
     }
   }
@@ -162,6 +169,16 @@ class SegmentImpl : public Segment,
   uint64_t doc_count(const IndexFilter::Ptr filter = nullptr) override;
 
   bool has_record() override;
+
+  bool has_sealed_indexer() const override {
+    std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+    return has_sealed_indexer_unsafe();
+  }
+
+  bool is_dumped() const override {
+    std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+    return sealed_;
+  }
 
   Status insert(Doc &doc, PublicationLock *publication) override;
 
@@ -230,7 +247,9 @@ class SegmentImpl : public Segment,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) override;
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts,
+      std::atomic<bool> *stop_flag) override;
 
   Status create_vector_index(
       const std::string &column, const IndexParams::Ptr &index_params,
@@ -238,13 +257,16 @@ class SegmentImpl : public Segment,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) override;
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts,
+      std::atomic<bool> *stop_flag) override;
 
   Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
-      fts::FtsFileOwner::Pointer *candidate) override;
+      fts::FtsFileOwner::Pointer *candidate,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
   Status reload_vector_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &new_segment_meta,
@@ -261,30 +283,34 @@ class SegmentImpl : public Segment,
 
   bool all_vector_index_ready() const override;
 
-  Status create_scalar_index(const std::vector<std::string> &columns,
-                             const IndexParams::Ptr &index_params,
-                             SegmentMeta::Ptr *new_segment_meta,
-                             InvertedIndexer::Ptr *new_scalar_indexer,
-                             fts::FtsFileOwner::Pointer *candidate) override;
+  Status create_scalar_index(
+      const std::vector<std::string> &columns,
+      const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      fts::FtsFileOwner::Pointer *candidate,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
-  Status drop_scalar_index(const std::vector<std::string> &columns,
-                           SegmentMeta::Ptr *new_segment_meta,
-                           InvertedIndexer::Ptr *new_scalar_indexer,
-                           fts::FtsFileOwner::Pointer *candidate) override;
+  Status drop_scalar_index(
+      const std::vector<std::string> &columns,
+      SegmentMeta::Ptr *new_segment_meta,
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      fts::FtsFileOwner::Pointer *candidate,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
   Status reload_scalar_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
       const InvertedIndexer::Ptr &scalar_indexer) override;
 
-  Status create_fts_index(const std::string &column,
-                          const IndexParams::Ptr &index_params,
-                          bool use_run_writer,
-                          SegmentMeta::Ptr *new_segment_meta,
-                          FtsIndexer::Ptr *output_fts_indexer) override;
+  Status create_fts_index(
+      const std::string &column, const IndexParams::Ptr &index_params,
+      bool use_run_writer, SegmentMeta::Ptr *new_segment_meta,
+      FtsIndexer::Ptr *output_fts_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
-  Status drop_fts_index(const std::string &column,
-                        SegmentMeta::Ptr *new_segment_meta,
-                        FtsIndexer::Ptr *output_fts_indexer) override;
+  Status drop_fts_index(
+      const std::string &column, SegmentMeta::Ptr *new_segment_meta,
+      FtsIndexer::Ptr *output_fts_indexer,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
   Status reload_fts_index(const CollectionSchema &schema,
                           const SegmentMeta::Ptr &segment_meta,
@@ -331,13 +357,16 @@ class SegmentImpl : public Segment,
 
   Status add_column(FieldSchema::Ptr column_schema,
                     const std::string &expression,
-                    const AddColumnOptions &options) override;
+                    const AddColumnOptions &options,
+                    PreparedColumnChange *prepared) override;
 
   Status alter_column(const std::string &column_name,
                       const FieldSchema::Ptr &new_column_schema,
-                      const AlterColumnOptions &options) override;
+                      const AlterColumnOptions &options,
+                      PreparedColumnChange *prepared) override;
 
-  Status drop_column(const std::string &column_name) override;
+  Status drop_column(const std::string &column_name,
+                     PreparedColumnChange *prepared) override;
 
  public:
   Status Open(const SegmentOptions &options, const WalReplayHooks &hooks = {});
@@ -358,16 +387,65 @@ class SegmentImpl : public Segment,
       uint32_t ordinal, uint64_t temporary_bytes, bool use_run_writer);
   Status cleanup();
   bool ready_for_dump_block();
+  bool has_sealed_indexer_unsafe() const {
+    return sealed_ ||
+           (invert_indexers_ && invert_indexers_->has_sealed_column()) ||
+           (fts_indexer_ && fts_indexer_->has_sealed_field());
+  }
 
   // Helper functions for Open()
   Status load_persist_scalar_blocks();
   Status load_scalar_index_blocks(bool create = false);
   Status load_vector_index_blocks();
   Status init_memory_components();
-  Status finish_memory_components(const DurableFile::Hook &hook = {});
+  Status finish_memory_components(
+      BaseForwardStore::Ptr persist_store,
+      const std::optional<BlockMeta> &next_writing_block);
+
+  using PersistBlockOffsetsArray = std::array<
+      std::variant<std::vector<int>,
+                   std::unordered_map<std::string, std::vector<int>>>,
+      static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>;
+  using PersistBlockMetasArray = std::array<
+      std::variant<std::vector<BlockMeta>,
+                   std::unordered_map<std::string, std::vector<BlockMeta>>>,
+      static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>;
+
+  struct PersistBlockState {
+    PersistBlockOffsetsArray offsets;
+    PersistBlockMetasArray metas;
+  };
+
+  struct PendingColumn {
+    // Declared first so handles (next_persist_stores, next_indexer) are
+    // destroyed and closed before unpublished_artifacts removes files/dirs.
+    UnpublishedArtifactGuard unpublished_artifacts;
+    SegmentMeta::Ptr next_meta;
+    CollectionSchema::Ptr next_schema;
+    std::vector<BaseForwardStore::Ptr> next_persist_stores;
+    std::unique_ptr<PersistBlockState> next_block_state;
+    bool replace_indexer = false;
+    InvertedIndexer::Ptr next_indexer;
+    std::vector<std::string> retired_files;
+    std::vector<std::string> retired_dirs;
+  };
+  static std::unique_ptr<PersistBlockState> build_persist_block_state(
+      const SegmentMeta &meta);
+  Status prepare_column_change(
+      const std::string &old_column_name, const FieldSchema *old_field_schema,
+      const FieldSchema::Ptr &new_column_schema,
+      const std::shared_ptr<arrow::ChunkedArray> &new_column,
+      const std::vector<BlockMeta> &new_blocks, PendingColumn &pending);
+  void publish_prepared_column(PendingColumn &pending) noexcept;
+  void rebuild_prepared_read_state() noexcept;
+  static void release_prepared_column_handles(PendingColumn &pending) noexcept;
+  static void retire_prepared_column(PendingColumn &pending) noexcept;
+  Status finish_column_change(const std::shared_ptr<PendingColumn> &pending,
+                              PreparedColumnChange *prepared);
 
   void fresh_persist_block_offset(bool appended_blocks = false);
-  void calculate_block_offsets();
+  static void calculate_block_offsets(PersistBlockOffsetsArray &offsets,
+                                      const PersistBlockMetasArray &metas);
   int find_persist_block_id(BlockType type, int segment_doc_id,
                             const std::string &col_name = "",
                             int *out_offset_idx = nullptr) const;
@@ -391,7 +469,7 @@ class SegmentImpl : public Segment,
   Result<VectorColumnIndexer::Ptr> merge_vector_indexer(
       const std::string &index_file_path, const FieldSchema &field,
       const std::vector<VectorColumnIndexer::Ptr> &source_indexers,
-      int concurrency);
+      int concurrency, std::atomic<bool> *stop_flag);
 
   // Helper functions for Insert/Update/Upsert/Delete
   template <typename ValueType>
@@ -457,13 +535,12 @@ class SegmentImpl : public Segment,
   std::shared_ptr<const FetchProjection> default_fetch_projection() const;
   void invalidate_fetch_projection();
 
-  Status reopen_invert_indexer(bool read_only = false);
 
   // FTS helpers
   Status open_fts_indexers(bool create, bool first_fts = false);
   Status close_fts_indexers();
   Status flush_fts_indexers();
-  Status dump_fts_indexers();
+  static Status dump_fts_indexers(const FtsIndexer::Ptr &fts_indexer);
 
   Status insert_array_to_invert_indexer(
       const FieldSchema::Ptr &schema,
@@ -511,7 +588,7 @@ class SegmentImpl : public Segment,
   // Replaces the read state; never fails. A failed build leaves no state, so
   // forward reads use locked fetch. Called before Open publishes the segment
   // or under exclusive seg_mtx_.
-  void publish_persisted_read_state();
+  void publish_persisted_read_state() noexcept;
 
  private:
   // scalar forward (uses segment-local doc ID)
@@ -569,21 +646,18 @@ class SegmentImpl : public Segment,
   IDMap::Ptr id_map_;
   DeleteStore::Ptr delete_store_;
 
+  // Leaf lock for doc_ids_ mutations and lock-free-of-seg_mtx_ point lookups
+  // in get_global_doc_id(). Lock order: seg_mtx_ -> doc_ids_mtx_. Never hold
+  // doc_ids_mtx_ while acquiring any other lock or awaiting FTS iterators.
+  mutable std::shared_mutex doc_ids_mtx_;
   // Maps segment-local doc ID (array index) to global doc ID (stored value)
   std::vector<uint64_t> doc_ids_;
 
   // Only valid for a read-only collection; queries never modify this flag.
   bool has_identity_doc_ids_{false};
 
-  std::array<std::variant<std::vector<int>,
-                          std::unordered_map<std::string, std::vector<int>>>,
-             static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>
-      persist_block_offsets_;
-  std::array<
-      std::variant<std::vector<BlockMeta>,
-                   std::unordered_map<std::string, std::vector<BlockMeta>>>,
-      static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>
-      persist_block_metas_;
+  std::unique_ptr<PersistBlockState> persist_block_state_ =
+      std::make_unique<PersistBlockState>();
 
   std::atomic<uint64_t> doc_id_allocator_{0};
   // The next ID may be one past the largest on-disk BlockID.
@@ -599,11 +673,21 @@ class SegmentImpl : public Segment,
   bool checkpoint_on_close_{false};
 
   bool sealed_{false};
+  bool sealing_{false};
 
-  // Single lock for all mutable segment state: doc_ids_, the forward stores,
-  // the indexer maps, the column set and the block metadata. Write paths take
-  // it exclusive, read accessors shared. Public entries lock; the *_unsafe
-  // helpers and the memory-component rebuild assume the caller holds it.
+  // Segment-level lock for mutable segment state: the forward stores, the
+  // indexer maps, the column set, the block metadata, and sealing_/sealed_.
+  // Write paths take it exclusive, read accessors shared. Public entries lock;
+  // the *_unsafe helpers and the memory-component rebuild assume the caller
+  // holds it.
+  //
+  // Lock order: seg_mtx_ -> doc_ids_mtx_. Mutations to doc_ids_ hold both
+  // exclusive seg_mtx_ and exclusive doc_ids_mtx_, while get_global_doc_id()
+  // takes only shared doc_ids_mtx_ (never seg_mtx_). dump() releases seg_mtx_
+  // while sealing FTS indexers (with sealing_ == true blocking mutators) so
+  // in-flight FTS filter callbacks can safely acquire shared seg_mtx_.
+  // Note: doc_count() reads doc_ids_ without locking and relies on caller
+  // synchronization (Collection::write_mtx_ or sealed-segment immutability).
   mutable std::shared_mutex seg_mtx_;
 
   static constexpr size_t INVALID_CHUNK_LAYOUT_ID =
@@ -644,7 +728,8 @@ class SegmentImpl::CombinedRecordBatchReader : public arrow::RecordBatchReader {
  public:
   CombinedRecordBatchReader(
       std::vector<std::shared_ptr<arrow::RecordBatchReader>> readers,
-      const std::vector<std::string> &columns);
+      const std::vector<std::string> &columns,
+      const std::shared_ptr<arrow::Schema> &target_schema);
 
   ~CombinedRecordBatchReader() override;
 
@@ -1207,7 +1292,10 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
   mem_block.max_doc_id_ = g_doc_id;
   mem_block.doc_count_ = mem_block.doc_count_ + 1;
 
-  doc_ids_.push_back(g_doc_id);
+  {
+    std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+    doc_ids_.push_back(g_doc_id);
+  }
 
   return Status::OK();
 }
@@ -2069,23 +2157,52 @@ Status SegmentImpl::create_all_vector_indexes(
     int concurrency, SegmentMeta::Ptr *segment_meta,
     std::unordered_map<std::string, VectorColumnIndexer::Ptr> *vector_indexers,
     std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-        *quant_vector_indexers) {
+        *quant_vector_indexers,
+    UnpublishedArtifactGuard *unpublished_artifacts,
+    std::atomic<bool> *stop_flag) {
   const auto &vector_fields = collection_schema_->vector_fields();
 
   auto new_segment_meta = std::make_shared<SegmentMeta>(*segment_meta_);
   new_segment_meta->remove_writing_forward_block();
 
+  // Declared before built indexer maps so handles close before cleanup on
+  // failure across multi-column builds.
+  UnpublishedArtifactGuard local_artifacts(unpublished_artifacts);
+  std::unordered_map<std::string, VectorColumnIndexer::Ptr>
+      built_vector_indexers;
+  std::unordered_map<std::string, VectorColumnIndexer::Ptr>
+      built_quant_vector_indexers;
+
   std::set<std::string> vector_field_names;
   for (const auto &field : vector_fields) {
-    auto s = create_vector_index(field->name(), field->index_params(),
-                                 concurrency, &new_segment_meta,
-                                 vector_indexers, quant_vector_indexers);
+    auto s = create_vector_index(
+        field->name(), field->index_params(), concurrency, &new_segment_meta,
+        &built_vector_indexers, &built_quant_vector_indexers, &local_artifacts,
+        stop_flag);
     CHECK_RETURN_STATUS(s);
     vector_field_names.insert(field->name());
   }
 
   new_segment_meta->set_indexed_vector_fields(vector_field_names);
-  *segment_meta = new_segment_meta;
+
+  // Stage output map updates locally (declared after local_artifacts) so all
+  // handles close before cleanup if staging throws, then hand off via noexcept
+  // swaps together with cleanup ownership.
+  auto next_vector_indexers = *vector_indexers;
+  for (const auto &entry : built_vector_indexers) {
+    next_vector_indexers.emplace(entry.first, entry.second);
+  }
+  auto next_quant_vector_indexers = *quant_vector_indexers;
+  for (const auto &entry : built_quant_vector_indexers) {
+    next_quant_vector_indexers.emplace(entry.first, entry.second);
+  }
+  static_assert(noexcept(vector_indexers->swap(next_vector_indexers)));
+  static_assert(
+      noexcept(quant_vector_indexers->swap(next_quant_vector_indexers)));
+  vector_indexers->swap(next_vector_indexers);
+  quant_vector_indexers->swap(next_quant_vector_indexers);
+  *segment_meta = std::move(new_segment_meta);
+  local_artifacts.release_to(unpublished_artifacts);
 
   return Status::OK();
 }
@@ -2133,19 +2250,12 @@ Result<std::pair<BlockID, std::string>> SegmentImpl::allocate_index_path(
 Result<VectorColumnIndexer::Ptr> SegmentImpl::merge_vector_indexer(
     const std::string &index_file_path, const FieldSchema &field,
     const std::vector<VectorColumnIndexer::Ptr> &source_indexers,
-    int concurrency) {
-  // Build privately: a failed open or merge must never remove an existing
-  // file at the requested block ID.
-  auto workspace = fts::FtsTempDirectory::Create(seg_path_);
-  if (!workspace) {
-    return tl::make_unexpected(workspace.error());
+    int concurrency, std::atomic<bool> *stop_flag) {
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    return tl::make_unexpected(Status::Cancelled());
   }
-  const auto pending =
-      ailego::FileHelper::PathJoin((*workspace)->path(), "vector.proxima");
-  auto writer = std::make_shared<VectorColumnIndexer>(pending, field);
-  auto s = writer->open({options_.enable_mmap_, true});
-  CHECK_RETURN_STATUS_EXPECTED(s);
   vector_column_params::MergeOptions merge_options;
+  merge_options.stop_flag = stop_flag;
   if (concurrency == 0) {
     merge_options.pool = GlobalResource::Instance().optimize_thread_pool();
     merge_options.write_concurrency =
@@ -2153,31 +2263,71 @@ Result<VectorColumnIndexer::Ptr> SegmentImpl::merge_vector_indexer(
   } else {
     merge_options.write_concurrency = concurrency;
   }
-  // Keep tombstoned vectors: forward rows are unchanged.
-  s = writer->merge(source_indexers, nullptr, merge_options);
-  CHECK_RETURN_STATUS_EXPECTED(s);
-  s = writer->close();
-  CHECK_RETURN_STATUS_EXPECTED(s);
-  writer.reset();
 
-  s = DurableFile::InstallNew(pending, index_file_path);
-  CHECK_RETURN_STATUS_EXPECTED(s);
-  // The exclusive installation established ownership. Roll back an incomplete
-  // publication only after the reader has released its native handles.
-  bool complete = false;
-  AILEGO_DEFER([&] {
-    if (!complete && !FileHelper::RemoveFile(index_file_path)) {
-      LOG_WARN("Cannot remove incomplete vector index %s",
-               index_file_path.c_str());
-    }
-  });
-  auto indexer = std::make_shared<VectorColumnIndexer>(index_file_path, field);
-  const bool read_only =
+  const bool durable =
       version_manager_ && version_manager_->uses_commit_record();
-  s = indexer->open({options_.enable_mmap_, false, read_only});
+  if (durable) {
+    // Build privately: a failed open or merge must never remove an existing
+    // file at the requested block ID.
+    auto workspace = fts::FtsTempDirectory::Create(seg_path_);
+    if (!workspace) {
+      return tl::make_unexpected(workspace.error());
+    }
+    const auto pending =
+        ailego::FileHelper::PathJoin((*workspace)->path(), "vector.proxima");
+    auto writer = std::make_shared<VectorColumnIndexer>(pending, field);
+    auto s = writer->open({options_.enable_mmap_, true});
+    CHECK_RETURN_STATUS_EXPECTED(s);
+    // Keep tombstoned vectors: forward rows are unchanged.
+    s = writer->merge(source_indexers, nullptr, merge_options);
+    CHECK_RETURN_STATUS_EXPECTED(s);
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+      return tl::make_unexpected(Status::Cancelled());
+    }
+    s = writer->close();
+    CHECK_RETURN_STATUS_EXPECTED(s);
+    writer.reset();
+
+    s = DurableFile::InstallNew(pending, index_file_path);
+    CHECK_RETURN_STATUS_EXPECTED(s);
+    // The exclusive installation established ownership. Roll back an incomplete
+    // publication only after the reader has released its native handles.
+    bool complete = false;
+    AILEGO_DEFER([&] {
+      if (!complete && !FileHelper::RemoveFile(index_file_path)) {
+        LOG_WARN("Cannot remove incomplete vector index %s",
+                 index_file_path.c_str());
+      }
+    });
+    auto indexer =
+        std::make_shared<VectorColumnIndexer>(index_file_path, field);
+    s = indexer->open({options_.enable_mmap_, false, true});
+    CHECK_RETURN_STATUS_EXPECTED(s);
+    complete = true;
+    return indexer;
+  }
+
+  auto vector_indexer =
+      std::make_shared<VectorColumnIndexer>(index_file_path, field);
+  vector_column_params::ReadOptions options{options_.enable_mmap_, true};
+  const auto open_status = vector_indexer->open(options);
+  CHECK_RETURN_STATUS_EXPECTED(open_status);
+  // Release mappings before the caller's artifact guard unlinks the file.
+  bool keep_output = false;
+  AILEGO_DEFER([&] {
+    if (!keep_output) vector_indexer->close();
+  });
+  // Keep tombstoned vectors: forward rows are unchanged.
+  auto s = vector_indexer->merge(source_indexers, nullptr, merge_options);
   CHECK_RETURN_STATUS_EXPECTED(s);
-  complete = true;
-  return indexer;
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    return tl::make_unexpected(Status::Cancelled());
+  }
+  s = vector_indexer->flush();
+  CHECK_RETURN_STATUS_EXPECTED(s);
+
+  keep_output = true;
+  return vector_indexer;
 }
 
 Status SegmentImpl::create_vector_index(
@@ -2185,7 +2335,11 @@ Status SegmentImpl::create_vector_index(
     int concurrency, SegmentMeta::Ptr *segment_meta,
     std::unordered_map<std::string, VectorColumnIndexer::Ptr> *vector_indexers,
     std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-        *quant_vector_indexers) {
+        *quant_vector_indexers,
+    UnpublishedArtifactGuard *unpublished_artifacts,
+    std::atomic<bool> *stop_flag) {
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+    return Status::Cancelled();
   auto field = collection_schema_->get_vector_field(column);
   SegmentMeta::Ptr new_segment_meta;
   if (*segment_meta == nullptr) {
@@ -2203,6 +2357,11 @@ Status SegmentImpl::create_vector_index(
   }
   new_segment_meta->add_indexed_vector_field(column);
 
+  // Declared before newly opened indexers so handles close before cleanup.
+  UnpublishedArtifactGuard local_artifacts(unpublished_artifacts);
+  VectorColumnIndexer::Ptr new_vector_indexer;
+  VectorColumnIndexer::Ptr new_quant_indexer;
+
   auto vector_index_params =
       std::dynamic_pointer_cast<VectorIndexParams>(index_params);
 
@@ -2215,14 +2374,15 @@ Status SegmentImpl::create_vector_index(
       return output.error();
     }
     const auto &[block_id, index_file_path] = *output;
+    local_artifacts.add_file(index_file_path);
     auto vector_indexer =
         merge_vector_indexer(index_file_path, *field_with_new_index_params,
-                             vector_indexers_[column], concurrency);
+                             vector_indexers_[column], concurrency, stop_flag);
     if (!vector_indexer.has_value()) {
       return vector_indexer.error();
     }
 
-    vector_indexers->insert({column, vector_indexer.value()});
+    new_vector_indexer = std::move(vector_indexer.value());
 
     new_segment_meta->remove_vector_persisted_block(column);
     BlockMeta block;
@@ -2233,8 +2393,6 @@ Status SegmentImpl::create_vector_index(
     block.set_max_doc_id(doc_ids_.back());
     block.set_doc_count(doc_ids_.size());
     new_segment_meta->add_persisted_block(block);
-
-    *segment_meta = new_segment_meta;
 
   } else {
     auto original_index_params =
@@ -2275,14 +2433,15 @@ Status SegmentImpl::create_vector_index(
         return output.error();
       }
       const auto &[block_id, index_file_path] = *output;
-      auto vector_indexer =
-          merge_vector_indexer(index_file_path, *field_with_flat,
-                               vector_indexers_[column], concurrency);
+      local_artifacts.add_file(index_file_path);
+      auto vector_indexer = merge_vector_indexer(
+          index_file_path, *field_with_flat, vector_indexers_[column],
+          concurrency, stop_flag);
       if (!vector_indexer.has_value()) {
         return vector_indexer.error();
       }
 
-      vector_indexers->insert({column, vector_indexer.value()});
+      new_vector_indexer = std::move(vector_indexer.value());
 
       new_segment_meta->remove_vector_persisted_block(column, false);
       BlockMeta block;
@@ -2294,7 +2453,7 @@ Status SegmentImpl::create_vector_index(
       block.set_doc_count(meta()->doc_count());
       new_segment_meta->add_persisted_block(block);
       if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
-        raw_vector_provider = vector_indexer.value()->create_index_provider();
+        raw_vector_provider = new_vector_indexer->create_index_provider();
       }
     } else if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
       raw_vector_provider =
@@ -2320,6 +2479,7 @@ Status SegmentImpl::create_vector_index(
       return output.error();
     }
     const auto &[quant_block_id, index_file_path] = *output;
+    local_artifacts.add_file(index_file_path);
     // Reuse insert-time quantized payloads when the quantizer operates on each
     // record independently. This keeps graph construction independent of the
     // configured raw Flat precision. Quantizers requiring full-dataset
@@ -2347,13 +2507,14 @@ Status SegmentImpl::create_vector_index(
       }
     }
 
-    auto vector_indexer = merge_vector_indexer(
-        index_file_path, *field_for_quantize, *quantize_sources, concurrency);
+    auto vector_indexer =
+        merge_vector_indexer(index_file_path, *field_for_quantize,
+                             *quantize_sources, concurrency, stop_flag);
     if (!vector_indexer.has_value()) {
       return vector_indexer.error();
     }
 
-    quant_vector_indexers->insert({column, vector_indexer.value()});
+    new_quant_indexer = std::move(vector_indexer.value());
 
     new_segment_meta->remove_vector_persisted_block(column, true);
     BlockMeta block;
@@ -2364,9 +2525,31 @@ Status SegmentImpl::create_vector_index(
     block.set_max_doc_id(meta()->max_doc_id());
     block.set_doc_count(meta()->doc_count());
     new_segment_meta->add_persisted_block(block);
-
-    *segment_meta = new_segment_meta;
   }
+
+  // Stage output map updates locally (declared after local_artifacts) so all
+  // handles close before cleanup if staging throws, then hand off via noexcept
+  // swaps together with cleanup ownership.
+  std::optional<std::unordered_map<std::string, VectorColumnIndexer::Ptr>>
+      next_vector_indexers;
+  if (new_vector_indexer) {
+    next_vector_indexers = *vector_indexers;
+    next_vector_indexers->emplace(column, new_vector_indexer);
+  }
+  std::optional<std::unordered_map<std::string, VectorColumnIndexer::Ptr>>
+      next_quant_vector_indexers;
+  if (new_quant_indexer) {
+    next_quant_vector_indexers = *quant_vector_indexers;
+    next_quant_vector_indexers->emplace(column, new_quant_indexer);
+  }
+  if (next_vector_indexers) {
+    vector_indexers->swap(*next_vector_indexers);
+  }
+  if (next_quant_vector_indexers) {
+    quant_vector_indexers->swap(*next_quant_vector_indexers);
+  }
+  *segment_meta = std::move(new_segment_meta);
+  local_artifacts.release_to(unpublished_artifacts);
 
   return Status::OK();
 }
@@ -2374,7 +2557,8 @@ Status SegmentImpl::create_vector_index(
 Status SegmentImpl::drop_vector_index(
     const std::string &column, SegmentMeta::Ptr *segment_meta,
     std::unordered_map<std::string, VectorColumnIndexer::Ptr> *vector_indexers,
-    fts::FtsFileOwner::Pointer *candidate) {
+    fts::FtsFileOwner::Pointer *candidate,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   auto field = collection_schema_->get_vector_field(column);
   auto new_segment_meta = std::make_shared<SegmentMeta>(*segment_meta_);
   new_segment_meta->remove_writing_forward_block();
@@ -2394,8 +2578,15 @@ Status SegmentImpl::drop_vector_index(
   }
   const auto &[block_id, index_file_path] = *output;
 
-  auto indexer = merge_vector_indexer(
-      index_file_path, *field_with_default_index, vector_indexers_[column], 1);
+  // Guard declared before indexer so the handle closes before removing
+  // index_file_path on any early error return.
+  UnpublishedArtifactGuard artifact_guard;
+  if (!candidate) {
+    artifact_guard.add_file(index_file_path);
+  }
+  auto indexer =
+      merge_vector_indexer(index_file_path, *field_with_default_index,
+                           vector_indexers_[column], 1, nullptr);
   if (!indexer) {
     return indexer.error();
   }
@@ -2406,8 +2597,6 @@ Status SegmentImpl::drop_vector_index(
     CHECK_RETURN_STATUS(status);
     status = DurableFile::SyncPath(index_file_path);
     CHECK_RETURN_STATUS(status);
-  } else {
-    (*vector_indexers)[column] = std::move(*indexer);
   }
   // The new Flat block replaces both raw and quantized source indexes.
   // Retaining either old block would make the committed manifest reference
@@ -2423,7 +2612,11 @@ Status SegmentImpl::drop_vector_index(
   block.set_doc_count(meta()->doc_count());
   new_segment_meta->add_persisted_block(block);
 
-  *segment_meta = new_segment_meta;
+  if (!candidate) {
+    (*vector_indexers)[column] = std::move(*indexer);
+  }
+  *segment_meta = std::move(new_segment_meta);
+  artifact_guard.release_to(unpublished_artifacts);
 
   return Status::OK();
 }
@@ -2485,6 +2678,9 @@ Status SegmentImpl::reload_vector_index(
     const std::unordered_map<std::string, VectorColumnIndexer::Ptr>
         &quant_vector_indexers) {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
   invalidate_fetch_projection();
   segment_meta_ = new_segment_meta;
@@ -2623,11 +2819,11 @@ Result<ScalarIndexDirectory> SegmentImpl::allocate_scalar_directory(
   return directory;
 }
 
-Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
-                                        const IndexParams::Ptr &index_params,
-                                        SegmentMeta::Ptr *segment_meta,
-                                        InvertedIndexer::Ptr *scalar_indexer,
-                                        fts::FtsFileOwner::Pointer *candidate) {
+Status SegmentImpl::create_scalar_index(
+    const std::vector<std::string> &columns,
+    const IndexParams::Ptr &index_params, SegmentMeta::Ptr *segment_meta,
+    InvertedIndexer::Ptr *scalar_indexer, fts::FtsFileOwner::Pointer *candidate,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   // validate
   std::vector<FieldSchema> fields;
   std::vector<std::string> field_names;
@@ -2676,9 +2872,13 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
   }
   const auto &new_invert_index_path = directory->db;
 
+  UnpublishedArtifactGuard artifact_guard;
   Status s;
   InvertedIndexer::Ptr new_scalar_indexer{nullptr};
   if (invert_indexers_) {
+    if (!candidate) {
+      artifact_guard.track_new_directory(new_invert_index_path);
+    }
     s = invert_indexers_->create_snapshot(new_invert_index_path);
     CHECK_RETURN_STATUS(s);
 
@@ -2707,6 +2907,9 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
       CHECK_RETURN_STATUS(s);
     }
   } else {
+    if (!candidate) {
+      artifact_guard.track_new_directory(new_invert_index_path);
+    }
     new_scalar_indexer = InvertedIndexer::CreateAndOpen(
         collection_schema_->name(), new_invert_index_path, true, fields, false);
     if (!new_scalar_indexer) {
@@ -2759,14 +2962,15 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
     return SyncDirectoryTree(ailego::FileHelper::PathFromUtf8(directory->root));
   }
   *scalar_indexer = std::move(new_scalar_indexer);
+  artifact_guard.release_to(unpublished_artifacts);
 
   return Status::OK();
 }
 
-Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
-                                      SegmentMeta::Ptr *segment_meta,
-                                      InvertedIndexer::Ptr *scalar_indexer,
-                                      fts::FtsFileOwner::Pointer *candidate) {
+Status SegmentImpl::drop_scalar_index(
+    const std::vector<std::string> &columns, SegmentMeta::Ptr *segment_meta,
+    InvertedIndexer::Ptr *scalar_indexer, fts::FtsFileOwner::Pointer *candidate,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   // validate
   for (const auto &column : columns) {
     auto field = collection_schema_->get_field(column);
@@ -2809,6 +3013,10 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
     return directory.error();
   }
   const auto &new_invert_index_path = directory->db;
+  UnpublishedArtifactGuard artifact_guard;
+  if (!candidate) {
+    artifact_guard.track_new_directory(new_invert_index_path);
+  }
   auto s = invert_indexers_->create_snapshot(new_invert_index_path);
   CHECK_RETURN_STATUS(s);
 
@@ -2849,6 +3057,7 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
     return SyncDirectoryTree(ailego::FileHelper::PathFromUtf8(directory->root));
   }
   *scalar_indexer = std::move(new_scalar_indexer);
+  artifact_guard.release_to(unpublished_artifacts);
 
   return Status::OK();
 }
@@ -2857,6 +3066,9 @@ Status SegmentImpl::reload_scalar_index(
     const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
     const InvertedIndexer::Ptr &scalar_indexer) {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
   invalidate_fetch_projection();
   auto previous_metadata = std::exchange(segment_meta_, segment_meta);
@@ -2886,26 +3098,64 @@ Status SegmentImpl::reload_scalar_index(
 }
 
 Status SegmentImpl::dump() {
-  // Exclusive: flush() below resets memory_store_ and rewrites persist_stores_,
-  // the block metadata and the indexer maps. Lock order matches Insert (the
-  // caller already holds the collection's exclusive write_mtx_).
-  std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  FtsIndexer::Ptr fts_to_seal;
+  {
+    // Exclusive: flush() below resets memory_store_ and rewrites
+    // persist_stores_, the block metadata and the indexer maps. Lock order
+    // matches Insert (the caller already holds the collection's exclusive
+    // write_mtx_).
+    std::lock_guard<std::shared_mutex> lock(seg_mtx_);
 
-  if (sealed_) {
-    return Status::NotSupported("Segment has been dumped.");
-  }
-  auto s = flush_unsafe();
-  CHECK_RETURN_STATUS(s);
+    if (sealed_ || sealing_) {
+      return Status::NotSupported("Segment has been dumped.");
+    }
 
-  if (invert_indexers_) {
-    s = invert_indexers_->seal();
+    auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);
+
+    if (invert_indexers_) {
+      s = invert_indexers_->seal();
+      CHECK_RETURN_STATUS(s);
+    }
+
+    if (!has_fts_ || !fts_indexer_) {
+      sealed_ = true;
+      return Status::OK();
+    }
+
+    // Only set sealing_ right before releasing seg_mtx_ for FTS sealing:
+    // exclusive seg_mtx_ already serializes everything above, so an exception
+    // in flush_unsafe() or invert_indexers_->seal() cannot leave sealing_ set.
+    fts_to_seal = fts_indexer_;
+    sealing_ = true;
   }
 
-  s = dump_fts_indexers();
-  CHECK_RETURN_STATUS(s);
+  // Seal FTS indexers outside seg_mtx_: FtsColumnIndexer::reset_side_cfs()
+  // waits for active Roaring TermDocIterators (cf_counter_ == 0), whose
+  // filter callbacks (e.g. DocFilter::is_matched_by_forward_filter() when
+  // invert_to_forward_scan_ratio == 0) may acquire shared seg_mtx_ via
+  // Segment::fetch(). sealing_ remains true so mutators cannot write to this
+  // segment while sealing is in progress.
+  bool finished = false;
+  auto reset_sealing = ailego::ScopeGuard::Make([&]() {
+    if (!finished) {
+      std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+      sealing_ = false;
+    }
+  });
 
-  sealed_ = true;
+  auto s = dump_fts_indexers(fts_to_seal);
+
+  {
+    std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+    sealing_ = false;
+    finished = true;
+    CHECK_RETURN_STATUS(s);
+    if (closed_) {
+      return Status::NotSupported("Segment is closed.");
+    }
+    sealed_ = true;
+  }
 
   return Status::OK();
 }
@@ -3203,6 +3453,9 @@ void SegmentImpl::remove_writing_forward_block() {
 
 Status SegmentImpl::flush() {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   return flush_unsafe();
 }
 
@@ -3320,10 +3573,13 @@ Status SegmentImpl::flush_checkpoint(bool durable,
     }
   }
 
-  // These stores already contain the WAL operations. Syncing them can be
-  // retried with the same epoch, without advancing the forward writer.
-  auto s = flush_checkpoint_indexes();
-  CHECK_RETURN_STATUS(s);
+  Status s;
+  if (epoch) {
+    // These stores already contain the WAL operations. Syncing them can be
+    // retried with the same epoch, without advancing the forward writer.
+    s = flush_checkpoint_indexes();
+    CHECK_RETURN_STATUS(s);
+  }
 
   uint32_t delete_snapshot_path_suffix = UINT32_MAX;
   if (delete_store_) {
@@ -3368,13 +3624,17 @@ Status SegmentImpl::flush_checkpoint(bool durable,
   const bool has_forward_rows = memory_store_ && block.doc_count() != 0;
   // Arrow can write part of a record batch and vector backends can advance
   // during flush. Once such a writer starts, recover failures with the old
-  // manifest and WAL. Delete-only epochs leave those writers untouched.
+  // manifest and WAL — unless close(keep_batches=true) finished cleanly and
+  // only opening the immutable reader failed before state publication.
+  bool forward_writer_dirty = false;
+  bool forward_switched = false;
   AILEGO_DEFER([&] {
-    if (epoch && has_forward_rows && !committed) {
+    if (epoch && !committed && (forward_writer_dirty || forward_switched)) {
       version_manager_->mark_requires_recovery();
     }
   });
   if (!epoch || has_forward_rows) {
+    forward_writer_dirty = has_forward_rows;
     if (memory_store_) {
       s = memory_store_->flush();
       CHECK_RETURN_STATUS(s);
@@ -3397,20 +3657,56 @@ Status SegmentImpl::flush_checkpoint(bool durable,
     }
   }
 
+  if (!epoch) {
+    s = flush_checkpoint_indexes();
+    CHECK_RETURN_STATUS(s);
+  }
+
+  // Keep batches readable until the persisted reader opens.
+  BaseForwardStore::Ptr persist_store;
   if (has_forward_rows) {
-    // update segment meta with memory components
     finishing_memory_block_ = true;
-    s = finish_memory_components(hook);
+    s = memory_store_->close(/*keep_batches=*/true);
+    CHECK_RETURN_STATUS(s);
+    // The forward writer closed cleanly and batches remain readable in memory,
+    // so an open-reader failure below can safely retry without losing rows.
+    forward_writer_dirty = false;
+    const auto file = FileHelper::MakeForwardBlockPath(path_, id(), block.id_,
+                                                       !options_.enable_mmap_);
+    if (hook) {
+      s = hook(DurableFile::Stage::kOpenReader, file);
+      CHECK_RETURN_STATUS(s);
+    }
+    if (options_.enable_mmap_) {
+      persist_store = std::make_shared<MmapForwardStore>(file);
+    } else {
+      persist_store = std::make_shared<BufferPoolForwardStore>(file);
+    }
+    s = persist_store->open();
     CHECK_RETURN_STATUS(s);
   }
 
   // Failed writes can consume IDs too. Start replay at the same ID the
   // writer will use for the first row after this checkpoint.
   const auto next_doc_id = doc_id_allocator_.load();
+  std::optional<BlockMeta> next_writing_block;
   if (has_forward_rows || next_doc_id != block.min_doc_id_) {
-    const auto block_id = allocate_block_id();
-    segment_meta_->set_writing_forward_block(
-        {block_id, BlockType::SCALAR, next_doc_id, 0, 0, block.columns_});
+    next_writing_block.emplace(0, BlockType::SCALAR, next_doc_id, 0, 0,
+                               block.columns_);
+  }
+
+  if (has_forward_rows) {
+    if (next_writing_block) {
+      next_writing_block->set_id(allocate_block_id());
+    }
+    // Stage all allocations before releasing memory_store_ so an exception
+    // leaves pending batches readable and retryable.
+    s = finish_memory_components(std::move(persist_store), next_writing_block);
+    CHECK_RETURN_STATUS(s);
+    forward_switched = true;
+  } else if (next_writing_block) {
+    next_writing_block->set_id(allocate_block_id());
+    segment_meta_->set_writing_forward_block(std::move(*next_writing_block));
   }
   finishing_memory_block_ = false;
 
@@ -4385,25 +4681,42 @@ arrow::Result<ExecBatchPtr> SegmentImpl::fetch_exec_unsafe(
 
 RecordBatchReaderPtr SegmentImpl::scan(
     const std::vector<std::string> &columns) const {
-  if (!validate(columns)) {
+  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+  if (closed_ || !validate(columns)) {
     return nullptr;
   }
 
-  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-
   const std::vector<BlockMeta> &scalar_blocks =
       get_persist_block_metas(BlockType::SCALAR);
+  if (scalar_blocks.size() != persist_stores_.size()) {
+    LOG_ERROR(
+        "Scalar block metadata count (%zu) does not match persist stores (%zu)",
+        scalar_blocks.size(), persist_stores_.size());
+    return nullptr;
+  }
 
   std::map<std::pair<int64_t, int64_t>,
            std::vector<std::shared_ptr<arrow::ipc::RecordBatchReader>>>
       block_groups;
+  std::map<std::pair<int64_t, int64_t>, std::unordered_set<std::string>>
+      covered_columns;
+  std::set<std::pair<int64_t, int64_t>> expected_ranges;
   bool emit_segment_row_id =
       std::find(columns.begin(), columns.end(), LOCAL_ROW_ID) != columns.end();
+  std::vector<std::string> requested_non_virtual_cols;
+  for (const auto &col : columns) {
+    if (col != LOCAL_ROW_ID) {
+      requested_non_virtual_cols.push_back(col);
+    }
+  }
 
-  for (size_t i = 0; i < scalar_blocks.size() && i < persist_stores_.size();
-       ++i) {
+  for (size_t i = 0; i < scalar_blocks.size(); ++i) {
     const auto &block = scalar_blocks[i];
     const auto &store = persist_stores_[i];
+    auto key = std::make_pair(block.min_doc_id(), block.max_doc_id());
+    if (block.doc_count() > 0) {
+      expected_ranges.insert(key);
+    }
 
     std::vector<std::string> interested_cols;
     for (const auto &col : columns) {
@@ -4411,7 +4724,10 @@ RecordBatchReaderPtr SegmentImpl::scan(
         interested_cols.push_back(col);
       }
     }
-    if (interested_cols.empty() && emit_segment_row_id) {
+    // DDL add_column blocks contain only the added column and legitimately lack
+    // GLOBAL_DOC_ID; only add GLOBAL_DOC_ID when this block actually stores it.
+    if (interested_cols.empty() && emit_segment_row_id &&
+        block.contain_column(GLOBAL_DOC_ID)) {
       interested_cols.push_back(GLOBAL_DOC_ID);
     }
 
@@ -4421,14 +4737,22 @@ RecordBatchReaderPtr SegmentImpl::scan(
 
     auto reader = store->scan(interested_cols);
     if (!reader) {
-      continue;
+      LOG_ERROR("Failed to create scan reader for persist block %zu", i);
+      return nullptr;
     }
 
-    auto key = std::make_pair(block.min_doc_id(), block.max_doc_id());
+    auto &covered = covered_columns[key];
+    for (const auto &col : interested_cols) {
+      covered.insert(col);
+    }
     block_groups[key].push_back(std::move(reader));
   }
 
   if (memory_store_ && memory_store_->num_rows() > 0) {
+    if (!segment_meta_->has_writing_forward_block()) {
+      LOG_ERROR("Memory forward store has rows without writing block metadata");
+      return nullptr;
+    }
     std::vector<std::string> memory_scan_columns;
     for (const auto &col : columns) {
       if (col != LOCAL_ROW_ID) {
@@ -4439,10 +4763,44 @@ RecordBatchReaderPtr SegmentImpl::scan(
       memory_scan_columns.push_back(GLOBAL_DOC_ID);
     }
     auto reader = memory_store_->scan(memory_scan_columns);
-    if (reader) {
-      auto &mem_block = segment_meta_->writing_forward_block().value();
-      auto key = std::make_pair(mem_block.min_doc_id(), mem_block.max_doc_id());
-      block_groups[key].push_back(std::move(reader));
+    if (!reader) {
+      LOG_ERROR("Failed to create scan reader for memory forward store");
+      return nullptr;
+    }
+    auto &mem_block = segment_meta_->writing_forward_block().value();
+    auto key = std::make_pair(mem_block.min_doc_id(), mem_block.max_doc_id());
+    expected_ranges.insert(key);
+    auto &covered = covered_columns[key];
+    for (const auto &col : memory_scan_columns) {
+      covered.insert(col);
+    }
+    block_groups[key].push_back(std::move(reader));
+  }
+
+  // Non-empty segments must produce readers covering every doc range and every
+  // requested non-virtual column so missing metadata cannot yield truncated or
+  // empty scans.
+  if (!doc_ids_.empty() && block_groups.empty()) {
+    LOG_ERROR("Non-empty segment (%zu docs) produced no scan readers",
+              doc_ids_.size());
+    return nullptr;
+  }
+  for (const auto &range : expected_ranges) {
+    auto group_it = block_groups.find(range);
+    if (group_it == block_groups.end() || group_it->second.empty()) {
+      LOG_ERROR("Missing scan readers for doc range [%lld, %lld]",
+                static_cast<long long>(range.first),
+                static_cast<long long>(range.second));
+      return nullptr;
+    }
+    const auto &covered = covered_columns[range];
+    for (const auto &col : requested_non_virtual_cols) {
+      if (covered.find(col) == covered.end()) {
+        LOG_ERROR("Requested column '%s' missing in doc range [%lld, %lld]",
+                  col.c_str(), static_cast<long long>(range.first),
+                  static_cast<long long>(range.second));
+        return nullptr;
+      }
     }
   }
 
@@ -4473,13 +4831,15 @@ RecordBatchReaderPtr SegmentImpl::scan(
     auto &&readers = std::move(kv.second);
     auto merging_reader =
         ColumnMergingReader::Make(target_schema, std::move(readers));
-    if (merging_reader) {
-      merged_readers.push_back(std::move(merging_reader));
+    if (!merging_reader) {
+      LOG_ERROR("Failed to create ColumnMergingReader for segment scan");
+      return nullptr;
     }
+    merged_readers.push_back(std::move(merging_reader));
   }
 
   return std::make_shared<CombinedRecordBatchReader>(std::move(merged_readers),
-                                                     columns);
+                                                     columns, target_schema);
 }
 
 
@@ -4489,12 +4849,13 @@ RecordBatchReaderPtr SegmentImpl::scan(
 
 SegmentImpl::CombinedRecordBatchReader::CombinedRecordBatchReader(
     std::vector<std::shared_ptr<arrow::RecordBatchReader>> readers,
-    const std::vector<std::string> &columns)
+    const std::vector<std::string> &columns,
+    const std::shared_ptr<arrow::Schema> &target_schema)
     : readers_(std::move(readers)),
       current_reader_index_(0),
       next_segment_row_id_to_emit_(0) {
-  if (!readers_.empty()) {
-    auto schema = readers_[0]->schema();
+  auto schema = !readers_.empty() ? readers_[0]->schema() : target_schema;
+  if (schema) {
     std::vector<std::shared_ptr<arrow::Field>> selected_fields;
     for (size_t i = 0; i < columns.size(); ++i) {
       auto &col_name = columns[i];
@@ -4660,39 +5021,202 @@ Status SegmentImpl::insert_array_to_invert_indexer(
 }
 
 
-Status SegmentImpl::reopen_invert_indexer(bool read_only) {
-  const auto &blocks = segment_meta_->persisted_blocks();
-  auto block = std::find_if(blocks.begin(), blocks.end(), [](const auto &b) {
-    return b.type() == BlockType::SCALAR_INDEX;
-  });
-  if (block == blocks.end()) {
-    return Status::NotFound("Missing scalar index block");
+Status SegmentImpl::prepare_column_change(
+    const std::string &old_column_name, const FieldSchema *old_field_schema,
+    const FieldSchema::Ptr &new_column_schema,
+    const std::shared_ptr<arrow::ChunkedArray> &new_column,
+    const std::vector<BlockMeta> &new_blocks, PendingColumn &pending) {
+  pending.next_meta = std::make_shared<SegmentMeta>(*segment_meta_);
+  pending.next_schema = std::make_shared<CollectionSchema>(*collection_schema_);
+  Status s;
+  if (!new_column_schema) {
+    s = pending.next_schema->drop_field(old_column_name);
+  } else if (old_field_schema) {
+    s = pending.next_schema->alter_field(old_column_name, new_column_schema);
+  } else {
+    s = pending.next_schema->add_field(new_column_schema);
   }
-  const auto directory = ScalarIndexDirectory::ForBlock(seg_path_, *block);
-  const auto &invert_index_path = directory.db;
+  CHECK_RETURN_STATUS(s);
 
-  // build invert index fields
-  std::vector<std::string> inverted_field_names;
-  auto inverted_fields_ptr = collection_schema_->invert_fields();
-  std::vector<FieldSchema> inverted_fields;
-  for (auto field : inverted_fields_ptr) {
-    inverted_fields.push_back(*field);
-    inverted_field_names.push_back(field->name());
+  pending.next_persist_stores = persist_stores_;
+  if (old_field_schema) {
+    auto &persisted_blocks = pending.next_meta->persisted_blocks();
+    std::vector<int> del_block_idx;
+    for (size_t idx = 0; idx < persisted_blocks.size(); ++idx) {
+      auto &block = persisted_blocks[idx];
+      if (block.type() == BlockType::SCALAR &&
+          block.contain_column(old_column_name)) {
+        if (block.columns_.size() > 1) {
+          block.del_column(old_column_name);
+        } else {
+          del_block_idx.push_back(static_cast<int>(idx));
+        }
+      }
+    }
+    for (int i = static_cast<int>(del_block_idx.size()) - 1; i >= 0; --i) {
+      const int idx = del_block_idx[i];
+      const BlockID del_id = persisted_blocks[idx].id_;
+      pending.retired_files.push_back(FileHelper::MakeForwardBlockPath(
+          path_, id(), del_id, !options_.enable_mmap_));
+      persisted_blocks.erase(persisted_blocks.begin() + idx);
+    }
+
+    const auto &local_blocks = get_persist_block_metas(BlockType::SCALAR);
+    std::vector<int> del_local_idx;
+    for (size_t idx = 0; idx < local_blocks.size(); ++idx) {
+      const auto &block = local_blocks[idx];
+      if (block.contain_column(old_column_name) && block.columns_.size() == 1) {
+        del_local_idx.push_back(static_cast<int>(idx));
+      }
+    }
+    for (int i = static_cast<int>(del_local_idx.size()) - 1; i >= 0; --i) {
+      pending.next_persist_stores.erase(pending.next_persist_stores.begin() +
+                                        del_local_idx[i]);
+    }
   }
 
-  // reopen invert indexer with read_only false
-  invert_indexers_.reset();
-  invert_indexers_ = InvertedIndexer::CreateAndOpen(collection_schema_->name(),
-                                                    invert_index_path, false,
-                                                    inverted_fields, read_only);
-  if (!invert_indexers_) {
-    LOG_ERROR("Failed to create scalar indexer");
-    return Status::InternalError("Failed to create scalar indexer");
+  for (const auto &block : new_blocks) {
+    const std::string file = FileHelper::MakeForwardBlockPath(
+        path_, id(), block.id_, !options_.enable_mmap_);
+    BaseForwardStore::Ptr store;
+    if (options_.enable_mmap_) {
+      store = std::make_shared<MmapForwardStore>(file);
+    } else {
+      store = std::make_shared<BufferPoolForwardStore>(file);
+    }
+    s = store->open();
+    CHECK_RETURN_STATUS(s);
+    pending.next_persist_stores.push_back(std::move(store));
+    pending.next_meta->add_persisted_block(block);
   }
+
+  // Build any inverted index changes in an independent directory so live
+  // indexers stay untouched until manifest commit, and release `new_column`
+  // immediately when Prepare returns.
+  const bool had_old_col_index =
+      old_field_schema && old_field_schema->has_invert_index();
+  const bool want_new_col_index =
+      new_column_schema && new_column_schema->has_invert_index();
+  auto make_scalar_index_block = [&](BlockID block_id,
+                                     std::vector<std::string> cols) {
+    BlockMeta block;
+    block.set_id(block_id);
+    block.set_type(BlockType::SCALAR_INDEX);
+    if (!doc_ids_.empty()) {
+      block.set_doc_count(doc_ids_.size());
+      block.set_min_doc_id(doc_ids_.front());
+      block.set_max_doc_id(doc_ids_.back());
+    }
+    block.set_columns(std::move(cols));
+    return block;
+  };
+  auto collect_invert_names = [](const CollectionSchema &schema) {
+    std::vector<std::string> names;
+    for (const auto &field : schema.invert_fields()) {
+      names.push_back(field->name());
+    }
+    return names;
+  };
+  auto collect_invert_fields = [](const CollectionSchema &schema) {
+    std::vector<FieldSchema> fields;
+    for (const auto &field : schema.invert_fields()) {
+      fields.push_back(*field);
+    }
+    return fields;
+  };
+
+  if (want_new_col_index) {
+    const BlockID new_block_id = allocate_block_id();
+    const std::string new_invert_index_path =
+        FileHelper::MakeInvertIndexPath(path_, id(), new_block_id);
+    if (invert_indexers_) {
+      pending.unpublished_artifacts.track_new_directory(new_invert_index_path);
+      s = invert_indexers_->create_snapshot(new_invert_index_path);
+      CHECK_RETURN_STATUS(s);
+
+      auto existing_fields = collect_invert_fields(*collection_schema_);
+      pending.next_indexer = InvertedIndexer::CreateAndOpen(
+          collection_schema_->name(), new_invert_index_path, false,
+          existing_fields, false);
+      if (!pending.next_indexer) {
+        LOG_ERROR("Failed to create scalar indexer");
+        return Status::InternalError("Failed to create scalar indexer");
+      }
+      if (had_old_col_index) {
+        s = pending.next_indexer->remove_column_indexer(old_column_name);
+        CHECK_RETURN_STATUS(s);
+      }
+      s = pending.next_indexer->create_column_indexer(*new_column_schema);
+      CHECK_RETURN_STATUS(s);
+      pending.retired_dirs.push_back(invert_indexers_->working_dir());
+    } else {
+      pending.unpublished_artifacts.track_new_directory(new_invert_index_path);
+      pending.next_indexer = InvertedIndexer::CreateAndOpen(
+          collection_schema_->name(), new_invert_index_path, true,
+          {*new_column_schema}, false);
+      if (!pending.next_indexer) {
+        LOG_ERROR("Failed to create scalar indexer");
+        return Status::InternalError("Failed to create scalar indexer");
+      }
+    }
+
+    auto column_indexer = (*pending.next_indexer)[new_column_schema->name()];
+    s = insert_array_to_invert_indexer(new_column_schema, new_column,
+                                       &column_indexer);
+    CHECK_RETURN_STATUS(s);
+    s = pending.next_indexer->seal({new_column_schema->name()});
+    CHECK_RETURN_STATUS(s);
+
+    pending.next_meta->remove_scalar_index_block();
+    pending.next_meta->add_persisted_block(make_scalar_index_block(
+        new_block_id, collect_invert_names(*pending.next_schema)));
+    pending.replace_indexer = true;
+  } else if (had_old_col_index && invert_indexers_) {
+    auto remaining_names = collect_invert_names(*pending.next_schema);
+    pending.retired_dirs.push_back(invert_indexers_->working_dir());
+    pending.next_meta->remove_scalar_index_block();
+    pending.replace_indexer = true;
+
+    if (!remaining_names.empty()) {
+      const BlockID new_block_id = allocate_block_id();
+      const std::string new_invert_index_path =
+          FileHelper::MakeInvertIndexPath(path_, id(), new_block_id);
+      pending.unpublished_artifacts.track_new_directory(new_invert_index_path);
+      s = invert_indexers_->create_snapshot(new_invert_index_path);
+      CHECK_RETURN_STATUS(s);
+
+      auto existing_fields = collect_invert_fields(*collection_schema_);
+      pending.next_indexer = InvertedIndexer::CreateAndOpen(
+          collection_schema_->name(), new_invert_index_path, false,
+          existing_fields, false);
+      if (!pending.next_indexer) {
+        LOG_ERROR("Failed to create scalar indexer");
+        return Status::InternalError("Failed to create scalar indexer");
+      }
+      s = pending.next_indexer->remove_column_indexer(old_column_name);
+      CHECK_RETURN_STATUS(s);
+
+      std::vector<std::string> unsealed;
+      for (const auto &name : remaining_names) {
+        auto col_indexer = (*pending.next_indexer)[name];
+        if (col_indexer && !col_indexer->is_sealed()) {
+          unsealed.push_back(name);
+        }
+      }
+      s = unsealed.empty() ? pending.next_indexer->flush()
+                           : pending.next_indexer->seal(unsealed);
+      CHECK_RETURN_STATUS(s);
+
+      pending.next_meta->add_persisted_block(
+          make_scalar_index_block(new_block_id, std::move(remaining_names)));
+    }
+  }
+
+  pending.next_block_state = build_persist_block_state(*pending.next_meta);
   return Status::OK();
 }
 
-Result<Segment::PreparedColumnChange> SegmentImpl::prepare_column_change(
+Result<Segment::PreparedColumnCopy> SegmentImpl::prepare_column_change(
     SegmentID target, const std::function<Status(Segment *)> &change) {
   if (!version_manager_ || memory_store_ || target == id()) {
     return tl::make_unexpected(Status::FailedPrecondition(
@@ -4817,15 +5341,83 @@ Result<Segment::PreparedColumnChange> SegmentImpl::prepare_column_change(
   if (!opened) {
     return tl::make_unexpected(opened.error());
   }
-  return PreparedColumnChange{std::move(*opened), std::move(owner)};
+  return PreparedColumnCopy{std::move(*opened), std::move(owner)};
+}
+
+void SegmentImpl::publish_prepared_column(PendingColumn &pending) noexcept {
+  // Perform only noexcept state swaps here. Replaced stores/indexers remain in
+  // `pending` and optional read states are rebuilt after all segments publish.
+  static_assert(noexcept(segment_meta_->swap_block_meta(*pending.next_meta)));
+  static_assert(noexcept(persist_stores_.swap(pending.next_persist_stores)));
+  static_assert(noexcept(collection_schema_.swap(pending.next_schema)));
+  static_assert(noexcept(persist_block_state_.swap(pending.next_block_state)));
+  static_assert(noexcept(invert_indexers_.swap(pending.next_indexer)));
+  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
+  persisted_read_state_.reset();
+  persist_stores_.swap(pending.next_persist_stores);
+  // Swap only block metadata in place so callers holding segment->meta() see
+  // the published blocks without writing immutable id_.
+  segment_meta_->swap_block_meta(*pending.next_meta);
+  pending.next_meta = segment_meta_;
+  collection_schema_.swap(pending.next_schema);
+  persist_block_state_.swap(pending.next_block_state);
+  if (pending.replace_indexer) {
+    invert_indexers_.swap(pending.next_indexer);
+  }
+  invalidate_fetch_projection();
+}
+
+void SegmentImpl::rebuild_prepared_read_state() noexcept {
+  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
+  publish_persisted_read_state();
+}
+
+void SegmentImpl::release_prepared_column_handles(
+    PendingColumn &pending) noexcept {
+  pending.next_persist_stores.clear();
+  pending.next_indexer.reset();
+  pending.next_block_state.reset();
+  pending.next_schema.reset();
+}
+
+void SegmentImpl::retire_prepared_column(PendingColumn &pending) noexcept {
+  // Drop replaced handles before retiring old files/dirs (required on Windows).
+  release_prepared_column_handles(pending);
+  for (const auto &file : pending.retired_files) {
+    try {
+      if (!FileHelper::RemoveFile(file)) {
+        LOG_WARN("Failed to remove retired forward store file: %s",
+                 file.c_str());
+      }
+    } catch (...) {
+    }
+  }
+  for (const auto &dir : pending.retired_dirs) {
+    try {
+      if (!FileHelper::RemoveDirectory(dir)) {
+        LOG_WARN("Failed to remove retired scalar index directory: %s",
+                 dir.c_str());
+      }
+    } catch (...) {
+    }
+  }
+  pending.retired_files.clear();
+  pending.retired_dirs.clear();
 }
 
 Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
                                const std::string &expression,
-                               const AddColumnOptions & /*options*/) {
+                               const AddColumnOptions & /*options*/,
+                               PreparedColumnChange *prepared) {
   if (memory_store_) {
     return Status::NotSupported(
         "Add column is not supported for segment with memory store");
+  }
+  {
+    std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+    if (sealing_) {
+      return Status::NotSupported("Segment is being dumped.");
+    }
   }
 
   global_init();
@@ -4911,106 +5503,34 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
   }
 
   std::vector<BlockMeta> new_blocks;
+  auto pending = std::make_shared<PendingColumn>();
   status = WriteColumnInBlocks(
       column_schema->name(), new_column, filter_column_blocks, path_,
       segment_meta_->id(), [this]() { return allocate_block_id(); },
-      !options_.enable_mmap_, &new_blocks);
+      !options_.enable_mmap_, &new_blocks, &pending->unpublished_artifacts);
   if (!status.ok()) {
     return Status::InternalError(status.message());
   }
 
-  // create persist scalar indexer
-  if (column_schema->has_invert_index()) {
-    if (invert_indexers_) {
-      auto s = reopen_invert_indexer();
-      CHECK_RETURN_STATUS(s);
-
-      s = invert_indexers_->create_column_indexer(*column_schema);
-      CHECK_RETURN_STATUS(s);
-
-      // update segment meta
-      auto &persist_blocks = segment_meta_->persisted_blocks();
-      for (auto &block : persist_blocks) {
-        if (block.type() == BlockType::SCALAR_INDEX) {
-          block.add_column(column_schema->name());
-          break;
-        }
-      }
-    } else {
-      auto new_block_id = allocate_block_id();
-      std::string new_invert_index_path =
-          FileHelper::MakeInvertIndexPath(path_, id(), new_block_id);
-
-      invert_indexers_ = InvertedIndexer::CreateAndOpen(
-          collection_schema_->name(), new_invert_index_path, true,
-          {*column_schema}, false);
-      if (!invert_indexers_) {
-        LOG_ERROR("Failed to create scalar indexer");
-        return Status::InternalError("Failed to create scalar indexer");
-      }
-
-      // update segment meta
-      BlockMeta block;
-      block.set_id(new_block_id);
-      block.set_type(BlockType::SCALAR_INDEX);
-      block.set_doc_count(new_column->length());
-      block.set_min_doc_id(doc_ids_.front());
-      block.set_max_doc_id(doc_ids_.back());
-      block.set_columns({column_schema->name()});
-
-      segment_meta_->add_persisted_block(block);
-    }
-
-    auto column_indexer = (*invert_indexers_)[column_schema->name()];
-    auto s = insert_array_to_invert_indexer(column_schema, new_column,
-                                            &column_indexer);
-    CHECK_RETURN_STATUS(s);
-    s = invert_indexers_->seal({column_schema->name()});
-    CHECK_RETURN_STATUS(s);
-  }
-
-  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
-  // Release the mapped columns before files are removed. On every return,
-  // including failures, recompute block offsets from the meta and republish,
-  // so a failed DDL cannot leave the segment without a state. The guard is
-  // destroyed before the lock.
-  persisted_read_state_.reset();
-  AILEGO_DEFER([this]() {
-    fresh_persist_block_offset();
-    publish_persisted_read_state();
-  });
-  // create and append persist scalar indexer
-  for (auto &block : new_blocks) {
-    auto forward_path = FileHelper::MakeForwardBlockPath(
-        path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
-
-    BaseForwardStore::Ptr forward_store;
-    if (options_.enable_mmap_) {
-      forward_store = std::make_shared<MmapForwardStore>(forward_path);
-    } else {
-      forward_store = std::make_shared<BufferPoolForwardStore>(forward_path);
-    }
-    auto s = forward_store->open();
-    CHECK_RETURN_STATUS(s);
-    persist_stores_.push_back(forward_store);
-    segment_meta_->add_persisted_block(block);
-  }
-
-  // collection_schema append new field
-  auto s = collection_schema_->add_field(column_schema);
+  auto s = prepare_column_change("", nullptr, column_schema, new_column,
+                                 new_blocks, *pending);
   CHECK_RETURN_STATUS(s);
-  invalidate_fetch_projection();
-
-  return Status::OK();
+  return finish_column_change(pending, prepared);
 }
-
 
 Status SegmentImpl::alter_column(const std::string &column_name,
                                  const FieldSchema::Ptr &new_column_schema,
-                                 const AlterColumnOptions & /*options*/) {
+                                 const AlterColumnOptions & /*options*/,
+                                 PreparedColumnChange *prepared) {
   if (memory_store_) {
     return Status::NotSupported(
         "Add column is not supported for segment with memory store");
+  }
+  {
+    std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+    if (sealing_) {
+      return Status::NotSupported("Segment is being dumped.");
+    }
   }
 
   global_init();
@@ -5065,283 +5585,69 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   auto new_column = result_table->column(0);
 
   std::vector<BlockMeta> new_blocks;
+  auto pending = std::make_shared<PendingColumn>();
   auto status = WriteColumnInBlocks(
       new_column_name, new_column, filter_column_blocks, path_,
       segment_meta_->id(), [this]() { return allocate_block_id(); },
-      !options_.enable_mmap_, &new_blocks);
+      !options_.enable_mmap_, &new_blocks, &pending->unpublished_artifacts);
   if (!status.ok()) {
     return Status::InternalError(status.message());
   }
 
-  if (new_column_schema->has_invert_index()) {
-    if (invert_indexers_) {
-      auto s = reopen_invert_indexer();
-      CHECK_RETURN_STATUS(s);
-
-      s = invert_indexers_->remove_column_indexer(column_name);
-      CHECK_RETURN_STATUS(s);
-
-      s = invert_indexers_->create_column_indexer(*new_column_schema);
-      CHECK_RETURN_STATUS(s);
-
-      // update segment meta
-      auto &persist_blocks = segment_meta_->persisted_blocks();
-      for (auto &block : persist_blocks) {
-        if (block.type() == BlockType::SCALAR_INDEX) {
-          block.del_column(old_field_schema->name());
-          block.add_column(new_column_schema->name());
-          break;
-        }
-      }
-    } else {
-      auto new_block_id = allocate_block_id();
-      std::string new_invert_index_path =
-          FileHelper::MakeInvertIndexPath(path_, id(), new_block_id);
-
-      invert_indexers_ = InvertedIndexer::CreateAndOpen(
-          collection_schema_->name(), new_invert_index_path, true,
-          {*new_column_schema}, false);
-      if (!invert_indexers_) {
-        LOG_ERROR("Failed to create scalar indexer");
-        return Status::InternalError("Failed to create scalar indexer");
-      }
-
-      // update segment meta
-      BlockMeta block;
-      block.set_id(new_block_id);
-      block.set_type(BlockType::SCALAR_INDEX);
-      block.set_doc_count(new_column->length());
-      block.set_min_doc_id(doc_ids_.front());
-      block.set_max_doc_id(doc_ids_.back());
-      block.set_columns({new_column_schema->name()});
-
-      segment_meta_->add_persisted_block(block);
-    }
-
-    // insert data into new invert indexer
-    auto column_indexer = (*invert_indexers_)[new_column_schema->name()];
-    auto s = insert_array_to_invert_indexer(new_column_schema, new_column,
-                                            &column_indexer);
-    CHECK_RETURN_STATUS(s);
-    s = invert_indexers_->seal({new_column_schema->name()});
-    CHECK_RETURN_STATUS(s);
-  } else if (old_field_schema->has_invert_index()) {
-    // drop old invert indexer
-    auto s = reopen_invert_indexer();
-    CHECK_RETURN_STATUS(s);
-
-    s = invert_indexers_->remove_column_indexer(column_name);
-    CHECK_RETURN_STATUS(s);
-
-    auto &persist_blocks = segment_meta_->persisted_blocks();
-    for (auto &block : persist_blocks) {
-      if (block.type() == BlockType::SCALAR_INDEX) {
-        block.del_column(old_field_schema->name());
-        if (block.columns().empty()) {
-          segment_meta_->remove_block(block.id());
-        }
-        break;
-      }
-    }
-  }
-
-  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
-  // Release the mapped columns before files are removed. On every return,
-  // including failures, recompute block offsets from the meta and republish,
-  // so a failed DDL cannot leave the segment without a state. The guard is
-  // destroyed before the lock.
-  persisted_read_state_.reset();
-  AILEGO_DEFER([this]() {
-    fresh_persist_block_offset();
-    publish_persisted_read_state();
-  });
-  // update old block, remove column
-  std::vector<BlockMeta> &persisted_blocks = segment_meta_->persisted_blocks();
-  std::vector<int> will_del_block_idx;
-  for (size_t idx = 0; idx < persisted_blocks.size(); idx++) {
-    auto &block = persisted_blocks[idx];
-    if (block.type() == BlockType::SCALAR) {
-      if (block.contain_column(column_name)) {
-        if (block.columns_.size() > 1) {
-          block.del_column(column_name);
-        } else {
-          will_del_block_idx.push_back(idx);
-        }
-      }
-    }
-  }
-
-  // delete single block
-  std::vector<int> will_del_block_ids;
-  for (int i = static_cast<int>(will_del_block_idx.size()) - 1; i >= 0; i--) {
-    int idx = will_del_block_idx[i];
-    auto &block = persisted_blocks[idx];
-    will_del_block_ids.push_back(block.id_);
-    persisted_blocks.erase(persisted_blocks.begin() + idx);
-  }
-
-  std::vector<int> will_del_local_block_idx;
-  auto &local_blocks = get_persist_block_metas(BlockType::SCALAR);
-  for (size_t idx = 0; idx < local_blocks.size(); idx++) {
-    auto &block = local_blocks[idx];
-    if (block.contain_column(column_name)) {
-      if (block.columns_.size() == 1) {
-        will_del_local_block_idx.push_back(idx);
-      }
-    }
-  }
-
-  for (int idx = static_cast<int>(will_del_local_block_idx.size()) - 1;
-       idx >= 0; idx--) {
-    int local_idx = will_del_local_block_idx[idx];
-    persist_stores_.erase(persist_stores_.begin() + local_idx);
-  }
-
-  if (!options_.enable_mmap_) {
-    zvec::ailego::MemoryLimitPool::get_instance().init(
-        GlobalConfig::Instance().memory_limit_bytes());
-  }
-
-  // delete single column store file
-  for (auto block_id : will_del_block_ids) {
-    // delete forward store file
-    std::string filepath = FileHelper::MakeForwardBlockPath(
-        path_, meta()->id(), block_id, !options_.enable_mmap_);
-    if (!FileHelper::RemoveFile(filepath)) {
-      return Status::InternalError("remove ", filepath, " failed");
-    } else {
-      LOG_INFO("remove scalar store file: %s success", filepath.c_str());
-    }
-  }
-
-  // create and append persist scalar indexer
-  for (auto &block : new_blocks) {
-    auto forward_path = FileHelper::MakeForwardBlockPath(
-        path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
-
-    BaseForwardStore::Ptr forward_store;
-    if (options_.enable_mmap_) {
-      forward_store = std::make_shared<MmapForwardStore>(forward_path);
-    } else {
-      forward_store = std::make_shared<BufferPoolForwardStore>(forward_path);
-    }
-    auto s = forward_store->open();
-    CHECK_RETURN_STATUS(s);
-    persist_stores_.push_back(forward_store);
-    segment_meta_->add_persisted_block(block);
-  }
-
-  // collection_schema append new field
-  auto alter_status =
-      collection_schema_->alter_field(column_name, new_column_schema);
-  CHECK_RETURN_STATUS(alter_status);
-  invalidate_fetch_projection();
-
-  return Status::OK();
+  auto s =
+      prepare_column_change(column_name, old_field_schema, new_column_schema,
+                            new_column, new_blocks, *pending);
+  CHECK_RETURN_STATUS(s);
+  return finish_column_change(pending, prepared);
 }
 
-Status SegmentImpl::drop_column(const std::string &column_name) {
+Status SegmentImpl::drop_column(const std::string &column_name,
+                                PreparedColumnChange *prepared) {
   if (memory_store_) {
     return Status::NotSupported(
-        "Add column is not supported for segment with memory store");
+        "Drop column is not supported for segment with memory store");
   }
-
-  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
-  // Release the mapped columns before files are removed. On every return,
-  // including failures, recompute block offsets from the meta and republish,
-  // so a failed DDL cannot leave the segment without a state. The guard is
-  // destroyed before the lock.
-  persisted_read_state_.reset();
-  AILEGO_DEFER([this]() {
-    fresh_persist_block_offset();
-    publish_persisted_read_state();
-  });
-  // update old block, remove column
-  std::vector<BlockMeta> &persisted_blocks = segment_meta_->persisted_blocks();
-  std::vector<int> will_del_block_idx;
-  for (size_t idx = 0; idx < persisted_blocks.size(); idx++) {
-    auto &block = persisted_blocks[idx];
-    if (block.type() == BlockType::SCALAR) {
-      if (block.contain_column(column_name)) {
-        if (block.columns_.size() > 1) {
-          block.del_column(column_name);
-        } else {
-          will_del_block_idx.push_back(idx);
-        }
-      }
+  {
+    std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+    if (sealing_) {
+      return Status::NotSupported("Segment is being dumped.");
     }
   }
-
-  // delete single block
-  std::vector<int> will_del_block_ids;
-  for (int i = static_cast<int>(will_del_block_idx.size()) - 1; i >= 0; i--) {
-    int idx = will_del_block_idx[i];
-    auto &block = persisted_blocks[idx];
-    will_del_block_ids.push_back(block.id_);
-    persisted_blocks.erase(persisted_blocks.begin() + idx);
+  auto old_field = collection_schema_->get_forward_field(column_name);
+  if (!old_field) {
+    return Status::NotFound("Column not found: " + column_name);
   }
+  auto pending = std::make_shared<PendingColumn>();
+  auto s = prepare_column_change(column_name, old_field, nullptr, nullptr, {},
+                                 *pending);
+  CHECK_RETURN_STATUS(s);
+  return finish_column_change(pending, prepared);
+}
 
-  std::vector<int> will_del_local_block_idx;
-  auto &local_blocks = get_persist_block_metas(BlockType::SCALAR);
-  for (size_t idx = 0; idx < local_blocks.size(); idx++) {
-    auto &block = local_blocks[idx];
-    if (block.contain_column(column_name)) {
-      if (block.columns_.size() == 1) {
-        will_del_local_block_idx.push_back(idx);
-      }
-    }
+Status SegmentImpl::finish_column_change(
+    const std::shared_ptr<PendingColumn> &pending,
+    PreparedColumnChange *prepared) {
+  if (!prepared) {
+    pending->unpublished_artifacts.disarm();
+    publish_prepared_column(*pending);
+    rebuild_prepared_read_state();
+    retire_prepared_column(*pending);
+    return Status::OK();
   }
-
-  for (int idx = static_cast<int>(will_del_local_block_idx.size()) - 1;
-       idx >= 0; idx--) {
-    int local_idx = will_del_local_block_idx[idx];
-    persist_stores_.erase(persist_stores_.begin() + local_idx);
-  }
-
-  if (!options_.enable_mmap_) {
-    zvec::ailego::MemoryLimitPool::get_instance().init(
-        GlobalConfig::Instance().memory_limit_bytes());
-  }
-
-  // delete single column store file
-  for (auto block_id : will_del_block_ids) {
-    // delete forward store file
-    std::string filepath = FileHelper::MakeForwardBlockPath(
-        path_, meta()->id(), block_id, !options_.enable_mmap_);
-    if (!FileHelper::RemoveFile(filepath)) {
-      return Status::InternalError("remove ", filepath, " failed");
-    } else {
-      LOG_INFO("remove scalar store file: %s success", filepath.c_str());
-    }
-  }
-
-  auto old_field_schema = collection_schema_->get_forward_field(column_name);
-  if (old_field_schema->has_invert_index()) {
-    auto s = reopen_invert_indexer();
-    CHECK_RETURN_STATUS(s);
-
-    s = invert_indexers_->remove_column_indexer(old_field_schema->name());
-    CHECK_RETURN_STATUS(s);
-    invert_indexers_->flush();
-
-    auto &persist_blocks = segment_meta_->persisted_blocks();
-    for (auto &block : persist_blocks) {
-      if (block.type() == BlockType::SCALAR_INDEX) {
-        block.del_column(old_field_schema->name());
-        if (block.columns_.empty()) {
-          // remove block meta from segment meta
-          segment_meta_->remove_block(block.id_);
-        }
-        break;
-      }
-    }
-  }
-
-  // collection_schema append new field
-  auto alter_status = collection_schema_->drop_field(column_name);
-  CHECK_RETURN_STATUS(alter_status);
-  invalidate_fetch_projection();
-
+  prepared->meta = pending->next_meta;
+  prepared->disarm = [pending]() noexcept {
+    pending->unpublished_artifacts.disarm();
+  };
+  prepared->publish = [this, pending]() noexcept {
+    publish_prepared_column(*pending);
+  };
+  prepared->rebuild_read_state = [this]() noexcept {
+    rebuild_prepared_read_state();
+  };
+  prepared->release_handles = [pending]() noexcept {
+    release_prepared_column_handles(*pending);
+  };
+  prepared->retire = [pending]() noexcept { retire_prepared_column(*pending); };
   return Status::OK();
 }
 
@@ -5350,80 +5656,36 @@ Status SegmentImpl::drop_column(const std::string &column_name) {
 ////////////////////////////////////////////////////////////////////////////////////
 
 
-void SegmentImpl::fresh_persist_block_offset(bool appended_blocks) {
-  if (!appended_blocks) {
-    synced_block_count_ = 0;
-  }
-  // Clear
-  for (size_t i = 0; i <= static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE);
-       ++i) {
-    if (std::holds_alternative<std::vector<int>>(persist_block_offsets_[i])) {
-      std::get<std::vector<int>>(persist_block_offsets_[i]).clear();
-    } else if (std::holds_alternative<
-                   std::unordered_map<std::string, std::vector<int>>>(
-                   persist_block_offsets_[i])) {
-      std::get<std::unordered_map<std::string, std::vector<int>>>(
-          persist_block_offsets_[i])
-          .clear();
-    }
-    std::visit(
-        [](auto &&arg) {
-          using T = std::decay_t<decltype(arg)>;
-          if constexpr (std::is_same_v<T, std::vector<BlockMeta>> ||
-                        std::is_same_v<
-                            T, std::unordered_map<std::string,
-                                                  std::vector<BlockMeta>>>) {
-            arg.clear();
-          }
-        },
-        persist_block_metas_[i]);
-  }
-
-  for (const auto &block : segment_meta_->persisted_blocks()) {
+std::unique_ptr<SegmentImpl::PersistBlockState>
+SegmentImpl::build_persist_block_state(const SegmentMeta &meta) {
+  auto state = std::make_unique<PersistBlockState>();
+  auto *offsets = &state->offsets;
+  auto *metas = &state->metas;
+  for (const auto &block : meta.persisted_blocks()) {
     size_t type_index = static_cast<size_t>(block.type());
     if (block.type() == BlockType::SCALAR) {
       if (std::holds_alternative<std::vector<BlockMeta>>(
-              persist_block_metas_[type_index])) {
-        std::get<std::vector<BlockMeta>>(persist_block_metas_[type_index])
-            .push_back(block);
+              (*metas)[type_index])) {
+        std::get<std::vector<BlockMeta>>((*metas)[type_index]).push_back(block);
       } else {
-        persist_block_metas_[type_index] = std::vector<BlockMeta>{block};
-        persist_block_offsets_[type_index] = std::vector<int>();
+        (*metas)[type_index] = std::vector<BlockMeta>{block};
+        (*offsets)[type_index] = std::vector<int>();
       }
     } else if (block.type() == BlockType::VECTOR_INDEX ||
                block.type() == BlockType::VECTOR_INDEX_QUANTIZE) {
       if (block.columns().size() == 1) {
         auto column_name = block.columns()[0];
-        if (std::holds_alternative<
+        if (!std::holds_alternative<
                 std::unordered_map<std::string, std::vector<BlockMeta>>>(
-                persist_block_metas_[type_index])) {
-          auto block_map =
-              std::get<std::unordered_map<std::string, std::vector<BlockMeta>>>(
-                  persist_block_metas_[type_index]);
-          auto iter = block_map.find(column_name);
-          if (iter != block_map.end()) {
-            auto &block_metas = iter->second;
-            block_metas.push_back(block);
-          } else {
-            block_map.insert(
-                std::make_pair(column_name, std::vector<BlockMeta>{block}));
-            auto block_offsets_map =
-                std::get<std::unordered_map<std::string, std::vector<int>>>(
-                    persist_block_offsets_[type_index]);
-            block_offsets_map.insert(
-                std::make_pair(column_name, std::vector<int>()));
-          }
-
-          std::get<std::unordered_map<std::string, std::vector<BlockMeta>>>(
-              persist_block_metas_[type_index])[column_name]
-              .push_back(block);
-        } else {
-          std::unordered_map<std::string, std::vector<BlockMeta>> new_map;
-          new_map[column_name].push_back(block);
-          persist_block_metas_[type_index] = std::move(new_map);
-          persist_block_offsets_[type_index] =
+                (*metas)[type_index])) {
+          (*metas)[type_index] =
+              std::unordered_map<std::string, std::vector<BlockMeta>>();
+          (*offsets)[type_index] =
               std::unordered_map<std::string, std::vector<int>>();
         }
+        std::get<std::unordered_map<std::string, std::vector<BlockMeta>>>(
+            (*metas)[type_index])[column_name]
+            .push_back(block);
       } else {
         LOG_ERROR("Add block meta: %s failed, block.columns.size != 1",
                   block.to_string().c_str());
@@ -5431,7 +5693,16 @@ void SegmentImpl::fresh_persist_block_offset(bool appended_blocks) {
     }
   }
 
-  calculate_block_offsets();
+  calculate_block_offsets(*offsets, *metas);
+  return state;
+}
+
+void SegmentImpl::fresh_persist_block_offset(bool appended_blocks) {
+  if (!appended_blocks) {
+    synced_block_count_ = 0;
+  }
+  auto next = build_persist_block_state(*segment_meta_);
+  persist_block_state_.swap(next);
 }
 
 Result<SegmentImpl::PersistedReadStatePtr>
@@ -5532,43 +5803,43 @@ SegmentImpl::build_persisted_read_state() const {
   return PersistedReadStatePtr{std::move(next)};
 }
 
-void SegmentImpl::publish_persisted_read_state() {
+void SegmentImpl::publish_persisted_read_state() noexcept {
   // Release the old state before building so its buffers never outlive the
   // schema and blocks they describe.
   persisted_read_state_.reset();
-  const ailego::ElapsedTime elapsed;
-  Result<PersistedReadStatePtr> built;
-  // This runs from DDL scope guards, so it must not throw. Arrow and the
-  // standard library can still throw std::bad_alloc.
   try {
-    built = build_persisted_read_state();
-  } catch (const std::exception &error) {
-    built = tl::make_unexpected(Status::InternalError(error.what()));
-  }
-  if (!built.has_value()) {
-    LOG_WARN(
-        "Persisted forward read state unavailable for segment[%d], using "
-        "locked fetch: %s",
-        id(), built.error().message().c_str());
-    return;
-  }
-  persisted_read_state_ = std::move(built.value());
-  if (persisted_read_state_) {
-    LOG_INFO(
-        "Prepared persisted forward read state: segment[%d] columns[%zu] "
-        "rows[%lld] owning_views[%d] cost[%llu us]",
-        id(), persisted_read_state_->columns.size(),
-        static_cast<long long>(persisted_read_state_->num_rows),
-        persisted_read_state_->owning_views,
-        static_cast<unsigned long long>(elapsed.micro_seconds()));
+    const ailego::ElapsedTime elapsed;
+    auto built = build_persisted_read_state();
+    if (!built.has_value()) {
+      LOG_WARN(
+          "Persisted forward read state unavailable for segment[%d], using "
+          "locked fetch: %s",
+          id(), built.error().message().c_str());
+      return;
+    }
+    persisted_read_state_ = std::move(built.value());
+    if (persisted_read_state_) {
+      LOG_INFO(
+          "Prepared persisted forward read state: segment[%d] columns[%zu] "
+          "rows[%lld] owning_views[%d] cost[%llu us]",
+          id(), persisted_read_state_->columns.size(),
+          static_cast<long long>(persisted_read_state_->num_rows),
+          persisted_read_state_->owning_views,
+          static_cast<unsigned long long>(elapsed.micro_seconds()));
+    }
+  } catch (...) {
+    // Optional read-state preparation and logging must never interrupt
+    // publication. If building threw before installation, reads fall back to
+    // locked fetch.
   }
 }
 
-void SegmentImpl::calculate_block_offsets() {
+void SegmentImpl::calculate_block_offsets(PersistBlockOffsetsArray &offsets,
+                                          const PersistBlockMetasArray &metas) {
   for (size_t type_index = 0;
        type_index <= static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE);
        ++type_index) {
-    auto &block_offsets = persist_block_offsets_[type_index];
+    auto &block_offsets = offsets[type_index];
     int current_offset = 0;
 
     // Visit the appropriate container based on the variant type
@@ -5610,7 +5881,7 @@ void SegmentImpl::calculate_block_offsets() {
             }
           }
         },
-        persist_block_metas_[type_index]);
+        metas[type_index]);
   }
 }
 
@@ -5673,7 +5944,7 @@ int SegmentImpl::find_persist_block_id(BlockType type, int segment_doc_id,
     return -1;
   };
 
-  return std::visit(visitor, persist_block_metas_[type_index]);
+  return std::visit(visitor, persist_block_state_->metas[type_index]);
 }
 
 const std::vector<int> &SegmentImpl::get_persist_block_offsets(
@@ -5699,7 +5970,7 @@ const std::vector<int> &SegmentImpl::get_persist_block_offsets(
     return empty_offsets;
   };
 
-  return std::visit(visitor, persist_block_offsets_[type_index]);
+  return std::visit(visitor, persist_block_state_->offsets[type_index]);
 }
 
 const std::vector<BlockMeta> &SegmentImpl::get_persist_block_metas(
@@ -5726,11 +5997,14 @@ const std::vector<BlockMeta> &SegmentImpl::get_persist_block_metas(
     return empty_metas;
   };
 
-  return std::visit(visitor, persist_block_metas_[type_index]);
+  return std::visit(visitor, persist_block_state_->metas[type_index]);
 }
 
 Status SegmentImpl::load_persist_scalar_blocks() {
-  doc_ids_.reserve(segment_meta_->doc_count());
+  {
+    std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+    doc_ids_.reserve(segment_meta_->doc_count());
+  }
   for (const auto &block : segment_meta_->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) {
       auto forward_path = FileHelper::MakeForwardBlockPath(
@@ -5750,6 +6024,12 @@ Status SegmentImpl::load_persist_scalar_blocks() {
         continue;
       }
       auto rb_reader = forward_store->scan({GLOBAL_DOC_ID});
+      if (!rb_reader) {
+        LOG_ERROR("Failed to create scan reader for persist block %u",
+                  block.id_);
+        return Status::InternalError(
+            "Failed to create scan reader for persist block ", block.id_);
+      }
       while (true) {
         std::shared_ptr<arrow::RecordBatch> batch;
         auto status = rb_reader->ReadNext(&batch);
@@ -5769,8 +6049,11 @@ Status SegmentImpl::load_persist_scalar_blocks() {
           return Status::InternalError("Array type mismatch");
         }
         auto *values = uint64_array->raw_values();
-        doc_ids_.insert(doc_ids_.end(), values,
-                        values + uint64_array->length());
+        {
+          std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+          doc_ids_.insert(doc_ids_.end(), values,
+                          values + uint64_array->length());
+        }
       }
     }
   }
@@ -6325,6 +6608,9 @@ Status SegmentImpl::open_wal_file() {
 }
 
 Status SegmentImpl::check_writable() const {
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   if (closed_ || sealed_ || options_.read_only_ ||
       (version_manager_ && version_manager_->requires_recovery())) {
     return Status::FailedPrecondition(
@@ -6335,6 +6621,9 @@ Status SegmentImpl::check_writable() const {
 
 Status SegmentImpl::append_wal(const Doc &doc, std::string_view payload) {
   CHECK_RETURN_STATUS(check_writable());
+  if (has_sealed_indexer_unsafe()) {
+    return Status::NotSupported("Segment has been sealed");
+  }
   if (finishing_memory_block_) {
     auto status = flush_checkpoint(true);
     CHECK_RETURN_STATUS(status);
@@ -6395,84 +6684,131 @@ Status SegmentImpl::append_wal(const Doc &doc, std::string_view payload) {
   return Status::OK();
 }
 
-Status SegmentImpl::finish_memory_components(const DurableFile::Hook &hook) {
-  // Caller holds seg_mtx_ exclusively (flush_unsafe(), reached from the
-  // public flush(), insert, dump and close).
-
+Status SegmentImpl::finish_memory_components(
+    BaseForwardStore::Ptr persist_store,
+    const std::optional<BlockMeta> &next_writing_block) {
+  // Caller holds seg_mtx_ exclusively and has opened the persisted reader.
+  // Stage all fallible allocations before releasing memory_store_ so an
+  // allocation failure leaves pending batches intact for retry.
   auto block = segment_meta_->writing_forward_block().value();
 
-  // close for loading persist block
-  auto s = memory_store_->close();
-  CHECK_RETURN_STATUS(s);
+  SegmentMeta next_meta = *segment_meta_;
+  next_meta.add_persisted_block(BlockMeta{block.id_, block.type_,
+                                          block.min_doc_id_, block.max_doc_id_,
+                                          block.doc_count_, block.columns_});
 
-  // load forward store
-  auto persist_forward_store_path = FileHelper::MakeForwardBlockPath(
-      path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
+  auto reserve_one = [](auto &vec) {
+    if (vec.size() == vec.capacity()) {
+      vec.reserve(std::max<size_t>(vec.capacity() * 2, vec.size() + 1));
+    }
+  };
 
-  if (hook) {
-    s = hook(DurableFile::Stage::kOpenReader, persist_forward_store_path);
-    CHECK_RETURN_STATUS(s);
+  using VectorIndexerMap =
+      std::unordered_map<std::string, std::vector<VectorColumnIndexer::Ptr>>;
+  std::optional<VectorIndexerMap> staged_vector_indexers;
+  std::vector<std::pair<std::vector<VectorColumnIndexer::Ptr> *,
+                        VectorColumnIndexer::Ptr *>>
+      vector_targets;
+  bool need_staged_vectors = false;
+  for (const auto &[column_name, _] : memory_vector_indexers_) {
+    if (vector_indexers_.find(column_name) == vector_indexers_.end()) {
+      need_staged_vectors = true;
+      break;
+    }
   }
-  BaseForwardStore::Ptr persist_store;
-  if (options_.enable_mmap_) {
-    persist_store =
-        std::make_shared<MmapForwardStore>(persist_forward_store_path);
+  if (need_staged_vectors) {
+    staged_vector_indexers = vector_indexers_;
   } else {
-    persist_store =
-        std::make_shared<BufferPoolForwardStore>(persist_forward_store_path);
+    vector_targets.reserve(memory_vector_indexers_.size());
   }
-  s = persist_store->open();
-  CHECK_RETURN_STATUS(s);
-  // Keep the completed writer until opening its replacement succeeds. A
-  // failed open must retry this same block, never recreate/overwrite it.
-  memory_store_.reset();
-  persist_stores_.push_back(persist_store);
-
-  BlockMeta b{block.id_,         block.type_,      block.min_doc_id_,
-              block.max_doc_id_, block.doc_count_, block.columns_};
-  segment_meta_->add_persisted_block(b);
-
-  // remove indexer from memory to persist
   for (auto &[column_name, indexer] : memory_vector_indexers_) {
-    auto block_id = memory_vector_block_ids_[column_name];
-    BlockMeta vb =
-        BlockMeta{block_id,          BlockType::VECTOR_INDEX, block.min_doc_id_,
-                  block.max_doc_id_, block.doc_count_,        {column_name}};
-    auto it = vector_indexers_.find(column_name);
-    if (it == vector_indexers_.end()) {
-      std::vector<VectorColumnIndexer::Ptr> vector_indexers{indexer};
-      vector_indexers_.emplace(column_name, std::move(vector_indexers));
+    auto block_id = memory_vector_block_ids_.at(column_name);
+    next_meta.add_persisted_block(BlockMeta{block_id,
+                                            BlockType::VECTOR_INDEX,
+                                            block.min_doc_id_,
+                                            block.max_doc_id_,
+                                            block.doc_count_,
+                                            {column_name}});
+    if (staged_vector_indexers) {
+      (*staged_vector_indexers)[column_name].push_back(indexer);
     } else {
-      it->second.push_back(indexer);
+      auto &vec = vector_indexers_.find(column_name)->second;
+      reserve_one(vec);
+      vector_targets.emplace_back(&vec, &indexer);
     }
-    segment_meta_->add_persisted_block(vb);
   }
 
-  // remove quant indexer from memory to persist
+  std::optional<VectorIndexerMap> staged_quant_vector_indexers;
+  std::vector<std::pair<std::vector<VectorColumnIndexer::Ptr> *,
+                        VectorColumnIndexer::Ptr *>>
+      quant_targets;
+  bool need_staged_quant = false;
+  for (const auto &[column_name, _] : quant_memory_vector_indexers_) {
+    if (quant_vector_indexers_.find(column_name) ==
+        quant_vector_indexers_.end()) {
+      need_staged_quant = true;
+      break;
+    }
+  }
+  if (need_staged_quant) {
+    staged_quant_vector_indexers = quant_vector_indexers_;
+  } else {
+    quant_targets.reserve(quant_memory_vector_indexers_.size());
+  }
   for (auto &[column_name, indexer] : quant_memory_vector_indexers_) {
-    auto block_id = quant_memory_vector_block_ids_[column_name];
-    BlockMeta block_meta(block_id, BlockType::VECTOR_INDEX_QUANTIZE,
-                         block.min_doc_id_, block.max_doc_id_, block.doc_count_,
-                         {column_name});
-
-    auto it = quant_vector_indexers_.find(column_name);
-    if (it == quant_vector_indexers_.end()) {
-      std::vector<VectorColumnIndexer::Ptr> vector_indexers;
-      vector_indexers.push_back(indexer);
-      quant_vector_indexers_.emplace(column_name, std::move(vector_indexers));
+    auto block_id = quant_memory_vector_block_ids_.at(column_name);
+    next_meta.add_persisted_block(BlockMeta{block_id,
+                                            BlockType::VECTOR_INDEX_QUANTIZE,
+                                            block.min_doc_id_,
+                                            block.max_doc_id_,
+                                            block.doc_count_,
+                                            {column_name}});
+    if (staged_quant_vector_indexers) {
+      (*staged_quant_vector_indexers)[column_name].push_back(indexer);
     } else {
-      it->second.push_back(indexer);
+      auto &vec = quant_vector_indexers_.find(column_name)->second;
+      reserve_one(vec);
+      quant_targets.emplace_back(&vec, &indexer);
     }
-    segment_meta_->add_persisted_block(block_meta);
   }
 
-  // clear memory vector indexers
+  if (next_writing_block) {
+    next_meta.set_writing_forward_block(*next_writing_block);
+  }
+  auto next_block_state = build_persist_block_state(next_meta);
+  reserve_one(persist_stores_);
+
+  // Commit phase: all remaining mutations are non-allocating and noexcept.
+  // Swap only block metadata so immutable id_ is never written concurrently
+  // with lock-free Segment::id() readers.
+  static_assert(noexcept(segment_meta_->swap_block_meta(next_meta)));
+  static_assert(noexcept(persist_block_state_.swap(next_block_state)));
+  static_assert(noexcept(vector_indexers_.swap(*staged_vector_indexers)));
+  static_assert(
+      noexcept(quant_vector_indexers_.swap(*staged_quant_vector_indexers)));
+  persist_stores_.push_back(std::move(persist_store));
+  segment_meta_->swap_block_meta(next_meta);
+  persist_block_state_.swap(next_block_state);
+  if (staged_vector_indexers) {
+    vector_indexers_.swap(*staged_vector_indexers);
+  } else {
+    for (auto &[vec, indexer] : vector_targets) {
+      vec->push_back(std::move(*indexer));
+    }
+  }
+  if (staged_quant_vector_indexers) {
+    quant_vector_indexers_.swap(*staged_quant_vector_indexers);
+  } else {
+    for (auto &[vec, indexer] : quant_targets) {
+      vec->push_back(std::move(*indexer));
+    }
+  }
+
   memory_vector_indexers_.clear();
   quant_memory_vector_indexers_.clear();
   memory_vector_block_ids_.clear();
   quant_memory_vector_block_ids_.clear();
-
-  fresh_persist_block_offset(true);
+  memory_store_.reset();
   return Status::OK();
 }
 
@@ -6600,8 +6936,10 @@ Status SegmentImpl::get_global_doc_ids(std::vector<int64_t> &doc_ids) const {
 
 
 Result<uint64_t> SegmentImpl::get_global_doc_id(uint32_t segment_doc_id) const {
-  // Read-only lookup into doc_ids_.
-  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+  // Read-only lookup into doc_ids_ via leaf lock (never acquires seg_mtx_,
+  // avoiding AB-BA deadlock with dump() holding seg_mtx_ while awaiting FTS
+  // iterators).
+  std::shared_lock<std::shared_mutex> lock(doc_ids_mtx_);
   if (segment_doc_id >= doc_ids_.size()) {
     return tl::make_unexpected(
         Status::InvalidArgument("segment_doc_id out of range"));
@@ -6621,6 +6959,10 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
     const VersionManager::Ptr &version_manager, const SegmentOptions &options,
     bool first_fts) {
   auto segment_path = FileHelper::MakeSegmentPath(path, segment_id);
+  // Declared before `segment` so any opened handles close before cleanup
+  // removes a newly created directory on create() failure or exception.
+  UnpublishedArtifactGuard artifact_guard;
+  auto pending_dir = UnpublishedArtifactGuard::prepare_directory(segment_path);
   // Reserve exclusively before creating owners or files. A failed create may
   // clean up only this private directory, never a preexisting segment.
   std::error_code error;
@@ -6630,6 +6972,7 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
         "Segment create failed: cannot reserve directory [", segment_path,
         "]: ", error.message()));
   }
+  artifact_guard.arm(pending_dir);
 
   auto segment = std::shared_ptr<SegmentImpl>(
       new SegmentImpl(path, schema, SegmentMeta(segment_id), id_map,
@@ -6643,7 +6986,7 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
     }
     return tl::make_unexpected(s);
   }
-
+  artifact_guard.disarm();
   return segment;
 }
 
@@ -6798,7 +7141,9 @@ Status SegmentImpl::close_fts_indexers() {
       // sealed file. Charge that file before dropping the segment's reader.
       fts_indexer_->retire_files();
     }
+    auto s = fts_indexer_->close();
     fts_indexer_.reset();
+    return s;
   }
   return Status::OK();
 }
@@ -7032,11 +7377,11 @@ Status SegmentImpl::insert_fts_indexer(Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::dump_fts_indexers() {
-  if (!has_fts_ || !fts_indexer_) {
+Status SegmentImpl::dump_fts_indexers(const FtsIndexer::Ptr &fts_indexer) {
+  if (!fts_indexer) {
     return Status::OK();
   }
-  return fts_indexer_->seal_all();
+  return fts_indexer->seal_all();
 }
 
 fts::FtsColumnIndexerPtr SegmentImpl::get_fts_indexer(
@@ -7072,11 +7417,11 @@ Result<std::vector<fts::FtsResult>> SegmentImpl::fts_search(
   return indexer->search(ast, params);
 }
 
-Status SegmentImpl::create_fts_index(const std::string &column,
-                                     const IndexParams::Ptr &index_params,
-                                     bool use_run_writer,
-                                     SegmentMeta::Ptr *out_segment_meta,
-                                     FtsIndexer::Ptr *out_fts_indexer) {
+Status SegmentImpl::create_fts_index(
+    const std::string &column, const IndexParams::Ptr &index_params,
+    bool use_run_writer, SegmentMeta::Ptr *out_segment_meta,
+    FtsIndexer::Ptr *out_fts_indexer,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   auto fts_params = std::dynamic_pointer_cast<FtsIndexParams>(index_params);
   if (!fts_params) {
     return Status::InvalidArgument("create_fts_index: not FtsIndexParams");
@@ -7123,9 +7468,15 @@ Status SegmentImpl::create_fts_index(const std::string &column,
   auto block_id = allocate_block_id();
   auto new_fts_path = FileHelper::MakeFtsIndexPath(seg_path_, block_id);
 
+  // Declared before `new_fts_indexer` so RocksDB handles close before cleanup
+  // removes the uncommitted directory (required on Windows and avoids flush
+  // errors on POSIX).
+  UnpublishedArtifactGuard artifact_guard;
   FtsIndexer::Ptr new_fts_indexer;
+
   if (fts_indexer_) {
     // Snapshot existing fts DB, then open the copy with current schema.
+    artifact_guard.track_new_directory(new_fts_path);
     auto s = fts_indexer_->create_snapshot(new_fts_path);
     CHECK_RETURN_STATUS(s);
 
@@ -7134,12 +7485,12 @@ Status SegmentImpl::create_fts_index(const std::string &column,
         version_manager_ ? version_manager_->fts_retirement() : nullptr);
   } else {
     // No existing fts DB — create a fresh one.
+    artifact_guard.track_new_directory(new_fts_path);
     new_fts_indexer = FtsIndexer::CreateAndOpen(
         new_fts_path, new_schema->fts_fields(), true, false,
         version_manager_ ? version_manager_->fts_retirement() : nullptr);
   }
   if (!new_fts_indexer) {
-    FileHelper::RemoveDirectory(new_fts_path);
     return Status::InternalError("create_fts_index: failed to open snapshot");
   }
 
@@ -7147,30 +7498,33 @@ Status SegmentImpl::create_fts_index(const std::string &column,
   // first so we can recreate with the new params.
   if (new_fts_indexer->has_field(column)) {
     auto s = new_fts_indexer->remove_field_indexer(column);
-    if (!s.ok()) {
-      FileHelper::RemoveDirectory(new_fts_path);
-      return s;
-    }
+    CHECK_RETURN_STATUS(s);
   }
 
   {
     auto new_field_schema = std::make_shared<FieldSchema>(
         column, field->data_type(), field->nullable(), index_params);
     auto s = new_fts_indexer->create_field_indexer(*new_field_schema);
-    if (!s.ok()) {
-      FileHelper::RemoveDirectory(new_fts_path);
-      return s;
-    }
+    CHECK_RETURN_STATUS(s);
+  }
+
+  uint64_t expected_doc_count = 0;
+  {
+    std::shared_lock<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+    expected_doc_count = doc_ids_.size();
   }
 
   // Scan forward store and replay all existing documents.
   auto reader = scan({column});
-  if (reader) {
-    uint32_t seg_doc_id = 0;
+  if (!reader) {
+    return Status::InternalError(
+        "create_fts_index: failed to create scan reader for column: ", column);
+  }
+  {
+    uint64_t replayed_rows = 0;
     while (true) {
       auto batch = reader->Next();
       if (!batch.ok()) {
-        FileHelper::RemoveDirectory(new_fts_path);
         return Status::InternalError("create_fts_index: scan failed: ",
                                      batch.status().message());
       }
@@ -7180,37 +7534,38 @@ Status SegmentImpl::create_fts_index(const std::string &column,
       }
       auto col_idx = batch_value->schema()->GetFieldIndex(column);
       if (col_idx < 0) {
-        seg_doc_id += batch_value->num_rows();
-        continue;
+        return Status::InternalError(
+            "create_fts_index: scanned batch missing column: ", column);
       }
-      auto string_array = std::static_pointer_cast<arrow::StringArray>(
+      auto string_array = std::dynamic_pointer_cast<arrow::StringArray>(
           batch_value->column(col_idx));
+      if (!string_array) {
+        return Status::InternalError(
+            "create_fts_index: scanned column is not string type: ", column);
+      }
       for (int64_t i = 0; i < string_array->length(); ++i) {
         if (!string_array->IsNull(i)) {
-          auto s = new_fts_indexer->insert(column, seg_doc_id,
+          auto s = new_fts_indexer->insert(column,
+                                           static_cast<uint32_t>(replayed_rows),
                                            string_array->GetString(i));
-          if (!s.ok()) {
-            FileHelper::RemoveDirectory(new_fts_path);
-            return s;
-          }
+          CHECK_RETURN_STATUS(s);
         }
-        seg_doc_id++;
+        replayed_rows++;
       }
+    }
+    if (replayed_rows != expected_doc_count) {
+      return Status::InternalError(
+          "create_fts_index: replayed row count mismatch for column ", column,
+          ": scanned ", replayed_rows, ", expected ", expected_doc_count);
     }
   }
 
   // Seal the new field (flush + convert to BitPacked + drop side CFs).
   auto s = new_fts_indexer->seal(column);
-  if (!s.ok()) {
-    FileHelper::RemoveDirectory(new_fts_path);
-    return s;
-  }
+  CHECK_RETURN_STATUS(s);
 
   s = new_fts_indexer->flush();
-  if (!s.ok()) {
-    FileHelper::RemoveDirectory(new_fts_path);
-    return s;
-  }
+  CHECK_RETURN_STATUS(s);
 
   // Register the new block in segment meta.
   BlockMeta block;
@@ -7220,13 +7575,15 @@ Status SegmentImpl::create_fts_index(const std::string &column,
 
   *out_segment_meta = new_segment_meta;
   *out_fts_indexer = new_fts_indexer;
+  artifact_guard.release_to(unpublished_artifacts);
 
   return Status::OK();
 }
 
-Status SegmentImpl::drop_fts_index(const std::string &column,
-                                   SegmentMeta::Ptr *out_segment_meta,
-                                   FtsIndexer::Ptr *out_fts_indexer) {
+Status SegmentImpl::drop_fts_index(
+    const std::string &column, SegmentMeta::Ptr *out_segment_meta,
+    FtsIndexer::Ptr *out_fts_indexer,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   auto field = collection_schema_->get_field(column);
   if (!field) {
     return Status::NotFound("drop_fts_index: field not found: ", column);
@@ -7263,16 +7620,19 @@ Status SegmentImpl::drop_fts_index(const std::string &column,
   if (has_other_fts) {
     auto block_id = allocate_block_id();
     auto new_fts_path = FileHelper::MakeFtsIndexPath(seg_path_, block_id);
+    // Declared before `new_fts_indexer` so RocksDB handles close before
+    // cleanup removes the uncommitted directory.
+    UnpublishedArtifactGuard artifact_guard;
+    FtsIndexer::Ptr new_fts_indexer;
 
-    // Snapshot and reopen without this field.
+    artifact_guard.track_new_directory(new_fts_path);
     auto s = fts_indexer_->create_snapshot(new_fts_path);
     CHECK_RETURN_STATUS(s);
 
-    auto new_fts_indexer = FtsIndexer::CreateAndOpen(
+    new_fts_indexer = FtsIndexer::CreateAndOpen(
         new_fts_path, collection_schema_->fts_fields(), false, false,
         version_manager_ ? version_manager_->fts_retirement() : nullptr);
     if (!new_fts_indexer) {
-      FileHelper::RemoveDirectory(new_fts_path);
       return Status::InternalError("drop_fts_index: failed to open snapshot");
     }
 
@@ -7288,6 +7648,7 @@ Status SegmentImpl::drop_fts_index(const std::string &column,
     new_segment_meta->add_persisted_block(block);
 
     *out_fts_indexer = new_fts_indexer;
+    artifact_guard.release_to(unpublished_artifacts);
   } else {
     // Last FTS field removed — no new indexer.
     *out_fts_indexer = nullptr;
@@ -7300,7 +7661,10 @@ Status SegmentImpl::drop_fts_index(const std::string &column,
 Status SegmentImpl::reload_fts_index(const CollectionSchema &schema,
                                      const SegmentMeta::Ptr &segment_meta,
                                      const FtsIndexer::Ptr &new_fts_indexer) {
-  std::lock_guard lock(seg_mtx_);
+  std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  if (sealing_) {
+    return Status::NotSupported("Segment is being dumped.");
+  }
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
   invalidate_fetch_projection();
   segment_meta_ = segment_meta;

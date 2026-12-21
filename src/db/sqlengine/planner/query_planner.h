@@ -65,7 +65,7 @@ class QueryPlanner {
       std::unique_ptr<arrow::compute::Expression> forward_filter,
       bool single_stage_search);
 
-  static DocFilter::Ptr build_doc_filter(
+  static Result<DocFilter::Ptr> build_doc_filter(
       const Segment::Ptr &seg, const QueryInfo::Ptr &query_info,
       std::unique_ptr<arrow::compute::Expression> &forward_filter,
       bool single_stage_search);

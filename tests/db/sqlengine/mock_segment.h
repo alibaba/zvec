@@ -421,18 +421,21 @@ class MockSegment : public Segment {
 
   Status add_column(FieldSchema::Ptr column_schema,
                     const std::string &expression,
-                    const AddColumnOptions &options) override {
+                    const AddColumnOptions &options,
+                    PreparedColumnChange * = nullptr) override {
     return Status::InternalError();
   }
 
   Status alter_column(const std::string &column_name,
                       const FieldSchema::Ptr &new_column_schema,
-                      const AlterColumnOptions &options) override {
+                      const AlterColumnOptions &options,
+                      PreparedColumnChange * = nullptr) override {
     return Status::InternalError();
   }
 
 
-  Status drop_column(const std::string &column_name) override {
+  Status drop_column(const std::string &column_name,
+                     PreparedColumnChange * = nullptr) override {
     return Status::OK();
   }
 
@@ -441,7 +444,9 @@ class MockSegment : public Segment {
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) override {
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr,
+      std::atomic<bool> *stop_flag = nullptr) override {
     return Status::OK();
   }
 
@@ -451,7 +456,9 @@ class MockSegment : public Segment {
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) override {
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr,
+      std::atomic<bool> *stop_flag = nullptr) override {
     return Status::OK();
   }
 
@@ -459,7 +466,8 @@ class MockSegment : public Segment {
       const std::string &column, SegmentMeta::Ptr *new_segmnet_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
-      fts::FtsFileOwner::Pointer *candidate) override {
+      fts::FtsFileOwner::Pointer *candidate = nullptr,
+      UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 
@@ -490,14 +498,16 @@ class MockSegment : public Segment {
                              const IndexParams::Ptr &index_params,
                              SegmentMeta::Ptr *new_segment_meta,
                              InvertedIndexer::Ptr *new_scalar_indexer,
-                             fts::FtsFileOwner::Pointer *candidate) override {
+                             fts::FtsFileOwner::Pointer *candidate = nullptr,
+                             UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 
   Status drop_scalar_index(const std::vector<std::string> &columns,
                            SegmentMeta::Ptr *new_segment_meta,
                            InvertedIndexer::Ptr *new_scalar_indexer,
-                           fts::FtsFileOwner::Pointer *candidate) override {
+                           fts::FtsFileOwner::Pointer *candidate = nullptr,
+                           UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 
@@ -507,7 +517,7 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  Result<PreparedColumnChange> prepare_column_change(
+  Result<PreparedColumnCopy> prepare_column_change(
       SegmentID, const std::function<Status(Segment *)> &) override {
     return tl::make_unexpected(Status::NotSupported("Mock segment DDL"));
   }
@@ -545,13 +555,15 @@ class MockSegment : public Segment {
                           const IndexParams::Ptr &index_params,
                           bool use_run_writer,
                           SegmentMeta::Ptr *new_segment_meta,
-                          FtsIndexer::Ptr *output_fts_indexer) override {
+                          FtsIndexer::Ptr *output_fts_indexer,
+                          UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 
   Status drop_fts_index(const std::string &column,
                         SegmentMeta::Ptr *new_segment_meta,
-                        FtsIndexer::Ptr *output_fts_indexer) override {
+                        FtsIndexer::Ptr *output_fts_indexer,
+                        UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
 

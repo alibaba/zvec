@@ -65,6 +65,10 @@ class Version {
     use_fts_runs_ = value;
   }
 
+  // Scoped to the calling thread so a test cannot fail unrelated flushes.
+  // Runs after the staged manifest file is created and before publication.
+  inline static thread_local void (*before_save_for_test)() = nullptr;
+
  public:
   void set_schema(const CollectionSchema &schema) {
     schema_ = std::make_shared<CollectionSchema>(schema);

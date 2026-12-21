@@ -16,6 +16,7 @@
 #pragma once
 
 
+#include <atomic>
 #include <rocksdb/utilities/checkpoint.h>
 #include "inverted_column_indexer.h"
 
@@ -40,8 +41,14 @@ class InvertedIndexer {
 
 
   virtual ~InvertedIndexer() {
-    rocksdb_context_.close();
-    LOG_INFO("Closed %s", id().c_str());
+    try {
+      rocksdb_context_.close();
+    } catch (...) {
+    }
+    try {
+      LOG_INFO("Closed %s", id().c_str());
+    } catch (...) {
+    }
   }
 
 
@@ -81,7 +88,17 @@ class InvertedIndexer {
 
   Status create_snapshot(const std::string &snapshot_dir);
 
-  Status seal(const std::vector<std::string> &field_names = {});
+  Status seal(const std::vector<std::string> &field_names = {},
+              std::atomic<bool> *stop_flag = nullptr);
+
+  bool has_sealed_column() const {
+    for (const auto &entry : indexers_) {
+      if (entry.second && entry.second->is_sealed()) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   // Readers can retain this context after its segment installs another
   // generation. Release the directory only after the native DB is closed.

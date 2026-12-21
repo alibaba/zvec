@@ -963,6 +963,7 @@ TEST_P(FtsSegmentPublicationTest, VectorReplacementWaitsForOldSegment) {
   ASSERT_TRUE(
       version.update_persisted_segment_meta(built.output_segment_meta_).ok());
   ASSERT_TRUE(versions_->checkpoint(version).ok());
+  task->disarm_unpublished_artifacts();
   manager.publish_update(std::move(*publication));
   task.reset();
   EXPECT_TRUE(std::filesystem::exists(old_path));
@@ -1040,11 +1041,12 @@ TEST_P(FtsSegmentPublicationTest,
   auto status = SegmentHelper::Execute(failed);
   EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code()) << status.message();
   auto &partial = std::get<CreateVectorIndexTask>(failed->task_info());
-  EXPECT_EQ(1u, partial.output_file_owners_.size());
   EXPECT_TRUE(partial.output_vector_indexers_.empty());
   const auto first =
       FileHelper::MakeVectorIndexPath(path_, "left", 2, last - 1);
-  ASSERT_TRUE(std::filesystem::exists(first));
+  // create_all_vector_indexes() reclaims earlier completed columns via its
+  // local artifact guard before returning the error.
+  EXPECT_FALSE(std::filesystem::exists(first));
   failed.reset();
   versions_->fts_retirement()->retry();
   EXPECT_FALSE(std::filesystem::exists(first));

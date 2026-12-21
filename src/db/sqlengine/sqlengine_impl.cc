@@ -158,6 +158,11 @@ Result<GroupResults> SQLEngineImpl::execute_group_by(
         Status::InvalidArgument("Group-by search requires a vector target"));
   }
   if (segments.empty()) {
+    auto group_field = QueryAnalyzer::validate_group_by_field(
+        *collection, group_by_query.group_by_field_name_);
+    if (!group_field) {
+      return tl::make_unexpected(group_field.error());
+    }
     return GroupResults{};
   }
 

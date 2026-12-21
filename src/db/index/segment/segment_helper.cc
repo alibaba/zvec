@@ -70,34 +70,40 @@ bool SegmentTask::requires_commit_record() const {
       task_info_);
 }
 
-Status SegmentHelper::Execute(SegmentTask::Ptr &task) {
+Status SegmentHelper::Execute(SegmentTask::Ptr &task,
+                              std::atomic<bool> *stop_flag) {
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    return Status::Cancelled();
+  }
   auto &task_info = task->task_info();
+  auto &artifacts = task->unpublished_artifacts();
   Status s;
   if (std::holds_alternative<CompactTask>(task_info)) {
     auto &compact_task = std::get<CompactTask>(task_info);
-    s = ExecuteCompactTask(compact_task);
+    s = ExecuteCompactTask(compact_task, &artifacts, stop_flag);
   } else if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
     auto &create_index_task = std::get<CreateVectorIndexTask>(task_info);
-    s = ExecuteCreateVectorIndexTask(create_index_task);
+    s = ExecuteCreateVectorIndexTask(create_index_task, &artifacts, stop_flag);
   } else if (std::holds_alternative<CreateScalarIndexTask>(task_info)) {
     auto &create_index_task = std::get<CreateScalarIndexTask>(task_info);
-    s = ExecuteCreateScalarIndexTask(create_index_task);
+    s = ExecuteCreateScalarIndexTask(create_index_task, &artifacts);
   } else if (std::holds_alternative<DropVectorIndexTask>(task_info)) {
     auto &drop_index_task = std::get<DropVectorIndexTask>(task_info);
-    s = ExecuteDropVectorIndexTask(drop_index_task);
+    s = ExecuteDropVectorIndexTask(drop_index_task, &artifacts);
   } else if (std::holds_alternative<DropScalarIndexTask>(task_info)) {
     auto &drop_index_task = std::get<DropScalarIndexTask>(task_info);
-    s = ExecuteDropScalarIndexTask(drop_index_task);
+    s = ExecuteDropScalarIndexTask(drop_index_task, &artifacts);
   } else if (std::holds_alternative<CreateFtsIndexTask>(task_info)) {
     auto &fts_task = std::get<CreateFtsIndexTask>(task_info);
     s = fts_task.input_segment_->create_fts_index(
         fts_task.column_, fts_task.index_params_, fts_task.use_run_writer_,
-        &fts_task.output_segment_meta_, &fts_task.output_fts_indexer_);
+        &fts_task.output_segment_meta_, &fts_task.output_fts_indexer_,
+        &artifacts);
   } else if (std::holds_alternative<DropFtsIndexTask>(task_info)) {
     auto &fts_task = std::get<DropFtsIndexTask>(task_info);
-    s = fts_task.input_segment_->drop_fts_index(fts_task.column_,
-                                                &fts_task.output_segment_meta_,
-                                                &fts_task.output_fts_indexer_);
+    s = fts_task.input_segment_->drop_fts_index(
+        fts_task.column_, &fts_task.output_segment_meta_,
+        &fts_task.output_fts_indexer_, &artifacts);
   } else if (std::holds_alternative<RewriteFtsTask>(task_info)) {
     auto &rewrite = std::get<RewriteFtsTask>(task_info);
     auto prepared = rewrite.input_segment_->prepare_fts_rewrite();
@@ -126,7 +132,9 @@ class RowIdFilter : public IndexFilter {
   roaring::Roaring delete_row_id_bitmap_;
 };
 
-Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
+Status SegmentHelper::ExecuteCompactTask(
+    CompactTask &task, UnpublishedArtifactGuard *unpublished_artifacts,
+    std::atomic<bool> *stop_flag) {
   // input
   auto collection_path = task.collection_path_;
   auto schema = task.schema_;
@@ -143,6 +151,9 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   // make segment path
   auto output_segment_path =
       FileHelper::MakeTempSegmentPath(collection_path, output_segment_id);
+  UnpublishedArtifactGuard artifact_guard;
+  auto pending_dir =
+      UnpublishedArtifactGuard::prepare_directory(output_segment_path);
   std::error_code error;
   if (!std::filesystem::create_directory(
           ailego::FileHelper::PathFromUtf8(output_segment_path), error)) {
@@ -150,7 +161,7 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
         "Cannot reserve compaction output ", output_segment_path,
         error ? ": " + error.message() : ": already exists");
   }
-  task.owns_temp_directory_ = true;
+  artifact_guard.arm(pending_dir);
 
   std::function<BlockID()> block_id_generator =
       [block_id = BlockID{0}]() mutable { return block_id++; };
@@ -164,7 +175,7 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   Status s = ReduceScalar(schema, input_segments, output_segment_path, columns,
                           filter, task.forward_use_parquet_, block_id_generator,
                           &delete_row_id_bitmap, &block_metas, &min_doc_id,
-                          &max_doc_id, &doc_count);
+                          &max_doc_id, &doc_count, stop_flag);
   CHECK_RETURN_STATUS(s);
 
   if (doc_count == 0) {
@@ -172,7 +183,7 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
       return Status::InternalError("Cannot remove empty compaction output ",
                                    output_segment_path);
     }
-    task.owns_temp_directory_ = false;
+    artifact_guard.disarm();
     return Status::OK();
   }
 
@@ -185,7 +196,8 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
 
   s = ReduceVectorIndex(schema, input_segments, output_segment_path,
                         row_id_filter, block_id_generator, min_doc_id,
-                        max_doc_id, doc_count, task.concurrency_, &block_metas);
+                        max_doc_id, doc_count, task.concurrency_, &block_metas,
+                        stop_flag);
   CHECK_RETURN_STATUS(s);
 
   LOG_INFO("Compacted vector index");
@@ -198,7 +210,7 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
       {0, BlockType::FTS_INDEX, min_doc_id, max_doc_id, doc_count, {}},
       !task.forward_use_parquet_};
   s = ReduceFts(schema, input_segments, fts_target, delete_row_id_bitmap,
-                block_id_generator, &block_metas);
+                block_id_generator, &block_metas, stop_flag);
   CHECK_RETURN_STATUS(s);
 
   LOG_INFO("Compacted fts index");
@@ -212,6 +224,8 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   }
   new_segment_meta->set_indexed_vector_fields(indexed_vector_fields);
   task.output_segment_meta_ = new_segment_meta;
+  task.owns_temp_directory_ = true;
+  artifact_guard.release_to(unpublished_artifacts);
 
   return Status::OK();
 }
@@ -224,7 +238,7 @@ Status SegmentHelper::ReduceScalar(
     bool forward_use_parquet, std::function<BlockID()> &block_id_generator,
     roaring::Roaring *delete_row_id_bitmap,
     std::vector<BlockMeta> *output_block_metas, uint64_t *min_doc_id,
-    uint64_t *max_doc_id, uint32_t *doc_count) {
+    uint64_t *max_doc_id, uint32_t *doc_count, std::atomic<bool> *stop_flag) {
   // forward
   auto forward_block_id = block_id_generator();
   auto forward_path = FileHelper::MakeForwardBlockPath(
@@ -278,6 +292,8 @@ Status SegmentHelper::ReduceScalar(
     }
 
     while (true) {
+      if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+        return Status::Cancelled();
       auto batch = reader->Next();
       if (!batch.ok()) {
         return Status::InternalError("reader next failed: ",
@@ -348,7 +364,7 @@ Status SegmentHelper::ReduceScalar(
     auto s = invert_indexer->flush();
     CHECK_RETURN_STATUS(s);
 
-    s = invert_indexer->seal();
+    s = invert_indexer->seal({}, stop_flag);
     CHECK_RETURN_STATUS(s);
 
     BlockMeta meta;
@@ -683,7 +699,7 @@ Status SegmentHelper::ReduceVectorIndex(
     const std::string &output_segment_path, const IndexFilter::Ptr &filter,
     std::function<BlockID()> &block_id_generator, uint64_t min_doc_id,
     uint64_t max_doc_id, uint32_t doc_count, int concurrency,
-    std::vector<BlockMeta> *output_block_metas) {
+    std::vector<BlockMeta> *output_block_metas, std::atomic<bool> *stop_flag) {
   Status s;
 
   // vector
@@ -713,7 +729,7 @@ Status SegmentHelper::ReduceVectorIndex(
       s = MergeWithOptionalReuse(
           vector_index_path, *field,
           collect_merge_indexers(&Segment::get_vector_indexer), filter,
-          concurrency, nullptr);
+          concurrency, nullptr, stop_flag);
       CHECK_RETURN_STATUS(s);
 
       BlockMeta new_block_meta;
@@ -742,7 +758,8 @@ Status SegmentHelper::ReduceVectorIndex(
           collect_merge_indexers(&Segment::get_vector_indexer), filter,
           concurrency,
           vector_index_params->type() == IndexType::IVF ? nullptr
-                                                        : &vector_indexer);
+                                                        : &vector_indexer,
+          stop_flag);
       CHECK_RETURN_STATUS(s);
 
       // IVF trains from the input segments' quantized indexers, not this new
@@ -751,6 +768,9 @@ Status SegmentHelper::ReduceVectorIndex(
       // HNSW_RABITQ training relies on the raw provider held by the flat
       // indexer, so its Close() is deferred until after the quantize indexer
       // is written.
+      AILEGO_DEFER([&] {
+        if (vector_indexer && !s.ok()) vector_indexer->close();
+      });
       core::IndexProvider::Pointer raw_vector_provider;
       if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
         raw_vector_provider = vector_indexer->create_index_provider();
@@ -787,7 +807,7 @@ Status SegmentHelper::ReduceVectorIndex(
 
       s = MergeWithOptionalReuse(vector_quan_index_path, *field_for_quantize,
                                  quant_merge_sources, filter, concurrency,
-                                 nullptr);
+                                 nullptr, stop_flag);
       CHECK_RETURN_STATUS(s);
 
       if (vector_indexer != nullptr) {
@@ -854,8 +874,11 @@ Status SegmentHelper::MergeWithOptionalReuse(
     const std::string &output_index_path, const FieldSchema &index_field,
     std::vector<VectorColumnIndexer::Ptr> source_indexers,
     const IndexFilter::Ptr &filter, int concurrency,
-    VectorColumnIndexer::Ptr *merged_indexer) {
+    VectorColumnIndexer::Ptr *merged_indexer, std::atomic<bool> *stop_flag) {
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+    return Status::Cancelled();
   vector_column_params::MergeOptions merge_options;
+  merge_options.stop_flag = stop_flag;
   if (concurrency == 0) {
     merge_options.pool = GlobalResource::Instance().optimize_thread_pool();
     merge_options.write_concurrency =
@@ -866,8 +889,6 @@ Status SegmentHelper::MergeWithOptionalReuse(
   auto vector_indexer =
       std::make_shared<VectorColumnIndexer>(output_index_path, index_field);
   bool reused_base_index = false;
-  Status s;
-
   if (CanReuseFirstIndexer(source_indexers, index_field, filter)) {
     const auto &first_indexer = source_indexers.front();
     LOG_INFO(
@@ -877,13 +898,7 @@ Status SegmentHelper::MergeWithOptionalReuse(
         output_index_path.c_str(), source_indexers.size() - 1);
     if (FileHelper::CopyFile(first_indexer->index_file_path(),
                              output_index_path)) {
-      // Open the copied file in-place (create_new=false).
-      s = vector_indexer->open(vector_column_params::ReadOptions{true, false});
-      CHECK_RETURN_STATUS(s);
-
       source_indexers.erase(source_indexers.begin());
-      s = vector_indexer->merge(source_indexers, filter, merge_options);
-      CHECK_RETURN_STATUS(s);
       reused_base_index = true;
     } else {
       LOG_WARN("Failed to copy %s to %s; falling back to full rebuild",
@@ -892,21 +907,24 @@ Status SegmentHelper::MergeWithOptionalReuse(
     }
   }
 
-  if (!reused_base_index) {
-    s = vector_indexer->open(vector_column_params::ReadOptions{true, true});
-    CHECK_RETURN_STATUS(s);
-
-    s = vector_indexer->merge(source_indexers, filter, merge_options);
-    CHECK_RETURN_STATUS(s);
+  auto s = vector_indexer->open({true, !reused_base_index});
+  CHECK_RETURN_STATUS(s);
+  // close() also releases the calling thread's cached context and mappings.
+  AILEGO_DEFER([&] {
+    if (!s.ok()) vector_indexer->close();
+  });
+  s = vector_indexer->merge(source_indexers, filter, merge_options);
+  CHECK_RETURN_STATUS(s);
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    s = Status::Cancelled();
+    return s;
   }
-
   s = vector_indexer->flush();
   CHECK_RETURN_STATUS(s);
   if (merged_indexer != nullptr) {
     *merged_indexer = vector_indexer;
   } else {
-    s = vector_indexer->close();
-    CHECK_RETURN_STATUS(s);
+    return vector_indexer->close();
   }
   return Status::OK();
 }
@@ -1059,12 +1077,16 @@ Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
                                 const FtsIndexer::CustomTarget &target,
                                 const roaring::Roaring &delete_row_id_bitmap,
                                 std::function<BlockID()> &block_id_generator,
-                                std::vector<BlockMeta> *output_block_metas) {
+                                std::vector<BlockMeta> *output_block_metas,
+                                std::atomic<bool> *stop_flag) {
   if (!schema->has_fts_field()) {
     return Status::OK();
   }
   if (input_segments.empty()) {
     return Status::OK();
+  }
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    return Status::Cancelled();
   }
 
   auto fts_fields = schema->fts_fields();
@@ -1082,7 +1104,11 @@ Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
   AILEGO_DEFER([&] { retirement->retry(); });
   auto prepared = FtsIndexer::PrepareMerged(
       destination, fts_fields, input_segments.size(),
-      [&](size_t i, const FieldSchema::Ptr &field, const auto &workspace) {
+      [&](size_t i, const FieldSchema::Ptr &field,
+          const auto &workspace) -> Result<fts::FtsFieldSource::Ptr> {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+          return tl::make_unexpected(Status::Cancelled());
+        }
         return input_segments[i]->open_fts_source(field->name(), workspace);
       },
       delete_row_id_bitmap, fts::FtsMergePolicy::kCompact, retirement);
@@ -1097,17 +1123,22 @@ Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
 }
 
 Status SegmentHelper::ExecuteCreateVectorIndexTask(
-    CreateVectorIndexTask &task) {
+    CreateVectorIndexTask &task,
+    UnpublishedArtifactGuard *unpublished_artifacts,
+    std::atomic<bool> *stop_flag) {
   Status status;
+  auto *guard = task.retirement_ ? nullptr : unpublished_artifacts;
   if (task.column_to_build_vector_index_ == "") {
     status = task.input_segment_->create_all_vector_indexes(
         task.concurrency_, &task.output_segment_meta_,
-        &task.output_vector_indexers_, &task.output_quant_vector_indexers_);
+        &task.output_vector_indexers_, &task.output_quant_vector_indexers_,
+        guard, stop_flag);
   } else {
     status = task.input_segment_->create_vector_index(
         task.column_to_build_vector_index_, task.index_params_,
         task.concurrency_, &task.output_segment_meta_,
-        &task.output_vector_indexers_, &task.output_quant_vector_indexers_);
+        &task.output_vector_indexers_, &task.output_quant_vector_indexers_,
+        guard, stop_flag);
   }
   // Also own completed fields when a later field fails. Reopened candidates
   // share these pins; only a successful or uncertain commit preserves files.
@@ -1153,18 +1184,21 @@ Status SegmentHelper::ExecuteCreateVectorIndexTask(
 }
 
 Status SegmentHelper::ExecuteCreateScalarIndexTask(
-    CreateScalarIndexTask &task) {
+    CreateScalarIndexTask &task,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   return task.input_segment_->create_scalar_index(
       task.columns_to_build_scalar_index_, task.index_params_,
       &task.output_segment_meta_, &task.output_scalar_indexer_,
-      task.durable_ ? &task.candidate_ : nullptr);
+      task.durable_ ? &task.candidate_ : nullptr, unpublished_artifacts);
 }
 
-Status SegmentHelper::ExecuteDropVectorIndexTask(DropVectorIndexTask &task) {
+Status SegmentHelper::ExecuteDropVectorIndexTask(
+    DropVectorIndexTask &task,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   auto status = task.input_segment_->drop_vector_index(
       task.column_to_drop_vector_index_, &task.output_segment_meta_,
-      &task.output_vector_indexers_,
-      task.durable_ ? &task.candidate_ : nullptr);
+      &task.output_vector_indexers_, task.durable_ ? &task.candidate_ : nullptr,
+      unpublished_artifacts);
   if (!task.durable_ && task.retirement_ &&
       !task.output_vector_indexers_.empty()) {
     const auto &output = task.output_vector_indexers_.begin()->second;
@@ -1174,10 +1208,13 @@ Status SegmentHelper::ExecuteDropVectorIndexTask(DropVectorIndexTask &task) {
   return status;
 }
 
-Status SegmentHelper::ExecuteDropScalarIndexTask(DropScalarIndexTask &task) {
+Status SegmentHelper::ExecuteDropScalarIndexTask(
+    DropScalarIndexTask &task,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   return task.input_segment_->drop_scalar_index(
       task.columns_to_drop_scalar_index_, &task.output_segment_meta_,
-      &task.output_scalar_indexer_, task.durable_ ? &task.candidate_ : nullptr);
+      &task.output_scalar_indexer_, task.durable_ ? &task.candidate_ : nullptr,
+      unpublished_artifacts);
 }
 
 }  // namespace zvec
