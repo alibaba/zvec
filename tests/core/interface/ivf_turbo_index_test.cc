@@ -2134,10 +2134,10 @@ TEST(IVFPqStorage, InternalIdsAllocationFailureCanRetry) {
   const auto id_bytes = AllocationProbe::VectorBytes<uint64_t>(kLimit);
   const auto score_bytes = AllocationProbe::VectorBytes<float>(kLimit);
   for (size_t bytes : {heap_bytes, id_bytes, score_bytes}) {
+    std::array<int64_t, kLimit> ids;
+    std::array<float, kLimit> scores;
     std::thread worker([&] {
       SCOPED_TRACE(bytes);
-      std::array<int64_t, kLimit> ids;
-      std::array<float, kLimit> scores;
       auto search = [&] {
         return index->search_internal_ids(input, query, ids.data(),
                                           scores.data());
@@ -2148,7 +2148,7 @@ TEST(IVFPqStorage, InternalIdsAllocationFailureCanRetry) {
       EXPECT_EQ(core::IndexError_NoMemory, status);
       EXPECT_EQ(1, fault.hits.load());
       ASSERT_EQ(0, search());
-      for (size_t i = 0; i < kLimit; ++i) {
+      for (size_t i = 0; i < ids.size(); ++i) {
         EXPECT_EQ(static_cast<int64_t>(expected.doc_list_[i].key()), ids[i]);
         EXPECT_FLOAT_EQ(expected.doc_list_[i].score(), scores[i]);
       }
