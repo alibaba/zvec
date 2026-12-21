@@ -3044,23 +3044,39 @@ TEST(FtsPublicationRegressionTest,
     std::this_thread::yield();
   }
 
-  const auto start = std::chrono::steady_clock::now();
-  for (int i = 0; i < 15; ++i) {
-    std::unique_lock lock(mtx);
-    writer_active.store(true, std::memory_order_release);
-    if (active_readers.load(std::memory_order_acquire) != 0) {
-      overlap_violation.store(true, std::memory_order_release);
+  std::mutex done_mtx;
+  std::condition_variable done_cv;
+  bool writer_done = false;
+  std::thread writer([&] {
+    for (int i = 0; i < 15; ++i) {
+      std::unique_lock lock(mtx);
+      writer_active.store(true, std::memory_order_release);
+      if (active_readers.load(std::memory_order_acquire) != 0) {
+        overlap_violation.store(true, std::memory_order_release);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      writer_active.store(false, std::memory_order_release);
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    writer_active.store(false, std::memory_order_release);
+    {
+      std::lock_guard done_lock(done_mtx);
+      writer_done = true;
+    }
+    done_cv.notify_all();
+  });
+
+  bool finished_in_time = false;
+  {
+    std::unique_lock done_lock(done_mtx);
+    finished_in_time = done_cv.wait_for(done_lock, std::chrono::seconds(5),
+                                        [&] { return writer_done; });
   }
-  const auto elapsed = std::chrono::steady_clock::now() - start;
   stop.store(true, std::memory_order_release);
   for (auto &th : readers) {
     th.join();
   }
+  writer.join();
+  EXPECT_TRUE(finished_in_time);
   EXPECT_FALSE(overlap_violation.load(std::memory_order_acquire));
-  EXPECT_LT(elapsed, std::chrono::seconds(5));
 }
 
 TEST(FtsPublicationRegressionTest,

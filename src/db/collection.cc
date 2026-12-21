@@ -255,7 +255,8 @@ class CollectionImpl : public Collection {
 
   bool need_switch_to_new_segment() const;
 
-  Status check_legacy_fts_terms() const;
+  Status check_legacy_fts_terms(
+      const std::atomic<bool> *stop_flag = nullptr) const;
   Status migrate_legacy_fts_writer(std::atomic<bool> *stop_flag = nullptr,
                                    bool *publishing = nullptr);
   bool use_fts_runs_after_schema_change(const CollectionSchema &schema) const;
@@ -569,15 +570,19 @@ Status CollectionImpl::check_legacy_fts_index_change(
   return admit_fts_schema({candidate.get_field_ptr(column)}, &probe);
 }
 
-Status CollectionImpl::check_legacy_fts_terms() const {
+Status CollectionImpl::check_legacy_fts_terms(
+    const std::atomic<bool> *stop_flag) const {
   // Validate every legacy dictionary before publishing the new writer. A
   // later conversion failure must not make the upgrade irreversible.
   const auto fields = schema_->fts_fields();
   for (const auto &segment : get_all_segments_unsafe()) {
     for (const auto &field : fields) {
+      if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+        return Status::Cancelled();
+      }
       auto column = segment->get_fts_indexer(field->name());
       if (column) {
-        auto status = column->check_migration_terms();
+        auto status = column->check_migration_terms(stop_flag);
         CHECK_RETURN_STATUS(status);
       }
     }
@@ -590,7 +595,7 @@ Status CollectionImpl::migrate_legacy_fts_writer(std::atomic<bool> *stop_flag,
   if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
     return Status::Cancelled();
   }
-  CHECK_RETURN_STATUS(check_legacy_fts_terms());
+  CHECK_RETURN_STATUS(check_legacy_fts_terms(stop_flag));
   fts::FtsWritingSchema::Ptr analysis;
   auto admission = admit_fts_schema(schema_->fts_fields(), &analysis);
   CHECK_RETURN_STATUS(admission);
@@ -2657,9 +2662,10 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   }
   CHECK_RETURN_STATUS(s);
   committed = true;
-  // Drop candidate's previous manifest/delete pins so retired manifests are
-  // reclaimed immediately, matching non-throwing post-commit cleanup semantics.
-  new_version = Version{};
+  // Drop candidate's previous manifest/delete pins without allocating (MSVC
+  // std::unordered_map default construction allocates a sentinel node) so
+  // retired manifests are reclaimed immediately under post-commit OOM.
+  new_version.release_pins();
   version_manager_->fts_retirement()->retry();
 
   version_manager_->select_fts_runs(next_use_fts_runs);
@@ -2719,7 +2725,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
     if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
       return Status::Cancelled();
     }
-    CHECK_RETURN_STATUS(check_legacy_fts_terms());
+    CHECK_RETURN_STATUS(check_legacy_fts_terms(stop_flag));
     auto admission = admit_fts_schema(schema_->fts_fields(), &analysis);
     CHECK_RETURN_STATUS(admission);
   }

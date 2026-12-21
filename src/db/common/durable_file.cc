@@ -94,7 +94,7 @@ Status SyncDirectoryNative(const std::filesystem::path &native,
   Status status = Status::OK();
   if (result != 0) {
     if (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP) {
-      status = Status::NotSupported("Directory sync unsupported: ", path);
+      status = Status(StatusCode::NOT_SUPPORTED, std::string{});
     } else {
       status = IoError("Sync", path);
     }
@@ -129,7 +129,7 @@ Status SyncDirectoryNative(const std::filesystem::path &native,
     if (error.value() == ERROR_INVALID_FUNCTION ||
         error.value() == ERROR_NOT_SUPPORTED ||
         error.value() == ERROR_INVALID_PARAMETER) {
-      status = Status::NotSupported(error.message());
+      status = Status(StatusCode::NOT_SUPPORTED, std::string{});
     } else {
       status = IoError("Directory sync", path, error);
     }
@@ -369,9 +369,15 @@ DurableFile::Outcome DurableFile::Publish(ailego::File writer,
     }
 #endif
   }
-  status = Before(hook, Stage::kDirectorySync, destination);
-  if (status.ok()) {
-    status = SyncDirectoryNative(target_parent, target_parent_utf8);
+  try {
+    status = Before(hook, Stage::kDirectorySync, destination);
+    if (status.ok()) {
+      status = SyncDirectoryNative(target_parent, target_parent_utf8);
+    }
+  } catch (const std::bad_alloc &) {
+    // The file is already renamed into place; preserve renamed=true so
+    // callers mark recovery required instead of deleting committed files.
+    status = Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
   }
   return {status, true};
 }

@@ -49,6 +49,28 @@ class Version {
   // SegmentMeta pointers must not alias the currently published version.
   Version clone() const;
 
+  void swap(Version &other) noexcept {
+    manifest_owner_.swap(other.manifest_owner_);
+    delete_owner_.swap(other.delete_owner_);
+    std::swap(requires_commit_record_, other.requires_commit_record_);
+    std::swap(writing_protocol_, other.writing_protocol_);
+    std::swap(bootstrap_baseline_, other.bootstrap_baseline_);
+    std::swap(use_fts_runs_, other.use_fts_runs_);
+    schema_.swap(other.schema_);
+    std::swap(prefer_sealed_fts_, other.prefer_sealed_fts_);
+    std::swap(enable_mmap_, other.enable_mmap_);
+    persisted_segment_metas_map_.swap(other.persisted_segment_metas_map_);
+    writing_segment_meta_.swap(other.writing_segment_meta_);
+    std::swap(id_map_path_suffix_, other.id_map_path_suffix_);
+    std::swap(delete_snapshot_path_suffix_, other.delete_snapshot_path_suffix_);
+    std::swap(next_segment_id_, other.next_segment_id_);
+  }
+
+  void release_pins() noexcept {
+    manifest_owner_.reset();
+    delete_owner_.reset();
+  }
+
   bool requires_commit_record() const {
     return requires_commit_record_;
   }
@@ -362,7 +384,7 @@ class VersionManager {
   Status commit_locked(const Version &candidate, const DurableFile::Hook &hook);
   Result<uint32_t> reserve_version_id();
   void pin_publication(Version *version, uint32_t manifest_id);
-  void publish_version(Version prepared, uint32_t manifest_id);
+  void publish_version(Version *prepared, uint32_t manifest_id) noexcept;
   const std::string path_;
   Version current_version_;
   mutable std::mutex mtx_;

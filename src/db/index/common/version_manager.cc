@@ -462,18 +462,23 @@ void VersionManager::pin_publication(Version *version, uint32_t manifest_id) {
       false, false);
 }
 
-void VersionManager::publish_version(Version prepared, uint32_t manifest_id) {
-  prepared.manifest_owner_->preserve();
-  prepared.delete_owner_->preserve();
+void VersionManager::publish_version(Version *prepared,
+                                     uint32_t manifest_id) noexcept {
+  prepared->manifest_owner_->preserve();
+  prepared->delete_owner_->preserve();
   if (current_version_.manifest_owner_ &&
-      current_version_.manifest_owner_ != prepared.manifest_owner_) {
+      current_version_.manifest_owner_ != prepared->manifest_owner_) {
     current_version_.manifest_owner_->retire();
   }
   if (current_version_.delete_owner_ &&
-      current_version_.delete_owner_ != prepared.delete_owner_) {
+      current_version_.delete_owner_ != prepared->delete_owner_) {
     current_version_.delete_owner_->retire();
   }
-  current_version_ = std::move(prepared);
+  // Use swap instead of move-construction/assignment: MSVC std::unordered_map
+  // move construction allocates a sentinel node, which can throw bad_alloc
+  // after the manifest has already been renamed on disk.
+  current_version_.swap(*prepared);
+  prepared->release_pins();
   committed_id_ = manifest_id;
   version_id_ = uint64_t(manifest_id) + 1;
 }
@@ -493,7 +498,7 @@ Status VersionManager::apply(const Version &version) {
   prepared.bootstrap_baseline_ = current_version_.bootstrap_baseline_;
   prepared.requires_commit_record_ |= current_version_.requires_commit_record_;
   prepared.writing_protocol_ |= current_version_.writing_protocol_;
-  current_version_ = std::move(prepared);
+  current_version_.swap(prepared);
   return Status::OK();
 }
 
@@ -606,7 +611,7 @@ Status VersionManager::checkpoint_locked(const Version &candidate,
     requires_recovery_ = outcome.renamed;
     return outcome.status;
   }
-  publish_version(std::move(prepared), *id);
+  publish_version(&prepared, *id);
   return Status::OK();
 }
 
@@ -709,7 +714,7 @@ Status VersionManager::commit_locked(const Version &candidate,
     return outcome.status;
   }
   explicit_authority_ = true;
-  publish_version(std::move(prepared), *id);
+  publish_version(&prepared, *id);
   return Status::OK();
 }
 

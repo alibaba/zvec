@@ -2329,6 +2329,15 @@ TEST_F(FtsCloseTest, NonAbortedCloseFailureReleasesDbAndDoesNotRetryFlush) {
   EXPECT_EQ(flushes_per_pass_, calls_->flushes);
 }
 
+TEST_F(FtsCloseTest, CheckMigrationTermsHonorsStopFlag) {
+  auto col = indexer_->get("text");
+  ASSERT_NE(col, nullptr);
+  std::atomic<bool> stop{false};
+  EXPECT_TRUE(col->check_migration_terms(&stop).ok());
+  stop.store(true, std::memory_order_relaxed);
+  EXPECT_EQ(StatusCode::CANCELLED, col->check_migration_terms(&stop).code());
+}
+
 TEST_F(FtsCloseTest, FlushFailureIsReturnedAndRetryable) {
   calls_->fail_flush = true;
   ASSERT_FALSE(indexer_->close().ok());

@@ -697,9 +697,13 @@ Result<void> FtsColumnIndexer::insert(uint64_t seg_doc_id,
   return insert_tokens(seg_doc_id, (*pipeline)->process(text));
 }
 
-Status FtsColumnIndexer::check_migration_terms() const {
+Status FtsColumnIndexer::check_migration_terms(
+    const std::atomic<bool> *stop_flag) const {
   if (!ctx_) {
     return Status::OK();  // Already in the native format.
+  }
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    return Status::Cancelled();
   }
   auto options = ctx_->read_opts_;
   options.fill_cache = false;
@@ -707,7 +711,12 @@ Status FtsColumnIndexer::check_migration_terms() const {
   options.verify_checksums = true;
   std::unique_ptr<rocksdb::Iterator> it(
       ctx_->db_->NewIterator(options, postings_cf_));
+  size_t checked = 0;
   for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    if ((checked++ & 4095u) == 0 && stop_flag &&
+        stop_flag->load(std::memory_order_relaxed)) {
+      return Status::Cancelled();
+    }
     if (it->key().size() > kMaxTokenBytes) {
       return Status::NotSupported("Cannot migrate FTS field '", field_name_,
                                   "': a legacy token exceeds ", kMaxTokenBytes,
