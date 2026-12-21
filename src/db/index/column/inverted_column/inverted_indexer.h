@@ -38,8 +38,14 @@ class InvertedIndexer {
 
 
   virtual ~InvertedIndexer() {
-    rocksdb_context_.close();
-    LOG_INFO("Closed %s", id().c_str());
+    try {
+      rocksdb_context_.close();
+    } catch (...) {
+    }
+    try {
+      LOG_INFO("Closed %s", id().c_str());
+    } catch (...) {
+    }
   }
 
 
@@ -73,6 +79,15 @@ class InvertedIndexer {
 
   Status seal(const std::vector<std::string> &field_names = {},
               std::atomic<bool> *stop_flag = nullptr);
+
+  bool has_sealed_column() const {
+    for (const auto &entry : indexers_) {
+      if (entry.second && entry.second->is_sealed()) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   Status create_column_indexer(const FieldSchema &field);
 

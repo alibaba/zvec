@@ -86,6 +86,10 @@ class FtsIndexer {
     return indexers_.find(field_name) != indexers_.end();
   }
 
+  bool has_sealed_field() const {
+    return has_sealed_field_;
+  }
+
  private:
   friend class FtsSealRetryTest;
 
@@ -95,6 +99,7 @@ class FtsIndexer {
   std::string working_dir_;
   std::shared_ptr<RocksdbContext> fts_ctx_;
   std::unordered_map<std::string, fts::FtsColumnIndexerPtr> indexers_;
+  bool has_sealed_field_{false};
 };
 
 }  // namespace zvec

@@ -52,32 +52,34 @@ Status SegmentHelper::Execute(SegmentTask::Ptr &task,
   if (stop_flag && stop_flag->load(std::memory_order_relaxed))
     return Status::Cancelled();
   auto &task_info = task->task_info();
+  auto &artifacts = task->unpublished_artifacts();
   Status s;
   if (std::holds_alternative<CompactTask>(task_info)) {
     auto &compact_task = std::get<CompactTask>(task_info);
-    s = ExecuteCompactTask(compact_task, stop_flag);
+    s = ExecuteCompactTask(compact_task, &artifacts, stop_flag);
   } else if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
     auto &create_index_task = std::get<CreateVectorIndexTask>(task_info);
-    s = ExecuteCreateVectorIndexTask(create_index_task, stop_flag);
+    s = ExecuteCreateVectorIndexTask(create_index_task, &artifacts, stop_flag);
   } else if (std::holds_alternative<CreateScalarIndexTask>(task_info)) {
     auto &create_index_task = std::get<CreateScalarIndexTask>(task_info);
-    s = ExecuteCreateScalarIndexTask(create_index_task);
+    s = ExecuteCreateScalarIndexTask(create_index_task, &artifacts);
   } else if (std::holds_alternative<DropVectorIndexTask>(task_info)) {
     auto &drop_index_task = std::get<DropVectorIndexTask>(task_info);
-    s = ExecuteDropVectorIndexTask(drop_index_task);
+    s = ExecuteDropVectorIndexTask(drop_index_task, &artifacts);
   } else if (std::holds_alternative<DropScalarIndexTask>(task_info)) {
     auto &drop_index_task = std::get<DropScalarIndexTask>(task_info);
-    s = ExecuteDropScalarIndexTask(drop_index_task);
+    s = ExecuteDropScalarIndexTask(drop_index_task, &artifacts);
   } else if (std::holds_alternative<CreateFtsIndexTask>(task_info)) {
     auto &fts_task = std::get<CreateFtsIndexTask>(task_info);
     s = fts_task.input_segment_->create_fts_index(
         fts_task.column_, fts_task.index_params_,
-        &fts_task.output_segment_meta_, &fts_task.output_fts_indexer_);
+        &fts_task.output_segment_meta_, &fts_task.output_fts_indexer_,
+        &artifacts);
   } else if (std::holds_alternative<DropFtsIndexTask>(task_info)) {
     auto &fts_task = std::get<DropFtsIndexTask>(task_info);
-    s = fts_task.input_segment_->drop_fts_index(fts_task.column_,
-                                                &fts_task.output_segment_meta_,
-                                                &fts_task.output_fts_indexer_);
+    s = fts_task.input_segment_->drop_fts_index(
+        fts_task.column_, &fts_task.output_segment_meta_,
+        &fts_task.output_fts_indexer_, &artifacts);
   } else {
     return Status::InvalidArgument("Unknown task type");
   }
@@ -99,8 +101,9 @@ class RowIdFilter : public IndexFilter {
   roaring::Roaring delete_row_id_bitmap_;
 };
 
-Status SegmentHelper::ExecuteCompactTask(CompactTask &task,
-                                         std::atomic<bool> *stop_flag) {
+Status SegmentHelper::ExecuteCompactTask(
+    CompactTask &task, UnpublishedArtifactGuard *unpublished_artifacts,
+    std::atomic<bool> *stop_flag) {
   // input
   auto collection_path = task.collection_path_;
   auto schema = task.schema_;
@@ -117,11 +120,16 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task,
   // make segment path
   auto output_segment_path =
       FileHelper::MakeTempSegmentPath(collection_path, output_segment_id);
-  if (!FileHelper::CreateDirectory(output_segment_path)) {
+  UnpublishedArtifactGuard artifact_guard;
+  auto pending_dir =
+      UnpublishedArtifactGuard::prepare_directory(output_segment_path);
+  if (FileHelper::DirectoryExists(output_segment_path) ||
+      !FileHelper::CreateDirectory(output_segment_path)) {
     LOG_ERROR("Create directory failed: %s", output_segment_path.c_str());
     return Status::InternalError("Create directory failed: %s",
                                  output_segment_path.c_str());
   }
+  artifact_guard.arm(pending_dir);
 
   std::function<BlockID()> block_id_generator =
       [block_id = BlockID{0}]() mutable { return block_id++; };
@@ -139,7 +147,6 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task,
   CHECK_RETURN_STATUS(s);
 
   if (doc_count == 0) {
-    FileHelper::RemoveDirectory(output_segment_path);
     return Status::OK();
   }
 
@@ -174,6 +181,7 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task,
   }
   new_segment_meta->set_indexed_vector_fields(indexed_vector_fields);
   task.output_segment_meta_ = new_segment_meta;
+  artifact_guard.release_to(unpublished_artifacts);
 
   return Status::OK();
 }
@@ -1144,38 +1152,46 @@ Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
 }
 
 Status SegmentHelper::ExecuteCreateVectorIndexTask(
-    CreateVectorIndexTask &task, std::atomic<bool> *stop_flag) {
+    CreateVectorIndexTask &task,
+    UnpublishedArtifactGuard *unpublished_artifacts,
+    std::atomic<bool> *stop_flag) {
   if (task.column_to_build_vector_index_ == "") {
     return task.input_segment_->create_all_vector_indexes(
         task.concurrency_, &task.output_segment_meta_,
         &task.output_vector_indexers_, &task.output_quant_vector_indexers_,
-        stop_flag, &task.failed_index_unlink_);
+        unpublished_artifacts, stop_flag);
   } else {
     return task.input_segment_->create_vector_index(
         task.column_to_build_vector_index_, task.index_params_,
         task.concurrency_, &task.output_segment_meta_,
         &task.output_vector_indexers_, &task.output_quant_vector_indexers_,
-        stop_flag, &task.failed_index_unlink_);
+        unpublished_artifacts, stop_flag);
   }
 }
 
 Status SegmentHelper::ExecuteCreateScalarIndexTask(
-    CreateScalarIndexTask &task) {
+    CreateScalarIndexTask &task,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   return task.input_segment_->create_scalar_index(
       task.columns_to_build_scalar_index_, task.index_params_,
-      &task.output_segment_meta_, &task.output_scalar_indexer_);
+      &task.output_segment_meta_, &task.output_scalar_indexer_,
+      unpublished_artifacts);
 }
 
-Status SegmentHelper::ExecuteDropVectorIndexTask(DropVectorIndexTask &task) {
+Status SegmentHelper::ExecuteDropVectorIndexTask(
+    DropVectorIndexTask &task,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   return task.input_segment_->drop_vector_index(
       task.column_to_drop_vector_index_, &task.output_segment_meta_,
-      &task.output_vector_indexers_);
+      &task.output_vector_indexers_, unpublished_artifacts);
 }
 
-Status SegmentHelper::ExecuteDropScalarIndexTask(DropScalarIndexTask &task) {
+Status SegmentHelper::ExecuteDropScalarIndexTask(
+    DropScalarIndexTask &task,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   return task.input_segment_->drop_scalar_index(
       task.columns_to_drop_scalar_index_, &task.output_segment_meta_,
-      &task.output_scalar_indexer_);
+      &task.output_scalar_indexer_, unpublished_artifacts);
 }
 
 }  // namespace zvec
