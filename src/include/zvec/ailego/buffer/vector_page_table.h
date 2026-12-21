@@ -48,7 +48,7 @@ extern ZVEC_AILEGO_API const size_t kVectorPageSize;
 class IoUringRing;
 #endif
 
-class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
+class ZVEC_AILEGO_API VectorPageTable final : public EvictableBlockOwner {
   // Keep every field used by the resident hit/release path in one compact
   // object. Each cache line holds several complete entries, so pinning a
   // page also brings its resident pointer into cache.
