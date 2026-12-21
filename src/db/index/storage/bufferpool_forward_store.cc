@@ -33,6 +33,7 @@
 #include "db/index/storage/store_helper.h"
 #include "lazy_record_batch_reader.h"
 #include "parquet_buffer_pool.h"
+#include "parquet_memory_pool.h"
 #include "selected_rows_plan.h"
 
 
@@ -104,6 +105,67 @@ ParquetRecordBatchReader::ParquetRecordBatchReader(
       with_cache_(true),
       file_context_(std::move(file_context)) {
   project_columns();
+  row_group_offsets_.reserve(num_row_groups_);
+  int64_t offset = 0;
+  for (int64_t rows : row_group_row_nums_) {
+    row_group_offsets_.push_back(offset);
+    offset += rows;
+  }
+  total_rows_ = offset;
+}
+
+int64_t ParquetRecordBatchReader::locate_row_group(int64_t logical_row) const {
+  if (logical_row < 0 || logical_row >= total_rows_ || num_row_groups_ <= 0) {
+    return num_row_groups_;
+  }
+  auto it = std::upper_bound(row_group_offsets_.begin(),
+                             row_group_offsets_.end(), logical_row);
+  int64_t rg = static_cast<int64_t>(it - row_group_offsets_.begin()) - 1;
+  while (rg < num_row_groups_ && row_group_row_nums_[rg] == 0) {
+    ++rg;
+  }
+  return rg;
+}
+
+bool ParquetRecordBatchReader::downgrade_to_streaming(int64_t logical_row,
+                                                      int64_t held_batch_rows) {
+  if (!with_cache_ || !file_context_) return false;
+  const int64_t rg = locate_row_group(logical_row);
+  if (rg >= num_row_groups_) return false;
+
+  const bool in_full_column =
+      active_reader_ != nullptr ||
+      (held_batch_rows > 0 && !last_batch_was_streaming_);
+  int64_t next_limit = 0;
+  if (in_full_column) {
+    if (last_downgraded_rg_ == rg) {
+      return false;
+    }
+    next_limit = kMaxRecordBatchNumRows;
+  } else if (held_batch_rows > 0 && last_batch_was_streaming_) {
+    const int64_t current_cap =
+        (last_downgraded_rg_ == rg && downgrade_limit_ > 0)
+            ? std::min(downgrade_limit_, held_batch_rows)
+            : held_batch_rows;
+    if (current_cap <= 1) {
+      return false;
+    }
+    next_limit = std::max<int64_t>(1, current_cap / 8);
+  } else {
+    return false;
+  }
+
+  active_reader_.reset();
+  stream_.reset();
+  reader_.reset();
+  last_batch_was_streaming_ = false;
+  current_row_group_ = rg;
+  emitted_ = logical_row - row_group_offsets_[rg];
+  const int64_t remaining = row_group_row_nums_[rg] - emitted_;
+  last_downgraded_rg_ = rg;
+  downgrade_limit_ = next_limit;
+  stream_batch_size_ = std::min(downgrade_limit_, remaining);
+  return true;
 }
 
 void ParquetRecordBatchReader::project_columns() {
@@ -120,26 +182,155 @@ void ParquetRecordBatchReader::project_columns() {
 
 ParquetRecordBatchReader::~ParquetRecordBatchReader() = default;
 
-arrow::Status ParquetRecordBatchReader::ReadNext(
-    std::shared_ptr<arrow::RecordBatch> *batch) {
+arrow::Result<std::shared_ptr<arrow::RecordBatch>>
+ParquetRecordBatchReader::next_stream_batch(int64_t batch_size) try {
+  ParquetBufferPool::LoadSlot slot(ParquetBufferPool::get_instance());
+  int64_t skip = 0;
+  if (!stream_) {
+    if (!reader_) {
+      ARROW_ASSIGN_OR_RAISE(reader_, file_context_->buffer_id.open_reader());
+    }
+    const int group = current_row_group_;
+    ARROW_ASSIGN_OR_RAISE(stream_,
+                          reader_->GetRecordBatchReader({group}, col_indices_));
+    // A failed Arrow stream cannot resume. Replay only on retry, skipping
+    // rows already returned even if the new batch boundaries differ.
+    skip = emitted_;
+  }
+  reader_->set_batch_size(batch_size);
+  for (;;) {
+    ARROW_ASSIGN_OR_RAISE(auto batch, stream_->Next());
+    if (!batch || !batch->num_rows())
+      return arrow::Status::Invalid("Incomplete Parquet row group");
+    if (skip >= batch->num_rows()) {
+      skip -= batch->num_rows();
+      continue;
+    }
+    if (skip) batch = batch->Slice(skip);
+    if (batch->num_rows() > row_group_row_nums_[current_row_group_] - emitted_)
+      return arrow::Status::Invalid("Unexpected Parquet row group length");
+
+    // Arrow deduplicates physical columns. Restore the requested projection
+    // without copying any values.
+    arrow::ArrayVector columns;
+    for (const auto &field : projected_schema_->fields()) {
+      auto column = batch->GetColumnByName(field->name());
+      if (!column) return arrow::Status::Invalid("Missing Parquet column");
+      columns.push_back(std::move(column));
+    }
+    return arrow::RecordBatch::Make(projected_schema_, batch->num_rows(),
+                                    std::move(columns));
+  }
+} catch (const parquet::ParquetStatusException &error) {
+  return error.status();
+} catch (const parquet::ParquetException &error) {
+  return arrow::Status::Invalid(error.what());
+} catch (const std::bad_alloc &) {
+  return arrow::Status::OutOfMemory("Parquet scan");
+}
+
+arrow::Status ParquetRecordBatchReader::read_next(
+    std::shared_ptr<arrow::RecordBatch> *batch, int64_t max_stream_rows) {
   *batch = nullptr;
   while (true) {
     if (active_reader_) {
       ARROW_RETURN_NOT_OK(active_reader_->ReadNext(batch));
-      if (*batch) return arrow::Status::OK();
+      if (*batch) {
+        last_batch_was_streaming_ = false;
+        return arrow::Status::OK();
+      }
       active_reader_.reset();
     }
-    if (current_row_group_ >= num_row_groups_) return arrow::Status::OK();
+    if (current_row_group_ >= num_row_groups_) {
+      stream_.reset();
+      reader_.reset();
+      return arrow::Status::OK();
+    }
     const int rg_id = current_row_group_;
+    if (row_group_row_nums_[rg_id] == 0) {
+      ++current_row_group_;
+      continue;
+    }
+    const int64_t rg_cap =
+        (last_downgraded_rg_ == rg_id && downgrade_limit_ > 0)
+            ? downgrade_limit_
+            : kMaxRecordBatchNumRows;
+    if (stream_batch_size_) {
+      // A short sibling tail must not permanently shrink this row group, while
+      // an established budget downgrade cap must never be exceeded on retry.
+      const auto batch_size =
+          std::min({stream_batch_size_, max_stream_rows, rg_cap});
+      auto next = next_stream_batch(batch_size);
+      if (!next.ok()) {
+        stream_.reset();
+        const size_t footer_bytes =
+            detail::parquet_footer_refusal_bytes(next.status());
+        if (!next.status().IsOutOfMemory() || batch_size == 1 ||
+            footer_bytes > 0) {
+          // The caller may retry after releasing memory. Never expand above an
+          // established downgrade cap for this row group. Fixed footer
+          // refusals cannot be helped by shrinking this reader's batch size.
+          stream_batch_size_ =
+              (emitted_ || last_downgraded_rg_ == rg_id) ? rg_cap : 0;
+          return next.status();
+        }
+        stream_batch_size_ = std::max<int64_t>(1, batch_size / 8);
+        continue;
+      }
+      *batch = std::move(*next);
+      last_batch_was_streaming_ = true;
+      emitted_ += (*batch)->num_rows();
+      if (emitted_ == row_group_row_nums_[rg_id]) {
+        stream_.reset();
+        stream_batch_size_ = emitted_ = 0;
+        ++current_row_group_;
+        while (current_row_group_ < num_row_groups_ &&
+               row_group_row_nums_[current_row_group_] == 0) {
+          ++current_row_group_;
+        }
+        if (current_row_group_ >= num_row_groups_) {
+          reader_.reset();
+        }
+      }
+      return arrow::Status::OK();
+    }
     std::vector<std::shared_ptr<arrow::ChunkedArray>> columns;
     columns.reserve(col_indices_.size());
     if (with_cache_) {
+      // If the merger has already narrowed the batch window, keep hot cache
+      // hits but avoid cold full-column loads that would pin budget away from
+      // streaming siblings.
+      const bool allow_cold_full = max_stream_rows >= kMaxRecordBatchNumRows;
       for (int index : col_indices_) {
-        ARROW_ASSIGN_OR_RAISE(auto column,
-                              ParquetBufferPool::get_instance().read_for_scan(
-                                  *file_context_, index, rg_id, reader_));
-        columns.push_back(std::move(column));
+        auto column =
+            allow_cold_full
+                ? ParquetBufferPool::get_instance().read_for_scan(
+                      *file_context_, index, rg_id, reader_)
+                : ParquetBufferPool::get_instance().try_read_cached_for_scan(
+                      *file_context_, index, rg_id);
+        if (column.status().IsOutOfMemory() && row_group_row_nums_[rg_id]) {
+          const size_t footer_bytes =
+              detail::parquet_footer_refusal_bytes(column.status());
+          if (footer_bytes > 0) {
+            columns.clear();
+            detail::reclaim_parquet_budget(footer_bytes);
+            if (ailego::MemoryLimitPool::get_instance().available() <
+                footer_bytes) {
+              return column.status();
+            }
+          }
+          // Drop all leases for this group before decoding it in batches.
+          stream_batch_size_ = std::min(rg_cap, row_group_row_nums_[rg_id]);
+          break;
+        }
+        ARROW_RETURN_NOT_OK(column.status());
+        if (!*column) {
+          stream_batch_size_ = std::min(rg_cap, row_group_row_nums_[rg_id]);
+          break;
+        }
+        columns.push_back(std::move(*column));
       }
+      if (stream_batch_size_) continue;
     } else {
       std::shared_ptr<arrow::Table> table;
       ARROW_RETURN_NOT_OK(
@@ -162,6 +353,13 @@ arrow::Status ParquetRecordBatchReader::ReadNext(
         split_batches ? 4096 : std::numeric_limits<int64_t>::max());
     // A failed read must leave this group available for retry.
     ++current_row_group_;
+    while (current_row_group_ < num_row_groups_ &&
+           row_group_row_nums_[current_row_group_] == 0) {
+      ++current_row_group_;
+    }
+    if (current_row_group_ >= num_row_groups_) {
+      reader_.reset();
+    }
   }
 }
 
@@ -348,7 +546,9 @@ arrow::Status ReserveSelectedBytes(const arrow::ChunkedArray &column,
 
 arrow::Status AppendSelectedRows(const arrow::ChunkedArray &column,
                                  detail::SelectedRowsPlan &plan,
-                                 arrow::ArrayBuilder *builder) {
+                                 arrow::ArrayBuilder *builder,
+                                 bool *builder_untouched = nullptr) {
+  if (builder_untouched) *builder_untouched = false;
   ARROW_RETURN_NOT_OK(plan.prepare(column));
   arrow::Status status;
   const bool handled =
@@ -360,7 +560,11 @@ arrow::Status AppendSelectedRows(const arrow::ChunkedArray &column,
           status = ReserveSelectedBytes<typename Traits::Array,
                                         typename Traits::Builder>(column, plan,
                                                                   builder);
-          if (!status.ok()) return;
+          if (!status.ok()) {
+            // No row from this group has been appended yet.
+            if (builder_untouched) *builder_untouched = true;
+            return;
+          }
         }
         status =
             AppendTypedRows<typename Traits::Array, typename Traits::Builder>(
@@ -380,7 +584,8 @@ arrow::Status AppendSelectedRows(const arrow::ChunkedArray &column,
 template <typename Read>
 arrow::Result<bool> ReadRow(const ParquetFileContext &context, int column,
                             int group, int64_t expected_rows, int64_t row,
-                            bool allow_inline, Read read) {
+                            bool allow_inline, Read read,
+                            arrow::Status *callback_status = nullptr) {
   auto &pool = ParquetBufferPool::get_instance();
   arrow::Status failure;
   const bool ok = pool.read_owned_column(
@@ -395,33 +600,166 @@ arrow::Result<bool> ReadRow(const ParquetFileContext &context, int column,
         return false;
       },
       allow_inline ? row : -1, &failure);
-  ARROW_RETURN_NOT_OK(failure);
-  return ok;
+  if (ok) return true;
+  const arrow::Status &oom_status =
+      !failure.ok()
+          ? failure
+          : (callback_status ? *callback_status : arrow::Status::OK());
+  if (!oom_status.IsOutOfMemory() ||
+      detail::parquet_footer_refusal_bytes(oom_status) > 0) {
+    if (!failure.ok()) return failure;
+    return false;
+  }
+  ARROW_ASSIGN_OR_RAISE(
+      auto selected,
+      pool.read_selected(context, column, group, {static_cast<uint64_t>(row)}));
+  if (callback_status) *callback_status = arrow::Status::OK();
+  return read(*selected.values, 0);
 }
+
+enum class GatherFailureKind {
+  kNone,
+  kCopyOom,
+};
 
 arrow::Status GatherColumn(const ParquetFileContext &context, int column,
                            int group, int64_t expected_rows,
                            detail::SelectedRowsPlan &plan,
-                           arrow::ArrayBuilder *builder) {
+                           arrow::ArrayBuilder *builder, bool allow_cached_copy,
+                           bool allow_copy_oom_stream_retry,
+                           GatherFailureKind *failure_kind) {
+  if (failure_kind) *failure_kind = GatherFailureKind::kNone;
   auto &pool = ParquetBufferPool::get_instance();
+  if (allow_cached_copy) {
+    arrow::Status failure;
+    arrow::Status append_status;
+    bool builder_untouched = false;
+    const bool ok = pool.read_owned_column(
+        context, column, group,
+        [&](const arrow::ChunkedArray &data) {
+          if (data.length() != expected_rows) return false;
+          append_status =
+              AppendSelectedRows(data, plan, builder, &builder_untouched);
+          if (!append_status.ok() && !append_status.IsOutOfMemory())
+            LOG_ERROR("Append forward row failed: %s",
+                      append_status.ToString().c_str());
+          return append_status.ok();
+        },
+        -1, &failure);
+    if (ok) return arrow::Status::OK();
+    if (!failure.ok()) {
+      // Load-phase failure: AppendSelectedRows was never invoked, so `builder`
+      // is untouched. Fall back to streaming only on recoverable load OOM.
+      if (!failure.IsOutOfMemory() ||
+          detail::parquet_footer_refusal_bytes(failure) > 0) {
+        return failure;
+      }
+    } else if (!append_status.ok()) {
+      if (!allow_copy_oom_stream_retry || !append_status.IsOutOfMemory() ||
+          detail::parquet_footer_refusal_bytes(append_status) > 0) {
+        return append_status;
+      }
+      // Only a failed byte reservation can reuse the completed prefix.
+      // A ListBuilder may advance its parent before a child append fails.
+      if (!builder_untouched) {
+        if (failure_kind) *failure_kind = GatherFailureKind::kCopyOom;
+        return append_status;
+      }
+    } else {
+      return arrow::Status::ExecutionError("Failed to gather Parquet column");
+    }
+  }
+  ARROW_ASSIGN_OR_RAISE(
+      auto selected, pool.read_selected(context, column, group, plan.rows()));
+  const arrow::ArraySpan span(*selected.values->data());
+  if (selected.request_to_unique.empty()) {
+    return builder->AppendArraySlice(span, 0, selected.values->length());
+  }
+  for (const size_t pos : selected.request_to_unique) {
+    ARROW_RETURN_NOT_OK(builder->AppendArraySlice(span, pos, 1));
+  }
+  return arrow::Status::OK();
+}
+
+arrow::Result<std::shared_ptr<arrow::Array>> GatherColumnArray(
+    const ParquetFileContext &context, int column, int group,
+    int64_t expected_rows, detail::SelectedRowsPlan &plan,
+    const std::shared_ptr<arrow::DataType> &type, arrow::MemoryPool *pool,
+    bool allow_copy_oom_stream_retry) {
+  auto &bp = ParquetBufferPool::get_instance();
   arrow::Status failure;
   arrow::Status append_status;
-  const bool ok = pool.read_owned_column(
+  std::shared_ptr<arrow::Array> result;
+  arrow::MemoryPool *copy_pool =
+      allow_copy_oom_stream_retry ? pool
+                                  : detail::parquet_non_evicting_memory_pool();
+  const bool ok = bp.read_owned_column(
       context, column, group,
       [&](const arrow::ChunkedArray &data) {
         if (data.length() != expected_rows) return false;
-        append_status = AppendSelectedRows(data, plan, builder);
-        if (!append_status.ok())
+        auto builder_res = arrow::MakeBuilder(type, copy_pool);
+        if (!builder_res.ok()) {
+          append_status = builder_res.status();
+          return false;
+        }
+        auto builder = std::move(*builder_res);
+        append_status = builder->Reserve(plan.rows().size());
+        if (append_status.ok()) {
+          append_status = AppendSelectedRows(data, plan, builder.get());
+        }
+        if (append_status.ok()) {
+          auto finished = builder->Finish();
+          if (finished.ok()) {
+            result = std::move(*finished);
+          } else {
+            append_status = finished.status();
+          }
+        }
+        if (!append_status.ok() && !append_status.IsOutOfMemory()) {
           LOG_ERROR("Append forward row failed: %s",
                     append_status.ToString().c_str());
+        }
         return append_status.ok();
       },
       -1, &failure);
-  ARROW_RETURN_NOT_OK(failure);
-  ARROW_RETURN_NOT_OK(append_status);
-  if (!ok)
+  if (ok) return result;
+  if (!failure.ok()) {
+    if (!failure.IsOutOfMemory() ||
+        detail::parquet_footer_refusal_bytes(failure) > 0) {
+      return failure;
+    }
+  } else if (!append_status.ok()) {
+    if (!allow_copy_oom_stream_retry || !append_status.IsOutOfMemory() ||
+        detail::parquet_footer_refusal_bytes(append_status) > 0) {
+      return append_status;
+    }
+  } else {
     return arrow::Status::ExecutionError("Failed to gather Parquet column");
-  return arrow::Status::OK();
+  }
+  ARROW_ASSIGN_OR_RAISE(auto selected,
+                        bp.read_selected(context, column, group, plan.rows()));
+  // Ordered unique rows in a single row group already match the requested
+  // order and are allocated in parquet_memory_pool(); transfer directly without
+  // duplicating the full column into a second builder.
+  if (selected.request_to_unique.empty()) {
+    return std::move(selected.values);
+  }
+  ARROW_ASSIGN_OR_RAISE(auto builder, arrow::MakeBuilder(type, pool));
+  ARROW_RETURN_NOT_OK(builder->Reserve(selected.request_to_unique.size()));
+  if (auto *bin_builder = dynamic_cast<arrow::BinaryBuilder *>(builder.get())) {
+    const auto &src = static_cast<const arrow::BinaryArray &>(*selected.values);
+    int64_t data_bytes = 0;
+    for (const size_t pos : selected.request_to_unique) {
+      const int64_t idx = static_cast<int64_t>(pos);
+      if (!src.IsNull(idx)) data_bytes += src.value_length(idx);
+    }
+    ARROW_RETURN_NOT_OK(bin_builder->ReserveData(data_bytes));
+  }
+  const arrow::ArraySpan span(*selected.values->data());
+  for (const size_t pos : selected.request_to_unique) {
+    ARROW_RETURN_NOT_OK(builder->AppendArraySlice(span, pos, 1));
+  }
+  return builder->Finish();
 }
 
 }  // namespace
@@ -432,8 +770,9 @@ BufferPoolForwardStore::BufferPoolForwardStore(const std::string &uri)
 Status BufferPoolForwardStore::open() {
   std::string path;
   std::shared_ptr<arrow::io::RandomAccessFile> file;
-  auto status = CreateRandomAccessFileByUri(file_path_, &file, &path,
-                                            /*use_mmap=*/false);
+  auto status = CreateRandomAccessFileByUri(
+      file_path_, &file, &path, /*use_mmap=*/false,
+      arrow::io::IOContext(detail::parquet_memory_pool()));
   if (!status.ok()) {
     if (status.IsOutOfMemory())
       return Status(StatusCode::RESOURCE_EXHAUSTED, status.message());
@@ -460,7 +799,7 @@ arrow::Status BufferPoolForwardStore::open_parquet(
                         ParquetFileContext::make(path, file, &reader));
   std::shared_ptr<arrow::Schema> schema;
   ARROW_RETURN_NOT_OK(reader->GetSchema(&schema));
-  const auto &metadata = context->metadata;
+  const auto &metadata = reader->parquet_reader()->metadata();
   const int groups = metadata->num_row_groups();
   std::vector<int64_t> offsets(groups);
   std::vector<int64_t> counts(groups);
@@ -532,7 +871,8 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
 
 arrow::Result<TablePtr> BufferPoolForwardStore::fetch_blocks_result(
     const std::vector<std::string> &columns,
-    const std::vector<FetchBlock> &blocks, int row_count) {
+    const std::vector<FetchBlock> &blocks, int row_count,
+    bool allow_copy_oom_stream_retry) {
   if (columns.empty() || blocks.empty() || row_count <= 0) {
     return arrow::Status::Invalid("Invalid fetch_blocks request");
   }
@@ -631,7 +971,10 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_blocks_result(
       chunks.insert(chunks.end(), data->chunks().begin(), data->chunks().end());
     }
     const arrow::ChunkedArray source(std::move(chunks), fields[i]->type());
-    auto builder = arrow::MakeBuilder(fields[i]->type());
+    auto builder = arrow::MakeBuilder(
+        fields[i]->type(), allow_copy_oom_stream_retry
+                               ? detail::parquet_memory_pool()
+                               : detail::parquet_non_evicting_memory_pool());
     if (!builder.ok() || !(*builder)->Reserve(row_count).ok() ||
         !AppendSelectedRows(source, plan, builder->get()).ok())
       return nullptr;
@@ -668,31 +1011,66 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_blocks_result(
       }
     }
     detail::SelectedRowsPlan reorder_plan(reordered);
+    auto *mem_pool = detail::parquet_memory_pool();
     for (size_t i = 0; i < columns.size(); ++i) {
       if (arrays[i]) continue;
       if (!bind_column(i)) {
         return arrow::Status::Invalid("Column mismatch in fetch_blocks");
       }
-      ARROW_ASSIGN_OR_RAISE(auto builder,
-                            arrow::MakeBuilder(fields[i]->type()));
-      ARROW_RETURN_NOT_OK(builder->Reserve(row_count));
-      for (size_t g = 0; g < starts.size(); ++g) {
-        const auto &key = rows[starts[g]];
+      if (starts.size() == 1 && !needs_reordering) {
+        const auto &key = rows[starts[0]];
         const auto &store = *blocks[key.block].store;
-        detail::SelectedRowsPlan row_plan(local[g]);
-        ARROW_RETURN_NOT_OK(GatherColumn(
-            *store.file_context_, column_ids[key.block], key.group,
-            store.row_group_row_nums_[key.group], row_plan, builder.get()));
+        detail::SelectedRowsPlan row_plan(local[0]);
+        ARROW_ASSIGN_OR_RAISE(
+            arrays[i],
+            GatherColumnArray(*store.file_context_, column_ids[key.block],
+                              key.group, store.row_group_row_nums_[key.group],
+                              row_plan, fields[i]->type(), mem_pool,
+                              allow_copy_oom_stream_retry));
+        continue;
       }
-      ARROW_ASSIGN_OR_RAISE(auto result, builder->Finish());
-      if (needs_reordering) {
-        const arrow::ChunkedArray copied(result);
+      size_t failed_group = starts.size();
+      auto build_column = [&](size_t cache_until,
+                              GatherFailureKind *failure_kind)
+          -> arrow::Result<std::shared_ptr<arrow::Array>> {
+        arrow::MemoryPool *builder_pool =
+            allow_copy_oom_stream_retry
+                ? mem_pool
+                : detail::parquet_non_evicting_memory_pool();
+        ARROW_ASSIGN_OR_RAISE(
+            auto builder, arrow::MakeBuilder(fields[i]->type(), builder_pool));
         ARROW_RETURN_NOT_OK(builder->Reserve(row_count));
-        ARROW_RETURN_NOT_OK(
-            AppendSelectedRows(copied, reorder_plan, builder.get()));
-        ARROW_ASSIGN_OR_RAISE(result, builder->Finish());
+        for (size_t g = 0; g < starts.size(); ++g) {
+          const auto &key = rows[starts[g]];
+          const auto &store = *blocks[key.block].store;
+          detail::SelectedRowsPlan row_plan(local[g]);
+          auto status = GatherColumn(
+              *store.file_context_, column_ids[key.block], key.group,
+              store.row_group_row_nums_[key.group], row_plan, builder.get(),
+              g < cache_until, allow_copy_oom_stream_retry, failure_kind);
+          if (!status.ok()) {
+            failed_group = g;
+            return status;
+          }
+        }
+        ARROW_ASSIGN_OR_RAISE(auto result, builder->Finish());
+        if (needs_reordering) {
+          const arrow::ChunkedArray copied(result);
+          ARROW_RETURN_NOT_OK(builder->Reserve(row_count));
+          ARROW_RETURN_NOT_OK(
+              AppendSelectedRows(copied, reorder_plan, builder.get()));
+          ARROW_ASSIGN_OR_RAISE(result, builder->Finish());
+        }
+        return result;
+      };
+      GatherFailureKind failure_kind = GatherFailureKind::kNone;
+      auto array_res = build_column(starts.size(), &failure_kind);
+      if (!array_res.ok() && allow_copy_oom_stream_retry &&
+          failure_kind == GatherFailureKind::kCopyOom) {
+        // Rebuild once. Earlier groups can still use their cached columns.
+        array_res = build_column(failed_group, nullptr);
       }
-      arrays[i] = std::move(result);
+      ARROW_ASSIGN_OR_RAISE(arrays[i], std::move(array_res));
     }
   }
   return arrow::Table::Make(arrow::schema(std::move(fields)), std::move(arrays),
@@ -706,6 +1084,12 @@ TablePtr BufferPoolForwardStore::fetch(const std::vector<std::string> &columns,
 
 arrow::Result<TablePtr> BufferPoolForwardStore::fetch_result(
     const std::vector<std::string> &columns, const std::vector<int> &indices) {
+  return fetch_result(columns, indices, /*allow_copy_oom_stream_retry=*/true);
+}
+
+arrow::Result<TablePtr> BufferPoolForwardStore::fetch_result(
+    const std::vector<std::string> &columns, const std::vector<int> &indices,
+    bool allow_copy_oom_stream_retry) {
   if (!validate(columns)) {
     return arrow::Status::Invalid("Invalid columns in fetch");
   }
@@ -728,7 +1112,7 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_result(
   // them out of the Parquet projection, including for unordered requests.
   if (std::find(columns.begin(), columns.end(), LOCAL_ROW_ID) !=
       columns.end()) {
-    arrow::UInt64Builder ids;
+    arrow::UInt64Builder ids(detail::parquet_memory_pool());
     ARROW_RETURN_NOT_OK(ids.Reserve(indices.size()));
     for (int row : indices) {
       if (row < 0 || row >= num_rows_) {
@@ -744,7 +1128,8 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_result(
     }
     TablePtr data;
     if (!physical.empty()) {
-      ARROW_ASSIGN_OR_RAISE(data, fetch_result(physical, indices));
+      ARROW_ASSIGN_OR_RAISE(
+          data, fetch_result(physical, indices, allow_copy_oom_stream_retry));
     }
     arrow::ChunkedArrayVector arrays;
     arrays.reserve(columns.size());
@@ -777,7 +1162,8 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_result(
         for (size_t j = 0; j < indices.size(); ++j)
           request[0].rows.emplace_back(static_cast<int>(j), indices[j]);
         return fetch_blocks_result(columns, request,
-                                   static_cast<int>(indices.size()));
+                                   static_cast<int>(indices.size()),
+                                   allow_copy_oom_stream_retry);
       }
       groups.push_back({rg, {}});
     }
@@ -785,32 +1171,64 @@ arrow::Result<TablePtr> BufferPoolForwardStore::fetch_result(
         static_cast<uint64_t>(row - row_group_offsets_[rg]));
   }
 
+  auto *mem_pool = detail::parquet_memory_pool();
   arrow::FieldVector fields;
-  std::vector<std::unique_ptr<arrow::ArrayBuilder>> builders;
   std::vector<int> column_ids(columns.size());
   fields.reserve(columns.size());
-  builders.reserve(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
     column_ids[i] = physic_schema_->GetFieldIndex(columns[i]);
     fields.push_back(physic_schema_->field(column_ids[i]));
-    ARROW_ASSIGN_OR_RAISE(auto builder,
-                          arrow::MakeBuilder(fields.back()->type()));
-    ARROW_RETURN_NOT_OK(builder->Reserve(indices.size()));
-    builders.push_back(std::move(builder));
   }
 
-  for (const auto &group : groups) {
-    detail::SelectedRowsPlan plan(group.rows);
-    for (size_t i = 0; i < columns.size(); ++i) {
-      ARROW_RETURN_NOT_OK(GatherColumn(*file_context_, column_ids[i], group.id,
-                                       row_group_row_nums_[group.id], plan,
-                                       builders[i].get()));
-    }
-  }
   arrow::ArrayVector arrays;
   arrays.reserve(columns.size());
-  for (auto &builder : builders) {
-    ARROW_ASSIGN_OR_RAISE(auto array, builder->Finish());
+  if (groups.size() == 1) {
+    detail::SelectedRowsPlan plan(groups[0].rows);
+    for (size_t i = 0; i < columns.size(); ++i) {
+      ARROW_ASSIGN_OR_RAISE(
+          auto array,
+          GatherColumnArray(*file_context_, column_ids[i], groups[0].id,
+                            row_group_row_nums_[groups[0].id], plan,
+                            fields[i]->type(), mem_pool,
+                            allow_copy_oom_stream_retry));
+      arrays.push_back(std::move(array));
+    }
+    return arrow::Table::Make(arrow::schema(std::move(fields)),
+                              std::move(arrays), indices.size());
+  }
+
+  for (size_t i = 0; i < columns.size(); ++i) {
+    size_t failed_group = groups.size();
+    auto build_column = [&](size_t cache_until, GatherFailureKind *failure_kind)
+        -> arrow::Result<std::shared_ptr<arrow::Array>> {
+      arrow::MemoryPool *builder_pool =
+          allow_copy_oom_stream_retry
+              ? mem_pool
+              : detail::parquet_non_evicting_memory_pool();
+      ARROW_ASSIGN_OR_RAISE(
+          auto builder, arrow::MakeBuilder(fields[i]->type(), builder_pool));
+      ARROW_RETURN_NOT_OK(builder->Reserve(indices.size()));
+      for (size_t g = 0; g < groups.size(); ++g) {
+        const auto &group = groups[g];
+        detail::SelectedRowsPlan plan(group.rows);
+        auto status = GatherColumn(*file_context_, column_ids[i], group.id,
+                                   row_group_row_nums_[group.id], plan,
+                                   builder.get(), g < cache_until,
+                                   allow_copy_oom_stream_retry, failure_kind);
+        if (!status.ok()) {
+          failed_group = g;
+          return status;
+        }
+      }
+      return builder->Finish();
+    };
+    GatherFailureKind failure_kind = GatherFailureKind::kNone;
+    auto array_res = build_column(groups.size(), &failure_kind);
+    if (!array_res.ok() && allow_copy_oom_stream_retry &&
+        failure_kind == GatherFailureKind::kCopyOom) {
+      array_res = build_column(failed_group, nullptr);
+    }
+    ARROW_ASSIGN_OR_RAISE(auto array, std::move(array_res));
     arrays.push_back(std::move(array));
   }
   return arrow::Table::Make(arrow::schema(std::move(fields)), std::move(arrays),
@@ -853,30 +1271,34 @@ arrow::Result<ExecBatchPtr> BufferPoolForwardStore::fetch_result(
     arrow::Status copy_status;
     ARROW_ASSIGN_OR_RAISE(
         const bool copied,
-        ReadRow(*file_context_, column, rg_id, row_group_row_nums_[rg_id],
-                index - offset, /*allow_inline=*/false,
-                [&](const arrow::Array &chunk, int64_t row) {
-                  auto scalar = ReadOwnedScalar(chunk, row);
-                  if (!scalar) {
-                    // Nested scalars can alias child buffers. Copy just this
-                    // row.
-                    auto owned = arrow::Concatenate({chunk.Slice(row, 1)});
-                    if (!owned.ok()) {
-                      copy_status = owned.status();
-                      return false;
-                    }
-                    auto result = (*owned)->GetScalar(0);
-                    if (!result.ok()) {
-                      copy_status = result.status();
-                      return false;
-                    }
-                    scalar = std::move(*result);
-                  }
-                  scalars.emplace_back(std::move(scalar));
-                  return true;
-                }));
+        ReadRow(
+            *file_context_, column, rg_id, row_group_row_nums_[rg_id],
+            index - offset, /*allow_inline=*/false,
+            [&](const arrow::Array &chunk, int64_t row) {
+              copy_status = arrow::Status::OK();
+              auto scalar = ReadOwnedScalar(chunk, row);
+              if (!scalar) {
+                // Nested scalars can alias child buffers. Copy just this
+                // row using the budgeted Parquet pool.
+                auto owned = arrow::Concatenate({chunk.Slice(row, 1)},
+                                                detail::parquet_memory_pool());
+                if (!owned.ok()) {
+                  copy_status = owned.status();
+                  return false;
+                }
+                auto result = (*owned)->GetScalar(0);
+                if (!result.ok()) {
+                  copy_status = result.status();
+                  return false;
+                }
+                scalar = std::move(*result);
+              }
+              scalars.emplace_back(std::move(scalar));
+              return true;
+            },
+            &copy_status));
     if (!copied) {
-      ARROW_RETURN_NOT_OK(copy_status);
+      if (!copy_status.ok()) return copy_status;
       return arrow::Status::ExecutionError("Failed to read Parquet row");
     }
   }
@@ -892,44 +1314,45 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
       .ValueOr(nullptr);
 }
 
-arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
+arrow::Result<bool> BufferPoolForwardStore::fetch_doc_fields_result(
     const std::vector<std::string> &columns,
-    const std::shared_ptr<arrow::Schema> &schema, int index,
-    std::optional<uint64_t> known_doc_id) {
-  if (index < 0 || index >= num_rows_ || columns.size() < 2 || !schema ||
-      schema->num_fields() != static_cast<int>(columns.size()) ||
-      columns[0] != GLOBAL_DOC_ID || columns[1] != USER_ID) {
-    return std::shared_ptr<Doc>(nullptr);
+    const std::vector<std::shared_ptr<arrow::Field>> &fields, int index,
+    std::optional<uint64_t> known_doc_id, Doc *doc) {
+  if (!doc || index < 0 || index >= num_rows_ || columns.empty() ||
+      fields.size() != columns.size()) {
+    return false;
   }
   std::vector<int> selected(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
-    const int column = physic_schema_->GetFieldIndex(columns[i]);
-    if (column < 0 || schema->field(i)->name() != columns[i] ||
-        !schema->field(i)->type()->Equals(
-            physic_schema_->field(column)->type())) {
-      return std::shared_ptr<Doc>(nullptr);
+    if (!fields[i] || fields[i]->name() != columns[i]) {
+      return false;
     }
-    const auto &field_type = schema->field(i)->type();
+    const int column = physic_schema_->GetFieldIndex(columns[i]);
+    if (column < 0 ||
+        !fields[i]->type()->Equals(physic_schema_->field(column)->type())) {
+      return false;
+    }
+    const auto &field_type = fields[i]->type();
     const auto type = field_type->id();
-    if ((i == 0 && type != arrow::Type::UINT64) ||
-        (i == 1 && type != arrow::Type::STRING)) {
-      return std::shared_ptr<Doc>(nullptr);
+    if ((columns[i] == GLOBAL_DOC_ID && type != arrow::Type::UINT64) ||
+        (columns[i] == USER_ID && type != arrow::Type::STRING)) {
+      return false;
     }
     if (type == arrow::Type::LIST) {
       const auto &list_type = static_cast<const arrow::ListType &>(*field_type);
-      if (!SupportsDirectDocValues(list_type.value_type()->id()))
-        return std::shared_ptr<Doc>(nullptr);
+      if (!SupportsDirectDocValues(list_type.value_type()->id())) return false;
     } else if (!SupportsDirectDocValues(type)) {
-      return std::shared_ptr<Doc>(nullptr);
+      return false;
     }
     selected[i] = column;
   }
   const int group = find_row_group_for_row(index);
   const int64_t local_row = index - get_row_group_offset(group);
-  auto doc = std::make_shared<Doc>();
   char scratch[ParquetBufferPool::kMaxInlineValueBytes];
   for (size_t i = 0; i < selected.size(); ++i) {
-    if (i == 0 && known_doc_id) {
+    const bool is_doc_id = (columns[i] == GLOBAL_DOC_ID);
+    const bool is_uid = (columns[i] == USER_ID);
+    if (is_doc_id && known_doc_id) {
       doc->set_doc_id(*known_doc_id);
       continue;
     }
@@ -937,14 +1360,13 @@ arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
     ARROW_ASSIGN_OR_RAISE(
         const bool read,
         ReadRow(*file_context_, selected[i], group, row_group_row_nums_[group],
-                local_row,
-                schema->fields()[i]->type()->id() != arrow::Type::LIST,
+                local_row, fields[i]->type()->id() != arrow::Type::LIST,
                 [&](const arrow::Array &chunk, int64_t row) {
-                  if (chunk.IsNull(row)) return i >= 2;
+                  if (chunk.IsNull(row)) return !is_doc_id && !is_uid;
                   return ReadDocFieldValue(chunk, row, scratch, sizeof(scratch),
                                            columns[i], *doc, value);
                 }));
-    if (!read) return std::shared_ptr<Doc>(nullptr);
+    if (!read) return false;
 
     // String allocation and the Doc's field map stay outside the shard lock.
     std::visit(
@@ -953,12 +1375,12 @@ arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
           if constexpr (std::is_same_v<T, std::string_view> ||
                         std::is_same_v<T, std::string>) {
             std::string owned(std::move(v));
-            if (i == 1)
+            if (is_uid)
               doc->set_pk(std::move(owned));
             else
               doc->set(columns[i], std::move(owned));
           } else if constexpr (std::is_same_v<T, uint64_t>) {
-            if (i == 0)
+            if (is_doc_id)
               doc->set_doc_id(v);
             else
               doc->set(columns[i], v);
@@ -968,7 +1390,23 @@ arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
         },
         std::move(value));
   }
-  return doc;
+  return true;
+}
+
+arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
+    const std::vector<std::string> &columns,
+    const std::shared_ptr<arrow::Schema> &schema, int index,
+    std::optional<uint64_t> known_doc_id) {
+  if (index < 0 || index >= num_rows_ || columns.size() < 2 || !schema ||
+      schema->num_fields() != static_cast<int>(columns.size()) ||
+      columns[0] != GLOBAL_DOC_ID || columns[1] != USER_ID) {
+    return std::shared_ptr<Doc>(nullptr);
+  }
+  auto doc = std::make_shared<Doc>();
+  ARROW_ASSIGN_OR_RAISE(
+      const bool ok, fetch_doc_fields_result(columns, schema->fields(), index,
+                                             known_doc_id, doc.get()));
+  return ok ? std::move(doc) : std::shared_ptr<Doc>(nullptr);
 }
 
 RecordBatchReaderPtr BufferPoolForwardStore::scan(

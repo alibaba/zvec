@@ -2473,7 +2473,7 @@ Result<DocPtrMap> CollectionImpl::fetch(
   auto segments = get_all_segments();
 
   DocPtrMap results;
-  if (!include_vector && pks.size() > 1) {
+  if (pks.size() > 1) {
     struct Batch {
       Segment::Ptr segment;
       std::vector<uint64_t> ids;
@@ -2519,8 +2519,8 @@ Result<DocPtrMap> CollectionImpl::fetch(
       batch.output.push_back(&entries[i]->second);
     }
     for (auto &batch : batches) {
-      auto docs_res =
-          batch.segment->fetch_batch_result(batch.ids, output_fields, false);
+      auto docs_res = batch.segment->fetch_batch_result(
+          batch.ids, output_fields, include_vector);
       if (!docs_res.has_value()) {
         return tl::make_unexpected(docs_res.error());
       }

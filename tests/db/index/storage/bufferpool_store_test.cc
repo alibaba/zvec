@@ -35,9 +35,11 @@
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
 #include <zvec/db/doc.h>
+#include "db/index/segment/column_merging_reader.h"
 #include "db/index/storage/bufferpool_forward_store.h"
 #include "db/index/storage/lazy_record_batch_reader.h"
 #include "db/index/storage/parquet_buffer_pool.h"
+#include "db/index/storage/parquet_memory_pool.h"
 #include "db/index/storage/selected_rows_plan.h"
 #include "utils/utils.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
@@ -820,7 +822,317 @@ TEST_F(BufferPoolStoreTest, DirectDocOwnsArraysAndDeclinesUnsupported) {
             std::vector<std::string>{});
 }
 
-TEST_F(BufferPoolStoreTest, RejectedListColumnsStillServePointAndBatchFetch) {
+TEST_F(BufferPoolStoreTest, ReaderPoolAdmitsBackingBeforeGrowth) {
+  RecycleCache();
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  auto *pool = detail::parquet_memory_pool();
+  const auto baseline = budget.external_used();
+  const auto live = pool->bytes_allocated();
+  uint8_t *data = nullptr;
+  ASSERT_TRUE(pool->Allocate(4096, 128, &data).ok());
+  int64_t size = 4096;
+  auto free_buffer =
+      ailego::ScopeGuard::Make([&] { pool->Free(data, size, 128); });
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(data) % 128, 0u);
+  EXPECT_GE(budget.external_used(), baseline + 4096);
+  data[0] = 42;
+  ASSERT_TRUE(pool->Reallocate(size, 1 << 20, 128, &data).ok());
+  size = 1 << 20;
+  EXPECT_EQ(data[0], 42);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(data) % 128, 0u);
+  const auto held = budget.external_used();
+  EXPECT_GE(held, baseline + size);
+  const auto *original = data;
+  EXPECT_TRUE(
+      pool->Reallocate(size, budget.capacity(), 128, &data).IsOutOfMemory());
+  ASSERT_EQ(data, original);
+  EXPECT_EQ(data[0], 42);
+  EXPECT_EQ(budget.external_used(), held);
+  ASSERT_TRUE(pool->Reallocate(size, 64, 128, &data).ok());
+  size = 64;
+  EXPECT_EQ(pool->bytes_allocated(), live + size);
+  EXPECT_EQ(budget.external_used(), held);
+  pool->Free(data, size, 128);
+  data = nullptr;
+  EXPECT_EQ(pool->bytes_allocated(), live);
+  EXPECT_EQ(budget.external_used(), baseline);
+}
+
+TEST_F(BufferPoolStoreTest, ReaderPoolHonorsRssPressure) {
+  RecycleCache();
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  const auto before = budget.external_used();
+  const auto previous = budget.process_rss_limit();
+  ASSERT_TRUE(budget.configure_process_rss_limit(1));
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { budget.configure_process_rss_limit(previous); });
+  auto *pool = detail::parquet_memory_pool();
+  for (int64_t size : {4096, 1024 * 1024}) {
+    uint8_t *data = nullptr;
+    EXPECT_TRUE(pool->Allocate(size, &data).IsOutOfMemory());
+    if (data) pool->Free(data, size);
+    EXPECT_EQ(budget.external_used(), before);
+  }
+}
+
+TEST_F(BufferPoolStoreTest, FooterBudgetFollowsSharedMetadata) {
+  ASSERT_TRUE(WriteContextFile(parquet_path, 0).ok());
+  RecycleCache();
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  const auto before = budget.external_used();
+  auto input = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  std::unique_ptr<parquet::arrow::FileReader> reader;
+  auto ctx =
+      ParquetFileContext::make(parquet_path, input, &reader).ValueOrDie();
+  const auto with_footer = budget.external_used();
+  EXPECT_GT(with_footer, before);
+  // While reader is alive, the footer cache entry remains pinned across
+  // reclamation so a second reader shares the exact same metadata and budget.
+  RecycleCache();
+  EXPECT_EQ(budget.external_used(), with_footer);
+  auto second = ctx->buffer_id.open_reader().ValueOrDie();
+  EXPECT_EQ(second->parquet_reader()->metadata(),
+            reader->parquet_reader()->metadata());
+  EXPECT_EQ(budget.external_used(), with_footer);
+  reader.reset();
+  // Active second reader still keeps the cache entry pinned across eviction.
+  RecycleCache();
+  EXPECT_EQ(budget.external_used(), with_footer);
+  second.reset();
+  // Once all readers release, eviction reclaims the footer even while ctx stays
+  // open.
+  RecycleCache();
+  EXPECT_EQ(budget.external_used(), before);
+  // Cold reopen re-parses and re-charges the footer on demand.
+  auto third = ctx->buffer_id.open_reader().ValueOrDie();
+  EXPECT_EQ(budget.external_used(), with_footer);
+  third.reset();
+  ctx.reset();
+  RecycleCache();
+  EXPECT_EQ(budget.external_used(), before);
+}
+
+TEST_F(BufferPoolStoreTest, DecodeAndCacheShareOneReservation) {
+  arrow::Int64Builder builder;
+  constexpr int kRows = 32768;
+  for (int i = 0; i < kRows; ++i) ASSERT_TRUE(builder.Append(i).ok());
+  auto src =
+      arrow::Table::Make(arrow::schema({arrow::field("v", arrow::int64())}),
+                         {builder.Finish().ValueOrDie()});
+  ASSERT_TRUE(WriteParquetTable(parquet_path, *src, kRows).ok());
+  RecycleCache();
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  auto input = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  std::unique_ptr<parquet::arrow::FileReader> reader;
+  auto ctx =
+      ParquetFileContext::make(parquet_path, input, &reader).ValueOrDie();
+  auto &cache = ParquetBufferPool::get_instance();
+  const auto baseline = budget.external_used();
+  size_t direct = 0;
+  {
+    detail::ParquetBufferLoader loader;
+    detail::ParquetBufferPayload payload;
+    size_t size = 0;
+    ASSERT_TRUE(loader.load(ctx->buffer_id, payload, size));
+    direct = budget.external_used() - baseline;
+    EXPECT_GE(direct, kRows * sizeof(int64_t));
+  }
+  ASSERT_EQ(budget.external_used(), baseline);
+  {
+    auto pin = cache.acquire_buffer(ctx->buffer_id);
+    ASSERT_NE(pin.borrowed_data(), nullptr);
+    EXPECT_EQ(budget.external_used(), baseline + direct);
+    auto hit = cache.try_acquire_buffer(ctx->buffer_id);
+    ASSERT_NE(hit.borrowed_data(), nullptr);
+    EXPECT_EQ(budget.external_used(), baseline + direct);
+  }
+  RecycleCache();
+  EXPECT_EQ(budget.external_used(), baseline);
+}
+
+TEST_F(BufferPoolStoreTest, RefusedFooterAndDecodeCanRetry) {
+  ASSERT_TRUE(WriteContextFile(parquet_path, 100).ok());
+  RecycleCache();
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  BufferPoolForwardStore store(parquet_path);
+  {
+    const auto pressure = budget.available() - 1024;
+    ASSERT_TRUE(budget.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { budget.release_external(pressure); });
+    auto s = store.open();
+    EXPECT_EQ(s.code(), StatusCode::RESOURCE_EXHAUSTED) << s.message();
+  }
+  ASSERT_TRUE(store.open().ok());
+  auto reader = store.scan({"value"});
+  ASSERT_NE(reader, nullptr);
+  std::shared_ptr<arrow::RecordBatch> batch;
+  {
+    // Reclaim the idle footer from open() so only 1024 B of headroom remains.
+    RecycleCache();
+    const auto pressure = budget.available() - 1024;
+    ASSERT_TRUE(budget.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { budget.release_external(pressure); });
+    const auto charged = budget.external_used();
+    const auto s = reader->ReadNext(&batch);
+    EXPECT_TRUE(s.IsOutOfMemory()) << s.ToString();
+    EXPECT_EQ(batch, nullptr);
+    EXPECT_EQ(budget.external_used(), charged);
+    EXPECT_EQ(ailego::ExternalCacheTestPeer::active_loads(), 0u);
+  }
+  ASSERT_TRUE(reader->ReadNext(&batch).ok());
+  ASSERT_NE(batch, nullptr);
+  EXPECT_EQ(
+      std::static_pointer_cast<arrow::Int64Array>(batch->column(0))->Value(0),
+      100);
+}
+
+TEST_F(BufferPoolStoreTest, MergedScanRetriesAtFirstUnconsumedRow) {
+  const auto other = parquet_path + ".second.parquet";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    std::error_code ec;
+    std::filesystem::remove(other, ec);
+  });
+  arrow::Int64Builder ids, values, mirrors;
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_TRUE(ids.Append(i).ok());
+    ASSERT_TRUE(values.Append(100 + i).ok());
+    ASSERT_TRUE((i % 3 ? mirrors.Append(-i) : mirrors.AppendNull()).ok());
+  }
+  auto id = arrow::field("id", arrow::int64());
+  auto value = arrow::field("value", arrow::int64());
+  auto mirror = arrow::field("mirror", arrow::int64());
+  auto keys = ids.Finish().ValueOrDie();
+  auto data = values.Finish().ValueOrDie();
+  auto nullable = mirrors.Finish().ValueOrDie();
+  auto left =
+      arrow::Table::Make(arrow::schema({mirror, value}), {nullable, data});
+  auto right = arrow::Table::Make(arrow::schema({id}), {keys});
+  ASSERT_TRUE(WriteParquetTable(parquet_path, *left, 4).ok());
+  ASSERT_TRUE(WriteParquetTable(other, *right, 3).ok());
+  RecycleCache();
+
+  // Physical, scan and output orders differ. Both stores are destroyed
+  // before the scan starts.
+  auto schema = arrow::schema({id, mirror, value, value});
+  auto expected =
+      arrow::RecordBatch::Make(schema, 8, {keys, nullable, data, data});
+  RecordBatchReaderPtr reader;
+  {
+    BufferPoolForwardStore a(parquet_path), b(other);
+    ASSERT_TRUE(a.open().ok() && b.open().ok());
+    reader = ColumnMergingReader::Make(
+        schema, {a.scan({"value", "mirror"}), b.scan({"id"})});
+  }
+  int row = 0;
+  auto read_until = [&](int end) {
+    while (row < end) {
+      auto batch = reader->Next();
+      ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+      ASSERT_NE(*batch, nullptr);
+      ASSERT_GT((*batch)->num_rows(), 0);
+      ASSERT_TRUE(
+          (*batch)->Equals(*expected->Slice(row, (*batch)->num_rows())));
+      row += (*batch)->num_rows();
+    }
+    ASSERT_EQ(row, end);
+  };
+
+  // Groups of four and three leave two unread values in the second
+  // group when the other file needs its third group. Refuse even one row.
+  ASSERT_NO_FATAL_FAILURE(read_until(6));
+  {
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const auto previous = pool.process_rss_limit();
+    ASSERT_TRUE(pool.configure_process_rss_limit(1));
+    auto restore = ailego::ScopeGuard::Make(
+        [&] { pool.configure_process_rss_limit(previous); });
+    auto failed = reader->Next();
+    ASSERT_TRUE(failed.status().IsOutOfMemory()) << failed.status().ToString();
+  }
+  ASSERT_NO_FATAL_FAILURE(read_until(8));
+  auto end = reader->Next();
+  ASSERT_TRUE(end.ok()) << end.status().ToString();
+  EXPECT_EQ(*end, nullptr);
+}
+
+TEST_F(BufferPoolStoreTest, SparseReadReleasesUnselectedDecodeBatches) {
+  arrow::StringBuilder values;
+  auto value = [](int row) {
+    return std::to_string(row) + std::string(4096, 'a' + row % 26);
+  };
+  constexpr int kRows = 2048;
+  for (int i = 0; i < kRows; ++i) ASSERT_TRUE(values.Append(value(i)).ok());
+  auto src =
+      arrow::Table::Make(arrow::schema({arrow::field("text", arrow::utf8())}),
+                         {values.Finish().ValueOrDie()});
+  {
+    // Keep individual pages small so only the full column exceeds the budget.
+    auto out = arrow::io::FileOutputStream::Open(parquet_path).ValueOrDie();
+    parquet::WriterProperties::Builder options;
+    options.disable_dictionary()->data_pagesize(64 * 1024)->write_batch_size(
+        16);
+    ASSERT_TRUE(parquet::arrow::WriteTable(*src, arrow::default_memory_pool(),
+                                           out, kRows, options.build())
+                    .ok());
+    ASSERT_TRUE(out->Close().ok());
+  }
+  RecycleCache();
+  BufferPoolForwardStore store(parquet_path);
+  ASSERT_TRUE(store.open().ok());
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  ASSERT_GT(pool.available(), 5u << 20);
+  const size_t pressure = pool.available() - (5u << 20);
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  // The full 8 MiB column cannot fit. Touch every decode batch, including
+  // duplicates and a backwards jump, with less than one column available.
+  std::vector<int> rows{2047, 0, 2047};
+  for (int i = 0; i < kRows; i += 32) rows.push_back(i);
+  auto table = store.fetch({"text"}, rows);
+  ASSERT_NE(table, nullptr);
+  ASSERT_EQ(table->num_rows(), static_cast<int64_t>(rows.size()));
+  for (size_t i = 0; i < rows.size(); ++i) {
+    EXPECT_EQ(table->column(0)->GetScalar(i).ValueOrDie()->ToString(),
+              value(rows[i]));
+  }
+
+  // A retry after a partial scan must resume at the next unread row,
+  // including when the same physical column is requested twice.
+  auto scan = store.scan({"text", "text"});
+  ASSERT_NE(scan, nullptr);
+  std::shared_ptr<arrow::RecordBatch> batch;
+  ASSERT_TRUE(scan->ReadNext(&batch).ok());
+  ASSERT_NE(batch, nullptr);
+  ASSERT_GT(batch->num_rows(), 0);
+  ASSERT_LT(batch->num_rows(), kRows);
+  EXPECT_EQ(ailego::ExternalCacheTestPeer::active_loads(), 0u);
+  {
+    ASSERT_GT(pool.available(), 1024u);
+    const size_t extra = pool.available() - 1024;
+    ASSERT_TRUE(pool.try_charge_external(extra));
+    auto restore =
+        ailego::ScopeGuard::Make([&] { pool.release_external(extra); });
+    auto next = scan->Next();
+    EXPECT_TRUE(next.status().IsOutOfMemory()) << next.status().ToString();
+    EXPECT_EQ(ailego::ExternalCacheTestPeer::active_loads(), 0u);
+  }
+  int row = 0;
+  while (batch) {
+    ASSERT_EQ(batch->num_columns(), 2);
+    ASSERT_TRUE(batch->column(0)->Equals(batch->column(1)));
+    auto text = std::static_pointer_cast<arrow::StringArray>(batch->column(0));
+    for (int i = 0; i < batch->num_rows(); ++i) {
+      ASSERT_EQ(text->GetString(i), value(row++));
+    }
+    ASSERT_TRUE(scan->ReadNext(&batch).ok());
+  }
+  EXPECT_EQ(row, kRows);
+}
+
+TEST_F(BufferPoolStoreTest, ListReadsRetryWhenEvenOnePageCannotFit) {
   auto child = std::make_shared<arrow::StringBuilder>();
   arrow::ListBuilder lists(arrow::default_memory_pool(), child);
   arrow::UInt64Builder ids;
@@ -846,11 +1158,30 @@ TEST_F(BufferPoolStoreTest, RejectedListColumnsStillServePointAndBatchFetch) {
   RecycleCache();
   auto &mem = ailego::PoolPayloadBudget::get_instance();
   constexpr size_t pressure = (10UL << 20) - (64UL << 10);
-  ASSERT_TRUE(mem.try_charge_external(pressure));
-  auto release =
-      ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
   BufferPoolForwardStore store(parquet_path);
   ASSERT_TRUE(store.open().ok());
+  {
+    // A dictionary page with four 32 KiB values cannot fit in the
+    // remaining 64 KiB. An uncached retry must use the same pool.
+    ASSERT_TRUE(mem.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
+    auto scan = store.scan({"items"});
+    ASSERT_NE(scan, nullptr);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    auto status = scan->ReadNext(&batch);
+    EXPECT_TRUE(status.IsOutOfMemory()) << status.ToString();
+    auto doc_res =
+        store.fetch_doc_result({GLOBAL_DOC_ID, USER_ID, "items"}, schema, 5);
+    EXPECT_TRUE(doc_res.status().IsOutOfMemory())
+        << doc_res.status().ToString();
+    auto pt_res = store.fetch_result({"items"}, 3);
+    EXPECT_TRUE(pt_res.status().IsOutOfMemory()) << pt_res.status().ToString();
+    auto tbl_res = store.fetch_result({"items"}, {7, 1, 4, 0, 7});
+    EXPECT_TRUE(tbl_res.status().IsOutOfMemory())
+        << tbl_res.status().ToString();
+    EXPECT_EQ(ailego::ExternalCacheTestPeer::active_loads(), 0u);
+  }
   auto doc = store.fetch_doc({GLOBAL_DOC_ID, USER_ID, "items"}, schema, 5);
   ASSERT_NE(doc, nullptr);
   EXPECT_EQ(doc->get<std::vector<std::string>>("items"),
@@ -1228,4 +1559,80 @@ TEST_F(BufferPoolStoreTest, ConcurrentDocReadersSurviveCacheReclamation) {
     ailego::BlockEvictionQueue::get_instance().batch_recycle(4096);
   for (auto &t : threads) t.join();
   EXPECT_EQ(bad.load(), 0);
+}
+
+TEST_F(BufferPoolStoreTest, SparseSelectionCrossRowGroupAndCrossBlock) {
+  auto make_value = [](int block, int row) {
+    std::string prefix =
+        "b" + std::to_string(block) + "_r" + std::to_string(row) + "_";
+    return prefix + std::string(4096 - prefix.size(), 'm');
+  };
+  auto write_block = [&](int block_id,
+                         const std::string &path) -> arrow::Status {
+    arrow::StringBuilder builder;
+    for (int i = 0; i < 1024; ++i) {
+      ARROW_RETURN_NOT_OK(builder.Append(make_value(block_id, i)));
+    }
+    auto schema = arrow::schema({arrow::field("label", arrow::utf8())});
+    ARROW_ASSIGN_OR_RAISE(auto arr, builder.Finish());
+    auto tbl = arrow::Table::Make(schema, {arr});
+    ARROW_ASSIGN_OR_RAISE(auto out, arrow::io::FileOutputStream::Open(path));
+    auto props = parquet::WriterProperties::Builder()
+                     .disable_dictionary()
+                     ->data_pagesize(64 * 1024)
+                     ->write_batch_size(16)
+                     ->build();
+    // Two 512-row row groups per block.
+    ARROW_RETURN_NOT_OK(parquet::arrow::WriteTable(
+        *tbl, arrow::default_memory_pool(), out, 512, props));
+    return out->Close();
+  };
+
+  const std::string p0 = parquet_path + ".cross_b0.parquet";
+  const std::string p1 = parquet_path + ".cross_b1.parquet";
+  ASSERT_TRUE(write_block(0, p0).ok());
+  ASSERT_TRUE(write_block(1, p1).ok());
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    FileHelper::RemoveFile(p0);
+    FileHelper::RemoveFile(p1);
+  });
+
+  BufferPoolForwardStore s0(p0), s1(p1);
+  ASSERT_TRUE(s0.open().ok());
+  ASSERT_TRUE(s1.open().ok());
+  RecycleCache();
+
+  // Pressure so a single 2 MiB row group does not fit in cache.
+  auto &mem = ailego::PoolPayloadBudget::get_instance();
+  const size_t avail = mem.available();
+  constexpr size_t kHeadroom = 1536UL << 10;  // 1.5 MiB
+  ASSERT_GT(avail, kHeadroom);
+  const size_t pressure = avail - kHeadroom;
+  ASSERT_TRUE(mem.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
+
+  // Interleaved across blocks, across row groups, unordered, with duplicates.
+  std::vector<std::pair<int, int>> expected_order = {
+      {1, 900}, {0, 800}, {1, 10}, {0, 20},  {1, 900},
+      {0, 600}, {1, 512}, {0, 20}, {1, 100}, {0, 1023}};
+  BufferPoolForwardStore::FetchBlock fb0{&s0, {}};
+  BufferPoolForwardStore::FetchBlock fb1{&s1, {}};
+  for (int out = 0; out < static_cast<int>(expected_order.size()); ++out) {
+    if (expected_order[out].first == 0) {
+      fb0.rows.emplace_back(out, expected_order[out].second);
+    } else {
+      fb1.rows.emplace_back(out, expected_order[out].second);
+    }
+  }
+  auto res = BufferPoolForwardStore::fetch_blocks_result(
+      {"label"}, {fb0, fb1}, static_cast<int>(expected_order.size()));
+  ASSERT_TRUE(res.ok()) << res.status().ToString();
+  auto strings =
+      std::static_pointer_cast<arrow::StringArray>((*res)->column(0)->chunk(0));
+  ASSERT_EQ(strings->length(), static_cast<int64_t>(expected_order.size()));
+  for (size_t i = 0; i < expected_order.size(); ++i) {
+    EXPECT_EQ(strings->GetString(static_cast<int64_t>(i)),
+              make_value(expected_order[i].first, expected_order[i].second));
+  }
 }

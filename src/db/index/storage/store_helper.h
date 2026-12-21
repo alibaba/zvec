@@ -145,9 +145,10 @@ inline arrow::Status ConvertCollectionSchemaToArrowFields(
 template <typename BuilderType, typename ScalarType>
 inline arrow::Status ConvertScalarVectorToArray(
     std::vector<std::shared_ptr<arrow::Scalar>> ordered_scalars,
-    std::shared_ptr<arrow::Array> *out) {
+    std::shared_ptr<arrow::Array> *out,
+    arrow::MemoryPool *pool = arrow::default_memory_pool()) {
   std::shared_ptr<arrow::Array> arr;
-  BuilderType builder;
+  BuilderType builder(pool);
   for (const auto &scalar : ordered_scalars) {
     if (scalar == nullptr || scalar->is_valid == false) {
       ARROW_RETURN_NOT_OK(builder.AppendNull());
@@ -165,9 +166,9 @@ template <>
 inline arrow::Status
 ConvertScalarVectorToArray<arrow::StringBuilder, arrow::StringScalar>(
     std::vector<std::shared_ptr<arrow::Scalar>> ordered_scalars,
-    std::shared_ptr<arrow::Array> *out) {
+    std::shared_ptr<arrow::Array> *out, arrow::MemoryPool *pool) {
   std::shared_ptr<arrow::Array> arr;
-  arrow::StringBuilder builder;
+  arrow::StringBuilder builder(pool);
   for (const auto &scalar : ordered_scalars) {
     if (scalar == nullptr || scalar->is_valid == false) {
       ARROW_RETURN_NOT_OK(builder.AppendNull());
@@ -186,9 +187,9 @@ template <>
 inline arrow::Status
 ConvertScalarVectorToArray<arrow::BinaryBuilder, arrow::BinaryScalar>(
     std::vector<std::shared_ptr<arrow::Scalar>> ordered_scalars,
-    std::shared_ptr<arrow::Array> *out) {
+    std::shared_ptr<arrow::Array> *out, arrow::MemoryPool *pool) {
   std::shared_ptr<arrow::Array> arr;
-  arrow::BinaryBuilder builder;
+  arrow::BinaryBuilder builder(pool);
   for (const auto &scalar : ordered_scalars) {
     if (scalar == nullptr || scalar->is_valid == false) {
       ARROW_RETURN_NOT_OK(builder.AppendNull());
@@ -211,7 +212,8 @@ ConvertScalarVectorToArray<arrow::BinaryBuilder, arrow::BinaryScalar>(
 
 inline arrow::Status ConvertScalarVectorToArrayByType(
     std::vector<std::shared_ptr<arrow::Scalar>> ordered_scalars,
-    std::shared_ptr<arrow::Array> *out) {
+    std::shared_ptr<arrow::Array> *out,
+    arrow::MemoryPool *pool = arrow::default_memory_pool()) {
   auto type = ordered_scalars.empty() ? nullptr : ordered_scalars[0]->type;
   if (type == nullptr)
     return arrow::Status::Invalid("Cannot convert empty vector to array");
@@ -220,47 +222,47 @@ inline arrow::Status ConvertScalarVectorToArrayByType(
     case arrow::Type::BINARY:
       status =
           ConvertScalarVectorToArray<arrow::BinaryBuilder, arrow::BinaryScalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::BOOL:
       status = ConvertScalarVectorToArray<arrow::BooleanBuilder,
                                           arrow::BooleanScalar>(ordered_scalars,
-                                                                out);
+                                                                out, pool);
       break;
     case arrow::Type::INT32:
       status =
           ConvertScalarVectorToArray<arrow::Int32Builder, arrow::Int32Scalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::UINT32:
       status =
           ConvertScalarVectorToArray<arrow::UInt32Builder, arrow::UInt32Scalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::INT64:
       status =
           ConvertScalarVectorToArray<arrow::Int64Builder, arrow::Int64Scalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::UINT64:
       status =
           ConvertScalarVectorToArray<arrow::UInt64Builder, arrow::UInt64Scalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::FLOAT:
       status =
           ConvertScalarVectorToArray<arrow::FloatBuilder, arrow::FloatScalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::DOUBLE:
       status =
           ConvertScalarVectorToArray<arrow::DoubleBuilder, arrow::DoubleScalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::STRING:
       status =
           ConvertScalarVectorToArray<arrow::StringBuilder, arrow::StringScalar>(
-              ordered_scalars, out);
+              ordered_scalars, out, pool);
       break;
     case arrow::Type::LIST: {
       if (ordered_scalars.empty()) {
@@ -269,12 +271,10 @@ inline arrow::Status ConvertScalarVectorToArrayByType(
       }
       auto list_type = std::static_pointer_cast<arrow::ListType>(type);
       std::unique_ptr<arrow::ArrayBuilder> value_builder;
-      ARROW_RETURN_NOT_OK(arrow::MakeBuilder(arrow::default_memory_pool(),
-                                             list_type->value_type(),
-                                             &value_builder));
+      ARROW_RETURN_NOT_OK(
+          arrow::MakeBuilder(pool, list_type->value_type(), &value_builder));
 
-      arrow::ListBuilder builder(arrow::default_memory_pool(),
-                                 std::move(value_builder), list_type);
+      arrow::ListBuilder builder(pool, std::move(value_builder), list_type);
 
       for (const auto &scalar : ordered_scalars) {
         if (scalar == nullptr || scalar->is_valid == false) {
@@ -706,10 +706,11 @@ inline arrow::Status BuildArrayFromIndicesWithType(
 inline arrow::Status CreateRandomAccessFileByUri(
     const std::string &uri,
     std::shared_ptr<arrow::io::RandomAccessFile> *out_file,
-    std::string *out_file_path, bool use_mmap = true) {
+    std::string *out_file_path, bool use_mmap = true,
+    const arrow::io::IOContext &io = arrow::io::default_io_context()) {
   std::string path_from_uri, file_path;
   std::shared_ptr<arrow::fs::FileSystem> fs;
-  auto maybe_fs = arrow::fs::FileSystemFromUri(uri, &path_from_uri);
+  auto maybe_fs = arrow::fs::FileSystemFromUri(uri, io, &path_from_uri);
 
   if (maybe_fs.ok()) {
     fs = maybe_fs.ValueOrDie();
@@ -717,7 +718,7 @@ inline arrow::Status CreateRandomAccessFileByUri(
   } else {
     arrow::fs::LocalFileSystemOptions options;
     options.use_mmap = use_mmap;
-    fs = std::make_shared<arrow::fs::LocalFileSystem>(options);
+    fs = std::make_shared<arrow::fs::LocalFileSystem>(options, io);
     if (uri.length() >= 2 && uri.substr(0, 2) == "./") {
       *out_file_path = uri.substr(2);
     } else {
