@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -22,6 +23,7 @@
 #include <arrow/util/async_generator.h>
 #include <arrow/util/thread_pool.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/logger/logger.h>
 #include "db/common/file_helper.h"
 #include "db/index/column/fts_column/fts_query_ast.h"
 #include "db/index/common/version_manager.h"
@@ -724,105 +726,6 @@ TEST(PlanLifetimeTest, GroupByRejectsUnsupportedBinaryType) {
   }
 }
 
-TEST(PlanLifetimeTest, WritingSegmentGetFilterObservesConcurrentFirstDelete) {
-  ScopedTempDir tmp("writing_live_del");
-  ASSERT_TRUE(tmp.ok());
-  const std::string &path = tmp.path();
-  CollectionSchema schema("writing_live_del");
-  schema.set_max_doc_count_per_segment(1000);
-  ASSERT_TRUE(schema
-                  .add_field(std::make_shared<FieldSchema>(
-                      "age", DataType::INT32, false))
-                  .ok());
-  auto id_map =
-      IDMap::CreateAndOpen("writing_del", path + "/id_map", true, false);
-  ASSERT_NE(id_map, nullptr);
-  auto deletes = std::make_shared<DeleteStore>("writing_del");
-  Version v1;
-  v1.set_schema(schema);
-  v1.set_enable_mmap(true);
-  FileHelper::CreateDirectory(path + "/manifest");
-  auto vm = VersionManager::Create(path + "/manifest", v1);
-  ASSERT_TRUE(vm.has_value());
-  SegmentOptions opts;
-  opts.read_only_ = false;
-  opts.enable_mmap_ = true;
-  // Use a non-zero min_doc_id to verify local->global doc ID mapping.
-  constexpr uint64_t kMinDocId = 100;
-  auto seg_res = Segment::CreateAndOpen(path, schema, 0, kMinDocId, id_map,
-                                        deletes, vm.value(), opts);
-  ASSERT_TRUE(seg_res.has_value());
-  auto seg = seg_res.value();
-
-  Doc d0;
-  d0.set_pk("pk_0");
-  d0.set<int32_t>("age", 10);
-  ASSERT_TRUE(seg->insert(d0).ok());
-
-  // Writable segment returns a live filter even before the first deletion so
-  // any filter captured prior to a cross-thread mark_deleted() observes it.
-  auto live_filter = seg->get_filter();
-  ASSERT_NE(live_filter, nullptr);
-  EXPECT_FALSE(live_filter->is_filtered(0));
-
-  std::atomic<bool> delete_done{false};
-  std::thread deleter([&]() {
-    deletes->mark_deleted(kMinDocId);
-    delete_done.store(true, std::memory_order_release);
-  });
-  while (!delete_done.load(std::memory_order_acquire)) {
-    std::this_thread::yield();
-  }
-  deleter.join();
-  EXPECT_TRUE(live_filter->is_filtered(0));
-
-  // After flush(), the writable segment still has a writing block and observes
-  // subsequent deletions on newly inserted rows.
-  ASSERT_TRUE(seg->flush().ok());
-  Doc d1;
-  d1.set_pk("pk_1");
-  d1.set<int32_t>("age", 20);
-  ASSERT_TRUE(seg->insert(d1).ok());
-  auto post_flush_filter = seg->get_filter();
-  ASSERT_NE(post_flush_filter, nullptr);
-  EXPECT_FALSE(post_flush_filter->is_filtered(1));
-  deletes->mark_deleted(kMinDocId + 1);
-  EXPECT_TRUE(post_flush_filter->is_filtered(1));
-
-  // Once dumped, sealed, and reopened with an empty delete store, get_filter()
-  // preserves the null fast path.
-  ScopedTempDir tmp_sealed("sealed_no_del");
-  ASSERT_TRUE(tmp_sealed.ok());
-  auto id_map2 = IDMap::CreateAndOpen(
-      "sealed_no_del", tmp_sealed.path() + "/id_map", true, false);
-  ASSERT_NE(id_map2, nullptr);
-  auto deletes2 = std::make_shared<DeleteStore>("sealed_no_del");
-  FileHelper::CreateDirectory(tmp_sealed.path() + "/manifest");
-  auto vm2 = VersionManager::Create(tmp_sealed.path() + "/manifest", v1);
-  ASSERT_TRUE(vm2.has_value());
-  auto seg2_res =
-      Segment::CreateAndOpen(tmp_sealed.path(), schema, 0, kMinDocId, id_map2,
-                             deletes2, vm2.value(), opts);
-  ASSERT_TRUE(seg2_res.has_value());
-  auto seg2 = seg2_res.value();
-  Doc d_sealed;
-  d_sealed.set_pk("pk_0");
-  d_sealed.set<int32_t>("age", 10);
-  ASSERT_TRUE(seg2->insert(d_sealed).ok());
-  ASSERT_TRUE(seg2->dump().ok());
-  seg2->remove_writing_forward_block();
-  EXPECT_EQ(seg2->get_filter(), nullptr);
-
-  auto sealed_meta = *seg2->meta();
-  seg2.reset();
-  SegmentOptions ro_opts = opts;
-  ro_opts.read_only_ = true;
-  auto reopened = Segment::Open(tmp_sealed.path(), schema, sealed_meta, id_map2,
-                                deletes2, vm2.value(), ro_opts);
-  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
-  EXPECT_EQ(reopened.value()->get_filter(), nullptr);
-}
-
 TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
   ScopedTempDir tmp("det_fts_dump_no_deadlock");
   ASSERT_TRUE(tmp.ok());
@@ -872,7 +775,6 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
 
   auto live_filter = seg->get_filter();
   ASSERT_NE(live_filter, nullptr);
-  ASSERT_FALSE(live_filter->is_empty());
   ASSERT_TRUE(live_filter->is_filtered(5));
 
   // Watchdog ensures any deadlock fails loudly instead of hanging CI.
@@ -1635,282 +1537,6 @@ TEST(PlanLifetimeTest, DumpBadAllocDuringRolloverAllowsRetryAndFlush) {
 }
 
 TEST(PlanLifetimeTest,
-     EmptyLiveDeleteFilterSkipsPerRowWorkAndRetriesOnConcurrentFirstDelete) {
-  // 1. Real writable Segment's live filter reports is_empty() == true until the
-  // first mark_deleted(), then flips to false.
-  {
-    ScopedTempDir tmp("live_filter_is_empty");
-    ASSERT_TRUE(tmp.ok());
-    const std::string &path = tmp.path();
-    CollectionSchema schema("live_filter_is_empty");
-    schema.set_max_doc_count_per_segment(1000);
-    ASSERT_TRUE(schema
-                    .add_field(std::make_shared<FieldSchema>(
-                        "age", DataType::INT32, false))
-                    .ok());
-    auto id_map =
-        IDMap::CreateAndOpen("live_empty", path + "/id_map", true, false);
-    ASSERT_NE(id_map, nullptr);
-    auto deletes = std::make_shared<DeleteStore>("live_empty");
-    Version v1;
-    v1.set_schema(schema);
-    v1.set_enable_mmap(true);
-    FileHelper::CreateDirectory(path + "/manifest");
-    auto vm = VersionManager::Create(path + "/manifest", v1);
-    ASSERT_TRUE(vm.has_value());
-    SegmentOptions opts;
-    opts.read_only_ = false;
-    opts.enable_mmap_ = true;
-    auto seg_res = Segment::CreateAndOpen(path, schema, 0, 0, id_map, deletes,
-                                          vm.value(), opts);
-    ASSERT_TRUE(seg_res.has_value());
-    auto seg = seg_res.value();
-
-    Doc d;
-    d.set_pk("pk_0");
-    d.set<int32_t>("age", 42);
-    ASSERT_TRUE(seg->insert(d).ok());
-
-    auto live_filter = seg->get_filter();
-    ASSERT_NE(live_filter, nullptr);
-    EXPECT_TRUE(live_filter->is_empty());
-    deletes->mark_deleted(0);
-    EXPECT_FALSE(live_filter->is_empty());
-    EXPECT_TRUE(live_filter->is_filtered(0));
-  }
-
-  // 2. Verify scalar forward_scan, vector recall, and FTS recall skip per-row
-  // filtering while a live deletion filter is empty, and re-run with filtering
-  // when the first deletion arrives concurrently during the read.
-  class ToggleDeleteFilter : public IndexFilter {
-   public:
-    std::atomic<bool> empty{true};
-    mutable std::atomic<int> filtered_calls{0};
-
-    bool is_empty() const override {
-      return empty.load(std::memory_order_acquire);
-    }
-
-    bool is_filtered(uint64_t id) const override {
-      filtered_calls.fetch_add(1, std::memory_order_relaxed);
-      if (empty.load(std::memory_order_acquire)) {
-        return false;
-      }
-      return id == 1;
-    }
-  };
-
-  class SpyVectorIndexer : public CombinedVectorColumnIndexer {
-   public:
-    explicit SpyVectorIndexer(std::shared_ptr<ToggleDeleteFilter> filter)
-        : filter_(std::move(filter)) {}
-
-    bool trigger_delete_on_first_call{false};
-    int search_calls{0};
-    std::vector<bool> saw_non_null_filter;
-
-    Result<IndexResults::Ptr> search(
-        const vector_column_params::VectorData & /*vector_data*/,
-        const vector_column_params::QueryParams &query_params) override {
-      ++search_calls;
-      saw_non_null_filter.push_back(query_params.filter != nullptr);
-      if (trigger_delete_on_first_call && search_calls == 1) {
-        filter_->empty.store(false, std::memory_order_release);
-      }
-      std::vector<idx_t> ids;
-      std::vector<float> scores;
-      for (idx_t id : {idx_t{0}, idx_t{1}, idx_t{2}}) {
-        if (query_params.filter && query_params.filter->is_filtered(id)) {
-          continue;
-        }
-        ids.push_back(id);
-        scores.push_back(0.1f * static_cast<float>(id + 1));
-      }
-      return std::make_shared<MockIndexResult>(ids, scores);
-    }
-
-    Result<vector_column_params::VectorDataBuffer> fetch(
-        uint32_t /*doc_id*/) const override {
-      return tl::make_unexpected(Status::NotSupported("unused"));
-    }
-
-   private:
-    std::shared_ptr<ToggleDeleteFilter> filter_;
-  };
-
-  class OptimisticFilterSegment : public MockSegment {
-   public:
-    OptimisticFilterSegment()
-        : delete_filter_(std::make_shared<ToggleDeleteFilter>()),
-          vector_indexer_(std::make_shared<SpyVectorIndexer>(delete_filter_)) {}
-
-    std::shared_ptr<ToggleDeleteFilter> delete_filter_;
-    std::shared_ptr<SpyVectorIndexer> vector_indexer_;
-    bool trigger_delete_on_first_scan{false};
-    bool trigger_delete_on_first_fts{false};
-    mutable int scan_calls{0};
-    mutable std::vector<bool> scan_requested_row_id;
-    int fts_calls{0};
-    std::vector<bool> fts_saw_non_null_filter;
-
-    const IndexFilter::Ptr get_filter() override {
-      return delete_filter_;
-    }
-
-    CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
-        const std::string & /*field_name*/) const override {
-      return vector_indexer_;
-    }
-
-    RecordBatchReaderPtr scan(
-        const std::vector<std::string> &columns) const override {
-      ++scan_calls;
-      const bool has_row_id = std::find(columns.begin(), columns.end(),
-                                        LOCAL_ROW_ID) != columns.end();
-      scan_requested_row_id.push_back(has_row_id);
-      if (trigger_delete_on_first_scan && scan_calls == 1) {
-        delete_filter_->empty.store(false, std::memory_order_release);
-      }
-      auto table = CreateTable(3).ValueOrDie();
-      return std::make_shared<arrow::TableBatchReader>(table);
-    }
-
-    Result<std::vector<fts::FtsResult>> fts_search(
-        const std::string & /*field_name*/, const fts::FtsAstNode & /*ast*/,
-        const fts::FtsQueryParams &params) override {
-      ++fts_calls;
-      fts_saw_non_null_filter.push_back(params.filter != nullptr);
-      if (trigger_delete_on_first_fts && fts_calls == 1) {
-        delete_filter_->empty.store(false, std::memory_order_release);
-      }
-      std::vector<fts::FtsResult> out;
-      for (uint64_t id : {uint64_t{0}, uint64_t{1}, uint64_t{2}}) {
-        if (params.filter && params.filter->is_filtered(id)) {
-          continue;
-        }
-        out.push_back(fts::FtsResult{id, 1.0f / static_cast<float>(id + 1)});
-      }
-      return out;
-    }
-  };
-
-  auto schema = std::make_shared<CollectionSchema>("optimistic_delete_test");
-  ASSERT_TRUE(schema
-                  ->add_field(std::make_shared<FieldSchema>(
-                      "id", DataType::INT32, false))
-                  .ok());
-  ASSERT_TRUE(schema
-                  ->add_field(std::make_shared<FieldSchema>(
-                      "vec", DataType::VECTOR_FP32, 4, false,
-                      std::make_shared<FlatIndexParams>(MetricType::L2)))
-                  .ok());
-  ASSERT_TRUE(
-      schema
-          ->add_field(std::make_shared<FieldSchema>(
-              "content", DataType::STRING, false,
-              std::make_shared<FtsIndexParams>(
-                  "whitespace", std::vector<std::string>{"lowercase"}, "")))
-          .ok());
-
-  auto engine = SQLEngine::create(std::make_shared<Profiler>());
-  const std::vector<float> qv = {1.f, 0.f, 0.f, 0.f};
-  std::string raw_qv(qv.size() * sizeof(float), '\0');
-  std::memcpy(raw_qv.data(), qv.data(), raw_qv.size());
-
-  // 2a. Zero-delete fast path: no LOCAL_ROW_ID on scalar scan, filter=nullptr
-  // on vector/FTS recall, zero is_filtered() calls.
-  {
-    auto seg = std::make_shared<OptimisticFilterSegment>();
-
-    SearchQuery sq;
-    sq.topk_ = 5;
-    sq.output_fields_ = std::vector<std::string>{"id"};
-    auto sres = engine->execute(schema, sq, {seg});
-    ASSERT_TRUE(sres.has_value()) << sres.error().message();
-    EXPECT_EQ(sres->size(), 3u);
-    EXPECT_EQ(seg->scan_calls, 1);
-    ASSERT_EQ(seg->scan_requested_row_id.size(), 1u);
-    EXPECT_FALSE(seg->scan_requested_row_id[0]);
-
-    SearchQuery vq;
-    vq.topk_ = 5;
-    vq.target_.field_name_ = "vec";
-    vq.target_.set_vector(raw_qv);
-    vq.output_fields_ = std::vector<std::string>{"id"};
-    auto vres = engine->execute(schema, vq, {seg});
-    ASSERT_TRUE(vres.has_value()) << vres.error().message();
-    EXPECT_EQ(vres->size(), 3u);
-    EXPECT_EQ(seg->vector_indexer_->search_calls, 1);
-    EXPECT_EQ(seg->vector_indexer_->saw_non_null_filter,
-              (std::vector<bool>{false}));
-
-    SearchQuery fq;
-    fq.topk_ = 5;
-    fq.target_.field_name_ = "content";
-    fq.target_.clause_ = FtsClause{"alpha", ""};
-    fq.output_fields_ = std::vector<std::string>{"id"};
-    auto fres = engine->execute(schema, fq, {seg});
-    ASSERT_TRUE(fres.has_value()) << fres.error().message();
-    EXPECT_EQ(fres->size(), 3u);
-    EXPECT_EQ(seg->fts_calls, 1);
-    EXPECT_EQ(seg->fts_saw_non_null_filter, (std::vector<bool>{false}));
-
-    EXPECT_EQ(seg->delete_filter_->filtered_calls.load(), 0);
-  }
-
-  // 2b. Concurrent first delete mid-scan/mid-search triggers rescan / retry and
-  // excludes deleted doc 1 across scalar, vector, and FTS queries.
-  {
-    auto seg_s = std::make_shared<OptimisticFilterSegment>();
-    seg_s->trigger_delete_on_first_scan = true;
-    SearchQuery sq;
-    sq.topk_ = 5;
-    sq.output_fields_ = std::vector<std::string>{"id"};
-    auto sres = engine->execute(schema, sq, {seg_s});
-    ASSERT_TRUE(sres.has_value()) << sres.error().message();
-    EXPECT_EQ(sres->size(), 2u);
-    EXPECT_EQ(seg_s->scan_calls, 2);
-    EXPECT_EQ(seg_s->scan_requested_row_id, (std::vector<bool>{false, true}));
-    for (const auto &doc : *sres) {
-      EXPECT_NE(doc->pk(), "uid_1");
-    }
-
-    auto seg_v = std::make_shared<OptimisticFilterSegment>();
-    seg_v->vector_indexer_->trigger_delete_on_first_call = true;
-    SearchQuery vq;
-    vq.topk_ = 5;
-    vq.target_.field_name_ = "vec";
-    vq.target_.set_vector(raw_qv);
-    vq.output_fields_ = std::vector<std::string>{"id"};
-    auto vres = engine->execute(schema, vq, {seg_v});
-    ASSERT_TRUE(vres.has_value()) << vres.error().message();
-    EXPECT_EQ(vres->size(), 2u);
-    EXPECT_EQ(seg_v->vector_indexer_->search_calls, 2);
-    EXPECT_EQ(seg_v->vector_indexer_->saw_non_null_filter,
-              (std::vector<bool>{false, true}));
-    for (const auto &doc : *vres) {
-      EXPECT_NE(doc->pk(), "uid_1");
-    }
-
-    auto seg_f = std::make_shared<OptimisticFilterSegment>();
-    seg_f->trigger_delete_on_first_fts = true;
-    SearchQuery fq;
-    fq.topk_ = 5;
-    fq.target_.field_name_ = "content";
-    fq.target_.clause_ = FtsClause{"alpha", ""};
-    fq.output_fields_ = std::vector<std::string>{"id"};
-    auto fres = engine->execute(schema, fq, {seg_f});
-    ASSERT_TRUE(fres.has_value()) << fres.error().message();
-    EXPECT_EQ(fres->size(), 2u);
-    EXPECT_EQ(seg_f->fts_calls, 2);
-    EXPECT_EQ(seg_f->fts_saw_non_null_filter, (std::vector<bool>{false, true}));
-    for (const auto &doc : *fres) {
-      EXPECT_NE(doc->pk(), "uid_1");
-    }
-  }
-}
-
-TEST(PlanLifetimeTest,
      DropFtsIndexMultiSegmentFailureRollsBackEarlierSegments) {
   ScopedTempDir tmp("fts_drop_multi_seg_rollback");
   ASSERT_TRUE(tmp.ok());
@@ -2427,600 +2053,378 @@ TEST(PlanLifetimeTest,
 }
 
 TEST(PlanLifetimeTest,
-     RealFlushUpsertRetryReacquiresVectorIndexerAndInvertedCandidates) {
-  class HookedCombinedVectorIndexer : public CombinedVectorColumnIndexer {
+     ConcurrentFirstUpsertRetriesWholeQueryAcrossSegmentBoundaries) {
+  class QueryBarrierProbe final : public ailego::Logger {
    public:
-    HookedCombinedVectorIndexer(
-        CombinedVectorColumnIndexer::Ptr inner,
-        std::function<void(const vector_column_params::QueryParams &)> on_call)
-        : inner_(std::move(inner)), on_call_(std::move(on_call)) {}
-
-    Result<IndexResults::Ptr> search(
-        const vector_column_params::VectorData &vector_data,
-        const vector_column_params::QueryParams &query_params) override {
-      auto res = inner_->search(vector_data, query_params);
-      if (on_call_) {
-        on_call_(query_params);
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format,
+             va_list args) override {
+      char text[4096];
+      vsnprintf(text, sizeof(text), format, args);
+      const std::string message(text);
+      if (message.find("Making plan for collection[") != std::string::npos) {
+        plan_count.fetch_add(1, std::memory_order_relaxed);
       }
-      return res;
+      std::unique_lock<std::mutex> lock(mutex);
+      if (block && !triggered && !trigger.empty() &&
+          message.find(trigger) != std::string::npos) {
+        triggered = true;
+        entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&]() { return !block; });
+      }
+    }
+    void arm(std::string trigger_substr) {
+      std::lock_guard<std::mutex> lock(mutex);
+      plan_count.store(0, std::memory_order_relaxed);
+      trigger = std::move(trigger_substr);
+      triggered = false;
+      entered = false;
+      block = true;
+    }
+    bool wait_entered() {
+      std::unique_lock<std::mutex> lock(mutex);
+      return cv.wait_for(lock, std::chrono::seconds(10),
+                         [&]() { return entered; });
+    }
+    void release() {
+      std::lock_guard<std::mutex> lock(mutex);
+      block = false;
+      cv.notify_all();
+    }
+    void disarm() {
+      std::lock_guard<std::mutex> lock(mutex);
+      block = false;
+      trigger.clear();
+      cv.notify_all();
     }
 
-    Result<vector_column_params::VectorDataBuffer> fetch(
-        uint32_t doc_id) const override {
-      return inner_->fetch(doc_id);
-    }
-
-   private:
-    CombinedVectorColumnIndexer::Ptr inner_;
-    std::function<void(const vector_column_params::QueryParams &)> on_call_;
+    std::atomic<int> plan_count{0};
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::string trigger;
+    bool triggered{false};
+    bool entered{false};
+    bool block{false};
   };
 
-  class ForwardingSegment : public MockSegment {
-   public:
-    explicit ForwardingSegment(Segment::Ptr real) : real_(std::move(real)) {}
+  auto probe = std::make_shared<QueryBarrierProbe>();
+  auto previous_logger = ailego::LoggerBroker::Register(probe);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_DEBUG);
+  auto restore_logger = ailego::ScopeGuard::Make([&]() {
+    probe->disarm();
+    ailego::LoggerBroker::Register(previous_logger);
+    ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
+  });
 
-    mutable int get_vector_indexer_calls{0};
-    mutable int vector_search_calls{0};
-    mutable std::vector<bool> vector_saw_non_null_filter;
-    mutable std::vector<std::vector<uint64_t>> vector_bf_pks_history;
-    int fts_search_calls{0};
-    std::vector<bool> fts_saw_non_null_filter;
-    std::vector<std::vector<uint64_t>> fts_candidate_ids_history;
-    std::function<void()> on_first_vector_search;
-    std::function<void()> on_first_fts_search;
+  const std::vector<float> zero_vec = {0.f, 0.f, 0.f, 0.f};
+  std::string raw_zero_vec(zero_vec.size() * sizeof(float), '\0');
+  std::memcpy(raw_zero_vec.data(), zero_vec.data(), raw_zero_vec.size());
 
-    SegmentID id() const override {
-      return real_->id();
-    }
-    bool has_identity_doc_ids() const override {
-      return real_->has_identity_doc_ids();
-    }
-    Status get_global_doc_ids(std::vector<int64_t> &doc_ids) const override {
-      return real_->get_global_doc_ids(doc_ids);
-    }
-    arrow::Result<TablePtr> fetch(
-        const std::vector<std::string> &columns,
-        const std::vector<int> &indices) const override {
-      return real_->fetch(columns, indices);
-    }
-    arrow::Result<ExecBatchPtr> fetch(const std::vector<std::string> &columns,
-                                      int segment_doc_id) const override {
-      return real_->fetch(columns, segment_doc_id);
-    }
-    arrow::Result<ForwardReadState> prepare_forward_read(
-        const std::vector<std::string> &columns, bool with_deletion) override {
-      return real_->prepare_forward_read(columns, with_deletion);
-    }
-    RecordBatchReaderPtr scan(
-        const std::vector<std::string> &columns) const override {
-      return real_->scan(columns);
-    }
-    const IndexFilter::Ptr get_filter() override {
-      return real_->get_filter();
-    }
-    CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
-        const std::string &field_name) const override {
-      ++get_vector_indexer_calls;
-      auto inner = real_->get_combined_vector_indexer(field_name);
-      return std::make_shared<HookedCombinedVectorIndexer>(
-          std::move(inner),
-          [this](const vector_column_params::QueryParams &qp) {
-            ++vector_search_calls;
-            vector_saw_non_null_filter.push_back(qp.filter != nullptr);
-            if (!qp.bf_pks.empty()) {
-              vector_bf_pks_history.push_back(qp.bf_pks[0]);
-            }
-            if (vector_search_calls == 1 && on_first_vector_search) {
-              on_first_vector_search();
-            }
-          });
-    }
-    CombinedVectorColumnIndexer::Ptr get_quant_combined_vector_indexer(
-        const std::string &field_name) const override {
-      return real_->get_quant_combined_vector_indexer(field_name);
-    }
-    InvertedColumnIndexer::Ptr get_scalar_indexer(
-        const std::string &field_name) const override {
-      return real_->get_scalar_indexer(field_name);
-    }
-    fts::FtsColumnIndexerPtr get_fts_indexer(
-        const std::string &field_name) const override {
-      return real_->get_fts_indexer(field_name);
-    }
-    Result<std::vector<fts::FtsResult>> fts_search(
-        const std::string &field_name, const fts::FtsAstNode &ast,
-        const fts::FtsQueryParams &params) override {
-      ++fts_search_calls;
-      fts_saw_non_null_filter.push_back(params.filter != nullptr);
-      if (params.candidate_ids.has_value()) {
-        fts_candidate_ids_history.push_back(*params.candidate_ids);
-      }
-      auto res = real_->fts_search(field_name, ast, params);
-      if (fts_search_calls == 1 && on_first_fts_search) {
-        on_first_fts_search();
-      }
-      return res;
-    }
-    SegmentMeta::Ptr meta() const override {
-      return real_->meta();
-    }
-    void doc_id_range(uint64_t *min_id, uint64_t *max_id) const override {
-      real_->doc_id_range(min_id, max_id);
-    }
-    uint64_t doc_count_snapshot() const override {
-      return real_->doc_count_snapshot();
-    }
-    uint64_t doc_count(const IndexFilter::Ptr filter = nullptr) override {
-      return real_->doc_count(filter);
-    }
-    bool has_record() override {
-      return real_->has_record();
-    }
-
-   private:
-    Segment::Ptr real_;
+  auto make_doc = [](int i, int tag) {
+    Doc d;
+    d.set_pk("p" + std::to_string(i));
+    d.set<int32_t>("tag", tag);
+    d.set<int32_t>("age", i);
+    d.set<std::string>("grp", "g_" + std::to_string(i));
+    d.set<std::string>("content", (i == 0 || i == 1) ? "hit" : "miss");
+    d.set<std::vector<float>>("vec", {static_cast<float>(i), 0.f, 0.f, 0.f});
+    return d;
   };
 
-  auto make_schema = []() {
-    auto schema = std::make_shared<CollectionSchema>("real_flush_upsert_retry");
-    schema->set_max_doc_count_per_segment(1000);
+  auto create_collection = [&](const std::string &dir, int num_rows) {
+    CollectionSchema schema("first_upsert_retry");
+    schema.set_max_doc_count_per_segment(1000);
     EXPECT_TRUE(schema
-                    ->add_field(std::make_shared<FieldSchema>(
+                    .add_field(std::make_shared<FieldSchema>(
+                        "tag", DataType::INT32, false))
+                    .ok());
+    EXPECT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
                         "age", DataType::INT32, false,
                         std::make_shared<InvertIndexParams>(true)))
                     .ok());
     EXPECT_TRUE(schema
-                    ->add_field(std::make_shared<FieldSchema>(
-                        "tag", DataType::INT32, false))
-                    .ok());
-    EXPECT_TRUE(schema
-                    ->add_field(std::make_shared<FieldSchema>(
+                    .add_field(std::make_shared<FieldSchema>(
                         "grp", DataType::STRING, false))
-                    .ok());
-    EXPECT_TRUE(schema
-                    ->add_field(std::make_shared<FieldSchema>(
-                        "vec", DataType::VECTOR_FP32, 4, false,
-                        std::make_shared<FlatIndexParams>(MetricType::L2)))
                     .ok());
     EXPECT_TRUE(
         schema
-            ->add_field(std::make_shared<FieldSchema>(
+            .add_field(std::make_shared<FieldSchema>(
                 "content", DataType::STRING, false,
                 std::make_shared<FtsIndexParams>(
                     "whitespace", std::vector<std::string>{"lowercase"}, "")))
             .ok());
-    return schema;
+    EXPECT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "vec", DataType::VECTOR_FP32, 4, false,
+                        std::make_shared<FlatIndexParams>(MetricType::L2)))
+                    .ok());
+    auto created =
+        Collection::CreateAndOpen(dir, schema, CollectionOptions{false, true});
+    EXPECT_TRUE(created.has_value()) << created.error().message();
+    auto col = std::move(created.value());
+
+    for (int base = 0; base < num_rows; base += 500) {
+      std::vector<Doc> batch;
+      const int end = std::min(base + 500, num_rows);
+      batch.reserve(end - base);
+      for (int i = base; i < end; ++i) {
+        batch.push_back(make_doc(i, i));
+      }
+      auto ins = col->insert(batch);
+      EXPECT_TRUE(ins.has_value()) << ins.error().message();
+      for (const auto &st : *ins) {
+        EXPECT_TRUE(st.ok()) << st.message();
+      }
+    }
+    EXPECT_TRUE(col->flush().ok());
+    return col;
   };
 
-  auto create_flushed_segment =
-      [](const std::string &dir, const CollectionSchema &schema, int num_docs) {
-        auto id_map =
-            IDMap::CreateAndOpen("real_retry", dir + "/id_map", true, false);
-        EXPECT_NE(id_map, nullptr);
-        auto deletes = std::make_shared<DeleteStore>("real_retry");
-        Version v1;
-        v1.set_schema(schema);
-        v1.set_enable_mmap(true);
-        FileHelper::CreateDirectory(dir + "/manifest");
-        auto vm = VersionManager::Create(dir + "/manifest", v1);
-        EXPECT_TRUE(vm.has_value());
-        SegmentOptions opts;
-        opts.read_only_ = false;
-        opts.enable_mmap_ = true;
-        auto seg_res = Segment::CreateAndOpen(dir, schema, 0, 0, id_map,
-                                              deletes, vm.value(), opts);
-        EXPECT_TRUE(seg_res.has_value());
-        auto seg = seg_res.value();
-        for (int i = 0; i < num_docs; ++i) {
-          Doc d;
-          d.set_pk("pk_" + std::to_string(i));
-          d.set<int32_t>("age", i == 0 ? 10 : 100 + i);
-          d.set<int32_t>("tag", i);
-          d.set<std::string>("grp", "g_" + std::to_string(i % 3));
-          std::vector<float> v = {i == 0 ? 1.f : 0.f, i == 1 ? 1.f : 0.f,
-                                  i == 2 ? 1.f : 0.f,
-                                  static_cast<float>(i) * 0.01f};
-          d.set<std::vector<float>>("vec", v);
-          d.set<std::string>("content", "alpha doc_" + std::to_string(i));
-          EXPECT_TRUE(seg->insert(d).ok());
+  auto verify_docs = [](const DocPtrList &docs,
+                        const std::unordered_map<std::string, int32_t> &want) {
+    ASSERT_EQ(docs.size(), want.size());
+    std::unordered_set<std::string> seen;
+    for (const auto &doc : docs) {
+      ASSERT_NE(doc, nullptr);
+      EXPECT_TRUE(seen.insert(doc->pk()).second)
+          << "Duplicate PK: " << doc->pk();
+      auto it = want.find(doc->pk());
+      ASSERT_NE(it, want.end()) << "Unexpected PK: " << doc->pk();
+      auto tag = doc->get<int32_t>("tag");
+      ASSERT_TRUE(tag.has_value());
+      EXPECT_EQ(tag.value(), it->second) << "Wrong tag for PK: " << doc->pk();
+    }
+  };
+
+  auto verify_groups =
+      [](const GroupResults &groups,
+         const std::unordered_map<std::string, int32_t> &want) {
+        std::unordered_set<std::string> seen;
+        for (const auto &grp : groups) {
+          for (const auto &doc : grp.docs_) {
+            EXPECT_TRUE(seen.insert(doc.pk()).second)
+                << "Duplicate PK in GroupBy: " << doc.pk();
+            auto it = want.find(doc.pk());
+            ASSERT_NE(it, want.end()) << "Unexpected PK: " << doc.pk();
+            auto tag = doc.get<int32_t>("tag");
+            ASSERT_TRUE(tag.has_value());
+            EXPECT_EQ(tag.value(), it->second)
+                << "Wrong tag for PK: " << doc.pk();
+          }
         }
-        // Flush so persisted vector blocks exist and memory vector block is
-        // cleared; a subsequent upsert creates a fresh memory vector block.
-        EXPECT_TRUE(seg->flush().ok());
-        return seg;
+        EXPECT_EQ(seen.size(), want.size());
       };
 
-  auto schema = make_schema();
-  auto engine = SQLEngine::create(std::make_shared<Profiler>());
-  const std::vector<float> qv = {1.f, 0.f, 0.f, 0.f};
-  std::string raw_qv(qv.size() * sizeof(float), '\0');
-  std::memcpy(raw_qv.data(), qv.data(), raw_qv.size());
+  auto run_search_barrier =
+      [&](const std::string &case_name, int num_rows,
+          const std::string &trigger, const SearchQuery &q, bool do_delete,
+          const std::unordered_map<std::string, int32_t> &want) {
+        SCOPED_TRACE(case_name);
+        ScopedTempDir tmp(case_name);
+        ASSERT_TRUE(tmp.ok());
+        auto col = create_collection(tmp.path() + "/col", num_rows);
 
-  // 1. Vector query after flush() + concurrent upsert creating a new memory
-  // vector block: retry must re-acquire CombinedVectorColumnIndexer so pk_0
-  // is returned with its updated tag rather than disappearing.
-  {
-    ScopedTempDir tmp("real_flush_upsert_vec");
-    ASSERT_TRUE(tmp.ok());
-    auto real_seg = create_flushed_segment(tmp.path(), *schema, 3);
-    auto wrapped = std::make_shared<ForwardingSegment>(real_seg);
-    wrapped->on_first_vector_search = [&]() {
-      Doc up;
-      up.set_pk("pk_0");
-      up.set<int32_t>("age", 10);
-      up.set<int32_t>("tag", 777);
-      up.set<std::string>("grp", "g_0");
-      up.set<std::vector<float>>("vec", {1.f, 0.f, 0.f, 0.f});
-      up.set<std::string>("content", "alpha updated");
-      EXPECT_TRUE(real_seg->upsert(up).ok());
-    };
-
-    SearchQuery vq;
-    vq.topk_ = 5;
-    vq.target_.field_name_ = "vec";
-    vq.target_.set_vector(raw_qv);
-    vq.output_fields_ = std::vector<std::string>{"tag"};
-    auto res = engine->execute(schema, vq, {wrapped});
-    ASSERT_TRUE(res.has_value()) << res.error().message();
-    EXPECT_EQ(wrapped->get_vector_indexer_calls, 2);
-    EXPECT_EQ(wrapped->vector_search_calls, 2);
-    EXPECT_EQ(wrapped->vector_saw_non_null_filter,
-              (std::vector<bool>{false, true}));
-    ASSERT_EQ(res->size(), 3u);
-    std::unordered_map<std::string, int32_t> tags;
-    for (const auto &doc : *res) {
-      tags[doc->pk()] = doc->get<int32_t>("tag").value();
-    }
-    ASSERT_EQ(tags.count("pk_0"), 1u);
-    EXPECT_EQ(tags["pk_0"], 777);
-  }
-
-  // 2. GroupBy vector query after flush() + concurrent upsert: retry must also
-  // re-acquire CombinedVectorColumnIndexer so pk_0 appears in its group.
-  {
-    ScopedTempDir tmp("real_flush_upsert_groupby");
-    ASSERT_TRUE(tmp.ok());
-    auto real_seg = create_flushed_segment(tmp.path(), *schema, 3);
-    auto wrapped = std::make_shared<ForwardingSegment>(real_seg);
-    wrapped->on_first_vector_search = [&]() {
-      Doc up;
-      up.set_pk("pk_0");
-      up.set<int32_t>("age", 10);
-      up.set<int32_t>("tag", 888);
-      up.set<std::string>("grp", "g_updated");
-      up.set<std::vector<float>>("vec", {1.f, 0.f, 0.f, 0.f});
-      up.set<std::string>("content", "alpha updated");
-      EXPECT_TRUE(real_seg->upsert(up).ok());
-    };
-
-    GroupByVectorQuery gq;
-    gq.target_.field_name_ = "vec";
-    gq.target_.set_vector(raw_qv);
-    gq.group_by_field_name_ = "grp";
-    gq.group_count_ = 10;
-    gq.topk_per_group_ = 2;
-    gq.output_fields_ = std::vector<std::string>{"tag", "grp"};
-    auto res = engine->execute_group_by(schema, gq, {wrapped});
-    ASSERT_TRUE(res.has_value()) << res.error().message();
-    EXPECT_EQ(wrapped->get_vector_indexer_calls, 2);
-    EXPECT_EQ(wrapped->vector_search_calls, 2);
-    EXPECT_EQ(wrapped->vector_saw_non_null_filter,
-              (std::vector<bool>{false, true}));
-    bool found_pk0 = false;
-    for (const auto &grp : *res) {
-      for (const auto &doc : grp.docs_) {
-        if (doc.pk() == "pk_0") {
-          found_pk0 = true;
-          EXPECT_EQ(grp.group_by_value_, "g_updated");
-          EXPECT_EQ(doc.get<int32_t>("tag").value(), 888);
-        }
-      }
-    }
-    EXPECT_TRUE(found_pk0);
-  }
-
-  // 3. Vector brute-force-by-keys (1/25 = 0.04 <= 0.1) + concurrent upsert
-  // matching the same inverted predicate (age == 10): retry must recompute
-  // inverted candidates (bf_pks) and re-acquire the vector indexer.
-  {
-    ScopedTempDir tmp("real_flush_upsert_vec_bf");
-    ASSERT_TRUE(tmp.ok());
-    auto real_seg = create_flushed_segment(tmp.path(), *schema, 25);
-    auto wrapped = std::make_shared<ForwardingSegment>(real_seg);
-    wrapped->on_first_vector_search = [&]() {
-      Doc up;
-      up.set_pk("pk_0");
-      up.set<int32_t>("age", 10);
-      up.set<int32_t>("tag", 901);
-      up.set<std::string>("grp", "g_0");
-      up.set<std::vector<float>>("vec", {1.f, 0.f, 0.f, 0.f});
-      up.set<std::string>("content", "alpha updated");
-      EXPECT_TRUE(real_seg->upsert(up).ok());
-    };
-
-    SearchQuery vq;
-    vq.topk_ = 5;
-    vq.filter_ = "age = 10";
-    vq.target_.field_name_ = "vec";
-    vq.target_.set_vector(raw_qv);
-    vq.output_fields_ = std::vector<std::string>{"tag"};
-    auto res = engine->execute(schema, vq, {wrapped});
-    ASSERT_TRUE(res.has_value()) << res.error().message();
-    EXPECT_EQ(wrapped->get_vector_indexer_calls, 2);
-    EXPECT_EQ(wrapped->vector_search_calls, 2);
-    EXPECT_EQ(wrapped->vector_saw_non_null_filter,
-              (std::vector<bool>{false, true}));
-    ASSERT_EQ(wrapped->vector_bf_pks_history.size(), 2u);
-    EXPECT_EQ(wrapped->vector_bf_pks_history[0], (std::vector<uint64_t>{0}));
-    EXPECT_EQ(wrapped->vector_bf_pks_history[1],
-              (std::vector<uint64_t>{0, 25}));
-    ASSERT_EQ(res->size(), 1u);
-    EXPECT_EQ((*res)[0]->pk(), "pk_0");
-    EXPECT_EQ((*res)[0]->get<int32_t>("tag").value(), 901);
-  }
-
-  // 4. FTS brute-force-by-keys (1/50 = 0.02 and 2/51 <= 0.05) + concurrent
-  // upsert matching the same inverted predicate (age = 10): retry must
-  // recompute candidate_ids so the newly upserted row is scored and returned.
-  {
-    ScopedTempDir tmp("real_flush_upsert_fts_bf");
-    ASSERT_TRUE(tmp.ok());
-    auto real_seg = create_flushed_segment(tmp.path(), *schema, 50);
-    auto wrapped = std::make_shared<ForwardingSegment>(real_seg);
-    wrapped->on_first_fts_search = [&]() {
-      Doc up;
-      up.set_pk("pk_0");
-      up.set<int32_t>("age", 10);
-      up.set<int32_t>("tag", 902);
-      up.set<std::string>("grp", "g_0");
-      up.set<std::vector<float>>("vec", {1.f, 0.f, 0.f, 0.f});
-      up.set<std::string>("content", "alpha updated");
-      EXPECT_TRUE(real_seg->upsert(up).ok());
-    };
-
-    SearchQuery fq;
-    fq.topk_ = 5;
-    fq.filter_ = "age = 10";
-    fq.target_.field_name_ = "content";
-    fq.target_.clause_ = FtsClause{"alpha", ""};
-    fq.output_fields_ = std::vector<std::string>{"tag"};
-    auto res = engine->execute(schema, fq, {wrapped});
-    ASSERT_TRUE(res.has_value()) << res.error().message();
-    EXPECT_EQ(wrapped->fts_search_calls, 2);
-    EXPECT_EQ(wrapped->fts_saw_non_null_filter,
-              (std::vector<bool>{false, true}));
-    ASSERT_EQ(wrapped->fts_candidate_ids_history.size(), 2u);
-    EXPECT_EQ(wrapped->fts_candidate_ids_history[0],
-              (std::vector<uint64_t>{0}));
-    EXPECT_EQ(wrapped->fts_candidate_ids_history[1],
-              (std::vector<uint64_t>{0, 50}));
-    ASSERT_EQ(res->size(), 1u);
-    EXPECT_EQ((*res)[0]->pk(), "pk_0");
-    EXPECT_EQ((*res)[0]->get<int32_t>("tag").value(), 902);
-  }
-}
-
-TEST(PlanLifetimeTest,
-     InvertRecallNodeRechecksFirstDeleteAfterCollectAndFetch) {
-  class ConfigurableDeleteFilter : public IndexFilter {
-   public:
-    std::atomic<bool> empty{true};
-    std::unordered_set<uint64_t> deleted_ids;
-    mutable std::atomic<int> filtered_calls{0};
-
-    bool is_empty() const override {
-      return empty.load(std::memory_order_acquire);
-    }
-
-    bool is_filtered(uint64_t id) const override {
-      filtered_calls.fetch_add(1, std::memory_order_relaxed);
-      if (empty.load(std::memory_order_acquire)) {
-        return false;
-      }
-      return deleted_ids.count(id) > 0;
-    }
-  };
-
-  class HookedInvertedResult : public InvertedSearchResult {
-   public:
-    HookedInvertedResult(std::vector<idx_t> ids,
-                         std::function<void(size_t)> on_next)
-        : ids_(std::move(ids)), on_next_(std::move(on_next)) {}
-
-    size_t count() const override {
-      return ids_.size();
-    }
-
-    IteratorUPtr create_iterator() override {
-      return std::make_unique<Iter>(*this);
-    }
-
-   private:
-    struct Iter : public IndexResults::Iterator {
-      explicit Iter(HookedInvertedResult &parent) : parent_(parent) {}
-      idx_t doc_id() const override {
-        return parent_.ids_[pos_];
-      }
-      float score() const override {
-        return 0.0f;
-      }
-      void next() override {
-        ++pos_;
-        if (parent_.on_next_) {
-          parent_.on_next_(pos_);
-        }
-      }
-      bool valid() const override {
-        return pos_ < parent_.ids_.size();
-      }
-      const std::string &group_id() const override {
-        static const std::string kEmpty;
-        return kEmpty;
-      }
-      HookedInvertedResult &parent_;
-      size_t pos_{0};
-    };
-
-    std::vector<idx_t> ids_;
-    std::function<void(size_t)> on_next_;
-  };
-
-  class HookedInvertIndexer : public InvertedColumnIndexer {
-   public:
-    HookedInvertIndexer(std::vector<idx_t> ids,
-                        std::function<void(size_t)> on_next)
-        : InvertedColumnIndexer(ctx_),
-          ids_(std::move(ids)),
-          on_next_(std::move(on_next)) {}
-
-    InvertedSearchResult::Ptr search(const std::string & /*value*/,
-                                     CompareOp /*op*/) const override {
-      return std::make_shared<HookedInvertedResult>(ids_, on_next_);
-    }
-
-    InvertedSearchResult::Ptr search_null() const override {
-      return std::make_shared<HookedInvertedResult>(ids_, on_next_);
-    }
-
-    InvertedSearchResult::Ptr search_non_null() const override {
-      return std::make_shared<HookedInvertedResult>(ids_, on_next_);
-    }
-
-   private:
-    RocksdbContext ctx_;
-    std::vector<idx_t> ids_;
-    std::function<void(size_t)> on_next_;
-  };
-
-  class InvertRaceSegment : public MockSegment {
-   public:
-    InvertRaceSegment(std::shared_ptr<ConfigurableDeleteFilter> filter,
-                      InvertedColumnIndexer::Ptr indexer)
-        : delete_filter_(std::move(filter)), indexer_(std::move(indexer)) {}
-
-    std::shared_ptr<ConfigurableDeleteFilter> delete_filter_;
-    InvertedColumnIndexer::Ptr indexer_;
-    std::function<void(int)> on_nonempty_fetch;
-    mutable int nonempty_fetch_calls{0};
-    mutable std::vector<std::vector<int>> fetched_batches;
-
-    const IndexFilter::Ptr get_filter() override {
-      return delete_filter_;
-    }
-
-    InvertedColumnIndexer::Ptr get_scalar_indexer(
-        const std::string & /*field_name*/) const override {
-      return indexer_;
-    }
-
-    arrow::Result<TablePtr> fetch(
-        const std::vector<std::string> &columns,
-        const std::vector<int> &indices) const override {
-      if (!indices.empty()) {
-        ++nonempty_fetch_calls;
-        fetched_batches.push_back(indices);
-        if (on_nonempty_fetch) {
-          on_nonempty_fetch(nonempty_fetch_calls);
-        }
-      }
-      return MockSegment::fetch(columns, indices);
-    }
-  };
-
-  auto schema = std::make_shared<CollectionSchema>("invert_recheck_test");
-  ASSERT_TRUE(schema
-                  ->add_field(std::make_shared<FieldSchema>(
-                      "id", DataType::INT32, false,
-                      std::make_shared<InvertIndexParams>(true)))
-                  .ok());
-  auto engine = SQLEngine::create(std::make_shared<Profiler>());
-
-  SearchQuery q;
-  q.topk_ = 2;
-  q.filter_ = "id >= 0";
-  q.output_fields_ = std::vector<std::string>{"id"};
-
-  // 1. Zero-delete fast path: zero is_filtered() calls, single fetch of {0, 1}.
-  {
-    auto filter = std::make_shared<ConfigurableDeleteFilter>();
-    auto indexer = std::make_shared<HookedInvertIndexer>(
-        std::vector<idx_t>{0, 1, 2, 3}, nullptr);
-    auto seg = std::make_shared<InvertRaceSegment>(filter, indexer);
-    auto res = engine->execute(schema, q, {seg});
-    ASSERT_TRUE(res.has_value()) << res.error().message();
-    ASSERT_EQ(res->size(), 2u);
-    EXPECT_EQ((*res)[0]->pk(), "uid_0");
-    EXPECT_EQ((*res)[1]->pk(), "uid_1");
-    EXPECT_EQ(filter->filtered_calls.load(), 0);
-    ASSERT_FALSE(seg->fetched_batches.empty());
-    EXPECT_EQ(seg->fetched_batches[0], (std::vector<int>{0, 1}));
-  }
-
-  // 2. First deletion arrives during batch collection and deletes the entire
-  // first batch {0, 1}: post-collect recheck must prune {0, 1} without
-  // fetching it and continue to the next batch {2, 3}.
-  {
-    auto filter = std::make_shared<ConfigurableDeleteFilter>();
-    filter->deleted_ids = {0, 1};
-    auto indexer = std::make_shared<HookedInvertIndexer>(
-        std::vector<idx_t>{0, 1, 2, 3}, [&](size_t pos) {
-          if (pos == 2) {
-            filter->empty.store(false, std::memory_order_release);
+        probe->arm(trigger);
+        Result<DocPtrList> q_res = tl::make_unexpected(
+            Status::InternalError("query did not complete"));
+        std::thread reader([&]() { q_res = col->query(q); });
+        auto cleanup = ailego::ScopeGuard::Make([&]() {
+          probe->disarm();
+          if (reader.joinable()) {
+            reader.join();
           }
         });
-    auto seg = std::make_shared<InvertRaceSegment>(filter, indexer);
-    auto res = engine->execute(schema, q, {seg});
+
+        ASSERT_TRUE(probe->wait_entered());
+        if (do_delete) {
+          auto del = col->delete_({"p0"});
+          ASSERT_TRUE(del.has_value()) << del.error().message();
+          ASSERT_EQ(del->size(), 1u);
+          ASSERT_TRUE((*del)[0].ok()) << (*del)[0].message();
+        } else {
+          std::vector<Doc> up;
+          up.push_back(make_doc(0, 9999));
+          auto res = col->upsert(up);
+          ASSERT_TRUE(res.has_value()) << res.error().message();
+          ASSERT_EQ(res->size(), 1u);
+          ASSERT_TRUE((*res)[0].ok()) << (*res)[0].message();
+        }
+        probe->release();
+        reader.join();
+
+        ASSERT_TRUE(q_res.has_value()) << q_res.error().message();
+        EXPECT_EQ(probe->plan_count.load(), 2);
+        verify_docs(q_res.value(), want);
+        ASSERT_TRUE(col->close().ok());
+      };
+
+  auto run_groupby_barrier =
+      [&](const std::string &case_name, int num_rows,
+          const std::string &trigger,
+          const std::unordered_map<std::string, int32_t> &want) {
+        SCOPED_TRACE(case_name);
+        ScopedTempDir tmp(case_name);
+        ASSERT_TRUE(tmp.ok());
+        auto col = create_collection(tmp.path() + "/col", num_rows);
+
+        GroupByVectorQuery gq;
+        gq.target_.field_name_ = "vec";
+        gq.target_.set_vector(raw_zero_vec);
+        gq.group_by_field_name_ = "grp";
+        gq.group_count_ = 2;
+        gq.topk_per_group_ = 2;
+        gq.output_fields_ = std::vector<std::string>{"tag"};
+
+        probe->arm(trigger);
+        Result<GroupResults> g_res = tl::make_unexpected(
+            Status::InternalError("groupby did not complete"));
+        std::thread reader([&]() { g_res = col->group_by_query(gq); });
+        auto cleanup = ailego::ScopeGuard::Make([&]() {
+          probe->disarm();
+          if (reader.joinable()) {
+            reader.join();
+          }
+        });
+
+        ASSERT_TRUE(probe->wait_entered());
+        std::vector<Doc> up;
+        up.push_back(make_doc(0, 9999));
+        auto res = col->upsert(up);
+        ASSERT_TRUE(res.has_value()) << res.error().message();
+        ASSERT_EQ(res->size(), 1u);
+        ASSERT_TRUE((*res)[0].ok()) << (*res)[0].message();
+        probe->release();
+        reader.join();
+
+        ASSERT_TRUE(g_res.has_value()) << g_res.error().message();
+        EXPECT_EQ(probe->plan_count.load(), 2);
+        verify_groups(g_res.value(), want);
+        ASSERT_TRUE(col->close().ok());
+      };
+
+  SearchQuery vec_q;
+  vec_q.topk_ = 2;
+  vec_q.target_.field_name_ = "vec";
+  vec_q.target_.set_vector(raw_zero_vec);
+  vec_q.output_fields_ = std::vector<std::string>{"tag"};
+
+  SearchQuery fts_q;
+  fts_q.topk_ = 3;
+  fts_q.target_.field_name_ = "content";
+  fts_q.target_.clause_ = FtsClause{"hit", ""};
+  fts_q.output_fields_ = std::vector<std::string>{"tag"};
+
+  const std::unordered_map<std::string, int32_t> kUpdatedTop2{{"p0", 9999},
+                                                              {"p1", 1}};
+  const std::unordered_map<std::string, int32_t> kUpdatedP0Only{{"p0", 9999}};
+
+  // 1. Sealed S0 + writing S1 (1,001 rows): concurrent first upsert moves p0
+  // from S0 into S1. Whole-query retry must neither duplicate p0 nor lose p1.
+  run_search_barrier("f4_1001_vec", 1001, "Doc: ", vec_q, false, kUpdatedTop2);
+  run_search_barrier("f4_1001_fts", 1001, "Doc: ", fts_q, false, kUpdatedTop2);
+  run_groupby_barrier("f4_1001_groupby", 1001, "Group: ", kUpdatedTop2);
+  {
+    SCOPED_TRACE("f4_1001_multiquery");
+    ScopedTempDir tmp("f4_1001_multiquery");
+    ASSERT_TRUE(tmp.ok());
+    auto col = create_collection(tmp.path() + "/col", 1001);
+
+    MultiQuery mq;
+    SubQuery sq_vec;
+    sq_vec.target_.field_name_ = "vec";
+    sq_vec.target_.set_vector(raw_zero_vec);
+    sq_vec.num_candidates_ = 2;
+    SubQuery sq_fts;
+    sq_fts.target_.field_name_ = "content";
+    sq_fts.target_.clause_ = FtsClause{"hit", ""};
+    sq_fts.num_candidates_ = 3;
+    mq.queries = {sq_vec, sq_fts};
+    mq.topk = 2;
+    mq.output_fields = std::vector<std::string>{"tag"};
+
+    probe->arm("Doc: ");
+    Result<DocPtrList> m_res = tl::make_unexpected(
+        Status::InternalError("multiquery did not complete"));
+    std::thread reader([&]() { m_res = col->query(mq); });
+    auto cleanup = ailego::ScopeGuard::Make([&]() {
+      probe->disarm();
+      if (reader.joinable()) {
+        reader.join();
+      }
+    });
+
+    ASSERT_TRUE(probe->wait_entered());
+    std::vector<Doc> up;
+    up.push_back(make_doc(0, 9999));
+    auto res = col->upsert(up);
     ASSERT_TRUE(res.has_value()) << res.error().message();
-    ASSERT_EQ(res->size(), 2u);
-    EXPECT_EQ((*res)[0]->pk(), "uid_2");
-    EXPECT_EQ((*res)[1]->pk(), "uid_3");
-    EXPECT_EQ(seg->fetched_batches, (std::vector<std::vector<int>>{{2, 3}}));
+    ASSERT_EQ(res->size(), 1u);
+    ASSERT_TRUE((*res)[0].ok()) << (*res)[0].message();
+    probe->release();
+    reader.join();
+
+    ASSERT_TRUE(m_res.has_value()) << m_res.error().message();
+    EXPECT_EQ(probe->plan_count.load(), 4);
+    verify_docs(m_res.value(), kUpdatedTop2);
+    ASSERT_TRUE(col->close().ok());
   }
 
-  // 3. First deletion arrives during fetch_record_batch(), deleting doc 1 out
-  // of {0, 1}: post-fetch recheck must re-fetch {0} and never emit uid_1.
+  // 2. Rollover boundary (1,000 rows in S0): concurrent first upsert seals S0
+  // and inserts the replacement p0 into new writing segment S1. Pausing after
+  // segments={S0} is captured ensures Attempt 0 runs without S1 and Attempt 1
+  // reacquires {S0, S1} rather than dropping p0.
+  run_search_barrier("f4_1000_rollover_vec", 1000,
+                     "Making plan for collection[", vec_q, false, kUpdatedTop2);
+  run_search_barrier("f4_1000_rollover_fts", 1000,
+                     "Making plan for collection[", fts_q, false, kUpdatedTop2);
+  run_groupby_barrier("f4_1000_rollover_groupby", 1000,
+                      "Making plan for collection[", kUpdatedTop2);
+
+  // 3. Single-segment (99 rows) filtered queries: inverted recall, forward
+  // filter, vector/FTS brute-force-by-keys, and concurrent first delete.
   {
-    auto filter = std::make_shared<ConfigurableDeleteFilter>();
-    filter->deleted_ids = {1};
-    auto indexer = std::make_shared<HookedInvertIndexer>(
-        std::vector<idx_t>{0, 1, 2, 3}, nullptr);
-    auto seg = std::make_shared<InvertRaceSegment>(filter, indexer);
-    seg->on_nonempty_fetch = [&](int call) {
-      if (call == 1) {
-        filter->empty.store(false, std::memory_order_release);
-      }
-    };
-    auto res = engine->execute(schema, q, {seg});
-    ASSERT_TRUE(res.has_value()) << res.error().message();
-    ASSERT_EQ(res->size(), 2u);
-    EXPECT_EQ((*res)[0]->pk(), "uid_0");
-    EXPECT_EQ((*res)[1]->pk(), "uid_2");
-    ASSERT_GE(seg->fetched_batches.size(), 2u);
-    EXPECT_EQ(seg->fetched_batches[0], (std::vector<int>{0, 1}));
-    EXPECT_EQ(seg->fetched_batches[1], (std::vector<int>{0}));
+    SearchQuery inv_q;
+    inv_q.topk_ = 5;
+    inv_q.filter_ = "age = 0";
+    inv_q.output_fields_ = std::vector<std::string>{"tag"};
+    run_search_barrier("f4_99_invert_upsert", 99, "Doc: ", inv_q, false,
+                       kUpdatedP0Only);
+    run_search_barrier("f4_99_invert_delete", 99, "Doc: ", inv_q, true, {});
+
+    SearchQuery fwd_vec_q = vec_q;
+    fwd_vec_q.filter_ = "tag >= 0";
+    run_search_barrier("f4_99_fwd_vec_upsert", 99, "Doc: ", fwd_vec_q, false,
+                       kUpdatedTop2);
+
+    SearchQuery bf_vec_q = vec_q;
+    bf_vec_q.filter_ = "age = 0";
+    run_search_barrier("f4_99_bf_vec_upsert", 99, "Doc: ", bf_vec_q, false,
+                       kUpdatedP0Only);
+
+    SearchQuery bf_fts_q = fts_q;
+    bf_fts_q.filter_ = "age = 0";
+    run_search_barrier("f4_99_bf_fts_upsert", 99, "Doc: ", bf_fts_q, false,
+                       kUpdatedP0Only);
   }
 
-  // 4. First deletion arrives during fetch_record_batch(), deleting the entire
-  // first batch {0, 1}: post-fetch recheck must discard batch 1 and continue
-  // to batch 2 {2, 3}.
+  // 4. Zero-deletion fast path: without a concurrent deletion, query runs once.
   {
-    auto filter = std::make_shared<ConfigurableDeleteFilter>();
-    filter->deleted_ids = {0, 1};
-    auto indexer = std::make_shared<HookedInvertIndexer>(
-        std::vector<idx_t>{0, 1, 2, 3}, nullptr);
-    auto seg = std::make_shared<InvertRaceSegment>(filter, indexer);
-    seg->on_nonempty_fetch = [&](int call) {
-      if (call == 1) {
-        filter->empty.store(false, std::memory_order_release);
-      }
-    };
-    auto res = engine->execute(schema, q, {seg});
+    ScopedTempDir tmp("f4_zero_delete_no_retry");
+    ASSERT_TRUE(tmp.ok());
+    auto col = create_collection(tmp.path() + "/col", 99);
+    probe->plan_count.store(0, std::memory_order_relaxed);
+    auto res = col->query(vec_q);
     ASSERT_TRUE(res.has_value()) << res.error().message();
-    ASSERT_EQ(res->size(), 2u);
-    EXPECT_EQ((*res)[0]->pk(), "uid_2");
-    EXPECT_EQ((*res)[1]->pk(), "uid_3");
-    EXPECT_EQ(seg->fetched_batches,
-              (std::vector<std::vector<int>>{{0, 1}, {2, 3}}));
+    EXPECT_EQ(probe->plan_count.load(), 1);
+    verify_docs(res.value(), {{"p0", 0}, {"p1", 1}});
+    ASSERT_TRUE(col->close().ok());
   }
 }
 

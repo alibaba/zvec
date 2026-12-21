@@ -73,9 +73,6 @@ DocFilter::TryCompileRowPredicate(const arrow::compute::Expression &bound,
 
 Status DocFilter::compute_filter() {
   read_error_ = StatusCode::OK;
-  invert_result_.reset();
-  invert_filter_.reset();
-  forward_bitmap_.reset();
   forward_prepared_ = false;
   interpreted_predicate_.reset();
   forward_view_.reset();
@@ -112,10 +109,9 @@ Status DocFilter::compute_filter() {
   }
 
   // A sealed IPC segment also supplies a lock-free deletion check. Only a
-  // non-empty deletion filter needs capture here: an empty live filter on a
-  // writable segment has no sealed view and avoids taking seg_mtx_ in
-  // prepare_forward_read({}, true).
-  const bool with_deletion = delete_filter_ && !delete_filter_->is_empty();
+  // filter that exists now is replaced, so the delete bitmap observed at
+  // construction still decides whether deletion is checked at all.
+  const bool with_deletion = delete_filter_ != nullptr;
   if (forward_filter_expr_) {
     // get schema to bind to Expression
     const auto columns = query_info_->get_forward_filter_field_names();

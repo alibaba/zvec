@@ -132,9 +132,11 @@ inline void RunConcurrentFtsRolloverNoDeadlockTest(
       }
       bool signaled_ready = false;
       while (!stop.load(std::memory_order_acquire)) {
-        const bool during_write =
+        const bool started_during_write =
             writing_active.load(std::memory_order_acquire);
         auto r = col->query(q);
+        const bool ended_during_write =
+            writing_active.load(std::memory_order_acquire);
         if (!r.has_value()) {
           query_errors.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -150,8 +152,8 @@ inline void RunConcurrentFtsRolloverNoDeadlockTest(
             }
           }
           completed_queries.fetch_add(1, std::memory_order_relaxed);
-          if (during_write) {
-            queries_during_rollover.fetch_add(1, std::memory_order_relaxed);
+          if (started_during_write || ended_during_write) {
+            queries_during_rollover.fetch_add(1, std::memory_order_release);
           }
         }
         if (!signaled_ready) {
@@ -187,7 +189,12 @@ inline void RunConcurrentFtsRolloverNoDeadlockTest(
       ASSERT_TRUE(st.ok()) << st.message();
     }
     if (round == 20) {
-      std::this_thread::yield();
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (queries_during_rollover.load(std::memory_order_acquire) == 0 &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
     }
   }
   writing_active.store(false, std::memory_order_release);

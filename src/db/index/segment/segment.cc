@@ -97,10 +97,6 @@ class SegmentImpl : public Segment,
 
     bool is_filtered(uint64_t id) const override;
 
-    bool is_empty() const override {
-      return !delete_store_ || delete_store_->empty();
-    }
-
    private:
     DeleteStore::Ptr delete_store_;
     std::weak_ptr<SegmentImpl> impl_;
@@ -572,9 +568,6 @@ class SegmentImpl : public Segment,
 
   // Only valid for a read-only collection; queries never modify this flag.
   bool has_identity_doc_ids_{false};
-  // Tracks segment_meta_->has_writing_forward_block() atomically for lock-free
-  // queries in get_filter().
-  std::atomic<bool> has_writing_block_{false};
 
   std::unique_ptr<PersistBlockState> persist_block_state_ =
       std::make_unique<PersistBlockState>();
@@ -666,9 +659,6 @@ class SegmentImpl::CombinedRecordBatchReader : public arrow::RecordBatchReader {
 ////////////////////////////////////////////////////////////////////////////////////
 
 bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
-  if (!delete_store_ || delete_store_->empty()) {
-    return false;
-  }
   auto impl = impl_.lock();
   if (!impl) return false;
   auto result = impl->get_global_doc_id(id);
@@ -676,7 +666,7 @@ bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
     return false;
   }
   uint64_t doc_id = result.value();
-  if (delete_store_->is_deleted(doc_id)) {
+  if (delete_store_ && delete_store_->is_deleted(doc_id)) {
     return true;
   }
   return false;
@@ -768,7 +758,6 @@ Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
 
   segment_meta_->set_writing_forward_block(
       {block_id, BlockType::SCALAR, min_doc_id, min_doc_id, 0, columns});
-  has_writing_block_.store(true, std::memory_order_release);
   auto vector_fields = collection_schema_->vector_fields();
   for (auto &field : vector_fields) {
     if (field->index_params()->type() == IndexType::FLAT) {
@@ -1945,9 +1934,7 @@ InvertedColumnIndexer::Ptr SegmentImpl::get_scalar_indexer(
 }
 
 const IndexFilter::Ptr SegmentImpl::get_filter() {
-  if ((options_.read_only_ ||
-       !has_writing_block_.load(std::memory_order_acquire)) &&
-      delete_store_->empty()) {
+  if (delete_store_->empty()) {
     return nullptr;
   }
   return filter_;
@@ -2893,7 +2880,6 @@ Status SegmentImpl::flush_unsafe() {
   } else if (next_writing_block) {
     next_writing_block->set_id(allocate_block_id());
     segment_meta_->set_writing_forward_block(std::move(*next_writing_block));
-    has_writing_block_.store(true, std::memory_order_release);
   }
 
   // Flush the new version before acknowledging the bitmap or retiring the WAL.
@@ -4378,8 +4364,6 @@ void SegmentImpl::publish_prepared_column(PendingColumn &pending) noexcept {
   // Swap only block metadata in place so callers holding segment->meta() see
   // the published blocks without writing immutable id_.
   segment_meta_->swap_block_meta(*pending.next_meta);
-  has_writing_block_.store(segment_meta_->has_writing_forward_block(),
-                           std::memory_order_release);
   pending.next_meta = segment_meta_;
   collection_schema_.swap(pending.next_schema);
   persist_block_state_.swap(pending.next_block_state);
@@ -4823,9 +4807,6 @@ SegmentImpl::build_persisted_read_state() const {
 }
 
 void SegmentImpl::publish_persisted_read_state() noexcept {
-  has_writing_block_.store(
-      segment_meta_ && segment_meta_->has_writing_forward_block(),
-      std::memory_order_release);
   // Release the old state before building so its buffers never outlive the
   // schema and blocks they describe.
   persisted_read_state_.reset();
@@ -5672,8 +5653,6 @@ Status SegmentImpl::finish_memory_components(
       noexcept(quant_vector_indexers_.swap(*staged_quant_vector_indexers)));
   persist_stores_.push_back(std::move(persist_store));
   segment_meta_->swap_block_meta(next_meta);
-  has_writing_block_.store(segment_meta_->has_writing_forward_block(),
-                           std::memory_order_release);
   persist_block_state_.swap(next_block_state);
   if (staged_vector_indexers) {
     vector_indexers_.swap(*staged_vector_indexers);

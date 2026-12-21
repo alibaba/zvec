@@ -54,20 +54,6 @@ class DocFilter : public IndexFilter {
 
   bool empty() const;
 
-  // True when no non-deletion filter is configured and the live deletion
-  // filter currently excludes no documents.
-  bool currently_empty() const {
-    if (invert_filter_ || forward_plan_ || forward_filter_expr_) {
-      return false;
-    }
-    return !delete_filter_ || delete_filter_->is_empty();
-  }
-
-  // True when a live deletion filter exists and currently contains deletions.
-  bool has_active_deletions() const {
-    return delete_filter_ && !delete_filter_->is_empty();
-  }
-
   TablePtr fetch_group_field(const std::string &field, int row) const {
     if (read_error_ != StatusCode::OK) return nullptr;
     auto result = segment_->fetch({field}, std::vector<int>{row});

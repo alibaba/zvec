@@ -124,50 +124,38 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
 Result<IndexResults::Ptr> FtsRecallNode::Recall(
     const Segment::Ptr &segment, const QueryInfo::Ptr &query_info,
     const DocFilter::Ptr &doc_filter) {
+  auto filter_status = doc_filter->compute_filter();
+  if (!filter_status.ok()) {
+    return tl::make_unexpected(filter_status);
+  }
+
   const auto &fts_cond = query_info->fts_cond_info();
   if (!fts_cond) {
     return tl::make_unexpected(
         Status::InvalidArgument("FtsRecallNode: no fts_cond_info in query"));
   }
 
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    auto filter_status = doc_filter->compute_filter();
-    if (!filter_status.ok()) {
-      return tl::make_unexpected(filter_status);
-    }
-
-    fts::FtsQueryParams params;
-    params.topk = query_info->query_topn();
-    // Brute-force path: get_bf_by_keys_and_update also clears invert_filter_
-    // when it returns ids, so the filter set below won't double-check them.
-    if (auto bf_keys = doc_filter->get_bf_by_keys_and_update(
-            GlobalConfig::Instance().fts_brute_force_by_keys_ratio())) {
-      params.candidate_ids = std::move(bf_keys.value());
-    }
-    // Push down remaining filters (delete / forward) so filtered docs are
-    // skipped during scoring and we still return up to topk results. Skip an
-    // empty live deletion filter optimistically, then re-check once after
-    // search and recompute inverted candidates on retry so concurrently
-    // upserted rows are not missed.
-    const bool optimistic_unfiltered =
-        attempt == 0 && !doc_filter->empty() && doc_filter->currently_empty();
-    params.filter =
-        (doc_filter->empty() || optimistic_unfiltered) ? nullptr : doc_filter;
-
-    auto results =
-        segment->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);
-    auto status = doc_filter->read_status();
-    if (!status.ok()) return tl::make_unexpected(status);
-    if (!results) {
-      return tl::make_unexpected(results.error());
-    }
-    if (optimistic_unfiltered && doc_filter->has_active_deletions()) {
-      continue;
-    }
-
-    return std::make_shared<FtsIndexResults>(std::move(results.value()));
+  fts::FtsQueryParams params;
+  params.topk = query_info->query_topn();
+  // Brute-force path: get_bf_by_keys_and_update also clears invert_filter_
+  // when it returns ids, so the filter set below won't double-check them.
+  if (auto bf_keys = doc_filter->get_bf_by_keys_and_update(
+          GlobalConfig::Instance().fts_brute_force_by_keys_ratio())) {
+    params.candidate_ids = std::move(bf_keys.value());
   }
-  return tl::make_unexpected(Status::InternalError("FTS recall failed"));
+  // Push down remaining filters (delete / forward) so filtered docs are
+  // skipped during scoring and we still return up to topk results.
+  params.filter = doc_filter->empty() ? nullptr : doc_filter;
+
+  auto results =
+      segment->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);
+  auto status = doc_filter->read_status();
+  if (!status.ok()) return tl::make_unexpected(status);
+  if (!results) {
+    return tl::make_unexpected(results.error());
+  }
+
+  return std::make_shared<FtsIndexResults>(std::move(results.value()));
 }
 
 Result<IndexResults::Ptr> FtsRecallNode::prepare() {
