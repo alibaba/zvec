@@ -6,7 +6,7 @@ on:
 jobs:
   lint:
     name: Code Quality Checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
