@@ -2225,6 +2225,42 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   EXPECT_TRUE(observed->last_entity.expired());
   EXPECT_EQ(loaded, pool.external_used());
 
+  // Check before the calling thread exits or another fallback replaces its
+  // result. The ID-only API must not retain fetched rows after close.
+  auto check_fallback = [&](bool linear) {
+    SCOPED_TRACE(linear);
+    std::weak_ptr<ailego::VecBufferPool> pages =
+        observed->storage_->vec_buffer_pool();
+    ASSERT_FALSE(pages.expired());
+    auto query = IVFQueryParamBuilder()
+                     .with_nprobe(3)
+                     .with_topk(1)
+                     .with_fetch_vector(true)
+                     .build();
+    query->is_linear = linear;
+    if (!linear) {
+      query->bf_pks = std::make_shared<std::vector<uint64_t>>(1, 1);
+    }
+    const VectorData input{DenseVector{row.data()}};
+    {
+      SearchResult expected;
+      ASSERT_EQ(0, index->search(input, query, &expected));
+      ASSERT_EQ(1u, expected.doc_list_.size());
+      ASSERT_EQ(1u, expected.reverted_vector_list_.size());
+      int64_t id = -1;
+      float score = -1;
+      ASSERT_EQ(0, index->search_internal_ids(input, query, &id, &score));
+      EXPECT_EQ(static_cast<int64_t>(expected.doc_list_[0].key()), id);
+      EXPECT_FLOAT_EQ(expected.doc_list_[0].score(), score);
+    }
+    ASSERT_EQ(0, index->close());
+    EXPECT_TRUE(pages.expired());
+  };
+  for (bool linear : {false, true}) {
+    std::thread(check_fallback, linear).join();
+    ASSERT_EQ(0, index->open(path, {storage, false}));
+  }
+
   // Direct search, successful refinement, and an error after acquisition.
   for (float scale : {0.0f, 2.0f, -1.0f}) {
     SCOPED_TRACE(scale);

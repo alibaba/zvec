@@ -69,8 +69,10 @@ int Index::search_internal_ids(const VectorData &vector_data,
   }
   if (RequiresSearchFallback(search_param)) {
     thread_local SearchResult shared_result;
-    SearchResult diskann_result;
-    auto &result = is_diskann() ? diskann_result : shared_result;
+    // Fetched rows can own charged storage even after the index closes.
+    SearchResult local_result;
+    const bool keep_local = is_diskann() || search_param->fetch_vector;
+    auto &result = keep_local ? local_result : shared_result;
     const int ret = search(vector_data, search_param, &result);
     if (ret != 0) return ret;
     CopySearchResult(result, topk, output_ids, output_scores);
