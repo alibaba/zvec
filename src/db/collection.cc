@@ -62,11 +62,11 @@
 #include "db/index/segment/segment.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
+#include "db/sqlengine/analyzer/query_analyzer.h"
 #include "db/sqlengine/sqlengine.h"
 #include "zvec/core/interface/index.h"
 
 namespace zvec {
-
 
 enum class WriteMode : uint8_t {
   UNDEFINED = 0,
@@ -2315,21 +2315,35 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
     }
   }
 
-  auto segments = get_all_segments();
-  // FTS expressions still require validation when the collection is empty.
-  if (segments.empty() && !query.target_.get_fts_clause()) {
-    return DocPtrList();
+  const SearchQuery *exec_query = &query;
+  std::optional<SearchQuery> sanitized_query;
+  if (need_sanitize) {
+    // Sparse needs sanitization: make a mutable copy and sort indices in place.
+    sanitized_query.emplace(query);
+    auto ss = sanitize_sparse_vector(sanitized_query->target_, field_schema);
+    CHECK_RETURN_STATUS_EXPECTED(ss);
+    exec_query = &sanitized_query.value();
   }
 
-  if (!need_sanitize) {
-    return sql_engine_->execute(schema_, query, segments);
-  }
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const bool started_without_deletions =
+        !options_.read_only_ && delete_store_ && delete_store_->empty();
+    auto segments = get_all_segments();
+    // FTS expressions still require validation when the collection is empty.
+    if (segments.empty() && !exec_query->target_.get_fts_clause()) {
+      return DocPtrList();
+    }
 
-  // Sparse needs sanitization: make a mutable copy and sort indices in place.
-  SearchQuery sanitized_query = query;
-  auto ss = sanitize_sparse_vector(sanitized_query.target_, field_schema);
-  CHECK_RETURN_STATUS_EXPECTED(ss);
-  return sql_engine_->execute(schema_, std::move(sanitized_query), segments);
+    auto result = sql_engine_->execute(schema_, *exec_query, segments);
+    if (attempt == 0 && result.has_value() && started_without_deletions &&
+        !delete_store_->empty()) {
+      // The first deletion arrived while this query ran unfiltered; reacquire
+      // segments and rebuild the whole plan once with active delete filters.
+      continue;
+    }
+    return result;
+  }
+  return tl::make_unexpected(Status::InternalError("Query execution failed"));
 }
 
 Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
@@ -2379,42 +2393,58 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
     field_schemas.push_back(std::move(field_ptr));
   }
 
-  auto segments = get_all_segments();
-
-  auto execute_query = [&](SearchQuery &pending) -> Result<DocPtrList> {
-    auto engine = sqlengine::SQLEngine::create(std::make_shared<Profiler>());
-    return engine->execute(schema_, std::move(pending), segments);
-  };
-
-  std::vector<Result<DocPtrList>> results(pending_queries.size());
-
-  // Single-segment queries have no segment-level fanout; multi-segment queries
-  // already use the query pool per sub-query.
-  if (segments.size() == 1) {
-    auto group = GlobalResource::Instance().query_thread_pool()->make_group();
-    for (size_t i = 0; i < pending_queries.size(); ++i) {
-      group->execute(
-          [&, i]() { results[i] = execute_query(pending_queries[i]); });
-    }
-    group->wait_finish();
-  } else {
-    for (size_t i = 0; i < pending_queries.size(); ++i) {
-      results[i] = execute_query(pending_queries[i]);
-    }
-  }
-
   std::vector<DocPtrList> query_results;
-  query_results.reserve(pending_queries.size());
-  for (size_t i = 0; i < pending_queries.size(); ++i) {
-    if (!results[i]) {
-      return tl::make_unexpected(results[i].error());
-    }
-    query_results.push_back(std::move(results[i].value()));
-  }
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const bool started_without_deletions =
+        !options_.read_only_ && delete_store_ && delete_store_->empty();
+    auto segments = get_all_segments();
 
-  // Execute each sub-query's validation before the empty-result fast path.
-  if (segments.empty()) {
-    return DocPtrList();
+    auto execute_query = [&](const SearchQuery &pending) -> Result<DocPtrList> {
+      try {
+        auto engine =
+            sqlengine::SQLEngine::create(std::make_shared<Profiler>());
+        return engine->execute(schema_, pending, segments);
+      } catch (const std::bad_alloc &) {
+        return tl::make_unexpected(
+            Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
+      }
+    };
+
+    std::vector<Result<DocPtrList>> results(pending_queries.size());
+
+    // Single-segment queries have no segment-level fanout; multi-segment
+    // queries already use the query pool per sub-query.
+    if (segments.size() == 1) {
+      auto group = GlobalResource::Instance().query_thread_pool()->make_group();
+      for (size_t i = 0; i < pending_queries.size(); ++i) {
+        group->execute(
+            [&, i]() { results[i] = execute_query(pending_queries[i]); });
+      }
+      group->wait_finish();
+    } else {
+      for (size_t i = 0; i < pending_queries.size(); ++i) {
+        results[i] = execute_query(pending_queries[i]);
+      }
+    }
+
+    query_results.clear();
+    query_results.reserve(pending_queries.size());
+    for (size_t i = 0; i < pending_queries.size(); ++i) {
+      if (!results[i]) {
+        return tl::make_unexpected(results[i].error());
+      }
+      query_results.push_back(std::move(results[i].value()));
+    }
+
+    // Execute each sub-query's validation before the empty-result fast path.
+    if (segments.empty()) {
+      return DocPtrList();
+    }
+
+    if (attempt == 0 && started_without_deletions && !delete_store_->empty()) {
+      continue;
+    }
+    break;
   }
 
   // Dispatch rerank — schema info injected via field_schemas
@@ -2444,21 +2474,40 @@ Result<GroupResults> CollectionImpl::group_by_query(
   auto s = query.target_.validate(field_schema, &need_sanitize);
   CHECK_RETURN_STATUS_EXPECTED(s);
 
-  auto segments = get_all_segments();
-  // Keep FTS capability checks consistent with ordinary and multi queries.
-  if (segments.empty() && !query.target_.get_fts_clause()) {
-    return GroupResults();
+  const GroupByVectorQuery *exec_query = &query;
+  std::optional<GroupByVectorQuery> sanitized_query;
+  if (need_sanitize) {
+    // Sparse needs sanitization: make a mutable copy and sort indices in place.
+    sanitized_query.emplace(query);
+    auto ss = sanitize_sparse_vector(sanitized_query->target_, field_schema);
+    CHECK_RETURN_STATUS_EXPECTED(ss);
+    exec_query = &sanitized_query.value();
   }
 
-  if (!need_sanitize) {
-    return sql_engine_->execute_group_by(schema_, query, segments);
-  }
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const bool started_without_deletions =
+        !options_.read_only_ && delete_store_ && delete_store_->empty();
+    auto segments = get_all_segments();
+    // Keep FTS capability checks and group-by schema validation consistent on
+    // empty collections.
+    if (segments.empty() && !exec_query->target_.get_fts_clause()) {
+      auto group_field = sqlengine::QueryAnalyzer::validate_group_by_field(
+          *schema_, exec_query->group_by_field_name_);
+      if (!group_field) {
+        return tl::make_unexpected(group_field.error());
+      }
+      return GroupResults();
+    }
 
-  // Sparse needs sanitization: make a mutable copy and sort indices in place.
-  GroupByVectorQuery sanitized_query = query;
-  auto ss = sanitize_sparse_vector(sanitized_query.target_, field_schema);
-  CHECK_RETURN_STATUS_EXPECTED(ss);
-  return sql_engine_->execute_group_by(schema_, sanitized_query, segments);
+    auto result = sql_engine_->execute_group_by(schema_, *exec_query, segments);
+    if (attempt == 0 && result.has_value() && started_without_deletions &&
+        !delete_store_->empty()) {
+      continue;
+    }
+    return result;
+  }
+  return tl::make_unexpected(
+      Status::InternalError("GroupBy query execution failed"));
 }
 
 Result<DocPtrMap> CollectionImpl::fetch(
