@@ -40,7 +40,8 @@ enum class StatusCode {
   UNAVAILABLE,
   INTERNAL_ERROR,
   NOT_SUPPORTED,
-  UNKNOWN
+  UNKNOWN,
+  CANCELLED
 };
 
 // Helper: get default message for code
@@ -117,6 +118,10 @@ class ZVEC_API Status {
   /// @brief Factory: Success
   static Status OK() noexcept {
     return Status();
+  }
+
+  static Status Cancelled() {
+    return Status(StatusCode::CANCELLED, "Optimize cancelled");
   }
 
   /// @brief Factory: Invalid argument

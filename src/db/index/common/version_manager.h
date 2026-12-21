@@ -36,6 +36,10 @@ class Version {
 
   static Status Save(const std::string &path, const Version &version);
 
+  // Scoped to the calling thread so a test cannot fail unrelated flushes.
+  // Runs after the staged manifest file is created and before publication.
+  inline static thread_local void (*before_save_for_test)() = nullptr;
+
  public:
   void set_schema(const CollectionSchema &schema) {
     schema_ = std::make_shared<CollectionSchema>(schema);
@@ -199,13 +203,16 @@ class VersionManager {
   // overwrite the current version
   Status apply(const Version &version);
 
+  // Publish only after the candidate manifest has been saved.
+  Status commit(Version candidate);
+
   Status reset_writing_segment_meta(SegmentMeta::Ptr meta);
 
   Status add_persisted_segment_meta(SegmentMeta::Ptr meta);
 
   Status remove_persisted_segment_meta(SegmentID id);
 
-  Status flush(bool *committed = nullptr);
+  Status flush();
 
   Status commit_checkpoint(const SegmentMeta::Ptr &writing_meta,
                            std::optional<uint32_t> delete_snapshot_suffix);
@@ -236,7 +243,7 @@ class VersionManager {
   }
 
  private:
-  Status save_locked(const Version &version, bool *committed = nullptr);
+  Status save_locked(const Version &version);
 
   const std::string path_;
   Version current_version_;

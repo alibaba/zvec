@@ -130,7 +130,8 @@ Status InvertedIndexer::create_snapshot(const std::string &snapshot_dir) {
 }
 
 
-Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
+Status InvertedIndexer::seal(const std::vector<std::string> &field_names,
+                             std::atomic<bool> *stop_flag) {
   std::vector<InvertedColumnIndexer *> selected;
   std::vector<std::string> column_families;
   // An empty field list selects all fields for sealing.
@@ -160,7 +161,7 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
     if (indexer->is_sealed()) {
       continue;
     }
-    if (auto s = indexer->seal(); !s.ok()) {
+    if (auto s = indexer->seal(stop_flag); !s.ok()) {
       LOG_ERROR("Failed to seal %s: %s", indexer->id().c_str(),
                 s.message().c_str());
       return s;
@@ -173,7 +174,7 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
     return s;
   }
 
-  s = rocksdb_context_.compact(column_families);
+  s = rocksdb_context_.compact(column_families, stop_flag);
   if (s.ok()) {
     LOG_INFO("Sealed %s", id().c_str());
   } else {
@@ -200,29 +201,35 @@ Status InvertedIndexer::create_column_indexer(const FieldSchema &field) {
       std::dynamic_pointer_cast<InvertIndexParams>(field.index_params());
 
   Status s;
+  bool committed{false};
   bool cf_terms_created{false};
   bool cf_array_len_created{false};
   bool cf_ranges_created{false};
   bool cf_reversed_terms_created{false};
   AILEGO_DEFER([&]() {
-    if (s.ok()) {
-      LOG_INFO("Created a new InvertedColumnIndexer[%s] in %s",
-               field.name().c_str(), id().c_str());
+    if (committed) {
+      try {
+        LOG_INFO("Created a new InvertedColumnIndexer[%s] in %s",
+                 field.name().c_str(), id().c_str());
+      } catch (...) {
+      }
     } else {
-      if (cf_terms_created) {
-        rocksdb_context_.drop_cf(field.name() + INVERT_SUFFIX_TERMS);
+      auto drop_if_created = [&](bool created, const std::string &suffix) {
+        if (!created) return;
+        try {
+          rocksdb_context_.drop_cf(field.name() + suffix);
+        } catch (...) {
+        }
+      };
+      drop_if_created(cf_terms_created, INVERT_SUFFIX_TERMS);
+      drop_if_created(cf_array_len_created, INVERT_SUFFIX_ARRAY_LEN);
+      drop_if_created(cf_ranges_created, INVERT_SUFFIX_RANGES);
+      drop_if_created(cf_reversed_terms_created, INVERT_SUFFIX_REVERSED_TERMS);
+      try {
+        LOG_ERROR("Failed to create InvertedColumnIndexer[%s] in %s",
+                  field.name().c_str(), id().c_str());
+      } catch (...) {
       }
-      if (cf_array_len_created) {
-        rocksdb_context_.drop_cf(field.name() + INVERT_SUFFIX_ARRAY_LEN);
-      }
-      if (cf_ranges_created) {
-        rocksdb_context_.drop_cf(field.name() + INVERT_SUFFIX_RANGES);
-      }
-      if (cf_reversed_terms_created) {
-        rocksdb_context_.drop_cf(field.name() + INVERT_SUFFIX_REVERSED_TERMS);
-      }
-      LOG_ERROR("Failed to create InvertedColumnIndexer[%s] in %s",
-                field.name().c_str(), id().c_str());
     }
   });
 
@@ -262,6 +269,7 @@ Status InvertedIndexer::create_column_indexer(const FieldSchema &field) {
   if (column_indexer) {
     fields_.emplace_back(field);
     indexers_.emplace(field.name(), std::move(column_indexer));
+    committed = true;
     s = Status::OK();
   } else {
     s = Status::InternalError();

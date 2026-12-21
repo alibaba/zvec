@@ -54,7 +54,8 @@ class MemForwardStore : public BaseForwardStore {
   /// Check if the store is full
   /// \return true if the store has reached its maximum capacity
   bool is_full() {
-    return total_bytes() >= max_buffer_size_;
+    // A completed file awaiting reader admission cannot accept more rows.
+    return (!writer_ && !batches_.empty()) || total_bytes() >= max_buffer_size_;
   }
 
   /// Open the store
@@ -72,7 +73,8 @@ class MemForwardStore : public BaseForwardStore {
 
   /// Close the store and flush any remaining data
   /// \return 0 on success, non-zero on failure
-  Status close();
+  /// Keep batches readable until the segment opens its persisted reader.
+  Status close(bool keep_batches = false);
 
  public:
   /// Get the path of the store
