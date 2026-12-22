@@ -27,6 +27,10 @@
 
 namespace zvec {
 
+namespace ailego {
+class MemoryReservation;
+}
+
 using float16_t = ailego::Float16;
 
 class ZVEC_API Doc {
@@ -311,6 +315,8 @@ class ZVEC_API Doc {
   friend class MemForwardStore;
   friend class SegmentImpl;
 
+  static Doc::Ptr deserialize_impl(const uint8_t *data, size_t size,
+                                   ailego::MemoryReservation *array_memory);
   size_t serialized_size() const;
   std::vector<uint8_t> serialize_with_capacity(size_t capacity) const;
   static void serialize_value(std::vector<uint8_t> &buffer, const Value &value);

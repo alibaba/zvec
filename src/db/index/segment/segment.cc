@@ -371,6 +371,7 @@ class SegmentImpl : public Segment,
   Status load_persist_scalar_blocks();
   Status load_scalar_index_blocks(bool create = false);
   Status load_vector_index_blocks();
+  Status init_memory_forward();
   Status init_memory_components();
   Status finish_memory_components(
       BaseForwardStore::Ptr persist_store,
@@ -1174,7 +1175,7 @@ Status SegmentImpl::insert_vector_indexer(Doc &doc) {
 Status SegmentImpl::prepare_forward(const Doc &doc,
                                     PendingForward *prepared) try {
   if (!memory_store_) {
-    auto s = init_memory_components();
+    auto s = init_memory_forward();
     CHECK_RETURN_STATUS(s);
   }
   // Reserve before WAL append. seg_mtx_ excludes writers, so point lookups
@@ -1206,16 +1207,23 @@ Status SegmentImpl::prepare_forward(const Doc &doc,
 
 Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
                                     PendingForward prepared) {
-  // Replay has no append step. Admit the row before changing the ID map.
-  if (!options_.enable_mmap_ && !prepared) {
-    auto s = prepare_forward(doc, &prepared);
-    CHECK_RETURN_STATUS(s);
+  if (!options_.enable_mmap_) {
+    // Replay has no append step. Admit the row before changing the ID map.
+    if (!prepared) {
+      auto s = prepare_forward(doc, &prepared);
+      CHECK_RETURN_STATUS(s);
+    }
+    // Admission can leave an empty forward store. Allocate the block IDs
+    // and create vector files only when applying the first WAL write.
+    if (memory_store_->num_rows() == 0) {
+      auto s = init_memory_components();
+      CHECK_RETURN_STATUS(s);
+    }
   }
   uint64_t g_doc_id = doc_id_allocator_.fetch_add(1);
   doc.set_doc_id(g_doc_id);
 
-  // init writing memory components
-  if (!memory_store_) {
+  if (options_.enable_mmap_ && !memory_store_) {
     auto s = init_memory_components();
     CHECK_RETURN_STATUS(s);
   }
@@ -6162,16 +6170,39 @@ VectorColumnIndexer::Ptr SegmentImpl::create_vector_indexer(
   return vector_indexer;
 }
 
+Status SegmentImpl::init_memory_forward() {
+  if (!segment_meta_->has_writing_forward_block()) {
+    return Status::NotSupported("Segment has no writing forward block");
+  }
+  const auto &mem_block = segment_meta_->writing_forward_block().value();
+  auto mem_path = FileHelper::MakeForwardBlockPath(seg_path_, mem_block.id_,
+                                                   !options_.enable_mmap_);
+  if (FileHelper::FileExists(mem_path)) {
+    LOG_WARN(
+        "ForwardBlock file[%s] already exists (possible crash residue); "
+        "cleaning and overwriting.",
+        mem_path.c_str());
+    FileHelper::RemoveFile(mem_path);
+  }
+  auto store = std::make_shared<MemForwardStore>(
+      collection_schema_, mem_path,
+      options_.enable_mmap_ ? FileFormat::IPC : FileFormat::PARQUET,
+      options_.max_buffer_size_);
+  auto s = store->open();
+  CHECK_RETURN_STATUS(s);
+  memory_store_ = std::move(store);
+  return Status::OK();
+}
+
 Status SegmentImpl::init_memory_components() {
   // Caller holds seg_mtx_ exclusively (Insert paths, recover).
 
-  // Roll back any partially-created components on failure so a failed init
-  // leaves memory_store_ null (the caller's `if (!memory_store_)` retry guard
-  // depends on it) and never gets flushed on close.
+  // Buffered PendingForward still holds the store lock. Only mmap creates
+  // the forward store here and needs to discard it on failure.
   bool committed = false;
   AILEGO_DEFER([&]() {
     if (!committed) {
-      memory_store_.reset();
+      if (options_.enable_mmap_) memory_store_.reset();
       memory_vector_indexers_.clear();
       quant_memory_vector_indexers_.clear();
       memory_vector_block_ids_.clear();
@@ -6181,10 +6212,8 @@ Status SegmentImpl::init_memory_components() {
   if (!segment_meta_->has_writing_forward_block()) {
     return Status::NotSupported("Segment has no writing forward block");
   }
-  // Pre-allocate all vector/quantizer block IDs and the next writing forward
-  // block ID atomically before opening memory_store_ or creating any on-disk
-  // index files so exhaustion leaves zero partial files and a subsequent
-  // flush/close cannot fail for lack of a writing block ID.
+  // Reserve the vector IDs and next forward block ID together before creating
+  // any vector files, so flush/close cannot run out of block IDs.
   const size_t needed_vector_ids = count_writing_vector_block_ids();
   const size_t needed_next_writing =
       reserved_next_writing_block_id_.has_value() ? 0 : 1;
@@ -6202,25 +6231,10 @@ Status SegmentImpl::init_memory_components() {
     }
   }
 
-  // init memory block id
-  auto &mem_block = segment_meta_->writing_forward_block().value();
-
-  // create and open memory forward block
-  auto mem_path = FileHelper::MakeForwardBlockPath(seg_path_, mem_block.id_,
-                                                   !options_.enable_mmap_);
-  if (FileHelper::FileExists(mem_path)) {
-    LOG_WARN(
-        "ForwardBlock file[%s] already exists (possible crash residue); "
-        "cleaning and overwriting.",
-        mem_path.c_str());
-    FileHelper::RemoveFile(mem_path);
+  if (options_.enable_mmap_) {
+    auto s = init_memory_forward();
+    CHECK_RETURN_STATUS(s);
   }
-  memory_store_ = std::make_shared<MemForwardStore>(
-      collection_schema_, mem_path,
-      options_.enable_mmap_ ? FileFormat::IPC : FileFormat::PARQUET,
-      options_.max_buffer_size_);
-  auto s = memory_store_->open();
-  CHECK_RETURN_STATUS(s);
 
   // create and open memory vector indexer
   for (const auto &field : collection_schema_->vector_fields()) {
@@ -6462,18 +6476,19 @@ Result<Doc::Ptr> SegmentImpl::read_wal_document(
   if (!*record) return Doc::Ptr{};
 
   const auto &bytes = **record;
+  const auto *data = reinterpret_cast<const uint8_t *>(bytes.data());
   Doc::Ptr doc;
-  auto decode = [&] {
-    doc = Doc::deserialize(reinterpret_cast<const uint8_t *>(bytes.data()),
-                           bytes.size());
-  };
   if (options_.enable_mmap_) {
-    decode();
+    doc = Doc::deserialize(data, bytes.size());
   } else {
-    // Estimate decoded payload from its wire size. Its lifetime extends
-    // through validation and replay, beyond the raw WAL record.
+    // Keep both the wire-size estimate and extra string array storage
+    // charged through validation and replay, beyond the raw WAL record.
+    ailego::MemoryReservation arrays;
     detail::reclaim_parquet_budget(bytes.size());
-    decoded.add_for_allocation<false>(bytes.size(), decode);
+    decoded.add_for_allocation<false>(bytes.size(), [&] {
+      doc = Doc::deserialize_impl(data, bytes.size(), &arrays);
+    });
+    decoded.absorb(std::move(arrays));
   }
   if (!doc) {
     return tl::make_unexpected(Status::InternalError(
@@ -6779,7 +6794,8 @@ size_t SegmentImpl::count_writing_vector_block_ids() const {
 
 size_t SegmentImpl::needed_writing_lifecycle_block_ids() const {
   size_t needed = reserved_next_writing_block_id_.has_value() ? 0 : 1;
-  if (!memory_store_) {
+  if (!memory_store_ ||
+      (!options_.enable_mmap_ && !memory_store_->num_rows())) {
     needed += count_writing_vector_block_ids();
   }
   return needed;

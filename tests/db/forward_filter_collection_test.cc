@@ -1815,6 +1815,15 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
     return schema;
   }
 
+  static CollectionSchema vector_write_schema() {
+    auto schema = write_schema();
+    schema.add_field(std::make_shared<FieldSchema>(
+        "vec", DataType::VECTOR_FP32, 4, false,
+        std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100,
+                                          QuantizeType::FP16)));
+    return schema;
+  }
+
   static Doc write_row(int id, bool extra_capacity = false) {
     Doc row;
     row.set_pk("p" + std::to_string(id));
@@ -1959,6 +1968,131 @@ TEST_P(ParquetReadBudgetTest, UnflushableSingleValueIsRefusedBeforeWal) {
   ASSERT_TRUE(collection_->flush().ok());
   ASSERT_NO_FATAL_FAILURE(reopen());
   ASSERT_NO_FATAL_FAILURE(verify_rows(1));
+}
+
+TEST_P(ParquetReadBudgetTest, RejectedFirstRowCreatesNoVectorFiles) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(vector_write_schema()));
+  std::vector<Doc> docs{write_row(0)};
+  docs.front().set<std::vector<float>>("vec", {0, 1, 2, 3});
+  docs.front().set<std::string>("label", std::string(32 << 20, 'a'));
+  const auto dir = FileHelper::MakeSegmentPath(path_, 0);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto result = collection_->insert(docs);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(result->front().code(), StatusCode::RESOURCE_EXHAUSTED)
+        << result->front().message();
+    EXPECT_FALSE(FileHelper::FileExists(FileHelper::MakeWalPath(path_, 0, 0)));
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+      EXPECT_NE(entry.path().extension(), ".proxima") << entry.path();
+    }
+    if (attempt == 0) {
+      ASSERT_TRUE(collection_->close().ok());
+      collection_.reset();
+      auto opened = Collection::Open(path_, CollectionOptions{false, false});
+      ASSERT_TRUE(opened.has_value()) << opened.error().message();
+      collection_ = std::move(*opened);
+    }
+  }
+  docs.front().set<std::string>("label", std::string(32 << 10, 'a'));
+  ASSERT_NO_FATAL_FAILURE(insert_rows(docs));
+  EXPECT_TRUE(FileHelper::FileExists(
+      FileHelper::MakeVectorIndexPath(path_, "vec", 0, 1)));
+  EXPECT_TRUE(FileHelper::FileExists(
+      FileHelper::MakeQuantizeVectorIndexPath(path_, "vec", 0, 2)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(verify_rows(1));
+}
+
+TEST_P(ParquetReadBudgetTest, VectorInitFailurePreservesPendingWal) {
+  ASSERT_NO_FATAL_FAILURE(open_buffered(vector_write_schema()));
+  // Fail the second index after the raw index has already been created.
+  const auto blocked = std::filesystem::path(
+      FileHelper::MakeQuantizeVectorIndexPath(path_, "vec", 0, 2));
+  ASSERT_TRUE(std::filesystem::create_directories(blocked / "child"));
+  std::vector<Doc> docs{write_row(0)};
+  docs.front().set<std::vector<float>>("vec", {0, 1, 2, 3});
+  auto result = collection_->insert(docs);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  ASSERT_FALSE(result->front().ok());
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  const auto wal = FileHelper::MakeWalPath(path_, 0, 0);
+  ASSERT_TRUE(FileHelper::FileExists(wal));
+  const auto bytes = std::filesystem::file_size(wal);
+  ASSERT_GT(bytes, 0u);
+  EXPECT_EQ(collection_->flush().code(), StatusCode::FAILED_PRECONDITION);
+  EXPECT_EQ(collection_->close().code(), StatusCode::FAILED_PRECONDITION);
+  collection_.reset();
+  EXPECT_EQ(std::filesystem::file_size(wal), bytes);
+  ASSERT_TRUE(std::filesystem::remove(blocked / "child"));
+  ASSERT_TRUE(std::filesystem::remove(blocked));
+  auto opened = Collection::Open(path_, CollectionOptions{false, false});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  collection_ = std::move(*opened);
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(verify_rows(1));
+  auto rows = collection_->fetch({"p0"});
+  ASSERT_TRUE(rows.has_value());
+  ASSERT_NE(rows->at("p0"), nullptr);
+  EXPECT_EQ(rows->at("p0")->get_ref<std::vector<float>>("vec"),
+            docs.front().get_ref<std::vector<float>>("vec"));
+}
+
+TEST_P(ParquetReadBudgetTest, WalStringArrayObjectsChargedBeforeDecode) {
+  auto schema = write_schema();
+  schema.add_field(
+      std::make_shared<FieldSchema>("tags", DataType::ARRAY_STRING));
+  schema.add_field(
+      std::make_shared<FieldSchema>("data", DataType::ARRAY_BINARY));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+  const auto path = FileHelper::MakeWalPath(path_, 0, 0);
+  constexpr size_t count = 1 << 16;
+  {
+    WalOptions options;
+    options.create_new = true;
+    WalFilePtr wal;
+    ASSERT_EQ(WalFile::CreateAndOpen(path, options, &wal), 0);
+    auto row = write_row(0);
+    for (const auto *name : {"tags", "data"}) {
+      row.set<std::vector<std::string>>(name, std::vector<std::string>(count));
+    }
+    const auto bytes = row.serialize();
+    ASSERT_EQ(wal->append(std::string_view(
+                  reinterpret_cast<const char *>(bytes.data()), bytes.size())),
+              0);
+    ASSERT_EQ(wal->flush(), 0);
+    ASSERT_EQ(wal->close(), 0);
+  }
+  const auto size = std::filesystem::file_size(path);
+  const CollectionOptions options{false, false};
+  {
+    // Both wire buffers and one decoded array fit, but not both arrays.
+    Pressure pressure(2 * size + count * sizeof(std::string));
+    ASSERT_TRUE(pressure.active());
+    auto failed = Collection::Open(path_, options);
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_NE(failed.error().message().find("decode"), std::string::npos)
+        << failed.error().message();
+  }
+  ASSERT_EQ(std::filesystem::file_size(path), size);
+  auto opened = Collection::Open(path_, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  collection_ = std::move(*opened);
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto rows = collection_->fetch({"p0"});
+  ASSERT_TRUE(rows.has_value());
+  ASSERT_NE(rows->at("p0"), nullptr);
+  for (const auto *name : {"tags", "data"}) {
+    const auto &values =
+        rows->at("p0")->get_ref<std::vector<std::string>>(name);
+    ASSERT_EQ(values.size(), count);
+    EXPECT_TRUE(values.back().empty());
+  }
 }
 
 TEST_P(ParquetReadBudgetTest, LegacyWideWalSurvivesRecoveryAndCheckpoint) {

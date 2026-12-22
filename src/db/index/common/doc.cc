@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/db/doc.h>
 #include <zvec/db/query.h>
@@ -165,8 +166,9 @@ void write_numeric_vector(std::vector<uint8_t> &buffer,
 
 class DocBufferReader {
  public:
-  DocBufferReader(const uint8_t *data, size_t size)
-      : data_(data), remaining_(size) {}
+  DocBufferReader(const uint8_t *data, size_t size,
+                  ailego::MemoryReservation *array_memory)
+      : data_(data), remaining_(size), array_memory_(array_memory) {}
 
   size_t remaining() const {
     return remaining_;
@@ -288,7 +290,16 @@ class DocBufferReader {
     if constexpr (std::is_same_v<T, std::string>) {
       // Each string contains at least its four-byte length prefix.
       if (count > remaining_ / sizeof(uint32_t)) return false;
-      values.reserve(count);
+      if (array_memory_) {
+        // The WAL wire-size reservation already covers each length prefix.
+        // Both ARRAY_STRING and ARRAY_BINARY materialize std::string objects.
+        if (count > values.max_size()) throw std::bad_alloc();
+        constexpr size_t extra = sizeof(std::string) - sizeof(uint32_t);
+        array_memory_->add_for_allocation<false>(
+            count * extra, [&] { values.reserve(count); });
+      } else {
+        values.reserve(count);
+      }
       for (uint32_t i = 0; i < count; ++i) {
         std::string value;
         if (!read(value)) return false;
@@ -327,6 +338,7 @@ class DocBufferReader {
 
   const uint8_t *data_;
   size_t remaining_;
+  ailego::MemoryReservation *array_memory_;
 };
 
 template <typename T>
@@ -552,8 +564,13 @@ std::vector<uint8_t> Doc::serialize_with_capacity(size_t capacity) const {
 }
 
 Doc::Ptr Doc::deserialize(const uint8_t *data, size_t size) {
+  return deserialize_impl(data, size, nullptr);
+}
+
+Doc::Ptr Doc::deserialize_impl(const uint8_t *data, size_t size,
+                               ailego::MemoryReservation *array_memory) {
   if (!data) return nullptr;
-  DocBufferReader reader(data, size);
+  DocBufferReader reader(data, size, array_memory);
   auto doc = std::make_shared<Doc>();
   uint32_t pk_length;
   uint32_t operation;
