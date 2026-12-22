@@ -229,7 +229,8 @@ int IVFStreamer::search_bf(
       ivf_check_error_code(ret);
     }
     entity->normalize(q, &heap);
-    ctx->topk_to_result(q);
+    ret = ctx->topk_to_result(q);
+    ivf_check_error_code(ret);
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
@@ -310,7 +311,8 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
       ivf_check_error_code(ret);
     }
     entity->normalize(q, &heap);
-    ctx->topk_to_result(q);
+    ret = ctx->topk_to_result(q);
+    ivf_check_error_code(ret);
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
@@ -371,7 +373,7 @@ IndexProvider::Pointer IVFStreamer::create_provider() const {
   auto *provider = new (std::nothrow) IVFIndexProvider(
       (entity->has_orignal_feature() || entity->quantizer()) ? meta_
                                                              : entity->meta(),
-      entity, "IVFStreamer");
+      entity, "IVFStreamer", entity_->uses_buffer_pool());
   if (!provider) {
     LOG_ERROR("Failed to alloc IVFIndexProvider");
     return Provider::Pointer();

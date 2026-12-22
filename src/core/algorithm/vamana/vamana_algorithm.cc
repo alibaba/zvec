@@ -86,7 +86,8 @@ int VamanaAlgorithm<EntityType>::add_node(node_id_t id, VamanaContext *ctx) {
 // applies RobustPrune with the configured target alpha.
 // ============================================================================
 template <typename EntityType>
-int VamanaAlgorithm<EntityType>::refine_graph(VamanaContext *ctx, float alpha) {
+int VamanaAlgorithm<EntityType>::refine_graph(
+    VamanaContext *ctx, float alpha, const std::atomic<bool> *stop_flag) {
   if (ctx == nullptr) return IndexError_InvalidArgument;
   int ret = entity_.ensure_dist_storage();
   if (ailego_unlikely(ret != 0)) {
@@ -100,6 +101,8 @@ int VamanaAlgorithm<EntityType>::refine_graph(VamanaContext *ctx, float alpha) {
 
   ctx->check_need_adjuct_ctx(n);
   for (node_id_t id = 0; id < n; ++id) {
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+      return IndexError_Canceled;
     if (entity_.get_key(id) == kInvalidKey) continue;
     if (entity_.get_vector(id) == nullptr) continue;
     ret = refine_node(id, alpha, ctx);

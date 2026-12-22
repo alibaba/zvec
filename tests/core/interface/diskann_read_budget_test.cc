@@ -29,6 +29,7 @@
 #include "../../../src/core/algorithm/diskann/diskann_entity.h"
 #include "../../../src/core/algorithm/diskann/diskann_file_reader.h"
 #include "../../../src/core/algorithm/diskann/diskann_searcher_entity.h"
+#include "../../../src/core/algorithm/diskann/diskann_util.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
 namespace {
@@ -281,6 +282,46 @@ TEST_P(DiskAnnReadBudgetTest, NewStorageReinitializesQuantizedBuilder) {
               std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
     ASSERT_EQ(0, index->close());
   }
+}
+
+TEST_P(DiskAnnReadBudgetTest, PqModelAdmissionUsesProcessHeadroom) {
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", 8U);
+  auto source = core::IndexFactory::CreateQuantizer("PqInt8Quantizer");
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->init(meta, params));
+  std::string blob;
+  ASSERT_EQ(0, source->serialize(&blob));
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  using Budget = ailego::QueueResidentSampleTestPeer;
+  const bool running = Budget::pause_background(pool);
+  auto restore = ailego::ScopeGuard::Make([&] {
+    EXPECT_TRUE(pool.configure_process_rss_limit(0));
+    if (running) Budget::resume_background(pool);
+  });
+  ASSERT_TRUE(Budget::configure_headroom(pool, 4096));
+  const bool buffered = GetParam() == StorageType::kBufferPool;
+  turbo::Quantizer::Pointer pq;
+  auto load = [&] {
+    return core::DiskAnnUtil::load_quantizer(blob, meta, 8, false, buffered,
+                                             &pq);
+  };
+  if (buffered) {
+    EXPECT_EQ(core::IndexError_NoMemory, load());
+    EXPECT_FALSE(pq);
+    ASSERT_TRUE(Budget::configure_headroom(pool, 1UL << 20));
+  }
+  const size_t before = Budget::available(pool);
+  ASSERT_EQ(0, load());
+  ASSERT_TRUE(pq);
+  EXPECT_EQ(buffered ? ailego::AllocationBudget::kProcess
+                     : ailego::AllocationBudget::kHeap,
+            pq->memory_policy());
+  if (buffered) EXPECT_LT(Budget::available(pool), before);
+  EXPECT_EQ(0u, pool.external_used());
 }
 
 TEST_P(DiskAnnReadBudgetTest, SearchAndFetchWith4095ByteCache) {

@@ -18,12 +18,17 @@
 #include <iostream>
 #include <limits>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "algorithm/cluster/cluster_params.h"
+#include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -901,6 +906,12 @@ class StableTestHolder : public IndexHolder, public StableVectorHolder {
     if (!null_lifetime) *lifetime = delegate_;
     return 0;
   }
+  bool budget_workspace() const override {
+    return true;
+  }
+  bool budget_borrowed_tables() const override {
+    return true;
+  }
 
   size_t iterations{0};
   size_t retains{0};
@@ -961,6 +972,12 @@ TEST_F(IVFBuilderTest,
       ++retains;
       *lifetime = backing_;
       return 0;
+    }
+    bool budget_workspace() const override {
+      return true;
+    }
+    bool budget_borrowed_tables() const override {
+      return true;
     }
     size_t retains{0};
 
@@ -1179,6 +1196,57 @@ TEST_F(IVFBuilderTest, TestTrainWithHolder1Level) {
 
   auto centroid_index = builder.centroid_index();
   EXPECT_GT(centroid_index->centroids_count(), 0u);
+}
+
+TEST_F(IVFBuilderTest, StagedKmeansAdmitsOptionalWorkersWithoutWaiting) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(16UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+
+  constexpr uint32_t kRows = 80;
+  dimension_ = 512;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  prepare_index_holder(0, kRows);
+  Params level;
+  level.set(CLUSTER_BUDGET_WORKSPACE, true);
+  level.set(KMEANS_CLUSTER_MAX_ITERATIONS, 2U);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  params_.set(PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1", level);
+
+  // Row i contains i in every dimension. Its mean must match the sole center.
+  const std::vector<float> mean(dimension_, (kRows - 1) / 2.0f);
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dimension_);
+  for (uint32_t n : {1U, 4U}) {
+    SCOPED_TRACE(n);
+    auto threads = std::make_shared<SingleQueueIndexThreads>(n, false);
+    // The staged rows occupy 160 KiB. Sweep across the first extra worker
+    // in small steps to catch waits caused by even a few hundred bytes.
+    for (size_t room = 198000; room < 201000; room += 80) {
+      SCOPED_TRACE(room);
+      {
+        IVFBuilder builder;
+        ASSERT_EQ(0, builder.init(index_meta_, params_));
+        MemoryReservation filler;
+        ASSERT_GT(pool.available(), room);
+        filler.add(pool.available() - room);
+        const auto timeouts = pool.stats().capacity_wait_timeouts;
+        ASSERT_EQ(0, builder.train(threads, holder_));
+        EXPECT_EQ(timeouts, pool.stats().capacity_wait_timeouts);
+        auto index = builder.centroid_index();
+        ASSERT_NE(nullptr, index);
+        ASSERT_EQ(1u, index->centroids_count());
+        auto ctx = index->create_context();
+        ASSERT_NE(nullptr, ctx);
+        ctx->set_topk(1);
+        ASSERT_EQ(0, index->search(mean.data(), query_meta, 1, ctx));
+        ASSERT_EQ(1u, ctx->result().size());
+        EXPECT_FLOAT_EQ(0.0f, ctx->result()[0].score());
+      }
+      EXPECT_EQ(baseline, pool.external_used());
+    }
+  }
 }
 
 TEST_F(IVFBuilderTest, TestTrainWithHolder2Level) {
@@ -1636,6 +1704,90 @@ TEST(IVFTurboConfiguration, RejectsColumnOrderAndLegacyPostingQuantization) {
     conflicting_params.set(PARAM_IVF_BUILDER_QUANTIZE_BY_CENTROID, true);
     EXPECT_NE(0, builder.init(meta, conflicting_params, quantizer));
   }
+}
+
+TEST(IVFCentroidIndexBudget, AdmitsBackingCapacityAndRejectsOverBudgetGrowth) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+
+  constexpr uint32_t kDim = 2048U;
+  constexpr size_t kCentroids = 32U;
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  IndexCluster::CentroidList cents;
+  std::vector<float> row(kDim, 0.0f);
+  for (size_t i = 0; i < kCentroids; ++i) {
+    row[0] = static_cast<float>(i);
+    cents.emplace_back(row.data(), meta.element_size());
+  }
+
+  // 1. Default Flat centroid build pre-sizes to a single backing allocation
+  //    close to the serialized size and retains its full capacity.
+  size_t flat_serialized = 0;
+  size_t flat_retained = 0;
+  {
+    IVFCentroidIndex index;
+    ASSERT_EQ(0, index.init(meta, ailego::Params()));
+    ASSERT_EQ(0, index.build(cents, /*budgeted=*/true));
+    flat_serialized = index.size();
+    flat_retained = pool.external_used() - baseline;
+    EXPECT_GE(flat_retained, flat_serialized);
+    EXPECT_LT(flat_retained, flat_serialized * 3 / 2);
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+
+  // 2. When serialized output exceeds the initial pre-size estimate (e.g.
+  //    extra optimizer builder params serialized into IndexMeta), the dumper
+  //    grows geometrically. Even when the serialized length fits, growth must
+  //    be rejected if the backing allocation exceeds the remaining budget, and
+  //    a successful build must retain the full backing capacity until destroy.
+  ailego::Params opt_params, init_params;
+  opt_params.set("test.padding", std::string(4096U, 'x'));
+  init_params.set(PARAM_IVF_BUILDER_OPTIMIZER_PARAMS, opt_params);
+
+  size_t grown_serialized = 0;
+  size_t grown_retained = 0;
+  {
+    IVFCentroidIndex index;
+    ASSERT_EQ(0, index.init(meta, init_params));
+    ASSERT_EQ(0, index.build(cents, /*budgeted=*/true));
+    grown_serialized = index.size();
+    grown_retained = pool.external_used() - baseline;
+    ASSERT_GT(grown_retained, grown_serialized);
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+
+  // Leave enough room for the serialized length, but less than the grown
+  // backing capacity (and growth overlap peak).
+  const size_t margin =
+      std::min<size_t>(64UL << 10, (grown_retained - grown_serialized) / 2);
+  const size_t room = grown_serialized + margin;
+  ASSERT_GT(room, grown_serialized);
+  ASSERT_LT(room, grown_retained);
+  {
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.available(), room);
+    filler.add(pool.available() - room);
+    const size_t filled = pool.external_used();
+    IVFCentroidIndex index;
+    ASSERT_EQ(0, index.init(meta, init_params));
+    EXPECT_EQ(IndexError_NoMemory, index.build(cents, /*budgeted=*/true));
+    EXPECT_EQ(filled, pool.external_used());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+
+  // Retry succeeds once budget is restored and retains the full capacity.
+  {
+    IVFCentroidIndex index;
+    ASSERT_EQ(0, index.init(meta, init_params));
+    ASSERT_EQ(0, index.build(cents, /*budgeted=*/true));
+    EXPECT_EQ(grown_retained, pool.external_used() - baseline);
+  }
+  EXPECT_EQ(baseline, pool.external_used());
 }
 
 }  // namespace

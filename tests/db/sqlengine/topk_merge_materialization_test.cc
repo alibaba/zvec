@@ -16,6 +16,7 @@
 #include <zvec/ailego/parallel/thread_pool.h>
 #include "db/common/file_helper.h"
 #include "db/index/column/fts_column/fts_index_results.h"
+#include "db/sqlengine/planner/doc_filter.h"
 #include "db/sqlengine/planner/plan_info.h"
 #include "db/sqlengine/planner/topk_merge_node.h"
 #include "zvec/db/collection.h"
@@ -650,23 +651,20 @@ class MinimalFetchSegment : public MockSegment {
     return id_;
   }
 
-  TablePtr fetch(const std::vector<std::string> &columns,
-                 const std::vector<int> &indices) const override {
+  arrow::Result<TablePtr> fetch(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &indices) const override {
     arrow::FieldVector fields;
     std::vector<std::shared_ptr<arrow::Array>> arrays;
     for (const auto &col : columns) {
       fields.push_back(arrow::field(col, arrow::utf8()));
       arrow::StringBuilder builder;
       for (int row : indices) {
-        if (!builder
-                 .Append("s" + std::to_string(id_) + "_" + std::to_string(row))
-                 .ok()) {
-          return nullptr;
-        }
+        ARROW_RETURN_NOT_OK(builder.Append("s" + std::to_string(id_) + "_" +
+                                           std::to_string(row)));
       }
-      auto arr = builder.Finish();
-      if (!arr.ok()) return nullptr;
-      arrays.push_back(arr.MoveValueUnsafe());
+      ARROW_ASSIGN_OR_RAISE(auto arr, builder.Finish());
+      arrays.push_back(std::move(arr));
     }
     return arrow::Table::Make(arrow::schema(std::move(fields)),
                               std::move(arrays),
@@ -797,6 +795,31 @@ TEST(TopKMergeMaterializationTest, WorkerAllocationFailureReleasesTasks) {
   EXPECT_TRUE((*merge)->ReadNext(&batch).IsOutOfMemory());
   EXPECT_FALSE(batch);
   EXPECT_TRUE(lease.expired());
+}
+
+TEST(TopKMergeMaterializationTest, RecallReadFailurePreservesOutOfMemory) {
+  auto success = []() -> Result<IndexResults::Ptr> {
+    return MakeRows({{1, 1.0f}});
+  };
+  auto failed = []() -> Result<IndexResults::Ptr> {
+    struct RefusingSegment : MockSegment {
+      arrow::Result<TablePtr> fetch(const std::vector<std::string> &,
+                                    const std::vector<int> &) const override {
+        return arrow::Status::OutOfMemory("forward read refused");
+      }
+    };
+    DocFilter filter(std::make_shared<RefusingSegment>(),
+                     std::make_shared<QueryInfo>(), nullptr, nullptr);
+    EXPECT_EQ(filter.fetch_group_field("payload", 1), nullptr);
+    return tl::make_unexpected(filter.read_status());
+  };
+  // Recall visits the last segment first. No earlier winners may escape.
+  auto merge = MakeMerge({failed, success}, 2);
+  ASSERT_TRUE(merge);
+  std::shared_ptr<arrow::RecordBatch> batch;
+  auto status = (*merge)->ReadNext(&batch);
+  EXPECT_TRUE(status.IsOutOfMemory()) << status.ToString();
+  EXPECT_FALSE(batch);
 }
 
 TEST(TopKMergeMaterializationTest, DirectReaderTransfersOnceAndPullsBatches) {

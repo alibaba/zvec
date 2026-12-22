@@ -39,7 +39,7 @@ void DiskAnnBuilderEntity::clear() {
   reserved_docs_ = 0;
   entrypoints_.clear();
   meta_.clear();
-  std::string().swap(pq_quantizer_meta_buffer_);
+  ailego::ConditionalBudgetedString().swap(pq_quantizer_meta_buffer_);
   std::vector<uint8_t>().swap(block_compressed_data_);
   meta_header_.clear();
   pq_meta_.clear();

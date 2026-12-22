@@ -102,7 +102,7 @@ TYPED_TEST(ProviderReadErrorTest, ShortKeyReadIsNotAnEmptySlot) {
   segment->records[1].key = 1;
   auto entity = std::make_shared<Entity>(stats, segment);
   IndexMeta meta(IndexMeta::DataType::DT_FP32, 2);
-  Provider provider(meta, entity, "test");
+  Provider provider(meta, entity, "test", /*budget_workspace=*/false);
   for (bool include_empty : {false, true}) {
     segment->failed_offset = sizeof(FailingSegment::Record) + 2 * sizeof(float);
     auto iter = include_empty ? provider.create_slot_iterator()
@@ -178,7 +178,7 @@ TYPED_TEST(ProviderReadErrorTest, ShortVectorReadIsSticky) {
   segment->failed_offset = sizeof(FailingSegment::Record);
   auto entity = std::make_shared<Entity>(stats, segment);
   IndexMeta meta(IndexMeta::DataType::DT_FP32, 2);
-  Provider provider(meta, entity, "test");
+  Provider provider(meta, entity, "test", /*budget_workspace=*/false);
   auto iter = provider.create_iterator();
   ASSERT_TRUE(iter->is_valid());
   EXPECT_EQ(nullptr, iter->data());

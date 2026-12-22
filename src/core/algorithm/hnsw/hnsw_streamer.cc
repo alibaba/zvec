@@ -958,8 +958,10 @@ IndexProvider::Pointer HnswStreamer::create_provider() const {
   }
   std::shared_ptr<const void> lifetime;
   entity_->retain_stable_data(&lifetime);
-  return Provider::Pointer(new HnswIndexProvider(meta_, entity, "HnswStreamer",
-                                                 std::move(lifetime)));
+  const bool budget_workspace =
+      entity_->storage_mode() == HnswStorageMode::kBufferPool;
+  return Provider::Pointer(new HnswIndexProvider(
+      meta_, entity, "HnswStreamer", budget_workspace, std::move(lifetime)));
 }
 
 void HnswStreamer::prepare_write() {

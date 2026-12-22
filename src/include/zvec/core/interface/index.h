@@ -310,6 +310,7 @@ class ZVEC_CORE_API Index {
   core::IndexStreamer::Pointer empty_builder_;
   std::mutex pending_slot_mutex_;
 
+  void reset_query_contexts(bool enabled);
   bool init_context();
   core::IndexContext::Pointer &acquire_context();
 
@@ -332,8 +333,8 @@ class ZVEC_CORE_API Index {
 
    private:
     Index &index_;
-    core::IndexContext::Pointer diskann_;
-    core::IndexContext::Pointer *context_{&diskann_};
+    core::IndexContext::Pointer owned_;
+    core::IndexContext::Pointer *context_{&owned_};
     int status_{core::IndexError_Runtime};
     bool reusable_{false};
   };
@@ -341,10 +342,14 @@ class ZVEC_CORE_API Index {
  private:
   bool restore_before_open_{false};
 
-  struct DiskAnnContextRegistry;
-  struct ThreadDiskAnnContexts;
-  static ThreadDiskAnnContexts &thread_diskann_contexts();
-  std::shared_ptr<DiskAnnContextRegistry> diskann_contexts_;
+  bool is_diskann() const {
+    return param_.index_type == IndexType::kDiskAnn;
+  }
+
+  struct QueryContextRegistry;
+  struct ThreadQueryContexts;
+  static ThreadQueryContexts &thread_query_contexts();
+  std::shared_ptr<QueryContextRegistry> query_contexts_;
 
  protected:
   int reset_build_pipeline(const BaseIndexParam &param);
@@ -355,6 +360,13 @@ class ZVEC_CORE_API Index {
   int flush_if_reopening_same_file(const std::string &file_path);
   static int allocate_open_session(
       std::shared_ptr<std::atomic<bool>> *out) noexcept;
+  static int normalize_read_status(int status) noexcept {
+    if (status == core::IndexError_NoMemory ||
+        status == core::IndexError_Busy) {
+      return status;
+    }
+    return core::IndexError_Runtime;
+  }
   void commit_open_session(
       std::shared_ptr<std::atomic<bool>> next_session) noexcept;
   void end_open_session() noexcept;

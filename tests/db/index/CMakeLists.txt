@@ -17,7 +17,7 @@ if(APPLE)
   )
 endif()
 
-file(GLOB_RECURSE ALL_TEST_SRCS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} *_test.cc)
+file(GLOB_RECURSE ALL_TEST_SRCS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS *_test.cc)
 
 if(MSVC)
   #TODO(windows): should include these UTs

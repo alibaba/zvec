@@ -23,7 +23,13 @@
 namespace zvec {
 
 FtsIndexer::~FtsIndexer() {
-  close();
+  try {
+    close();
+  } catch (const std::exception &e) {
+    LOG_ERROR("FtsIndexer: exception during destructor close: %s", e.what());
+  } catch (...) {
+    LOG_ERROR("FtsIndexer: unknown exception during destructor close");
+  }
 }
 
 FtsIndexer::Ptr FtsIndexer::CreateAndOpen(const std::string &working_dir,
@@ -108,6 +114,7 @@ Status FtsIndexer::open(const FieldSchemaPtrList &fts_fields, bool create,
     if (!term_freq_cf) {
       // $TF is removed first when sealing; this field cannot accept writes.
       indexer->reset_side_cfs();
+      has_sealed_field_ = true;
     }
     indexers_[name] = indexer;
   }
@@ -310,6 +317,7 @@ Status FtsIndexer::seal(const std::string &field_name) {
 
   // Drop $TF first: its absence identifies completed conversion on recovery.
   indexer->reset_side_cfs();
+  has_sealed_field_ = true;
   for (const auto &suffix : {kFtsTfSuffix, kFtsMaxTfSuffix, kFtsDocLenSuffix}) {
     if (auto status = fts_ctx_->drop_cf(field_name + suffix); !status.ok()) {
       return status;
@@ -342,6 +350,7 @@ Status FtsIndexer::seal_all() {
   // and any failure must stop cleanup, preserving the recovery invariant.
   for (const auto &[name, indexer] : indexers_) {
     indexer->reset_side_cfs();
+    has_sealed_field_ = true;
   }
   for (const auto &[name, _] : indexers_) {
     for (const auto &suffix :

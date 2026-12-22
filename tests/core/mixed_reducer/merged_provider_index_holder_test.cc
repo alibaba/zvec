@@ -222,6 +222,7 @@ class BlockReadProvider final : public IndexProvider {
   IndexHolder::Iterator::Pointer create_iterator() override {
     return delegate_->create_iterator();
   }
+
   const std::string &owner_class() const override {
     return delegate_->owner_class();
   }
@@ -1538,6 +1539,33 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsRejectChangedOrMissingSource) {
 }
 
 TEST(MergedProviderIndexHolderTest,
+     CancellationBetweenOrdinalMapSourcesSkipsRemainingProviders) {
+  std::atomic<bool> stop{false};
+  auto first = std::make_shared<TestStreamer>(
+      [&stop](size_t pass) {
+        auto provider = MakeProvider({{2, 2.0F}, {4, 4.0F}});
+        if (pass == 0) return provider;
+        // Signal cancellation when the key pass releases its first provider.
+        return IndexProvider::Pointer(
+            provider.get(),
+            [provider, &stop](IndexProvider *) { stop.store(true); });
+      },
+      std::make_shared<ProviderLifetimeStats>());
+  auto second_lifetime = std::make_shared<ProviderLifetimeStats>();
+  auto second = MakeStreamer({{6, 6.0F}, {8, 8.0F}}, second_lifetime);
+  MergedProviderIndexHolder holder(
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+      {MakeSource(first), MakeSource(second)});
+  ASSERT_EQ(0, holder.init(IndexFilter(), &stop));
+  ASSERT_EQ(1u, second_lifetime->created_count);
+
+  OrdinalAccessHolder::Reader::Pointer reader;
+  EXPECT_EQ(IndexError_Canceled, holder.create_ordinal_reader(&reader));
+  EXPECT_EQ(nullptr, reader);
+  EXPECT_EQ(1u, second_lifetime->created_count);
+}
+
+TEST(MergedProviderIndexHolderTest,
      OrdinalReaderHonorsCancellationAndEmptyInput) {
   std::atomic<bool> stop{false};
   MergedProviderIndexHolder holder(
@@ -1709,7 +1737,6 @@ TEST(MergedProviderIndexHolderTest, RejectsProviderMetaChangeBetweenPasses) {
   EXPECT_EQ(IndexError_Mismatch, holder.status());
   EXPECT_EQ(0u, lifetime->live_count);
 }
-
 
 TEST(MergedProviderIndexHolderTest,
      SequentialIteratorNoMemoryDoesNotPoisonRetry) {
@@ -2321,6 +2348,13 @@ TEST(MergedProviderIndexHolderTest,
       }
       *lifetime = std::make_shared<int>(42);
       return 0;
+    }
+    bool budget_workspace() const override {
+      return ShouldBudgetWorkspace(d_.get());
+    }
+    bool budget_borrowed_tables() const override {
+      auto *stable = dynamic_cast<const StableVectorHolder *>(d_.get());
+      return stable != nullptr && stable->budget_borrowed_tables();
     }
     const std::string &owner_class() const override {
       return d_->owner_class();

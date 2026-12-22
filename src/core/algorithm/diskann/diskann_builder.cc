@@ -28,9 +28,12 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/interface/index_factory.h>
 #include "algorithm/cluster/vector_mean.h"
+#include "turbo/quantizer/common/pq_training.h"
+#include "utility/budgeted_input_policy.h"
 #include "utility/document_slot_mapping.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/owned_vector_holder.h"
+#include "utility/pq_scratch.h"
 #include "utility/prefix_index_holder.h"
 #include "utility/stable_vector_holder.h"
 #include "diskann_context.h"
@@ -432,27 +435,38 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
       1, std::min<size_t>(build_thread_count_, threads->count())));
   qp.set("thread_count", pq_thread_count);
   qp.set("use_zero_mean", false);
-  // Graph construction uses raw vectors; encoding and ADC search do not need
-  // the num_chunk * 256 * 256 SDC table.
-  qp.set("precompute_sdc", false);
-  int ret = quantizer_->init(build_meta_, qp);
-  if (ret != 0) {
-    LOG_ERROR("PqInt8Quantizer init failed, ret=%d", ret);
-    return ret;
-  }
-
   // Keep the legacy prefix and sample order without materializing a second
   // training holder. The quantizer copies only its selected training rows.
   IndexHolder::Pointer training_holder = std::make_shared<PrefixIndexHolder>(
       holder_, max_train_sample_count_, build_meta_);
-  ret = quantizer_->train(std::move(training_holder));
+  const auto budget = ShouldBudgetWorkspace(holder_.get())
+                          ? ailego::AllocationBudget::kWorkspace
+                          : ailego::AllocationBudget::kHeap;
+  quantizer_->set_memory_policy(budget);
+  int ret = quantizer_->configure(build_meta_, qp);
+  if (ret == 0)
+    ret = turbo::PqTraining::TrainForBuild(
+        *quantizer_, std::move(training_holder), pq_thread_count, budget,
+        CreatePqScratch);
   if (ret != 0) {
     LOG_ERROR("PqInt8Quantizer train failed, ret=%d", ret);
     return ret;
   }
 
-  std::string &quantizer_meta_buffer = entity_.pq_quantizer_meta_buffer();
-  ret = quantizer_->serialize(&quantizer_meta_buffer);
+  auto &quantizer_meta_buffer = entity_.pq_quantizer_meta_buffer();
+  try {
+    ailego::ConditionalBudgetedString serialized{
+        ailego::ConditionalBudgetedAllocator<char>(
+            quantizer_->memory_policy())};
+    serialized.reserve(quantizer_->serialized_size());
+    ret = quantizer_->serialize_to([&](const void *data, size_t n) {
+      serialized.append(static_cast<const char *>(data), n);
+      return 0;
+    });
+    if (ret == 0) quantizer_meta_buffer.swap(serialized);
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
   if (ret != 0) {
     LOG_ERROR("PqInt8Quantizer serialize failed, ret=%d", ret);
     return ret;
@@ -799,7 +813,7 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
         holder->count(), holder->count() * raw_meta_.element_size());
   } else if (ret == IndexError_NotImplemented) {
     OwnedVectorHolder::Pointer owned;
-    ret = OwnedVectorHolder::CopyFrom(holder, &owned);
+    ret = OwnedVectorHolder::CopyFrom(holder, &owned, /*budget_policy=*/false);
     if (ret != 0) return ret;
     ret = owned->retain_stable_data(&lifetime);
     if (ret != 0) return ret;

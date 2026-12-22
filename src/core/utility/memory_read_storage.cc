@@ -70,11 +70,11 @@ class MemoryReadStorage : public IndexStorage {
 
     //! Fetch data from segment (with own buffer)
     size_t fetch(size_t offset, void *buf, size_t len) const override {
-      if (offset >= region_size_) {
+      if (ailego_unlikely(offset >= region_size_ || len == 0)) {
         return 0;
       }
-      return block_->fetch(data_offset_ + offset, buf,
-                           std::min(len, region_size_ - offset));
+      len = std::min(len, region_size_ - offset);
+      return block_->fetch(data_offset_ + offset, buf, len);
     }
 
     //! Read data from segment

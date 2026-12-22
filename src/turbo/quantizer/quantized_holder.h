@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include "core/utility/budgeted_input_policy.h"
 #include "core/utility/ordinal_access_holder.h"
 #include "quantizer.h"
 
@@ -27,7 +28,8 @@ namespace turbo {
  *
  */
 class QuantizedIndexHolder : public core::IndexHolder,
-                             public core::SequentialIteratorHolder {
+                             public core::SequentialIteratorHolder,
+                             public virtual core::BudgetedInputPolicy {
  public:
   //! Constructor. The layout is taken from the quantizer, which must already
   //! be initialized (and trained, if it requires training).
@@ -62,6 +64,10 @@ class QuantizedIndexHolder : public core::IndexHolder,
   //! Retrieve if it can multi-pass
   bool multipass() const override {
     return front_->multipass();
+  }
+
+  bool budget_workspace() const override {
+    return core::ShouldBudgetWorkspace(front_.get());
   }
 
   //! Create a new iterator

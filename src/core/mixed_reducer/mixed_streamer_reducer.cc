@@ -82,6 +82,10 @@ class BudgetedStableMultiPassHolder
     memory_.add_for_allocation(count * per_row, [&] { this->reserve(count); });
   }
 
+  bool budget_workspace() const override {
+    return budget_memory_;
+  }
+
   bool budget_borrowed_tables() const override {
     return budget_memory_;
   }
@@ -281,6 +285,7 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
       return IndexError_Unsupported;
     }
     int ret = this->reduce_with_builder(filter);
+    if (cancelled()) return IndexError_Canceled;
     if (ret != 0) {
       LOG_ERROR("Failed to build target index, ret=%d", ret);
       return ret;
@@ -319,6 +324,7 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
         id_offset += provider->slot_count();
       }
     }
+    if (cancelled()) return IndexError_Canceled;
     if (std::any_of(results.begin(), results.end(),
                     [](int r) { return r != 0; }))
       return IndexError_Runtime;
@@ -382,7 +388,7 @@ int MixedStreamerReducer::read_slots(size_t source_index, Provider &provider,
   size_t ordinal = 0;
   for (; iterator->is_valid(); iterator->next(), ++ordinal) {
     if (iterator->status() != 0) return iterator->status();
-    if (stop_flag_ && stop_flag_->load(std::memory_order_relaxed)) return 0;
+    if (cancelled()) return IndexError_Canceled;
     MergeSlot slot;
     if (int ret = slot.read(*iterator, ordinal, id_offset, true); ret != 0)
       return ret;
@@ -399,6 +405,7 @@ int MixedStreamerReducer::read_slots(size_t source_index, Provider &provider,
     const uint32_t output_id = (*next_id)++;
     if (slot.is_null) continue;
     if (int ret = emit(*iterator, output_id); ret != 0) {
+      if (cancelled()) return IndexError_Canceled;
       LOG_ERROR("Failed to queue vector, source=%zu key=%zu ret=%d",
                 source_index, static_cast<size_t>(slot.key), ret);
       return ret;
@@ -475,8 +482,8 @@ void MixedStreamerReducer::add_vec(int *result) {
 
   VectorItem item{};
   while (mt_list_.consume(&item)) {
-    if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
-      LOG_DEBUG("add_vec cancelled.");
+    if (cancelled()) {
+      *result = IndexError_Canceled;
       return;
     }
 
@@ -540,8 +547,8 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
 
   SparseVectorItem item{};
   while (sparse_mt_list_.consume(&item)) {
-    if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
-      LOG_DEBUG("add_sparse_vec cancelled.");
+    if (cancelled()) {
+      *result = IndexError_Canceled;
       return;
     }
     auto sparse_count = item.indices.size();
@@ -684,6 +691,7 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
   int ret = plan_builder_merge(filter);
   if (ret != 0) return ret;
   const auto holder = merged_holder_;
+  holder->set_stop_flag(stop_flag_);
   stats_.set_filtered_count(holder->filtered_count());
 
   AILEGO_DEFER([&]() { holder->set_stop_flag(nullptr); });
@@ -747,6 +755,7 @@ int MixedStreamerReducer::index_build(IndexHolder::Pointer target_holder) {
     }
   }
   target_holder->set_slot_count(slot_count);
+  if (cancelled()) return IndexError_Canceled;
   int ret = target_builder_->train(threads, target_holder);
   if (merged_holder_ && merged_holder_->status() != 0) {
     return merged_holder_->status();
@@ -755,6 +764,7 @@ int MixedStreamerReducer::index_build(IndexHolder::Pointer target_holder) {
     LOG_ERROR("Failed to train target builder, ret=%d", ret);
     return ret;
   }
+  if (cancelled()) return IndexError_Canceled;
   ret = target_builder_->build(std::move(threads), target_holder);
   if (merged_holder_ && merged_holder_->status() != 0) {
     return merged_holder_->status();

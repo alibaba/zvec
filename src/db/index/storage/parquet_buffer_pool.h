@@ -29,10 +29,12 @@
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <arrow/result.h>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/buffer/external_cache.h>
 #include "parquet_cache_mutex.h"
 
 namespace arrow {
+class Array;
 class Buffer;
 class ChunkedArray;
 namespace io {
@@ -89,8 +91,7 @@ struct ParquetBufferID {
   ParquetBufferID() = default;
   ParquetBufferID(const std::string &filename,
                   const std::shared_ptr<arrow::io::RandomAccessFile> &file,
-                  int column, int row_group,
-                  const std::shared_ptr<parquet::FileMetaData> &metadata = {});
+                  int column, int row_group);
 
   std::string_view filename() const noexcept {
     return source_ ? std::string_view(source_->filename) : std::string_view("");
@@ -106,12 +107,11 @@ struct ParquetBufferID {
   const std::string to_string() const;
 
  private:
-  // Cache entries share the open identity without keeping the file or its
-  // footer alive. Neither pointer participates in hashing or equality.
+  // Cache entries share the open identity without keeping the file alive.
+  // The file pointer does not participate in hashing or equality.
   struct Source {
     std::string filename;
     std::weak_ptr<arrow::io::RandomAccessFile> file;
-    std::weak_ptr<parquet::FileMetaData> metadata;
   };
   std::shared_ptr<const Source> source_;
 };
@@ -123,14 +123,10 @@ struct ParquetFileContext {
       std::unique_ptr<parquet::arrow::FileReader> *initial_reader = nullptr);
 
   ParquetFileContext(const std::string &filename,
-                     std::shared_ptr<arrow::io::RandomAccessFile> opened_file,
-                     std::shared_ptr<parquet::FileMetaData> footer = {})
-      : file(std::move(opened_file)),
-        metadata(std::move(footer)),
-        buffer_id(filename, file, 0, 0, metadata) {}
+                     std::shared_ptr<arrow::io::RandomAccessFile> opened_file)
+      : file(std::move(opened_file)), buffer_id(filename, file, 0, 0) {}
 
   const std::shared_ptr<arrow::io::RandomAccessFile> file;
-  const std::shared_ptr<parquet::FileMetaData> metadata;
   const ParquetBufferID buffer_id;
 
  private:
@@ -195,6 +191,26 @@ class ParquetBufferLoader {
   void clear(ParquetBufferPayload &payload) const;
 };
 
+struct ParquetFooterPayload {
+  std::shared_ptr<parquet::FileMetaData> metadata{nullptr};
+};
+
+class ParquetFooterLoader {
+ public:
+  using Value = std::shared_ptr<parquet::FileMetaData>;
+
+  bool load(const ParquetBufferID &buffer_id, ParquetFooterPayload &payload,
+            size_t &size);
+
+  Value value(const ParquetFooterPayload &payload) const {
+    return payload.metadata;
+  }
+
+  void clear(ParquetFooterPayload &payload) const {
+    payload.metadata.reset();
+  }
+};
+
 }  // namespace detail
 
 class ParquetBufferContextHandle {
@@ -245,14 +261,36 @@ class ParquetBufferPool {
       const ParquetFileContext &context, int column, int row_group,
       std::unique_ptr<parquet::arrow::FileReader> &reader);
 
+  // Resident-only lookup for scans: returns a leased or owned copy when the
+  // column is already cached, or nullptr without starting any cold decode.
+  arrow::Result<std::shared_ptr<arrow::ChunkedArray>> try_read_cached_for_scan(
+      const ParquetFileContext &context, int column, int row_group);
+
   static constexpr int64_t kMaxInlineValueBytes = 4096;
+
+  using SelectionPositions =
+      std::vector<size_t, ailego::BudgetedAllocator<size_t>>;
+
+  struct SelectedValues {
+    // Unique selected rows in ascending physical order.
+    std::shared_ptr<arrow::Array> values;
+    // Empty when requested rows were strictly ascending without duplicates;
+    // otherwise maps each request position to its index in `values`.
+    SelectionPositions request_to_unique;
+  };
+
+  // A full column may not fit while another scan holds a lease.
+  arrow::Result<SelectedValues> read_selected(
+      const ParquetFileContext &context, int column, int row_group,
+      const std::vector<uint64_t> &rows);
 
   // A nonnegative row permits a bounded copy under the shard's shared lock,
   // even under pressure. The callback must not reenter the pool. Large or
   // nested values use a pin or an owned decode outside the shard lock.
   template <typename Read>
   bool read_owned_column(const ParquetFileContext &context, int column,
-                         int row_group, Read &&read, int64_t row = -1) {
+                         int row_group, Read &&read, int64_t row = -1,
+                         arrow::Status *failure = nullptr) {
     auto key = context.buffer_id;
     key.column = column;
     key.row_group = row_group;
@@ -270,15 +308,28 @@ class ParquetBufferPool {
     arrow::Status error;
     auto data = acquire(key, &error);
     if (!data) {
-      if (!error.ok()) return false;
+      if (!error.ok()) {
+        if (failure) *failure = error;
+        return false;
+      }
       // An admission miss has no pin to release. Keep the owned column
       // alive only until the caller has copied the selected values.
       auto owned = read_uncached(key);
-      return owned.ok() && read(**owned);
+      if (!owned.ok()) {
+        if (failure) *failure = owned.status();
+        return false;
+      }
+      return read(**owned);
     }
     auto unpin = ailego::ScopeGuard::Make([&] { release(key); });
     return read(*data);
   }
+
+  // Shared evictable footer cache: active FileReaders hold a strong
+  // FileMetaData reference while idle footers can be evicted by
+  // BlockEvictionQueue to release their MemoryReservation.
+  arrow::Result<std::shared_ptr<parquet::FileMetaData>> acquire_footer(
+      const ParquetBufferID &buffer_id);
 
   static ParquetBufferPool &get_instance() {
     static ParquetBufferPool instance;
@@ -292,12 +343,19 @@ class ParquetBufferPool {
 
  private:
   friend class ParquetBufferContextHandle;
+  friend class ParquetRecordBatchReader;
   friend struct ailego::ExternalCacheTestPeer;
 
+  // The Arrow allocations own their budget until the last buffer is freed.
   using Cache =
       ailego::ExternalCache<ParquetBufferID, detail::ParquetBufferPayload,
                             detail::ParquetBufferLoader, ParquetBufferIDHash,
-                            ParquetBufferIDEqual, false,
+                            ParquetBufferIDEqual, /*PayloadOwnsBudget=*/true,
+                            detail::ParquetCacheMutex>;
+  using FooterCache =
+      ailego::ExternalCache<ParquetBufferID, detail::ParquetFooterPayload,
+                            detail::ParquetFooterLoader, ParquetBufferIDHash,
+                            ParquetBufferIDEqual, /*PayloadOwnsBudget=*/true,
                             detail::ParquetCacheMutex>;
 
   ParquetBufferPool() = default;
@@ -305,6 +363,9 @@ class ParquetBufferPool {
   static constexpr size_t kCacheShards = 16;
   struct alignas(AILEGO_CACHE_LINE_SIZE) CacheShard {
     Cache cache;
+  };
+  struct alignas(AILEGO_CACHE_LINE_SIZE) FooterCacheShard {
+    FooterCache cache;
   };
 
   class LoadSlot {
@@ -319,6 +380,7 @@ class ParquetBufferPool {
   };
 
   Cache &cache_for(const ParquetBufferID &buffer_id);
+  FooterCache &footer_cache_for(const ParquetBufferID &buffer_id);
 
   static bool small_owned_row(const arrow::ChunkedArray &column, int64_t row);
 
@@ -332,9 +394,11 @@ class ParquetBufferPool {
   std::shared_ptr<arrow::ChunkedArray> retain(const ParquetBufferID &buffer_id);
 
   void release(const ParquetBufferID &buffer_id);
+  void release_footer(const ParquetBufferID &buffer_id);
 
  private:
   std::array<CacheShard, kCacheShards> caches_;
+  std::array<FooterCacheShard, kCacheShards> footer_caches_;
   // Only load owners share the ceiling. Hits and waiters stay on their shard.
   std::mutex load_mutex_;
   std::condition_variable load_cv_;

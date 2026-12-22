@@ -58,6 +58,10 @@ static_assert(std::is_nothrow_move_constructible_v<
 static_assert(std::is_nothrow_move_constructible_v<
               MergedProviderIndexHolder::Source::FilterBlockDir::Page>);
 
+bool IsRetryableReadError(int status) {
+  return status == IndexError_NoMemory || status == IndexError_Busy;
+}
+
 using FilterBlock = MergedProviderIndexHolder::Source::FilterBlock;
 using FilterBlockKind = FilterBlock::Kind;
 using FilterBlockDir = MergedProviderIndexHolder::Source::FilterBlockDir;
@@ -890,7 +894,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
       const int err = source_iter_->status();
       if (err != 0) {
         iter_status_ = err;
-        if (err != IndexError_NoMemory) owner_->set_status(err);
+        if (!IsRetryableReadError(err)) owner_->set_status(err);
         return err;
       }
     }
@@ -1098,7 +1102,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
 
   const void *fail(int status, const char *message) const noexcept {
     iter_status_ = status;
-    if (status != IndexError_NoMemory) {
+    if (!IsRetryableReadError(status)) {
       owner_->set_status(status);
     }
     try {
@@ -1392,7 +1396,9 @@ int MergedProviderIndexHolder::acquire_ordinal_map(
     const int ret = build_ordinal_map(*map, ordinal_map_built_);
     if (ret != 0 || canceled()) {
       const int error = ret != 0 ? ret : IndexError_Canceled;
-      if (error != IndexError_NoMemory) set_status(error);
+      if (!IsRetryableReadError(error)) {
+        set_status(error);
+      }
       return error;
     }
     ordinal_map_ = map;
@@ -1437,6 +1443,7 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
     return true;
   };
   for (size_t index = 0; index < sources_.size(); ++index) {
+    if (canceled()) return IndexError_Canceled;
     const auto &source = sources_[index];
     const size_t retained = source.output_end - source_begin;
     source_begin = source.output_end;
@@ -1566,6 +1573,7 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
 
   source_begin = 0;
   for (size_t index = 0; index < sources_.size(); ++index) {
+    if (canceled()) return IndexError_Canceled;
     const auto &source = sources_[index];
     const size_t retained = source.output_end - source_begin;
     source_begin = source.output_end;
@@ -1575,6 +1583,7 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
       size_t pushed = 0;
       for (const auto &page : source.filter_blocks.pages) {
         for (const auto &block : page) {
+          if (canceled()) return IndexError_Canceled;
           switch (block.kind) {
             case FilterBlockKind::kKeptSparse16:
             case FilterBlockKind::kKeptSparse32:
@@ -1591,6 +1600,10 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
             case FilterBlockKind::kAllKept:
               for (size_t ordinal = block.begin_ordinal;
                    ordinal < block.end_ordinal; ++ordinal) {
+                // Adjacent all-kept chunks can be merged into one long block.
+                if (ordinal % kFilterChunkOrdinals == 0 && canceled()) {
+                  return IndexError_Canceled;
+                }
                 if (ordinal >= source.iterated_count ||
                     !push_key(slice, source.first_key + ordinal)) {
                   return IndexError_Mismatch;
@@ -1699,6 +1712,7 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
         }
       };
       for (size_t group = 0; group < slice.group_count; ++group) {
+        if (canceled()) return IndexError_Canceled;
         const size_t group_begin = group * kRankGroupSize;
         const size_t group_end = group_begin + kRankGroupSize;
         while (page_pos < source.filter_blocks.pages.size()) {
@@ -1902,7 +1916,9 @@ class MergedProviderIndexHolder::OrdinalReader final
 
   int fail(int status) {
     block_ = {};
-    if (status != IndexError_NoMemory) owner_->set_status(status);
+    if (!IsRetryableReadError(status)) {
+      owner_->set_status(status);
+    }
     return status;
   }
 
@@ -1936,7 +1952,7 @@ int MergedProviderIndexHolder::create_ordinal_reader(
   std::shared_ptr<const OrdinalMap> map;
   int ret = acquire_ordinal_map(&map);
   if (ret != 0) {
-    if (ret != IndexError_NoMemory) set_status(ret);
+    if (!IsRetryableReadError(ret)) set_status(ret);
     return ret;
   }
   std::unique_ptr<OrdinalReader> result(
@@ -1980,7 +1996,7 @@ int MergedProviderIndexHolder::retain_stable_data(
     int ret = RetainProviderData(provider, &owner);
     if (ret == IndexError_NotImplemented) return ret;
     if (ret != 0) {
-      if (ret != IndexError_NoMemory) set_status(ret);
+      if (!IsRetryableReadError(ret)) set_status(ret);
       return ret;
     }
     owners->emplace_back(std::move(owner));
@@ -2445,20 +2461,29 @@ int MergedProviderIndexHolder::create_source_iterator(
   }
 
   IndexProvider::Iterator::Pointer iter;
+  int iter_ret = 0;
   try {
-    iter = output_base_ ? provider->create_slot_iterator()
-                        : provider->create_iterator();
+    if (output_base_) {
+      iter = provider->create_slot_iterator();
+      if (!iter) iter_ret = IndexError_Runtime;
+    } else {
+      iter_ret = CreateHolderIterator(provider.get(), &iter);
+    }
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
   }
-  if (!iter) {
+  if (iter_ret != 0) {
     if (!source_session_active(source_index)) {
       LOG_ERROR("Source index session is no longer active, source=%zu",
                 source_index);
       this->set_status(IndexError_NoReady);
       return IndexError_NoReady;
     }
-    if (sources_[source_index].session_active) {
+    if (iter_ret == IndexError_NoMemory) {
+      return IndexError_NoMemory;
+    }
+    if (sources_[source_index].session_active &&
+        iter_ret == IndexError_Runtime) {
       // Same compatibility rule as acquire_provider(): an active owning Index
       // session treats a null iterator (e.g. new (std::nothrow) OOM) as
       // retryable without poisoning holder status_.
@@ -2466,7 +2491,7 @@ int MergedProviderIndexHolder::create_source_iterator(
     }
     LOG_ERROR("Failed to create source provider iterator, source=%zu",
               source_index);
-    this->set_status(IndexError_Runtime);
+    this->set_status(iter_ret);
     return status();
   }
 

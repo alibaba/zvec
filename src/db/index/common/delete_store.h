@@ -74,7 +74,7 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
   Status load(const std::string &file_path) {
     Status status = bitmap_.deserialize(file_path);
     if (status.ok()) {
-      empty_.store(bitmap_.cardinality() == 0, std::memory_order_relaxed);
+      empty_.store(bitmap_.cardinality() == 0, std::memory_order_release);
       LOG_INFO("Opened delete store, count[%lu]", bitmap_.cardinality());
     } else {
       LOG_ERROR("Failed to load delete store from file[%s]", file_path.c_str());
@@ -82,20 +82,35 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
     return status;
   }
 
+  // The first snapshot must not replace a file belonging to another creator.
+  Status create_initial_snapshot(const std::string &file_path) {
+    return bitmap_.serialize(file_path, false);
+  }
+
   Status flush(const std::string &file_path) {
-    Status status = bitmap_.serialize(file_path, true);
+    Status status = prepare_snapshot(file_path);
     if (status.ok()) {
       LOG_DEBUG("Flushed delete store to file[%s]", file_path.c_str());
-      modified_since_last_flush_ = false;
+      checkpoint_committed();
     } else {
       LOG_ERROR("Failed to flush delete store to file[%s]", file_path.c_str());
     }
     return status;
   }
 
+  // Preparing bytes does not acknowledge a durable version reference. Leave
+  // the dirty flag set so a failed checkpoint writes the snapshot on retry.
+  Status prepare_snapshot(const std::string &file_path) {
+    return bitmap_.serialize(file_path, true);
+  }
+
+  void checkpoint_committed() {
+    modified_since_last_flush_ = false;
+  }
+
   void mark_deleted(uint64_t doc_id) {
     bitmap_.add(doc_id);
-    empty_.store(false, std::memory_order_relaxed);
+    empty_.store(false, std::memory_order_release);
     modified_since_last_flush_ = true;
   }
 
@@ -104,7 +119,7 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
   }
 
   std::shared_ptr<IndexFilter> make_filter() const {
-    return empty_.load(std::memory_order_relaxed)
+    return empty_.load(std::memory_order_acquire)
                ? nullptr
                : std::make_shared<Filter>(shared_from_this());
   };
@@ -132,13 +147,13 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
   Ptr clone() const {
     auto ptr = std::make_shared<DeleteStore>(collection_name_);
     ptr->bitmap_ = bitmap_;
-    ptr->empty_.store(bitmap_.cardinality() == 0, std::memory_order_relaxed);
+    ptr->empty_.store(bitmap_.cardinality() == 0, std::memory_order_release);
     ptr->modified_since_last_flush_ = false;
     return ptr;
   }
 
   bool empty() const {
-    return empty_.load(std::memory_order_relaxed);
+    return empty_.load(std::memory_order_acquire);
   }
 
  private:

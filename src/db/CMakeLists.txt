@@ -5,7 +5,7 @@ cc_directory(common)
 cc_directory(index)
 cc_directory(sqlengine)
 
-file(GLOB_RECURSE ALL_DB_SRCS *.cc *.c *.h)
+file(GLOB_RECURSE ALL_DB_SRCS CONFIGURE_DEPENDS *.cc *.c *.h)
 
 # Ensure bitpacked_simd_sse41.cc is compiled with SSE4.1 flag and
 # bitpacked_simd_avx2.cc with AVX2 flag in the packed zvec target as well

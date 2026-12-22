@@ -14,6 +14,7 @@
 
 #include "query_planner.h"
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 #include <arrow/acero/api.h>
@@ -43,6 +44,13 @@ namespace zvec::sqlengine {
 
 namespace cp = ::arrow::compute;
 namespace ac = ::arrow::acero;
+
+static Status RecallSchemaError(const arrow::Status &status) {
+  if (status.IsOutOfMemory()) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED, status.message());
+  }
+  return Status::InternalError("Cannot build recall schema");
+}
 
 QueryPlanner::QueryPlanner(CollectionSchema *schema) : schema_(schema) {}
 
@@ -334,7 +342,7 @@ Result<cp::Expression> QueryPlanner::parse_filter(const QueryNode *query_node) {
 
 Result<PlanInfo::Ptr> QueryPlanner::make_plan(
     const std::vector<Segment::Ptr> &segments, const std::string &trace_id,
-    std::vector<sqlengine::QueryInfo::Ptr> *query_infos) {
+    sqlengine::QueryInfo::Ptr query_info) {
   // make logic plan from query_info
   // PlanInfo::Ptr logical_plan = make_logical_plan(query_info);
 
@@ -342,7 +350,7 @@ Result<PlanInfo::Ptr> QueryPlanner::make_plan(
 
   // as we don't have logic optimization in a period of time,
   // simply make physical plan directly from query info
-  return make_physical_plan(segments, trace_id, query_infos);
+  return make_physical_plan(segments, trace_id, std::move(query_info));
 }
 
 static Status validate_segment_schemas(
@@ -431,15 +439,18 @@ Result<std::shared_ptr<arrow::Schema>> append_output_projection(
 
 Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     const std::vector<Segment::Ptr> &segments, const std::string & /*trace_id*/,
-    std::vector<sqlengine::QueryInfo::Ptr> *query_infos) {
+    sqlengine::QueryInfo::Ptr query_info) {
   const std::string &table_name = schema_->name();
   if (segments.empty()) {
     LOG_ERROR("Segment not found [%s]", table_name.c_str());
     return tl::make_unexpected(
         Status::InvalidArgument("segment not found:", table_name));
   }
+  if (!query_info) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("query_info is null:", table_name));
+  }
 
-  const auto query_info = query_infos->front();
   LOG_DEBUG("Making plan for collection[%s] query_info[%s]", table_name.c_str(),
             query_info->to_string().c_str());
   int topn = query_info->query_topn();
@@ -462,15 +473,26 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
   } else {
     segment_plans.resize(segments.size());
   }
+  // Only segments with an inverted condition can be mutated by
+  // InvertCondOptimizer. Clone per segment for multi-segment queries so the
+  // template query_info remains unmodified and each segment optimizes
+  // independently; otherwise share the immutable query_info across segments.
+  const bool clone_per_segment =
+      (segments.size() > 1) && (query_info->invert_cond() != nullptr);
+  // Cache ONLY the unbound Arrow compute::Expression built from the shared
+  // base filter_cond. Every segment still binds and initializes its own
+  // independent KernelState before execution; never cache a bound expression.
+  std::optional<cp::Expression> parsed_base_forward_filter;
   for (int idx = 0; idx < num_segments; ++idx) {
     auto &segment = segments[idx];
-    auto &segment_query_info = (*query_infos)[idx];
+    QueryInfo::Ptr segment_query_info =
+        clone_per_segment ? query_info->clone() : query_info;
     bool only_invert_before_opt =
         segment_query_info->invert_cond() != nullptr &&
         segment_query_info->filter_cond() == nullptr;
+    bool rewritten = false;
     if (optimizer) {
-      const bool rewritten =
-          optimizer->optimize(segment.get(), segment_query_info.get());
+      rewritten = optimizer->optimize(segment.get(), segment_query_info.get());
       LOG_DEBUG(
           "Segment filter plan. collection[%s] segment[%zu] "
           "invert_to_forward_rewrite[%s] has_invert_filter[%d] "
@@ -489,23 +511,35 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     bool single_stage_search = only_invert_before_opt && only_forward_after_opt;
     std::unique_ptr<arrow::compute::Expression> forward_filter;
     if (segment_query_info->filter_cond()) {
-      auto filter = parse_filter(segment_query_info->filter_cond().get());
-      if (!filter) {
-        LOG_ERROR("Parse filter failed: %s", filter.error().c_str());
-        return tl::make_unexpected(filter.error());
+      if (!rewritten && parsed_base_forward_filter.has_value()) {
+        forward_filter =
+            std::make_unique<cp::Expression>(*parsed_base_forward_filter);
+      } else {
+        auto filter = parse_filter(segment_query_info->filter_cond().get());
+        if (!filter) {
+          LOG_ERROR("Parse filter failed: %s", filter.error().c_str());
+          return tl::make_unexpected(filter.error());
+        }
+        if (!rewritten) {
+          parsed_base_forward_filter = filter.value();
+        }
+        forward_filter =
+            std::make_unique<cp::Expression>(std::move(filter.value()));
       }
-      forward_filter =
-          std::make_unique<cp::Expression>(std::move(filter.value()));
     }
 
     if (merge_topk) {
       auto doc_filter = build_doc_filter(segment, segment_query_info,
                                          forward_filter, single_stage_search);
+      if (!doc_filter) {
+        LOG_ERROR("Build doc filter failed: %s", doc_filter.error().c_str());
+        return tl::make_unexpected(doc_filter.error());
+      }
       auto recall = segment_query_info->vector_cond_info()
                         ? VectorRecallNode::Recall
                         : FtsRecallNode::Recall;
       recall_tasks[idx] = [segment, info = std::move(segment_query_info),
-                           filter = std::move(doc_filter),
+                           filter = std::move(doc_filter.value()),
                            recall] { return recall(segment, info, filter); };
       continue;
     }
@@ -631,14 +665,26 @@ Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
   auto reader = seg->scan(need_extra_columns
                               ? query_info->get_all_fetched_scalar_field_names()
                               : query_info->get_selected_scalar_field_names());
+  if (!reader) {
+    return tl::make_unexpected(
+        Status::InternalError("Segment scan failed for segment ", seg->id()));
+  }
   // Re-check deletion state after scan() takes its segment-locked snapshot:
   // if the first deletion arrived concurrently before scan(), rescan with
   // LOCAL_ROW_ID so check_not_filtered drops the superseded row.
   auto seg_filter = seg->get_filter();
   if (seg_filter && !need_extra_columns) {
     reader = seg->scan(query_info->get_all_fetched_scalar_field_names());
+    if (!reader) {
+      return tl::make_unexpected(
+          Status::InternalError("Segment scan failed for segment ", seg->id()));
+    }
   }
   auto schema = reader->schema();
+  if (!schema) {
+    return tl::make_unexpected(Status::InternalError(
+        "Segment scan returned null schema for segment ", seg->id()));
+  }
   ac::Declaration node{
       "record_batch_reader_source",
       ac::RecordBatchReaderSourceNodeOptions{std::move(reader)}};
@@ -674,7 +720,7 @@ Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
   return std::make_shared<PlanInfo>(std::move(node), std::move(schema));
 }
 
-DocFilter::Ptr QueryPlanner::build_doc_filter(
+Result<DocFilter::Ptr> QueryPlanner::build_doc_filter(
     const Segment::Ptr &seg, const QueryInfo::Ptr &query_info,
     std::unique_ptr<arrow::compute::Expression> &forward_filter,
     bool single_stage_search) {
@@ -683,8 +729,12 @@ DocFilter::Ptr QueryPlanner::build_doc_filter(
   // forward bitmap, then filter during search. otherwise, filter forward
   // during search.
   if (forward_filter && !single_stage_search) {
-    ac::RecordBatchReaderSourceNodeOptions source_options{
-        seg->scan(query_info->get_forward_filter_field_names())};
+    auto reader = seg->scan(query_info->get_forward_filter_field_names());
+    if (!reader || !reader->schema()) {
+      return tl::make_unexpected(Status::InternalError(
+          "Segment scan failed for forward filter on segment ", seg->id()));
+    }
+    ac::RecordBatchReaderSourceNodeOptions source_options{std::move(reader)};
     forward_filter_plan.reset(new ac::Declaration{ac::Declaration::Sequence({
         {"record_batch_reader_source", std::move(source_options)},
         {
@@ -706,11 +756,18 @@ Result<PlanInfo::Ptr> QueryPlanner::vector_scan(
     bool single_stage_search) {
   auto doc_filter =
       build_doc_filter(seg, query_info, forward_filter, single_stage_search);
+  if (!doc_filter) {
+    return tl::make_unexpected(doc_filter.error());
+  }
 
   int topn = query_info->query_topn();
   int batch_size = get_batch_size(*query_info, false);
   auto recall_node = std::make_shared<VectorRecallNode>(
-      std::move(seg), std::move(query_info), std::move(doc_filter), batch_size);
+      std::move(seg), std::move(query_info), std::move(doc_filter.value()),
+      batch_size);
+  if (!recall_node->schema()) {
+    return tl::make_unexpected(RecallSchemaError(recall_node->schema_status()));
+  }
 
   auto source_node_options =
       arrow::acero::SourceNodeOptions{recall_node->schema(), recall_node->gen(),
@@ -733,6 +790,9 @@ Result<PlanInfo::Ptr> QueryPlanner::invert_scan(
       (forward_filter != nullptr) || query_info->is_include_vector();
   auto recall_node = std::make_shared<InvertRecallNode>(
       seg, query_info, batch_size, need_extra_columns);
+  if (!recall_node->schema()) {
+    return tl::make_unexpected(RecallSchemaError(recall_node->schema_status()));
+  }
 
   auto source_node_options =
       arrow::acero::SourceNodeOptions{recall_node->schema(), recall_node->gen(),
@@ -765,11 +825,18 @@ Result<PlanInfo::Ptr> QueryPlanner::fts_scan(
     bool single_stage_search) {
   auto doc_filter =
       build_doc_filter(seg, query_info, forward_filter, single_stage_search);
+  if (!doc_filter) {
+    return tl::make_unexpected(doc_filter.error());
+  }
 
   auto topn = query_info->query_topn();
   int batch_size = get_batch_size(*query_info, false);
   auto recall_node = std::make_shared<FtsRecallNode>(
-      std::move(seg), std::move(query_info), std::move(doc_filter), batch_size);
+      std::move(seg), std::move(query_info), std::move(doc_filter.value()),
+      batch_size);
+  if (!recall_node->schema()) {
+    return tl::make_unexpected(RecallSchemaError(recall_node->schema_status()));
+  }
 
   auto source_node_options =
       arrow::acero::SourceNodeOptions{recall_node->schema(), recall_node->gen(),

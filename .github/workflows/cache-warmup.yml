@@ -1,8 +1,9 @@
 name: Main Cache Warmup (Build Only)
 
 # Keeps prebuilt Arrow and compiler caches (ccache/sccache) warm on `main`
-# across all 16 CI platforms without running slow test suites/emulators or
+# across CI platforms without running slow test suites/emulators or
 # contending with daytime PRs for the 5-job macOS concurrency cap.
+# The nightly Intel macOS wheel build warms its own caches.
 on:
   schedule:
     # Twice weekly (Mon & Thu 03:00 CST / Sun & Wed 19:00 UTC) so caches stay
@@ -47,15 +48,6 @@ jobs:
     with:
       platform: macos-x64
       os: macos-15-intel
-      build_only: true
-
-  warmup-wheel-macos-x64:
-    name: Warmup Wheel (macos-x64)
-    uses: ./.github/workflows/_build_wheel_job.yml
-    with:
-      runner: macos-15-intel
-      build_identifier: cp311-macosx_x86_64
-      publish: false
       build_only: true
 
   warmup-linux-arm64:

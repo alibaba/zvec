@@ -87,6 +87,10 @@ class MixedStreamerReducer : public IndexStreamerReducer,
 
  private:
   bool reads_during_dump() const;
+  bool cancelled() const {
+    return stop_flag_ && stop_flag_->load(std::memory_order_relaxed);
+  }
+
   int reduce_with_builder(const IndexFilter &filter);
   template <typename Provider, typename Emit>
   int read_slots(size_t source_index, Provider &provider,

@@ -178,6 +178,12 @@ class Collection:
         """
         self._obj.Destroy()
 
+    def sync_wal(self) -> None:
+        """Sync pending records in the active WAL file without a checkpoint."""
+        if self._obj is None:
+            raise ValueError("sync_wal collection is closed")
+        self._obj.SyncWal()
+
     def flush(self) -> None:
         """Force all pending writes to disk.
 
@@ -234,8 +240,37 @@ class Collection:
         Args:
             option (Optional[OptimizeOption], optional): Optimization options.
                 Defaults to ``OptimizeOption()``.
+
+        Raises:
+            InterruptedError: A cancellation request was accepted and cleanup
+                has finished. The collection can be queried or optimized again.
         """
         self._obj.Optimize(option)
+
+    def cancel_optimize(self) -> bool:
+        """Request cancellation of an active optimize on this collection.
+
+        Call from another thread while ``optimize()`` is running. To cancel from
+        a Python signal handler, run ``optimize()`` on a worker thread so the
+        main interpreter thread can execute the handler.
+        The optimize call waits for any in-progress seal of buffered writes
+        and attempts cleanup before raising ``InterruptedError``. If removing
+        an unpublished vector index file fails, a later optimize or writable
+        open retries removal.
+        Some steps notice the request only when they finish: synchronous I/O,
+        training or building an IVF, IVF_RABITQ or DiskANN index, and
+        training the HNSW_RABITQ quantizer. Build tasks queued behind other
+        work in the shared optimize thread pool can also delay the return.
+
+        Returns:
+            bool: True if this call requested cancellation before commit.
+                False if optimize is idle, already cancelling, or committing,
+                or if this collection has been closed. An optimize still
+                waiting for another maintenance operation counts as idle and
+                is not affected.
+        """
+        collection = self._obj
+        return collection is not None and collection.CancelOptimize()
 
     # ========== COLUMN DDL Methods ==========
     def add_column(

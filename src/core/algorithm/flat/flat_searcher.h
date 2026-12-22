@@ -15,6 +15,7 @@
 #include <memory>
 #include <unordered_map>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_searcher.h>
 #include "utility/legacy_read_buffer.h"
@@ -23,6 +24,11 @@
 
 namespace zvec {
 namespace core {
+
+template <size_t BATCH_SIZE>
+class FlatSearcherContext;
+template <size_t BATCH_SIZE>
+class FlatSearcherProvider;
 
 /*! Flat Searcher
  */
@@ -60,6 +66,7 @@ class FlatSearcher : public IndexSearcher {
 
   //! Unload index
   int unload() override {
+    magic_ = IndexContext::GenerateMagic();
     distance_matrix_ = {};
     quantizer_.reset();
     container_ = nullptr;
@@ -67,11 +74,11 @@ class FlatSearcher : public IndexSearcher {
     legacy_quantizer_layout_ = false;
     features_segment_ = nullptr;
     keys_block_.reset();
-    slot_positions_.clear();
+    keys_segment_.reset();
+    key_id_mapping_.reset();
+    slot_positions_ = ailego::ConditionalBudgetedVector<uint32_t>{
+        ailego::ConditionalBudgetedAllocator<uint32_t>{false}};
     feature_count_ = 0;
-    keys_ = nullptr;
-    key_id_mapping_.clear();
-    mapping_.clear();
     return 0;
   }
 
@@ -140,11 +147,8 @@ class FlatSearcher : public IndexSearcher {
     return read_block_size_;
   }
 
-  //! Retrieve primary key via index id
-  uint64_t key(size_t i) const {
-    return keys_[i];
-  }
-
+  // Physical slots include gaps. Feature rows are stored compactly in slot
+  // order.
   size_t slot_count() const {
     return slot_positions_.empty() ? feature_count_ : slot_positions_.back();
   }
@@ -153,27 +157,22 @@ class FlatSearcher : public IndexSearcher {
     return feature_count_;
   }
 
+  size_t slot_position(size_t row) const {
+    return slot_positions_.empty() ? row : slot_positions_[row];
+  }
+
   bool has_empty_features() const {
     return feature_count_ != stats_.loaded_count();
   }
 
-  size_t slot_position(size_t local_id) const {
-    return slot_positions_.empty() ? local_id : slot_positions_[local_id];
-  }
+  // Retrieve index id via primary key, distinguishing missing keys from read
+  // errors when resolving on demand through the persisted sorted mapping.
+  int lookup_id(key_t key, node_id_t *id) const;
 
   // Retrieve index id via primary key
   node_id_t get_id(key_t key) const {
-    auto it = key_id_mapping_.find(key);
-    if (it != key_id_mapping_.end()) {
-      return it->second;
-    } else {
-      return kInvalidNodeId;
-    }
-  }
-
-  //! Retrieve primary key via index id
-  uint32_t local_index(size_t i) const {
-    return mapping_[i];
+    node_id_t id = kInvalidNodeId;
+    return lookup_id(key, &id) == 0 ? id : kInvalidNodeId;
   }
 
   //! Retrieve primary key via index id
@@ -197,10 +196,20 @@ class FlatSearcher : public IndexSearcher {
 
   //! Clone a features segment
   IndexStorage::Segment::Pointer clone_features_segment() const {
-    return features_segment_->clone();
+    return features_segment_ ? features_segment_->clone() : nullptr;
   }
 
   const void *get_vector(key_t key) const override {
+    if (!container_) return nullptr;
+    if (const auto *base = features_segment_->base_data()) {
+      const size_t size = meta_.element_size();
+      if (!size) return nullptr;
+      const size_t count = features_segment_->data_size() / size;
+      const auto id = get_id(key);
+      if (id >= count) return nullptr;
+      if (!column_major_order_ || id >= count - count % BATCH_SIZE)
+        return base + id * size;
+    }
     // The provider below is temporary, so retain only independent bytes here.
     static thread_local LegacyReadBuffer buffer;
     IndexStorage::MemoryBlock block;
@@ -209,27 +218,60 @@ class FlatSearcher : public IndexSearcher {
                : nullptr;
   }
 
-  int get_vector(key_t key, IndexStorage::MemoryBlock &block) const override {
+  int get_vector(key_t key, IndexStorage::MemoryBlock &block) const override
+      try {
     if (!container_) {
       block.reset();
       return IndexError_NoReady;
     }
-    auto provider = this->create_provider();
+    auto provider = this->create_flat_provider();
     if (!provider) {
       block.reset();
       return IndexError_NoReady;
     }
     return provider->get_vector(key, block);
+  } catch (const std::bad_alloc &) {
+    block.reset();
+    return IndexError_NoMemory;
   }
 
  private:
+  friend class FlatSearcherContext<BATCH_SIZE>;
+  friend class FlatSearcherProvider<BATCH_SIZE>;
+
+  using KeyIdMapAllocator =
+      ailego::ConditionalBudgetedAllocator<std::pair<const key_t, node_id_t>>;
+  using KeyIdMap = std::unordered_map<key_t, node_id_t, std::hash<key_t>,
+                                      std::equal_to<key_t>, KeyIdMapAllocator>;
+
+  bool use_pool_budget() const noexcept {
+    return container_ && container_->vec_buffer_pool() != nullptr;
+  }
+
+  std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>> create_flat_provider()
+      const;
+
   //! Validate turbo query records, preserving legacy metric assertions.
   int check_query_meta(const IndexQueryMeta &qmeta) const;
 
+  int read_keys(size_t first_index, key_t *keys, size_t count) const;
+  size_t key_count() const noexcept {
+    return keys_segment_ ? keys_segment_->data_size() / sizeof(key_t) : 0;
+  }
+  const char *mapped_keys_data() const noexcept {
+    return static_cast<const char *>(keys_block_.data());
+  }
+  bool has_id_map() const noexcept {
+    return static_cast<bool>(key_id_mapping_);
+  }
+
   //! Members
+  ailego::ConditionalBudgetedVector<uint32_t> slot_positions_{
+      ailego::ConditionalBudgetedAllocator<uint32_t>{false}};
+  size_t feature_count_{0};
+  IndexStorage::Segment::Pointer keys_segment_;
   IndexStorage::MemoryBlock keys_block_{};
-  const uint64_t *keys_{nullptr};
-  std::unordered_map<key_t, node_id_t> key_id_mapping_;
+  std::shared_ptr<KeyIdMap> key_id_mapping_;
   uint32_t magic_{IndexContext::GenerateMagic()};
   uint32_t read_block_size_{FLAT_DEFAULT_READ_BLOCK_SIZE};
   bool column_major_order_{false};
@@ -240,10 +282,6 @@ class FlatSearcher : public IndexSearcher {
   turbo::Quantizer::Pointer quantizer_{};
   ailego::Params params_{};
   IndexStorage::Segment::Pointer features_segment_{};
-  size_t feature_count_{0};
-  std::vector<uint32_t> slot_positions_{};
-  mutable std::vector<uint32_t> mapping_{};
-  mutable std::mutex mapping_mutex_{};
   FlatDistanceMatrix<BATCH_SIZE> distance_matrix_{};
   IndexSearcher::Stats stats_{};
 };

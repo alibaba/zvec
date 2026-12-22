@@ -75,6 +75,10 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
     return storage_;
   }
 
+  bool uses_buffer_pool() const noexcept {
+    return uses_buffer_pool_;
+  }
+
   SegmentPointer get_vector_segment() {
     return vector_segment_;
   }
@@ -110,6 +114,7 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
   bool legacy_pq_layout_{false};
   size_t slot_count_{0};
   bool legacy_document_slots_{false};
+  bool uses_buffer_pool_{false};
 
   //! Shared so that clone() stays cheap for every search context.
   IndexStorage::MemoryBlock pq_codes_;

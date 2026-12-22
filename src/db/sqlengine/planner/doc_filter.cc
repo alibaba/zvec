@@ -72,6 +72,7 @@ DocFilter::TryCompileRowPredicate(const arrow::compute::Expression &bound,
 }
 
 Status DocFilter::compute_filter() {
+  read_error_ = StatusCode::OK;
   forward_prepared_ = false;
   interpreted_predicate_.reset();
   forward_view_.reset();
@@ -91,6 +92,10 @@ Status DocFilter::compute_filter() {
   if (forward_plan_) {
     auto forward_result = arrow::acero::DeclarationToTable(*forward_plan_);
     if (!forward_result.ok()) {
+      if (forward_result.status().IsOutOfMemory()) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      forward_result.status().message());
+      }
       return Status::InternalError("Execute filter bitmap failed: ",
                                    forward_result.status().ToString());
     }
@@ -112,6 +117,10 @@ Status DocFilter::compute_filter() {
     const auto columns = query_info_->get_forward_filter_field_names();
     auto prepared = segment_->prepare_forward_read(columns, with_deletion);
     if (!prepared.ok()) {
+      if (prepared.status().IsOutOfMemory()) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      prepared.status().message());
+      }
       return Status::InternalError("Prepare forward read failed: ",
                                    prepared.status().ToString());
     }
@@ -205,9 +214,8 @@ std::optional<bool> DocFilter::get_forward_bit(uint64_t id) const {
     }
     rows_seen += arr->length();
   }
-  LOG_ERROR("ID is out or range: id[%zu] count[%zu]", (size_t)id,
-            (size_t)rows_seen);
-  return std::nullopt;
+  record_read_error(arrow::Status::IndexError("Row outside forward bitmap"));
+  return false;
 }
 
 std::optional<std::vector<uint64_t>> DocFilter::get_bf_by_keys_and_update(
@@ -242,6 +250,7 @@ std::optional<std::vector<uint64_t>> DocFilter::get_bf_by_keys_and_update(
 }
 
 std::optional<bool> DocFilter::is_matched_by_forward_filter(uint64_t id) const {
+  if (read_error_ != StatusCode::OK) return false;
   if (interpreted_predicate_) {
     return interpreted_predicate_->matches(static_cast<int64_t>(id));
   }
@@ -251,20 +260,30 @@ std::optional<bool> DocFilter::is_matched_by_forward_filter(uint64_t id) const {
   } else {
     const auto &columns = query_info_->get_forward_filter_field_names();
     // Literal predicates need a one-row batch but no scalar storage access.
-    exec_batch = columns.empty() ? std::make_shared<arrow::compute::ExecBatch>(
-                                       std::vector<arrow::Datum>{}, 1)
-                                 : segment_->fetch(columns, id);
+    if (columns.empty()) {
+      exec_batch = std::make_shared<arrow::compute::ExecBatch>(
+          std::vector<arrow::Datum>{}, 1);
+    } else {
+      auto result = segment_->fetch(columns, id);
+      if (!result.ok()) {
+        record_read_error(result.status());
+        return false;
+      }
+      exec_batch = std::move(*result);
+    }
   }
   if (!exec_batch) {
     LOG_ERROR("Fetch forward failed, id[%zu]", (size_t)id);
-    return std::nullopt;
+    record_read_error(arrow::Status::ExecutionError("Missing forward row"));
+    return false;
   }
   auto maybe_result = arrow::compute::ExecuteScalarExpression(
       *forward_filter_expr_, *exec_batch);
   if (!maybe_result.ok()) {
     LOG_ERROR("Execute scalar expression failed, id[%zu] err[%s]", (size_t)id,
               maybe_result.status().ToString().c_str());
-    return std::nullopt;
+    record_read_error(maybe_result.status());
+    return false;
   }
   arrow::Datum datum = maybe_result.MoveValueUnsafe();
   if (datum.is_scalar()) {

@@ -231,9 +231,12 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
   const int source_status = validate_merge_sources(indexes);
   if (source_status != 0) return source_status;
   core::HnswBulkBuilder builder(proxima_index_meta_, proxima_index_params_,
-                                turbo_quantizer_, streamer_vector_meta_);
+                                turbo_quantizer_, streamer_vector_meta_,
+                                options.stop_flag);
   for (const auto &index : indexes) {
-    const auto &meta = index->index_searcher()->meta();
+    auto source = index->index_searcher();
+    if (!source) return core::IndexError_NoReady;
+    const auto &meta = source->meta();
     // Borrow encoded records only when they mean exactly the same thing to
     // both indexes, including cosine's normalized values and norm tail.
     if (meta.quantizer_name() != "Fp32Quantizer" ||
