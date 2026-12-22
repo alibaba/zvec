@@ -153,6 +153,8 @@ class TemporaryBufferStorage {
 
   // One-way transition. The caller must have exclusive access throughout
   // seal() and release all external pool handles, segments and pins first.
+  // Sealed storage cannot be reopened. Its segments reject writes and keep
+  // their published sizes and checksums unchanged.
   // Flush or descriptor capture failure leaves the writer usable. Once the
   // writer retires, failure to reopen leaves this scratch storage closed.
   ZVEC_CORE_API int seal();
@@ -193,12 +195,16 @@ class TemporaryBufferStorage {
   }
 
   int write(size_t offset, const void *data, size_t bytes) {
-    // BufferStorage accepts writes to read-only segments as no-ops.
-    if (sealed_ || !segment_) return IndexError_NoReady;
+    if (!segment_) return IndexError_NoReady;
     if (offset > size_ || bytes > size_ - offset || (!data && bytes)) {
       return IndexError_InvalidArgument;
     }
-    if (bytes == 0 || segment_->write(offset, data, bytes) == bytes) return 0;
+    // A zero byte count cannot distinguish a rejected write from success.
+    if (bytes == 0) {
+      const auto pool = storage_->vec_buffer_pool();
+      return pool && pool->writable() ? 0 : IndexError_NoReady;
+    }
+    if (segment_->write(offset, data, bytes) == bytes) return 0;
     return segment_->write_error();
   }
 
@@ -395,7 +401,6 @@ class TemporaryBufferStorage {
   IndexStorage::Pointer storage_;
   IndexStorage::Segment::Pointer segment_;
   size_t size_{0};
-  bool sealed_{false};
 };
 
 }  // namespace zvec::core

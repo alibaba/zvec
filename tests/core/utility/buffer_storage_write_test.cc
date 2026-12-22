@@ -42,6 +42,7 @@
 #include <zvec/core/framework/index_mapping.h>
 #include <zvec/core/framework/index_unpacker.h>
 #include "utility/reusable_read_scratch.h"
+#include "utility/staged_write_segment.h"
 #include "utility/temporary_buffer_storage.h"
 #include "utility/utility_params.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
@@ -224,6 +225,73 @@ TEST_F(BufferStorageWriteTest, SealReparsesMultipleSegments) {
   EXPECT_NE(0, storage->append("other", 8));
 }
 
+TEST_F(BufferStorageWriteTest, SealRejectsSegmentMutationsAndReopen) {
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_, "zvec-test", 32, &scratch));
+  const auto &storage = scratch->storage();
+  ASSERT_EQ(0, scratch->write(0, "abc", 3));
+  storage->get("workspace")->update_data_crc(17);
+  ASSERT_EQ(0, scratch->seal());
+  auto segment = storage->get("workspace");
+  ASSERT_TRUE(segment);
+  const size_t padding = segment->padding_size();
+  EXPECT_EQ(IndexError_NoReady, scratch->write(0, "x", 1));
+  EXPECT_EQ(IndexError_NoReady, scratch->write(0, nullptr, 0));
+  EXPECT_EQ(0u, segment->write(0, "x", 1));
+  EXPECT_EQ(IndexError_NoReady, segment->write_error());
+  char value = 'x';
+  const IndexStorage::SegmentData fragment{0, 1, &value};
+  EXPECT_FALSE(segment->write_batch(&fragment, 1));
+  bool called = false;
+  EXPECT_FALSE(WriteSegmentBatchStaged(segment.get(), &fragment, 1,
+                                       [&] { called = true; }));
+  EXPECT_FALSE(called);
+  std::unique_ptr<IndexStorage::Segment::PreparedWrite> prepared;
+  EXPECT_NE(0, segment->prepare_write_batch(&fragment, 1, &prepared));
+  EXPECT_FALSE(prepared);
+  segment->resize(0);
+  EXPECT_EQ(3u, segment->data_size());
+  segment->resize(segment->capacity());
+  segment->update_data_crc(42);
+  EXPECT_EQ(3u, segment->data_size());
+  EXPECT_EQ(padding, segment->padding_size());
+  EXPECT_EQ(17u, segment->data_crc());
+  EXPECT_FALSE(storage->is_dirty());
+
+  EXPECT_EQ(IndexError_NoReady, storage->open(file_path_, true));
+  EXPECT_FALSE(ailego::File::IsExist(file_path_));
+  EXPECT_EQ(IndexError_NoReady,
+            storage->open(file_path_, IndexStorage::OpenOptions{false, true}));
+  char actual[3];
+  ASSERT_EQ(0, scratch->read(0, actual, sizeof(actual)));
+  EXPECT_EQ("abc", std::string(actual, sizeof(actual)));
+  ASSERT_EQ(0, storage->close());
+  EXPECT_EQ(IndexError_NoReady, storage->open(file_path_, true));
+}
+
+TEST_F(BufferStorageWriteTest, SealCanRetryAfterPreparedWriteReleased) {
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_, "zvec-test", 32, &scratch));
+  auto segment = scratch->storage()->get("workspace");
+  ASSERT_TRUE(segment);
+  char value = 'a';
+  const IndexStorage::SegmentData fragment{0, 1, &value};
+  std::unique_ptr<IndexStorage::Segment::PreparedWrite> prepared;
+  ASSERT_EQ(0, segment->prepare_write_batch(&fragment, 1, &prepared));
+  ASSERT_TRUE(prepared);
+  segment.reset();
+  ASSERT_EQ(IndexError_Runtime, scratch->seal());
+  prepared->commit();
+  prepared.reset();
+  ASSERT_EQ(0, scratch->write(1, "b", 1));
+  ASSERT_EQ(0, scratch->seal());
+  char actual[2];
+  ASSERT_EQ(0, scratch->read(0, actual, sizeof(actual)));
+  EXPECT_EQ("ab", std::string(actual, sizeof(actual)));
+}
+
 TEST_F(BufferStorageWriteTest, SealClosesStorageWhenReparseFails) {
   TemporaryBufferStorage::Pointer scratch;
   ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
@@ -238,6 +306,7 @@ TEST_F(BufferStorageWriteTest, SealClosesStorageWhenReparseFails) {
   EXPECT_FALSE(scratch->storage()->vec_buffer_pool());
   EXPECT_NE(0, scratch->seal());
   EXPECT_NE(0, scratch->write(0, "x", 1));
+  EXPECT_EQ(IndexError_NoReady, scratch->storage()->open(file_path_, true));
 }
 
 TEST_F(BufferStorageWriteTest, TemporaryAdmissionExcludesWritebackStaging) {
@@ -1176,6 +1245,12 @@ TEST_F(BufferStorageWriteTest, WriteReadOnlyNoOp) {
     std::string new_data = "overwrite_attempt";
     // Should return len (silent no-op)
     EXPECT_EQ(new_data.size(), seg->write(0, new_data.data(), new_data.size()));
+    const auto crc = seg->data_crc();
+    seg->resize(0);
+    seg->update_data_crc(crc + 1);
+    EXPECT_EQ(7u, seg->data_size());
+    EXPECT_EQ(crc, seg->data_crc());
+    EXPECT_FALSE(storage->is_dirty());
 
     // Data should remain unchanged (still "initial")
     std::vector<char> buf(7);
