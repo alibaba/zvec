@@ -145,11 +145,14 @@ class TemporaryBufferStorage {
     }
   }
 
+  // Use write() or the IndexStorage and Segment APIs for mutations.
+  // Never write data or metadata directly through vec_buffer_pool().
   const IndexStorage::Pointer &storage() const {
     return storage_;
   }
 
-  // Exclusive, one-way transition. Release all segments and pins first.
+  // One-way transition. The caller must have exclusive access throughout
+  // seal() and release all external pool handles, segments and pins first.
   // Flush or descriptor capture failure leaves the writer usable. Once the
   // writer retires, failure to reopen leaves this scratch storage closed.
   ZVEC_CORE_API int seal();

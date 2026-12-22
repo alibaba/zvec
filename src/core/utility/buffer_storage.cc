@@ -2186,8 +2186,9 @@ class BufferStorage : public IndexStorage {
   }
 
   //! PRECONDITION: caller holds AllShardsExclusiveLatch. Used by explicit
-  //! flush, append and close.
-  int flush_index_locked(bool holds_file_lock = false) try {
+  //! flush, append, close and seal.
+  int flush_index_locked(bool holds_file_lock = false,
+                         bool ensure_data_flush = false) try {
     // No-op on never-opened / already-closed storage: close_index()
     // unconditionally calls us during teardown.
     if (!buffer_pool_ || !buffer_pool_handle_) {
@@ -2206,15 +2207,21 @@ class BufferStorage : public IndexStorage {
       index_dirty_.store(false, std::memory_order_relaxed);
       return 0;
     }
-    uint64_t checkpoint;
+    bool dirty;
+    uint64_t checkpoint = 0;
     {
       std::lock_guard<std::mutex> lock(checkpoint_mutex_);
-      if (!index_dirty_.load(std::memory_order_relaxed)) return 0;
-      refreshed_during_writeback_ = false;
-      checkpoint = std::exchange(pending_checkpoint_, 0);
+      dirty = index_dirty_.load(std::memory_order_relaxed);
+      if (!dirty && !ensure_data_flush) return 0;
+      if (dirty) {
+        refreshed_during_writeback_ = false;
+        checkpoint = std::exchange(pending_checkpoint_, 0);
+      }
     }
     bool persisted = false;
     AILEGO_DEFER([&]() {
+      // A data-only flush must leave concurrent checkpoint requests intact.
+      if (!dirty) return;
       std::lock_guard<std::mutex> lock(checkpoint_mutex_);
       if (persisted) {
         // The shard latch excludes segment mutations. Only refresh can have
@@ -2238,6 +2245,7 @@ class BufferStorage : public IndexStorage {
       LOG_ERROR("flush_all data blocks failed: file[%s]", file_name_.c_str());
       return IndexError_WriteData;
     }
+    if (!dirty) return 0;
     // A short write can leave any chain's table and footer out of sync.
     metadata_writeback_incomplete_ = true;
     for (size_t ci = 0; ci < meta_chains_.size(); ++ci) {
@@ -2932,24 +2940,34 @@ class BufferStorage : public IndexStorage {
 
 int BufferStorage::seal_temporary(const char *segment_id,
                                   Segment::Pointer &segment) try {
-  if (!temporary_ || !buffer_pool_ || !buffer_pool_->writable())
-    return IndexError_NoReady;
-  // Only the storage and its handle may own the pool. A borrowed page keeps
-  // the handle alive and would delay retirement past read-only admission.
-  if (buffer_pool_.use_count() != 2 || buffer_pool_handle_.use_count() != 1 ||
-      has_prepared_writes())
-    return IndexError_Runtime;
-  int ret = flush();
-  if (ret != 0) return ret;
-  const auto path = file_path();
+  std::string path;
 #if defined(_WIN32)
-  const auto identity = FileIdentity(buffer_pool_->file_descriptor());
+  ailego::File::Identity identity;
 #else
-  ailego::VecBufferPool::SealedFile file(*buffer_pool_);
+  std::optional<ailego::VecBufferPool::SealedFile> file;
 #endif
+  {
+    AllShardsExclusiveLatch latch(mapping_shards_);
+    if (!temporary_ || !buffer_pool_ || !buffer_pool_->writable())
+      return IndexError_NoReady;
+    // Only the storage and its handle may own the pool. A borrowed page keeps
+    // the handle alive and would delay retirement past read-only admission.
+    if (buffer_pool_.use_count() != 2 || buffer_pool_handle_.use_count() != 1 ||
+        has_prepared_writes())
+      return IndexError_Runtime;
+    const int status = flush_index_locked(/*holds_file_lock=*/false,
+                                          /*ensure_data_flush=*/true);
+    if (status != 0) return status;
+    path = file_path();
+#if defined(_WIN32)
+    identity = FileIdentity(buffer_pool_->file_descriptor());
+#else
+    file.emplace(*buffer_pool_);
+#endif
+  }
   // Drop the writable page table and locks before checking the RO budget.
   segment.reset();
-  ret = close();
+  int ret = close();
   if (ret != 0) return ret;
   bool ready = false;
   AILEGO_DEFER([&] {
@@ -2963,7 +2981,7 @@ int BufferStorage::seal_temporary(const char *segment_id,
     return IndexError_OpenFile;
 #else
   file_name_ = path;
-  auto reader = std::make_shared<ailego::VecBufferPool>(path, std::move(file));
+  auto reader = std::make_shared<ailego::VecBufferPool>(path, std::move(*file));
   ret = attach_pool(path, std::move(reader));
 #endif
   if (ret != 0) return ret;

@@ -184,6 +184,29 @@ TEST_F(BufferStorageWriteTest, SealRetiresWriterBeforeReadOnlyAdmission) {
   EXPECT_EQ(payload, actual);
 }
 
+TEST_F(BufferStorageWriteTest, SealFlushesDirtyPagesWithCleanDirectory) {
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_, "zvec-test", 32, &scratch));
+  ASSERT_EQ(0, scratch->write(0, "a", 1));
+  ASSERT_EQ(0, scratch->flush());
+  const auto &storage = scratch->storage();
+  ASSERT_FALSE(storage->is_dirty());
+  {
+    // White-box fault injection only. Direct pool writes are unsupported.
+    // Dirty a data page without notifying the storage directory.
+    auto segment = storage->get("workspace");
+    ASSERT_TRUE(segment);
+    ailego::VecBufferPoolHandle handle(storage->vec_buffer_pool());
+    ASSERT_EQ(0, handle.write_range(segment->data_offset(), 1, "b"));
+  }
+  ASSERT_FALSE(storage->is_dirty());
+  ASSERT_EQ(0, scratch->seal());
+  char actual = 0;
+  ASSERT_EQ(0, scratch->read(0, &actual, 1));
+  EXPECT_EQ('b', actual);
+}
+
 TEST_F(BufferStorageWriteTest, SealReparsesMultipleSegments) {
   TemporaryBufferStorage::Pointer scratch;
   ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_, &scratch));

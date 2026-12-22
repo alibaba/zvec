@@ -846,6 +846,8 @@ class IndexStorage : public IndexModule {
 
   //! Return the backing pool, including bypass-only mode. Check cache_enabled()
   //! before using its page cache; its backing file is available in either mode.
+  //! Do not modify data or metadata through the pool or its file descriptor.
+  //! Use IndexStorage and Segment so directory and dirty state stay in sync.
   virtual std::shared_ptr<ailego::VecBufferPool> vec_buffer_pool() const {
     return nullptr;
   }
