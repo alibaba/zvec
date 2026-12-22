@@ -52,15 +52,12 @@ Status VectorColumnIndexer::insert_null(uint32_t doc_id) {
     return Status::InvalidArgument("Vector row ID is out of range");
   if (doc_id < row_count_)
     return Status::InvalidArgument("Vector rows must be appended");
-  if (can_use_empty_flat() && !empty_flat_index_) {
-    auto status = recreate_empty_index(true);
-    if (!status.ok()) return status;
-  }
+  auto status = ensure_empty_index();
+  if (!status.ok()) return status;
   if (index->add({core_interface::NullVector{}}, doc_id) != 0)
     return Status::InternalError("Failed to allocate NULL vector document");
   null_rows_.addRange(row_count_, uint64_t{doc_id} + 1);
   row_count_ = doc_id + 1;
-  legacy_without_validity_ = false;
   nulls_dirty_ = true;
   return Status::OK();
 }
@@ -72,28 +69,12 @@ Status VectorColumnIndexer::load_nulls(
   null_rows_ = roaring::Roaring{};
   row_count_ = 0;
   nulls_dirty_ = options.create_new;
-  legacy_without_validity_ = false;
   const auto path = index_file_path_ + ".nulls";
   if (options.create_new) {
     // A new block may replace an abandoned, unpublished block after recovery.
     if (FileHelper::FileExists(path) && !FileHelper::RemoveFile(path))
       return Status::InternalError(
           "Failed to remove stale vector NULL bitmap: ", path);
-    return Status::OK();
-  }
-  if (!FileHelper::FileExists(path)) {
-    if (options.require_validity)
-      return Status::InternalError("Missing vector NULL bitmap: ", path);
-    LOG_WARN(
-        "Legacy nullable vector field '%s' at %s has no NULL bitmap. NULL "
-        "vectors inserted by an older version were not marked, so "
-        "vector-to-document mappings may be incorrect and some data may be "
-        "lost. Opening anyway; reinsert the original data into a new "
-        "collection if exact NULL semantics are required. For help or "
-        "feedback, please open an issue at "
-        "https://github.com/alibaba/zvec/issues.",
-        field_schema_.name().c_str(), index_file_path_.c_str());
-    legacy_without_validity_ = true;
     return Status::OK();
   }
   std::ifstream in(ailego::FileHelper::PathFromUtf8(path), std::ios::binary);
@@ -117,45 +98,6 @@ Status VectorColumnIndexer::load_nulls(
     return Status::InternalError("Vector NULL bitmap disagrees with block: ",
                                  path, " rows=", row_count_);
   }
-  return Status::OK();
-}
-
-Status VectorColumnIndexer::load_legacy_nulls(
-    std::optional<uint32_t> manifest_rows) {
-  auto recover = [&](const auto &provider) -> Status {
-    if (!provider)
-      return Status::InternalError("Missing legacy vector provider");
-    const auto slots = provider->slot_count();
-    if (slots > manifest_rows.value_or(UINT32_MAX))
-      return Status::InternalError("Legacy vector range exceeds block: ",
-                                   index_file_path_);
-    row_count_ = manifest_rows.value_or(static_cast<uint32_t>(slots));
-    auto iter = provider->create_slot_iterator();
-    if (!iter) return Status::InternalError("Missing legacy vector iterator");
-    uint32_t row = 0;
-    for (; row < slots && iter->is_valid(); iter->next(), ++row) {
-      const auto key = iter->key();
-      if (iter->status() != 0)
-        return Status::InternalError("Cannot read legacy vector slot: ",
-                                     index_file_path_);
-      if (key == UINT64_MAX) null_rows_.add(row);
-    }
-    if (iter->status() != 0 || row != slots || iter->is_valid())
-      return Status::InternalError("Invalid legacy vector range: ",
-                                   index_file_path_);
-    null_rows_.addRange(row, row_count_);
-    return Status::OK();
-  };
-  if (is_sparse_)
-    return recover(index->index_searcher()->create_sparse_provider());
-  return recover(index->create_index_provider());
-}
-
-Status VectorColumnIndexer::pad_legacy_target() {
-  if (legacy_without_validity_ && index->get_doc_count() < row_count_ &&
-      index->add({core_interface::NullVector{}}, row_count_ - 1) != 0)
-    return Status::InternalError("Cannot extend writable legacy vector block: ",
-                                 index_file_path_);
   return Status::OK();
 }
 

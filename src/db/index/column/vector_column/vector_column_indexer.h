@@ -141,17 +141,12 @@ class VectorColumnIndexer {
       const VectorColumnIndexer *reference,
       std::vector<uint64_t> *candidates = nullptr) const;
   Status load_nulls(const vector_column_params::ReadOptions &options);
-  Status load_legacy_nulls(std::optional<uint32_t> manifest_rows);
-  Status pad_legacy_target();
   Status flush_nulls();
   Status ensure_empty_index();
   Status recreate_empty_index(bool use_empty_flat);
   bool has_vector(uint32_t row) const;
   bool all_null() const {
     return null_rows_.cardinality() == row_count_;
-  }
-  bool can_use_empty_flat() const {
-    return !legacy_without_validity_ && all_null();
   }
   // protected:
   //  virtual bool init_proxima_params() = 0;
@@ -182,9 +177,6 @@ class VectorColumnIndexer {
   bool read_only_{false};
   bool use_mmap_{true};
   bool empty_flat_index_{false};
-  // Open the declared index type for legacy blocks, including empty ones.
-  // Their recoverable NULLs stay in memory until the block is modified.
-  bool legacy_without_validity_{false};
 };
 
 

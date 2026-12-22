@@ -69,7 +69,6 @@ struct ReadOptions {
   bool create_new{false};
   bool read_only{false};
   std::optional<uint32_t> row_count{};
-  bool require_validity{false};
 };
 
 struct MergeOptions {

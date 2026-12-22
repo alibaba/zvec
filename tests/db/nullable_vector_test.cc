@@ -20,11 +20,10 @@
 #include <tuple>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
-#include <zvec/ailego/hash/crc32c.h>
 #include <zvec/db/collection.h>
 #include "db/common/file_helper.h"
 #include "db/index/column/vector_column/vector_column_indexer.h"
-#include "db/index/common/manifest_codec.h"
+#include "db/index/common/version_manager.h"
 
 using namespace zvec;
 
@@ -455,7 +454,7 @@ TEST_F(NullableVectorStorageTest, NullableRowsPreserveIdsAcrossMerge) {
     ASSERT_TRUE(writer.insert_null(3).ok());
     ASSERT_TRUE(writer.close().ok());
     auto source = std::make_shared<VectorColumnIndexer>(file, nullable);
-    ASSERT_TRUE(source->open({true, false, true, 4, true}).ok());
+    ASSERT_TRUE(source->open({true, false, true, 4}).ok());
     for (uint32_t missing : {1U, 3U}) {
       auto fetched = source->fetch(missing);
       ASSERT_FALSE(fetched);
@@ -501,7 +500,7 @@ TEST_F(NullableVectorStorageTest, NullableRowsPreserveIdsAcrossMerge) {
   ASSERT_TRUE(target.close().ok());
   for (auto &source : sources) ASSERT_TRUE(source->close().ok());
   VectorColumnIndexer reopened(path + "/merged", nullable);
-  ASSERT_TRUE(reopened.open({true, false, true, 7, true}).ok());
+  ASSERT_TRUE(reopened.open({true, false, true, 7}).ok());
   EXPECT_FALSE(reopened.fetch(6));
   EXPECT_TRUE(reopened.fetch(0));  // The genuine zero vector remains present.
   ASSERT_TRUE(reopened.close().ok());
@@ -566,7 +565,7 @@ TEST_F(NullableVectorStorageTest, CoreKeysStayEqualToDocumentIds) {
     for (uint32_t row = 0; row < 6; ++row)
       EXPECT_EQ(nulls.contains(row), row != 1 && row != 3);
     bitmap_file.close();
-    ASSERT_TRUE(indexer.open({true, false, true, 6, true}).ok());
+    ASSERT_TRUE(indexer.open({true, false, true, 6}).ok());
     check();
     ASSERT_TRUE(indexer.close().ok());
     FileHelper::RemoveDirectory(path);
@@ -604,7 +603,7 @@ TEST_F(NullableVectorStorageTest, AllNullBackingAcceptsLaterVectors) {
       ASSERT_TRUE(target.flush().ok());
       if (reopen) {
         ASSERT_TRUE(target.close().ok());
-        ASSERT_TRUE(target.open({true, false, false, 2, true}).ok());
+        ASSERT_TRUE(target.open({true, false, false, 2}).ok());
       }
       if (!ivf) {
         ASSERT_TRUE(
@@ -615,7 +614,7 @@ TEST_F(NullableVectorStorageTest, AllNullBackingAcceptsLaterVectors) {
       const uint32_t rows = ivf ? 4 : 5;
       EXPECT_EQ(target.row_count(), rows);
       ASSERT_TRUE(target.close().ok());
-      auto opened = target.open({true, false, true, rows, true});
+      auto opened = target.open({true, false, true, rows});
       ASSERT_TRUE(opened.ok()) << opened.message();
       for (uint32_t row = 0; row < rows; ++row) {
         const bool present = row == rows - 1 || (!ivf && row == 2);
@@ -638,135 +637,68 @@ TEST_F(NullableVectorStorageTest, AllNullBackingAcceptsLaterVectors) {
   }
 }
 
-TEST_F(NullableVectorStorageTest, LegacyNullableIndexesOpenWithWarning) {
+TEST_F(NullableVectorStorageTest, LegacyVectorBlockCompatibility) {
   const std::string path = "test_nullable_legacy";
-  for (int kind : {0, 1, 2, 3, 4}) {
-    for (bool mmap : {false, true}) {
-      SCOPED_TRACE(kind);
-      SCOPED_TRACE(mmap);
-      FileHelper::RemoveDirectory(path);
-      ASSERT_TRUE(FileHelper::CreateDirectory(path));
-      const bool sparse = kind == 1 || kind == 3;
-      FieldSchema field(
-          "vec", sparse ? DataType::SPARSE_VECTOR_FP32 : DataType::VECTOR_FP32,
-          sparse ? 0 : 16, false,
-          std::make_shared<FlatIndexParams>(
-              MetricType::IP,
-              kind >= 3 ? QuantizeType::FP16 : QuantizeType::UNDEFINED));
-      const auto file = path + "/index";
-      // A non-nullable writer produces the old core-only format, without
-      // validity metadata. Include intermediate padding and trailing NULLs.
-      VectorColumnIndexer writer(file, field);
-      ASSERT_TRUE(writer.open({mmap, true}).ok());
-      if (kind != 2) {
-        std::vector<float> data(16, 0);
-        const uint32_t index = 1;
-        const float value = 1;
-        for (uint32_t row : {0U, 2U}) {
-          vector_column_params::VectorData vector;
-          if (sparse)
-            vector.vector =
-                vector_column_params::SparseVector{1, &index, &value};
-          else
-            vector.vector = vector_column_params::DenseVector{data.data()};
-          ASSERT_TRUE(writer.insert(vector, row).ok());
-        }
-      }
-      ASSERT_TRUE(writer.close().ok());
-      FieldSchema nullable(field);
-      nullable.set_nullable(true);
-      for (bool read_only : {false, true}) {
-        VectorColumnIndexer legacy(file, nullable);
-        auto status = legacy.open({mmap, false, read_only, 4, false});
-        ASSERT_TRUE(status.ok()) << status.message();
-        ASSERT_NE(legacy.debug_get_index(), nullptr);
-        if (kind != 2) {
-          EXPECT_TRUE(legacy.fetch(0));
-          EXPECT_TRUE(legacy.fetch(2));
-        }
-        // Opening best-effort must not fabricate a NULL bitmap.
-        EXPECT_FALSE(FileHelper::FileExists(file + ".nulls"));
-        ASSERT_TRUE(legacy.close().ok());
-      }
-      auto legacy = std::make_shared<VectorColumnIndexer>(file, nullable);
-      ASSERT_TRUE(legacy->open({mmap, false, true, 4, false}).ok());
-      EXPECT_EQ(4U, legacy->row_count());
-      // The old file cannot store the fourth row. An identifiable interior
-      // gap is NULL too; a stored zero vector remains present.
-      EXPECT_EQ(StatusCode::NOT_FOUND, legacy->fetch(1).error().code());
-      EXPECT_EQ(StatusCode::NOT_FOUND, legacy->fetch(3).error().code());
-      auto live =
-          std::make_shared<VectorColumnIndexer>(path + "/live", nullable);
-      ASSERT_TRUE(live->open({mmap, true}).ok());
-      std::vector<float> dense(16, 1);
-      uint32_t dim = 1;
-      float value = 1;
-      vector_column_params::VectorData vector;
-      if (sparse)
-        vector.vector = vector_column_params::SparseVector{1, &dim, &value};
-      else
-        vector.vector = vector_column_params::DenseVector{dense.data()};
-      ASSERT_TRUE(live->insert(vector, 0).ok());
-      ASSERT_TRUE(live->insert(vector, 1).ok());
-      for (bool purge : {false, true}) {
-        auto output = path + (purge ? "/purged" : "/rebuilt");
-        VectorColumnIndexer rebuilt(output, nullable);
-        ASSERT_TRUE(rebuilt.open({mmap, true}).ok());
-        auto filter = purge ? EasyIndexFilter::Create([](uint64_t row) {
-          return row == 0 || row == 4;
-        })
-                            : nullptr;
-        auto status = rebuilt.merge({legacy, live}, filter);
-        ASSERT_TRUE(status.ok()) << status.message();
-        ASSERT_TRUE(rebuilt.close().ok());
-        const auto rows = purge ? 4U : 6U;
-        ASSERT_TRUE(rebuilt.open({mmap, false, true, rows, true}).ok());
-        const auto present =
-            purge ? std::vector<bool>{false, kind != 2, false, true}
-                  : std::vector<bool>{kind != 2, false, kind != 2,
-                                      false,     true,  true};
-        for (uint32_t row = 0; row < rows; ++row) {
-          auto result = rebuilt.fetch(row);
-          if (present[row]) {
-            EXPECT_TRUE(result) << row;
-          } else {
-            ASSERT_FALSE(result) << row;
-            EXPECT_EQ(StatusCode::NOT_FOUND, result.error().code());
-          }
-        }
-        ASSERT_TRUE(rebuilt.close().ok());
-      }
-      ASSERT_TRUE(live->close().ok());
-      EXPECT_FALSE(FileHelper::FileExists(file + ".nulls"));
-      EXPECT_EQ(kind == 2 ? 0U : 3U,
-                legacy->debug_get_index()->get_doc_count());
-      ASSERT_TRUE(legacy->close().ok());
-      // Legacy non-nullable fields continue to use their existing read path.
-      VectorColumnIndexer non_nullable(file, field);
-      ASSERT_TRUE(non_nullable.open({mmap, false, true, 4, false}).ok());
-      if (kind != 2) {
-        EXPECT_TRUE(non_nullable.fetch(0));
-        EXPECT_TRUE(non_nullable.fetch(2));
-      }
-      ASSERT_TRUE(non_nullable.close().ok());
+  for (bool nullable : {false, true}) {
+    SCOPED_TRACE(nullable);
+    FileHelper::RemoveDirectory(path);
+    CollectionSchema schema("nullable_legacy");
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "ordinal", DataType::INT32, true))
+                    .ok());
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "vec", DataType::VECTOR_FP32, 16, nullable,
+                        std::make_shared<FlatIndexParams>(MetricType::L2)))
+                    .ok());
+    auto opened = Collection::CreateAndOpen(path, schema, {});
+    ASSERT_TRUE(opened) << opened.error().message();
+    std::vector<Doc> docs(1);
+    docs[0].set_pk("d0");
+    docs[0].set("vec", std::vector<float>(16, 0));
+    auto inserted = (*opened)->insert(docs);
+    ASSERT_TRUE(inserted);
+    ASSERT_TRUE(inserted->at(0).ok());
+    ASSERT_TRUE((*opened)->close().ok());
 
-      // Filling an interior gap on a writable legacy block must reserve its
-      // missing tail before a sidecar covering all four rows is published.
-      ASSERT_TRUE(legacy->open({mmap, false, false, 4, false}).ok());
-      ASSERT_TRUE(legacy->insert(vector, 1).ok());
-      ASSERT_TRUE(legacy->close().ok());
-      ASSERT_TRUE(legacy->open({mmap, false, true, 4, true}).ok());
-      EXPECT_TRUE(legacy->fetch(1));
-      auto trailing = legacy->fetch(3);
-      ASSERT_FALSE(trailing);
-      EXPECT_EQ(StatusCode::NOT_FOUND, trailing.error().code());
-      ASSERT_TRUE(legacy->close().ok());
-      FileHelper::RemoveDirectory(path);
+    // Re-encode a legacy manifest. Leave any sidecar in place to prove
+    // file presence alone cannot authorize opening a nullable vector block.
+    auto manager = VersionManager::Recovery(path);
+    ASSERT_TRUE(manager) << manager.error().message();
+    auto meta = (*manager)->get_current_version().writing_segment_meta();
+    ASSERT_NE(meta, nullptr);
+    for (auto &block : meta->persisted_blocks()) {
+      if (block.type() != BlockType::VECTOR_INDEX) continue;
+      ASSERT_EQ(block.vector_validity(), nullable);
+      block.set_vector_validity(false);
     }
+    ASSERT_TRUE((*manager)->reset_writing_segment_meta(meta).ok());
+    ASSERT_TRUE((*manager)->flush().ok());
+
+    auto reopened = Collection::Open(path, {});
+    if (nullable) {
+      ASSERT_FALSE(reopened);
+      EXPECT_EQ(reopened.error().code(), StatusCode::NOT_SUPPORTED);
+      EXPECT_NE(reopened.error().message().find("original data"),
+                std::string::npos);
+    } else {
+      ASSERT_TRUE(reopened) << reopened.error().message();
+      auto rows = (*reopened)->fetch({"d0"}, std::nullopt, true);
+      ASSERT_TRUE(rows) << rows.error().message();
+      ASSERT_EQ(rows->size(), 1U);
+      const auto &doc = rows->begin()->second;
+      ASSERT_NE(doc, nullptr);
+      // The scalar fetch path omits NULL fields.
+      EXPECT_FALSE(doc->has_value("ordinal"));
+      EXPECT_EQ(doc->get<std::vector<float>>("vec"), std::vector<float>(16, 0));
+      ASSERT_TRUE((*reopened)->close().ok());
+    }
+    FileHelper::RemoveDirectory(path);
   }
 }
 
-TEST_F(NullableVectorStorageTest, MissingOrCorruptNullBitmapIsAnError) {
+TEST_F(NullableVectorStorageTest, InvalidOrMissingBitmapFailsOpen) {
   const std::string path = "test_nullable_corrupt";
   FileHelper::RemoveDirectory(path);
   ASSERT_TRUE(FileHelper::CreateDirectory(path));
@@ -777,28 +709,20 @@ TEST_F(NullableVectorStorageTest, MissingOrCorruptNullBitmapIsAnError) {
   ASSERT_TRUE(indexer.open({true, true}).ok());
   ASSERT_TRUE(indexer.insert_null(0).ok());
   ASSERT_TRUE(indexer.close().ok());
+  EXPECT_EQ(indexer.open({true, false, true, 2}).code(),
+            StatusCode::INTERNAL_ERROR);
+
   ailego::File validity;
   ASSERT_TRUE(validity.open(file + ".nulls", false));
   const char bad = 0;
   ASSERT_EQ(validity.write(0, &bad, 1), 1U);
   validity.close();
-  VectorColumnIndexer corrupt(file, field);
-  EXPECT_EQ(corrupt.open({true, false, true, 1, true}).code(),
+  EXPECT_EQ(indexer.open({true, false, true, 1}).code(),
             StatusCode::INTERNAL_ERROR);
   ASSERT_TRUE(FileHelper::RemoveFile(file + ".nulls"));
-  VectorColumnIndexer missing(file, field);
-  EXPECT_EQ(missing.open({true, false, true, 1, true}).code(),
+  EXPECT_EQ(indexer.open({true, false, true}).code(),
             StatusCode::INTERNAL_ERROR);
   FileHelper::RemoveDirectory(path);
-}
-
-TEST_F(NullableVectorStorageTest, NullBitmapRequirementRoundTripsInManifest) {
-  BlockMeta meta(5, BlockType::VECTOR_INDEX, 0, 3, 4, {"vec"});
-  meta.set_vector_validity(true);
-  std::string encoded;
-  ManifestCodec::EncodeBlockMeta(meta, &encoded);
-  EXPECT_EQ(*ManifestCodec::DecodeBlockMeta(encoded), meta);
-  EXPECT_TRUE(ManifestCodec::DecodeBlockMeta(encoded)->vector_validity());
 }
 
 TEST_F(NullableVectorStorageTest, SparseNullsSurviveReindexAndReopen) {

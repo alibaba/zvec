@@ -4792,6 +4792,12 @@ Status SegmentImpl::load_vector_index_blocks() {
 
       FieldSchema new_field_params =
           *collection_schema_->get_vector_field(column);
+      if (new_field_params.nullable() && !block.vector_validity()) {
+        return Status::NotSupported(
+            "Legacy nullable vector field '", column,
+            "' has no validity metadata. Recreate the collection from the "
+            "original data.");
+      }
 
       auto vector_index_params = std::dynamic_pointer_cast<VectorIndexParams>(
           new_field_params.index_params());
@@ -4827,8 +4833,7 @@ Status SegmentImpl::load_vector_index_blocks() {
       auto vector_indexer =
           std::make_shared<VectorColumnIndexer>(index_path, new_field_params);
       auto s = vector_indexer->open(vector_column_params::ReadOptions{
-          options_.enable_mmap_, false, true, block.doc_count(),
-          block.vector_validity()});
+          options_.enable_mmap_, false, true, block.doc_count()});
       CHECK_RETURN_STATUS(s);
 
       if (block.type_ == BlockType::VECTOR_INDEX) {

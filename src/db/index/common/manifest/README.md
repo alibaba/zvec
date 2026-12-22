@@ -75,8 +75,9 @@ write fields in ascending field-number order to produce canonical bytes.
 
 ### Nullable vector blocks
 
-`BlockMeta` field 7 (`vector_validity`) marks vector blocks that require a
-`<index path>.nulls` sidecar. Missing or corrupt required sidecars are errors.
+Each persisted nullable vector block must set `BlockMeta` field 7
+(`vector_validity`) and have a matching `<index path>.nulls` sidecar.
+A missing, corrupt or mismatched sidecar fails the open.
 
 The sidecar contains `ZVECNL01`, a little-endian uint32 logical row count, a
 portable Roaring bitmap of NULL rows, and a CRC32C of all preceding bytes. A set
@@ -111,13 +112,10 @@ An all-NULL column uses a Flat backing with invalid-key slots even when its
 declared index requires training. The sidecar is flushed and published before
 the manifest references the block.
 
-Opening a legacy nullable block without a sidecar logs a warning and uses the
-manifest's document count. Empty core slots and trailing rows beyond the last
-core slot are recovered as NULL. Stored vectors keep their existing document
-IDs, including any incorrect mappings already written by older binaries. Exact
-recovery of those mappings requires the original data. Rebuilding writes the
-recovered validity into the new block and preserves the source file. If the
-manifest requires validity, a missing or corrupt `.nulls` sidecar is an error.
-Scalar nullable fields and legacy non-nullable vector blocks retain their
-existing read paths.
-Older binaries do not understand the new nullable format.
+Opening a nullable vector block without the manifest flag returns
+`NotSupported`, even if a sidecar exists or the user never inserted a NULL.
+Older writers could lose the original vector-to-document mapping. Recreate
+the collection from the original data. Optimizing or rebuilding the index
+alone cannot recover that mapping. Non-nullable vector blocks and nullable
+scalar fields keep their existing read paths. Older binaries cannot read the
+new nullable format reliably.

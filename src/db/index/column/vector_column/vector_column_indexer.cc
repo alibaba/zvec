@@ -44,8 +44,6 @@ Status VectorColumnIndexer::open(
     if (!status.ok()) return status;
     if (read_options.create_new) {
       status = load_nulls(read_options);
-    } else if (legacy_without_validity_) {
-      status = load_legacy_nulls(read_options.row_count);
     } else if (has_null_bitmap() && index->get_doc_count() != row_count_) {
       status = Status::InternalError(
           "Vector NULL bitmap disagrees with index: ", index_file_path_);
@@ -64,8 +62,7 @@ Status VectorColumnIndexer::create_proxima_index(
     const vector_column_params::ReadOptions &read_options,
     bool use_empty_flat) {
   FieldSchema storage_field(field_schema_);
-  empty_flat_index_ =
-      use_empty_flat && has_null_bitmap() && can_use_empty_flat();
+  empty_flat_index_ = use_empty_flat && has_null_bitmap() && all_null();
   if (empty_flat_index_) {
     auto params = std::dynamic_pointer_cast<VectorIndexParams>(
         field_schema_.index_params());
@@ -132,8 +129,7 @@ Status VectorColumnIndexer::close() {
 }
 
 Status VectorColumnIndexer::ensure_empty_index() {
-  if (has_null_bitmap() && can_use_empty_flat() && !read_only_ &&
-      !empty_flat_index_) {
+  if (has_null_bitmap() && all_null() && !read_only_ && !empty_flat_index_) {
     return recreate_empty_index(true);
   }
   return Status::OK();
@@ -186,7 +182,6 @@ Status VectorColumnIndexer::merge(
     return Status::OK();
   }
   if (read_only_) return Status::InvalidArgument("Index is not writable");
-  if (auto status = pad_legacy_target(); !status.ok()) return status;
 
   auto engine_filter =
       ProximaEngineHelper::convert_to_engine_filter(filter.get());
@@ -224,10 +219,8 @@ Status VectorColumnIndexer::merge(
     }
     if (added_vectors == 0) {
       if (merged_rows > row_count_) {
-        if (can_use_empty_flat() && !empty_flat_index_) {
-          auto status = recreate_empty_index(true);
-          if (!status.ok()) return status;
-        }
+        auto status = ensure_empty_index();
+        if (!status.ok()) return status;
         if (index->add({core_interface::NullVector{}}, merged_rows - 1) != 0)
           return Status::InternalError(
               "Failed to append NULL vector documents");
@@ -236,7 +229,6 @@ Status VectorColumnIndexer::merge(
         return Status::InternalError("NULL vector merge lost document slots");
       null_rows_ = std::move(merged_nulls);
       row_count_ = merged_rows;
-      legacy_without_validity_ = false;
       nulls_dirty_ = true;
       return Status::OK();
     }
@@ -245,39 +237,10 @@ Status VectorColumnIndexer::merge(
       if (!status.ok()) return status;
     }
   }
-  // Old indexes omitted trailing NULLs. Keep the encoded source untouched
-  // and insert its missing rows before the next source's first document.
-  std::vector<std::unique_ptr<ailego::StagedPath>> padding_files;
   std::vector<core_interface::Index::Pointer> engine_indexers;
   for (const auto &source : indexers) {
     if (source->index_file_path() == index_file_path()) continue;
     engine_indexers.push_back(source->index);
-    if (!source->legacy_without_validity_) continue;
-    const auto physical_rows = source->index->get_doc_count();
-    if (physical_rows == source->row_count()) continue;
-
-    auto path = std::make_unique<ailego::StagedPath>();
-    if (!path->prepare(index_file_path_))
-      return Status::InternalError("Cannot prepare legacy vector padding");
-    FieldSchema flat(source->field_schema_);
-    flat.set_nullable(false);
-    // Keep the stored precision: sparse FP16 sources in particular cannot
-    // merge with a Flat padding source declared as unencoded FP32.
-    if (flat.index_type() != IndexType::FLAT) {
-      auto params =
-          std::static_pointer_cast<VectorIndexParams>(flat.index_params());
-      flat.set_index_params(MakeDefaultQuantVectorIndexParams(
-          params->metric_type(), params->quantize_type(),
-          params->quantizer_param()));
-    }
-    VectorColumnIndexer padding(path->path(), flat);
-    auto status = padding.open({true, true});
-    if (!status.ok()) return status;
-    const uint32_t missing = source->row_count() - physical_rows;
-    if (padding.index->add({core_interface::NullVector{}}, missing - 1) != 0)
-      return Status::InternalError("Cannot allocate legacy vector padding");
-    padding_files.push_back(std::move(path));
-    engine_indexers.push_back(std::move(padding.index));
   }
   if (index->merge(engine_indexers, *engine_filter, engine_options) != 0)
     return Status::InternalError("Failed to merge index");
@@ -286,7 +249,6 @@ Status VectorColumnIndexer::merge(
       return Status::InternalError("Vector merge lost document slots");
     null_rows_ = std::move(merged_nulls);
     row_count_ = merged_rows;
-    legacy_without_validity_ = false;
     nulls_dirty_ = true;
   }
   return Status::OK();
@@ -305,7 +267,6 @@ Status VectorColumnIndexer::insert(
   auto engine_vector_data =
       ProximaEngineHelper::convert_to_engine_vector(vector_data, is_sparse_);
   if (!engine_vector_data) return engine_vector_data.error();
-  if (auto status = pad_legacy_target(); !status.ok()) return status;
   if (empty_flat_index_) {
     auto status = recreate_empty_index(false);
     if (!status.ok()) return status;
@@ -321,7 +282,6 @@ Status VectorColumnIndexer::insert(
     if (doc_id > row_count_) null_rows_.addRange(row_count_, doc_id);
     null_rows_.remove(doc_id);
     row_count_ = std::max(row_count_, doc_id + 1);
-    legacy_without_validity_ = false;
     nulls_dirty_ = true;
   }
   return Status::OK();
