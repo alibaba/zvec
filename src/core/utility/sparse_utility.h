@@ -43,45 +43,6 @@ struct SparseSegmentInfo {
       : seg_id_{seg_id}, vec_cnt_{vec_cnt} {}
 };
 
-struct VectorItem {
-  key_t pkey_{0};
-  std::vector<uint8_t> vec_{};
-  // TODO: drop support for hybrid vectors
-  std::string sparse_buffer_{};
-  uint32_t sparse_unit_size_{0};
-  // True when vec_ holds the original-format vector and the target streamer
-  // still has to convert/quantize it (source and target layouts differ).
-  bool needs_convert_{false};
-
-  VectorItem() = default;
-  VectorItem(key_t pkey, std::vector<uint8_t> vec)
-      : pkey_(pkey), vec_(std::move(vec)) {}
-  VectorItem(key_t pkey, std::vector<uint8_t> vec, bool needs_convert)
-      : pkey_(pkey), vec_(std::move(vec)), needs_convert_{needs_convert} {}
-  // TODO: drop support for hybrid vectors
-  VectorItem(key_t pkey, std::vector<uint8_t> vec, std::string sparse_buffer,
-             uint32_t sparse_unit_size)
-      : pkey_(pkey),
-        vec_(std::move(vec)),
-        sparse_buffer_(std::move(sparse_buffer)),
-        sparse_unit_size_{sparse_unit_size} {}
-};
-
-struct SparseVectorItem {
-  key_t pkey_{0};
-  std::vector<uint32_t> sparse_indices_{};
-  std::string sparse_values_{};
-  bool needs_convert_{false};
-
-  SparseVectorItem() = default;
-  SparseVectorItem(key_t pkey, std::vector<uint32_t> sparse_indices,
-                   std::string sparse_values, bool needs_convert)
-      : pkey_(pkey),
-        sparse_indices_(std::move(sparse_indices)),
-        sparse_values_(std::move(sparse_values)),
-        needs_convert_(needs_convert) {}
-};
-
 // Internal capability for converted holders that retain the source's holes.
 struct SparseSlotAccess {
   virtual ~SparseSlotAccess() = default;

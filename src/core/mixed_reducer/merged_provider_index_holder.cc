@@ -2153,27 +2153,22 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         this->set_status(IndexError_Canceled);
         return this->status();
       }
-      const uint64_t key = iter->key();
-      if (iter->status() != 0) {
-        this->set_status(iter->status());
+      MergeSlot slot;
+      if (const int ret = slot.read(*iter, ordinal, source.logical_id_base,
+                                    output_base_.has_value());
+          ret != 0) {
+        this->set_status(ret);
         return this->status();
       }
-      const bool is_null = output_base_ && key == UINT64_MAX;
-      const uint64_t doc_id = is_null ? ordinal : key;
-      if (doc_id >
-          std::numeric_limits<uint64_t>::max() - source.logical_id_base) {
-        this->set_status(IndexError_Overflow);
-        return this->status();
-      }
+      const uint64_t key = slot.key;
       key_hash.update(ordinal, key);
 
       if (ordinal == 0) source.first_key = key;
-      if (source.consecutive_keys &&
-          (is_null || key < ordinal || key - ordinal != source.first_key)) {
+      if (source.consecutive_keys && (slot.is_null || key < ordinal ||
+                                      key - ordinal != source.first_key)) {
         source.consecutive_keys = false;
       }
-      const bool keep_item =
-          !has_filter_ || !filter(source.logical_id_base + doc_id);
+      const bool keep_item = !has_filter_ || !filter(slot.filter_id);
       if (has_filter_) {
         if (!source.wide_ordinals &&
             ordinal > std::numeric_limits<uint32_t>::max()) {
@@ -2205,7 +2200,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         }
         ++kept_slots;
       }
-      if (keep_item && is_null) {
+      if (keep_item && slot.is_null) {
         source.has_retained_nulls = true;
         ++source_kept;
       } else if (keep_item) {

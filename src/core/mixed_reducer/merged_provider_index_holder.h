@@ -38,6 +38,26 @@ class Quantizer;
 }  // namespace turbo
 namespace core {
 
+// A NULL slot has no key, but its ordinal still identifies a filter row.
+// Native holders use their original keys, including on the batch build path.
+struct MergeSlot {
+  uint64_t key{};
+  uint64_t filter_id{};
+  bool is_null{};
+
+  template <typename Iterator>
+  int read(const Iterator &iter, size_t ordinal, uint64_t base,
+           bool document_slots) {
+    key = iter.key();
+    if (const int ret = iter.status(); ret != 0) return ret;
+    is_null = document_slots && key == UINT64_MAX;
+    const uint64_t id = is_null ? ordinal : key;
+    if (id > UINT64_MAX - base) return IndexError_Overflow;
+    filter_id = base + id;
+    return 0;
+  }
+};
+
 /*! A multi-pass holder that presents multiple source providers as one dense
  *  sequence. Ordinal readers fetch source rows on demand.
  */
