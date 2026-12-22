@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <optional>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/core/framework/index_builder.h>
@@ -373,6 +374,10 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
   void label(const char *vectors, size_t element_size, uint32_t first_id,
              size_t count);
+  bool should_budget_attempt(const IndexHolder *holder) const;
+  const std::string &build_path(bool budgeted) const;
+  int train_centroids(const IndexTrainer::Pointer &trainer,
+                      bool budget_attempt);
   void clear_build_data();
   size_t label_count(size_t centroid) const;
   int read_label(size_t centroid, size_t index, uint32_t *id) const;
@@ -424,6 +429,10 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   uint32_t thread_count_{0};
   uint32_t sample_count_{0};
   float sample_ratio_{0.0};
+  bool requested_budget_workspace_{false};
+  std::optional<bool> paged_build_override_;
+  std::string default_storage_path_;
+  // Only successful build state survives until the last dump.
   bool budget_workspace_{false};
   std::string training_storage_path_;
   uint32_t block_vector_count_{kDefaultBlockCount};

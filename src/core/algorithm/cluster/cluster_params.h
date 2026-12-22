@@ -26,6 +26,9 @@ inline const std::string GENERAL_THREAD_COUNT =
 // Nonempty only for a build that opted in to Buffer Pool workspaces.
 inline const std::string CLUSTER_TRAINING_STORAGE_PATH =
     "zvec.cluster.training.storage_path";
+// Only a location hint once the ordinary spill threshold is exceeded.
+inline const std::string CLUSTER_DEFAULT_STORAGE_PATH =
+    "zvec.cluster.default_storage_path";
 // True when cluster workspaces should be charged against MemoryLimitPool.
 inline const std::string CLUSTER_BUDGET_WORKSPACE =
     "zvec.cluster.budget_workspace";

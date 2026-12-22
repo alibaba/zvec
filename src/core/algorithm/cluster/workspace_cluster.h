@@ -33,12 +33,17 @@ inline void StripClusterWorkspace(ailego::Params &parent,
   if (!value || !value->compatible<ailego::Params>()) return;
   auto &params = value->cast<ailego::Params>();
   params.erase(CLUSTER_TRAINING_STORAGE_PATH);
+  params.erase(CLUSTER_DEFAULT_STORAGE_PATH);
   params.erase(CLUSTER_BUDGET_WORKSPACE);
   StripClusterWorkspace(params, STRATIFIED_CLUSTER_FIRST_PARAMS);
   StripClusterWorkspace(params, STRATIFIED_CLUSTER_SECOND_PARAMS);
 }
 
 inline void StripBuilderWorkspace(ailego::Params &params) {
+  params.erase(CLUSTER_BUDGET_WORKSPACE);
+  params.erase(CLUSTER_TRAINING_STORAGE_PATH);
+  params.erase(CLUSTER_DEFAULT_STORAGE_PATH);
+  params.erase(PARAM_IVF_BUILDER_PAGED_BUILD);
   constexpr size_t kMaxClusterLevels = 2;
   // Both supported levels may be configured even for a single-level build.
   for (size_t i = 1; i <= kMaxClusterLevels; ++i) {

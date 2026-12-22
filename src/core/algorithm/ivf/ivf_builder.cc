@@ -199,7 +199,12 @@ int IVFBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
   quantized_meta_.set_reformer(std::string(), 0, ailego::Params());
   quantized_meta_.set_converter(std::string(), 0, ailego::Params());
   params_ = params;
-  budget_workspace_ = params.get_as_bool(CLUSTER_BUDGET_WORKSPACE);
+  requested_budget_workspace_ = params.get_as_bool(CLUSTER_BUDGET_WORKSPACE);
+  if (params.has(PARAM_IVF_BUILDER_PAGED_BUILD))
+    paged_build_override_ = params.get_as_bool(PARAM_IVF_BUILDER_PAGED_BUILD);
+  default_storage_path_ = params.get_as_string(CLUSTER_DEFAULT_STORAGE_PATH);
+  params_.erase(CLUSTER_DEFAULT_STORAGE_PATH);
+  params_.erase(PARAM_IVF_BUILDER_PAGED_BUILD);
   training_storage_path_ = params.get_as_string(CLUSTER_TRAINING_STORAGE_PATH);
   params_.erase(CLUSTER_TRAINING_STORAGE_PATH);
   params_.erase(CLUSTER_BUDGET_WORKSPACE);
@@ -327,7 +332,9 @@ int IVFBuilder::cleanup() {
   cluster_class_.clear();
   converter_class_.clear();
   cluster_params_.clear();
-  budget_workspace_ = false;
+  requested_budget_workspace_ = false;
+  paged_build_override_.reset();
+  default_storage_path_.clear();
   training_storage_path_.clear();
 
   clear_build_data();
@@ -376,8 +383,7 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
 
   // Capture the input policy before conversion can replace the holder. Keep
   // it local to this attempt so retries can use a different input backend.
-  const bool budgeted = ShouldBudgetWorkspace(holder.get()) &&
-                        ailego::MemoryLimitPool::get_instance().capacity() != 0;
+  const bool budgeted = should_budget_attempt(holder.get());
   IndexConverter::Pointer candidate_converter;
   IndexMeta candidate_meta = converted_meta_;
   if (converter_) {
@@ -426,7 +432,7 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
     }
   });
 
-  ret = this->train(trainer);
+  ret = train_centroids(trainer, budgeted);
   ivf_check_error_code(ret);
 
   stats_.set_trained_costtime(timer.milli_seconds());
@@ -439,7 +445,12 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
   return IndexError_NoMemory;
 }
 
-int IVFBuilder::train(const IndexTrainer::Pointer &trainer) try {
+int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
+  return train_centroids(trainer, should_budget_attempt(nullptr));
+}
+
+int IVFBuilder::train_centroids(const IndexTrainer::Pointer &trainer,
+                                bool budget_attempt) try {
   LOG_DEBUG("Begin IVFBuilder::train by trainer");
   ailego::ElapsedTime timer;
 
@@ -506,8 +517,9 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) try {
   int ret = centroid_index->init(centroid_meta, params_);
   ivf_check_error_code(ret);
 
-  ret = centroid_index->build(centroids, budgeted || budget_workspace_,
-                              training_storage_path_);
+  const bool charge_centroids = budgeted || budget_attempt;
+  const auto &path = build_path(charge_centroids);
+  ret = centroid_index->build(centroids, charge_centroids, path);
   ivf_check_with_msg(ret, "Failed to build centroid index");
 
   IVFCentroidIndex::Pointer searcher_centroid_index;
@@ -525,8 +537,7 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) try {
     ret = searcher_centroid_index->init(centroid_meta, params_);
     ivf_check_error_code(ret);
 
-    ret = searcher_centroid_index->build(
-        centroids, budgeted || budget_workspace_, training_storage_path_);
+    ret = searcher_centroid_index->build(centroids, charge_centroids, path);
     ivf_check_with_msg(ret, "Failed to build centroid index");
   }
 
@@ -542,7 +553,23 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) try {
   return IndexError_NoMemory;
 }
 
+bool IVFBuilder::should_budget_attempt(const IndexHolder *holder) const {
+  if (!training_storage_path_.empty()) return true;
+  return (requested_budget_workspace_ || ShouldBudgetWorkspace(holder)) &&
+         ailego::MemoryLimitPool::get_instance().capacity() != 0;
+}
+
+const std::string &IVFBuilder::build_path(bool budgeted) const {
+  static const std::string resident;
+  if (!budgeted ||
+      !paged_build_override_.value_or(!training_storage_path_.empty()))
+    return resident;
+  return training_storage_path_.empty() ? default_storage_path_
+                                        : training_storage_path_;
+}
+
 void IVFBuilder::clear_build_data() {
+  budget_workspace_ = false;
   labels_.clear();
   label_records_ = IVFBuildRecords();
   decltype(label_offsets_)().swap(label_offsets_);
@@ -586,19 +613,11 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   }
 
   clear_build_data();
-  const bool requested = budget_workspace_;
-  budget_workspace_ =
-      requested || (ShouldBudgetWorkspace(holder.get()) &&
-                    ailego::MemoryLimitPool::get_instance().capacity() != 0);
+  budget_workspace_ = should_budget_attempt(holder.get());
   AILEGO_DEFER([&]() {
-    if (state_ != BUILT) {
-      clear_build_data();
-      budget_workspace_ = requested;
-    }
+    if (state_ != BUILT) clear_build_data();
   });
-
-  // Adapting the input for ordinal access can lose its storage policy.
-  const bool budgeted = requested || ShouldBudgetWorkspace(holder.get());
+  const auto &path = build_path(budget_workspace_);
 
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
   // iterator pointers may be transient, so merely retaining them is unsafe.
@@ -606,7 +625,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   auto *ordinal_holder = dynamic_cast<OrdinalAccessHolder *>(holder.get());
   // BP centroid transforms preserve ordinal order. Keep the original input
   // for encoding and use the transformed view only for assignment.
-  const bool paged = budget_workspace_ && !training_storage_path_.empty();
+  const bool paged = !path.empty();
   const bool preserves_order = converter_class_ == kMipsConverterName ||
                                converter_class_ == "CosineFp32Converter" ||
                                converter_class_ == "CosineHalfFloatConverter";
@@ -649,8 +668,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       return IndexError_NoMemory;
     }
     if (!borrows_source && paged) {
-      ret = holder_->enable_buffered_storage(training_storage_path_,
-                                             holder->count());
+      ret = holder_->enable_buffered_storage(path, holder->count());
       if (ret != 0) return ret;
     } else {
       ret = holder_->reserve(holder->count(), budget_workspace_);
@@ -705,8 +723,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       (source_holder_ ? source_holder_->count() : holder_->count()))
     return IndexError_Mismatch;
   if (budget_workspace_) {
-    const int status =
-        label_records_.init(converted_holder->count(), training_storage_path_);
+    const int status = label_records_.init(converted_holder->count(), path);
     if (status != 0) return status;
     label_offsets_.assign(centroid_index_->centroids_count() + 1, 0);
   } else {
@@ -730,7 +747,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   }
 
-  ret = this->prepare_quantizer(threads.get(), budgeted);
+  ret = this->prepare_quantizer(threads.get(), budget_workspace_);
   ivf_check_error_code(ret);
 
   stats_.set_built_costtime(timer.milli_seconds());
@@ -964,6 +981,14 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params, bool budgeted) {
     auto level = cluster_params_[i - 1];
     if (budgeted && !level.has(CLUSTER_BUDGET_WORKSPACE))
       level.set(CLUSTER_BUDGET_WORKSPACE, true);
+    if (budgeted && level.get_as_bool(CLUSTER_BUDGET_WORKSPACE) &&
+        !level.has(CLUSTER_TRAINING_STORAGE_PATH) &&
+        !level.has(CLUSTER_DEFAULT_STORAGE_PATH)) {
+      if (!training_storage_path_.empty())
+        level.set(CLUSTER_TRAINING_STORAGE_PATH, training_storage_path_);
+      else if (!default_storage_path_.empty())
+        level.set(CLUSTER_DEFAULT_STORAGE_PATH, default_storage_path_);
+    }
     params.set(level_params_key, std::move(level));
   }
   params.set(STRATIFIED_TRAINER_CLASS_NAME, cluster_class_);
@@ -1225,7 +1250,8 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
     return IndexError_NoMemory;
   }
 
-  ret = ivf_dumper->reserve_keys(stats_.built_count(), training_storage_path_);
+  const auto &path = build_path(budget_workspace_);
+  ret = ivf_dumper->reserve_keys(stats_.built_count(), path);
   ivf_check_error_code(ret);
 
   // A second pass over the same posting order avoids retaining a second
@@ -1282,12 +1308,11 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
     ivf_check_error_code(ret);
   } else {
     if (store_original_features_) {
-      if (budget_workspace_ && !training_storage_path_.empty()) {
+      if (!path.empty()) {
         if (stats_.built_count() > SIZE_MAX / sizeof(uint32_t))
           return IndexError_Overflow;
         ret = TemporaryBufferStorage::CreateWithDefault(
-            training_storage_path_, "ivf-ids",
-            stats_.built_count() * sizeof(uint32_t), &id_file);
+            path, "ivf-ids", stats_.built_count() * sizeof(uint32_t), &id_file);
         ivf_check_error_code(ret);
       } else {
         dumped_ids.reserve(stats_.built_count());

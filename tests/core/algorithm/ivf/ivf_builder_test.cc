@@ -14,6 +14,7 @@
 #include "ivf_builder.h"
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -79,6 +80,70 @@ void IVFBuilderTest::prepare_index_holder(uint32_t base_key, uint32_t num) {
   }
 
   holder_.reset(holder);
+}
+
+TEST_F(IVFBuilderTest, DefaultTrainingDirectoryDoesNotForceOrEnablePaging) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto path = IVFUtility::GenerateRandomPath("ivf-training-hint");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  params_.set(PARAM_IVF_BUILDER_PAGED_BUILD, false);
+  params_.set(CLUSTER_DEFAULT_STORAGE_PATH, path + "/scratch");
+  params_.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "OptKmeansCluster");
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
+  dimension_ = 512;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  // The parent directory is created only on a real spill. The ordinary
+  // holder does not request budgeted training on its own.
+  for (int mode = 0; mode < 4; ++mode) {
+    SCOPED_TRACE(mode);
+    prepare_index_holder(100, mode == 1 ? 32 : 4096);
+    auto params = params_;
+    params.set(CLUSTER_BUDGET_WORKSPACE, mode != 0);
+    if (mode == 2) {
+      Params child;
+      child.set(CLUSTER_BUDGET_WORKSPACE, false);
+      params.set(PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1", child);
+    }
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params));
+    ASSERT_EQ(0, builder.train(threads_, holder_));
+    EXPECT_EQ(mode == 3, std::filesystem::is_directory(path));
+    ASSERT_NE(nullptr, builder.centroid_index()->data());
+  }
+}
+
+TEST_F(IVFBuilderTest, PagingOverrideDoesNotLeakToPublishedMetadata) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  prepare_index_holder(100, 64);
+  const auto path = IVFUtility::GenerateRandomPath("ivf-no-paged-dump");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, path + ".train");
+  params_.set(CLUSTER_DEFAULT_STORAGE_PATH, path + ".default");
+  params_.set(PARAM_IVF_BUILDER_PAGED_BUILD, false);
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(threads_, holder_));
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  IndexMeta saved;
+  ASSERT_EQ(0, IndexHelper::DeserializeFromStorage(storage.get(), &saved));
+  const auto &params = saved.builder_params();
+  EXPECT_FALSE(params.has(PARAM_IVF_BUILDER_PAGED_BUILD));
+  EXPECT_FALSE(params.has(CLUSTER_DEFAULT_STORAGE_PATH));
+  EXPECT_FALSE(params.has(CLUSTER_TRAINING_STORAGE_PATH));
+  EXPECT_FALSE(params.has(CLUSTER_BUDGET_WORKSPACE));
 }
 
 TEST_F(IVFBuilderTest, BufferedAssignmentAndDumpRetryAfterBudgetPressure) {

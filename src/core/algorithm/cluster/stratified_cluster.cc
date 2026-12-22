@@ -185,6 +185,7 @@ class StratifiedCluster : public WorkspaceCluster {
     meta_ = meta;
     has_budget_workspace_ = false;
     budget_workspace_ = false;
+    default_path_.clear();
     has_training_path_ = false;
     training_path_.clear();
     this->update_params(params);
@@ -271,10 +272,14 @@ class StratifiedCluster : public WorkspaceCluster {
     if (has_budget_workspace_ && !merged.has(CLUSTER_BUDGET_WORKSPACE)) {
       merged.set(CLUSTER_BUDGET_WORKSPACE, budget_workspace_);
     }
-    if (has_training_path_ && !merged.has(CLUSTER_TRAINING_STORAGE_PATH) &&
+    if (!merged.has(CLUSTER_TRAINING_STORAGE_PATH) &&
+        !merged.has(CLUSTER_DEFAULT_STORAGE_PATH) &&
         (!merged.has(CLUSTER_BUDGET_WORKSPACE) ||
          merged.get_as_bool(CLUSTER_BUDGET_WORKSPACE))) {
-      merged.set(CLUSTER_TRAINING_STORAGE_PATH, training_path_);
+      if (has_training_path_)
+        merged.set(CLUSTER_TRAINING_STORAGE_PATH, training_path_);
+      else if (!default_path_.empty())
+        merged.set(CLUSTER_DEFAULT_STORAGE_PATH, default_path_);
     }
     return merged;
   }
@@ -295,6 +300,7 @@ class StratifiedCluster : public WorkspaceCluster {
   bool budget_workspace_{false};
   bool has_training_path_{false};
   std::string training_path_{};
+  std::string default_path_;
   std::string first_cluster_class_{"OptKmeansCluster"};
   std::string second_cluster_class_{"OptKmeansCluster"};
   ailego::Params first_cluster_params_{};
@@ -675,6 +681,7 @@ void StratifiedCluster::update_params(const ailego::Params &params) {
     has_budget_workspace_ = true;
     params.get(CLUSTER_BUDGET_WORKSPACE, &budget_workspace_);
   }
+  params.get(CLUSTER_DEFAULT_STORAGE_PATH, &default_path_);
   if (params.has(CLUSTER_TRAINING_STORAGE_PATH)) {
     has_training_path_ = true;
     params.get(CLUSTER_TRAINING_STORAGE_PATH, &training_path_);

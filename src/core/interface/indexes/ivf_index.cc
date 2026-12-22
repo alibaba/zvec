@@ -193,7 +193,7 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
   const bool budgeted_quantizer =
       quantizer &&
       quantizer->memory_policy() == ailego::AllocationBudget::kWorkspace;
-  reset_query_contexts(storage->name() == "ChunkReadStorage" ||
+  reset_query_contexts(core::IsBufferPoolStorage(storage) ||
                        budgeted_quantizer);
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
@@ -374,7 +374,7 @@ int IVFIndex::train() try {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (buffered_input_) buffered_input_->reset_status();
   if (build_stage_ == BuildStage::kCollecting) {
-    if (!builder_ || (storage_ && storage_->name() == "ChunkReadStorage")) {
+    if (!builder_ || core::IsBufferPoolStorage(storage_)) {
       const int ret = reset_builder();
       if (ret != 0) return ret;
     }
@@ -426,11 +426,15 @@ int IVFIndex::reset_builder() {
     if (ret != 0) return ret;
   }
   ailego::Params params = proxima_index_params_;
-  if (storage_ && storage_->name() == "ChunkReadStorage") {
+  if (core::IsBufferPoolStorage(storage_) &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0) {
     params.set(core::CLUSTER_BUDGET_WORKSPACE, true);
-    if (buffered_input_) {
-      params.set(core::CLUSTER_TRAINING_STORAGE_PATH, file_path_ + ".train");
-    }
+    // Training scratch dies before publication. A paged build can still
+    // need its files after FileDumper truncates an existing target.
+    if (!file_path_.empty())
+      params.set(core::CLUSTER_DEFAULT_STORAGE_PATH, file_path_ + ".train");
+    params.set(core::PARAM_IVF_BUILDER_PAGED_BUILD,
+               !TargetPathExistsForOverwrite(file_path_));
   }
   int ret = next_builder->init(meta, params, quantizer);
   if (ret != 0) {
