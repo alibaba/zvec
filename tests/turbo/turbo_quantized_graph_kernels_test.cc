@@ -147,7 +147,9 @@ TEST(QuantizedGraphKernels, ScanSpecializationsMatchIndependentAccumulator) {
                                       sums.data(), n);
       for (size_t j = 0; j < sums.size(); ++j) {
         EXPECT_EQ(float(sums[j]), actual[j]);
-        if (trial == 0) EXPECT_EQ(int32_t(n / 4 * 255), sums[j]);
+        if (trial == 0) {
+          EXPECT_EQ(int32_t(n / 4 * 255), sums[j]);
+        }
         add[j] = value(random);
         scale[j] = value(random);
       }

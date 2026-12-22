@@ -144,7 +144,7 @@ TEST(QuantizedGraphFramework, BuildDumpAndQueryThroughBothReaders) {
   if (!QuantizedGraphSupported()) GTEST_SKIP();
   for (bool cosine : {false, true}) {
     const size_t n = 48, dim = 16;
-    const uint64_t base = uint64_t{1} << 40;
+    constexpr uint64_t base = uint64_t{1} << 40;
     IndexMeta meta(IndexMeta::DT_FP32, dim);
     if (cosine) meta.set_metric("Cosine", 0, ailego::Params{});
     auto x = vectors(n, dim);
@@ -233,7 +233,7 @@ TEST(QuantizedGraphFramework, BuildDumpAndQueryThroughBothReaders) {
         EXPECT_FLOAT_EQ(ctx->result(i)[j].score(), sc->result(i)[j].score());
       }
     }
-    sc->set_filter([base](uint64_t key) { return key == base; });
+    sc->set_filter([](uint64_t key) { return key == base; });
     sc->set_threshold(1e-5f);
     ASSERT_EQ(0, stream->search_impl(x.data(), qm, sc));
     EXPECT_TRUE(sc->result().empty());

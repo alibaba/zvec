@@ -20,6 +20,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <turbo/preprocessor/quantized_graph_rotator/quantized_graph_rotator.h>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
 #include <turbo/quantizer/quantized_graph_quantizer/quantized_graph_quantizer.h>
 #include "algorithm/quantized_graph/quantized_graph_integer_router.h"
 #include "algorithm/quantized_graph/quantized_graph_router_builder.h"
@@ -87,7 +88,7 @@ TEST(QuantizedGraphRotatorViews, RejectsInvalidShape) {
 #if RABITQ_SUPPORTED
 TEST(QuantizedGraphRotatorViews,
      RouterLoadValidatesMeanTransformAndGraphTogether) {
-  if (!__builtin_cpu_supports("avx512vnni")) GTEST_SKIP();
+  if (!quantized_graph_search_supported()) GTEST_SKIP();
   using Builder = core::QuantizedGraphRouterBuilder;
   struct Graph {
     bool valid(uint32_t id) const {

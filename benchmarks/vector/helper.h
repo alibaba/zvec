@@ -18,6 +18,7 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <typeinfo>
 #include <ailego/container/bitmap.h>
 #include <ailego/parallel/lock.h>
 #include <zvec/ailego/hash/crc32c.h>
@@ -77,11 +78,14 @@ inline bool parse_tool_query_cases(
     LOG_ERROR("QueryConfig.QueryParams must be a nonempty sequence");
     return false;
   }
+  const auto *base_param = base.get();
   for (const auto &entry : grid) {
     if (!entry.IsScalar()) return false;
     auto param = core_interface::IndexFactory::QueryParamDeserializeFromJson<
         core_interface::BaseIndexQueryParam>(entry.as<std::string>());
-    if (!param || typeid(*param) != typeid(*base)) return false;
+    const auto *query_param = param.get();
+    if (!query_param || typeid(*query_param) != typeid(*base_param))
+      return false;
     param->refiner_param = base->refiner_param;
     cases.push_back(std::move(param));
   }
