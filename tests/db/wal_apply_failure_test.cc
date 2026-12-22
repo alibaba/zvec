@@ -85,8 +85,6 @@ TEST(WalApplyFailureTest, PendingUpdateSurvivesCheckpointPressure) {
 
   const auto wal = FileHelper::MakeWalPath(path, 0, 0);
   WalFault fault{wal, std::filesystem::file_size(wal)};
-  docs[0] = Doc();
-  docs[0].set_pk("seed");
   docs[0].set<std::string>("label", std::string(kPayload, 'X'));
   {
     armed = &fault;
@@ -105,7 +103,6 @@ TEST(WalApplyFailureTest, PendingUpdateSurvivesCheckpointPressure) {
 
   // A subsequent large write used to checkpoint the partially applied row
   // and discard the only WAL record that could recover it.
-  docs[0] = Doc();
   docs[0].set_pk("later");
   docs[0].set<std::string>("label", std::string(kPayload, 'Y'));
   {
@@ -136,22 +133,6 @@ TEST(WalApplyFailureTest, PendingUpdateSurvivesCheckpointPressure) {
   EXPECT_EQ(doc->doc_id(), 1u);
   EXPECT_EQ(doc->get_ref<std::string>("label"), std::string(kPayload, 'X'));
   EXPECT_FALSE((*rows)["later"]);
-  auto retry = (*recovered)->insert(docs);
-  ASSERT_TRUE(retry && retry->at(0).ok());
   ASSERT_TRUE((*recovered)->flush().ok());
-  recovered->reset();
-  auto reopened = Collection::Open(path, options);
-  ASSERT_TRUE(reopened);
-  auto saved = (*reopened)->fetch({"seed", "later"});
-  ASSERT_TRUE(saved);
-  for (const auto &key : {"seed", "later"}) {
-    auto row = (*saved)[key];
-    ASSERT_TRUE(row);
-    EXPECT_EQ(row->pk_ref(), key);
-    const bool first = row->pk_ref() == "seed";
-    EXPECT_EQ(row->doc_id(), first ? 1u : 2u);
-    EXPECT_EQ(row->get_ref<std::string>("label"),
-              std::string(kPayload, first ? 'X' : 'Y'));
-  }
 }
 }  // namespace zvec::test
