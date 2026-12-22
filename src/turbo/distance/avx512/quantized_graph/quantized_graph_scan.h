@@ -37,7 +37,9 @@ QuantizedGraphScan(const uint8_t *codes, const uint8_t *lut, size_t dimension,
     const size_t slice = (padded_dim - dim < 1024) ? padded_dim - dim : 1024;
     __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
     __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 4
+#endif
     for (size_t offset = dim * 4; offset < (dim + slice) * 4; offset += 64) {
       const __m512i c = _mm512_loadu_si512(codes + offset);
       const __m512i table = _mm512_loadu_si512(lut + offset);
