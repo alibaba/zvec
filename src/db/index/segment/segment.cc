@@ -628,7 +628,6 @@ class SegmentImpl : public Segment,
   // doc_ids_mtx_ while acquiring any other lock or awaiting FTS iterators.
   mutable std::shared_mutex doc_ids_mtx_;
   // Maps segment-local doc ID (array index) to global doc ID (stored value)
-  ailego::MemoryReservation doc_ids_memory_;
   std::vector<uint64_t> doc_ids_;
 
   // Only valid for a read-only collection; queries never modify this flag.
@@ -1175,18 +1174,13 @@ Status SegmentImpl::prepare_forward(const Doc &doc,
     auto s = init_memory_components();
     CHECK_RETURN_STATUS(s);
   }
-  // Reserve before appending the WAL. The old backing stays charged until
-  // reserve() succeeds, and push_back() can publish the ID without growing.
+  // Reserve before WAL append so publishing the ID cannot allocate. As in
+  // load_persist_scalar_blocks(), the segment's ID map outlives the write buffer.
   if (doc_ids_.size() == doc_ids_.capacity()) {
     if (doc_ids_.size() > doc_ids_.max_size() / 2) throw std::bad_alloc();
     const size_t count = std::max<size_t>(1, doc_ids_.size() * 2);
-    ailego::MemoryReservation next;
-    detail::reclaim_parquet_budget(count * sizeof(uint64_t));
-    next.add_for_allocation<false>(count * sizeof(uint64_t), [&] {
-      std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
-      doc_ids_.reserve(count);
-    });
-    doc_ids_memory_.swap(next);
+    std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+    doc_ids_.reserve(count);
   }
   // seg_mtx_ protects the next ID. Keep the predecessor in the UPDATE WAL.
   auto row = memory_store_->prepare_insert(doc, doc_id_allocator_.load());

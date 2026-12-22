@@ -36,6 +36,7 @@
 #include <zvec/db/config.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/global_resource.h"
 #include "db/common/unpublished_artifact_guard.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/storage/bufferpool_forward_store.h"
@@ -2680,6 +2681,132 @@ TEST_P(ParquetReadBudgetTest, AutoFlushRejectsWritesBeforeUnrecoverableWal) {
 }
 
 #if GTEST_HAS_DEATH_TEST
+TEST_P(ParquetReadBudgetTest, ReplayDoesNotChargePersistedDocIds) {
+  // The live writer has spare ID slots. Reopen reserves exactly the persisted
+  // count, so replaying one more row grows the ID array to 768 KiB.
+  constexpr int kRows = 48 * 1024;
+  constexpr size_t kHeadroom = 512 * 1024;
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        CollectionSchema schema("replay_ids");
+        schema.add_field(std::make_shared<FieldSchema>("n", DataType::INT32));
+        auto created = Collection::CreateAndOpen(
+            path_, schema, CollectionOptions{false, false});
+        if (!created) std::_Exit(11);
+        std::vector<Doc> docs(1024);
+        for (int i = 0; i < kRows; i += 1024) {
+          for (int j = 0; j < 1024; ++j) {
+            docs[j].set_pk("k" + std::to_string(i + j));
+            docs[j].set<int32_t>("n", i + j);
+          }
+          auto result = (*created)->insert(docs);
+          if (!result) std::_Exit(12);
+          for (const auto &s : *result)
+            if (!s.ok()) std::_Exit(13);
+        }
+        if (!(*created)->flush().ok()) std::_Exit(14);
+        Pressure pressure(kHeadroom);
+        if (!pressure.active()) std::_Exit(15);
+        docs.resize(1);
+        docs[0].set_pk("last");
+        docs[0].set<int32_t>("n", kRows);
+        auto result = (*created)->insert(docs);
+        if (!result || !result->front().ok()) std::_Exit(16);
+        std::_Exit((*created)->sync_wal().ok() ? 0 : 17);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  GlobalResource::Instance().initialize();
+  {
+    Pressure pressure(kHeadroom);
+    ASSERT_TRUE(pressure.active());
+    auto opened = Collection::Open(path_, CollectionOptions{false, false});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    collection_ = std::move(*opened);
+  }
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto rows = collection_->fetch({"last"});
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_NE(rows->at("last"), nullptr);
+  EXPECT_EQ(rows->at("last")->doc_id(), static_cast<uint64_t>(kRows));
+  EXPECT_EQ(rows->at("last")->get<int32_t>("n"), kRows);
+}
+
+TEST_P(ParquetReadBudgetTest, SyncedListsSurviveLevelBoundariesAndReplay) {
+  // The null list ends the first 4096-level window. The empty list starts
+  // the next one. The long row forces a batch drain before the update.
+  const std::vector<int> sizes{4095, -1, 0, 4096, 4097, 65537, 1};
+  auto tags = [](int size) {
+    std::vector<std::string> values;
+    for (int i = 0; i < size; ++i) values.push_back("tag_" + std::to_string(i));
+    return values;
+  };
+  const CollectionOptions options{false, false};
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        CollectionSchema schema("list_replay");
+        schema.add_field(std::make_shared<FieldSchema>(
+            "tags", DataType::ARRAY_STRING, true));
+        schema.add_field(
+            std::make_shared<FieldSchema>("rank", DataType::INT32, true));
+        auto created = Collection::CreateAndOpen(path_, schema, options);
+        if (!created) std::_Exit(11);
+        std::vector<Doc> docs(sizes.size());
+        for (size_t i = 0; i < sizes.size(); ++i) {
+          docs[i].set_pk("p" + std::to_string(i));
+          if (sizes[i] < 0) continue;
+          docs[i].set<std::vector<std::string>>("tags", tags(sizes[i]));
+          docs[i].set<int32_t>("rank", sizes[i]);
+        }
+        auto inserted = (*created)->insert(docs);
+        if (!inserted || inserted->size() != docs.size()) std::_Exit(12);
+        for (const auto &s : *inserted)
+          if (!s.ok()) std::_Exit(13);
+        std::vector<Doc> patch(1);
+        patch[0].set_pk("p3");
+        patch[0].set<int32_t>("rank", 42);
+        auto updated = (*created)->update(patch);
+        if (!updated || updated->size() != 1 || !updated->front().ok())
+          std::_Exit(14);
+        auto removed = (*created)->delete_({"p6"});
+        if (!removed || removed->size() != 1 || !removed->front().ok())
+          std::_Exit(15);
+        std::_Exit((*created)->sync_wal().ok() ? 0 : 16);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  const auto wal = FileHelper::MakeWalPath(path_, 0, 0);
+  ASSERT_GT(std::filesystem::file_size(wal), DEFAULT_MAX_BUFFER_SIZE / 100);
+  auto opened = Collection::Open(path_, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  collection_ = std::move(*opened);
+  auto verify = [&] {
+    auto rows = collection_->fetch({"p0", "p1", "p2", "p3", "p4", "p5", "p6"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    EXPECT_TRUE(!rows->count("p6") || !rows->at("p6"));
+    for (size_t i = 0; i + 1 < sizes.size(); ++i) {
+      const auto &row = rows->at("p" + std::to_string(i));
+      ASSERT_NE(row, nullptr);
+      EXPECT_EQ(row->doc_id(), i == 3 ? sizes.size() : i);
+      if (sizes[i] < 0) {
+        EXPECT_FALSE(row->has_value("tags"));
+        EXPECT_FALSE(row->has_value("rank"));
+        continue;
+      }
+      EXPECT_EQ(row->get<int32_t>("rank"), i == 3 ? 42 : sizes[i]);
+      EXPECT_EQ(row->get<std::vector<std::string>>("tags"), tags(sizes[i]));
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(verify());
+  ASSERT_TRUE(collection_->flush().ok());
+  EXPECT_FALSE(FileHelper::FileExists(wal));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(verify());
+}
+
 TEST_P(ParquetReadBudgetTest, ReplaysSyncedRowsWithDifferentStringCapacity) {
   const auto dir = path_ + "_replay";
   AILEGO_DEFER([&]() {

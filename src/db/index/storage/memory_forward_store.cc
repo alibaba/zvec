@@ -235,38 +235,34 @@ struct MemForwardStore::ParquetEncoder {
     ailego::BudgetedVector<int16_t> def(capacity), rep(list ? capacity : 0);
     int64_t levels = 0, count = 0;
     int64_t offset = list ? list->value_offset(0) : 0;
-    auto emit = [&]() -> arrow::Status {
-      auto slice = values.Slice(offset, count);
-      ARROW_RETURN_NOT_OK(writer.WriteArrow(
-          def.data(), list ? rep.data() : nullptr, levels, *slice, &ctx, true));
-      offset += count;
-      levels = count = 0;
-      return arrow::Status::OK();
-    };
     for (int64_t row = 0; row < column.length(); ++row) {
-      int64_t left = list ? list->value_length(row) : 1;
-      if (!left) {
-        def[levels] = column.IsNull(row) ? 0 : present - 2;
-        rep[levels++] = 0;
-        if (levels == capacity) ARROW_RETURN_NOT_OK(emit());
-        continue;
-      }
-      bool first = true;
-      while (left) {
-        const auto n = std::min(left, capacity - levels);
-        std::fill_n(def.data() + levels, n, column.IsNull(row) ? 0 : present);
+      // Empty and null lists emit one level without consuming a child value.
+      // A null scalar still occupies one slot in the Arrow array.
+      const int64_t length = list ? list->value_length(row) : 1;
+      const int64_t slots = std::max<int64_t>(1, length);
+      const int16_t level =
+          column.IsNull(row) ? 0 : (length ? present : present - 2);
+      for (int64_t pos = 0; pos < slots;) {
+        const auto n = std::min(slots - pos, capacity - levels);
+        std::fill_n(def.data() + levels, n, level);
         if (list) {
           std::fill_n(rep.data() + levels, n, 1);
-          if (first) rep[levels] = 0;
+          if (pos == 0) rep[levels] = 0;
         }
-        first = false;
-        count += n;
+        pos += n;
+        if (length) count += n;
         levels += n;
-        left -= n;
-        if (levels == capacity) ARROW_RETURN_NOT_OK(emit());
+        if (levels == capacity || row + 1 == column.length()) {
+          auto slice = values.Slice(offset, count);
+          ARROW_RETURN_NOT_OK(writer.WriteArrow(
+              def.data(), list ? rep.data() : nullptr, levels, *slice, &ctx,
+              true));
+          offset += count;
+          levels = count = 0;
+        }
       }
     }
-    return levels ? emit() : arrow::Status::OK();
+    return arrow::Status::OK();
   }
 
   // Admission and encoding must split the same physical slices. Counting
