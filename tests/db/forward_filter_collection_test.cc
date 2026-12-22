@@ -2716,7 +2716,8 @@ TEST_P(ParquetReadBudgetTest, DocIdBudgetAppliesOnlyToBufferedSegments) {
       } else {
         ASSERT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
         EXPECT_NE(status.message().find("grow segment document IDs"),
-                  std::string::npos) << status.message();
+                  std::string::npos)
+            << status.message();
         for (const auto &file :
              std::filesystem::directory_iterator(path_ + "/0")) {
           EXPECT_NE(file.path().extension(), ".wal");
@@ -2736,8 +2737,10 @@ TEST_P(ParquetReadBudgetTest, DocIdBudgetAppliesOnlyToBufferedSegments) {
       if (!mmap) {
         ASSERT_FALSE(opened.has_value());
         ASSERT_EQ(opened.error().code(), StatusCode::RESOURCE_EXHAUSTED);
-        EXPECT_NE(opened.error().message().find("load persisted segment blocks"),
-                  std::string::npos) << opened.error().message();
+        EXPECT_NE(
+            opened.error().message().find("load persisted segment blocks"),
+            std::string::npos)
+            << opened.error().message();
       } else {
         ASSERT_TRUE(opened.has_value()) << opened.error().message();
         collection_ = std::move(*opened);
@@ -2819,7 +2822,8 @@ TEST_P(ParquetReadBudgetTest, DocIdGrowthRefusalPreservesWalForRetry) {
     ASSERT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED)
         << failed.error().message();
     EXPECT_NE(failed.error().message().find("grow segment document IDs"),
-              std::string::npos) << failed.error().message();
+              std::string::npos)
+        << failed.error().message();
     EXPECT_EQ(read_wal(), original);
   }
   auto opened = Collection::Open(path_, CollectionOptions{false, false});

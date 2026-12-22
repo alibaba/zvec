@@ -254,9 +254,9 @@ struct MemForwardStore::ParquetEncoder {
         levels += n;
         if (levels == capacity || row + 1 == column.length()) {
           auto slice = values.Slice(offset, count);
-          ARROW_RETURN_NOT_OK(writer.WriteArrow(
-              def.data(), list ? rep.data() : nullptr, levels, *slice, &ctx,
-              true));
+          ARROW_RETURN_NOT_OK(writer.WriteArrow(def.data(),
+                                                list ? rep.data() : nullptr,
+                                                levels, *slice, &ctx, true));
           offset += count;
           levels = count = 0;
         }
