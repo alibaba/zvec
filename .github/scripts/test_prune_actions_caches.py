@@ -6,15 +6,27 @@ import unittest
 
 from prune_actions_caches import (
     ALL_COMPILER_PREFIXES,
+    REPO_CACHE_QUOTA_BYTES,
     WAVE1_PREFIXES,
+    WAVE1_WINDOWS_2022_PREFIXES,
+    WAVE1_WINDOWS_2025_PREFIXES,
+    WAVE1_WINDOWS_ARM_PREFIXES,
     WAVE2_PREFIXES,
     WAVE3_PREFIXES,
     classify_cache_category,
     format_summary_markdown,
     match_prefix,
+    parse_deferred_jobs,
+    plan_next_wave,
     resolve_dry_run,
     select_caches_to_delete,
 )
+
+_MIB = 1024 * 1024
+
+
+def _mib(amount: float) -> int:
+    return round(amount * _MIB)
 
 
 def _entry(
@@ -175,6 +187,255 @@ class PruneActionsCachesTest(unittest.TestCase):
             )
             assert dry_run
             assert reason is not None
+
+    def test_legacy_windows_and_pr_caches_split_wave1_with_1824_mib_free(self) -> None:
+        # Reproduce the Dec 22 live alibaba/zvec snapshot:
+        # - 4 superseded linux-x64 archives (~2,143.9 MiB) pruned by pre-cleanup
+        # - 6,389.0 MiB retained main compiler caches (including 3 oversized
+        #   legacy Windows sccache archives: 1,167.2 + 1,058.3 + 811.3 MiB)
+        # - 709.1 MiB retained main Arrow / pip / other caches
+        # - 1,317.9 MiB retained PR caches
+        # => 8,415.9 MiB remaining after pre-cleanup (1,824.1 MiB free < 10 GiB).
+        caches = [
+            _entry(
+                1,
+                "sccache-v1-windows-2025-vs2026-x64-legacy",
+                "2026-12-20T19:30:00Z",
+                size_in_bytes=_mib(1167.2),
+            ),
+            _entry(
+                2,
+                "sccache-v1-windows-11-vs2026-arm-arm64-legacy",
+                "2026-12-20T19:30:00Z",
+                size_in_bytes=_mib(1058.3),
+            ),
+            _entry(
+                3,
+                "sccache-v1-windows-2022-x64-legacy",
+                "2026-12-20T19:30:00Z",
+                size_in_bytes=_mib(811.3),
+            ),
+            _entry(
+                4,
+                "ccache-linux-x64-ubuntu-24.04-gcc-2026-12-22T03:33:48Z",
+                "2026-12-22T03:33:48Z",
+                size_in_bytes=_mib(539.1),
+            ),
+            _entry(
+                5,
+                "ccache-linux-x64-ubuntu-24.04-gcc-old-1",
+                "2026-12-21T18:23:39Z",
+                size_in_bytes=_mib(539.0),
+            ),
+            _entry(
+                6,
+                "ccache-linux-x64-ubuntu-24.04-gcc-old-2",
+                "2026-12-21T15:48:21Z",
+                size_in_bytes=_mib(537.9),
+            ),
+            _entry(
+                7,
+                "ccache-linux-x64-ubuntu-24.04-gcc-old-3",
+                "2026-12-21T15:40:23Z",
+                size_in_bytes=_mib(537.2),
+            ),
+            _entry(
+                8,
+                "ccache-linux-x64-ubuntu-24.04-gcc-old-4",
+                "2026-12-21T09:12:34Z",
+                size_in_bytes=_mib(529.8),
+            ),
+            _entry(
+                9,
+                "ccache-android-x86_64-2026-12-20T19:36:54Z",
+                "2026-12-20T19:36:54Z",
+                size_in_bytes=_mib(2813.1),
+            ),
+            _entry(
+                10,
+                "arrow-v2-android-x86_64-abc",
+                "2026-12-15T00:00:00Z",
+                size_in_bytes=_mib(709.1),
+            ),
+            _entry(
+                11,
+                "ccache-clang-tidy-pr",
+                "2026-12-21T12:00:00Z",
+                ref="refs/pull/1010/merge",
+                size_in_bytes=_mib(1317.9),
+            ),
+        ]
+
+        to_delete = select_caches_to_delete(caches, ALL_COMPILER_PREFIXES)
+        deleted_ids = {int(e["id"]) for e in to_delete}
+        assert deleted_ids == {5, 6, 7, 8}
+
+        remaining = [c for c in caches if int(c["id"]) not in deleted_ids]
+        wave1_plan = plan_next_wave("wave1", remaining)
+        assert abs(wave1_plan.free_bytes / _MIB - 1824.1) < 0.2
+        assert wave1_plan.mode == "split"
+        assert wave1_plan.allowed_jobs == ("warmup-windows-2025",)
+        assert wave1_plan.deferred_jobs == ()
+        assert (
+            wave1_plan.used_bytes + wave1_plan.planned_upload_bytes
+            <= REPO_CACHE_QUOTA_BYTES
+        )
+
+        # Batch 1: windows-2025 uploads 650 MiB + 105 MiB Arrow/pip, then prunes
+        # its legacy 1,167.2 MiB archive; peak stays safely under 10 GiB.
+        remaining.append(
+            _entry(
+                101,
+                "sccache-v1-windows-2025-vs2026-x64-new",
+                "2026-12-22T04:00:00Z",
+                size_in_bytes=_mib(650.0),
+            )
+        )
+        remaining.append(
+            _entry(
+                102,
+                "pip-v1-Windows-X64-new",
+                "2026-12-22T04:00:00Z",
+                size_in_bytes=_mib(105.0),
+            )
+        )
+        assert sum(int(c["size_in_bytes"]) for c in remaining) <= REPO_CACHE_QUOTA_BYTES
+        pruned_2025 = select_caches_to_delete(remaining, WAVE1_WINDOWS_2025_PREFIXES)
+        assert [int(e["id"]) for e in pruned_2025] == [1]
+        remaining = [c for c in remaining if int(c["id"]) != 1]
+
+        arm_plan = plan_next_wave("wave1-windows-arm", remaining)
+        assert arm_plan.mode == "allow"
+        assert arm_plan.allowed_jobs == ("warmup-windows-arm",)
+        assert arm_plan.used_bytes + arm_plan.planned_upload_bytes <= (
+            REPO_CACHE_QUOTA_BYTES
+        )
+
+        # Batch 2: windows-arm uploads 650 + 105 MiB, then prunes 1,058.3 MiB.
+        remaining.append(
+            _entry(
+                103,
+                "sccache-v1-windows-11-vs2026-arm-arm64-new",
+                "2026-12-22T04:30:00Z",
+                size_in_bytes=_mib(650.0),
+            )
+        )
+        remaining.append(
+            _entry(
+                104,
+                "pip-v1-Windows-ARM64-new",
+                "2026-12-22T04:30:00Z",
+                size_in_bytes=_mib(105.0),
+            )
+        )
+        assert sum(int(c["size_in_bytes"]) for c in remaining) <= REPO_CACHE_QUOTA_BYTES
+        pruned_arm = select_caches_to_delete(remaining, WAVE1_WINDOWS_ARM_PREFIXES)
+        assert [int(e["id"]) for e in pruned_arm] == [2]
+        remaining = [c for c in remaining if int(c["id"]) != 2]
+
+        win2022_plan = plan_next_wave("wave1-windows-2022", remaining)
+        assert win2022_plan.mode == "allow"
+        assert win2022_plan.allowed_jobs == ("warmup-windows-2022",)
+
+        # Batch 3: windows-2022 uploads 650 + 50 MiB Arrow, then prunes 811.3 MiB.
+        remaining.append(
+            _entry(
+                105,
+                "sccache-v1-windows-2022-x64-new",
+                "2026-12-22T05:00:00Z",
+                size_in_bytes=_mib(650.0),
+            )
+        )
+        remaining.append(
+            _entry(
+                106,
+                "arrow-v2-windows-2022-x64-new",
+                "2026-12-22T05:00:00Z",
+                size_in_bytes=_mib(50.0),
+            )
+        )
+        assert sum(int(c["size_in_bytes"]) for c in remaining) <= REPO_CACHE_QUOTA_BYTES
+        pruned_2022 = select_caches_to_delete(remaining, WAVE1_WINDOWS_2022_PREFIXES)
+        assert [int(e["id"]) for e in pruned_2022] == [3]
+        remaining = [c for c in remaining if int(c["id"]) != 3]
+
+        # After Wave 1 shrinks legacy Windows archives, Wave 2 runs in full parallel.
+        wave2_plan = plan_next_wave("wave2", remaining)
+        assert wave2_plan.mode == "parallel"
+        assert len(wave2_plan.allowed_jobs) == 4
+        assert wave2_plan.deferred_jobs == ()
+
+    def test_wave_planner_parallel_partial_and_defer_thresholds(self) -> None:
+        # Plenty of room (3,000 MiB free) -> all waves run in full parallel.
+        steady = [_entry(1, "steady", "2026-12-20T00:00:00Z", size_in_bytes=_mib(7240))]
+        w1 = plan_next_wave("wave1", steady)
+        assert w1.mode == "parallel"
+        assert w1.allowed_jobs == ("warmup-windows",)
+        assert plan_next_wave("wave2", steady).mode == "parallel"
+        assert plan_next_wave("wave3", steady).mode == "parallel"
+
+        # Very tight (600 MiB free): Wave 1 defers all 3 Windows jobs; Wave 2
+        # skips Android (1,160 MiB) and runs only linux-x64 (490 MiB); Wave 3
+        # runs only macos-arm64 (430 MiB).
+        tight = [_entry(2, "tight", "2026-12-20T00:00:00Z", size_in_bytes=_mib(9640))]
+        w1_tight = plan_next_wave("wave1", tight)
+        assert w1_tight.mode == "defer"
+        assert w1_tight.allowed_jobs == ()
+        assert w1_tight.deferred_jobs == (
+            "warmup-windows-2025",
+            "warmup-windows-arm",
+            "warmup-windows-2022",
+        )
+        assert plan_next_wave("wave1-windows-arm", tight).mode == "defer"
+        assert plan_next_wave("wave1-windows-2022", tight).mode == "defer"
+
+        w2_tight = plan_next_wave("wave2", tight)
+        assert w2_tight.mode == "partial"
+        assert w2_tight.allowed_jobs == ("warmup-linux-x64",)
+        assert w2_tight.deferred_jobs == (
+            "warmup-android",
+            "warmup-linux-arm64",
+            "warmup-linux-x64-clang",
+        )
+        assert w2_tight.used_bytes + w2_tight.planned_upload_bytes <= (
+            REPO_CACHE_QUOTA_BYTES
+        )
+
+        w3_tight = plan_next_wave("wave3", tight)
+        assert w3_tight.mode == "partial"
+        assert w3_tight.allowed_jobs == ("warmup-macos-arm64",)
+        assert len(w3_tight.deferred_jobs) == 4
+        assert w3_tight.used_bytes + w3_tight.planned_upload_bytes <= (
+            REPO_CACHE_QUOTA_BYTES
+        )
+
+        # Zero free space -> every wave defers completely.
+        full = [_entry(3, "full", "2026-12-20T00:00:00Z", size_in_bytes=_mib(10300))]
+        assert plan_next_wave("wave1", full).mode == "defer"
+        assert plan_next_wave("wave2", full).mode == "defer"
+        assert plan_next_wave("wave3", full).mode == "defer"
+
+    def test_parse_deferred_jobs_and_summary_plan_rendering(self) -> None:
+        assert parse_deferred_jobs(",warmup-android,,warmup-ios,warmup-android,") == [
+            "warmup-android",
+            "warmup-ios",
+        ]
+        assert parse_deferred_jobs(",,,") == []
+
+        remaining = [
+            _entry(1, "ccache-linux-x64-ubuntu-24.04-gcc-2026", "2026-12-20T00:00:00Z")
+        ]
+        plan = plan_next_wave("wave1", remaining)
+        summary = format_summary_markdown(
+            group="all",
+            dry_run=False,
+            deleted=[],
+            remaining=remaining,
+            wave_plan=plan,
+            deferred_jobs=["warmup-ios"],
+        )
+        assert "next wave `wave1` mode **`parallel`**" in summary
+        assert "Deferred across run (will retry next run): `warmup-ios`" in summary
 
 
 if __name__ == "__main__":

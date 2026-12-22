@@ -88,7 +88,7 @@ jobs:
           install: binary
           # Seed the shared device and simulator cache from the existing simulator key.
           key: ios-SIMULATORARM64
-          max-size: 450M
+          max-size: ${{ inputs.save_cache && github.ref == 'refs/heads/main' && '450M' || '2G' }}
           save: ${{ inputs.save_cache && github.ref == 'refs/heads/main' }}
 
       - name: Pin CMake and Ninja

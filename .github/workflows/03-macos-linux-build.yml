@@ -61,7 +61,9 @@ jobs:
           # Avoid slow/broken Homebrew builds on macOS (especially Intel macOS).
           install: ${{ runner.os == 'macOS' && 'binary' || 'detect' }}
           key: ${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}
-          max-size: ${{ inputs.platform == 'linux-x64' && '450M' || inputs.platform == 'macos-x64' && '250M' || '350M' }}
+          # Keep 2G locally on read-only builds so restored archives are not evicted
+          # mid-build; enforce per-platform upload caps only on main cache warmups.
+          max-size: ${{ !(inputs.save_cache && github.ref == 'refs/heads/main') && '2G' || inputs.platform == 'linux-x64' && '450M' || inputs.platform == 'macos-x64' && '250M' || '350M' }}
           save: ${{ inputs.save_cache && github.ref == 'refs/heads/main' }}
 
       - name: Set up Python

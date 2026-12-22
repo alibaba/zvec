@@ -1,8 +1,13 @@
-"""Targeted GitHub Actions compiler cache pruner for ``refs/heads/main``.
+"""Targeted GitHub Actions compiler cache pruner and wave space planner for ``main``.
 
 Keeps only the newest cache entry per known compiler-cache platform prefix on
 ``refs/heads/main`` so nightly warmups never accumulate multi-generation
 archives or trigger blind LRU eviction of Arrow/pip caches.
+
+After pruning, optionally checks remaining repository cache capacity against
+the next warmup wave's worst-case upload budget (compiler cap + Arrow + pip
+headroom) so tight-space runs automatically split Wave 1 into per-platform
+batches or defer waves/jobs instead of exceeding GitHub's 10 GiB quota.
 
 Never touches PR caches, ``arrow-*`` caches, or ``pip-*`` / ``setup-python-*``
 caches.
@@ -21,14 +26,20 @@ import urllib.request
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 # Full platform-scoped compiler cache prefixes. Order does not matter because
 # matching always picks the longest matching prefix.
-WAVE1_PREFIXES: tuple[str, ...] = (
-    "sccache-v1-windows-2022-x64-",
-    "sccache-v1-windows-2025-vs2026-x64-",
+WAVE1_WINDOWS_2025_PREFIXES: tuple[str, ...] = ("sccache-v1-windows-2025-vs2026-x64-",)
+WAVE1_WINDOWS_ARM_PREFIXES: tuple[str, ...] = (
     "sccache-v1-windows-11-vs2026-arm-arm64-",
+)
+WAVE1_WINDOWS_2022_PREFIXES: tuple[str, ...] = ("sccache-v1-windows-2022-x64-",)
+
+WAVE1_PREFIXES: tuple[str, ...] = (
+    WAVE1_WINDOWS_2022_PREFIXES
+    + WAVE1_WINDOWS_2025_PREFIXES
+    + WAVE1_WINDOWS_ARM_PREFIXES
 )
 
 WAVE2_PREFIXES: tuple[str, ...] = (
@@ -60,6 +71,9 @@ ALL_COMPILER_PREFIXES: tuple[str, ...] = (
 
 PREFIX_GROUPS: dict[str, tuple[str, ...]] = {
     "wave1": WAVE1_PREFIXES,
+    "wave1-windows-2025": WAVE1_WINDOWS_2025_PREFIXES,
+    "wave1-windows-arm": WAVE1_WINDOWS_ARM_PREFIXES,
+    "wave1-windows-2022": WAVE1_WINDOWS_2022_PREFIXES,
     "wave2": WAVE2_PREFIXES,
     "wave3": WAVE3_PREFIXES,
     "all": ALL_COMPILER_PREFIXES,
@@ -69,7 +83,69 @@ _API_BASE = "https://api.github.com"
 _API_VERSION = "2022-11-28"
 _HTTP_NOT_FOUND = 404
 _MAIN_REF = "refs/heads/main"
+_MIB = 1024 * 1024
 _PER_PAGE = 100
+REPO_CACHE_QUOTA_BYTES = 10 * 1024 * _MIB  # GitHub Actions 10 GiB repo limit
+
+
+class JobBudget(NamedTuple):
+    """Worst-case upload budget (compiler cap + Arrow + pip headroom) for a job."""
+
+    job_id: str
+    budget_mib: int
+
+
+class WavePlan(NamedTuple):
+    """Space-checked execution plan for the next warmup wave or split batch."""
+
+    target: str
+    mode: str
+    allowed_jobs: tuple[str, ...]
+    deferred_jobs: tuple[str, ...]
+    used_bytes: int
+    free_bytes: int
+    planned_upload_bytes: int
+    quota_bytes: int
+
+
+# Per-job worst-case upload budgets (MiB), including Arrow and pip headroom:
+# - Windows (each): 650M sccache + 50M Arrow + 55M pip = 755 MiB (3x = 2,265 MiB)
+# - Android (2 ABIs): 550M + 450M ccache + 2x 80M Arrow = 1,160 MiB
+# - Linux x64 / arm64 / clang: compiler cap + 15M Arrow + 25-50M pip
+# - macOS (each): compiler cap + 15M Arrow + 65M pip
+# - iOS: 450M ccache + 25M (device + simulator Arrow)
+# - musllinux (2 arches): 2x 300M ccache + 30M Arrow
+WAVE1_PARALLEL_JOB = JobBudget("warmup-windows", 2265)
+WAVE1_SPLIT_JOBS: tuple[JobBudget, ...] = (
+    # Ordered largest legacy archive first so split mode reclaims space fastest.
+    JobBudget("warmup-windows-2025", 755),
+    JobBudget("warmup-windows-arm", 755),
+    JobBudget("warmup-windows-2022", 755),
+)
+WAVE1_SINGLE_JOB_TARGETS: dict[str, JobBudget] = {
+    "wave1-windows-arm": WAVE1_SPLIT_JOBS[1],
+    "wave1-windows-2022": WAVE1_SPLIT_JOBS[2],
+}
+WAVE2_JOBS: tuple[JobBudget, ...] = (
+    JobBudget("warmup-android", 1160),
+    JobBudget("warmup-linux-x64", 490),
+    JobBudget("warmup-linux-arm64", 415),
+    JobBudget("warmup-linux-x64-clang", 390),
+)
+WAVE3_JOBS: tuple[JobBudget, ...] = (
+    JobBudget("warmup-macos-arm64", 430),
+    JobBudget("warmup-macos-26-arm64", 430),
+    JobBudget("warmup-macos-x64", 330),
+    JobBudget("warmup-ios", 475),
+    JobBudget("warmup-musllinux", 630),
+)
+PLAN_TARGETS: tuple[str, ...] = (
+    "wave1",
+    "wave1-windows-arm",
+    "wave1-windows-2022",
+    "wave2",
+    "wave3",
+)
 
 
 _ISO_TIMESTAMP_RE = re.compile(
@@ -167,11 +243,146 @@ def select_caches_to_delete(
     return to_delete
 
 
+def _plan_greedy_wave(
+    target: str,
+    jobs: tuple[JobBudget, ...],
+    *,
+    used_bytes: int,
+    free_bytes: int,
+    quota_bytes: int,
+) -> WavePlan:
+    allowed: list[str] = []
+    deferred: list[str] = []
+    planned = 0
+    for job in jobs:
+        job_bytes = job.budget_mib * _MIB
+        if planned + job_bytes <= free_bytes:
+            allowed.append(job.job_id)
+            planned += job_bytes
+        else:
+            deferred.append(job.job_id)
+
+    if not deferred:
+        mode = "parallel"
+    elif allowed:
+        mode = "partial"
+    else:
+        mode = "defer"
+
+    return WavePlan(
+        target=target,
+        mode=mode,
+        allowed_jobs=tuple(allowed),
+        deferred_jobs=tuple(deferred),
+        used_bytes=used_bytes,
+        free_bytes=free_bytes,
+        planned_upload_bytes=planned,
+        quota_bytes=quota_bytes,
+    )
+
+
+def plan_next_wave(
+    target: str,
+    caches: list[dict[str, Any]],
+    *,
+    quota_bytes: int = REPO_CACHE_QUOTA_BYTES,
+) -> WavePlan:
+    """Plan the next warmup wave or split batch against remaining repo capacity."""
+    used_bytes = sum(int(entry.get("size_in_bytes", 0)) for entry in caches)
+    free_bytes = max(0, quota_bytes - used_bytes)
+
+    if target == "wave1":
+        parallel_bytes = WAVE1_PARALLEL_JOB.budget_mib * _MIB
+        if free_bytes >= parallel_bytes:
+            return WavePlan(
+                target=target,
+                mode="parallel",
+                allowed_jobs=(WAVE1_PARALLEL_JOB.job_id,),
+                deferred_jobs=(),
+                used_bytes=used_bytes,
+                free_bytes=free_bytes,
+                planned_upload_bytes=parallel_bytes,
+                quota_bytes=quota_bytes,
+            )
+        first_split = WAVE1_SPLIT_JOBS[0]
+        first_bytes = first_split.budget_mib * _MIB
+        if free_bytes >= first_bytes:
+            return WavePlan(
+                target=target,
+                mode="split",
+                allowed_jobs=(first_split.job_id,),
+                deferred_jobs=(),
+                used_bytes=used_bytes,
+                free_bytes=free_bytes,
+                planned_upload_bytes=first_bytes,
+                quota_bytes=quota_bytes,
+            )
+        return WavePlan(
+            target=target,
+            mode="defer",
+            allowed_jobs=(),
+            deferred_jobs=tuple(job.job_id for job in WAVE1_SPLIT_JOBS),
+            used_bytes=used_bytes,
+            free_bytes=free_bytes,
+            planned_upload_bytes=0,
+            quota_bytes=quota_bytes,
+        )
+
+    if target in WAVE1_SINGLE_JOB_TARGETS:
+        job = WAVE1_SINGLE_JOB_TARGETS[target]
+        job_bytes = job.budget_mib * _MIB
+        if free_bytes >= job_bytes:
+            return WavePlan(
+                target=target,
+                mode="allow",
+                allowed_jobs=(job.job_id,),
+                deferred_jobs=(),
+                used_bytes=used_bytes,
+                free_bytes=free_bytes,
+                planned_upload_bytes=job_bytes,
+                quota_bytes=quota_bytes,
+            )
+        return WavePlan(
+            target=target,
+            mode="defer",
+            allowed_jobs=(),
+            deferred_jobs=(job.job_id,),
+            used_bytes=used_bytes,
+            free_bytes=free_bytes,
+            planned_upload_bytes=0,
+            quota_bytes=quota_bytes,
+        )
+
+    wave_jobs = {"wave2": WAVE2_JOBS, "wave3": WAVE3_JOBS}.get(target)
+    if wave_jobs is None:
+        msg = f"unsupported plan target: {target}"
+        raise ValueError(msg)
+    return _plan_greedy_wave(
+        target,
+        wave_jobs,
+        used_bytes=used_bytes,
+        free_bytes=free_bytes,
+        quota_bytes=quota_bytes,
+    )
+
+
+def parse_deferred_jobs(raw: str) -> list[str]:
+    """Split, trim, and deduplicate comma-separated deferred job IDs."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in raw.split(","):
+        name = item.strip()
+        if name and name not in seen:
+            seen.add(name)
+            result.append(name)
+    return result
+
+
 def classify_cache_category(entry: dict[str, Any]) -> str:
     """Classify a cache entry into a summary bucket."""
     ref = str(entry.get("ref", ""))
     key = str(entry.get("key", ""))
-    if ref != "refs/heads/main":
+    if ref != _MAIN_REF:
         return "pr_or_other_ref"
     if match_prefix(key, ALL_COMPILER_PREFIXES) is not None:
         return "main_compiler"
@@ -184,7 +395,7 @@ def classify_cache_category(entry: dict[str, Any]) -> str:
 
 def format_mib(num_bytes: int) -> str:
     """Format a byte count in MiB with one decimal place."""
-    return f"{num_bytes / (1024 * 1024):.1f} MiB"
+    return f"{num_bytes / _MIB:.1f} MiB"
 
 
 def format_summary_markdown(
@@ -193,8 +404,10 @@ def format_summary_markdown(
     dry_run: bool,
     deleted: list[dict[str, Any]],
     remaining: list[dict[str, Any]],
+    wave_plan: WavePlan | None = None,
+    deferred_jobs: list[str] | None = None,
 ) -> str:
-    """Render a compact Markdown step summary of pruning and remaining usage."""
+    """Render a compact Markdown step summary of pruning, budget, and usage."""
     mode = "dry-run" if dry_run else "applied"
     deleted_bytes = sum(int(e.get("size_in_bytes", 0)) for e in deleted)
     total_bytes = sum(int(e.get("size_in_bytes", 0)) for e in remaining)
@@ -213,10 +426,34 @@ def format_summary_markdown(
             f"- Remaining total: **{len(remaining)}** entries, "
             f"**{total_bytes / (1024**3):.2f} GiB** ({format_mib(total_bytes)})"
         ),
-        "",
-        "| Category | Entries | Size |",
-        "|---|---:|---:|",
     ]
+    if wave_plan is not None:
+        allowed_str = (
+            ", ".join(f"`{j}`" for j in wave_plan.allowed_jobs)
+            if wave_plan.allowed_jobs
+            else "none"
+        )
+        lines.append(
+            f"- Available space under {wave_plan.quota_bytes / (1024**3):.0f} GiB "
+            f"quota: **{format_mib(wave_plan.free_bytes)}** -> next wave "
+            f"`{wave_plan.target}` mode **`{wave_plan.mode}`** "
+            f"(budget {format_mib(wave_plan.planned_upload_bytes)}; "
+            f"allowed: {allowed_str})"
+        )
+        if wave_plan.deferred_jobs:
+            deferred_str = ", ".join(f"`{j}`" for j in wave_plan.deferred_jobs)
+            lines.append(f"- Deferred in `{wave_plan.target}`: {deferred_str}")
+    if deferred_jobs:
+        all_deferred = ", ".join(f"`{j}`" for j in deferred_jobs)
+        lines.append(f"- Deferred across run (will retry next run): {all_deferred}")
+
+    lines.extend(
+        [
+            "",
+            "| Category | Entries | Size |",
+            "|---|---:|---:|",
+        ]
+    )
     labels = (
         ("main_compiler", "`main` compiler caches"),
         ("main_arrow", "`main` Arrow caches"),
@@ -291,7 +528,48 @@ def delete_cache_by_id(repo: str, cache_id: int, token: str) -> bool:
     return True
 
 
-def main(argv: list[str] | None = None) -> int:
+def _execute_pruning(
+    repo: str,
+    token: str,
+    to_delete: list[dict[str, Any]],
+    *,
+    dry_run: bool,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    deleted: list[dict[str, Any]] = []
+    removed_ids: set[int] = set()
+    for entry in to_delete:
+        cache_id = int(entry["id"])
+        key = str(entry["key"])
+        size_str = format_mib(int(entry.get("size_in_bytes", 0)))
+        if dry_run:
+            _emit(f"  [dry-run] would delete id={cache_id} ({size_str}): {key}")
+            deleted.append(entry)
+            continue
+        removed = delete_cache_by_id(repo, cache_id, token)
+        removed_ids.add(cache_id)
+        if removed:
+            _emit(f"  deleted id={cache_id} ({size_str}): {key}")
+            deleted.append(entry)
+        else:
+            _emit(f"  skipped id={cache_id} (already gone): {key}")
+    return deleted, removed_ids
+
+
+def _write_plan_outputs(plan: WavePlan) -> None:
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if not output_path:
+        return
+    allowed_wrapped = f",{','.join(plan.allowed_jobs)}," if plan.allowed_jobs else ""
+    deferred_csv = ",".join(plan.deferred_jobs)
+    with Path(output_path).open("a", encoding="utf-8") as fh:
+        fh.write(f"wave_mode={plan.mode}\n")
+        fh.write(f"allowed_jobs={allowed_wrapped}\n")
+        fh.write(f"deferred_jobs={deferred_csv}\n")
+        fh.write(f"used_mib={plan.used_bytes / _MIB:.1f}\n")
+        fh.write(f"free_mib={plan.free_bytes / _MIB:.1f}\n")
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--repo",
@@ -310,11 +588,6 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Git ref to prune (default: {_MAIN_REF})",
     )
     parser.add_argument(
-        "--current-ref",
-        default=os.environ.get("GITHUB_REF", ""),
-        help="Execution git ref (defaults to GITHUB_REF); non-main forces --dry-run",
-    )
-    parser.add_argument(
         "--keep",
         type=int,
         default=1,
@@ -326,11 +599,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Report caches that would be deleted without deleting them",
     )
     parser.add_argument(
+        "--plan-next-wave",
+        choices=PLAN_TARGETS,
+        default=None,
+        help="Evaluate remaining quota against the next warmup wave and emit outputs",
+    )
+    parser.add_argument(
+        "--deferred-jobs",
+        default="",
+        help="Comma-separated job IDs deferred by earlier stages (fail live run to retry)",
+    )
+    parser.add_argument(
         "--summary",
         action="store_true",
         help="Write cache usage summary to GITHUB_STEP_SUMMARY",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
 
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", "")
     if not args.repo or not token:
@@ -339,17 +627,16 @@ def main(argv: list[str] | None = None) -> int:
 
     dry_run, dry_run_reason = resolve_dry_run(
         dry_run=args.dry_run,
-        current_ref=args.current_ref,
+        current_ref=os.environ.get("GITHUB_REF", ""),
         target_ref=args.ref,
     )
     if dry_run_reason:
         _emit(f"Forcing --dry-run ({dry_run_reason}).")
 
-    prefixes = PREFIX_GROUPS[args.group]
     caches = list_all_caches(args.repo, token)
     to_delete = select_caches_to_delete(
         caches,
-        prefixes,
+        PREFIX_GROUPS[args.group],
         ref=args.ref,
         keep=args.keep,
     )
@@ -360,37 +647,60 @@ def main(argv: list[str] | None = None) -> int:
         f"on {args.ref} (dry_run={dry_run})."
     )
 
-    deleted: list[dict[str, Any]] = []
-    for entry in to_delete:
-        cache_id = int(entry["id"])
-        key = str(entry["key"])
-        size_str = format_mib(int(entry.get("size_in_bytes", 0)))
-        if dry_run:
-            _emit(f"  [dry-run] would delete id={cache_id} ({size_str}): {key}")
-            deleted.append(entry)
-            continue
-        removed = delete_cache_by_id(args.repo, cache_id, token)
-        if removed:
-            _emit(f"  deleted id={cache_id} ({size_str}): {key}")
-            deleted.append(entry)
-        else:
-            _emit(f"  skipped id={cache_id} (already gone): {key}")
+    deleted, removed_ids = _execute_pruning(
+        args.repo,
+        token,
+        to_delete,
+        dry_run=dry_run,
+    )
+    remaining = [c for c in caches if int(c["id"]) not in removed_ids]
 
-    deleted_ids = {int(e["id"]) for e in deleted} if not dry_run else set()
-    remaining = [c for c in caches if int(c["id"]) not in deleted_ids]
+    wave_plan: WavePlan | None = None
+    if args.plan_next_wave:
+        # In dry-run mode, evaluate next-wave headroom against projected post-prune
+        # usage so feature-branch runs preview the same split/defer decisions as main.
+        projected_ids = {int(e["id"]) for e in to_delete} if dry_run else removed_ids
+        plan_caches = [c for c in caches if int(c["id"]) not in projected_ids]
+        wave_plan = plan_next_wave(args.plan_next_wave, plan_caches)
+        _emit(
+            f"Wave plan for '{wave_plan.target}': mode={wave_plan.mode}, "
+            f"used={format_mib(wave_plan.used_bytes)}, "
+            f"free={format_mib(wave_plan.free_bytes)}, "
+            f"budget={format_mib(wave_plan.planned_upload_bytes)}, "
+            f"allowed={list(wave_plan.allowed_jobs)}, "
+            f"deferred={list(wave_plan.deferred_jobs)}."
+        )
+        _write_plan_outputs(wave_plan)
 
+    deferred_jobs = parse_deferred_jobs(args.deferred_jobs)
     if args.summary:
         summary_md = format_summary_markdown(
             group=args.group,
             dry_run=dry_run,
             deleted=deleted,
             remaining=remaining,
+            wave_plan=wave_plan,
+            deferred_jobs=deferred_jobs,
         )
         _emit(summary_md)
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary_path:
             with Path(summary_path).open("a", encoding="utf-8") as fh:
                 fh.write(summary_md)
+
+    if deferred_jobs:
+        joined = ", ".join(deferred_jobs)
+        if dry_run:
+            _emit(
+                f"NOTE: [dry-run] deferred warmup job(s) would trigger next-run "
+                f"retry on main: {joined}"
+            )
+            return 0
+        _emit(
+            f"ERROR: deferred warmup job(s) due to tight cache quota; failing run "
+            f"so next scheduled warmup retries: {joined}"
+        )
+        return 1
 
     return 0
 

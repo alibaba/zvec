@@ -106,7 +106,7 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: android-${{ matrix.abi }}
-          max-size: ${{ matrix.abi == 'x86_64' && '550M' || '450M' }}
+          max-size: ${{ !(inputs.save_cache && github.ref == 'refs/heads/main') && '2G' || matrix.abi == 'x86_64' && '550M' || '450M' }}
           save: ${{ inputs.save_cache && github.ref == 'refs/heads/main' }}
 
       - name: Setup Java 17

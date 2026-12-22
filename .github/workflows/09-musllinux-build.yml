@@ -106,7 +106,7 @@ jobs:
         run: |
           echo "NPROC=$(nproc 2>/dev/null || echo 2)" >> $GITHUB_ENV
           echo "$PY_PREFIX/bin" >> $GITHUB_PATH
-          ccache --set-config max_size=300M
+          ccache --set-config max_size=${{ inputs.save_cache && github.ref == 'refs/heads/main' && '300M' || '2G' }}
           ccache --set-config compiler_check=content
         shell: sh
 
@@ -334,7 +334,7 @@ jobs:
             -w /work \
             -e PATH="$MUSL_PATH" \
             -e CCACHE_DIR=/work/.ccache \
-            -e CCACHE_MAXSIZE=300M \
+            -e CCACHE_MAXSIZE=${{ inputs.save_cache && github.ref == 'refs/heads/main' && '300M' || '2G' }} \
             -e CCACHE_COMPILERCHECK=content \
             "$MUSL_IMAGE" sleep infinity
         shell: bash

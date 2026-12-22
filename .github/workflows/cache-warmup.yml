@@ -13,11 +13,16 @@ name: Main Cache Warmup (Build Only)
 #   GitHub's 7-day unused-cache TTL; on other days, run when the previous
 #   completed warmup did not succeed or build-relevant files changed since the
 #   last successful warmup on `main`.
-# - Run in three balanced waves (Wave 1: Windows; Wave 2: Android + Linux;
-#   Wave 3: macOS + iOS + musllinux), pruning superseded compiler caches after
-#   each wave so platforms keep generous cache headroom (~1.6-1.9x single build)
-#   while worst-case peak usage stays safely below GitHub's 10 GB quota without
-#   evicting Arrow or pip caches.
+# - Before each wave, verify remaining repository cache space against the next
+#   wave's worst-case upload budget (compiler cap + Arrow + pip headroom):
+#   - Wave 1 (Windows): runs all 3 platforms in parallel when space allows;
+#     automatically splits into per-platform serial batches with pruning between
+#     batches (largest legacy archive first) when space is tight (e.g. migration
+#     with oversized legacy archives + retained PR caches), or defers if even a
+#     single Windows upload cannot fit.
+#   - Wave 2 (Android + Linux) and Wave 3 (macOS + iOS + musllinux): run all
+#     platforms in parallel when space allows, or allow only the subset that
+#     fits under 10 GiB and retry deferred platforms on the next run.
 on:
   schedule:
     # Daily at 03:17 China Standard Time (19:17 UTC), after 00:30 subproject
@@ -51,6 +56,11 @@ jobs:
     permissions:
       contents: read
       actions: write
+    outputs:
+      wave1_mode: ${{ steps.prune.outputs.wave_mode }}
+      allowed_jobs: ${{ steps.prune.outputs.allowed_jobs }}
+      deferred_jobs: ${{ steps.prune.outputs.deferred_jobs }}
+      free_mib: ${{ steps.prune.outputs.free_mib }}
     steps:
       - name: Checkout scripts
         uses: actions/checkout@v7
@@ -58,10 +68,15 @@ jobs:
           sparse-checkout: |
             .github/scripts
 
-      - name: Prune superseded main compiler caches
+      - name: Prune superseded main compiler caches and check Wave 1 budget
+        id: prune
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 .github/scripts/prune_actions_caches.py --group all --summary
+        run: >-
+          python3 .github/scripts/prune_actions_caches.py
+          --group all
+          --plan-next-wave wave1
+          --summary
 
   plan:
     name: Plan Cache Warmup
@@ -92,24 +107,55 @@ jobs:
             --force "${{ inputs.force }}"
         shell: bash
 
-  # ── Wave 1: Windows (3 platforms, ~1,950M cap) ────────────────────────
+  # ── Wave 1: Windows (parallel when >= 2,265 MiB free; split when tight) ──
   warmup-windows:
     name: Warmup (Windows)
-    needs: [plan]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    needs: [pre-cleanup, plan]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        needs.pre-cleanup.outputs.wave1_mode == 'parallel'
+      }}
     uses: ./.github/workflows/05-windows-build.yml
     with:
       build_only: true
       save_cache: true
 
-  cleanup-wave1:
-    name: Cleanup Wave 1 Compiler Caches
+  warmup-windows-2025:
+    name: Warmup (Windows 2025 · split 1/3)
+    needs: [pre-cleanup, plan]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        needs.pre-cleanup.outputs.wave1_mode == 'split'
+      }}
+    uses: ./.github/workflows/05-windows-build.yml
+    with:
+      platform: windows-2025-vs2026
+      build_only: true
+      save_cache: true
+
+  cleanup-windows-2025:
+    name: Cleanup Windows 2025 & Check ARM64 Budget
     runs-on: ubuntu-24.04
-    needs: [plan, warmup-windows]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    needs: [pre-cleanup, plan, warmup-windows-2025]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        needs.pre-cleanup.outputs.wave1_mode == 'split'
+      }}
     permissions:
       contents: read
       actions: write
+    outputs:
+      allowed_jobs: ${{ steps.prune.outputs.allowed_jobs }}
+      deferred_jobs: ${{ steps.prune.outputs.deferred_jobs }}
     steps:
       - name: Checkout scripts
         uses: actions/checkout@v7
@@ -117,16 +163,136 @@ jobs:
           sparse-checkout: |
             .github/scripts
 
-      - name: Prune superseded Wave 1 compiler caches
+      - name: Prune superseded Windows 2025 cache and check ARM64 budget
+        id: prune
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 .github/scripts/prune_actions_caches.py --group wave1
+        run: >-
+          python3 .github/scripts/prune_actions_caches.py
+          --group wave1-windows-2025
+          --plan-next-wave wave1-windows-arm
 
-  # ── Wave 2: Android + Linux (5 platforms, ~2,150M cap) ────────────────
+  warmup-windows-arm:
+    name: Warmup (Windows ARM64 · split 2/3)
+    needs: [plan, cleanup-windows-2025]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        needs.cleanup-windows-2025.result == 'success' &&
+        contains(needs.cleanup-windows-2025.outputs.allowed_jobs, ',warmup-windows-arm,')
+      }}
+    uses: ./.github/workflows/05-windows-build.yml
+    with:
+      platform: windows-11-vs2026-arm
+      build_only: true
+      save_cache: true
+
+  cleanup-windows-arm:
+    name: Cleanup Windows ARM64 & Check 2022 Budget
+    runs-on: ubuntu-24.04
+    needs: [plan, cleanup-windows-2025, warmup-windows-arm]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        needs.cleanup-windows-2025.result == 'success'
+      }}
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      allowed_jobs: ${{ steps.prune.outputs.allowed_jobs }}
+      deferred_jobs: ${{ steps.prune.outputs.deferred_jobs }}
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/scripts
+
+      - name: Prune superseded Windows ARM64 cache and check 2022 budget
+        id: prune
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          python3 .github/scripts/prune_actions_caches.py
+          --group wave1-windows-arm
+          --plan-next-wave wave1-windows-2022
+
+  warmup-windows-2022:
+    name: Warmup (Windows 2022 · split 3/3)
+    needs: [plan, cleanup-windows-arm]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        needs.cleanup-windows-arm.result == 'success' &&
+        contains(needs.cleanup-windows-arm.outputs.allowed_jobs, ',warmup-windows-2022,')
+      }}
+    uses: ./.github/workflows/05-windows-build.yml
+    with:
+      platform: windows-2022
+      build_only: true
+      save_cache: true
+
+  cleanup-wave1:
+    name: Cleanup Wave 1 & Plan Wave 2 Budget
+    runs-on: ubuntu-24.04
+    needs:
+      - pre-cleanup
+      - plan
+      - warmup-windows
+      - cleanup-windows-2025
+      - cleanup-windows-arm
+      - warmup-windows-2022
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        (needs.pre-cleanup.outputs.wave1_mode != 'split' ||
+          (needs.cleanup-windows-2025.result == 'success' &&
+           needs.cleanup-windows-arm.result == 'success'))
+      }}
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      wave_mode: ${{ steps.prune.outputs.wave_mode }}
+      allowed_jobs: ${{ steps.prune.outputs.allowed_jobs }}
+      deferred_jobs: ${{ steps.prune.outputs.deferred_jobs }}
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/scripts
+
+      - name: Prune superseded Wave 1 compiler caches and check Wave 2 budget
+        id: prune
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          python3 .github/scripts/prune_actions_caches.py
+          --group wave1
+          --plan-next-wave wave2
+
+  # ── Wave 2: Android + Linux (5 platforms, ~2,455 MiB max budget) ──────
   warmup-android:
     name: Warmup (android)
     needs: [plan, cleanup-wave1]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cleanup-wave1.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.cleanup-wave1.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        contains(needs.cleanup-wave1.outputs.allowed_jobs, ',warmup-android,')
+      }}
     uses: ./.github/workflows/04-android-build.yml
     with:
       build_only: true
@@ -135,7 +301,14 @@ jobs:
   warmup-linux-arm64:
     name: Warmup (linux-arm64)
     needs: [plan, cleanup-wave1]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cleanup-wave1.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.cleanup-wave1.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        contains(needs.cleanup-wave1.outputs.allowed_jobs, ',warmup-linux-arm64,')
+      }}
     uses: ./.github/workflows/03-macos-linux-build.yml
     with:
       platform: linux-arm64
@@ -146,7 +319,14 @@ jobs:
   warmup-linux-x64:
     name: Warmup (linux-x64)
     needs: [plan, cleanup-wave1]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cleanup-wave1.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.cleanup-wave1.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        contains(needs.cleanup-wave1.outputs.allowed_jobs, ',warmup-linux-x64,')
+      }}
     uses: ./.github/workflows/03-macos-linux-build.yml
     with:
       platform: linux-x64
@@ -157,7 +337,14 @@ jobs:
   warmup-linux-x64-clang:
     name: Warmup (linux-x64-clang)
     needs: [plan, cleanup-wave1]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cleanup-wave1.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.cleanup-wave1.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        contains(needs.cleanup-wave1.outputs.allowed_jobs, ',warmup-linux-x64-clang,')
+      }}
     uses: ./.github/workflows/03-macos-linux-build.yml
     with:
       platform: linux-x64-clang
@@ -167,7 +354,7 @@ jobs:
       save_cache: true
 
   cleanup-wave2:
-    name: Cleanup Wave 2 Compiler Caches
+    name: Cleanup Wave 2 & Plan Wave 3 Budget
     runs-on: ubuntu-24.04
     needs:
       - plan
@@ -176,10 +363,20 @@ jobs:
       - warmup-linux-arm64
       - warmup-linux-x64
       - warmup-linux-x64-clang
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cleanup-wave1.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.cleanup-wave1.result == 'success' &&
+        needs.plan.outputs.should_run == 'true'
+      }}
     permissions:
       contents: read
       actions: write
+    outputs:
+      wave_mode: ${{ steps.prune.outputs.wave_mode }}
+      allowed_jobs: ${{ steps.prune.outputs.allowed_jobs }}
+      deferred_jobs: ${{ steps.prune.outputs.deferred_jobs }}
     steps:
       - name: Checkout scripts
         uses: actions/checkout@v7
@@ -187,16 +384,27 @@ jobs:
           sparse-checkout: |
             .github/scripts
 
-      - name: Prune superseded Wave 2 compiler caches
+      - name: Prune superseded Wave 2 compiler caches and check Wave 3 budget
+        id: prune
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 .github/scripts/prune_actions_caches.py --group wave2
+        run: >-
+          python3 .github/scripts/prune_actions_caches.py
+          --group wave2
+          --plan-next-wave wave3
 
-  # ── Wave 3: macOS + iOS + musllinux (6 platforms, ~2,000M cap) ────────
+  # ── Wave 3: macOS + iOS + musllinux (6 platforms, ~2,295 MiB max budget) ─
   warmup-macos-arm64:
     name: Warmup (macos-arm64)
     needs: [plan, cleanup-wave2]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cleanup-wave2.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.cleanup-wave2.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        contains(needs.cleanup-wave2.outputs.allowed_jobs, ',warmup-macos-arm64,')
+      }}
     uses: ./.github/workflows/03-macos-linux-build.yml
     with:
       platform: macos-arm64
@@ -207,7 +415,14 @@ jobs:
   warmup-macos-26-arm64:
     name: Warmup (macos-26-arm64)
     needs: [plan, cleanup-wave2]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cleanup-wave2.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.cleanup-wave2.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        contains(needs.cleanup-wave2.outputs.allowed_jobs, ',warmup-macos-26-arm64,')
+      }}
     uses: ./.github/workflows/03-macos-linux-build.yml
     with:
       platform: macos-arm64
@@ -218,7 +433,14 @@ jobs:
   warmup-macos-x64:
     name: Warmup (macos-x64)
     needs: [plan, cleanup-wave2]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cleanup-wave2.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.cleanup-wave2.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        contains(needs.cleanup-wave2.outputs.allowed_jobs, ',warmup-macos-x64,')
+      }}
     uses: ./.github/workflows/03-macos-linux-build.yml
     with:
       platform: macos-x64
@@ -229,7 +451,14 @@ jobs:
   warmup-ios:
     name: Warmup (iOS)
     needs: [plan, cleanup-wave2]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cleanup-wave2.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.cleanup-wave2.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        contains(needs.cleanup-wave2.outputs.allowed_jobs, ',warmup-ios,')
+      }}
     uses: ./.github/workflows/06-ios-build.yml
     with:
       build_only: true
@@ -238,7 +467,14 @@ jobs:
   warmup-musllinux:
     name: Warmup (musllinux)
     needs: [plan, cleanup-wave2]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cleanup-wave2.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.cleanup-wave2.result == 'success' &&
+        needs.plan.outputs.should_run == 'true' &&
+        contains(needs.cleanup-wave2.outputs.allowed_jobs, ',warmup-musllinux,')
+      }}
     uses: ./.github/workflows/09-musllinux-build.yml
     with:
       build_only: true
@@ -248,14 +484,24 @@ jobs:
     name: Cleanup Wave 3 Compiler Caches
     runs-on: ubuntu-24.04
     needs:
+      - pre-cleanup
       - plan
+      - cleanup-windows-2025
+      - cleanup-windows-arm
+      - cleanup-wave1
       - cleanup-wave2
       - warmup-macos-arm64
       - warmup-macos-26-arm64
       - warmup-macos-x64
       - warmup-ios
       - warmup-musllinux
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.cleanup-wave2.result == 'success' && needs.plan.outputs.should_run == 'true' }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan.result == 'success' &&
+        needs.cleanup-wave2.result == 'success' &&
+        needs.plan.outputs.should_run == 'true'
+      }}
     permissions:
       contents: read
       actions: write
@@ -269,4 +515,10 @@ jobs:
       - name: Prune superseded Wave 3 compiler caches
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 .github/scripts/prune_actions_caches.py --group wave3 --summary
+          DEFERRED_JOBS: >-
+            ${{ needs.pre-cleanup.outputs.deferred_jobs }},${{ needs.cleanup-windows-2025.outputs.deferred_jobs }},${{ needs.cleanup-windows-arm.outputs.deferred_jobs }},${{ needs.cleanup-wave1.outputs.deferred_jobs }},${{ needs.cleanup-wave2.outputs.deferred_jobs }}
+        run: >-
+          python3 .github/scripts/prune_actions_caches.py
+          --group wave3
+          --deferred-jobs "$DEFERRED_JOBS"
+          --summary

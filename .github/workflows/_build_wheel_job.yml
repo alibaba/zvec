@@ -84,7 +84,7 @@ jobs:
           # Avoid slow/broken Homebrew builds on macOS (especially Intel macOS).
           install: binary
           key: wheel-${{ inputs.runner }}
-          max-size: 300M
+          max-size: ${{ inputs.save_cache && github.ref == 'refs/heads/main' && '300M' || '2G' }}
           save: ${{ inputs.save_cache && github.ref == 'refs/heads/main' }}
 
       - name: Set up Python (for cibuildwheel controller)

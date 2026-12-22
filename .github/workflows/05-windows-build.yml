@@ -13,6 +13,11 @@ on:
         required: false
         type: boolean
         default: false
+      platform:
+        description: 'Optional single Windows runner to build (empty runs all 3 platforms)'
+        required: false
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       build_only:
@@ -25,6 +30,11 @@ on:
         required: false
         type: boolean
         default: false
+      platform:
+        description: 'Optional single Windows runner to build (empty runs all 3 platforms)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -38,29 +48,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows-2022
-            vs_version: '17.0'
-            msvc_arch: x64
-            python_version: '3.10'
-          - platform: windows-2025-vs2026
-            vs_version: '18.0'
-            msvc_arch: x64
-            python_version: '3.10'
-          # Windows ARM64: Python 3.10 has no official ARM64 installer;
-          # 3.11 is the first CPython release with a Windows-on-ARM build.
-          - platform: windows-11-vs2026-arm
-            vs_version: '18.0'
-            msvc_arch: arm64
-            python_version: '3.11'
+        # Windows ARM64 uses Python 3.11 (first CPython release with an official
+        # Windows-on-ARM installer). When inputs.platform is set (e.g. split
+        # warmup under tight cache quota), restrict the matrix to that runner.
+        include: ${{ fromJSON(inputs.platform == 'windows-2022' && '[{"platform":"windows-2022","vs_version":"17.0","msvc_arch":"x64","python_version":"3.10"}]' || inputs.platform == 'windows-2025-vs2026' && '[{"platform":"windows-2025-vs2026","vs_version":"18.0","msvc_arch":"x64","python_version":"3.10"}]' || inputs.platform == 'windows-11-vs2026-arm' && '[{"platform":"windows-11-vs2026-arm","vs_version":"18.0","msvc_arch":"arm64","python_version":"3.11"}]' || '[{"platform":"windows-2022","vs_version":"17.0","msvc_arch":"x64","python_version":"3.10"},{"platform":"windows-2025-vs2026","vs_version":"18.0","msvc_arch":"x64","python_version":"3.10"},{"platform":"windows-11-vs2026-arm","vs_version":"18.0","msvc_arch":"arm64","python_version":"3.11"}]') }}
 
     env:
       # Use a local disk sccache persisted via a single actions/cache archive
       # instead of SCCACHE_GHA_ENABLED (which creates ~2,000 GHA cache entries
       # per Windows job, thrashing the 10 GB repo quota and adding HTTP latency).
+      # Keep 2G locally on read-only builds so restored archives are not evicted
+      # mid-build; enforce the tighter 650M cap only on jobs that upload to main.
       # SCCACHE_DIR is exported to GITHUB_ENV in the setup step below since
       # runner.temp is only available in step contexts.
-      SCCACHE_CACHE_SIZE: "650M"
+      SCCACHE_CACHE_SIZE: ${{ inputs.save_cache && github.ref == 'refs/heads/main' && '650M' || '2G' }}
       SCCACHE_IDLE_TIMEOUT: "3600"
 
     steps:
