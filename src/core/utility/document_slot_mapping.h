@@ -30,9 +30,6 @@ namespace zvec::core {
 // A batch index records whether its keys can be used as document IDs.
 inline constexpr char kExternalVectorKeys[] = "external_vector_keys";
 
-// Older native builders persisted this segment only for external keys.
-inline constexpr char kLegacyExternalKeySlots[] = "PhysicalVectorSlots.v1";
-
 // Native providers rebuild live postings. Document providers and holders that
 // explicitly declare a span retain the empty rows as well.
 inline size_t BuilderSlotCount(const IndexHolder &holder, bool document_ids) {
@@ -94,8 +91,7 @@ int ReadCompactDocumentSpan(IndexStorage &storage, size_t count,
     if (has_out_of_range_keys) *has_out_of_range_keys = true;
     return 0;
   }
-  if ((*deleted_count || last >= count) &&
-      !storage.has(kLegacyExternalKeySlots)) {
+  if (*deleted_count || last >= count) {
     // Only infer missing rows when the writer did not declare external keys.
     IndexMeta meta;
     ret = IndexHelper::DeserializeFromStorage(&storage, &meta);
