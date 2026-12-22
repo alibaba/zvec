@@ -199,6 +199,12 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
 
   bool no_id_map = false;
   params_.get(PARAM_FLAT_INTERNAL_NO_ID_MAP, &no_id_map);
+  // A centroid key lease can hold the reader's only execution workspace.
+  // Let read_keys() fetch bounded ranges after scoring instead.
+  if (no_id_map &&
+      keys_block.type_ == IndexStorage::MemoryBlock::MBT_REUSABLE_SCRATCH) {
+    keys_block.reset();
+  }
   const bool use_pool_budget = cntr->vec_buffer_pool() != nullptr;
   std::shared_ptr<KeyIdMap> key_id_mapping;
   if (!no_id_map && keys_count) {

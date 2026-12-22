@@ -15,6 +15,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <ailego/pattern/scope_guard.h>
 #include <core/quantizer/distance_quantizer.h>
@@ -27,6 +28,15 @@ namespace zvec {
 namespace core {
 
 namespace {
+
+// Release the metadata lease before a posting scan needs the same workspace.
+std::optional<InvertedListMeta> read_scan_meta(const IVFEntity &entity,
+                                               size_t id) {
+  IndexStorage::MemoryBlock block;
+  const auto *meta = entity.inverted_list_meta(id, block);
+  if (!meta) return std::nullopt;
+  return *meta;
+}
 
 //! Cursor over a scatter read. IVF blocks and vectors are logical byte
 //! ranges, so neither needs to be aligned with an underlying storage page.
@@ -1150,8 +1160,7 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   }
   ailego_assert_with(inverted_list_id < header_.inverted_list_count,
                      "invalid id");
-  IndexStorage::MemoryBlock meta_block;
-  auto list_meta = this->inverted_list_meta(inverted_list_id, meta_block);
+  const auto list_meta = read_scan_meta(*this, inverted_list_id);
   ivf_assert(list_meta, inverted_meta_->read_error());
 
   IndexStorage::MemoryBlock data;
@@ -1295,8 +1304,7 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   }
   ailego_assert_with(inverted_list_id < header_.inverted_list_count,
                      "invalid id");
-  IndexStorage::MemoryBlock meta_block;
-  auto list_meta = inverted_list_meta(inverted_list_id, meta_block);
+  const auto list_meta = read_scan_meta(*this, inverted_list_id);
   ivf_assert(list_meta, inverted_meta_->read_error());
 
   IndexStorage::MemoryBlock data;
@@ -1413,8 +1421,7 @@ int IVFEntity::search_many(
     const std::vector<IndexDocumentHeap *> &heaps,
     const std::vector<IndexContext::Stats *> &stats,
     uint32_t *scan_count) const {
-  IndexStorage::MemoryBlock meta_block;
-  const auto list_meta = inverted_list_meta(inverted_list_id, meta_block);
+  const auto list_meta = read_scan_meta(*this, inverted_list_id);
   ivf_assert(list_meta, inverted_meta_->read_error());
   const size_t block_vecs = header_.block_vector_count;
   const size_t block_size = header_.block_size;
