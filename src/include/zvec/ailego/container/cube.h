@@ -80,6 +80,8 @@ struct SmallCubePolicy : public CubePolicy {
 
   //! Retrieve size
   size_t size() const override {
+    // For pointer values Cube stores the pointer itself, not the pointee.
+    // NOLINTNEXTLINE(bugprone-sizeof-expression)
     return sizeof(T);
   }
 

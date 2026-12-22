@@ -18,8 +18,8 @@
 #include <tuple>
 #include <unordered_set>
 #include <zvec/core/framework/index_factory.h>
-#include "algorithm/quantized_graph/quantized_graph_builder.h"
-#include "algorithm/quantized_graph/quantized_graph_params.h"
+#include "core/algorithm/quantized_graph/quantized_graph_builder.h"
+#include "core/algorithm/quantized_graph/quantized_graph_params.h"
 
 namespace zvec {
 #if ZVEC_QUANTIZED_GRAPH_SUPPORTED
