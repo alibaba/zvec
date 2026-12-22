@@ -14,7 +14,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -24,7 +23,6 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -63,11 +61,11 @@
 #include "db/index/segment/segment.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
+#include "db/sqlengine/analyzer/query_analyzer.h"
 #include "db/sqlengine/sqlengine.h"
 #include "zvec/core/interface/index.h"
 
 namespace zvec {
-
 
 enum class WriteMode : uint8_t {
   UNDEFINED = 0,
@@ -1925,7 +1923,13 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   const auto min_doc_id = writing_segment_->meta()->max_doc_id() + 1;
   Segment::Ptr local;
   // optimize owns its prepared writer until we move it into writing_segment_.
-  AILEGO_DEFER([&]() { retire_writing_segment(local); });
+  bool installed = false;
+  AILEGO_DEFER([&]() {
+    if (!installed) {
+      pending_segment_switch_version_.reset();
+      retire_writing_segment(local);
+    }
+  });
   auto &next = prepared ? *prepared : local;
   if (next) {
     next->set_initial_doc_id(min_doc_id);
@@ -1946,11 +1950,14 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   version.reset_writing_segment_meta(next->meta());
   version.set_next_segment_id(segment_id_allocator_.load());
 
+  // Moving Version into an empty optional can allocate on MSVC. Do it while
+  // the old writer is still installed and the new one can safely be retired.
+  pending_segment_switch_version_.emplace(std::move(version));
   s = segment_manager_->add_segment(writing_segment_);
   CHECK_RETURN_STATUS(s);
   writing_segment_->remove_writing_forward_block();
   writing_segment_ = std::move(next);
-  pending_segment_switch_version_ = std::move(version);
+  installed = true;
 
   return commit_pending_segment_switch();
 }
@@ -2371,21 +2378,35 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
     }
   }
 
-  auto segments = get_all_segments();
-  // FTS expressions still require validation when the collection is empty.
-  if (segments.empty() && !query.target_.get_fts_clause()) {
-    return DocPtrList();
+  const SearchQuery *exec_query = &query;
+  std::optional<SearchQuery> sanitized_query;
+  if (need_sanitize) {
+    // Sparse needs sanitization: make a mutable copy and sort indices in place.
+    sanitized_query.emplace(query);
+    auto ss = sanitize_sparse_vector(sanitized_query->target_, field_schema);
+    CHECK_RETURN_STATUS_EXPECTED(ss);
+    exec_query = &sanitized_query.value();
   }
 
-  if (!need_sanitize) {
-    return sql_engine_->execute(schema_, query, segments);
-  }
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const bool started_without_deletions =
+        !options_.read_only_ && delete_store_ && delete_store_->empty();
+    auto segments = get_all_segments();
+    // FTS expressions still require validation when the collection is empty.
+    if (segments.empty() && !exec_query->target_.get_fts_clause()) {
+      return DocPtrList();
+    }
 
-  // Sparse needs sanitization: make a mutable copy and sort indices in place.
-  SearchQuery sanitized_query = query;
-  auto ss = sanitize_sparse_vector(sanitized_query.target_, field_schema);
-  CHECK_RETURN_STATUS_EXPECTED(ss);
-  return sql_engine_->execute(schema_, std::move(sanitized_query), segments);
+    auto result = sql_engine_->execute(schema_, *exec_query, segments);
+    if (attempt == 0 && result.has_value() && started_without_deletions &&
+        !delete_store_->empty()) {
+      // The first deletion arrived while this query ran unfiltered; reacquire
+      // segments and rebuild the whole plan once with active delete filters.
+      continue;
+    }
+    return result;
+  }
+  return tl::make_unexpected(Status::InternalError("Query execution failed"));
 }
 
 Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
@@ -2435,42 +2456,58 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
     field_schemas.push_back(std::move(field_ptr));
   }
 
-  auto segments = get_all_segments();
-
-  auto execute_query = [&](SearchQuery &pending) -> Result<DocPtrList> {
-    auto engine = sqlengine::SQLEngine::create(std::make_shared<Profiler>());
-    return engine->execute(schema_, std::move(pending), segments);
-  };
-
-  std::vector<Result<DocPtrList>> results(pending_queries.size());
-
-  // Single-segment queries have no segment-level fanout; multi-segment queries
-  // already use the query pool per sub-query.
-  if (segments.size() == 1) {
-    auto group = GlobalResource::Instance().query_thread_pool()->make_group();
-    for (size_t i = 0; i < pending_queries.size(); ++i) {
-      group->execute(
-          [&, i]() { results[i] = execute_query(pending_queries[i]); });
-    }
-    group->wait_finish();
-  } else {
-    for (size_t i = 0; i < pending_queries.size(); ++i) {
-      results[i] = execute_query(pending_queries[i]);
-    }
-  }
-
   std::vector<DocPtrList> query_results;
-  query_results.reserve(pending_queries.size());
-  for (size_t i = 0; i < pending_queries.size(); ++i) {
-    if (!results[i]) {
-      return tl::make_unexpected(results[i].error());
-    }
-    query_results.push_back(std::move(results[i].value()));
-  }
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const bool started_without_deletions =
+        !options_.read_only_ && delete_store_ && delete_store_->empty();
+    auto segments = get_all_segments();
 
-  // Execute each sub-query's validation before the empty-result fast path.
-  if (segments.empty()) {
-    return DocPtrList();
+    auto execute_query = [&](const SearchQuery &pending) -> Result<DocPtrList> {
+      try {
+        auto engine =
+            sqlengine::SQLEngine::create(std::make_shared<Profiler>());
+        return engine->execute(schema_, pending, segments);
+      } catch (const std::bad_alloc &) {
+        return tl::make_unexpected(
+            Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
+      }
+    };
+
+    std::vector<Result<DocPtrList>> results(pending_queries.size());
+
+    // Single-segment queries have no segment-level fanout; multi-segment
+    // queries already use the query pool per sub-query.
+    if (segments.size() == 1) {
+      auto group = GlobalResource::Instance().query_thread_pool()->make_group();
+      for (size_t i = 0; i < pending_queries.size(); ++i) {
+        group->execute(
+            [&, i]() { results[i] = execute_query(pending_queries[i]); });
+      }
+      group->wait_finish();
+    } else {
+      for (size_t i = 0; i < pending_queries.size(); ++i) {
+        results[i] = execute_query(pending_queries[i]);
+      }
+    }
+
+    query_results.clear();
+    query_results.reserve(pending_queries.size());
+    for (size_t i = 0; i < pending_queries.size(); ++i) {
+      if (!results[i]) {
+        return tl::make_unexpected(results[i].error());
+      }
+      query_results.push_back(std::move(results[i].value()));
+    }
+
+    // Execute each sub-query's validation before the empty-result fast path.
+    if (segments.empty()) {
+      return DocPtrList();
+    }
+
+    if (attempt == 0 && started_without_deletions && !delete_store_->empty()) {
+      continue;
+    }
+    break;
   }
 
   // Dispatch rerank — schema info injected via field_schemas
@@ -2500,21 +2537,40 @@ Result<GroupResults> CollectionImpl::group_by_query(
   auto s = query.target_.validate(field_schema, &need_sanitize);
   CHECK_RETURN_STATUS_EXPECTED(s);
 
-  auto segments = get_all_segments();
-  // Keep FTS capability checks consistent with ordinary and multi queries.
-  if (segments.empty() && !query.target_.get_fts_clause()) {
-    return GroupResults();
+  const GroupByVectorQuery *exec_query = &query;
+  std::optional<GroupByVectorQuery> sanitized_query;
+  if (need_sanitize) {
+    // Sparse needs sanitization: make a mutable copy and sort indices in place.
+    sanitized_query.emplace(query);
+    auto ss = sanitize_sparse_vector(sanitized_query->target_, field_schema);
+    CHECK_RETURN_STATUS_EXPECTED(ss);
+    exec_query = &sanitized_query.value();
   }
 
-  if (!need_sanitize) {
-    return sql_engine_->execute_group_by(schema_, query, segments);
-  }
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const bool started_without_deletions =
+        !options_.read_only_ && delete_store_ && delete_store_->empty();
+    auto segments = get_all_segments();
+    // Keep FTS capability checks and group-by schema validation consistent on
+    // empty collections.
+    if (segments.empty() && !exec_query->target_.get_fts_clause()) {
+      auto group_field = sqlengine::QueryAnalyzer::validate_group_by_field(
+          *schema_, exec_query->group_by_field_name_);
+      if (!group_field) {
+        return tl::make_unexpected(group_field.error());
+      }
+      return GroupResults();
+    }
 
-  // Sparse needs sanitization: make a mutable copy and sort indices in place.
-  GroupByVectorQuery sanitized_query = query;
-  auto ss = sanitize_sparse_vector(sanitized_query.target_, field_schema);
-  CHECK_RETURN_STATUS_EXPECTED(ss);
-  return sql_engine_->execute_group_by(schema_, sanitized_query, segments);
+    auto result = sql_engine_->execute_group_by(schema_, *exec_query, segments);
+    if (attempt == 0 && result.has_value() && started_without_deletions &&
+        !delete_store_->empty()) {
+      continue;
+    }
+    return result;
+  }
+  return tl::make_unexpected(
+      Status::InternalError("GroupBy query execution failed"));
 }
 
 Result<DocPtrMap> CollectionImpl::fetch(
@@ -2693,6 +2749,11 @@ Status CollectionImpl::recovery() {
   // a shared lock and must not modify the collection.
   if (!options_.read_only_) {
     cleanup_orphan_segment_dirs(v);
+    // Segment::Open reserves IDs for files still on disk. Remove unpublished
+    // sealed indexes first so only surviving artifacts reserve their IDs.
+    for (const auto &meta : segment_metas) {
+      cleanup_unpublished_indexes(*meta);
+    }
   }
 
   SegmentOptions seg_options;
@@ -2730,12 +2791,6 @@ Status CollectionImpl::recovery() {
     CHECK_RETURN_STATUS(s);
   }
 
-  if (!options_.read_only_) {
-    for (const auto &meta : segment_metas) {
-      cleanup_unpublished_indexes(*meta);
-    }
-  }
-
   return Status::OK();
 }
 
@@ -2765,30 +2820,6 @@ Status CollectionImpl::recover_idmap_and_delete_store() {
   }
 
   return Status::OK();
-}
-
-// Both segment and block names use canonical decimal uint32 IDs.
-static bool parse_storage_id(std::string_view text, uint32_t *id) {
-  if (text.empty() || (text.size() > 1 && text.front() == '0')) return false;
-  const char *end = text.data() + text.size();
-  const auto parsed = std::from_chars(text.data(), end, *id);
-  return parsed.ec == std::errc{} && parsed.ptr == end;
-}
-
-// Only the engine's exact <vector field>.(q)index.<id>.proxima names are
-// candidates. Other files alongside the blocks belong to their owners.
-static bool parse_vector_block_file(const std::filesystem::path &name,
-                                    const CollectionSchema &schema,
-                                    BlockID *id) {
-  if (name.extension() != ".proxima") return false;
-  auto stem = name.stem();
-  const auto number = ailego::FileHelper::PathToUtf8(stem.extension());
-  if (number.size() < 2 ||
-      !parse_storage_id(std::string_view(number).substr(1), id))
-    return false;
-  const auto prefix = stem.stem();
-  return (prefix.extension() == ".index" || prefix.extension() == ".qindex") &&
-         schema.get_vector_field(ailego::FileHelper::PathToUtf8(prefix.stem()));
 }
 
 // Called only for sealed segments under exclusive collection ownership, with
@@ -2821,7 +2852,7 @@ void CollectionImpl::cleanup_unpublished_indexes(const SegmentMeta &segment) {
       const auto &file = it->path();
       const auto name = file.filename();
       BlockID id;
-      if (!parse_vector_block_file(name, *schema_, &id)) continue;
+      if (!segment_detail::ParseVectorBlockFile(name, *schema_, &id)) continue;
       const auto file_status = it->symlink_status(ec);
       if (ec) break;
       if (!fs::is_regular_file(file_status)) continue;
@@ -2890,7 +2921,7 @@ void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
       }
 
       SegmentID segment_id = 0;
-      if (parse_storage_id(stem, &segment_id) &&
+      if (segment_detail::ParseStorageId(stem, &segment_id) &&
           (is_tmp || referenced_ids.count(segment_id) == 0)) {
         orphan_names.push_back(name);
       }

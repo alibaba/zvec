@@ -168,13 +168,7 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
                                version_t version) override {
     if (version == owner_version_ &&
         owner_key < entry_num_.load(std::memory_order_acquire)) {
-      eviction_recovery_needed_.store(true, std::memory_order_release);
-      Entry &e = entry_at(owner_key);
-      e.in_evict_queue.store(false, std::memory_order_relaxed);
-      // Reclaim released pages whose queue slot was consumed.
-      if (e.ref_count.load(std::memory_order_acquire) == 0) {
-        (void)do_evict_block(owner_key, /*force=*/false);
-      }
+      handle_unqueued_block(owner_key, /*enqueue_failed=*/true);
     }
   }
 
@@ -449,6 +443,18 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   static constexpr int kUnloadedRefCount = std::numeric_limits<int>::min();
   static constexpr int kLoadingRefCount = kUnloadedRefCount + 1;
   static constexpr int kEvictingRefCount = std::numeric_limits<int>::min() / 2;
+  // A failed requeue asks the exclusive owner to recheck membership.
+  static constexpr int kEvictingUnqueuedRefCount = kEvictingRefCount + 1;
+  // Only the dirty check is allowed here. Last releasers retry this state.
+  static constexpr int kReclaimingCleanRefCount = kEvictingRefCount + 2;
+  // Resident and unpinned. Unlike ordinary zero, recovery may claim it.
+  static constexpr int kRecoverableRefCount = -1;
+
+  static bool is_evicting_state(int state) {
+    return state == kEvictingRefCount || state == kEvictingUnqueuedRefCount ||
+           state == kReclaimingCleanRefCount;
+  }
+
   static constexpr uint8_t kNoGhostHistory = 0;
   static constexpr uint8_t kEvictedHot = 1;
   static constexpr uint8_t kGhostAdmitted = 2;
@@ -504,6 +510,17 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
                                  ReadOnlyMetadataEntry *metadata_entries,
                                  size_t count);
   bool do_evict_block(block_id_t block_id, bool force);
+  bool demote_for_eviction(Entry &entry);
+  static bool claim_released(Entry &entry, int next, int &previous);
+  void handle_unqueued_block(block_id_t block_id, bool enqueue_failed);
+  bool enqueue_block(block_id_t block_id);
+  // Both return false with exclusive ownership still held.
+  bool requeue_exclusive(block_id_t block_id);
+  static bool release_queued_block(Entry &entry);
+  void publish_recoverable(Entry &entry);
+  // Deferred or failed writeback leaves the caller in control of the page.
+  bool finish_eviction(block_id_t block_id, bool force);
+  void unload_block(Entry &entry);
   static version_t next_owner_version();
 
   // Prevent stale queue entries from targeting a reused owner address.

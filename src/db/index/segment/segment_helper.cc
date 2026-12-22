@@ -252,6 +252,10 @@ Status SegmentHelper::ReduceScalar(
         return Status::Cancelled();
       auto batch = reader->Next();
       if (!batch.ok()) {
+        if (batch.status().IsOutOfMemory()) {
+          return Status(StatusCode::RESOURCE_EXHAUSTED,
+                        "reader next failed: " + batch.status().message());
+        }
         return Status::InternalError("reader next failed: ",
                                      batch.status().message());
       }

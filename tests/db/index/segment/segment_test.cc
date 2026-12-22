@@ -2747,6 +2747,53 @@ TEST_P(SegmentTest, FetchWhileScanRetainsCacheSpace) {
   EXPECT_TRUE((*batch)->ValidateFull().ok());
 }
 
+TEST_P(SegmentTest, BufferedBatchFetchSplitsAtArrowOffsetLimit) {
+  if (options_.enable_mmap_) GTEST_SKIP() << "Parquet batch retry only";
+  CollectionSchema schema(col_name_);
+  for (const auto &name : {"text", "wide"}) {
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        name, DataType::STRING, false))
+                    .ok());
+  }
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, schema, 0, 100, id_map_, delete_store_, version_manager_,
+      options_, 100, 0);
+  ASSERT_NE(segment, nullptr);
+  Doc doc;
+  doc.set_pk("key");
+  doc.set<std::string>("text", std::string(64 << 10, 'x'));
+  doc.set<std::string>("wide", std::string(4 << 20, 'y'));
+  ASSERT_TRUE(segment->insert(doc).ok());
+  ASSERT_TRUE(segment->dump().ok());
+
+  // Keep the second field too large even for a point read. This stops the
+  // retry before materializing 2 GiB of duplicate documents.
+  for (int i = 0; i < 4; ++i)
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto available = pool.available();
+  ASSERT_GT(available, 2u << 20);
+  const auto pressure = available - (2u << 20);
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  auto single = segment->fetch_doc_result(doc.doc_id(), std::nullopt, false);
+  ASSERT_FALSE(single.has_value());
+  ASSERT_EQ(single.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+
+  // The first field alone hits Arrow's 32-bit offset limit in ReserveData.
+  // Segment accepts duplicate IDs, so only one physical row is needed.
+  constexpr size_t kRows = 1u << 15;
+  auto table = segment->fetch({"text"}, std::vector<int>(kRows, 0));
+  ASSERT_TRUE(table.status().IsCapacityError()) << table.status().ToString();
+  auto batch = segment->fetch_batch_result(
+      std::vector<uint64_t>(kRows, doc.doc_id()), std::nullopt, false);
+  ASSERT_FALSE(batch.has_value());
+  EXPECT_EQ(batch.error().code(), single.error().code())
+      << batch.error().message();
+}
+
 TEST_P(SegmentTest, BufferedBatchFetchPreservesBlockOrderAndOwnership) {
   CollectionSchema schema(col_name_);
   ASSERT_TRUE(schema

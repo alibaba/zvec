@@ -20,8 +20,10 @@
 #include "algorithm/cluster/stratified_cluster_trainer.h"
 #include "algorithm/cluster/workspace_cluster.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
+#include "turbo/quantizer/common/pq_training.h"
 #include "turbo/quantizer/quantizer.h"
 #include "utility/budgeted_input_policy.h"
+#include "utility/pq_scratch.h"
 #include "ivf_dumper.h"
 
 namespace zvec {
@@ -528,6 +530,9 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   });
 
+  // Adapting the input for ordinal access can lose its storage policy.
+  const bool budgeted = ShouldBudgetWorkspace(holder.get());
+
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
   // iterator pointers may be transient, so merely retaining them is unsafe.
   int ordinal_ret = IndexError_NotImplemented;
@@ -631,7 +636,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   }
 
-  ret = this->prepare_quantizer(threads.get());
+  ret = this->prepare_quantizer(threads.get(), budgeted);
   ivf_check_error_code(ret);
 
   stats_.set_built_costtime(timer.milli_seconds());
@@ -969,7 +974,7 @@ int IVFBuilder::read_vector(size_t id, uint64_t *key, const void **data) {
   return 0;
 }
 
-int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
+int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
   AILEGO_DEFER([&]() {
     if (source_reader_) {
       source_reader_->reset();
@@ -1022,8 +1027,10 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
     record_dumped_id = [&](uint32_t id) { dumped_ids.emplace_back(id); };
   }
   if (turbo_quantizer_) {
-    std::string code(turbo_quantizer_->quantized_datapoint_vector_length(),
-                     '\0');
+    ailego::ConditionalBudgetedString code(
+        turbo_quantizer_->quantized_datapoint_vector_length(), '\0',
+        ailego::ConditionalBudgetedAllocator<char>(
+            turbo_quantizer_->memory_policy()));
     for (size_t i = 0; i < labels_.size(); ++i) {
       for (auto id : labels_[i]) {
         uint64_t key = 0;
@@ -1122,13 +1129,25 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
   stats_.set_dumped_count(ivf_dumper->dumped_count());
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
-int IVFBuilder::prepare_quantizer(IndexThreads *threads) {
+int IVFBuilder::prepare_quantizer(IndexThreads *threads, bool budgeted) {
   if (turbo_quantizer_) {
     if (turbo_quantizer_->require_train()) {
-      int ret = turbo_quantizer_->train(
-          source_holder_ ? source_holder_ : holder_, thread_count_);
+      auto input = source_holder_ ? source_holder_ : holder_;
+      int ret;
+      if (turbo_quantizer_->type() == turbo::QuantizeType::kPQ ||
+          turbo_quantizer_->type() == turbo::QuantizeType::kPQFast) {
+        ret = turbo::PqTraining::TrainForBuild(
+            *turbo_quantizer_, std::move(input), thread_count_,
+            budgeted ? ailego::AllocationBudget::kWorkspace
+                     : ailego::AllocationBudget::kHeap,
+            CreatePqScratch);
+      } else {
+        ret = turbo_quantizer_->train(std::move(input), thread_count_);
+      }
       ivf_check_with_msg(ret, "Failed to train Turbo IVF posting quantizer");
     }
     quantized_meta_ = turbo_quantizer_->meta();

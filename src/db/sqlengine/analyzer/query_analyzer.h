@@ -29,6 +29,8 @@ class QueryAnalyzer {
 
   Result<QueryInfo::Ptr> analyze(const CollectionSchema &schema,
                                  SQLInfo::Ptr sql_info);
+  static Result<const FieldSchema *> validate_group_by_field(
+      const CollectionSchema &schema, const std::string &group_by_field);
   const std::string &err_msg();
   int err_code();
 
