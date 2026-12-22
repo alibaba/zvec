@@ -168,6 +168,28 @@ TEST_F(ChunkReadPrefetchTest, UnrelatedHitDoesNotWaitForCompletionDriver) {
   EXPECT_EQ(2u, storage->stats().io_calls);
 }
 
+TEST_F(ChunkReadPrefetchTest, FailedReapDoesNotStrandNextDemandRead) {
+  using Priority = IndexStorage::Segment::CachePriority;
+  ASSERT_TRUE(segment->try_prefetch(0, page, Priority::kNormal));
+  ASSERT_EQ(1u, storage->stats().prefetch_submitted);
+  auto &aio = LibAioLoader::Instance();
+  const auto original = aio.io_getevents;
+  auto restore = ailego::ScopeGuard::Make([&] { aio.io_getevents = original; });
+  aio.io_getevents = [](io_context_t, long, long, io_event *, timespec *) {
+    return -EIO;
+  };
+
+  EXPECT_FALSE(segment->try_prefetch(page, page));
+  EXPECT_EQ(1u, storage->stats().prefetch_failed);
+  EXPECT_EQ(0u, pool.speculative_bytes());
+  // A prepared plan without a live context would make demand spin forever.
+  ASSERT_EQ(0u, storage->stats().prefetch_pending_requests);
+  EXPECT_EQ(0u, storage->stats().prefetch_pending_bytes);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(page, segment->read(page, block, page));
+  EXPECT_EQ(0, std::memcmp(block.data(), payload.data() + page, page));
+}
+
 TEST_F(ChunkReadPrefetchTest,
        FailedOrPartialSubmissionRefundsOnlyRejectedSuffix) {
   auto &aio = LibAioLoader::Instance();

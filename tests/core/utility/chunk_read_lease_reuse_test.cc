@@ -104,6 +104,8 @@ TEST_F(ChunkReadLeaseReuseTest, PostingUsesTemporaryWholeReadWithPinnedCache) {
   ASSERT_EQ(0, storage->close());
   ailego::Params params;
   params.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  params.set(CHUNK_READ_STORAGE_WORKSPACE_COUNT, size_t{1});
+  params.set(CHUNK_READ_STORAGE_WAIT_MS, size_t{0});
   params.set(CHUNK_READ_STORAGE_CACHE_BYTES, 5 * page);
   params.set(CHUNK_READ_STORAGE_MAX_READ_BYTES, page);
   ASSERT_EQ(0, storage->init(params));
@@ -116,6 +118,12 @@ TEST_F(ChunkReadLeaseReuseTest, PostingUsesTemporaryWholeReadWithPinnedCache) {
   IndexStorage::MemoryBlock pinned;
   ASSERT_EQ(3 * page, reader->read(0, pinned, 3 * page));
 
+  // Size the ordinary read workspace before measuring the posting lease.
+  auto keys = storage->get("payload");
+  ASSERT_NE(nullptr, keys);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(page + 1, keys->read(0, block, page + 1));
+  block.reset();
   const auto before = storage->stats();
   ASSERT_GT(before.cache_bytes, 0u);
   PostingScan scan;
@@ -129,9 +137,31 @@ TEST_F(ChunkReadLeaseReuseTest, PostingUsesTemporaryWholeReadWithPinnedCache) {
   auto copy = scan.whole;
   scan = {};
   check(copy, offset, length);
+  // Reading keys must not wait on, or overwrite, the retained posting.
+  ASSERT_EQ(page + 1, keys->read(0, block, page + 1));
+  check(block, 0, page + 1);
+  check(copy, offset, length);
+  block.reset();
   copy.reset();
   EXPECT_LE(storage->stats().workspace_bytes, before.workspace_bytes);
   check(pinned, 0, 3 * page);
+}
+
+TEST_F(ChunkReadLeaseReuseTest, PostingReusesReservedWorkspaceUnderPressure) {
+  auto reader = std::dynamic_pointer_cast<ChunkReadSegment>(segment);
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(0, reader->set_read_chunks({{0, payload.size()}}));
+  const auto before = storage->stats();
+  const auto available = pool.available();
+  ASSERT_GT(available, page);
+  const size_t pressure = available - page;
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto refund =
+      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  PostingScan scan;
+  ASSERT_EQ(0, reader->open_posting(0, payload.size(), page, 4, scan));
+  EXPECT_EQ(4u, scan.blocks_per_batch);
+  EXPECT_EQ(before.workspace_bytes, storage->stats().workspace_bytes);
 }
 
 TEST_F(ChunkReadLeaseReuseTest, PostingMissStreamsWithoutReclaimingWholeList) {

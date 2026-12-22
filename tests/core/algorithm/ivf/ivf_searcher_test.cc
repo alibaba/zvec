@@ -427,7 +427,8 @@ TEST_F(IVFSearcherTest, RowPostingStreamsUnderPinnedBudgetIncludingTail) {
   ASSERT_EQ(0, pool.init(32UL << 20));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   dimension_ = 768;
-  constexpr uint32_t count = 1027;
+  // Force cross-page key reads even with 16 KiB pages.
+  constexpr uint32_t count = 4099;
   index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
   index_meta_.set_major_order(IndexMeta::MO_ROW);
   params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
@@ -447,6 +448,8 @@ TEST_F(IVFSearcherTest, RowPostingStreamsUnderPinnedBudgetIncludingTail) {
   auto storage = std::make_shared<ChunkReadStorage>();
   Params options;
   options.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  options.set(CHUNK_READ_STORAGE_WORKSPACE_COUNT, size_t{1});
+  options.set(CHUNK_READ_STORAGE_WAIT_MS, size_t{0});
   options.set(CHUNK_READ_STORAGE_MAX_READ_BYTES, size_t{1UL << 20});
   ASSERT_EQ(0, storage->init(options));
   ASSERT_EQ(0, storage->open(index_path_, false));
@@ -481,6 +484,7 @@ TEST_F(IVFSearcherTest, RowPostingStreamsUnderPinnedBudgetIncludingTail) {
       }
     }
     const auto after = storage->stats();
+    EXPECT_EQ(before.workspace_waits, after.workspace_waits);
     EXPECT_GE(after.io_bytes - before.io_bytes,
               size_t(count) * dimension_ * sizeof(float));
     EXPECT_LT(after.cache_bytes, 2UL << 20);

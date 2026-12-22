@@ -165,7 +165,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
   };
   struct View {
-    std::atomic<bool> busy{false};
+    enum Use : uint8_t { kIdle, kRead, kPosting };
+    std::atomic<Use> use{kIdle};
     std::atomic<size_t> capacity{0};
     std::unique_ptr<WorkspaceBuffer> workspace;
     ailego::BudgetedVector<size_t> pins;
@@ -206,7 +207,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
           view->workspace.reset();
           view->capacity.store(0, std::memory_order_relaxed);
         }
-        view->busy.store(false, std::memory_order_release);
+        view->use.store(View::kIdle, std::memory_order_release);
         owner->changed.notify_one();
       }
       single = nullptr;
@@ -480,7 +481,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
             if (slot.id != id || slot.phase != Prepared) continue;
             // A slow submission elsewhere cannot stop demand from claiming
             // this unsent entry synchronously. Its owner's other plans stay.
-            if (driving) {
+            if (!ready || driving) {
               release(lock, slot);
               return;
             }
@@ -539,8 +540,9 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
         return false;
       }
       Lock lock(mutex);
-      if (!ready) return false;
       reap(lock, false);
+      // A failed reap destroys the context and drains all existing plans.
+      if (!ready) return false;
       size_t begin = offset;
       while (begin < offset + length) {
         if (!item) break;
@@ -571,6 +573,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
             }
           }
           // Dropping a stale transient above may have released the lock.
+          if (!ready) return false;
           if (item->plan.load() || item->refs.load() != kUnloaded) continue;
           const size_t capacity = item->allocation_bytes;
           if (!free || capacity > byte_limit - bytes) break;
@@ -698,13 +701,14 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       throw std::bad_alloc();
     metadata_charge = kMetadataReserve +
                       table_count * sizeof(std::atomic<TableSegment *>) +
-                      count * (sizeof(View) + sizeof(ReadSlot) +
+                      count * (2 * sizeof(View) + sizeof(ReadSlot) +
                                sizeof(std::unique_ptr<ReadSlot>));
     metadata_owner = std::make_unique<MetadataCharge>(metadata_charge);
     table = std::make_unique<std::atomic<TableSegment *>[]>(table_count);
     for (size_t i = 0; i < table_count; ++i)
       table[i].store(nullptr, std::memory_order_relaxed);
     views.reserve(count);
+    nested_views = std::make_unique<View[]>(count);
     read_slots.reserve(count);
     // Execution backing is independent of cache chunk size. Two I/O pages,
     // rather than two chunks, cover the aligned edges of any missing range.
@@ -1159,14 +1163,24 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     publish(*item);
     return item;
   }
-  View *acquire_view(size_t bytes) {
+  View *acquire_view(size_t bytes, View::Use use = View::kRead) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
     for (;;) {
-      View *fit = nullptr, *fallback = nullptr;
+      View *fit = nullptr, *fallback = nullptr, *nested = nullptr;
       size_t fit_size = std::numeric_limits<size_t>::max(), fallback_size = 0;
-      for (auto &view : views) {
-        if (view->busy.load(std::memory_order_relaxed)) continue;
+      for (size_t i = 0; i < views.size(); ++i) {
+        auto &view = views[i];
+        const auto active = view->use.load(std::memory_order_relaxed);
+        if (active != View::kIdle) {
+          // A scan holds its view across key reads. Only those long leases
+          // expose a spare view, and only if every primary is busy.
+          if (use == View::kRead && active == View::kPosting && !nested &&
+              nested_views[i].use.load(std::memory_order_relaxed) ==
+                  View::kIdle)
+            nested = &nested_views[i];
+          continue;
+        }
         const size_t size = view->capacity.load(std::memory_order_relaxed);
         if (size >= bytes && size < fit_size) {
           fit = view.get();
@@ -1177,10 +1191,11 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
           fallback_size = size;
         }
       }
+      if (!fallback) fallback = nested;
       if (auto *candidate = fit ? fit : fallback) {
-        bool expected = false;
-        if (candidate->busy.compare_exchange_strong(expected, true,
-                                                    std::memory_order_acquire))
+        auto expected = View::kIdle;
+        if (candidate->use.compare_exchange_strong(expected, use,
+                                                   std::memory_order_acquire))
           return candidate;
         continue;
       }
@@ -1192,7 +1207,10 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   }
   bool ensure_workspace(View &view, size_t bytes, bool required = true) {
     if (view.workspace && view.workspace->bytes >= bytes) return true;
-    if (!adaptive) return false;
+    // Nested reads allocate on demand, under the same fixed size limit.
+    if (!adaptive &&
+        bytes > max_read_bytes + 2 * ailego::MemoryHelper::PageSize())
+      return false;
     // Preserve the smaller stream buffer if an optional upgrade fails.
     // A required allocation can reclaim its own old backing first.
     if (required && view.workspace) {
@@ -1230,7 +1248,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       }
       return result;
     } catch (...) {
-      if (view) view->busy.store(false, std::memory_order_release);
+      if (view) view->use.store(View::kIdle, std::memory_order_release);
       if (single) unpin(*single);
       throw;
     }
@@ -1440,6 +1458,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   std::unique_ptr<std::atomic<TableSegment *>[]> table;
   std::unique_ptr<Layout> layouts;
   std::vector<std::unique_ptr<View>> views;
+  std::unique_ptr<View[]> nested_views;
   // Bounded, precharged descriptors. The slot is held only during read();
   // returned MemoryBlocks independently retain reader leases and page pins.
   std::vector<std::unique_ptr<ReadSlot>> read_slots;
@@ -1626,7 +1645,7 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
       return (count > len / block_bytes ? len : count * block_bytes) + 2 * page;
     };
     if (block_bytes > (1UL << 30)) return IndexError_InvalidFormat;
-    auto *view = state_->acquire_view(request(n));
+    auto *view = state_->acquire_view(request(n), State::View::kPosting);
     if (!view) return IndexError_NoMemory;
     ScatterBlock holder;
     auto owner = state_->lease(holder, view);
