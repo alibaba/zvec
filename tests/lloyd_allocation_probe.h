@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
+#include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_holder.h>
 
 // Include in just one translation unit of a test executable.
@@ -46,6 +47,7 @@ struct AllocationProbe {
 
   size_t outer_row_bytes = 0;
   std::atomic<int> outer_hits{0};
+  bool aligned = false;
 
   template <class Buffer, class Fill>
   static size_t Measure(Fill fill) {
@@ -92,10 +94,11 @@ struct AllocationProbe {
 
 }  // namespace
 
-void *operator new(std::size_t size) {
+static void ObserveLloydAllocation(std::size_t size, bool aligned) {
   last_request_bytes = size;
   if (auto *probe = active_probe.load();
-      probe && (std::this_thread::get_id() != probe->caller) == probe->worker) {
+      probe && probe->aligned == aligned &&
+      (std::this_thread::get_id() != probe->caller) == probe->worker) {
     // Outer PQ and MultiChunk workers append a row before constructing
     // their local pool. Exclude their own matrix and KMC2 allocations.
     thread_local bool outer = false;
@@ -109,6 +112,27 @@ void *operator new(std::size_t size) {
       throw std::bad_alloc();
     }
   }
+}
+
+void *operator new(std::size_t size, std::align_val_t alignment) {
+  ObserveLloydAllocation(size, true);
+  void *p =
+      ailego_aligned_malloc(size ? size : 1, static_cast<size_t>(alignment));
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+
+void operator delete(void *p, std::align_val_t) noexcept {
+  ailego_aligned_free(p);
+}
+
+void operator delete(void *p, std::size_t,
+                     std::align_val_t alignment) noexcept {
+  ::operator delete(p, alignment);
+}
+
+void *operator new(std::size_t size) {
+  ObserveLloydAllocation(size, false);
   if (void *p = std::malloc(size ? size : 1)) return p;
   throw std::bad_alloc();
 }

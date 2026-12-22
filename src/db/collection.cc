@@ -14,7 +14,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -24,7 +23,6 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -1876,6 +1874,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   bool installed = false;
   AILEGO_DEFER([&]() {
     if (!installed) {
+      pending_segment_switch_version_.reset();
       retire_writing_segment(new_segment.value());
     }
   });
@@ -1889,11 +1888,13 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   version.reset_writing_segment_meta(new_segment.value()->meta());
   version.set_next_segment_id(segment_id_allocator_.load());
 
+  // Moving Version into an empty optional can allocate on MSVC. Do it while
+  // the old writer is still installed and the new one can safely be retired.
+  pending_segment_switch_version_.emplace(std::move(version));
   s = segment_manager_->add_segment(writing_segment_);
   CHECK_RETURN_STATUS(s);
   writing_segment_->remove_writing_forward_block();
   writing_segment_ = new_segment.value();
-  pending_segment_switch_version_ = std::move(version);
   installed = true;
 
   return commit_pending_segment_switch();
@@ -2686,6 +2687,11 @@ Status CollectionImpl::recovery() {
   // a shared lock and must not modify the collection.
   if (!options_.read_only_) {
     cleanup_orphan_segment_dirs(v);
+    // Segment::Open reserves IDs for files still on disk. Remove unpublished
+    // sealed indexes first so only surviving artifacts reserve their IDs.
+    for (const auto &meta : segment_metas) {
+      cleanup_unpublished_indexes(*meta);
+    }
   }
 
   SegmentOptions seg_options;
@@ -2723,12 +2729,6 @@ Status CollectionImpl::recovery() {
     CHECK_RETURN_STATUS(s);
   }
 
-  if (!options_.read_only_) {
-    for (const auto &meta : segment_metas) {
-      cleanup_unpublished_indexes(*meta);
-    }
-  }
-
   return Status::OK();
 }
 
@@ -2758,30 +2758,6 @@ Status CollectionImpl::recover_idmap_and_delete_store() {
   }
 
   return Status::OK();
-}
-
-// Both segment and block names use canonical decimal uint32 IDs.
-static bool parse_storage_id(std::string_view text, uint32_t *id) {
-  if (text.empty() || (text.size() > 1 && text.front() == '0')) return false;
-  const char *end = text.data() + text.size();
-  const auto parsed = std::from_chars(text.data(), end, *id);
-  return parsed.ec == std::errc{} && parsed.ptr == end;
-}
-
-// Only the engine's exact <vector field>.(q)index.<id>.proxima names are
-// candidates. Other files alongside the blocks belong to their owners.
-static bool parse_vector_block_file(const std::filesystem::path &name,
-                                    const CollectionSchema &schema,
-                                    BlockID *id) {
-  if (name.extension() != ".proxima") return false;
-  auto stem = name.stem();
-  const auto number = ailego::FileHelper::PathToUtf8(stem.extension());
-  if (number.size() < 2 ||
-      !parse_storage_id(std::string_view(number).substr(1), id))
-    return false;
-  const auto prefix = stem.stem();
-  return (prefix.extension() == ".index" || prefix.extension() == ".qindex") &&
-         schema.get_vector_field(ailego::FileHelper::PathToUtf8(prefix.stem()));
 }
 
 // Called only for sealed segments under exclusive collection ownership, with
@@ -2814,7 +2790,7 @@ void CollectionImpl::cleanup_unpublished_indexes(const SegmentMeta &segment) {
       const auto &file = it->path();
       const auto name = file.filename();
       BlockID id;
-      if (!parse_vector_block_file(name, *schema_, &id)) continue;
+      if (!segment_detail::ParseVectorBlockFile(name, *schema_, &id)) continue;
       const auto file_status = it->symlink_status(ec);
       if (ec) break;
       if (!fs::is_regular_file(file_status)) continue;
@@ -2883,7 +2859,7 @@ void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
       }
 
       SegmentID segment_id = 0;
-      if (parse_storage_id(stem, &segment_id) &&
+      if (segment_detail::ParseStorageId(stem, &segment_id) &&
           (is_tmp || referenced_ids.count(segment_id) == 0)) {
         orphan_names.push_back(name);
       }

@@ -36,6 +36,10 @@ class SelectedRowsPlan {
     return rows_.size();
   }
 
+  const Rows &rows() const noexcept {
+    return rows_;
+  }
+
   arrow::Status prepare(const arrow::ChunkedArray &column) {
     bool matches =
         ready_ &&
