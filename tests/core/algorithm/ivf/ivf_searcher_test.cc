@@ -369,6 +369,58 @@ void IVFSearcherTest::prepare_same_index_holder(uint32_t base_key,
   holder_.reset(holder);
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+TEST_F(IVFSearcherTest, SingleProbeSubmitsColdPostingOnce) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  index_meta_.set_major_order(IndexMeta::MO_ROW);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  params_.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
+  prepare_index_holder(0, 257);
+  {
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_));
+    ASSERT_EQ(0,
+              builder.train(CreateFixedCentroidTrainer(index_meta_, {0.0f})));
+    ASSERT_EQ(0, builder.build(threads_, holder_));
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(index_path_));
+    ASSERT_EQ(0, builder.dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+  }
+  auto storage = std::make_shared<ChunkReadStorage>();
+  Params options;
+  options.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  options.set(CHUNK_READ_STORAGE_PREFETCH_DEPTH, size_t{2});
+  ASSERT_EQ(0, storage->init(options));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  if (!storage->stats().prefetch_depth)
+    GTEST_SKIP() << "Native AIO unavailable";
+  IVFSearcher searcher;
+  Params search_params;
+  search_params.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+  search_params.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 1U);
+  ASSERT_EQ(0, searcher.init(search_params));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  auto context = searcher.create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> query(dimension_, 256.0f);
+  const auto before = storage->stats();
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(0, searcher.search_impl(query.data(), meta, context));
+    ASSERT_EQ(1u, context->result(0).size());
+    EXPECT_EQ(256u, context->result(0)[0].key());
+    EXPECT_EQ(before.prefetch_submitted + 1,
+              storage->stats().prefetch_submitted);
+    EXPECT_EQ(0u, storage->stats().prefetch_pending_requests);
+  }
+}
+#endif
+
 TEST_F(IVFSearcherTest, RowPostingStreamsUnderPinnedBudgetIncludingTail) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();

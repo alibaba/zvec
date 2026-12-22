@@ -49,7 +49,7 @@ class ChunkReadSegment : public IndexStorage::Segment {
   };
   using ReadChunks = ailego::BudgetedVector<ReadChunk>;
   virtual int set_read_chunks(const ReadChunks &chunks) = 0;
-  // Success returns either one pinned chain or a bounded streaming view.
+  // Success returns a cached or temporary whole chain, or a bounded stream.
   virtual int open_posting(size_t offset, size_t length, size_t block_bytes,
                            size_t batch_blocks, PostingScan &scan,
                            const PostingWindow *window = nullptr) = 0;

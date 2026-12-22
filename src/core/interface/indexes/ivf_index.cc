@@ -193,7 +193,7 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
   const bool budgeted_quantizer =
       quantizer &&
       quantizer->memory_policy() == ailego::AllocationBudget::kWorkspace;
-  reset_query_contexts(core::IsBufferPoolStorage(storage) ||
+  reset_query_contexts(storage->name() == "ChunkReadStorage" ||
                        budgeted_quantizer);
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);

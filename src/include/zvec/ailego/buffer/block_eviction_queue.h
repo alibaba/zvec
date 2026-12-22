@@ -462,11 +462,6 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   };
   CacheBuffer *try_acquire_cache_buffer(size_t bytes);
   void release_cache_buffer(CacheBuffer *buffer);
-  // Changes only after a cache buffer's logical capacity has been returned.
-  // A queue notification or a newly evictable block is not a release.
-  uint64_t cache_return_generation() const {
-    return cache_return_generation_.load(std::memory_order_acquire);
-  }
   // Mandatory workspaces share the mapping-residency directory, but never
   // optional-cache admission, idle reuse or evictable-cache accounting.
   struct WorkspaceBuffer : CacheBuffer {};
@@ -740,7 +735,6 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   }
   inline static std::atomic<size_t> speculative_inflight_bytes_{0};
   inline static std::atomic<uint64_t> reclaimable_generation_{0};
-  inline static std::atomic<uint64_t> cache_return_generation_{0};
   inline static std::atomic<bool> harvest_requested_{false};
   void poll_speculative_sources();
   MemoryLimitPool() = default;
