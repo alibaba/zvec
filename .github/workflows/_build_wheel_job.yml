@@ -27,6 +27,11 @@ on:
         required: false
         type: boolean
         default: false
+      save_cache:
+        description: "Allow saving macOS compiler and Arrow caches (main scheduled/warmup only)"
+        required: false
+        type: boolean
+        default: false
     secrets:
       PYPI_API_TOKEN:
         required: false
@@ -51,22 +56,26 @@ jobs:
       - name: Compute Arrow cache key (macOS)
         if: runner.os == 'macOS'
         id: arrow_rev
+        env:
+          ARROW_PATCH_HASH: ${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}
         run: |
-          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          ARROW_SHA=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)
+          echo "sha=${ARROW_SHA}" >> "$GITHUB_OUTPUT"
           COMPILER_VER=$(clang++ -dumpfullversion -dumpversion 2>/dev/null || clang++ -dumpversion)
           SDK_VER=$(xcrun --show-sdk-version)
           echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
           echo "sdk_ver=${SDK_VER}" >> "$GITHUB_OUTPUT"
           echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+          echo "ARROW_CACHE_KEY=arrow-v2-wheel-${{ inputs.runner }}-${COMPILER_VER}-sdk${SDK_VER}-macosx11.0-Release-${ARROW_PATCH_HASH}-${ARROW_SHA}" >> "$GITHUB_ENV"
         shell: bash
 
-      - name: Cache prebuilt Apache Arrow (macOS)
+      - name: Restore prebuilt Apache Arrow (macOS)
         id: arrow_cache
         if: runner.os == 'macOS'
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/zvec-arrow-cache
-          key: arrow-v2-wheel-${{ inputs.runner }}-${{ steps.arrow_rev.outputs.compiler_ver }}-sdk${{ steps.arrow_rev.outputs.sdk_ver }}-macosx11.0-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: ${{ env.ARROW_CACHE_KEY }}
 
       - name: Setup ccache (macOS)
         if: runner.os == 'macOS'
@@ -75,8 +84,8 @@ jobs:
           # Avoid slow/broken Homebrew builds on macOS (especially Intel macOS).
           install: binary
           key: wheel-${{ inputs.runner }}
-          max-size: 600M
-          save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+          max-size: ${{ inputs.save_cache && github.ref == 'refs/heads/main' && '300M' || '2G' }}
+          save: ${{ inputs.save_cache && github.ref == 'refs/heads/main' }}
 
       - name: Set up Python (for cibuildwheel controller)
         uses: actions/setup-python@v7
@@ -184,6 +193,25 @@ jobs:
             echo "::error::No Python extension found in the macOS wheel"
             exit 1
           fi
+
+      - name: Trim ccache before upload (macOS)
+        if: ${{ success() && runner.os == 'macOS' && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
+
+      - name: Save prebuilt Apache Arrow cache (macOS)
+        if: >-
+          success() &&
+          runner.os == 'macOS' &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.arrow_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: ${{ env.ARROW_CACHE_KEY }}
 
       - name: Upload wheel artifacts
         if: ${{ !inputs.build_only }}
