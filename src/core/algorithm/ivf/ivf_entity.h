@@ -26,6 +26,8 @@ namespace zvec {
 namespace core {
 
 class ChunkReadSegment;
+struct PostingWindow;
+struct PostingScan;
 
 /*! IVF Entity
  */
@@ -433,10 +435,20 @@ class IVFEntity {
 
   void init_read_buffers();
   int configure_posting_reads();
-  int read_list(const InvertedListMeta &list,
-                IndexStorage::MemoryBlock &data) const;
+  int search(size_t inverted_list_id, const void *query,
+             const IndexFilter &filter, uint32_t *scan_count,
+             IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
+             const PostingWindow *window) const;
+
+  //! search in inverted list without filter
+  int search(size_t inverted_list_id, const void *query, uint32_t *scan_count,
+             IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
+             const PostingWindow *window) const;
+
+  int read_list(const InvertedListMeta &list, PostingScan &scan,
+                const PostingWindow *window = nullptr) const;
   int read_batch(const InvertedListMeta &list, size_t block, size_t bytes,
-                 const IndexStorage::MemoryBlock &whole,
+                 const PostingScan &scan,
                  IndexStorage::Segment::ScatterBlock &batch) const;
   size_t posting_read_size(size_t offset, size_t blocks, size_t items) const;
 

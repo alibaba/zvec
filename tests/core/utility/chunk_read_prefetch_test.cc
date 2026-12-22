@@ -13,9 +13,14 @@
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <unistd.h>
+#include <future>
+#include <ailego/io/libaio_loader.h>
 
 namespace zvec::ailego {
 struct MemoryLimitPoolTestPeer {
+  static void start_background(MemoryLimitPool &pool) {
+    pool.start_background_evictor();
+  }
   static void stop_background(MemoryLimitPool &pool) {
     pool.stop_background_evictor();
   }
@@ -65,6 +70,7 @@ class ChunkReadPrefetchTest : public testing::Test {
   void TearDown() override {
     segment.reset();
     storage.reset();
+    EXPECT_EQ(0u, pool.speculative_bytes());
     EXPECT_EQ(0u, pool.evictable_cache_used());
     ailego::BlockEvictionQueue::get_instance().cleanup_dead_entries(
         std::numeric_limits<size_t>::max());
@@ -84,6 +90,172 @@ class ChunkReadPrefetchTest : public testing::Test {
   std::shared_ptr<ChunkReadStorage> storage;
   std::shared_ptr<ChunkReadSegment> segment;
 };
+
+TEST_F(ChunkReadPrefetchTest, CompletedPlanDoesNotPinOrCountAsReuse) {
+  ASSERT_TRUE(segment->try_prefetch(0, 3 * page));
+  EXPECT_EQ(0u, storage->stats().cache_bytes);
+  EXPECT_EQ(0u, pool.speculative_bytes());
+  segment->prefetch(0, 3 * page, IndexStorage::Segment::CachePriority::kNormal);
+  segment->release_prefetch();
+  EXPECT_EQ(0u, pool.speculative_bytes());
+  ASSERT_EQ(0u, storage->stats().prefetch_consumed);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(page, segment->read(0, block, page));
+  EXPECT_EQ(1u, storage->stats().prefetch_consumed);
+  EXPECT_EQ(0u, storage->stats().cache_hits);
+  EXPECT_TRUE(segment->try_prefetch(0, page));
+  EXPECT_EQ(0u, storage->stats().prefetch_pending_requests);
+  block.reset();
+  ASSERT_EQ(page, segment->read(0, block, page));
+  EXPECT_EQ(1u, storage->stats().prefetch_consumed);
+  EXPECT_EQ(1u, storage->stats().cache_hits);
+  block.reset();
+  reclaim_all();
+  EXPECT_EQ(0u, storage->stats().cache_bytes);
+}
+
+TEST_F(ChunkReadPrefetchTest, DemandDoesNotCancelOtherClonesPlans) {
+  auto other = std::dynamic_pointer_cast<ChunkReadSegment>(segment->clone());
+  ASSERT_TRUE(segment->try_prefetch(0, 3 * page));
+  EXPECT_FALSE(other->try_prefetch(
+      3 * page, page, IndexStorage::Segment::CachePriority::kNormal));
+  other->release_prefetch();
+  EXPECT_EQ(3u, storage->stats().prefetch_pending_requests);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(page, segment->read(0, block, page));
+  EXPECT_EQ(3u, storage->stats().prefetch_submitted);
+  segment->release_prefetch();
+  EXPECT_EQ(0u, pool.speculative_bytes());
+}
+
+TEST_F(ChunkReadPrefetchTest, UnrelatedHitDoesNotWaitForCompletionDriver) {
+  IndexStorage::MemoryBlock hot;
+  ASSERT_EQ(page, segment->read(0, hot, page));
+  hot.reset();
+  ASSERT_TRUE(segment->try_prefetch(page, page));
+  auto &aio = LibAioLoader::Instance();
+  static aio_getevents_fn original;
+  static std::atomic<bool> paused, resume;
+  original = aio.io_getevents;
+  paused = false;
+  resume = false;
+  auto restore = ailego::ScopeGuard::Make([&] { aio.io_getevents = original; });
+  aio.io_getevents = [](io_context_t ctx, long min, long n, io_event *events,
+                        timespec *timeout) {
+    if (min) {
+      paused = true;
+      while (!resume.load()) std::this_thread::yield();
+    }
+    return original(ctx, min, n, events, timeout);
+  };
+  auto cold = std::async(std::launch::async, [&] {
+    IndexStorage::MemoryBlock block;
+    return segment->read(page, block, page);
+  });
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!paused && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  EXPECT_TRUE(paused);
+  auto hit = std::async(std::launch::async, [&] {
+    segment->try_prefetch(0, page);
+    return segment->read(0, hot, page);
+  });
+  EXPECT_EQ(std::future_status::ready, hit.wait_for(std::chrono::seconds(2)));
+  resume = true;
+  EXPECT_EQ(page, cold.get());
+  EXPECT_EQ(page, hit.get());
+  EXPECT_EQ(2u, storage->stats().io_calls);
+}
+
+TEST_F(ChunkReadPrefetchTest,
+       FailedOrPartialSubmissionRefundsOnlyRejectedSuffix) {
+  auto &aio = LibAioLoader::Instance();
+  static aio_submit_fn original;
+  original = aio.io_submit;
+  auto restore = ailego::ScopeGuard::Make([&] { aio.io_submit = original; });
+  aio.io_submit = [](io_context_t ctx, long, iocb **ios) {
+    return original(ctx, 1, ios);
+  };
+  using Priority = IndexStorage::Segment::CachePriority;
+  ASSERT_TRUE(segment->try_prefetch(0, 3 * page, Priority::kNormal));
+  EXPECT_EQ(1u, storage->stats().prefetch_submitted);
+  EXPECT_EQ(1u, storage->stats().prefetch_pending_requests);
+  EXPECT_EQ(2 * page, pool.speculative_bytes());
+  segment->release_prefetch();
+  EXPECT_EQ(0u, pool.speculative_bytes());
+  aio.io_submit = [](io_context_t, long, iocb **) { return -EAGAIN; };
+  ASSERT_TRUE(segment->try_prefetch(page, 2 * page, Priority::kNormal));
+  EXPECT_EQ(0u, pool.speculative_bytes());
+  EXPECT_EQ(0u, storage->stats().prefetch_pending_requests);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(page, segment->read(page, block, page));
+  EXPECT_EQ(0, std::memcmp(block.data(), payload.data() + page, page));
+}
+
+TEST_F(ChunkReadPrefetchTest, SharedQuotaCoversMultipleReadersUntilHarvest) {
+  using Priority = IndexStorage::Segment::CachePriority;
+  auto second = std::make_shared<ChunkReadStorage>();
+  ailego::Params params;
+  params.set(CHUNK_READ_STORAGE_PREFETCH_DEPTH, size_t{3});
+  params.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  ASSERT_EQ(0, second->init(params));
+  ASSERT_EQ(0, second->open(path, false));
+  auto other =
+      std::dynamic_pointer_cast<ChunkReadSegment>(second->get("payload"));
+  ChunkReadSegment::ReadChunks chunks{{0, page}};
+  ASSERT_EQ(0, other->set_read_chunks(chunks));
+  const auto used = pool.used();
+  const size_t limit = pool.capacity() / 4 * 3;
+  ASSERT_TRUE(pool.try_reserve_speculative(limit - 2 * page));
+  auto refund = ailego::ScopeGuard::Make(
+      [&] { pool.release_speculative(limit - 2 * page); });
+  EXPECT_EQ(used, pool.used());
+  ASSERT_TRUE(segment->try_prefetch(0, page, Priority::kNormal));
+  EXPECT_EQ(limit, pool.speculative_bytes());
+  other->prefetch(0, page, Priority::kNormal);
+  EXPECT_EQ(0u, second->stats().prefetch_submitted);
+  segment->release_prefetch();
+  other->prefetch(0, page, Priority::kNormal);
+  EXPECT_EQ(1u, second->stats().prefetch_submitted);
+  other->release_prefetch();
+  EXPECT_EQ(limit - 2 * page, pool.speculative_bytes());
+}
+
+TEST_F(ChunkReadPrefetchTest, WorkspaceCanHarvestCompletedSpeculation) {
+  using Priority = IndexStorage::Segment::CachePriority;
+  ASSERT_TRUE(segment->try_prefetch(0, 3 * page, Priority::kNormal));
+  ASSERT_EQ(6 * page, pool.speculative_bytes());
+  const auto charge = pool.capacity() - pool.used();
+  ASSERT_TRUE(pool.try_charge_external(charge));
+  auto refund =
+      ailego::ScopeGuard::Make([&] { pool.release_external(charge); });
+  // Withhold completions past the pool's first 100 ms no-progress check.
+  // No other entry is queued and publishing the result refunds no bytes.
+  auto &aio = LibAioLoader::Instance();
+  static aio_getevents_fn original;
+  original = aio.io_getevents;
+  static std::atomic<bool> resume;
+  resume = false;
+  auto restore = ailego::ScopeGuard::Make([&] { aio.io_getevents = original; });
+  aio.io_getevents = [](io_context_t ctx, long min, long n, io_event *events,
+                        timespec *timeout) {
+    return resume.load() ? original(ctx, min, n, events, timeout) : 0;
+  };
+  ailego::MemoryLimitPoolTestPeer::start_background(pool);
+  auto stop = ailego::ScopeGuard::Make(
+      [&] { ailego::MemoryLimitPoolTestPeer::stop_background(pool); });
+  auto request = std::async(std::launch::async, [&] {
+    return pool.try_acquire_workspace_buffer(page, true);
+  });
+  EXPECT_EQ(std::future_status::timeout,
+            request.wait_for(std::chrono::milliseconds(175)));
+  resume = true;
+  auto *workspace = request.get();
+  ASSERT_NE(nullptr, workspace);
+  EXPECT_EQ(0u, pool.speculative_bytes());
+  EXPECT_TRUE(pool.release_workspace_buffer(workspace));
+}
 
 TEST_F(ChunkReadPrefetchTest, JoinsReadsAndBoundsCountAndBytes) {
   segment->prefetch(0, payload.size());

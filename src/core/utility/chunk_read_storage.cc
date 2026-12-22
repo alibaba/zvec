@@ -41,6 +41,7 @@ constexpr size_t kMetadataReserve = 128UL << 10;
 constexpr int kUnloaded = std::numeric_limits<int>::min();
 constexpr int kLoading = kUnloaded + 1;
 constexpr int kEvicting = std::numeric_limits<int>::min() / 2;
+constexpr int kEvictingUnqueued = kEvicting + 1;
 using Pool = ailego::MemoryLimitPool;
 thread_local int chunk_read_error = IndexError_ReadData;
 
@@ -72,8 +73,9 @@ struct MetadataCharge {
   size_t bytes;
 };
 struct WorkspaceBuffer {
-  explicit WorkspaceBuffer(size_t count) {
-    mapping = Pool::get_instance().try_acquire_workspace_buffer(count);
+  explicit WorkspaceBuffer(size_t count, bool required = true) {
+    mapping =
+        Pool::get_instance().try_acquire_workspace_buffer(count, required);
     if (!mapping) throw std::bad_alloc();
     data = mapping->data;
     bytes = mapping->bytes;
@@ -88,6 +90,7 @@ struct WorkspaceBuffer {
 }  // namespace
 
 struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
+                                 Pool::SpeculativeSource,
                                  std::enable_shared_from_this<State> {
   // Negative ref values exclusively own loading/eviction transitions. Pinning
   // precedes pointer access; only a successful 0 -> kEvicting may free backing.
@@ -98,7 +101,9 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     std::atomic<uint8_t> priority{0};
     std::atomic<uint32_t> requests{0};
     std::atomic<bool> transient{false};
-    bool valid{false}, ever_loaded{false}, filter_readmission{false};
+    std::atomic<bool> unconsumed_prefetch{false};
+    std::atomic<uint64_t> plan{0};
+    bool ever_loaded{false}, filter_readmission{false};
     size_t offset{0}, bytes{0}, allocation_bytes{0};
     size_t reuse_next{0};  // immutable capacity-class ring after layout setup
     Pool::CacheBuffer *buffer{nullptr};
@@ -108,7 +113,14 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   static constexpr size_t kReuseClasses =
       std::numeric_limits<size_t>::digits * 4;
   static constexpr size_t kNoEntry = std::numeric_limits<size_t>::max();
+  // Ranges are linked once under table_mutex; entries live until State dies.
+  struct Range {
+    Entry *first{};
+    size_t count{};
+    Range *next{};
+  };
   struct TableSegment {
+    Range range;
     MetadataCharge charge{sizeof(TableSegment), true};
     std::array<Entry, kEntries> entries;
   };
@@ -117,19 +129,20 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
         : charge(sizeof(Layout) + count * sizeof(Entry)),
           entries(new Entry[count]),
           size(count) {
-      reuse_clock.fill(kNoEntry);
+      for (auto &cursor : reuse_clock)
+        cursor.store(kNoEntry, std::memory_order_relaxed);
     }
     MetadataCharge charge;
     std::unique_ptr<Entry[]> entries;
     size_t size;
-    size_t clock{0};  // advanced only under the storage's read-ahead mutex
-    std::array<size_t, kReuseClasses> reuse_clock;
+    Range range;
+    std::array<std::atomic<size_t>, kReuseClasses> reuse_clock{};
     std::array<size_t, kReuseClasses> reuse_count{};
     std::unique_ptr<Layout> next;
     void add_reuse_entry(size_t index, size_t bucket) {
-      size_t &cursor = reuse_clock[bucket];
+      const size_t cursor = reuse_clock[bucket].load(std::memory_order_relaxed);
       if (cursor == kNoEntry) {
-        cursor = index;
+        reuse_clock[bucket].store(index, std::memory_order_relaxed);
         entries[index].reuse_next = index;
       } else {
         entries[index].reuse_next = entries[cursor].reuse_next;
@@ -179,16 +192,16 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       return false;
     }
     void reset() noexcept override {
-      if (single) owner->unpin(*single, single_key);
+      if (single) owner->unpin(*single);
       if (view) {
         for (size_t key : view->pins)
-          owner->unpin(*reinterpret_cast<Entry *>(key), key);
+          owner->unpin(*reinterpret_cast<Entry *>(key));
         view->pins.clear();
         // A large one-off read (e.g. an OPQ model) must not reserve its
         // execution slot's peak capacity for the lifetime of the reader.
         if (owner->adaptive && view->workspace &&
-            view->workspace->bytes >
-                owner->max_read_bytes + 2 * ailego::MemoryHelper::PageSize()) {
+            view->workspace->bytes > owner->idle_workspace_bytes +
+                                         2 * ailego::MemoryHelper::PageSize()) {
           owner->workspace_bytes.fetch_sub(view->workspace->bytes);
           view->workspace.reset();
           view->capacity.store(0, std::memory_order_relaxed);
@@ -208,22 +221,28 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     ReadSlot *read_slot{nullptr};
     View *view;
     Entry *single;
-    size_t single_key{0};
     std::atomic<size_t> readers{0};
   };
 
 #if defined(__linux__) && !defined(__ANDROID__)
   // No worker threads or unbounded task queue. One storage-wide native AIO
   // context owns a fixed number of descriptors and charged cache buffers.
-  // A slot retains its own pin until a demand reader consumes it, or a later
-  // hint retires a completed read outside its window.
+  // Completed plans are hints only. Only a one-shot transient may retain
+  // a revocable pin until its first consumer arrives.
   struct ReadAhead {
+    enum Phase{Prepared, Submitted, Done};
     struct Slot {
       iocb control{};
       Entry *item{nullptr};
       size_t bytes{0}, required{0};
       uint64_t requester{0};
-      bool done{false}, submitted{false}, resident{false};
+      uint64_t id{0};
+      Layout *layout{nullptr};
+      Phase phase{Prepared};
+      bool transient{false}, consumed{false};
+      // Non-zero only until rollback, ordinary publication or transfer
+      // of a one-shot transient to a real reader.
+      size_t reserved{0};
     };
     ReadAhead(State &state, std::unique_ptr<MetadataCharge> reservation,
               size_t count, size_t limit)
@@ -245,147 +264,6 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       }
       ready = true;
     }
-    ~ReadAhead() {
-      while (inflight) reap(true);
-      for (auto &slot : slots)
-        if (slot.item) {
-          if (!slot.done) cancel(slot);
-          release(slot);
-        }
-      if (context &&
-          LibAioLoader::Instance().destroy_budgeted(context, ring_memory)) {
-        LOG_ERROR("%s", "ChunkReadStorage: failed to destroy idle AIO context");
-      }
-    }
-    void cancel(Slot &slot) {
-      assert(!slot.submitted);
-      slot.item->valid = false;
-      slot.item->transient.store(true, std::memory_order_relaxed);
-      slot.item->refs.store(1, std::memory_order_release);
-      slot.done = true;
-    }
-    void flush() {
-      if (!ready) return;
-      std::array<iocb *, 64> controls{};
-      size_t count = 0;
-      for (size_t i = 0; i < depth; ++i)
-        if (slots[i].item && !slots[i].submitted && !slots[i].done)
-          controls[count++] = &slots[i].control;
-      if (!count) return;
-      int submitted;
-      do {
-        submitted =
-            LibAioLoader::Instance().io_submit(context, count, controls.data());
-      } while (submitted == -EINTR);
-      if (submitted > 0) {
-        for (int i = 0; i < submitted; ++i)
-          static_cast<Slot *>(controls[i]->data)->submitted = true;
-        inflight += submitted;
-        owner.io_calls.fetch_add(submitted, std::memory_order_relaxed);
-        owner.prefetch_submitted.fetch_add(submitted,
-                                           std::memory_order_relaxed);
-        owner.prefetch_submit_batches.fetch_add(1, std::memory_order_relaxed);
-      } else if (submitted != -EAGAIN || !inflight) {
-        // No kernel ownership for these requests: publish failed reads and
-        // let demand retry synchronously. Partial submissions stay queued.
-        for (size_t i = 0; i < count; ++i)
-          finish(*static_cast<Slot *>(controls[i]->data), -1);
-      }
-    }
-    void reap(bool wait) {
-      if (!inflight) return;
-      std::array<io_event, 64> events{};
-      timespec timeout{};
-      int count;
-      do {
-        count = LibAioLoader::Instance().io_getevents(
-            context, wait ? 1 : 0, static_cast<long>(inflight), events.data(),
-            wait ? nullptr : &timeout);
-      } while (count == -EINTR);
-      if (count < 0) {
-        // A successful destroy waits for all submitted operations. Never
-        // publish or free a destination while the kernel can still write it.
-        const int destroyed =
-            LibAioLoader::Instance().destroy_budgeted(context, ring_memory);
-        if (destroyed) {
-          LOG_ERROR(
-              "ChunkReadStorage: AIO completion failed (%d), teardown failed "
-              "(%d)",
-              count, destroyed);
-          std::terminate();
-        }
-        ready = false;
-        for (auto &slot : slots)
-          if (slot.item && !slot.done) finish(slot, -1);
-        return;
-      }
-      for (int i = 0; i < count; ++i) {
-        auto *slot = static_cast<Slot *>(events[i].data);
-        finish(*slot, events[i].res2 ? -1 : static_cast<long>(events[i].res));
-      }
-    }
-    void finish(Slot &slot, long got) {
-      if (slot.submitted) --inflight;
-      Entry &item = *slot.item;
-      if (got > 0) {
-        owner.io_bytes.fetch_add(got, std::memory_order_relaxed);
-        owner.prefetch_read_bytes.fetch_add(got, std::memory_order_relaxed);
-      }
-      item.valid = got >= 0 && static_cast<size_t>(got) >= slot.required;
-      if (!item.valid) {
-        item.transient.store(true, std::memory_order_relaxed);
-        owner.prefetch_failed.fetch_add(1, std::memory_order_relaxed);
-      } else if (!item.transient.load(std::memory_order_relaxed)) {
-        if (item.ever_loaded)
-          owner.replacements.fetch_add(1, std::memory_order_relaxed);
-        item.ever_loaded = true;
-        item.referenced.store(false, std::memory_order_relaxed);
-        item.queued.store(true, std::memory_order_relaxed);
-        owner.fills.fetch_add(1, std::memory_order_relaxed);
-      }
-      item.refs.store(1, std::memory_order_release);  // the slot's pin
-      slot.done = true;
-      if (item.valid && !item.transient.load(std::memory_order_relaxed))
-        owner.enqueue(item, reinterpret_cast<size_t>(&item));
-    }
-    void release(Slot &slot) {
-      assert(slot.done);
-      owner.unpin(*slot.item, reinterpret_cast<size_t>(slot.item));
-      bytes -= slot.bytes;
-      --occupied;
-      slot = {};
-      owner.prefetch_pending_bytes.store(bytes, std::memory_order_relaxed);
-      owner.prefetch_pending_requests.store(occupied,
-                                            std::memory_order_release);
-    }
-    Entry *take(Entry *item, bool record_miss = true) {
-      std::lock_guard<std::mutex> lock(mutex);
-      for (size_t i = 0; i < depth; ++i) {
-        auto &slot = slots[i];
-        if (slot.item != item) continue;
-        const auto start = std::chrono::steady_clock::now();
-        while (!slot.done) {
-          flush();
-          if (!slot.done) reap(true);
-        }
-        owner.prefetch_wait_ns.fetch_add(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start)
-                .count(),
-            std::memory_order_relaxed);
-        Entry *result =
-            owner.pin(*item, reinterpret_cast<size_t>(item), slot.resident)
-                ? item
-                : nullptr;
-        if (result && !slot.resident) {
-          if (record_miss) owner.misses.fetch_add(1, std::memory_order_relaxed);
-          owner.prefetch_consumed.fetch_add(1, std::memory_order_relaxed);
-        }
-        release(slot);
-        return result;
-      }
-      return nullptr;
-    }
     void account_slot(size_t requested) {
       ++occupied;
       bytes += requested;
@@ -397,112 +275,343 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       owner.prefetch_peak_bytes.store(
           std::max<uint64_t>(owner.prefetch_peak_bytes.load(), bytes));
     }
-    void release_prefetch(uint64_t requester) {
-      std::lock_guard<std::mutex> lock(mutex);
-      for (auto &slot : slots) {
-        if (!slot.item || slot.requester != requester) continue;
-        if (!slot.done && !slot.submitted) cancel(slot);
-        // Kernel-owned buffers can be released only after their completion.
-        // Reaping another reader's completion leaves its slot available.
-        while (!slot.done) reap(true);
-        release(slot);
+    using Lock = std::unique_lock<std::mutex>;
+    ~ReadAhead() {
+      Lock lock(mutex);
+      while (inflight) reap(lock, true);
+      for (auto &slot : slots)
+        if (slot.item) release(lock, slot);
+      if (context &&
+          LibAioLoader::Instance().destroy_budgeted(context, ring_memory))
+        LOG_ERROR("%s", "ChunkReadStorage: failed to destroy idle AIO context");
+    }
+
+    void release(Lock &lock, Slot &slot) {
+      assert(slot.phase != Submitted);
+      Entry *drop = slot.transient ? slot.item : nullptr;
+      const size_t reserved = slot.reserved;
+      auto id = slot.id;
+      slot.item->plan.compare_exchange_strong(id, 0, std::memory_order_release);
+      bytes -= slot.bytes;
+      --occupied;
+      slot = {};
+      owner.prefetch_pending_bytes.store(bytes, std::memory_order_relaxed);
+      owner.prefetch_pending_requests.store(occupied,
+                                            std::memory_order_release);
+      if (drop || reserved) {
+        lock.unlock();
+        if (drop) owner.unpin(*drop);
+        if (reserved) Pool::get_instance().release_speculative(reserved);
+        lock.lock();
       }
     }
-    bool hint(size_t offset, size_t length, Layout *layout, bool retire_stale,
-              uint64_t requester) {
-      std::lock_guard<std::mutex> lock(mutex);
-      reap(false);
-      if (!ready) return false;
-      size_t begin = offset;
-      for (; begin < offset + length;) {
-        Entry *item = layout->find(begin);
-        if (!item) break;
-        const size_t end =
-            std::min(item->offset + item->bytes, offset + length);
-        bool present = false;
-        for (size_t i = 0; i < depth; ++i) present |= slots[i].item == item;
-        const int refs = item->refs.load(std::memory_order_acquire);
-        if (present || (refs < 0 && refs != kUnloaded)) {
-          begin = end;
+
+    void consumed(Entry &item) {
+      const auto id = item.plan.load(std::memory_order_acquire);
+      if (!id) return;
+      Lock lock(mutex);
+      for (auto &slot : slots)
+        if (slot.id == id) {
+          if (slot.phase == Done) release(lock, slot);
+          // Publication can race the first reader before finish relocks.
+          else
+            slot.consumed = true;
+          break;
+        }
+    }
+
+    // One context driver owns the submitted slots until it hands off.
+    // Other readers may still plan, consume and read unrelated entries.
+    void flush(Lock &lock, uint64_t requester,
+               const PostingWindow *window = nullptr) {
+      if (!ready || driving) return;
+      std::array<Slot *, 64> batch;
+      size_t size = 0;
+      for (size_t i = 0; i < depth; ++i) {
+        auto &slot = slots[i];
+        if (!slot.item || slot.phase != Prepared) continue;
+        if (slot.requester != requester) continue;
+        slot.phase = Submitted;
+        batch[size++] = &slot;
+      }
+      if (!size) return;
+      driving = true;
+      lock.unlock();
+      std::array<iocb *, 64> controls;
+      size_t count = 0;
+      for (size_t i = 0; i < size; ++i) {
+        auto &slot = *batch[i];
+        auto &item = *slot.item;
+        int expected = kUnloaded;
+        if (!item.refs.compare_exchange_strong(expected, kLoading,
+                                               std::memory_order_acq_rel))
+          continue;
+        if (!Pool::get_instance().try_reserve_speculative(slot.bytes)) {
+          item.refs.store(kUnloaded, std::memory_order_release);
+          owner.loaded.notify_all();
           continue;
         }
-        Slot *free = nullptr;
-        for (size_t i = 0; i < depth; ++i)
-          if (!slots[i].item) {
-            free = &slots[i];
+        slot.reserved = slot.bytes;
+        auto *buffer =
+            owner.acquire_backing(slot.layout, slot.bytes, true, window);
+        if (!buffer) {
+          item.refs.store(kUnloaded, std::memory_order_release);
+          owner.loaded.notify_all();
+          continue;
+        }
+        const auto prefix = item.offset % owner.io_alignment;
+        const auto requests =
+            item.requests.fetch_add(1, std::memory_order_relaxed);
+        owner.install(item, buffer, prefix,
+                      item.filter_readmission && item.ever_loaded && !requests);
+        slot.required = prefix + item.bytes;
+        io_prep_pread(&slot.control, owner.data_file.native_handle(),
+                      buffer->data, AlignPage(slot.required),
+                      item.offset - prefix);
+        slot.control.data = &slot;
+        controls[count++] = &slot.control;
+      }
+      int submitted = 0;
+      if (count && Pool::get_instance().can_reuse_cache_backing()) {
+        do {
+          submitted = LibAioLoader::Instance().io_submit(context, count,
+                                                         controls.data());
+        } while (submitted == -EINTR);
+        if (submitted > 0) {
+          owner.io_calls.fetch_add(submitted, std::memory_order_relaxed);
+          owner.prefetch_submitted.fetch_add(submitted,
+                                             std::memory_order_relaxed);
+          owner.prefetch_submit_batches.fetch_add(1, std::memory_order_relaxed);
+        } else
+          submitted = 0;
+      }
+      lock.lock();
+      inflight += submitted;
+      for (size_t i = 0; i < size; ++i) {
+        auto &slot = *batch[i];
+        if (!slot.control.data) {
+          slot.phase = Done;
+          release(lock, slot);
+        }
+      }
+      // Only the accepted prefix belongs to the kernel. Roll the rest
+      // back immediately, including zero-progress EAGAIN.
+      for (size_t i = submitted; i < count; ++i)
+        finish(lock, *static_cast<Slot *>(controls[i]->data), -1);
+      driving = false;
+      progress.notify_all();
+    }
+
+    void reap(Lock &lock, bool wait) {
+      if (driving || !inflight) return;
+      driving = true;
+      const auto n = inflight;
+      lock.unlock();
+      std::array<io_event, 64> events;
+      timespec timeout{0, wait ? 1000000L : 0L};
+      int count;
+      do {
+        count = LibAioLoader::Instance().io_getevents(context, wait ? 1 : 0, n,
+                                                      events.data(), &timeout);
+      } while (count == -EINTR);
+      if (count < 0 &&
+          LibAioLoader::Instance().destroy_budgeted(context, ring_memory)) {
+        LOG_ERROR("ChunkReadStorage: cannot drain failed AIO context (%d)",
+                  count);
+        std::terminate();
+      }
+      lock.lock();
+      if (count < 0) {
+        ready = false;
+        inflight = 0;
+        for (auto &slot : slots) {
+          if (!slot.item) continue;
+          if (slot.phase == Submitted)
+            finish(lock, slot, -1);
+          else if (slot.phase == Prepared)
+            release(lock, slot);
+        }
+      } else {
+        inflight -= count;
+        for (int i = 0; i < count; ++i)
+          finish(lock, *static_cast<Slot *>(events[i].data),
+                 events[i].res2 ? -1 : static_cast<long>(events[i].res));
+      }
+      driving = false;
+      progress.notify_all();
+    }
+
+    void finish(Lock &lock, Slot &slot, long got) {
+      auto &item = *slot.item;
+      const bool valid = got >= 0 && static_cast<size_t>(got) >= slot.required;
+      const bool transient =
+          valid && item.transient.load(std::memory_order_relaxed);
+      lock.unlock();
+      if (got > 0) {
+        owner.io_bytes.fetch_add(got, std::memory_order_relaxed);
+        owner.prefetch_read_bytes.fetch_add(got, std::memory_order_relaxed);
+      }
+      if (!valid) {
+        owner.prefetch_failed.fetch_add(1, std::memory_order_relaxed);
+        owner.retire(item);
+      } else {
+        owner.publish(item, true);
+        if (!transient) owner.unpin(item);
+      }
+      if (!transient)
+        Pool::get_instance().release_speculative(
+            std::exchange(slot.reserved, 0));
+      owner.loaded.notify_all();
+      lock.lock();
+      slot.phase = Done;
+      slot.transient = transient;
+      if (!valid || slot.consumed || item.plan.load() != slot.id)
+        release(lock, slot);
+    }
+
+    void join(Entry &item, uint64_t id, const PostingWindow *window) {
+      const auto start = std::chrono::steady_clock::now();
+      Lock lock(mutex);
+      while (item.plan.load(std::memory_order_acquire) == id) {
+        int refs = item.refs.load(std::memory_order_acquire);
+        if (refs >= 0) break;
+        if (refs == kUnloaded) {
+          for (auto &slot : slots) {
+            if (slot.id != id || slot.phase != Prepared) continue;
+            // A slow submission elsewhere cannot stop demand from claiming
+            // this unsent entry synchronously. Its owner's other plans stay.
+            if (driving) {
+              release(lock, slot);
+              return;
+            }
+            flush(lock, slot.requester, window);
             break;
           }
-        if (!free && retire_stale) {
-          // Bounded stale lookahead must not strand the queue after an early
-          // search exit. In-flight reads remain owned until they complete.
+          if (item.plan.load(std::memory_order_acquire) != id) break;
+        }
+        if (driving) {
+          progress.wait_for(lock, std::chrono::milliseconds(1));
+          continue;
+        }
+        if (!inflight) break;
+        if (item.plan.load() == id) reap(lock, true);
+      }
+      owner.prefetch_wait_ns.fetch_add(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - start)
+              .count(),
+          std::memory_order_relaxed);
+    }
+
+    void release_prefetch(uint64_t requester) {
+      Lock lock(mutex);
+      for (auto &slot : slots) {
+        while (slot.item && slot.requester == requester) {
+          if (slot.phase != Submitted) {
+            release(lock, slot);
+            break;
+          }
+          if (driving)
+            progress.wait(lock);
+          else
+            reap(lock, true);
+        }
+      }
+    }
+
+    bool hint(size_t offset, size_t length, Layout *layout, bool normal,
+              uint64_t requester, PostingWindow *window) {
+      Entry *item = layout->find(offset);
+      if (!item) return false;
+      if (window) window->add(item);
+      if (!normal && length <= item->offset + item->bytes - offset) {
+        if (item->refs.load(std::memory_order_relaxed) != kUnloaded ||
+            item->plan.load(std::memory_order_relaxed))
+          return true;
+        if (window &&
+            (item->allocation_bytes > byte_limit ||
+             item->allocation_bytes > owner.cache_limit ||
+             item->allocation_bytes > Pool::get_instance().capacity()))
+          return true;
+      }
+      if (!Pool::get_instance().can_reuse_cache_backing()) {
+        owner.reclaim_local(1, window);
+        return false;
+      }
+      Lock lock(mutex);
+      if (!ready) return false;
+      reap(lock, false);
+      size_t begin = offset;
+      while (begin < offset + length) {
+        if (!item) break;
+        const auto end = std::min(offset + length, item->offset + item->bytes);
+        if (item->refs.load(std::memory_order_acquire) == kUnloaded &&
+            !item->plan.load()) {
+          Slot *free = nullptr;
           for (size_t i = 0; i < depth; ++i) {
-            auto &slot = slots[i];
-            if ((slot.done || !slot.submitted) &&
-                (slot.item->offset < offset ||
-                 slot.item->offset >= offset + length)) {
-              if (!slot.done) cancel(slot);
-              release(slot);
-              free = &slot;
+            auto &s = slots[i];
+            if (s.item && s.phase == Done && !s.transient &&
+                s.item->plan.load() != s.id)
+              release(lock, s);
+            if (!s.item) {
+              free = &s;
               break;
             }
           }
-        }
-        if (!free) break;
-        const size_t physical =
-            item->offset / owner.io_alignment * owner.io_alignment;
-        const size_t required = item->offset + item->bytes - physical;
-        const size_t requested = AlignPage(required);
-        const size_t capacity = item->allocation_bytes
-                                    ? item->allocation_bytes
-                                    : owner.cache_capacity(requested);
-        if (capacity > byte_limit - bytes) break;
-        // Keep cache hits in the same bounded plan. Loading other selected
-        // chains must not evict a chain that this query has already pinned.
-        if (owner.pin(*item, reinterpret_cast<size_t>(item), false)) {
+          if (!free && normal) {
+            for (size_t i = 0; i < depth; ++i) {
+              auto &s = slots[i];
+              if (s.requester == requester && s.phase != Submitted &&
+                  (s.item->offset < offset ||
+                   s.item->offset >= offset + length)) {
+                release(lock, s);
+                if (!s.item) free = &s;
+                break;
+              }
+            }
+          }
+          // Dropping a stale transient above may have released the lock.
+          if (item->plan.load() || item->refs.load() != kUnloaded) continue;
+          const size_t capacity = item->allocation_bytes;
+          if (!free || capacity > byte_limit - bytes) break;
+          if (window) {
+            if (!window->requester)
+              window->requester = owner.next_prefetch_requester.fetch_add(1);
+            requester = window->requester;
+            window->prepared = true;
+          }
           free->item = item;
+          free->layout = layout;
           free->bytes = capacity;
+          free->id = ++serial;
           free->requester = requester;
-          free->done = true;
-          free->resident = true;
+          item->plan.store(free->id, std::memory_order_release);
           account_slot(capacity);
-          begin = end;
-          continue;
         }
-        int expected = kUnloaded;
-        if (!item->refs.compare_exchange_strong(expected, kLoading,
-                                                std::memory_order_acq_rel)) {
-          begin = end;
-          continue;
-        }
-        const uint32_t requests =
-            item->requests.fetch_add(1, std::memory_order_relaxed);
-        const bool transient =
-            item->filter_readmission && item->ever_loaded && !requests;
-        auto *buffer = owner.acquire_backing(*layout, capacity);
-        if (!buffer) {
-          item->refs.store(kUnloaded, std::memory_order_release);
-          break;
-        }
-        item->buffer = buffer;
-        item->capacity.store(capacity, std::memory_order_relaxed);
-        item->data.store(buffer->data + item->offset - physical,
-                         std::memory_order_relaxed);
-        item->transient.store(transient, std::memory_order_relaxed);
-        free->item = item;
-        free->bytes = capacity;
-        free->required = required;
-        free->requester = requester;
-        io_prep_pread(&free->control, owner.data_file.native_handle(),
-                      buffer->data, requested, physical);
-        free->control.data = free;
-        account_slot(capacity);
         begin = end;
+        if (begin < offset + length) item = layout->find(begin);
       }
-      // Low-priority hints collect the selected lists. The first demand or
-      // normal-priority hint submits the whole prepared batch in one syscall.
-      if (retire_stale) flush();
+      if (normal) flush(lock, requester);
       return begin == offset + length;
     }
+    void poll() {
+      Lock lock(mutex, std::try_to_lock);
+      if (!lock || driving) return;
+      reap(lock, false);
+      for (auto &slot : slots) {
+        if (slot.item && slot.phase != Submitted) release(lock, slot);
+      }
+    }
+
+    void submit(PostingWindow &window) {
+      Lock lock(mutex, std::try_to_lock);
+      if (!lock || driving) return;
+      flush(lock, window.requester, &window);
+      window.prepared = false;
+    }
+    bool driving{false};
+    uint64_t serial{0};
+    std::condition_variable progress;
     State &owner;
     std::unique_ptr<MetadataCharge> charge;
     std::unique_ptr<MetadataCharge> ring_charge;
@@ -567,6 +676,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     chunk_bytes = chunk;
     cache_limit = cache;
     adaptive = adapt;
+    stream_bytes = AlignPage(max_read);
     wait_ms = wait;
     const size_t page = ailego::MemoryHelper::PageSize();
     if (adaptive) {
@@ -581,6 +691,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
                                    budget / (count * 16)}));
     }
     max_read_bytes = AlignPage(max_read);
+    non_layout_cache_max_bytes = max_read_bytes;
+    idle_workspace_bytes = max_read_bytes;
     chunks = file_size / chunk + (file_size % chunk != 0);
     table_count = chunks / kEntries + (chunks % kEntries != 0);
     if (table_count > (std::numeric_limits<size_t>::max() - kMetadataReserve) /
@@ -628,11 +740,25 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
 #endif
     return true;
   }
+  void poll_completions() override {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (read_ahead) read_ahead->poll();
+#endif
+  }
   void start() {
     auto &queue = ailego::BlockEvictionQueue::get_instance();
     version = queue.next_version();
     queue.set_valid(this);
     registered = true;
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (read_ahead) {
+      try {
+        Pool::get_instance().register_speculative_source(shared_from_this());
+      } catch (const std::bad_alloc &) {
+        read_ahead.reset();
+      }
+    }
+#endif
   }
   Entry *entry(size_t key, bool create) {
     if (key >= chunks) return nullptr;
@@ -654,6 +780,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
                            ? std::min(chunk_bytes, file_size - item.offset)
                            : 0;
         }
+        add_range(segment->range, segment->entries.data(), kEntries);
         table_metadata.fetch_add(sizeof(TableSegment),
                                  std::memory_order_relaxed);
         slot.store(segment, std::memory_order_release);
@@ -661,46 +788,71 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
     return segment ? &segment->entries[key % kEntries] : nullptr;
   }
-  void enqueue(Entry &item, size_t key) {
+  bool enqueue(Entry &item) {
     ailego::BlockEvictionQueue::BlockType block;
     block.owner = this;
-    block.owner_key = key;
+    block.owner_key = reinterpret_cast<size_t>(&item);
     block.version = version;
-    if (!ailego::BlockEvictionQueue::get_instance().add_single_block(
-            block, item.priority.load(std::memory_order_relaxed)))
-      eviction_requeue_failed(key, version);
+    return ailego::BlockEvictionQueue::get_instance().add_single_block(
+        block, item.priority.load(std::memory_order_relaxed));
   }
-  void unpin(Entry &item, size_t key) {
+
+  // A queue consumer can run before enqueue returns. A failed requeue
+  // interrupts the exclusive owner instead of racing its return to zero.
+  void restore_idle(Entry &item) {
+    int expected = kEvicting;
+    if (item.refs.compare_exchange_strong(expected, 0,
+                                          std::memory_order_acq_rel))
+      return;
+    assert(expected == kEvictingUnqueued);
+    retire(item);
+  }
+  void retire(Entry &item) {
+    item.plan.store(0, std::memory_order_release);
+    release_backing(item, !item.transient.load(std::memory_order_relaxed));
+    item.transient.store(false, std::memory_order_relaxed);
+    item.refs.store(kUnloaded, std::memory_order_release);
+  }
+  void unpin(Entry &item) {
     const int previous = item.refs.fetch_sub(1, std::memory_order_release);
     assert(previous > 0);
-    if (previous == 1 && item.transient.load(std::memory_order_acquire)) {
-      int expected = 0;
-      if (item.refs.compare_exchange_strong(expected, kEvicting,
-                                            std::memory_order_acq_rel)) {
-        release_backing(item, false);
-        item.transient.store(false, std::memory_order_relaxed);
-        item.refs.store(kUnloaded, std::memory_order_release);
-      }
+    if (previous != 1) return;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (item.queued.load(std::memory_order_relaxed) &&
+        !item.transient.load(std::memory_order_relaxed))
+      return;
+    int expected = 0;
+    if (!item.refs.compare_exchange_strong(expected, kEvicting,
+                                           std::memory_order_acq_rel))
+      return;
+    // The last reader can resume after a different residency was published.
+    if (item.transient.load(std::memory_order_relaxed)) {
+      retire(item);
       return;
     }
-    if (previous == 1 && !item.queued.load(std::memory_order_relaxed)) {
-      bool expected = false;
-      if (item.queued.compare_exchange_strong(expected, true,
-                                              std::memory_order_acq_rel))
-        enqueue(item, key);
+    if (!item.queued.exchange(true, std::memory_order_acq_rel) &&
+        !enqueue(item)) {
+      item.queued.store(false, std::memory_order_relaxed);
+      retire(item);
+      return;
     }
+    restore_idle(item);
   }
-  uint8_t *pin(Entry &item, size_t key, bool record_hit = true) {
+  bool pin(Entry &item) {
     int refs = item.refs.load(std::memory_order_acquire);
     while (refs >= 0 && refs < std::numeric_limits<int>::max()) {
       if (item.refs.compare_exchange_weak(refs, refs + 1,
                                           std::memory_order_acquire,
                                           std::memory_order_relaxed)) {
-        if (!item.valid) {
-          unpin(item, key);
-          return nullptr;
-        }
-        if (record_hit) {
+        if (item.unconsumed_prefetch.load(std::memory_order_relaxed) &&
+            item.unconsumed_prefetch.exchange(false,
+                                              std::memory_order_relaxed)) {
+          prefetch_consumed.fetch_add(1, std::memory_order_relaxed);
+          misses.fetch_add(1, std::memory_order_relaxed);
+#if defined(__linux__) && !defined(__ANDROID__)
+          if (read_ahead) read_ahead->consumed(item);
+#endif
+        } else {
           hits.fetch_add(1, std::memory_order_relaxed);
           // A hit represents an entire posting list, not an individual vector.
           // Global every-eighth sampling aliases fixed list traversal orders
@@ -709,10 +861,10 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
           item.priority.store(ailego::BlockEvictionQueue::kProtectedPriority,
                               std::memory_order_relaxed);
         }
-        return item.data.load(std::memory_order_acquire);
+        return true;
       }
     }
-    return nullptr;
+    return false;
   }
   bool release_backing(Entry &item, bool reset_requests = true) {
     if (!item.buffer) return true;
@@ -756,38 +908,65 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
     return bucket + (capacity - base) / (base / 4);
   }
-  Pool::CacheBuffer *reuse_backing(Layout &layout, size_t required) {
-    // Called under the read-ahead mutex. Transfer an unpinned, cold buffer
-    // without passing through the idle pool: its mapping, descriptor and
-    // global/local capacity charges remain live throughout the handoff.
-    if (!Pool::get_instance().can_reuse_cache_backing()) return nullptr;
+  void add_range(Range &range, Entry *first, size_t count) {
+    if (!count) return;
+    range = {first, count, victims ? victims->next : &range};
+    if (victims)
+      victims->next = &range;
+    else
+      victims = &range;
+  }
+
+  // Local replacement does not own a popped global queue item. Keep its
+  // membership until the consumer observes an empty entry under exclusion.
+  Pool::CacheBuffer *detach_cold(Entry &item, size_t required,
+                                 const PostingWindow *window) {
+    if (!item.capacity.load(std::memory_order_relaxed) ||
+        item.plan.load(std::memory_order_relaxed) ||
+        (window && window->contains(&item)))
+      return nullptr;
+    int expected = 0;
+    if (!item.refs.compare_exchange_strong(expected, kEvicting,
+                                           std::memory_order_acq_rel))
+      return nullptr;
+    if (item.plan.load() || !item.buffer ||
+        (required && item.buffer->bytes != required) ||
+        item.transient.load(std::memory_order_relaxed) ||
+        item.referenced.exchange(false, std::memory_order_relaxed) ||
+        item.priority.exchange(0, std::memory_order_relaxed)) {
+      restore_idle(item);
+      return nullptr;
+    }
+    auto *buffer = std::exchange(item.buffer, nullptr);
+    item.data.store(nullptr, std::memory_order_relaxed);
+    item.capacity.store(0, std::memory_order_relaxed);
+    item.requests.store(0, std::memory_order_relaxed);
+    item.refs.store(kUnloaded, std::memory_order_release);
+    trims.fetch_add(1, std::memory_order_relaxed);
+    return buffer;
+  }
+  Pool::CacheBuffer *reuse_backing(Layout &layout, size_t required,
+                                   bool cold_only,
+                                   const PostingWindow *window) {
     const size_t bucket = reuse_class(required);
-    size_t &cursor = layout.reuse_clock[bucket];
+    auto &cursor = layout.reuse_clock[bucket];
+    size_t id = cursor.load(std::memory_order_relaxed);
     const size_t attempts =
-        std::min<size_t>(1024, layout.reuse_count[bucket] * 3);
+        cold_only ? std::min<size_t>(64, layout.reuse_count[bucket])
+                  : std::min<size_t>(1024, layout.reuse_count[bucket] * 3);
     for (size_t i = 0; i < attempts; ++i) {
-      Entry &item = layout.entries[cursor];
-      cursor = item.reuse_next;
-      if (item.capacity.load(std::memory_order_relaxed) != required) continue;
-      int expected = 0;
-      if (!item.refs.compare_exchange_strong(expected, kEvicting,
-                                             std::memory_order_acq_rel))
+      const size_t next = layout.entries[id].reuse_next;
+      if (!cursor.compare_exchange_strong(id, next, std::memory_order_relaxed))
         continue;
-      if (item.capacity.load(std::memory_order_relaxed) != required ||
-          !item.buffer ||
-          item.referenced.exchange(false, std::memory_order_relaxed) ||
-          item.priority.exchange(0, std::memory_order_relaxed) != 0) {
-        item.refs.store(0, std::memory_order_release);
+      auto &candidate = layout.entries[id];
+      if (cold_only && (candidate.referenced.load(std::memory_order_relaxed) ||
+                        candidate.priority.load(std::memory_order_relaxed))) {
+        id = next;
         continue;
       }
-      auto *buffer = item.buffer;
-      item.buffer = nullptr;
-      item.data.store(nullptr, std::memory_order_relaxed);
-      item.capacity.store(0, std::memory_order_relaxed);
-      item.requests.store(0, std::memory_order_relaxed);
-      item.queued.store(false, std::memory_order_relaxed);
-      item.refs.store(kUnloaded, std::memory_order_release);
-      trims.fetch_add(1, std::memory_order_relaxed);
+      auto *buffer = detach_cold(candidate, required, window);
+      id = next;
+      if (!buffer) continue;
       backing_reuses.fetch_add(1, std::memory_order_relaxed);
       backing_reuse_scans.fetch_add(i + 1, std::memory_order_relaxed);
       return buffer;
@@ -795,42 +974,109 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     backing_reuse_scans.fetch_add(attempts, std::memory_order_relaxed);
     return nullptr;
   }
-  Pool::CacheBuffer *acquire_backing(Layout &layout, size_t capacity) {
+
+  void reclaim_local(size_t required, const PostingWindow *window) {
+    size_t inspected = 0;
+    while (required && inspected < 1024) {
+      Entry *first;
+      size_t n;
+      {
+        std::lock_guard<std::mutex> lock(table_mutex);
+        if (!victims) return;
+        first = victims->first + victim_index;
+        n = std::min<size_t>(
+            {32, victims->count - victim_index, 1024 - inspected});
+        victim_index += n;
+        if (victim_index == victims->count) {
+          victims = victims->next;
+          victim_index = 0;
+        }
+      }
+      inspected += n;
+      for (size_t i = 0; i < n && required; ++i) {
+        if (auto *buffer = detach_cold(first[i], 0, window)) {
+          const size_t bytes = buffer->bytes;
+          Pool::get_instance().release_cache_buffer(buffer);
+          cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+          required -= std::min(required, bytes);
+        }
+      }
+    }
+  }
+
+  Pool::CacheBuffer *acquire_backing(Layout *layout, size_t capacity,
+                                     bool speculative,
+                                     const PostingWindow *window = nullptr) {
     auto &pool = Pool::get_instance();
-    const bool claimed = claim_capacity(capacity);
+    if (capacity > cache_limit || capacity > pool.capacity()) return nullptr;
+    if (!pool.can_reuse_cache_backing()) {
+      if (speculative) reclaim_local(1, window);
+      return nullptr;
+    }
+    bool claimed = claim_capacity(capacity);
     if (claimed) {
       if (auto *buffer = pool.try_acquire_cache_buffer(capacity)) return buffer;
     }
-    // A transfer already owns one capacity charge; do not debit it twice.
-    if (auto *buffer = reuse_backing(layout, capacity)) {
-      if (claimed) cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
-      return buffer;
+    // At the shared watermark, avoid aging this query's just-used lists.
+    // Multiple local CLOCK passes are reserved for a hard per-reader limit.
+    if (layout && pool.can_reuse_cache_backing()) {
+      if (auto *buffer = reuse_backing(*layout, capacity,
+                                       speculative || claimed, window)) {
+        if (claimed) cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
+        return buffer;
+      }
     }
-    if (!claimed) return nullptr;
-    reclaim_layout(layout, capacity);
-    auto *buffer = pool.try_acquire_cache_buffer(capacity);
-    for (size_t attempt = 0; !buffer && attempt < 4; ++attempt) {
-      pool.request_cache_reclaim(capacity);
-      ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
-          capacity);
-      buffer = pool.try_acquire_cache_buffer(capacity);
+    if (!speculative && pool.can_reuse_cache_backing()) {
+      if (!claimed) {
+        const auto free =
+            cache_limit - std::min(cache_limit, cache_bytes.load());
+        reclaim_local(capacity - std::min(capacity, free), window);
+        claimed = claim_capacity(capacity);
+      }
+      if (claimed) {
+        if (auto *buffer = pool.try_acquire_cache_buffer(capacity))
+          return buffer;
+        if (pool.can_reuse_cache_backing()) {
+          const size_t deficit = pool.cache_allocation_shortfall(capacity);
+          if (deficit) {
+            pool.request_cache_reclaim(deficit);
+            if (layout)
+              ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
+                  deficit);
+          }
+          if (auto *buffer = pool.try_acquire_cache_buffer(capacity))
+            return buffer;
+        }
+      }
     }
-    if (!buffer) cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
-    return buffer;
+    if (claimed) cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
+    return nullptr;
   }
-  void reclaim_layout(Layout &layout, size_t required) {
-    // A whole-chain allocation should replace cold posting payload before it
-    // drives the global CLOCK through thousands of small, hot key/meta pages.
-    // Use the normal pin/CLOCK transition, with bounded storage-local work.
-    size_t released = 0;
-    const size_t attempts = std::min<size_t>(1024, layout.size * 3);
-    for (size_t i = 0; i < attempts && released < required; ++i) {
-      Entry &item = layout.entries[layout.clock++ % layout.size];
-      if (item.refs.load(std::memory_order_acquire) != 0) continue;
-      const size_t bytes = item.capacity.load(std::memory_order_relaxed);
-      if (evict_block(reinterpret_cast<size_t>(&item))) released += bytes;
-    }
+
+  void install(Entry &item, Pool::CacheBuffer *buffer, size_t prefix,
+               bool transient) {
+    item.buffer = buffer;
+    item.capacity.store(buffer->bytes, std::memory_order_relaxed);
+    item.data.store(buffer->data + prefix, std::memory_order_relaxed);
+    item.transient.store(transient, std::memory_order_relaxed);
   }
+  void publish(Entry &item, bool prefetched = false) {
+    item.unconsumed_prefetch.store(prefetched, std::memory_order_relaxed);
+    const bool resident = !item.transient.load(std::memory_order_relaxed);
+    if (resident) {
+      if (item.ever_loaded)
+        replacements.fetch_add(1, std::memory_order_relaxed);
+      item.ever_loaded = true;
+      item.referenced.store(false, std::memory_order_relaxed);
+      item.priority.store(0, std::memory_order_relaxed);
+      fills.fetch_add(1, std::memory_order_relaxed);
+    }
+    item.refs.store(1, std::memory_order_release);
+    if (resident && !item.queued.exchange(true, std::memory_order_acq_rel) &&
+        !enqueue(item))
+      eviction_requeue_failed(reinterpret_cast<size_t>(&item), version);
+  }
+
   bool read_data(size_t offset, size_t requested, uint8_t *output,
                  size_t required) {
     if (offset >= file_size || required > file_size - offset) return false;
@@ -846,31 +1092,41 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     return file_size <= cache_limit &&
            missing <= Pool::get_instance().prefetch_available();
   }
-  Entry *cached(Entry *item, bool scan_window = false) {
-    const size_t key = reinterpret_cast<size_t>(item);
+  Entry *cached(Entry *item, Layout *layout, bool scan_window = false,
+                const PostingWindow *window = nullptr, bool point = false) {
     if (!item) {
       misses.fetch_add(1, std::memory_order_relaxed);
       return nullptr;
     }
+    for (;;) {
+      if (pin(*item)) return item;
+      int expected = item->refs.load(std::memory_order_acquire);
+      if (point && expected != kLoading) return nullptr;
 #if defined(__linux__) && !defined(__ANDROID__)
-    if (read_ahead && prefetch_pending_requests.load(std::memory_order_acquire))
-      if (auto *prefetched = read_ahead->take(item)) return prefetched;
+      if (read_ahead) {
+        const auto id = item->plan.load(std::memory_order_acquire);
+        if (id && (expected == kUnloaded || expected == kLoading)) {
+          read_ahead->join(*item, id, window);
+          if (item->refs.load(std::memory_order_acquire) != kLoading) continue;
+        }
+      }
 #endif
-    if (pin(*item, key)) return item;
-    misses.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t requests =
-        item->requests.fetch_add(1, std::memory_order_relaxed);
-    int expected = kUnloaded;
-    if (!item->refs.compare_exchange_strong(expected, kLoading,
-                                            std::memory_order_acq_rel)) {
-#if defined(__linux__) && !defined(__ANDROID__)
-      // A hint can claim the entry between take() and this CAS. Join it
-      // rather than issuing a duplicate synchronous read into scratch.
-      if (expected == kLoading && read_ahead)
-        if (auto *prefetched = read_ahead->take(item, false)) return prefetched;
-#endif
-      return nullptr;  // Another loader/evictor owns this residency cycle.
+      if (expected == kLoading) {
+        std::unique_lock<std::mutex> lock(load_mutex);
+        loaded.wait_for(lock, std::chrono::milliseconds(1), [&] {
+          return item->refs.load(std::memory_order_acquire) != kLoading;
+        });
+        continue;
+      }
+      if (expected != kUnloaded) continue;
+      if (item->refs.compare_exchange_strong(expected, kLoading,
+                                             std::memory_order_acq_rel))
+        break;
     }
+    auto wake = ailego::ScopeGuard::Make([&] { loaded.notify_all(); });
+    misses.fetch_add(1, std::memory_order_relaxed);
+    const auto requests =
+        item->requests.fetch_add(1, std::memory_order_relaxed);
     // Filling or reloading a large window can displace useful pages. Use the
     // normal page cache while the rest of this index exceeds spare capacity.
     if (scan_window && !can_cache_scan_file()) {
@@ -890,42 +1146,19 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
         io_alignment * io_alignment;
     const size_t capacity = item->allocation_bytes ? item->allocation_bytes
                                                    : cache_capacity(requested);
-    if (!claim_capacity(capacity)) {
-      item->refs.store(kUnloaded, std::memory_order_release);
-      return nullptr;
-    }
-    auto *buffer = Pool::get_instance().try_acquire_cache_buffer(capacity);
+    auto *buffer = acquire_backing(layout, capacity, scan_window, window);
     if (!buffer) {
-      cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
-      item->refs.store(kUnloaded, std::memory_order_release);
-      if (!scan_window && requests != 0)
-        Pool::get_instance().request_cache_reclaim(capacity);
-      return nullptr;
-    }
-    // Cache backing is admitted by try_acquire_cache_buffer before the read.
-    const bool valid = read_data(physical, requested, buffer->data,
-                                 item->offset + item->bytes - physical);
-    item->buffer = buffer;
-    item->capacity.store(capacity, std::memory_order_relaxed);
-    item->data.store(buffer->data + item->offset - physical,
-                     std::memory_order_relaxed);
-    item->valid = valid;
-    item->transient.store(false, std::memory_order_relaxed);
-    if (!valid && release_backing(*item)) {
       item->refs.store(kUnloaded, std::memory_order_release);
       return nullptr;
     }
-    if (item->ever_loaded) replacements.fetch_add(1, std::memory_order_relaxed);
-    item->ever_loaded = true;
-    item->referenced.store(false, std::memory_order_relaxed);
-    item->queued.store(true, std::memory_order_relaxed);
-    item->refs.store(1, std::memory_order_release);
-    enqueue(*item, key);
-    if (!valid) {
-      unpin(*item, key);
+    install(*item, buffer, item->offset - physical, false);
+    if (!read_data(physical, requested, buffer->data,
+                   item->offset + item->bytes - physical)) {
+      chunk_read_error = IndexError_ReadData;
+      retire(*item);
       return nullptr;
     }
-    fills.fetch_add(1, std::memory_order_relaxed);
+    publish(*item);
     return item;
   }
   View *acquire_view(size_t bytes) {
@@ -959,7 +1192,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       changed.wait_for(lock, std::chrono::milliseconds(1));
     }
   }
-  bool ensure_workspace(View &view, size_t bytes) {
+  bool ensure_workspace(View &view, size_t bytes, bool required = true) {
     if (view.workspace && view.workspace->bytes >= bytes) return true;
     if (!adaptive) return false;
     if (view.workspace) {
@@ -969,7 +1202,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       view.workspace.reset();
     }
     try {
-      view.workspace = std::make_unique<WorkspaceBuffer>(bytes);
+      view.workspace = std::make_unique<WorkspaceBuffer>(bytes, required);
       view.capacity.store(view.workspace->bytes, std::memory_order_relaxed);
       workspace_bytes.fetch_add(view.workspace->bytes,
                                 std::memory_order_relaxed);
@@ -979,7 +1212,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
   }
   std::shared_ptr<Lease> lease(Segment::ScatterBlock &out, View *view,
-                               Entry *single = nullptr, size_t key = 0) {
+                               Entry *single = nullptr) {
     try {
       auto result = std::dynamic_pointer_cast<Lease>(out.workspace);
       if (result) {
@@ -991,11 +1224,10 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
                                              shared_from_this(), view, single);
         out.workspace = result;
       }
-      result->single_key = key;
       return result;
     } catch (...) {
       if (view) view->busy.store(false, std::memory_order_release);
-      if (single) unpin(*single, key);
+      if (single) unpin(*single);
       throw;
     }
   }
@@ -1009,7 +1241,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
     // Large contiguous model reads need a single owned region. Pinning all
     // pages and then coalescing would require the same bytes a second time.
-    if (adaptive && !layout && len > max_read_bytes) {
+    if (adaptive && !layout && len > non_layout_cache_max_bytes) {
       auto *view = acquire_view(len);
       if (!view) {
         chunk_read_error = IndexError_NoMemory;
@@ -1045,18 +1277,16 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       Entry *item = first;
       // Point lookups can reuse a resident posting list or join a prefetch.
       // On a cold miss, read only the requested pages of a large list.
-      const bool point =
-          layout && adaptive && len < first->bytes &&
-          first->bytes > max_read_bytes && len <= max_read_bytes &&
-          !prefetch_pending_requests.load(std::memory_order_acquire);
+      const bool point = layout && adaptive && len < first->bytes &&
+                         first->bytes > max_read_bytes && len <= max_read_bytes;
       if (point || (scan_windows && len != first->bytes)) {
-        if (!pin(*first, reinterpret_cast<size_t>(first)))
+        if (!cached(first, layout, false, nullptr, true))
           return scatter(offset, len, out);
       } else {
-        item = cached(first, scan_windows);
+        item = cached(first, layout, scan_windows);
       }
       if (item) {
-        out.lease = lease(out, nullptr, item, reinterpret_cast<size_t>(item));
+        out.lease = lease(out, nullptr, item);
         out.spans.push_back(
             {item->data.load(std::memory_order_relaxed) + offset - item->offset,
              len});
@@ -1099,14 +1329,14 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
           source
               ? std::min(source->offset + source->bytes, offset + len)
               : std::min((begin / chunk_bytes + 1) * chunk_bytes, offset + len);
-      Entry *item = single ? nullptr : cached(source);
+      Entry *item = single ? nullptr : cached(source, layout);
       if (item) {
         // Record the pin before any descriptor growth or I/O can throw.
         const size_t key = reinterpret_cast<size_t>(item);
         try {
           view->pins.push_back(key);
         } catch (...) {
-          unpin(*item, key);
+          unpin(*item);
           throw;
         }
         if (!finish_run()) {
@@ -1147,80 +1377,56 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   void eviction_requeue_failed(ailego::eviction_key_t key,
                                ailego::version_t generation) override {
     if (generation != version) return;
-    if (auto *item = reinterpret_cast<Entry *>(key)) {
-      item->queued.store(false, std::memory_order_relaxed);
-      recovery_needed.store(true, std::memory_order_release);
-      // A failed queue allocation must not strand an idle mapping. Pinned
-      // chunks retry registration on final unpin; idle chunks can retire now.
-      int expected = 0;
-      if (item->refs.compare_exchange_strong(expected, kEvicting,
-                                             std::memory_order_acq_rel)) {
-        if (release_backing(*item)) {
-          item->queued.store(false, std::memory_order_relaxed);
-          item->refs.store(kUnloaded, std::memory_order_release);
-          trims.fetch_add(1, std::memory_order_relaxed);
-        } else {
-          item->refs.store(0, std::memory_order_release);
-        }
+    auto &item = *reinterpret_cast<Entry *>(key);
+    // Publish lost membership through the refcount release sequence even
+    // when a reader still holds the last pin.
+    item.queued.exchange(false, std::memory_order_acquire);
+    int state = item.refs.fetch_add(0, std::memory_order_acq_rel);
+    while (state == 0 || state == kEvicting) {
+      const int next = state == 0 ? kEvicting : kEvictingUnqueued;
+      if (!item.refs.compare_exchange_weak(state, next,
+                                           std::memory_order_acq_rel))
+        continue;
+      if (next == kEvicting) {
+        if (item.queued.load(std::memory_order_acquire))
+          restore_idle(item);
+        else
+          retire(item);
       }
+      return;
     }
   }
-  size_t recover_eviction_queue() override {
-    if (!recovery_needed.exchange(false, std::memory_order_acq_rel)) return 0;
-    size_t recovered = 0;
-    const auto recover = [&](Entry &item) {
-      if (item.refs.load(std::memory_order_acquire) != 0) return;
-      bool expected = false;
-      if (item.queued.compare_exchange_strong(expected, true,
-                                              std::memory_order_acq_rel)) {
-        enqueue(item, reinterpret_cast<size_t>(&item));
-        ++recovered;
-      }
-    };
-    for (size_t segment_id = 0; segment_id < table_count; ++segment_id) {
-      auto *segment = table[segment_id].load(std::memory_order_acquire);
-      if (!segment) continue;
-      for (size_t i = 0; i < kEntries; ++i) {
-        recover(segment->entries[i]);
-      }
-    }
-    std::lock_guard<std::mutex> lock(table_mutex);
-    for (auto *layout = layouts.get(); layout; layout = layout->next.get())
-      for (size_t i = 0; i < layout->size; ++i) recover(layout->entries[i]);
-    return recovered;
-  }
+
   bool evict_block(ailego::eviction_key_t key) override {
-    auto *item = reinterpret_cast<Entry *>(key);
-    if (!item) return false;
-    int expected = 0;
-    if (!item->refs.compare_exchange_strong(expected, kEvicting,
-                                            std::memory_order_acq_rel)) {
-      if (expected > 0) enqueue(*item, key);
-      return false;
+    auto &item = *reinterpret_cast<Entry *>(key);
+    int state = item.refs.load(std::memory_order_acquire);
+    while (state == 0 || state == kUnloaded) {
+      if (!item.refs.compare_exchange_weak(state, kEvicting,
+                                           std::memory_order_acq_rel))
+        continue;
+      if (state == kUnloaded) {
+        item.queued.store(false, std::memory_order_release);
+        item.refs.store(kUnloaded, std::memory_order_release);
+        return false;
+      }
+      if (!item.referenced.exchange(false, std::memory_order_relaxed) &&
+          !item.priority.exchange(0, std::memory_order_relaxed)) {
+        item.queued.store(false, std::memory_order_release);
+        retire(item);
+        trims.fetch_add(1, std::memory_order_relaxed);
+        return true;
+      }
+      restore_idle(item);
+      break;
     }
-    if (item->referenced.exchange(false, std::memory_order_relaxed)) {
-      item->refs.store(0, std::memory_order_release);
-      enqueue(*item, key);
-      return false;
-    }
-    if (item->priority.exchange(0, std::memory_order_relaxed) != 0) {
-      item->refs.store(0, std::memory_order_release);
-      enqueue(*item, key);
-      return false;
-    }
-    if (!release_backing(*item)) {
-      item->refs.store(0, std::memory_order_release);
-      enqueue(*item, key);
-      return false;
-    }
-    item->queued.store(false, std::memory_order_relaxed);
-    item->refs.store(kUnloaded, std::memory_order_release);
-    trims.fetch_add(1, std::memory_order_relaxed);
-    return true;
+    if (!enqueue(item)) eviction_requeue_failed(key, version);
+    return false;
   }
 
   ailego::File data_file, meta_file;
   size_t file_size{0}, chunk_bytes{0}, max_read_bytes{0}, wait_ms{0};
+  size_t stream_bytes{0}, idle_workspace_bytes{0},
+      non_layout_cache_max_bytes{0};
   size_t io_alignment{1};
   size_t index_offset{0}, metadata_charge{0}, cache_limit{0};
   size_t chunks{0}, table_count{0};
@@ -1235,10 +1441,12 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   // returned MemoryBlocks independently retain reader leases and page pins.
   std::vector<std::unique_ptr<ReadSlot>> read_slots;
   std::mutex table_mutex, wait_mutex;
-  std::condition_variable changed;
+  std::condition_variable changed, loaded;
+  std::mutex load_mutex;
   bool registered{false}, adaptive{false};
   ailego::version_t version{0};
-  std::atomic<bool> recovery_needed{false};
+  Range *victims{nullptr};
+  size_t victim_index{0};
   std::atomic<size_t> cache_bytes{0}, workspace_bytes{0}, table_metadata{0};
   std::atomic<uint64_t> hits{0}, misses{0}, fills{0}, replacements{0};
   std::atomic<uint64_t> io_calls{0}, io_bytes{0}, copied{0}, workspace_waits{0};
@@ -1295,28 +1503,39 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
     return false;
 #endif
   }
-  void release_prefetch() override {
+  void submit_prefetch(PostingWindow &window) override {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (window.prepared) state_->read_ahead->submit(window);
+#else
+    (void)window;
+#endif
+  }
+  void release_prefetch(uint64_t requester = 0) override {
 #if defined(__linux__) && !defined(__ANDROID__)
     if (state_->read_ahead &&
         state_->prefetch_pending_requests.load(std::memory_order_acquire))
-      state_->read_ahead->release_prefetch(prefetch_requester_);
+      state_->read_ahead->release_prefetch(requester ? requester
+                                                     : prefetch_requester_);
+#else
+    (void)requester;
 #endif
   }
   void prefetch(size_t offset, size_t len, CachePriority priority) override {
     (void)try_prefetch(offset, len, priority);
   }
-  bool try_prefetch(size_t offset, size_t len,
-                    CachePriority priority) override {
+  bool try_prefetch(size_t offset, size_t len, CachePriority priority,
+                    PostingWindow *window = nullptr) override {
     if (offset > size_ || len > size_ - offset) return false;
 #if defined(__linux__) && !defined(__ANDROID__)
     if (prefetch_enabled())
       return state_->read_ahead->hint(offset_ + offset, len, layout_,
                                       priority != CachePriority::kLow,
-                                      prefetch_requester_);
+                                      prefetch_requester_, window);
 #else
     (void)offset;
     (void)len;
     (void)priority;
+    (void)window;
 #endif
     return true;
   }
@@ -1371,6 +1590,7 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
     std::lock_guard<std::mutex> lock(state_->table_mutex);
     const size_t charged = layout->charge.bytes;
     auto *published = layout.get();
+    state_->add_range(layout->range, layout->entries.get(), layout->size);
     layout->next = std::move(state_->layouts);
     state_->layouts = std::move(layout);
     state_->table_metadata.fetch_add(charged);
@@ -1379,7 +1599,77 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
   }
+  int open_posting(size_t offset, size_t len, size_t block_bytes,
+                   size_t batch_blocks, PostingScan &scan,
+                   const PostingWindow *window) override try {
+    scan = {};
+    if (!layout_ || !len || !block_bytes || !batch_blocks || offset > size_ ||
+        len > size_ - offset)
+      return IndexError_InvalidArgument;
+    auto *item = layout_->find(offset_ + offset);
+    if (!item || item->offset != offset_ + offset || item->bytes != len)
+      return IndexError_InvalidFormat;
+    scan.blocks_per_batch = batch_blocks;
+    chunk_read_error = IndexError_NoMemory;
+    if (read_impl(offset, scan.whole, len, item, window) == len) return 0;
+    if (chunk_read_error != IndexError_NoMemory) return chunk_read_error;
+
+    // An optional whole-chain miss must never wait for a chain-sized
+    // mandatory allocation. Only the smallest scoring unit can wait.
+    const auto page = ailego::MemoryHelper::PageSize();
+    size_t n = std::min(
+        batch_blocks, std::max(size_t{1}, state_->stream_bytes / block_bytes));
+    auto request = [&](size_t count) {
+      return (count > len / block_bytes ? len : count * block_bytes) + 2 * page;
+    };
+    if (block_bytes > (1UL << 30)) return IndexError_InvalidFormat;
+    auto *view = state_->acquire_view(request(n));
+    if (!view) return IndexError_NoMemory;
+    ScatterBlock holder;
+    scan.workspace = state_->lease(holder, view);
+    while (!state_->ensure_workspace(*view, request(n), n == 1)) {
+      if (n == 1) {
+        scan.workspace.reset();
+        return IndexError_NoMemory;
+      }
+      n /= 2;
+    }
+    scan.blocks_per_batch = n;
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
+  int read_stream(const PostingScan &scan, size_t offset, size_t bytes,
+                  ScatterBlock &out) override try {
+    out.reset();
+    if (!scan.workspace || scan.workspace.use_count() != 1 || offset > size_ ||
+        bytes > size_ - offset || !bytes)
+      return IndexError_InvalidArgument;
+    auto *lease = dynamic_cast<State::Lease *>(scan.workspace.get());
+    if (!lease || !lease->view || lease->owner.get() != state_.get())
+      return IndexError_InvalidArgument;
+    auto &workspace = *lease->view->workspace;
+    const size_t pos = offset_ + offset, prefix = pos % state_->io_alignment;
+    const size_t need = prefix + bytes;
+    const size_t requested = state_->io_alignment == 1 ? need : AlignPage(need);
+    if (requested > workspace.bytes ||
+        !state_->read_data(pos - prefix, requested, workspace.data, need))
+      return IndexError_ReadData;
+    out.spans.push_back({workspace.data + prefix, bytes});
+    out.lease = scan.workspace;
+    out.size = bytes;
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
   size_t read(size_t offset, MemoryBlock &out, size_t len) override {
+    return read_impl(offset, out, len, nullptr);
+  }
+  size_t read_impl(size_t offset, MemoryBlock &out, size_t len,
+                   State::Entry *posting,
+                   const PostingWindow *window = nullptr) {
     out.reset();
     State::ReadSlot *slot = nullptr;
     for (auto &candidate : state_->read_slots) {
@@ -1404,7 +1694,14 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
       block.reset();
       slot->busy.store(false, std::memory_order_release);
     });
-    const size_t got = read_scatter(offset, block, len);
+    size_t got = len;
+    if (posting) {
+      auto *item = state_->cached(posting, layout_, false, window);
+      if (!item) return 0;
+      block.lease = state_->lease(block, nullptr, item);
+    } else {
+      got = read_scatter(offset, block, len);
+    }
     if (!got) return 0;
     auto owner = std::static_pointer_cast<State::Lease>(block.lease);
     auto publish = [&](void *data) {
@@ -1421,6 +1718,7 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
       }
       return got;
     };
+    if (posting) return publish(posting->data.load(std::memory_order_relaxed));
     if (block.spans.size() == 1)
       return publish(const_cast<uint8_t *>(block.spans.front().data));
     const size_t page = ailego::MemoryHelper::PageSize();

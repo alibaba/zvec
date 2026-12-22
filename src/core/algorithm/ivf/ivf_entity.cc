@@ -1050,11 +1050,12 @@ int IVFEntity::search_lists(const IndexDocumentList &centroids,
                             size_t max_scan_count, const void *query,
                             const IndexFilter &filter, IndexDocumentHeap *heap,
                             IndexContext::Stats *stats) const {
-  const bool prefetch = chunk_reader_ &&
+  PostingWindow window;
+  const bool prefetch = centroids.size() > 1 && chunk_reader_ &&
                         meta_.major_order() == IndexMeta::MO_ROW &&
                         chunk_reader_->prefetch_enabled();
   auto release = ailego::ScopeGuard::Make([&] {
-    if (prefetch) chunk_reader_->release_prefetch();
+    if (window.requester) chunk_reader_->release_prefetch(window.requester);
   });
   size_t scanned = 0, hinted = 0, next = 0;
   for (size_t i = 0; i < centroids.size() && scanned < max_scan_count; ++i) {
@@ -1064,61 +1065,65 @@ int IVFEntity::search_lists(const IndexDocumentList &centroids,
         next = i;
         hinted = scanned;
       }
-      while (next < centroids.size() && hinted < max_scan_count) {
+      while (next < centroids.size() && hinted < max_scan_count &&
+             window.count < window.selected.size()) {
+        window.add(nullptr);
         IndexStorage::MemoryBlock meta;
         const auto *list = inverted_list_meta(centroids[next].key(), meta);
         if (!list) break;  // Hints are optional. Demand reads report errors.
         if (list->block_count) {
           const size_t bytes = posting_read_size(
               list->offset, list->block_count, list->vector_count);
-          if (!bytes || !chunk_reader_->try_prefetch(list->offset, bytes))
+          if (!bytes ||
+              !chunk_reader_->try_prefetch(
+                  list->offset, bytes,
+                  IndexStorage::Segment::CachePriority::kLow, &window))
             break;
         }
         hinted += list->vector_count;
         ++next;
+        ++window.count;
       }
+      if (window.prepared) chunk_reader_->submit_prefetch(window);
     }
     const auto id = centroids[i].key();
     uint32_t count = 0;
-    const int ret = filter.is_valid()
-                        ? search(id, query, filter, &count, heap, stats)
-                        : search(id, query, &count, heap, stats);
+    const int ret =
+        filter.is_valid()
+            ? search(id, query, filter, &count, heap, stats, &window)
+            : search(id, query, &count, heap, stats, &window);
+    window.advance();
     ivf_check_error_code(ret);
     scanned += count;
   }
   return 0;
 }
 
-int IVFEntity::read_list(const InvertedListMeta &list,
-                         IndexStorage::MemoryBlock &data) const {
+int IVFEntity::read_list(const InvertedListMeta &list, PostingScan &scan,
+                         const PostingWindow *window) const {
+  scan.blocks_per_batch = kBatchBlocks;
   if (!chunk_reader_ || !list.block_count ||
       meta_.major_order() != IndexMeta::MO_ROW)
     return 0;
   const size_t bytes =
       posting_read_size(list.offset, list.block_count, list.vector_count);
   if (!bytes) return IndexError_InvalidFormat;
-  if (chunk_reader_->prefetch_enabled())
-    chunk_reader_->prefetch(list.offset, bytes,
-                            IndexStorage::Segment::CachePriority::kNormal);
-  // A single pin covers all scoring batches. When the list cannot fit, the
-  // same batches can still be read through the bounded scatter workspace.
-  if (chunk_reader_->read(list.offset, data, bytes) != bytes) {
-    const int status = chunk_reader_->read_error();
-    data.reset();
-    if (status != IndexError_NoMemory) return status;
-  }
-  return 0;
+  return chunk_reader_->open_posting(list.offset, bytes, header_.block_size,
+                                     kBatchBlocks, scan, window);
 }
 
 int IVFEntity::read_batch(const InvertedListMeta &list, size_t block,
-                          size_t bytes, const IndexStorage::MemoryBlock &whole,
+                          size_t bytes, const PostingScan &scan,
                           IndexStorage::Segment::ScatterBlock &batch) const {
   const size_t offset = block * header_.block_size;
+  const auto &whole = scan.whole;
   if (whole.data()) {
     batch.reset();
     batch.spans.push_back(
         {static_cast<const uint8_t *>(whole.data()) + offset, bytes});
     batch.size = bytes;
+  } else if (scan.workspace) {
+    return chunk_reader_->read_stream(scan, list.offset + offset, bytes, batch);
   } else if (inverted_->read_scatter(list.offset + offset, batch, bytes) !=
              bytes) {
     return inverted_->read_error();
@@ -1130,6 +1135,15 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
                       const IndexFilter &filter, uint32_t *scan_count,
                       IndexDocumentHeap *heap,
                       IndexContext::Stats *context_stats) const {
+  return search(inverted_list_id, query, filter, scan_count, heap,
+                context_stats, nullptr);
+}
+
+int IVFEntity::search(size_t inverted_list_id, const void *query,
+                      const IndexFilter &filter, uint32_t *scan_count,
+                      IndexDocumentHeap *heap,
+                      IndexContext::Stats *context_stats,
+                      const PostingWindow *window) const {
   if ((quantizer_ || distance_quantizer_) && !query_distance_.valid() &&
       packed_query_.empty()) {
     return IndexError_InvalidArgument;
@@ -1144,7 +1158,6 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   const size_t block_vecs = header_.block_vector_count;
   scatter_distances_.resize(block_vecs);
   auto &distances = scatter_distances_;
-  const size_t batch_size = kBatchBlocks;
   const size_t block_size = header_.block_size;
   const size_t element_size = meta_.element_size();
   const auto distance = [this, query](const void *features, size_t count,
@@ -1158,9 +1171,10 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   float norm_val;
   const int ret = inverted_list_normalize_value(inverted_list_id, &norm_val);
   ivf_check_error_code(ret);
-  IndexStorage::MemoryBlock list_data;
-  const int read_status = read_list(*list_meta, list_data);
+  PostingScan list_data;
+  const int read_status = read_list(*list_meta, list_data, window);
   ivf_check_error_code(read_status);
+  const size_t batch_size = list_data.blocks_per_batch;
   for (size_t i = 0; i < list_meta->block_count; i += batch_size) {
     const size_t blocks = std::min(batch_size, list_meta->block_count - i);
     //! Read keys
@@ -1227,7 +1241,7 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
 
       if (row_major) {
         if (!packed_quantizer_ && scatter_data.spans.size() == 1 &&
-            (list_data.data() || inverted_->base_data())) {
+            (list_data.whole.data() || inverted_->base_data())) {
           prefetch_posting_block(scatter_data.spans[0].data + block_offset,
                                  serialized_size);
         }
@@ -1267,6 +1281,14 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
 int IVFEntity::search(size_t inverted_list_id, const void *query,
                       uint32_t *scan_count, IndexDocumentHeap *heap,
                       IndexContext::Stats *context_stats) const {
+  return search(inverted_list_id, query, scan_count, heap, context_stats,
+                nullptr);
+}
+
+int IVFEntity::search(size_t inverted_list_id, const void *query,
+                      uint32_t *scan_count, IndexDocumentHeap *heap,
+                      IndexContext::Stats *context_stats,
+                      const PostingWindow *window) const {
   if ((quantizer_ || distance_quantizer_) && !query_distance_.valid() &&
       packed_query_.empty()) {
     return IndexError_InvalidArgument;
@@ -1281,7 +1303,6 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   const size_t block_vecs = header_.block_vector_count;
   scatter_distances_.resize(block_vecs);
   auto &distances = scatter_distances_;
-  const size_t batch_size = kBatchBlocks;
   const size_t block_size = header_.block_size;
   const size_t element_size = meta_.element_size();
   const auto distance = [this, query](const void *features, size_t count,
@@ -1295,9 +1316,10 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   float norm_val;
   const int ret = inverted_list_normalize_value(inverted_list_id, &norm_val);
   ivf_check_error_code(ret);
-  IndexStorage::MemoryBlock list_data;
-  const int read_status = read_list(*list_meta, list_data);
+  PostingScan list_data;
+  const int read_status = read_list(*list_meta, list_data, window);
   ivf_check_error_code(read_status);
+  const size_t batch_size = list_data.blocks_per_batch;
   for (size_t i = 0; i < list_meta->block_count; i += batch_size) {
     const size_t blocks = std::min(batch_size, list_meta->block_count - i);
     //! Read keys
@@ -1341,7 +1363,7 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
       const size_t serialized_size = std::min(block_size, size - block_offset);
       if (row_major) {
         if (!packed_quantizer_ && scatter_data.spans.size() == 1 &&
-            (list_data.data() || inverted_->base_data())) {
+            (list_data.whole.data() || inverted_->base_data())) {
           prefetch_posting_block(scatter_data.spans[0].data + block_offset,
                                  serialized_size);
         }
@@ -1436,11 +1458,12 @@ int IVFEntity::search_many(
   float norm;
   const int ret = inverted_list_normalize_value(inverted_list_id, &norm);
   ivf_check_error_code(ret);
-  IndexStorage::MemoryBlock list_data;
+  PostingScan list_data;
   const int read_status = read_list(*list_meta, list_data);
   ivf_check_error_code(read_status);
-  for (size_t i = 0; i < list_meta->block_count; i += kBatchBlocks) {
-    const size_t blocks = std::min(kBatchBlocks, list_meta->block_count - i);
+  const size_t batch_size = list_data.blocks_per_batch;
+  for (size_t i = 0; i < list_meta->block_count; i += batch_size) {
+    const size_t blocks = std::min(batch_size, list_meta->block_count - i);
     const size_t items =
         std::min(blocks * block_vecs, list_meta->vector_count - i * block_vecs);
     IndexStorage::MemoryBlock keys_block;

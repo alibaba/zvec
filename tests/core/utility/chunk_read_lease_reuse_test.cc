@@ -99,6 +99,105 @@ TEST_F(ChunkReadLeaseReuseTest, PointReadDoesNotLoadAnEntireColdPostingList) {
   EXPECT_EQ(before, storage->stats().io_bytes);
 }
 
+TEST_F(ChunkReadLeaseReuseTest, PostingMissStreamsWithoutReclaimingWholeList) {
+  segment.reset();
+  ASSERT_EQ(0, storage->close());
+  ailego::Params params;
+  params.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  params.set(CHUNK_READ_STORAGE_CACHE_BYTES, 2 * page);
+  params.set(CHUNK_READ_STORAGE_MAX_READ_BYTES, 2 * page);
+  params.set(CHUNK_READ_STORAGE_DIRECT_IO, false);
+  ASSERT_EQ(0, storage->init(params));
+  ASSERT_EQ(0, storage->open(path, false));
+  auto reader =
+      std::dynamic_pointer_cast<ChunkReadSegment>(storage->get("payload"));
+  ASSERT_EQ(0, reader->set_read_chunks({{0, payload.size()}}));
+  PostingScan scan;
+  ASSERT_EQ(0, reader->open_posting(0, payload.size(), page, 8, scan));
+  ASSERT_FALSE(scan.whole.data());
+  ASSERT_EQ(2u, scan.blocks_per_batch);
+  ASSERT_EQ(0u, storage->stats().io_calls);
+  const void *first = nullptr;
+  for (size_t off = 0; off < payload.size(); off += 2 * page) {
+    IndexStorage::Segment::ScatterBlock batch;
+    ASSERT_EQ(0, reader->read_stream(scan, off, 2 * page, batch));
+    ASSERT_EQ(1u, batch.spans.size());
+    if (!first) first = batch.spans[0].data;
+    EXPECT_EQ(first, batch.spans[0].data);
+    EXPECT_EQ(0, std::memcmp(first, payload.data() + off, 2 * page));
+  }
+  EXPECT_EQ(4u, storage->stats().io_calls);
+  EXPECT_EQ(0u, storage->stats().cache_bytes);
+}
+
+TEST_F(ChunkReadLeaseReuseTest, SynchronousMissReplacesFullLocalCache) {
+  segment.reset();
+  ASSERT_EQ(0, storage->close());
+  ailego::Params params;
+  params.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  params.set(CHUNK_READ_STORAGE_CACHE_BYTES, 2 * page);
+  params.set(CHUNK_READ_STORAGE_DIRECT_IO, false);
+  ASSERT_EQ(0, storage->init(params));
+  ASSERT_EQ(0, storage->open(path, false));
+  auto reader =
+      std::dynamic_pointer_cast<ChunkReadSegment>(storage->get("payload"));
+  ASSERT_EQ(
+      0, reader->set_read_chunks({{0, page}, {page, page}, {2 * page, page}}));
+  IndexStorage::MemoryBlock held, block;
+  ASSERT_EQ(page, reader->read(0, held, page));
+  ASSERT_EQ(page, reader->read(page, block, page));
+  const auto *previous = block.data();
+  block.reset();
+  ASSERT_EQ(page, reader->read(2 * page, block, page));
+  EXPECT_EQ(previous, block.data());
+  const auto calls = storage->stats().io_calls;
+  block.reset();
+  ASSERT_EQ(page, reader->read(2 * page, block, page));
+  EXPECT_EQ(calls, storage->stats().io_calls);
+  EXPECT_EQ(1u, storage->stats().backing_reuses);
+  check(held, 0, page);
+  check(block, 2 * page, page);
+}
+
+TEST_F(ChunkReadLeaseReuseTest, SynchronousReplacementAcrossTableAndLayout) {
+  segment.reset();
+  ASSERT_EQ(0, storage->close());
+  ailego::Params params;
+  params.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  params.set(CHUNK_READ_STORAGE_CACHE_BYTES, 2 * page);
+  params.set(CHUNK_READ_STORAGE_DIRECT_IO, false);
+  ASSERT_EQ(0, storage->init(params));
+  ASSERT_EQ(0, storage->open(path, false));
+  segment = storage->get("payload");
+  auto lists =
+      std::dynamic_pointer_cast<ChunkReadSegment>(storage->get("payload"));
+  ASSERT_EQ(0, lists->set_read_chunks({{3 * page, 2 * page}}));
+
+  IndexStorage::MemoryBlock block;
+  for (size_t i = 0; i < 3; ++i) {
+    ASSERT_EQ(32u, segment->read(i * page, block, 32));
+    check(block, i * page, 32);
+    block.reset();
+  }
+  EXPECT_EQ(2 * page, storage->stats().cache_bytes);
+  const auto calls = storage->stats().io_calls;
+  ASSERT_EQ(32u, segment->read(2 * page, block, 32));
+  EXPECT_EQ(calls, storage->stats().io_calls);
+  block.reset();
+
+  // The larger request must retire both pages. The next point read can
+  // then replace that list even though it has no Layout of its own.
+  for (size_t i = 0; i < 2; ++i) {
+    ASSERT_EQ(2 * page, lists->read(3 * page, block, 2 * page));
+    check(block, 3 * page, 2 * page);
+    block.reset();
+  }
+  EXPECT_EQ(calls + 1, storage->stats().io_calls);
+  ASSERT_EQ(32u, segment->read(0, block, 32));
+  EXPECT_EQ(page, storage->stats().cache_bytes);
+  check(block, 0, 32);
+}
+
 TEST_F(ChunkReadLeaseReuseTest, ScanWindowsShareFullAndTailReadsAcrossClones) {
   constexpr size_t offset = 64;
   const size_t window = 3 * page;

@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 #pragma once
 
+#include <array>
 #include <limits>
 #include <memory>
 #include <zvec/core/framework/index_storage.h>
@@ -11,6 +12,35 @@ namespace core {
 
 // Internal capability of immutable postings. Keep the public Segment ABI
 // unchanged for other storage backends.
+struct PostingScan {
+  IndexStorage::MemoryBlock whole;
+  // A stream owns one execution view until the end of this list, not batch.
+  std::shared_ptr<IndexStorage::Segment::ScatterBlock::Workspace> workspace;
+  size_t blocks_per_batch{0};
+};
+
+// Stack-owned by one search, including reentrant searches on the same clone.
+// These are stable Entry identities, never pointers into evictable backing.
+struct PostingWindow {
+  std::array<const void *, 64> selected;
+  size_t start{0}, count{0};
+  uint64_t requester{0};
+  bool prepared{false};
+  void add(const void *item) {
+    selected[(start + count) % selected.size()] = item;
+  }
+  void advance() {
+    if (count) {
+      start = (start + 1) % selected.size();
+      --count;
+    }
+  }
+  bool contains(const void *item) const {
+    for (size_t i = 0; i < count; ++i)
+      if (selected[(start + i) % selected.size()] == item) return true;
+    return false;
+  }
+};
 class ChunkReadSegment : public IndexStorage::Segment {
  public:
   struct ReadChunk {
@@ -19,11 +49,19 @@ class ChunkReadSegment : public IndexStorage::Segment {
   };
   using ReadChunks = ailego::BudgetedVector<ReadChunk>;
   virtual int set_read_chunks(const ReadChunks &chunks) = 0;
+  // Success returns either one pinned chain or a bounded streaming view.
+  virtual int open_posting(size_t offset, size_t length, size_t block_bytes,
+                           size_t batch_blocks, PostingScan &scan,
+                           const PostingWindow *window = nullptr) = 0;
+  virtual int read_stream(const PostingScan &scan, size_t offset, size_t bytes,
+                          ScatterBlock &out) = 0;
   virtual bool prefetch_enabled() const = 0;
   // False means the lookahead queue is full. Demand reads remain available.
   virtual bool try_prefetch(size_t offset, size_t len,
-                            CachePriority priority = CachePriority::kLow) = 0;
-  virtual void release_prefetch() = 0;
+                            CachePriority priority = CachePriority::kLow,
+                            PostingWindow *window = nullptr) = 0;
+  virtual void submit_prefetch(PostingWindow &window) = 0;
+  virtual void release_prefetch(uint64_t requester = 0) = 0;
 };
 
 // Read-only storage for immutable files. All payload capacity is charged to
@@ -78,6 +116,15 @@ class ChunkReadStorage : public IndexStorage {
   int64_t header_offset_{0}, footer_offset_{0};
   bool checksum_{false}, direct_io_{true}, adaptive_{false};
 };
+
+// A chunk lease is a shared scratch slice even though its bytes are
+// charged to the same pool as buffer-backed page leases.
+inline bool IsBufferPoolStorage(const IndexStorage::Pointer &storage) {
+  return storage &&
+         (storage->memory_block_type() ==
+              IndexStorage::MemoryBlock::MBT_BUFFERPOOL ||
+          dynamic_cast<const ChunkReadStorage *>(storage.get()) != nullptr);
+}
 
 // Factory name: ChunkReadStorage. Existing BufferReadStorage parameters for
 // container offsets and checksum validation also apply.
