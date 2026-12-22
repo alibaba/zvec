@@ -25,8 +25,8 @@
 #include <string>
 #include <utility>
 #include <vector>
-#include <turbo/quantized_graph/quantized_graph_distance.h>
 #include <turbo/preprocessor/quantized_graph_rotator/quantized_graph_rotator.h>
+#include <turbo/quantized_graph/quantized_graph_distance.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_error.h>
 

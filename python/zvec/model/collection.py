@@ -595,8 +595,13 @@ class Collection:
             if vectors is None:
                 raise ValueError("vectors are required with a field name")
             return self._obj.QueryInternalIds(
-                self._schema._get_object(), query, vectors, topk, param,
-                filter or "", return_scores,
+                self._schema._get_object(),
+                query,
+                vectors,
+                topk,
+                param,
+                filter or "",
+                return_scores,
             )
         if vectors is not None or param is not None:
             raise ValueError("pass vectors and param in the Query or use a field name")

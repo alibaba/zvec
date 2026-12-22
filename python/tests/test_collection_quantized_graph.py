@@ -48,7 +48,10 @@ class TestCollectionQuantizedGraph(unittest.TestCase):
                 except RuntimeError as exc:
                     c.close()
                     if str(exc).endswith(
-                        ("quantized graph unavailable", "QG unavailable on this platform")
+                        (
+                            "quantized graph unavailable",
+                            "QG unavailable on this platform",
+                        )
                     ):
                         self.skipTest(str(exc))
                     raise
@@ -75,10 +78,15 @@ class TestCollectionQuantizedGraph(unittest.TestCase):
                         ids, scores = c.query_internal_ids("v", data, param=p, **args)
                         for got, col in ((ids, 0), (scores, 1)):
                             ref = [r[col] for r in expected]
-                            ref = ref[0] if data.ndim == 1 else ref[:len(data)]
+                            ref = ref[0] if data.ndim == 1 else ref[: len(data)]
                             np.testing.assert_array_equal(got, ref)
-                for bad in (batch.astype("float64"), batch[:, ::-1], batch[:, :-1].copy(),
-                            batch[:0], batch[None, ...]):
+                for bad in (
+                    batch.astype("float64"),
+                    batch[:, ::-1],
+                    batch[:, :-1].copy(),
+                    batch[:0],
+                    batch[None, ...],
+                ):
                     with self.assertRaises((TypeError, ValueError)):
                         c.query_internal_ids("v", bad, param=p)
 
@@ -88,7 +96,9 @@ class TestCollectionQuantizedGraph(unittest.TestCase):
                 ref = search(rows[:32])
                 self.assertEqual(ref.dtype, np.int64)
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    np.testing.assert_array_equal(list(pool.map(search, rows[:32])), ref)
+                    np.testing.assert_array_equal(
+                        list(pool.map(search, rows[:32])), ref
+                    )
                 for i in range(0, len(rows), 33):
                     q = rows[i]
                     query = zvec.Query(field_name="v", vector=q, param=p)
@@ -96,7 +106,9 @@ class TestCollectionQuantizedGraph(unittest.TestCase):
                     got, scores = c.query_internal_ids(
                         query, topk=10, return_scores=True
                     )
-                    self.assertEqual(c.resolve_internal_ids(got.tolist()), [h.id for h in hits])
+                    self.assertEqual(
+                        c.resolve_internal_ids(got.tolist()), [h.id for h in hits]
+                    )
                     self.assertEqual(hits[0].id, f"k-{i}")
                     vectors = rows[[int(h.id[2:]) for h in hits]]
                     if metric == zvec.MetricType.L2:
@@ -142,9 +154,10 @@ class TestCollectionQuantizedGraph(unittest.TestCase):
             options=original, threads=1, encoding={"codebook": "gaussian"}
         )
         self.assertEqual(original, {"passes": 2})
-        self.assertEqual(param.options, {
-            "passes": 2, "threads": 1, "encoding": {"codebook": "gaussian"}
-        })
+        self.assertEqual(
+            param.options,
+            {"passes": 2, "threads": 1, "encoding": {"codebook": "gaussian"}},
+        )
         self.assertEqual(pickle.loads(pickle.dumps(param)).options, param.options)
         with self.assertRaises(ValueError):
             zvec.QuantizedGraphIndexParam(options=original, passes=1)
