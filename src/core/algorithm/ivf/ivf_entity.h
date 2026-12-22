@@ -177,6 +177,7 @@ class IVFEntity {
   const void *read_block(size_t inverted_list_id, size_t local_block_id,
                          size_t *vecs_count,
                          IndexStorage::MemoryBlock &data) const {
+    if (chunk_reader_) data.reset();
     IndexStorage::MemoryBlock meta_block;
     auto iv_meta = this->inverted_list_meta(inverted_list_id, meta_block);
     if (!iv_meta || local_block_id >= iv_meta->block_count) {
@@ -191,6 +192,7 @@ class IVFEntity {
     ailego_assert_with(*vecs_count <= header_.block_vector_count,
                        "invalid vecs");
     const size_t off = iv_meta->offset + local_block_id * header_.block_size;
+    meta_block.reset();
     const size_t size = packed_quantizer_ ? header_.block_size
                                           : *vecs_count * meta_.element_size();
     if (inverted_->read(off, data, size) != size) {
@@ -447,6 +449,9 @@ class IVFEntity {
 
   int read_list(const InvertedListMeta &list, PostingScan &scan,
                 const PostingWindow *window = nullptr) const;
+  const uint64_t *read_scan_keys(size_t id, size_t count,
+                                 IndexStorage::MemoryBlock &block,
+                                 ailego::BudgetedVector<uint64_t> &copy) const;
   int read_batch(const InvertedListMeta &list, size_t block, size_t bytes,
                  const PostingScan &scan,
                  IndexStorage::Segment::ScatterBlock &batch) const;

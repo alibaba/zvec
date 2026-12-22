@@ -152,7 +152,8 @@ class IVFSearcherTest : public testing::Test {
 
   void prepare_same_index_holder(uint32_t base_key, uint32_t num);
 
-  void check_uncached_row_search(size_t workspaces);
+  void build_single_list(IndexMeta::MajorOrder order, uint32_t count);
+  void check_uncached_search(IndexMeta::MajorOrder order, size_t workspaces);
 
   IndexMeta index_meta_;
   Params params_;
@@ -495,33 +496,44 @@ TEST_F(IVFSearcherTest, RowPostingStreamsUnderPinnedBudgetIncludingTail) {
   }
 }
 
-void IVFSearcherTest::check_uncached_row_search(size_t workspaces) {
-  auto &pool = MemoryLimitPool::get_instance();
-  const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(32UL << 20));
-  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
-  index_meta_.set_major_order(IndexMeta::MO_ROW);
-  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
-  params_.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
-  prepare_index_holder(0, 65);
-  {
-    IVFBuilder builder;
-    ASSERT_EQ(0, builder.init(index_meta_, params_));
-    ASSERT_EQ(0,
-              builder.train(CreateFixedCentroidTrainer(index_meta_, {0.0f})));
-    ASSERT_EQ(0, builder.build(threads_, holder_));
-    auto dumper = IndexFactory::CreateDumper("FileDumper");
-    ASSERT_EQ(0, dumper->create(index_path_));
-    ASSERT_EQ(0, builder.dump(dumper));
-    ASSERT_EQ(0, dumper->close());
-  }
-  auto storage = std::make_shared<ChunkReadStorage>();
+static Params UncachedChunkOptions(size_t workspaces = 1) {
   Params options;
   options.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
   options.set(CHUNK_READ_STORAGE_CACHE_BYTES, size_t{0});
   options.set(CHUNK_READ_STORAGE_WORKSPACE_COUNT, workspaces);
   options.set(CHUNK_READ_STORAGE_WAIT_MS, size_t{0});
-  ASSERT_EQ(0, storage->init(options));
+  return options;
+}
+
+void IVFSearcherTest::build_single_list(IndexMeta::MajorOrder order,
+                                        uint32_t count) {
+  index_meta_.set_major_order(order);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  params_.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
+  prepare_index_holder(0, count);
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0,
+            builder.train(CreateFixedCentroidTrainer(index_meta_, {0.0f})));
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(index_path_));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+}
+
+void IVFSearcherTest::check_uncached_search(IndexMeta::MajorOrder order,
+                                            size_t workspaces) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  // Cross the ten-block batch boundary and include a partial tail.
+  constexpr uint32_t last = 320;
+  ASSERT_NO_FATAL_FAILURE(build_single_list(order, last + 1));
+  const auto before = pool.used();
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions(workspaces)));
   ASSERT_EQ(0, storage->open(index_path_, false));
   IVFSearcher searcher;
   Params search_params;
@@ -531,20 +543,21 @@ void IVFSearcherTest::check_uncached_row_search(size_t workspaces) {
   ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
 
   const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
-  std::vector<float> queries(2 * dimension_, 64.0f);
+  std::vector<float> queries(2 * dimension_, float(last));
   std::fill(queries.begin() + dimension_, queries.end(), 0.0f);
+  auto context = searcher.create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
   for (int mode = 0; mode < 3; ++mode) {
     SCOPED_TRACE(mode);
-    auto context = searcher.create_context();
-    ASSERT_NE(nullptr, context);
-    context->set_topk(1);
-    if (mode == 1) context->set_filter([](uint64_t id) { return id == 64; });
+    context->reset_filter();
+    if (mode == 1) context->set_filter([](uint64_t id) { return id == last; });
     const size_t n = mode == 2 ? 2 : 1;
     ASSERT_EQ(0, searcher.search_impl(queries.data(), meta, n, context));
     for (size_t q = 0; q < n; ++q) {
       const auto &result = context->result(q);
       ASSERT_EQ(1u, result.size());
-      const uint64_t expected = q == 1 ? 0 : (mode == 1 ? 63 : 64);
+      const uint64_t expected = q == 1 ? 0 : (mode == 1 ? last - 1 : last);
       EXPECT_EQ(expected, result.front().key());
       EXPECT_FLOAT_EQ(mode == 1 ? float(dimension_) : 0.0f,
                       result.front().score());
@@ -552,14 +565,63 @@ void IVFSearcherTest::check_uncached_row_search(size_t workspaces) {
   }
   EXPECT_EQ(0u, storage->stats().workspace_waits);
   EXPECT_EQ(0u, storage->stats().cache_bytes);
+  context.reset();
+  ASSERT_EQ(0, searcher.unload());
+  ASSERT_EQ(0, storage->close());
+  EXPECT_EQ(before, pool.used());
 }
 
 TEST_F(IVFSearcherTest, UncachedCentroidKeysReleaseOnlyWorkspace) {
-  check_uncached_row_search(1);
+  check_uncached_search(IndexMeta::MO_ROW, 1);
 }
 
 TEST_F(IVFSearcherTest, UncachedListMetadataReleasesWorkspaceBeforeScan) {
-  check_uncached_row_search(2);
+  check_uncached_search(IndexMeta::MO_ROW, 2);
+}
+
+TEST_F(IVFSearcherTest, UncachedColumnScanReleasesKeysAndPreviousBatch) {
+  check_uncached_search(IndexMeta::MO_COLUMN, 1);
+}
+
+TEST_F(IVFSearcherTest, UncachedPointReadsReuseOutputBlock) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, 65));
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFEntity entity;
+  ASSERT_EQ(0, entity.load(storage));
+  const auto id = entity.key_to_id(31);
+  ASSERT_LT(id, entity.vector_count());
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, entity.get_vector_by_key(7, block));
+  EXPECT_EQ(0, entity.get_vector_by_key(31, block));
+  ASSERT_NE(nullptr, block.data());
+  EXPECT_FLOAT_EQ(31.0f, *static_cast<const float *>(block.data()));
+  EXPECT_EQ(0, entity.get_vector(id, block));
+  size_t count = 0;
+  EXPECT_NE(nullptr, entity.read_block(0, 0, &count, block));
+  EXPECT_EQ(entity.block_vector_count(), count);
+  block.reset();
+  EXPECT_NE(nullptr, entity.read_block(0, 64 / entity.block_vector_count(),
+                                      &count, block));
+  EXPECT_EQ(1u, count);
+  EXPECT_EQ(0u, storage->stats().workspace_waits);
+
+  // A different caller still owns the workspace. Fail without invalidating it,
+  // then let the same entity retry once the caller releases its block.
+  block.reset();
+  ASSERT_EQ(0, entity.get_vector_by_key(31, block));
+  IndexStorage::MemoryBlock other;
+  EXPECT_EQ(IndexError_NoMemory, entity.get_vector_by_key(7, other));
+  ASSERT_NE(nullptr, block.data());
+  EXPECT_FLOAT_EQ(31.0f, *static_cast<const float *>(block.data()));
+  block.reset();
+  ASSERT_EQ(0, entity.get_vector_by_key(7, other));
+  EXPECT_FLOAT_EQ(7.0f, *static_cast<const float *>(other.data()));
 }
 
 TEST_F(IVFSearcherTest, TestInit) {
@@ -2914,6 +2976,10 @@ TEST_F(IVFSearcherTest, TestColumnMajorFloatWithConverterAndQuantizer) {
 }
 
 TEST_F(IVFSearcherTest, KeyedBruteForceWithEmptyQuantizedCentroids) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   const std::vector<std::vector<float>> centroid_layouts{
       {1.0f, -1.0f, 0.0f, 0.0f},
       {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f},
@@ -2983,11 +3049,14 @@ TEST_F(IVFSearcherTest, KeyedBruteForceWithEmptyQuantizedCentroids) {
         ASSERT_EQ(0, dumper->close());
 
         for (const char *storage_name :
-             {"FileReadStorage", "MMapFileReadStorage", "BufferReadStorage"}) {
+             {"FileReadStorage", "MMapFileReadStorage", "BufferReadStorage",
+              "ChunkReadStorage"}) {
           SCOPED_TRACE(storage_name);
           auto storage = IndexFactory::CreateStorage(storage_name);
           ASSERT_NE(nullptr, storage);
-          ASSERT_EQ(0, storage->init(Params()));
+          auto chunk = std::dynamic_pointer_cast<ChunkReadStorage>(storage);
+          ASSERT_EQ(0,
+                    storage->init(chunk ? UncachedChunkOptions() : Params()));
           ASSERT_EQ(0, storage->open(index_path_, false));
           ASSERT_TRUE(storage->has(IVF_INT8_QUANTIZED_PARAMS_SEG_ID) ||
                       storage->has(IVF_INT4_QUANTIZED_PARAMS_SEG_ID));
@@ -3007,6 +3076,7 @@ TEST_F(IVFSearcherTest, KeyedBruteForceWithEmptyQuantizedCentroids) {
               entity.inverted_list_meta(centroids.size() - 1, meta_block);
           ASSERT_NE(nullptr, last_list);
           EXPECT_EQ(0u, last_list->id_offset);
+          meta_block.reset();
 
           Params search_params;
           search_params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 1.0);
@@ -3024,6 +3094,9 @@ TEST_F(IVFSearcherTest, KeyedBruteForceWithEmptyQuantizedCentroids) {
           ASSERT_EQ(0, streamer.open(storage));
           CheckKeyedBruteForce(&streamer, queries.data(), qmeta, keys);
           ASSERT_EQ(0, streamer.close());
+          if (chunk) {
+            EXPECT_EQ(0u, chunk->stats().workspace_waits);
+          }
         }
       }
     }
@@ -4955,6 +5028,26 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
   std::vector<std::string> codes_;
   std::string path_;
 };
+
+TEST_P(IVFTurboTest, UncachedQuantizerLoadReleasesHeader) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto before = pool.used();
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, storage->open(path_, false));
+  IVFSearcher searcher;
+  ASSERT_EQ(0, searcher.init(search_params()));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  check_decoded_provider(searcher.create_provider());
+  check_searches(&searcher);
+  EXPECT_EQ(0u, storage->stats().workspace_waits);
+  ASSERT_EQ(0, searcher.unload());
+  ASSERT_EQ(0, storage->close());
+  EXPECT_EQ(before, pool.used());
+}
 
 TEST_P(IVFTurboTest, BatchedQueriesMatchIndependentQueries) {
   std::vector<float> queries;
