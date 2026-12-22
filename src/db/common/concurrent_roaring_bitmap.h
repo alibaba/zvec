@@ -16,6 +16,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
+#include <vector>
 #include <roaring.hh>
 #include <roaring64map.hh>
 #include <roaring/roaring.h>
@@ -207,6 +208,22 @@ class ConcurrentRoaringBitmap64 {
     } else {
       return bitmap64_->contains(static_cast<uint64_t>(pos));
     }
+  }
+
+
+  //! Count how many of `ids` are present in this bitmap. Acquires the shared
+  //! lock once for the whole batch instead of once per id.
+  size_t count_present(const std::vector<uint64_t> &ids) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    size_t count = 0;
+    if (is_32bit_) {
+      for (auto id : ids)
+        if (bitmap32_->contains(static_cast<uint32_t>(id))) ++count;
+    } else {
+      for (auto id : ids)
+        if (bitmap64_->contains(static_cast<uint64_t>(id))) ++count;
+    }
+    return count;
   }
 
 
