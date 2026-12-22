@@ -22,6 +22,7 @@
 #include <new>
 #include <vector>
 #include <turbo/quantized_graph/quantized_graph_search.h>
+#include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_error.h>
 
 namespace zvec::core {
@@ -171,8 +172,8 @@ class QuantizedGraphBucket {
       bits_[b / 64] &= ~(uint64_t{1} << (b % 64));
       if (bits_[b / 64] == 0) summary_ &= ~(uint64_t{1} << (b / 64));
       if (summary_) {
-        const size_t word = __builtin_ctzll(summary_);
-        first_ = 64 * word + __builtin_ctzll(bits_[word]);
+        const size_t word = ailego_ctz64(summary_);
+        first_ = 64 * word + ailego_ctz64(bits_[word]);
       } else {
         first_ = N;
       }
