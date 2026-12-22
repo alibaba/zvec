@@ -126,8 +126,6 @@ inline void bs_store_relaxed(uint64_t *p, uint64_t v) {
 /*! Buffer Storage
  */
 class BufferStorage : public IndexStorage {
-  friend class TemporaryBufferStorage;
-
   struct DirectoryGeneration {
     std::atomic<bool> active{true};
   };
@@ -2043,6 +2041,9 @@ class BufferStorage : public IndexStorage {
     return this->close_index();
   }
 
+  // Rebind the optional segment only after the writer can be retired.
+  int seal_temporary(const char *segment_id, Segment::Pointer &segment);
+
  private:
   int open_temporary(const std::string &path, int parent_fd = -1) override {
     temporary_ = true;
@@ -2929,56 +2930,61 @@ class BufferStorage : public IndexStorage {
   ailego::BudgetedVector<MetaChain> meta_chains_{};
 };
 
-int TemporaryBufferStorage::seal() try {
-  auto *store = dynamic_cast<BufferStorage *>(storage_.get());
-  if (!store || !store->temporary_ || !store->buffer_pool_ ||
-      !store->buffer_pool_->writable())
+int BufferStorage::seal_temporary(const char *segment_id,
+                                  Segment::Pointer &segment) try {
+  if (!temporary_ || !buffer_pool_ || !buffer_pool_->writable())
     return IndexError_NoReady;
   // Only the storage and its handle may own the pool. A borrowed page keeps
   // the handle alive and would delay retirement past read-only admission.
-  if (store->buffer_pool_.use_count() != 2 ||
-      store->buffer_pool_handle_.use_count() != 1 ||
-      store->has_prepared_writes())
+  if (buffer_pool_.use_count() != 2 || buffer_pool_handle_.use_count() != 1 ||
+      has_prepared_writes())
     return IndexError_Runtime;
-  int ret = store->flush();
+  int ret = flush();
   if (ret != 0) return ret;
+  const auto path = file_path();
 #if defined(_WIN32)
-  const auto path = ailego::FileHelper::PathToUtf8(native_path_);
-  const auto identity = FileIdentity(store->buffer_pool_->file_descriptor());
+  const auto identity = FileIdentity(buffer_pool_->file_descriptor());
 #else
-  const auto path = store->file_path();
-  ailego::VecBufferPool::SealedFile file(*store->buffer_pool_);
+  ailego::VecBufferPool::SealedFile file(*buffer_pool_);
 #endif
   // Drop the writable page table and locks before checking the RO budget.
-  segment_.reset();
-  ret = store->close();
+  segment.reset();
+  ret = close();
   if (ret != 0) return ret;
+  bool ready = false;
   AILEGO_DEFER([&] {
-    if (!sealed_) store->close_index(/*force=*/true, /*flush_pending=*/false);
+    if (!ready) close_index(/*force=*/true, /*flush_pending=*/false);
   });
 #if defined(_WIN32)
   // Reopen without write access after every writer handle has closed.
-  store->temporary_ = false;
-  ret = store->open(path, false);
-  if (!ret &&
-      !(FileIdentity(store->buffer_pool_->file_descriptor()) == identity))
+  temporary_ = false;
+  ret = open(path, false);
+  if (!ret && !(FileIdentity(buffer_pool_->file_descriptor()) == identity))
     return IndexError_OpenFile;
 #else
-  store->file_name_ = path;
+  file_name_ = path;
   auto reader = std::make_shared<ailego::VecBufferPool>(path, std::move(file));
-  ret = store->attach_pool(path, std::move(reader));
+  ret = attach_pool(path, std::move(reader));
 #endif
   if (ret != 0) return ret;
-  if (size_) {
-    segment_ = storage_->get("workspace");
-    if (!segment_) return IndexError_ReadData;
+  if (segment_id) {
+    segment = get(segment_id, /*level=*/-1);
+    if (!segment) return IndexError_ReadData;
   }
-  sealed_ = true;
+  ready = true;
   return 0;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
 } catch (const std::runtime_error &) {
   return IndexError_OpenFile;
+}
+
+int TemporaryBufferStorage::seal() {
+  auto *store = dynamic_cast<BufferStorage *>(storage_.get());
+  if (!store) return IndexError_NoReady;
+  int ret = store->seal_temporary(size_ ? "workspace" : nullptr, segment_);
+  if (ret == 0) sealed_ = true;
+  return ret;
 }
 
 INDEX_FACTORY_REGISTER_STORAGE(BufferStorage);
