@@ -14,6 +14,7 @@
 
 #include "bitpacked_simd_dispatch.h"
 #include <ailego/internal/cpu_features.h>
+#include "bitpacked_simd_neon.h"
 #include "bitpacked_simd_scalar.h"
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
     defined(_M_IX86)
@@ -43,6 +44,13 @@ static DispatchTable init_dispatch() {
     t.find_first_ge = sse41_find_first_ge;
     return t;
   }
+#elif defined(ZVEC_FTS_NEON)
+  t.max_128 = neon_max_128;
+  t.pack_uint32_128 = neon_pack_uint32_128;
+  t.unpack_uint32_128 = neon_unpack_uint32_128;
+  t.prefix_sum_128 = neon_prefix_sum_128;
+  t.find_first_ge = neon_find_first_ge;
+  return t;
 #endif
   t.max_128 = scalar_max_128;
   t.pack_uint32_128 = scalar_pack_uint32_128;

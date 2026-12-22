@@ -19,6 +19,7 @@
 #include <cinttypes>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -34,10 +35,13 @@
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/container/lazy_map.h>
 #include <zvec/ailego/io/file.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_mapping.h>
 #include <zvec/core/framework/index_version.h>
+#include "core/framework/index_file_write_lock.h"
+#include "utility/staged_write_segment.h"
 #include "reusable_read_scratch.h"
 #include "utility_params.h"
 
@@ -68,12 +72,16 @@ inline bool AlignBufferSize(size_t size, size_t *aligned_size,
   return true;
 }
 
-ailego::File::Identity FileIdentity(int fd) {
+ailego::File::NativeHandle BackingFileHandle(int fd) {
 #if defined(_MSC_VER)
-  return ailego::File::Identify(reinterpret_cast<HANDLE>(_get_osfhandle(fd)));
+  return reinterpret_cast<HANDLE>(_get_osfhandle(fd));
 #else
-  return ailego::File::Identify(fd);
+  return fd;
 #endif
+}
+
+ailego::File::Identity FileIdentity(int fd) {
+  return ailego::File::Identify(BackingFileHandle(fd));
 }
 
 // C++17-compatible atomic access to serialized uint64_t fields.
@@ -121,6 +129,51 @@ class BufferStorage : public IndexStorage {
     std::atomic<bool> active{true};
   };
 
+  // A failed split can leave its parent partly linked. Record what our writes
+  // could have changed while we hold the file lock. Retrying never needs a
+  // successful read during rollback, even when a peer later reuses the tail.
+  struct SplitRecovery {
+    using Footer = IndexFormat::MetaFooter;
+    struct Write {
+      Footer footer;
+      size_t bytes;
+    };
+
+    size_t parent_offset{0};
+    size_t child_offset{0};
+    Footer parent{};
+    Footer child{};
+    // A flush can publish a checkpoint and attempt to restore it twice.
+    std::array<Write, 3> writes{};
+    size_t count{0};
+
+    size_t *record(size_t offset, const Footer &footer) {
+      if (offset != parent_offset) return nullptr;
+      assert(count < writes.size());
+      auto &write = writes[count++];
+      write.footer = footer;
+      return &write.bytes;
+    }
+
+    bool matches_parent(const Footer &current) const {
+      const auto *actual = reinterpret_cast<const char *>(&current);
+      size_t matched = 0;
+      // A later pwrite supersedes every earlier byte up to its prefix. If
+      // the syscall threw without a count, accept only a prefix that agrees
+      // with its source bytes and leave the suffix to the preceding write.
+      for (size_t i = count; i > 0; --i) {
+        const auto &write = writes[i - 1];
+        const auto *data = reinterpret_cast<const char *>(&write.footer);
+        const size_t end = std::min(write.bytes, sizeof(Footer));
+        while (matched < end && actual[matched] == data[matched]) ++matched;
+        if (matched < end && write.bytes <= sizeof(Footer)) return false;
+      }
+      const auto *original = reinterpret_cast<const char *>(&parent);
+      return std::memcmp(actual + matched, original + matched,
+                         sizeof(Footer) - matched) == 0;
+    }
+  };
+
   struct PreparedWriteState {
     explicit PreparedWriteState(BufferStorage *storage) : owner(storage) {}
     std::mutex lifetime_mutex;
@@ -139,6 +192,7 @@ class BufferStorage : public IndexStorage {
   /*! Index Storage Segment
    */
   class WrappedSegment : public IndexStorage::Segment,
+                         public StagedWriteSegment,
                          public std::enable_shared_from_this<Segment> {
    public:
     WrappedSegment(BufferStorage *owner, SegmentState *state,
@@ -283,30 +337,60 @@ class BufferStorage : public IndexStorage {
     }
 
     static constexpr size_t kResidentBatch = 32;
+    static constexpr size_t kMaxArenaBytes = 2UL << 20;
+    static constexpr size_t kArenaAlign = AILEGO_CACHE_LINE_SIZE;
+    using BatchArena = ailego::BudgetedAlignedBuffer;
 
     bool try_read_resident_immutable(BorrowedRead *reads, size_t count) {
       // Keep scratch bounded without imposing a limit on resident requests.
       // If a later chunk misses, the caller resets every earlier result before
       // entering the general path, including aliased output handles.
+      const bool cache_copy = count <= kResidentBatch;
       for (size_t begin = 0; begin < count;) {
         const size_t chunk = std::min(kResidentBatch, count - begin);
-        if (!try_read_resident_immutable_chunk(reads + begin, chunk))
+        if (!try_read_resident_immutable_chunk(reads + begin, chunk,
+                                               cache_copy))
           return false;
         begin += chunk;
       }
       return true;
     }
 
-    bool try_read_resident_immutable_chunk(BorrowedRead *reads, size_t count) {
+    bool try_read_resident_immutable_chunk(BorrowedRead *reads, size_t count,
+                                           bool cache_copy) try {
       // Retain source pins until each output owns its pin. An output reset
       // must not invalidate a source used by another request in this chunk.
       assert(count <= kResidentBatch);
-      std::array<ailego::block_id_t, kResidentBatch> ids;
-      std::array<char *, kResidentBatch> pages;
-      std::array<size_t, kResidentBatch> indices, offsets;
+      static constexpr size_t kResidentPages = 2 * kResidentBatch;
+      struct Read {
+        WrappedSegment *segment;
+        ailego::block_id_t first_page;
+        size_t page_offset;
+        size_t copy_offset;
+        char *data;
+      };
+      std::array<Read, kResidentBatch> ranges;
+      std::array<ailego::block_id_t, kResidentPages> ids;
+      std::array<char *, kResidentPages> pages;
+      std::array<const char *, kResidentPages> copy_pages;
       size_t pinned = 0;
       AILEGO_DEFER(
           [&] { owner_->buffer_pool_->release_pages(ids.data(), pinned); });
+      const auto acquire_page = [&](ailego::block_id_t id) -> char * {
+        size_t index = 0;
+        while (index < pinned && ids[index] != id) ++index;
+        if (index == pinned) {
+          if (pinned == ids.size()) return nullptr;
+          char *page = owner_->buffer_pool_->try_acquire_buffer(id);
+          if (!page) return nullptr;
+          ids[pinned] = id;
+          pages[pinned++] = page;
+        }
+        return pages[index];
+      };
+      size_t page_refs = 0;
+      size_t copy_bytes = 0;
+      size_t copy_page_count = 0;
       for (size_t i = 0; i < count; ++i) {
         const auto &request = reads[i];
         auto *segment = dynamic_cast<WrappedSegment *>(request.segment);
@@ -316,38 +400,96 @@ class BufferStorage : public IndexStorage {
         if (request.offset > data_size ||
             request.length > data_size - request.offset)
           return false;
-        indices[i] = kResidentBatch;
         if (!request.length) continue;
         const size_t start = segment->data_offset();
         if (request.offset > std::numeric_limits<size_t>::max() - start)
           return false;
         const size_t absolute = start + request.offset;
-        const size_t offset = absolute % ailego::kVectorPageSize;
-        if (request.length > ailego::kVectorPageSize - offset) return false;
-        const auto id = absolute / ailego::kVectorPageSize;
-        size_t index = 0;
-        while (index < pinned && ids[index] != id) ++index;
-        if (index == pinned) {
-          char *page = owner_->buffer_pool_->try_acquire_buffer(id);
+        const auto first_page = absolute / ailego::kVectorPageSize;
+        const size_t page_offset = absolute % ailego::kVectorPageSize;
+        const size_t first_bytes = ailego::kVectorPageSize - page_offset;
+        if (request.length <= first_bytes) {
+          char *page = acquire_page(first_page);
           if (!page) return false;
-          ids[pinned] = id;
-          pages[pinned++] = page;
+          ranges[i] = {segment, first_page, page_offset, kMaxArenaBytes,
+                       page + page_offset};
+          ++page_refs;
+          continue;
         }
-        indices[i] = index;
-        offsets[i] = offset;
+        if (request.length > kMaxArenaBytes - copy_bytes ||
+            request.length - 1 > std::numeric_limits<size_t>::max() - absolute)
+          return false;
+        const auto last_page =
+            (absolute + (request.length - 1)) / ailego::kVectorPageSize;
+        page_refs += last_page - first_page + 1;
+        if (page_refs > kResidentPages) return false;
+        ranges[i] = {segment, first_page, page_offset, copy_bytes, nullptr};
+        copy_bytes += ailego_align(request.length, kArenaAlign);
+        for (auto id = first_page; id <= last_page; ++id) {
+          const char *page = acquire_page(id);
+          if (!page) return false;
+          copy_pages[copy_page_count++] = page;
+        }
+      }
+
+      // All source pages are pinned before acquiring reusable scratch. Only
+      // cache a single chunk: a later chunk may force a retry, so the earlier
+      // chunks' allocations must go away when their output blocks are reset.
+      ReusableReadScratch::SliceArena copy;
+      if (copy_bytes != 0) {
+        if (page_refs > kResidentPages) return false;
+        const auto allocate_arena = [&] {
+          auto arena = std::allocate_shared<BatchArena>(
+              ailego::OptionalBudgetedAllocator<BatchArena>{});
+          arena->resize_optional(copy_bytes, kArenaAlign);
+          return arena;
+        };
+        if (cache_copy && ailego::MemoryLimitPool::get_instance().capacity()) {
+          copy = owner_->read_scratch_.acquire_slice_arena(
+              copy_bytes, kArenaAlign, [&] {
+                auto arena = allocate_arena();
+                return MemoryBlock::MakeSharedView(arena->data(), arena);
+              });
+        } else {
+          auto arena = allocate_arena();
+          void *data = arena->data();
+          copy = ReusableReadScratch::SliceArena::make_unpooled(
+              data, copy_bytes, std::move(arena));
+        }
+        size_t copy_page = 0;
+        for (size_t i = 0; i < count; ++i) {
+          const size_t length = reads[i].length;
+          auto &range = ranges[i];
+          if (length == 0 || range.copy_offset == kMaxArenaBytes) continue;
+          range.data = static_cast<char *>(copy.data()) + range.copy_offset;
+          size_t offset = range.page_offset;
+          for (size_t copied = 0; copied < length; ++copy_page) {
+            const size_t bytes =
+                std::min(length - copied, ailego::kVectorPageSize - offset);
+            std::memcpy(range.data + copied, copy_pages[copy_page] + offset,
+                        bytes);
+            copied += bytes;
+            offset = 0;
+          }
+        }
       }
       for (size_t i = 0; i < count; ++i) {
-        const size_t index = indices[i];
-        if (index == kResidentBatch) {
+        if (reads[i].length == 0) {
           reads[i].block->reset();
           continue;
         }
-        owner_->buffer_pool_handle_->acquire_one(ids[index]);
-        auto *segment = static_cast<WrappedSegment *>(reads[i].segment);
-        segment->reset_pinned_block(*reads[i].block, ids[index],
-                                    pages[index] + offsets[i]);
+        const auto &range = ranges[i];
+        if (range.copy_offset != kMaxArenaBytes) {
+          *reads[i].block = copy.slice(range.copy_offset, reads[i].length);
+          continue;
+        }
+        owner_->buffer_pool_handle_->acquire_one(range.first_page);
+        range.segment->reset_pinned_block(*reads[i].block, range.first_page,
+                                          range.data);
       }
       return true;
+    } catch (const std::bad_alloc &) {
+      return false;
     }
 
     bool read_borrowed_batch_impl(BorrowedRead *reads, size_t count,
@@ -376,12 +518,9 @@ class BufferStorage : public IndexStorage {
           try_read_resident_immutable(reads, count))
         return true;
 
-      // Copied results share one bounded allocation. Only returned slices
-      // retain its budget; an idle thread must not keep result bytes alive.
-      // Larger batches use individually owned buffers.
-      static constexpr size_t kMaxArenaBytes = 2UL
-                                               << 20;  // 2 MiB shared / batch
-      static constexpr size_t kArenaAlign = AILEGO_CACHE_LINE_SIZE;
+        // Copied results share one bounded allocation. Only returned slices
+        // retain its budget; an idle thread must not keep result bytes alive.
+        // Larger batches use individually owned buffers.
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
       // Both read-only backends can submit cold ranges together. A one-page
       // window would prevent Linux's batch AIO path from ever being reached.
@@ -407,7 +546,6 @@ class BufferStorage : public IndexStorage {
         size_t destination_offset{0};
         size_t length{0};
       };
-      using BatchArena = ailego::BudgetedAlignedBuffer;
       struct BatchScratch {
         std::vector<BatchState, ailego::BudgetedAllocator<BatchState>> states;
         std::vector<ailego::block_id_t,
@@ -543,27 +681,6 @@ class BufferStorage : public IndexStorage {
             ailego::BudgetedAllocator<BatchArena>{}, copy_upper_bound,
             kArenaAlign);
       }
-      // Reserve before pinning any cache page, including the bounded cold-read
-      // batch. Writable paths still use synchronized scalar bypass reads.
-      size_t bypass_batch_pages =
-          std::min(owner_->buffer_pool_->writable() ||
-                           !owner_->buffer_pool_->has_evicted()
-                       ? size_t{1}
-                       : kBypassBatchPages,
-                   total_pages);
-      while (bypass_batch_pages != 0) {
-        try {
-          scratch.bypass_page.resize_or_throw(bypass_batch_pages *
-                                              ailego::kVectorPageSize);
-          break;
-        } catch (const std::bad_alloc &) {
-          // Batching is optional: retain the original one-page fallback when
-          // the remaining budget cannot accommodate a larger I/O window.
-          if (bypass_batch_pages == 1) throw;
-          bypass_batch_pages /= 2;
-        }
-      }
-
       // Pin unique pages rather than one pin per vector occurrence. Besides
       // removing duplicate work, this lets a pressured batch preserve all
       // resident hits and fall back only for pages that really cannot be
@@ -582,6 +699,32 @@ class BufferStorage : public IndexStorage {
       scratch.admitted_indices.reserve(scratch.unique_page_ids.size());
       scratch.admitted_pages.reserve(scratch.unique_page_ids.size());
       scratch.page_uses.reserve(total_pages);
+
+      size_t bypass_batch_pages = owner_->buffer_pool_->writable() ||
+                                          !owner_->buffer_pool_->has_evicted()
+                                      ? size_t{1}
+                                      : kBypassBatchPages;
+      const auto reserve_bypass = [&](bool can_reclaim) {
+        while (true) {
+          const size_t bytes = bypass_batch_pages * ailego::kVectorPageSize;
+          if (can_reclaim ? scratch.bypass_page.resize(bytes) == 0
+                          : scratch.bypass_page.try_resize(bytes))
+            return;
+          if (bypass_batch_pages == 1) throw std::bad_alloc();
+          bypass_batch_pages /= 2;
+        }
+      };
+      // A cold batch can fill the cache with pins during admission. Reserve
+      // its bypass window first, while reclaim is still safe. A resident
+      // batch does not need that window unless residency changes below.
+      if (std::any_of(scratch.unique_page_ids.begin(),
+                      scratch.unique_page_ids.end(), [&](auto id) {
+                        return !owner_->buffer_pool_->is_page_resident(id);
+                      })) {
+        bypass_batch_pages =
+            std::min(bypass_batch_pages, scratch.unique_page_ids.size());
+        reserve_bypass(/*can_reclaim=*/true);
+      }
 
       // Take resident hits without I/O first, then admit only unique misses
       // selected by the compact frequency policy. One-off cold pages bypass
@@ -646,6 +789,15 @@ class BufferStorage : public IndexStorage {
         if (scratch.pages[i] == nullptr) {
           scratch.pages[i] = owner_->buffer_pool_->try_acquire_buffer(
               scratch.unique_page_ids[i]);
+        }
+      }
+
+      if (!scratch.bypass_page.data()) {
+        const size_t missing_pages =
+            std::count(scratch.pages.begin(), scratch.pages.end(), nullptr);
+        if (missing_pages != 0) {
+          bypass_batch_pages = std::min(bypass_batch_pages, missing_pages);
+          reserve_bypass(/*can_reclaim=*/false);
         }
       }
 
@@ -776,13 +928,17 @@ class BufferStorage : public IndexStorage {
           if (source == nullptr) {
             const size_t page_offset =
                 scratch.unique_page_ids[unique_index] * ailego::kVectorPageSize;
-            // F_NOCACHE needs only requested fragments. O_DIRECT retains
-            // whole-page-aligned ranges, including when batch AIO is used.
+            // For O_DIRECT, start at the page boundary and read its
+            // committed bytes. Another opener may have trimmed the padding.
             if (owner_->buffer_pool_->requires_aligned_io()) {
+              const size_t readable_end =
+                  owner_->buffer_pool_->readable_file_end();
+              if (page_offset >= readable_end ||
+                  end_byte > readable_end - page_offset)
+                return fail();
               first_byte = 0;
               end_byte =
-                  std::min(ailego::kVectorPageSize,
-                           owner_->buffer_pool_->file_size() - page_offset);
+                  std::min(ailego::kVectorPageSize, readable_end - page_offset);
             }
             char *destination = scratch.bypass_page.data() +
                                 range_count * ailego::kVectorPageSize;
@@ -796,8 +952,8 @@ class BufferStorage : public IndexStorage {
           sources[groups++] = source;
           use_begin = use_end;
         }
-        if (!owner_->buffer_pool_->read_ranges_bypass(ranges.data(),
-                                                      range_count))
+        if (range_count != 0 && !owner_->buffer_pool_->read_ranges_bypass(
+                                    ranges.data(), range_count))
           return fail();
         for (size_t group = 0; group < groups; ++group) {
           const size_t unique_index =
@@ -920,12 +1076,19 @@ class BufferStorage : public IndexStorage {
     }
 
     bool write_batch(const SegmentData *writes, size_t count) override {
+      return write_batch_staged(writes, count, {});
+    }
+
+    bool write_batch_staged(const SegmentData *writes, size_t count,
+                            const std::function<void()> &on_prepared) override {
       buffer_storage_write_error = IndexError_WriteData;
       if (!active()) return false;
       if (count == 0) {
+        if (on_prepared) on_prepared();
         return true;
       }
       if (writes == nullptr || count > kMaxCoalescedWrites) {
+        if (on_prepared) on_prepared();
         return IndexStorage::Segment::write_batch(writes, count);
       }
 
@@ -938,6 +1101,7 @@ class BufferStorage : public IndexStorage {
         return false;
       }
       if (!owner_->buffer_pool_->writable()) {
+        if (on_prepared) on_prepared();
         return true;
       }
 
@@ -948,13 +1112,16 @@ class BufferStorage : public IndexStorage {
         return false;
 
       if (write_end != 0) {
-        const auto status = owner_->buffer_pool_handle_->write_fragments_status(
-            fragments.data(), count);
+        const auto status =
+            owner_->buffer_pool_handle_->write_fragments_status_staged(
+                fragments.data(), count, on_prepared);
         if (status != ailego::PageWriteStatus::kOk) {
           if (status == ailego::PageWriteStatus::kNoMemory)
             buffer_storage_write_error = IndexError_NoMemory;
           return false;
         }
+      } else if (on_prepared) {
+        on_prepared();
       }
       publish_written_size(write_end);
       return true;
@@ -1351,6 +1518,8 @@ class BufferStorage : public IndexStorage {
   int open_with_options(const std::string &path,
                         const OpenOptions &options) override try {
     BufferStorage candidate;
+    candidate.temporary_ = temporary_;
+    candidate.temporary_parent_fd_ = temporary_parent_fd_;
     candidate.segment_meta_capacity_ = segment_meta_capacity_;
     AllShardsExclusiveLatch latch(mapping_shards_);
     if (has_prepared_writes()) return IndexError_Runtime;
@@ -1358,10 +1527,11 @@ class BufferStorage : public IndexStorage {
     // parsing it, and keep the current directory until admission succeeds.
     int ret = flush_index_locked();
     if (ret != 0) return ret;
+    candidate.file_name_ = path;
     ailego::File::Identity created_file;
     bool published = false;
     AILEGO_DEFER([&] {
-      if (created_file.valid && !published) {
+      if (!temporary_ && created_file.valid && !published) {
         candidate.close_index(/*force=*/true);
         if (!ailego::File::DeleteIfSame(path, created_file)) {
           LOG_ERROR("Failed to remove incomplete index file %s", path.c_str());
@@ -1489,7 +1659,11 @@ class BufferStorage : public IndexStorage {
   int open_unpublished(const std::string &path, const OpenOptions &options,
                        ailego::File::Identity *created_file) {
     const bool writable = !options.read_only;
-    if (!ailego::File::IsExist(path) && options.create_if_missing) {
+    if (temporary_) {
+      // The scratch owner holds an exclusive directory and removes its file.
+      const int ret = init_index(path, created_file);
+      if (ret != 0) return ret;
+    } else if (!ailego::File::IsExist(path) && options.create_if_missing) {
       ailego::File::Identity private_identity;
       if (ailego::StagedPath::supported()) {
         staged_file_ = std::make_unique<ailego::StagedPath>();
@@ -1511,20 +1685,41 @@ class BufferStorage : public IndexStorage {
       }
     }
 
+    const auto &io_path = staged_file_ ? staged_file_->path() : path;
+    ailego::File locked_file;
+    bool locked_open = false;
+    if (writable) {
+#if !defined(_WIN32)
+      locked_open = temporary_parent_fd_ >= 0
+                        ? locked_file.open_at(temporary_parent_fd_,
+                                              io_path.c_str(), false, false)
+                        : locked_file.open(io_path.c_str(), false, false);
+#else
+      locked_open = locked_file.open(io_path.c_str(), false, false);
+#endif
+      if (!locked_open) {
+        return IndexError_OpenFile;
+      }
+    }
+    IndexFileWriteLock file_lock(locked_file.native_handle());
+    if (writable) {
+      const int status = file_lock.try_lock();
+      if (status != 0) return status;
+    }
     try {
-      const auto &io_path = staged_file_ ? staged_file_->path() : path;
       auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
-          io_path, writable, staged_file_ != nullptr);
-      if (created_file->valid &&
-          !(FileIdentity(candidate_pool->file_descriptor()) == *created_file)) {
-        LOG_ERROR("Index file was replaced during creation %s", path.c_str());
+          io_path, writable, staged_file_ != nullptr, temporary_parent_fd_);
+      if (temporary_) candidate_pool->discard_on_close();
+      const auto identity = FileIdentity(candidate_pool->file_descriptor());
+      if ((created_file->valid && !(identity == *created_file)) ||
+          (writable && !(identity == locked_file.identity()))) {
+        LOG_ERROR("Index file was replaced during open %s", path.c_str());
         return IndexError_OpenFile;
       }
       auto candidate_handle =
           std::make_shared<ailego::VecBufferPoolHandle>(candidate_pool);
       auto generation = std::allocate_shared<DirectoryGeneration>(
           ailego::BudgetedAllocator<DirectoryGeneration>{});
-      file_name_ = path;
       buffer_pool_ = std::move(candidate_pool);
       buffer_pool_handle_ = std::move(candidate_handle);
       directory_generation_ = std::move(generation);
@@ -1553,8 +1748,9 @@ class BufferStorage : public IndexStorage {
       return ret;
     }
     // Parsing bounds every non-tail chain by the start of the following
-    // chain. Only bytes past the tail's allocation can be discarded.
+    // chain. Readers also need this bound when another handle trims padding.
     const uint64_t used_end = meta_chains_.back().allocated_file_end();
+    buffer_pool_->set_committed_end(used_end);
     if (writable && used_end < buffer_pool_->file_size() &&
         !buffer_pool_->truncate_unused_tail(used_end)) {
       this->close_index(/*force=*/true, /*flush_pending=*/false);
@@ -1839,6 +2035,15 @@ class BufferStorage : public IndexStorage {
     return this->close_index();
   }
 
+ private:
+  int open_temporary(const std::string &path, int parent_fd = -1) override {
+    temporary_ = true;
+    temporary_parent_fd_ = parent_fd;
+    AILEGO_DEFER([&] { temporary_parent_fd_ = -1; });
+    return open(path, true);
+  }
+
+ public:
   //! Append a segment into storage
   int append(const std::string &id, size_t size) override {
     return this->append_segment(id, size);
@@ -1908,7 +2113,16 @@ class BufferStorage : public IndexStorage {
   int init_index(const std::string &path,
                  ailego::File::Identity *created_file) {
     IndexMapping mapping;
-    int ret = mapping.create_exclusive(path, segment_meta_capacity_);
+    int ret = 0;
+#if !defined(_WIN32)
+    if (temporary_parent_fd_ >= 0) {
+      ret = mapping.create_exclusive_at(temporary_parent_fd_, path,
+                                        segment_meta_capacity_);
+    } else
+#endif
+    {
+      ret = mapping.create_exclusive(path, segment_meta_capacity_);
+    }
     if (ret != 0) {
       LOG_ERROR(
           "BufferStorage failed to create index file: path[%s], errno[%d]",
@@ -1964,7 +2178,7 @@ class BufferStorage : public IndexStorage {
 
   //! PRECONDITION: caller holds AllShardsExclusiveLatch. Used by explicit
   //! flush, append and close.
-  int flush_index_locked() try {
+  int flush_index_locked(bool holds_file_lock = false) try {
     // No-op on never-opened / already-closed storage: close_index()
     // unconditionally calls us during teardown.
     if (!buffer_pool_ || !buffer_pool_handle_) {
@@ -2002,6 +2216,14 @@ class BufferStorage : public IndexStorage {
         pending_checkpoint_ = checkpoint;
       }
     });
+    const int fd = buffer_pool_->file_descriptor();
+    IndexFileWriteLock file_lock(BackingFileHandle(fd));
+    if (!holds_file_lock) {
+      const int status = file_lock.try_lock();
+      if (status != 0) return status;
+      const int directory_status = check_backing_directory();
+      if (directory_status != 0) return directory_status;
+    }
     // Flush dirty data blocks first.
     if (buffer_pool_handle_->flush_all() != 0) {
       LOG_ERROR("flush_all data blocks failed: file[%s]", file_name_.c_str());
@@ -2047,12 +2269,8 @@ class BufferStorage : public IndexStorage {
         // Retry the restore once with the retained old footer. If the disk
         // still rejects it, the checkpoint outcome is uncertain and must be
         // reported instead of silently dropping the restore result.
-        if (!restore_metadata(mchain.footer_file_offset(),
-                              sizeof(mchain.footer),
-                              reinterpret_cast<const char *>(&mchain.footer)) &&
-            !restore_metadata(mchain.footer_file_offset(),
-                              sizeof(mchain.footer),
-                              reinterpret_cast<const char *>(&mchain.footer))) {
+        if (!restore_footer(mchain.footer_file_offset(), mchain.footer) &&
+            !restore_footer(mchain.footer_file_offset(), mchain.footer)) {
           schedule_metadata_writeback();
           try {
             LOG_ERROR(
@@ -2064,9 +2282,7 @@ class BufferStorage : public IndexStorage {
           }
         }
       });
-      if (buffer_pool_handle_->write_meta(
-              mchain.footer_file_offset(), sizeof(footer),
-              reinterpret_cast<const char *>(&footer)) != 0) {
+      if (write_footer(mchain.footer_file_offset(), footer) != 0) {
         LOG_ERROR("Failed to write footer: file[%s], chain[%zu]",
                   file_name_.c_str(), ci);
         return IndexError_WriteData;
@@ -2075,6 +2291,7 @@ class BufferStorage : public IndexStorage {
       mchain.footer = footer;
     }
     metadata_writeback_incomplete_ = false;
+    split_recovery_.parent_offset = 0;
     // Every on-disk link now matches the live chains. Ranges retained by a
     // failed link rollback are unreachable and can be dropped safely.
     for (const size_t start : stale_metadata_ranges_) {
@@ -2122,7 +2339,7 @@ class BufferStorage : public IndexStorage {
       accepted_checkpoint_requests =
           std::exchange(accept_checkpoint_requests_, false);
     }
-    const int status = flush_pending ? flush_index_locked() : 0;
+    const int status = flush_pending && !temporary_ ? flush_index_locked() : 0;
     std::lock_guard<std::mutex> lock(checkpoint_mutex_);
     if (status != 0 && !discard) {
       accept_checkpoint_requests_ = accepted_checkpoint_requests;
@@ -2145,6 +2362,7 @@ class BufferStorage : public IndexStorage {
     metadata_writeback_incomplete_ = false;
     decltype(stale_metadata_ranges_){}.swap(stale_metadata_ranges_);
     pending_tail_truncation_.reset();
+    split_recovery_.parent_offset = 0;
     corrupted_.store(false, std::memory_order_relaxed);
     return status;
   }
@@ -2162,6 +2380,57 @@ class BufferStorage : public IndexStorage {
     } catch (...) {
       return false;
     }
+  }
+
+  int write_footer(size_t offset, const IndexFormat::MetaFooter &footer) {
+    return buffer_pool_->write_meta(offset, sizeof(footer),
+                                    reinterpret_cast<const char *>(&footer),
+                                    split_recovery_.record(offset, footer));
+  }
+
+  bool restore_footer(size_t offset,
+                      const IndexFormat::MetaFooter &footer) noexcept {
+    try {
+      return write_footer(offset, footer) == 0;
+    } catch (...) {
+      return false;
+    }
+  }
+
+  bool read_disk_footer(size_t offset,
+                        IndexFormat::MetaFooter *footer) noexcept {
+    try {
+      return buffer_pool_handle_->get_meta(offset, sizeof(*footer),
+                                           reinterpret_cast<char *>(footer)) ==
+             0;
+    } catch (...) {
+      // Rollback can run while another I/O exception is unwinding.
+      return false;
+    }
+  }
+
+  int check_backing_directory() {
+    if (!buffer_pool_->sync_backing_file_tail(
+            meta_chains_.back().allocated_file_end())) {
+      return IndexError_Busy;
+    }
+    if (!split_recovery_.parent_offset) return 0;
+    IndexFormat::MetaFooter parent;
+    if (!read_disk_footer(split_recovery_.parent_offset, &parent))
+      return IndexError_ReadData;
+    if (!split_recovery_.matches_parent(parent)) return IndexError_Busy;
+    // Recovery may simply have trimmed the unpublished directory away.
+    if (split_recovery_.child_offset < buffer_pool_->file_size()) {
+      IndexFormat::MetaFooter child;
+      if (!read_disk_footer(split_recovery_.child_offset, &child))
+        return IndexError_ReadData;
+      if (std::memcmp(&child, &split_recovery_.child, sizeof(child)) != 0)
+        return IndexError_Busy;
+    }
+    // This verified image is the baseline for any partial repair below.
+    split_recovery_.parent = parent;
+    split_recovery_.count = 0;
+    return 0;
   }
 
   //! Append a segment into storage.
@@ -2195,6 +2464,13 @@ class BufferStorage : public IndexStorage {
       LOG_ERROR("append_segment: invalid state, file[%s]", file_name_.c_str());
       return IndexError_Runtime;
     }
+
+    const int fd = buffer_pool_->file_descriptor();
+    IndexFileWriteLock file_lock(BackingFileHandle(fd));
+    const int file_status = file_lock.try_lock();
+    if (file_status != 0) return file_status;
+    const int directory_status = check_backing_directory();
+    if (directory_status != 0) return directory_status;
 
     // Page-aligned padded size; matches IndexMapping::CalcPageAlignedSize().
     const size_t page_size = ailego::kVectorPageSize;
@@ -2293,7 +2569,7 @@ class BufferStorage : public IndexStorage {
 
       // A reader can follow the new link as soon as it is written. Persist
       // the existing chains and their checkpoint before exposing that link.
-      const int status = flush_index_locked();
+      const int status = flush_index_locked(/*holds_file_lock=*/true);
       if (status != 0) return status;
       original_file_size = buffer_pool_->file_size();
 
@@ -2324,7 +2600,7 @@ class BufferStorage : public IndexStorage {
     } else if (metadata_writeback_incomplete_) {
       // An in-place append only writes the tail. Finish interrupted metadata
       // writeback before publishing it, including any affected older chain.
-      const int status = flush_index_locked();
+      const int status = flush_index_locked(/*holds_file_lock=*/true);
       if (status != 0) return status;
       original_file_size = buffer_pool_->file_size();
     }
@@ -2336,10 +2612,10 @@ class BufferStorage : public IndexStorage {
       // original EOF and its page-table entries can be reclaimed.
       pending_tail_truncation_ = original_file_size;
       const auto &old_chain = meta_chains_.back();
-      if (link_attempted &&
-          !restore_metadata(
-              old_chain.footer_file_offset(), sizeof(old_chain.footer),
-              reinterpret_cast<const char *>(&old_chain.footer))) {
+      if (!link_attempted) return;
+      if (restore_footer(old_chain.footer_file_offset(), old_chain.footer)) {
+        split_recovery_.parent_offset = 0;
+      } else {
         // The on-disk link may still reference the new chain. Keep its range
         // protected until a successful writeback unlinks it, then clean up.
         stale_metadata_ranges_.push_back(unpublished_directory_start);
@@ -2444,10 +2720,15 @@ class BufferStorage : public IndexStorage {
       auto linked_footer = old_chain.footer;
       linked_footer.next_meta_header_offset = chain->header_start_offset;
       IndexFormat::UpdateMetaFooter(&linked_footer, 0);
+      if (!read_disk_footer(old_chain.footer_file_offset(),
+                            &split_recovery_.parent))
+        return IndexError_ReadData;
+      split_recovery_.count = 0;
+      split_recovery_.parent_offset = old_chain.footer_file_offset();
+      split_recovery_.child_offset = chain->footer_file_offset();
+      split_recovery_.child = footer;
       link_attempted = true;
-      if (buffer_pool_handle_->write_meta(
-              old_chain.footer_file_offset(), sizeof(linked_footer),
-              reinterpret_cast<const char *>(&linked_footer)) != 0) {
+      if (write_footer(old_chain.footer_file_offset(), linked_footer) != 0) {
         return IndexError_WriteData;
       }
       old_chain.footer = linked_footer;
@@ -2477,7 +2758,9 @@ class BufferStorage : public IndexStorage {
     // A committed append makes any earlier rollback's tail record
     // obsolete: truncating now would cut the freshly committed chain.
     pending_tail_truncation_.reset();
+    buffer_pool_->set_committed_end(new_file_size);
     committed = true;
+    split_recovery_.parent_offset = 0;
     return 0;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
@@ -2538,6 +2821,7 @@ class BufferStorage : public IndexStorage {
   // Original EOF recorded by a rolled-back split, reclaimed after the old
   // chain's link is repaired. Optional keeps the record allocation-free.
   std::optional<size_t> pending_tail_truncation_{};
+  SplitRecovery split_recovery_;
   // A failed file-growth rollback blocks further writes.
   std::atomic<bool> corrupted_{false};
 
@@ -2586,6 +2870,8 @@ class BufferStorage : public IndexStorage {
 
   ailego::VecBufferPool::Pointer buffer_pool_{nullptr};
   bool cache_enabled_{false};
+  bool temporary_{false};
+  int temporary_parent_fd_{-1};
   ailego::VecBufferPoolHandle::Pointer buffer_pool_handle_{nullptr};
 
   // Segment metadata capacity written by init_index().

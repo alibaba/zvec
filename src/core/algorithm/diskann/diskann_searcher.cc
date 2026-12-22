@@ -18,7 +18,6 @@
 #include "diskann_context.h"
 #include "diskann_indexer.h"
 #include "diskann_params.h"
-#include "diskann_quantizer.h"
 
 namespace zvec {
 namespace core {
@@ -135,22 +134,20 @@ int DiskAnnSearcher::load(IndexStorage::Pointer storage,
     return ret;
   }
 
-  // Construct the quantizer from the persisted meta buffer here; the entity
-  // only owns the bytes and the indexer receives the ready-to-use quantizer.
-  // The implementation is resolved from the meta buffer header, so any
-  // supported quantize type (PQ today, others later) plugs in transparently.
-  DiskAnnSearcherEntity::QuantizerMetaBuffer quantizer_meta_buffer;
-  ret = entity_.read_pq_quantizer_meta_buffer(&quantizer_meta_buffer);
-  if (ret != 0) {
-    LOG_ERROR("Read quantizer meta buffer failed, ret=%d", ret);
-    return ret;
-  }
-  auto quantizer = DiskAnnQuantizer::create_quantizer_from_meta_buffer(
-      quantizer_meta_buffer.bytes, meta_,
-      static_cast<uint32_t>(entity_.pq_chunk_num()),
-      entity_.legacy_pq_layout());
-  if (!quantizer) {
-    return IndexError_NoExist;
+  turbo::Quantizer::Pointer quantizer;
+  {
+    // Release the serialized bytes and their reservation before indexer init.
+    DiskAnnSearcherEntity::QuantizerMetaBuffer quantizer_meta_buffer;
+    ret = entity_.read_pq_quantizer_meta_buffer(&quantizer_meta_buffer);
+    if (ret != 0) {
+      LOG_ERROR("Read quantizer meta buffer failed, ret=%d", ret);
+      return ret;
+    }
+    ret = DiskAnnUtil::load_quantizer(
+        quantizer_meta_buffer.bytes, meta_,
+        static_cast<uint32_t>(entity_.pq_chunk_num()),
+        entity_.legacy_pq_layout(), entity_.uses_buffer_pool(), &quantizer);
+    if (ret != 0) return ret == IndexError_NoMemory ? ret : IndexError_NoExist;
   }
 
   diskann_indexer_ = std::make_shared<DiskAnnIndexer>(meta_);

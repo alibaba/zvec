@@ -37,8 +37,7 @@ int IVFDumper::dump_inverted_block(uint32_t inverted_list_id,
   int ret = this->check_dump_inverted_list(inverted_list_id);
   ivf_check_error_code(ret);
 
-  if (!scan_quantizer_ &&
-      !dynamic_cast<turbo::PackedCodeQuantizer *>(quantizer_.get()) &&
+  if (!dynamic_cast<turbo::PackedCodeQuantizer *>(quantizer_.get()) &&
       block_.match_order(column_major ? IndexMeta::MajorOrder::MO_COLUMN
                                       : IndexMeta::MajorOrder::MO_ROW) &&
       vector_count == block_.capacity()) {
@@ -132,13 +131,6 @@ int IVFDumper::dump_inverted_vector_finished() {
     return ret;
   }
   dumped_size_ += segment_size;
-
-  if (scan_quantizer_) {
-    ret = dump_segment(IVF_TURBO_SCAN_SEG_ID, scan_blocks_.data(),
-                       scan_blocks_.size());
-    ivf_check_error_code(ret);
-    std::vector<char>().swap(scan_blocks_);
-  }
 
   //! Dump Inverted Index Header Segment
   std::string str;
@@ -250,6 +242,28 @@ int IVFDumper::dump_turbo_quantizer(
     const turbo::Quantizer::Pointer &quantizer) {
   if (!quantizer) {
     return IndexError_InvalidArgument;
+  }
+  if (quantizer->memory_policy() == ailego::AllocationBudget::kWorkspace &&
+      quantizer->serialized_size()) {
+    const size_t size = quantizer->serialized_size();
+    size_t written = 0;
+    uint32_t crc = 0;
+    int ret = quantizer->serialize_to([&](const void *data, size_t n) -> int {
+      if (n > size - written || dumper_->write(data, n) != n)
+        return IndexError_WriteData;
+      crc = ailego::Crc32c::Hash(data, n, crc);
+      written += n;
+      return 0;
+    });
+    if (ret != 0) return ret;
+    if (written != size) return IndexError_InvalidLength;
+    size_t padding = 0;
+    ret = dump_padding(size, &padding);
+    if (ret != 0) return ret;
+    ret = dumper_->append(IVF_TURBO_QUANTIZER_SEG_ID, size, padding, crc);
+    if (ret != 0) return ret;
+    dumped_size_ += size + padding;
+    return 0;
   }
   std::string state;
   int ret = quantizer->serialize(&state);
@@ -415,15 +429,6 @@ int IVFDumper::dump_padding(size_t data_size, size_t *padding_size) const {
 int IVFDumper::dump_block() {
   if (block_.empty()) {
     return 0;
-  }
-
-  if (scan_quantizer_) {
-    const size_t off = scan_blocks_.size();
-    scan_blocks_.resize(off + scan_quantizer_->scan_block_size());
-    int ret = scan_quantizer_->pack_scan_block(block_.data(), block_.size(),
-                                               block_.element_size(),
-                                               scan_blocks_.data() + off);
-    ivf_check_error_code(ret);
   }
 
   size_t size = ailego_align(block_.bytes(), 32);

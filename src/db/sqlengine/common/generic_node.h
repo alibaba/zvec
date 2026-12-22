@@ -43,6 +43,9 @@ class GenericNode {
   }
   void set_parent(GenericNode *m_parent);
   GenericNode *parent();
+  const GenericNode *parent() const {
+    return parent_;
+  }
 
   virtual NodeOp op() const {
     return op_;

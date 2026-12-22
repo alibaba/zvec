@@ -41,6 +41,10 @@ SegmentNode::gen() {
       auto &back = self->readers_.back();
       auto status = back->ReadNext(&batch);
       if (!status.ok()) {
+        if (status.IsOutOfMemory()) {
+          return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+              status);
+        }
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
             arrow::Status::ExecutionError("read next batch failed:",
                                           status.ToString()));
@@ -50,7 +54,7 @@ SegmentNode::gen() {
         self->readers_.pop_back();
         continue;
       }
-      LOG_INFO("Segment batch: %p %s", back.get(), batch->ToString().c_str());
+      LOG_DEBUG("Segment batch: %p %s", back.get(), batch->ToString().c_str());
       cp::ExecBatch exec_batch(*batch);
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
           std::move(exec_batch));

@@ -19,7 +19,7 @@ cc_directory(common)
 cc_directory(index)
 cc_directory(sqlengine)
 
-file(GLOB_RECURSE ALL_DB_SRCS *.cc *.c *.h)
+file(GLOB_RECURSE ALL_DB_SRCS CONFIGURE_DEPENDS *.cc *.c *.h)
 
 # Ensure bitpacked_simd_sse41.cc is compiled with SSE4.1 flag and
 # bitpacked_simd_avx2.cc with AVX2 flag in the packed zvec target as well
@@ -68,4 +68,10 @@ cc_library(
     Arrow::arrow_acero
     utf8proc
   VERSION "${PROXIMA_ZVEC_VERSION}"
+)
+
+# Keep predicate comparisons precise in both the packed and standalone builds.
+set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/sqlengine/row_interpreter/predicate.cc"
+  TARGET_DIRECTORY zvec zvec_sqlengine APPEND PROPERTY COMPILE_OPTIONS
+  "$<$<CXX_COMPILER_ID:Clang,AppleClang>:-ffp-model=precise>"
 )

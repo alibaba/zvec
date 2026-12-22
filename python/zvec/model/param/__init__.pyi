@@ -127,6 +127,9 @@ class CollectionOption:
             Default is False.
         enable_mmap (bool): Whether to use memory-mapped I/O for data files.
             Default is True.
+        wal_sync_interval_ms (int): Periodic WAL fsync interval in milliseconds.
+            Zero disables periodic fsync. Positive values enable it. Ignored when
+            read_only=True. Default is 1000 (1 second).
 
     Examples:
         >>> opt = CollectionOption(read_only=True, enable_mmap=False)
@@ -135,7 +138,12 @@ class CollectionOption:
     """
 
     def __getstate__(self) -> tuple: ...
-    def __init__(self, read_only: bool = False, enable_mmap: bool = True) -> None:
+    def __init__(
+        self,
+        read_only: bool = False,
+        enable_mmap: bool = True,
+        wal_sync_interval_ms: int = 1000,
+    ) -> None:
         """
         Constructs a CollectionOption instance.
 
@@ -144,6 +152,8 @@ class CollectionOption:
                 Defaults to False.
             enable_mmap (bool, optional): Enable memory-mapped I/O.
                 Defaults to True.
+            wal_sync_interval_ms (int, optional): Periodic WAL fsync interval in
+                milliseconds. 0 disables periodic fsync. Defaults to 1000.
         """
 
     def __repr__(self) -> str: ...
@@ -152,6 +162,8 @@ class CollectionOption:
     def enable_mmap(self) -> bool: ...
     @property
     def read_only(self) -> bool: ...
+    @property
+    def wal_sync_interval_ms(self) -> int: ...
 
 class DiskAnnIndexParam(VectorIndexParam):
     """
@@ -1067,8 +1079,8 @@ class FtsIndexParam(IndexParam):
         tokenizer_name (str): Name of the tokenizer (one of "standard", "ngram",
             "jieba", "whitespace").
             Default is "standard".
-        filters (list[str]): List of token filter names applied after tokenization.
-            Supported filters are "lowercase", "ascii_folding", and "stemmer".
+        filters (list[str]): List of token filter names applied in order after tokenization.
+            Supported filters are "code", "lowercase", "ascii_folding", and "stemmer".
             Default is ["lowercase"].
         extra_params (str): Additional tokenizer/filter parameters as an empty
             string or JSON object string. Supported keys are grouped by component:
@@ -1124,7 +1136,7 @@ class FtsIndexParam(IndexParam):
         Args:
             tokenizer_name (str, optional): Tokenizer name. Defaults to "standard".
             filters (list[str], optional): Token filter names. Supports
-                "lowercase", "ascii_folding", and "stemmer". Defaults to
+                "code", "lowercase", "ascii_folding", and "stemmer". Defaults to
                 ["lowercase"].
             extra_params (str, optional): Extra tokenizer/filter parameters as an
                 empty string or JSON object string. Supported keys:
@@ -1476,6 +1488,10 @@ class SegmentOption:
         bool: Whether the segment is read-only.
         """
 
+    @property
+    def wal_sync_interval_ms(self) -> int:
+        """WAL sync interval inherited from the collection."""
+
 class QuantizerParam:
     """
 
@@ -1505,17 +1521,9 @@ class QuantizerParam:
         fast_scan: bool = False,
         opq_iter: int = 5,
         opq_pq_iter: int = 4,
-        *,
-        total_bits: int = 7,
-        num_clusters: int = 16,
-        sample_count: int = 0,
-        n_iters: int = 20,
     ) -> None:
         """
         Constructs a QuantizerParam instance.
-
-        PQ parameters accept positional arguments. RaBitQ training parameters
-        (total_bits, num_clusters, sample_count, n_iters) are keyword-only.
 
         Args:
             num_chunk (int): Positive number of PQ subquantizers; default 8.
@@ -1531,14 +1539,6 @@ class QuantizerParam:
                 before INT8/INT4 quantization, or learned OPQ for PQ. Defaults to False.
         """
 
-    @property
-    def total_bits(self) -> int: ...
-    @property
-    def num_clusters(self) -> int: ...
-    @property
-    def sample_count(self) -> int: ...
-    @property
-    def n_iters(self) -> int: ...
     def __repr__(self) -> str: ...
     def __setstate__(self, arg0: tuple) -> None: ...
     def __eq__(self, arg0: typing.Any) -> bool: ...

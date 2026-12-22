@@ -109,7 +109,7 @@ sys.exit(1)
     xcrun simctl install "$DEVICE_ID" "$APP"
     set +e
     for attempt in 1 2 3; do
-      xcrun simctl launch --console "$DEVICE_ID" "$BUNDLE_ID" 2>&1 | tee /tmp/${TEST_NAME}.log
+      xcrun simctl launch --console-pty "$DEVICE_ID" "$BUNDLE_ID" 2>&1 | tee /tmp/${TEST_NAME}.log
       LAUNCH_EXIT=${PIPESTATUS[0]}
       if ! grep -q "unknown to FrontBoard" /tmp/${TEST_NAME}.log; then
         break

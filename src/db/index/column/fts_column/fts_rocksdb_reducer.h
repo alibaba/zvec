@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -36,6 +37,9 @@ using FtsRocksdbReducerPtr = std::shared_ptr<FtsRocksdbReducer>;
  */
 class FtsRocksdbReducer {
  public:
+  explicit FtsRocksdbReducer(const std::atomic<bool> *stop_flag = nullptr)
+      : stop_flag_(stop_flag) {}
+
   /*! Initialize the reducer with destination column families.
    *  \param field_name          FTS field name (used for stat_cf keys)
    *  \param dst_postings_cf     Destination postings CF (BitPacked output)
@@ -151,6 +155,7 @@ class FtsRocksdbReducer {
   // Initialized inside reduce() once effective stats are known.
   BM25ScorerPtr scorer_;
 
+  const std::atomic<bool> *stop_flag_;
   State state_{STATE_UNINITED};
 };
 

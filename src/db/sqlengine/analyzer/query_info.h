@@ -204,6 +204,9 @@ class QueryInfo {
       is_vector_field = true;
     }
     add_fetched_schema(field, select_item_schema_ptr);
+    if (!selected_field_names_set_.emplace(field).second) {
+      return;
+    }
     if (is_vector_field) {
       selected_vector_fields_.emplace_back(field, select_item_schema_ptr);
     } else {
@@ -311,9 +314,14 @@ class QueryInfo {
   }
 
   void set_include_doc_id(bool value) {
+    if (include_doc_id_ == value) {
+      return;
+    }
     include_doc_id_ = value;
     if (include_doc_id_) {
-      selectd_scalar_field_names_.emplace_back(GLOBAL_DOC_ID);
+      if (selected_field_names_set_.emplace(GLOBAL_DOC_ID).second) {
+        selectd_scalar_field_names_.emplace_back(GLOBAL_DOC_ID);
+      }
       all_fetched_scalar_field_names_.emplace_back(GLOBAL_DOC_ID);
     }
   }
@@ -344,6 +352,14 @@ class QueryInfo {
 
   bool is_filter_unsatisfiable() const;
 
+  //! Deep-copy mutable condition trees (search_cond, invert_cond, filter_cond,
+  //! post_invert_cond, post_filter_cond) and field-name containers so
+  //! per-segment optimization can mutate each copy independently.
+  //! Execution-time read-only descriptors (vector_cond_info, fts_cond_info,
+  //! group_by, query_fields elements, query_orderbys elements) are shared by
+  //! pointer and must not be mutated after analysis.
+  Ptr clone() const;
+
  private:
   QueryNode::Ptr search_cond_{nullptr};
 
@@ -367,6 +383,7 @@ class QueryInfo {
   std::unordered_set<std::string> forward_filter_field_names_set_{};
   std::vector<std::string> forward_filter_field_names_{};
   // USER_ID are system needed fields
+  std::unordered_set<std::string> selected_field_names_set_{USER_ID};
   std::vector<std::string> selectd_scalar_field_names_{USER_ID};
   std::vector<FieldAndSchema> select_item_schema_ptrs_{};
   std::vector<FieldAndSchema> orderby_item_schema_ptrs_{};

@@ -44,7 +44,7 @@ cc_directory(utility)
 cc_directory(interface)
 cc_directory(mixed_reducer)
 
-file(GLOB_RECURSE ALL_CORE_SRCS *.cc *.c *.h)
+file(GLOB_RECURSE ALL_CORE_SRCS CONFIGURE_DEPENDS *.cc *.c *.h)
 list(FILTER ALL_CORE_SRCS EXCLUDE REGEX "/algorithm/quantized_graph/.*[.]cc$")
 get_target_property(qg_sources core_quantized_graph_builder SOURCES)
 list(APPEND ALL_CORE_SRCS ${qg_sources})

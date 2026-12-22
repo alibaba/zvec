@@ -69,8 +69,10 @@ int Index::search_internal_ids(const VectorData &vector_data,
   }
   if (RequiresSearchFallback(search_param)) {
     thread_local SearchResult shared_result;
-    SearchResult diskann_result;
-    auto &result = diskann_contexts_ ? diskann_result : shared_result;
+    // Fetched rows can own charged storage even after the index closes.
+    SearchResult local_result;
+    const bool keep_local = is_diskann() || search_param->fetch_vector;
+    auto &result = keep_local ? local_result : shared_result;
     const int ret = search(vector_data, search_param, &result);
     if (ret != 0) return ret;
     CopySearchResult(result, topk, output_ids, output_scores);
@@ -81,8 +83,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
     const int status = train();
     if (status != 0) {
       LOG_ERROR("Failed to train index");
-      return status == core::IndexError_NoMemory ? status
-                                                 : core::IndexError_Runtime;
+      return normalize_read_status(status);
     }
   }
   QueryContext acquired(*this);
@@ -102,8 +103,8 @@ int Index::search_internal_ids(const VectorData &vector_data,
   thread_local std::vector<float> shared_scores;
   std::vector<uint64_t> diskann_keys;
   std::vector<float> diskann_scores;
-  auto &keys = diskann_contexts_ ? diskann_keys : shared_keys;
-  auto &score_buffer = diskann_contexts_ ? diskann_scores : shared_scores;
+  auto &keys = is_diskann() ? diskann_keys : shared_keys;
+  auto &score_buffer = is_diskann() ? diskann_scores : shared_scores;
   auto *scores = output_scores ? &score_buffer : nullptr;
   if (ret == 0) {
     ret = streamer_->search_candidates_impl(query, query_meta, keys, context,
@@ -115,7 +116,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
       ret = core::IndexError_Runtime;
     } else if (output_scores) {
       ret = _normalize_buffer_scores(vector_data, keys.data(), scores->data(),
-                                     count, diskann_contexts_ != nullptr);
+                                     count, is_diskann());
     }
     if (ret == 0) {
       for (size_t i = 0; i < count; ++i) {
@@ -133,7 +134,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
-  if (!diskann_contexts_) throw;
+  if (!query_contexts_) throw;
   return core::IndexError_NoMemory;
 }
 
@@ -164,12 +165,14 @@ int Index::_search_refine_internal_ids(
   if (!is_trained_) {
     const int status = train();
     if (status != 0) {
-      return status == core::IndexError_NoMemory ? status
-                                                 : core::IndexError_Runtime;
+      return normalize_read_status(status);
     }
   }
-  if (!reference->is_trained_ && reference->train() != 0) {
-    return core::IndexError_Runtime;
+  if (!reference->is_trained_) {
+    const int status = reference->train();
+    if (status != 0) {
+      return normalize_read_status(status);
+    }
   }
   QueryContext acquired(*this);
   auto &context = acquired.get();
@@ -221,10 +224,10 @@ int Index::_search_refine_internal_ids(
           fast_status = flat->search_by_p_keys_fast(
               query, keys, ids, scores, topk, query_meta, reference_context);
           if (fast_status != 0 || !scores) return fast_status;
-          return reference->_normalize_buffer_scores(
-              vector_data, ids, scores, topk, diskann_contexts_ != nullptr);
+          return reference->_normalize_buffer_scores(vector_data, ids, scores,
+                                                     topk, is_diskann());
         };
-        if (diskann_contexts_ && output_scores && reference->reformer_ &&
+        if (is_diskann() && output_scores && reference->reformer_ &&
             keys.size() >= topk) {
           // A reformer can fail after the fast path has produced its scores.
           core::DiskAnnReadVector<int64_t> ids;

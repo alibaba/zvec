@@ -13,9 +13,11 @@
 // limitations under the License.
 #pragma once
 
-#include <zvec/ailego/io/file.h>
+#include <atomic>
+#include <optional>
 #include <zvec/core/framework/index_dumper.h>
 #include <zvec/core/framework/index_mapping.h>
+#include "core/framework/index_file_write_lock.h"
 
 namespace zvec::core {
 
@@ -25,8 +27,9 @@ class HnswBuildDumper final : public IndexDumper {
  public:
   // Includes IndexVersion, IndexMeta and every packed HNSW chunk. Reserve the
   // table before writing payloads so append() never inserts metadata over them.
-  explicit HnswBuildDumper(size_t segment_count)
-      : segment_count_(segment_count) {}
+  explicit HnswBuildDumper(size_t segment_count,
+                           const std::atomic<bool> *stop_flag = nullptr)
+      : segment_count_(segment_count), stop_flag_(stop_flag) {}
   ~HnswBuildDumper() override;
   int init(const ailego::Params &) override;
   int cleanup() override;
@@ -39,11 +42,11 @@ class HnswBuildDumper final : public IndexDumper {
 
  private:
   IndexMapping mapping_;
-  ailego::File file_;
+  std::optional<IndexFileWriteLock> file_lock_;
   const size_t segment_count_;
+  const std::atomic<bool> *stop_flag_;
   size_t metadata_remaining_{0};
   size_t pending_{0};
-  bool opened_{false};
 };
 
 }  // namespace zvec::core

@@ -28,9 +28,19 @@ namespace zvec::sqlengine {
 class VectorRecallNode : public std::enable_shared_from_this<VectorRecallNode> {
  public:
   using Ptr = std::shared_ptr<VectorRecallNode>;
+
+  // Synchronous segment-level vector recall entry shared by VectorRecallNode
+  // and cross-segment TopKMergeNode without building an Arrow output schema.
+  static Result<IndexResults::Ptr> Recall(const Segment::Ptr &segment,
+                                          const QueryInfo::Ptr &query_info,
+                                          const DocFilter::Ptr &doc_filter);
+
   VectorRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
-                   DocFilter::Ptr doc_filter, int batch_size,
-                   bool single_stage_search);
+                   DocFilter::Ptr doc_filter, int batch_size);
+
+  const arrow::Status &schema_status() const {
+    return schema_status_;
+  }
 
   //! get schema
   std::shared_ptr<arrow::Schema> schema() const {
@@ -62,6 +72,7 @@ class VectorRecallNode : public std::enable_shared_from_this<VectorRecallNode> {
   DocFilter::Ptr doc_filter_;
   int batch_size_;
   const std::vector<std::string> &fetched_columns_;
+  arrow::Status schema_status_;
   std::shared_ptr<arrow::Schema> schema_;
 };
 

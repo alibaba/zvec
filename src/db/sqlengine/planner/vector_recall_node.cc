@@ -33,32 +33,21 @@ namespace zvec::sqlengine {
 
 VectorRecallNode::VectorRecallNode(Segment::Ptr segment,
                                    QueryInfo::Ptr query_info,
-                                   DocFilter::Ptr doc_filter, int batch_size,
-                                   bool single_stage_search)
+                                   DocFilter::Ptr doc_filter, int batch_size)
     : segment_(std::move(segment)),
       query_info_(std::move(query_info)),
       doc_filter_(doc_filter),
       batch_size_(batch_size),
-      // need fetch filter fields if single stage search, otherwise only fetch
-      // selectd scalar fields, as forward filter is already performed and order
-      // by only support vector score
-      fetched_columns_(single_stage_search
-                           ? query_info_->get_all_fetched_scalar_field_names()
-                           : query_info_->get_selected_scalar_field_names()) {
+      fetched_columns_(query_info_->get_selected_scalar_field_names()) {
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
-  schema_ = table->schema();
-  schema_ = Util::append_field(*schema_, FIELD_SCORE, arrow::float32());
-  if (query_info_->is_include_vector()) {
-    for (auto &field : query_info_->selected_vector_fields()) {
-      if (field.field_schema_ptr->is_dense_vector()) {
-        schema_ =
-            Util::append_field(*schema_, field.field_name, arrow::binary());
-      } else {
-        schema_ =
-            Util::append_field(*schema_, field.field_name, Util::sparse_type());
-      }
-    }
+  if (!table.ok()) {
+    schema_status_ = table.status();
+    return;
   }
+  schema_ = (*table)->schema();
+  schema_ = Util::append_field(*schema_, FIELD_SCORE, arrow::float32());
+  schema_ =
+      FetchVectorOp::append_vector_schema(*query_info_, std::move(schema_));
   if (query_info_->group_by()) {
     schema_ = Util::append_field(*schema_, FIELD_GROUP_ID, arrow::utf8());
   }
@@ -72,6 +61,10 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
     if (!state.iter_) {
       auto vector_ret = state.self_->prepare();
       if (!vector_ret) {
+        if (vector_ret.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+          return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+              arrow::Status::OutOfMemory(vector_ret.error().message()));
+        }
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
             arrow::Status::ExecutionError("prepare vector failed:",
                                           vector_ret.error().c_str()));
@@ -89,6 +82,10 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
 
     auto record_batch = state.collect_batch();
     if (!record_batch.ok()) {
+      if (record_batch.status().IsOutOfMemory()) {
+        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+            record_batch.status());
+      }
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
           arrow::Status::ExecutionError("collect batch failed:",
                                         record_batch.status().ToString()));
@@ -134,21 +131,23 @@ std::string decode_group_id_from_forward(const FieldSchema *schema,
   }
 }
 
-Result<IndexResults::Ptr> VectorRecallNode::prepare() {
-  auto filter_status = doc_filter_->compute_filter();
+Result<IndexResults::Ptr> VectorRecallNode::Recall(
+    const Segment::Ptr &segment, const QueryInfo::Ptr &query_info,
+    const DocFilter::Ptr &doc_filter) {
+  auto filter_status = doc_filter->compute_filter();
   if (!filter_status.ok()) {
     return tl::make_unexpected(filter_status);
   }
-  auto &vector_cond = query_info_->vector_cond_info();
+  auto &vector_cond = query_info->vector_cond_info();
   CombinedVectorColumnIndexer::Ptr vector_indexer;
   if (auto *vector_params = dynamic_cast<const VectorIndexParams *>(
           vector_cond->vector_schema()->index_params().get());
       vector_params == nullptr ||
       vector_params->quantize_type() == QuantizeType::UNDEFINED) {
     vector_indexer =
-        segment_->get_combined_vector_indexer(vector_cond->vector_field_name());
+        segment->get_combined_vector_indexer(vector_cond->vector_field_name());
   } else {
-    vector_indexer = segment_->get_quant_combined_vector_indexer(
+    vector_indexer = segment->get_quant_combined_vector_indexer(
         vector_cond->vector_field_name());
   }
   if (!vector_indexer) {
@@ -156,38 +155,45 @@ Result<IndexResults::Ptr> VectorRecallNode::prepare() {
         "vector index not found:", vector_cond->vector_field_name()));
   }
   vector_column_params::QueryParams query_params;
-  query_params.topk = query_info_->query_topn();
+  query_params.topk = query_info->query_topn();
   query_params.data_type = vector_cond->vector_schema()->data_type();
   query_params.dimension = vector_cond->dimension();
   query_params.query_params = vector_cond->query_params();
-  auto brute_force_keys = doc_filter_->get_bf_by_keys_and_update(
+  auto brute_force_keys = doc_filter->get_bf_by_keys_and_update(
       GlobalConfig::Instance().brute_force_by_keys_ratio());
   if (brute_force_keys) {
     query_params.bf_pks.emplace_back(std::move(brute_force_keys.value()));
   }
   // set filter after brute force check
-  query_params.filter = doc_filter_->empty() ? nullptr : doc_filter_.get();
-  if (const auto &group_by = query_info_->group_by(); group_by) {
-    auto group_fun = [this, &group_by](uint64_t row_id) -> std::string {
-      auto table = segment_->fetch({group_by->group_by_field},
-                                   std::vector<int>{(int)row_id});
+  query_params.filter = doc_filter->empty() ? nullptr : doc_filter.get();
+  if (const auto &group_by = query_info->group_by(); group_by) {
+    // A thread-local index context may retain this callback until the next
+    // query. Keep the filter and query alive only while reading the group.
+    auto group_fun = [weak_filter = std::weak_ptr<DocFilter>(doc_filter),
+                      weak_info = std::weak_ptr<QueryInfo>(query_info)](
+                         uint64_t row_id) -> std::string {
+      auto filter = weak_filter.lock();
+      auto info = weak_info.lock();
+      if (!filter || !info) return {};
+      const auto &field = info->group_by()->group_by_field;
+      auto table = filter->fetch_group_field(field, static_cast<int>(row_id));
       static std::string kEmpty;
       if (!table) {
+        if (!filter->read_status().ok()) return {};
         LOG_ERROR("Fetch group by field failed: field[%s] row_id[%zu]",
-                  group_by->group_by_field.c_str(), (size_t)row_id);
+                  field.c_str(), (size_t)row_id);
         return kEmpty;
       }
       if (table->num_rows() != 1) {
         LOG_ERROR(
             "Fetch group by field failed: field[%s] row_id[%zu] rows[%zu]",
-            group_by->group_by_field.c_str(), (size_t)row_id,
-            (size_t)table->num_rows());
+            field.c_str(), (size_t)row_id, (size_t)table->num_rows());
         return kEmpty;
       }
       if (table->column(0)->chunk(0)->IsNull(0)) {
         return kEmpty;
       }
-      return decode_group_id_from_forward(query_info_->group_by_schema_ptr(),
+      return decode_group_id_from_forward(info->group_by_schema_ptr(),
                                           *table->column(0)->chunk(0));
     };
     query_params.group_by =
@@ -207,10 +213,16 @@ Result<IndexResults::Ptr> VectorRecallNode::prepare() {
   }
 
   auto vector_ret = vector_indexer->search(vector_data, query_params);
+  auto status = doc_filter->read_status();
+  if (!status.ok()) return tl::make_unexpected(status);
   if (!vector_ret) {
     return tl::make_unexpected(vector_ret.error());
   }
   return vector_ret;
+}
+
+Result<IndexResults::Ptr> VectorRecallNode::prepare() {
+  return Recall(segment_, query_info_, doc_filter_);
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
@@ -228,46 +240,21 @@ VectorRecallNode::State::collect_batch() {
       ARROW_RETURN_NOT_OK(group_id_builder.Append(iter_->group_id()));
     }
   }
-  auto table = self_->segment_->fetch(self_->fetched_columns_, indices);
-  if (!table) {
-    return arrow::Status::ExecutionError("fetch table failed");
-  }
-  auto batch = table->CombineChunksToBatch();
-  if (!batch.ok()) {
-    return arrow::Status::ExecutionError("combine chunks to batch failed:",
-                                         batch.status().ToString());
-  }
+  ARROW_ASSIGN_OR_RAISE(
+      auto record_batch,
+      self_->segment_->fetch_record_batch(self_->fetched_columns_, indices));
   auto score_array = builder.Finish();
   if (!score_array.ok()) {
     return arrow::Status::ExecutionError("finish builder failed:",
                                          score_array.status().ToString());
   }
-  auto record_batch = std::move(batch.ValueUnsafe());
   ARROW_ASSIGN_OR_RAISE(
       record_batch,
       record_batch->AddColumn(record_batch->num_columns(), FIELD_SCORE,
                               score_array.MoveValueUnsafe()));
 
-  if (self_->query_info_->is_include_vector()) {
-    for (auto &field : self_->query_info_->selected_vector_fields()) {
-      Result<std::shared_ptr<arrow::Array>> array_res;
-      if (field.field_schema_ptr->is_dense_vector()) {
-        array_res = FetchVectorOp::fetch_dense_vector(
-            *self_->segment_, field.field_name, indices);
-      } else {
-        array_res = FetchVectorOp::fetch_sparse_vector(
-            *self_->segment_, field.field_name, indices);
-      }
-      if (!array_res) {
-        return arrow::Status::ExecutionError("fetch vector failed:",
-                                             array_res.error().c_str());
-      }
-      ARROW_ASSIGN_OR_RAISE(
-          record_batch,
-          record_batch->AddColumn(record_batch->num_columns(), field.field_name,
-                                  std::move(array_res.value())));
-    }
-  }
+  ARROW_RETURN_NOT_OK(FetchVectorOp::append_vector_columns(
+      *self_->segment_, *self_->query_info_, indices, &record_batch));
 
   if (self_->query_info_->group_by()) {
     auto group_id_array = group_id_builder.Finish();

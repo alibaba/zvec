@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "python_param.h"
+#include <limits>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <zvec/db/index_params.h>
@@ -69,10 +70,6 @@ static py::dict quantizer_param_to_dict(const QuantizerParam &params) {
   result["fast_scan"] = params.fast_scan();
   result["opq_iter"] = params.opq_iter();
   result["opq_pq_iter"] = params.opq_pq_iter();
-  result["total_bits"] = params.total_bits();
-  result["num_clusters"] = params.num_clusters();
-  result["sample_count"] = params.sample_count();
-  result["n_iters"] = params.n_iters();
   return result;
 }
 
@@ -313,8 +310,8 @@ Attributes:
     tokenizer_name (str): Name of the tokenizer (one of "standard", "ngram",
         "jieba", "whitespace").
         Default is "standard".
-    filters (list[str]): List of token filter names applied after tokenization.
-        Supported values include "lowercase", "ascii_folding", and "stemmer".
+    filters (list[str]): List of token filter names applied in order after tokenization.
+        Supported filters are "code", "lowercase", "ascii_folding", and "stemmer".
         Default is ["lowercase"].
     extra_params (str): Additional tokenizer/filter parameters as an empty
         string or JSON object string. Supported keys are grouped by component:
@@ -370,8 +367,8 @@ Constructs an FtsIndexParam instance.
 
 Args:
     tokenizer_name (str, optional): Tokenizer name. Defaults to "standard".
-    filters (list[str], optional): Token filter names. Supports "lowercase",
-        "ascii_folding", and "stemmer". Defaults to ["lowercase"].
+    filters (list[str], optional): Token filter names. Supports "code",
+        "lowercase", "ascii_folding", and "stemmer". Defaults to ["lowercase"].
     extra_params (str, optional): Extra tokenizer/filter parameters as an empty
         string or JSON object string. Supported keys:
         Tokenizers:
@@ -455,11 +452,6 @@ Args:
       m, "QuantizerParam", R"pbdoc(
 Parameters for quantizer configuration.
 
-Encapsulates quantization-related settings such as enable_rotate.
-For RABITQ, the keyword-only parameters total_bits (1-9), num_clusters (1-65536),
-sample_count (0 uses all vectors), and n_iters configure training.
-For IVF, num_clusters/n_iters train the quantizer independently of the outer
-n_list/n_iters used to partition inverted lists.
 For HNSW/IVF PQ, configure subquantizers, code width, FastScan and learned OPQ.
 Quantizer settings must be valid even when PQ or rotation is disabled.
 
@@ -483,34 +475,13 @@ Examples:
     True
 )pbdoc");
   quantizer_param
-      .def(py::init([](bool rotate, int chunks, int pq_bits, bool fast_scan,
-                       uint32_t opq_iter, uint32_t opq_pq_iter, int bits,
-                       int clusters, int samples, int iters) {
-             auto q =
-                 std::make_shared<QuantizerParam>(QuantizerParam::ForRabitq(
-                     rotate, bits, clusters, samples, iters));
-             q->set_num_chunk(chunks);
-             q->set_num_bits(pq_bits);
-             q->set_fast_scan(fast_scan);
-             q->set_opq_iter(opq_iter);
-             q->set_opq_pq_iter(opq_pq_iter);
-             return q;
-           }),
+      .def(py::init<bool, int, int, bool, uint32_t, uint32_t>(),
            py::arg("enable_rotate") = quantizer_defaults.enable_rotate(),
            py::arg("num_chunk") = quantizer_defaults.num_chunk(),
            py::arg("num_bits") = quantizer_defaults.num_bits(),
            py::arg("fast_scan") = quantizer_defaults.fast_scan(),
            py::arg("opq_iter") = quantizer_defaults.opq_iter(),
-           py::arg("opq_pq_iter") = quantizer_defaults.opq_pq_iter(),
-           py::kw_only(),
-           py::arg("total_bits") = quantizer_defaults.total_bits(),
-           py::arg("num_clusters") = quantizer_defaults.num_clusters(),
-           py::arg("sample_count") = quantizer_defaults.sample_count(),
-           py::arg("n_iters") = quantizer_defaults.n_iters())
-      .def_property_readonly("total_bits", &QuantizerParam::total_bits)
-      .def_property_readonly("num_clusters", &QuantizerParam::num_clusters)
-      .def_property_readonly("sample_count", &QuantizerParam::sample_count)
-      .def_property_readonly("n_iters", &QuantizerParam::n_iters)
+           py::arg("opq_pq_iter") = quantizer_defaults.opq_pq_iter())
       .def_property_readonly("num_chunk", &QuantizerParam::num_chunk)
       .def_property_readonly("num_bits", &QuantizerParam::num_bits)
       .def_property_readonly("fast_scan", &QuantizerParam::fast_scan)
@@ -529,21 +500,17 @@ Examples:
             return quantizer_param_to_dict(self);
           },
           "Convert to dictionary with all fields")
-      .def(
-          "__repr__",
-          [](const QuantizerParam &self) -> std::string {
-            return "{\"enable_rotate\":" +
-                   std::string(self.enable_rotate() ? "true" : "false") +
-                   ", \"num_chunk\":" + std::to_string(self.num_chunk()) +
-                   ", \"num_bits\":" + std::to_string(self.num_bits()) +
-                   ", \"fast_scan\":" + std::to_string(self.fast_scan()) +
-                   ", \"opq_iter\":" + std::to_string(self.opq_iter()) +
-                   ", \"opq_pq_iter\":" + std::to_string(self.opq_pq_iter()) +
-                   ", \"total_bits\":" + std::to_string(self.total_bits()) +
-                   ", \"num_clusters\":" + std::to_string(self.num_clusters()) +
-                   ", \"sample_count\":" + std::to_string(self.sample_count()) +
-                   ", \"n_iters\":" + std::to_string(self.n_iters()) + "}";
-          })
+      .def("__repr__",
+           [](const QuantizerParam &self) -> std::string {
+             return "{\"enable_rotate\":" +
+                    std::string(self.enable_rotate() ? "true" : "false") +
+                    ", \"num_chunk\":" + std::to_string(self.num_chunk()) +
+                    ", \"num_bits\":" + std::to_string(self.num_bits()) +
+                    ", \"fast_scan\":" + std::to_string(self.fast_scan()) +
+                    ", \"opq_iter\":" + std::to_string(self.opq_iter()) +
+                    ", \"opq_pq_iter\":" + std::to_string(self.opq_pq_iter()) +
+                    "}";
+           })
       .def(
           "__eq__",
           [](const QuantizerParam &self, const py::object &other) {
@@ -553,32 +520,19 @@ Examples:
           py::is_operator())
       .def(py::pickle(
           [](const QuantizerParam &self) {
-            return py::make_tuple(self.enable_rotate(), self.total_bits(),
-                                  self.num_clusters(), self.sample_count(),
-                                  self.n_iters(), self.num_chunk(),
+            return py::make_tuple(self.enable_rotate(), self.num_chunk(),
                                   self.num_bits(), self.fast_scan(),
                                   self.opq_iter(), self.opq_pq_iter());
           },
           [](py::tuple t) {
+            if (t.size() != 1 && t.size() != 6)
+              throw std::runtime_error("Invalid state for QuantizerParam");
             if (t.size() == 1)
               return std::make_shared<QuantizerParam>(t[0].cast<bool>());
-            if (t.size() == 6) {
-              return std::make_shared<QuantizerParam>(
-                  t[0].cast<bool>(), t[1].cast<int>(), t[2].cast<int>(),
-                  t[3].cast<bool>(), t[4].cast<uint32_t>(),
-                  t[5].cast<uint32_t>());
-            }
-            if (t.size() != 10)
-              throw std::runtime_error("Invalid state for QuantizerParam");
-            auto q = std::make_shared<QuantizerParam>(QuantizerParam::ForRabitq(
+            return std::make_shared<QuantizerParam>(
                 t[0].cast<bool>(), t[1].cast<int>(), t[2].cast<int>(),
-                t[3].cast<int>(), t[4].cast<int>()));
-            q->set_num_chunk(t[5].cast<int>());
-            q->set_num_bits(t[6].cast<int>());
-            q->set_fast_scan(t[7].cast<bool>());
-            q->set_opq_iter(t[8].cast<uint32_t>());
-            q->set_opq_pq_iter(t[9].cast<uint32_t>());
-            return q;
+                t[3].cast<bool>(), t[4].cast<uint32_t>(),
+                t[5].cast<uint32_t>());
           }));
 
   // binding base vector index params
@@ -1402,22 +1356,18 @@ Args:
            })
       .def(py::pickle(
           [](const IVFIndexParams &self) {
-            return py::make_tuple(self.metric_type(), self.n_list(),
-                                  self.n_iters(), self.use_soar(),
-                                  self.quantize_type(), self.quantizer_param());
+            return py::make_tuple(
+                self.metric_type(), self.n_list(), self.n_iters(),
+                self.use_soar(), self.quantize_type(),
+                self.quantizer_param().enable_rotate(), self.quantizer_param());
           },
           [](py::tuple t) {
-            if (t.size() < 5 || t.size() > 7)
+            if (t.size() != 5 && t.size() != 6 && t.size() != 7)
               throw std::runtime_error("Invalid state for IVFIndexParams");
-            QuantizerParam qp;
-            if (t.size() == 7) {
-              qp = t[6].cast<QuantizerParam>();
-            } else if (t.size() == 6) {
-              // Older six-field states stored enable_rotate at this position.
-              qp = py::isinstance<QuantizerParam>(t[5])
-                       ? t[5].cast<QuantizerParam>()
-                       : QuantizerParam(t[5].cast<bool>());
-            }
+            QuantizerParam qp =
+                t.size() == 7
+                    ? t[6].cast<QuantizerParam>()
+                    : QuantizerParam(t.size() >= 6 ? t[5].cast<bool>() : false);
             return std::make_shared<IVFIndexParams>(
                 t[0].cast<MetricType>(), t[1].cast<int>(), t[2].cast<int>(),
                 t[3].cast<bool>(), t[4].cast<QuantizeType>(), qp);
@@ -1484,12 +1434,11 @@ Args:
         construction. Clamped to [10, 100]. Defaults to 50.
     pq_chunk_num (int, optional): Number of PQ chunks for product
         quantization. ``0`` means auto-pick based on dimension.
-        Clamped to [1, 1024]. Ignored with RABITQ. Defaults to 0.
+        Clamped to [1, 1024]. Defaults to 0.
     quantize_type (QuantizeType, optional): Vector quantization type.
         Defaults to QuantizeType.UNDEFINED.
     quantizer_param (QuantizerParam, optional): Quantizer configuration.
-        Defaults to QuantizerParam(). With RABITQ, configures in-memory
-        candidate codes; disk vectors retain FP32 precision.
+        Defaults to QuantizerParam().
 )pbdoc")
       .def_property_readonly("max_degree", &DiskAnnIndexParams::max_degree,
                              "int: max node degree.")
@@ -1536,15 +1485,13 @@ Args:
           [](const DiskAnnIndexParams &self) {
             return py::make_tuple(self.metric_type(), self.max_degree(),
                                   self.list_size(), self.pq_chunk_num(),
-                                  self.quantize_type(), self.quantizer_param());
+                                  self.quantize_type(),
+                                  self.quantizer_param().enable_rotate());
           },
           [](py::tuple t) {
             if (t.size() != 5 && t.size() != 6)
               throw std::runtime_error("Invalid state for DiskAnnIndexParams");
-            QuantizerParam qp =
-                t.size() >= 6 && py::isinstance<QuantizerParam>(t[5])
-                    ? t[5].cast<QuantizerParam>()
-                    : QuantizerParam(t.size() >= 6 ? t[5].cast<bool>() : false);
+            QuantizerParam qp(t.size() >= 6 ? t[5].cast<bool>() : false);
             return std::make_shared<DiskAnnIndexParams>(
                 t[0].cast<MetricType>(), t[1].cast<int>(), t[2].cast<int>(),
                 t[3].cast<int>(), t[4].cast<QuantizeType>(), qp);
@@ -2307,6 +2254,18 @@ Args:
           }));
 }
 
+static uint32_t parse_wal_sync_interval(py::handle value) {
+  if (py::isinstance<py::bool_>(value) || !py::isinstance<py::int_>(value)) {
+    throw py::type_error("wal_sync_interval_ms must be an integer");
+  }
+  try {
+    return value.cast<uint32_t>();
+  } catch (const py::cast_error &) {
+    throw py::value_error("wal_sync_interval_ms must be between 0 and " +
+                          std::to_string(std::numeric_limits<uint32_t>::max()));
+  }
+}
+
 void ZVecPyParams::bind_options(py::module_ &m) {  // binding collection options
   py::class_<CollectionOptions>(m, "CollectionOption", R"pbdoc(
 Options for opening or creating a collection.
@@ -2316,14 +2275,23 @@ Attributes:
         Default is False.
     enable_mmap (bool): Whether to use memory-mapped I/O for data files.
         Default is True.
+    wal_sync_interval_ms (int): Periodic WAL fsync interval in milliseconds.
+        Zero disables periodic fsync. Positive values enable it. Ignored when
+        read_only=True. Default is 1000 (1 second).
 
 Examples:
     >>> opt = CollectionOption(read_only=True, enable_mmap=False)
     >>> print(opt.read_only)
     True
 )pbdoc")
-      .def(py::init<bool, bool>(), py::arg("read_only") = false,
-           py::arg("enable_mmap") = true,
+      .def(py::init([](bool read_only, bool enable_mmap,
+                       py::object wal_sync_interval_ms) {
+             return CollectionOptions(
+                 read_only, enable_mmap, DEFAULT_MAX_BUFFER_SIZE,
+                 parse_wal_sync_interval(wal_sync_interval_ms));
+           }),
+           py::arg("read_only") = false, py::arg("enable_mmap") = true,
+           py::arg("wal_sync_interval_ms") = DEFAULT_WAL_SYNC_INTERVAL_MS,
            R"pbdoc(
 Constructs a CollectionOption instance.
 
@@ -2332,6 +2300,8 @@ Args:
         Defaults to False.
     enable_mmap (bool, optional): Enable memory-mapped I/O.
         Defaults to True.
+    wal_sync_interval_ms (int, optional): Periodic WAL fsync interval in
+        milliseconds. 0 disables periodic fsync. Defaults to 1000.
 )pbdoc")
       .def_property_readonly(
           "enable_mmap",
@@ -2339,26 +2309,37 @@ Args:
       .def_property_readonly(
           "read_only",
           [](const CollectionOptions &self) { return self.read_only_; })
+      .def_property_readonly("wal_sync_interval_ms",
+                             [](const CollectionOptions &self) {
+                               return self.wal_sync_interval_ms_;
+                             })
       .def("__repr__",
            [](const CollectionOptions &self) -> std::string {
              return "{"
                     "\"enable_mmap\":" +
                     std::to_string(self.enable_mmap_) +
-                    ", \"read_only\":" + std::to_string(self.read_only_) + "}";
+                    ", \"read_only\":" + std::to_string(self.read_only_) +
+                    ", \"wal_sync_interval_ms\":" +
+                    std::to_string(self.wal_sync_interval_ms_) + "}";
            })
       .def(py::pickle(
           [](const CollectionOptions &self) {
             return py::make_tuple(self.read_only_, self.enable_mmap_,
-                                  self.max_buffer_size_);
+                                  self.max_buffer_size_,
+                                  self.wal_sync_interval_ms_);
           },
           [](py::tuple t) {
-            if (t.size() != 3)
+            if (t.size() != 3 && t.size() != 4) {
               throw std::runtime_error(
                   "Invalid pickle data for CollectionOptions");
+            }
             CollectionOptions obj{};
             obj.read_only_ = t[0].cast<bool>();
             obj.enable_mmap_ = t[1].cast<bool>();
             obj.max_buffer_size_ = t[2].cast<uint32_t>();
+            if (t.size() == 4) {
+              obj.wal_sync_interval_ms_ = parse_wal_sync_interval(t[3]);
+            }
             return obj;
           }));
 
@@ -2391,6 +2372,10 @@ Examples:
           "max_buffer_size",
           [](const SegmentOptions &self) { return self.max_buffer_size_; },
           "int: Maximum buffer size in bytes (internal use).")
+      .def_property_readonly(
+          "wal_sync_interval_ms",
+          [](const SegmentOptions &self) { return self.wal_sync_interval_ms_; },
+          "int: WAL sync interval inherited from the collection.")
       .def("__repr__",
            [](const SegmentOptions &self) -> std::string {
              return "{"
@@ -2398,21 +2383,28 @@ Examples:
                     std::to_string(self.enable_mmap_) +
                     ", \"read_only\":" + std::to_string(self.read_only_) +
                     ", \"max_buffer_size\":" +
-                    std::to_string(self.max_buffer_size_) + "}";
+                    std::to_string(self.max_buffer_size_) +
+                    ", \"wal_sync_interval_ms\":" +
+                    std::to_string(self.wal_sync_interval_ms_) + "}";
            })
       .def(py::pickle(
           [](const SegmentOptions &self) {
             return py::make_tuple(self.read_only_, self.enable_mmap_,
-                                  self.max_buffer_size_);
+                                  self.max_buffer_size_,
+                                  self.wal_sync_interval_ms_);
           },
           [](py::tuple t) {
-            if (t.size() != 3)
+            if (t.size() != 3 && t.size() != 4) {
               throw std::runtime_error(
                   "Invalid pickle data for SegmentOptions");
+            }
             SegmentOptions obj{};
             obj.read_only_ = t[0].cast<bool>();
             obj.enable_mmap_ = t[1].cast<bool>();
             obj.max_buffer_size_ = t[2].cast<uint32_t>();
+            if (t.size() == 4) {
+              obj.wal_sync_interval_ms_ = parse_wal_sync_interval(t[3]);
+            }
             return obj;
           }));
 

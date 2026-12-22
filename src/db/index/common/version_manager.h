@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <zvec/db/schema.h>
@@ -34,6 +35,10 @@ class Version {
   static Status Load(const std::string &path, Version *version);
 
   static Status Save(const std::string &path, const Version &version);
+
+  // Scoped to the calling thread so a test cannot fail unrelated flushes.
+  // Runs after the staged manifest file is created and before publication.
+  inline static thread_local void (*before_save_for_test)() = nullptr;
 
  public:
   void set_schema(const CollectionSchema &schema) {
@@ -107,8 +112,10 @@ class Version {
     return segment_metas;
   }
 
-  void reset_writing_segment_meta(SegmentMeta::Ptr segment_meta) {
-    writing_segment_meta_ = segment_meta;
+  void reset_writing_segment_meta(const SegmentMeta::Ptr &segment_meta) {
+    // The writer continues to mutate its blocks between checkpoints.
+    writing_segment_meta_ =
+        segment_meta ? std::make_shared<SegmentMeta>(*segment_meta) : nullptr;
   }
 
   SegmentMeta::Ptr writing_segment_meta() const {
@@ -196,6 +203,9 @@ class VersionManager {
   // overwrite the current version
   Status apply(const Version &version);
 
+  // Publish only after the candidate manifest has been saved.
+  Status commit(Version candidate);
+
   Status reset_writing_segment_meta(SegmentMeta::Ptr meta);
 
   Status add_persisted_segment_meta(SegmentMeta::Ptr meta);
@@ -203,6 +213,9 @@ class VersionManager {
   Status remove_persisted_segment_meta(SegmentID id);
 
   Status flush();
+
+  Status commit_checkpoint(const SegmentMeta::Ptr &writing_meta,
+                           std::optional<uint32_t> delete_snapshot_suffix);
 
   void set_id_map_path_suffix(uint32_t suffix) {
     std::lock_guard lock(mtx_);
@@ -230,6 +243,8 @@ class VersionManager {
   }
 
  private:
+  Status save_locked(const Version &version);
+
   const std::string path_;
   Version current_version_;
   mutable std::mutex mtx_;

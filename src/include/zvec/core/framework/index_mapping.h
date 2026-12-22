@@ -84,6 +84,8 @@ class IndexMapping {
     IndexFormat::SegmentMeta *meta_{nullptr};
     void *data_{nullptr};
     mutable bool dirty_{false};
+    bool file_backed_{false};
+    bool unpublished_{false};
   };
 
   struct SegmentInfo {
@@ -115,6 +117,12 @@ class IndexMapping {
 
   //! Create a new index file without replacing an existing path.
   int create_exclusive(const std::string &path, size_t segs_size);
+
+#if !defined(_WIN32)
+  //! Create a new index file relative to an open directory descriptor.
+  int create_exclusive_at(int dir_fd, const std::string &path,
+                          size_t segs_size);
+#endif
 
   ailego::File::Identity file_identity() const {
     return file_.identity();
@@ -203,8 +211,18 @@ class IndexMapping {
   IndexMapping &operator=(const IndexMapping &) = delete;
 
  private:
+  friend class HnswBuildDumper;
+
   int create_impl(const std::string &path, size_t seg_meta_capacity,
-                  bool exclusive);
+                  bool exclusive, int dir_fd = -1);
+  void reset_mappings();
+  static void unmap_segment(SegmentInfo &segment_info);
+  int check_backing_file();
+  bool read_footer(size_t offset, IndexFormat::MetaFooter *footer);
+  int discard_unpublished_tail(bool *mapped_tail = nullptr);
+  int append_impl(const std::string &id, size_t size,
+                  bool holds_file_lock = false);
+  int flush_locked(bool expanding = false, size_t pre_expansion_size = 0);
   void swap(IndexMapping &rhs) noexcept;
   struct MetaMapping {
     IndexFormat::MetaHeader *header;
@@ -212,6 +230,9 @@ class IndexMapping {
     size_t charge;
     ailego::ProcessRssBudget::MaterializationStamp projection{};
   };
+  size_t write_directory_bytes(size_t offset, const void *data, size_t length);
+  int write_private_directory(size_t offset, const MetaMapping &mapping,
+                              bool expanding);
   using HeaderMap = std::map<
       uint64_t, MetaMapping, std::less<uint64_t>,
       ailego::BudgetedAllocator<std::pair<const uint64_t, MetaMapping>>>;
@@ -224,7 +245,7 @@ class IndexMapping {
   int init_index_mapping_admitted(
       size_t len, HeaderMap::node_type node,
       ailego::MemoryLimitPool::PendingAllocation &memory);
-  static void release_meta_mapping(const MetaMapping &mapping);
+  static void release_meta_mapping(size_t offset, const MetaMapping &mapping);
   //! Members
   uint32_t segment_ids_offset_{0};
   IndexFormat::SegmentMeta *segment_start_{nullptr};
@@ -233,6 +254,10 @@ class IndexMapping {
   IndexFormat::MetaFooter *footer_{nullptr};
   ailego::LazyMap<SegmentMap> segments_{};
   size_t index_size_{0u};
+  size_t backing_file_size_{0u};
+  size_t retry_footer_offset_{0};
+  IndexFormat::MetaFooter retry_footer_{};
+  size_t pending_truncate_size_{0u};
   ailego::File file_{};
   std::string path_;
   bool copy_on_write_{false};

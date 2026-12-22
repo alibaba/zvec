@@ -155,7 +155,9 @@ Status MemForwardStore::insert(const Doc &doc) {
 }
 
 arrow::Result<RecordBatchPtr> MemForwardStore::convert_to_record_batch() {
-  auto rb_builder = create_builder();
+  ARROW_ASSIGN_OR_RAISE(RecordBatchBuilderPtr rb_builder,
+                        arrow::RecordBatchBuilder::Make(
+                            physic_schema_, arrow::default_memory_pool()));
   ARROW_RETURN_NOT_OK(convert_to_builder(rb_builder));
   ARROW_ASSIGN_OR_RAISE(auto batch, rb_builder->Flush(false));
   return batch;
@@ -290,7 +292,8 @@ Status MemForwardStore::flush() {
 }
 
 Status MemForwardStore::flush_locked() {
-  if (cache_.empty() && batches_.empty()) {
+  if (cache_.empty() &&
+      (batches_.empty() || flushed_batches_ == batches_.size())) {
     return Status::OK();
   }
 
@@ -385,7 +388,7 @@ Status MemForwardStore::flush_locked() {
   return Status::OK();
 }
 
-Status MemForwardStore::close() {
+Status MemForwardStore::close(bool keep_batches) {
   // Exclusive: flush_locked() and the clears below rewrite cache_/batches_.
   std::lock_guard lock(cache_mtx_);
   if (!cache_.empty() || !batches_.empty()) {
@@ -403,8 +406,10 @@ Status MemForwardStore::close() {
     }
     writer_.reset();
   }
-  batches_.clear();
-  cache_.clear();
+  if (!keep_batches) {
+    batches_.clear();
+    cache_.clear();
+  }
   return Status::OK();
 }
 
@@ -557,9 +562,12 @@ RecordBatchReaderPtr MemForwardStore::scan(
 
   auto result = convert_to_table(columns, {});
   if (!result.ok()) {
-    LOG_ERROR("failed to convert to table: %s",
-              result.status().ToString().c_str());
-    return nullptr;
+    // A null reader would silently drop the in-memory block from the scan.
+    auto schema = arrow::schema(SelectFields(physic_schema_, columns));
+    return arrow::RecordBatchReader::MakeFromIterator(
+               arrow::MakeErrorIterator<RecordBatchPtr>(result.status()),
+               std::move(schema))
+        .ValueOrDie();
   }
 
   return std::make_shared<arrow::TableBatchReader>(result.ValueOrDie());

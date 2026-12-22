@@ -13,10 +13,10 @@
 // limitations under the License.
 #pragma once
 
-#include <functional>
 #include <string_view>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_framework.h>
 #include "ivf_distance_calculator.h"
 #include "ivf_index_format.h"
@@ -49,6 +49,13 @@ class IVFEntity {
   //! Prepare the posting distance once per query, after centroid selection.
   int bind_query(const void *query, const IndexQueryMeta &qmeta);
 
+  //! Drop the query LUT or packed encoding before the context goes idle.
+  void reset_query() {
+    query_distance_ = {};
+    packed_query_ = {};
+    query_encoding_ = {};
+  }
+
   const turbo::DistanceImpl &query_distance() const {
     return query_distance_;
   }
@@ -78,49 +85,22 @@ class IVFEntity {
     return quantizer_;
   }
 
-  // Diagnostic A/B switch: keep the same codes, candidates and distance
-  // estimators, but refine every unfiltered candidate when disabled.
-  void set_packed_scan_pruning(bool enabled) {
-    packed_scan_pruning_ = enabled;
-  }
-
-  void set_packed_scan_reuse_dot(bool enabled) {
-    packed_scan_reuse_dot_ = enabled;
-  }
-
-  struct CandidateVisitor {
-    std::function<void(uint64_t, float)> consume;
-    // Threshold in internal distance units for this candidate's group.
-    // An absent callback disables pruning by the grouped result collector.
-    std::function<float(uint64_t)> threshold;
-    explicit operator bool() const {
-      return bool(consume);
-    }
-    void operator()(uint64_t key, float score) const {
-      consume(key, score);
-    }
-  };
-
   //! search in inverted list with filter
   int search(size_t inverted_list_id, const void *query,
              const IndexFilter &filter, uint32_t *scan_count,
-             IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
-             const CandidateVisitor &visitor = {}) const;
+             IndexDocumentHeap *heap, IndexContext::Stats *context_stats) const;
 
   //! search in inverted list without filter
   int search(size_t inverted_list_id, const void *query, uint32_t *scan_count,
-             IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
-             const CandidateVisitor &visitor = {}) const;
+             IndexDocumentHeap *heap, IndexContext::Stats *context_stats) const;
 
   //! search all inverted list with filter
   int search(const void *query, const IndexFilter &filter,
-             IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
-             const CandidateVisitor &visitor = {}) const;
+             IndexDocumentHeap *heap, IndexContext::Stats *context_stats) const;
 
   //! search all inverted list without filter
   int search(const void *query, IndexDocumentHeap *heap,
-             IndexContext::Stats *context_stats,
-             const CandidateVisitor &visitor = {}) const;
+             IndexContext::Stats *context_stats) const;
 
   //! Score only the requested IDs in this index's posting score space.
   int search_by_keys(const std::vector<uint64_t> &keys,
@@ -130,8 +110,7 @@ class IVFEntity {
   //! Search only the specified primary keys, using posting-space distances.
   int search_by_p_keys(const void *query, const std::vector<uint64_t> &p_keys,
                        const IndexFilter &filter, IndexDocumentHeap *heap,
-                       IndexContext::Stats *context_stats,
-                       const CandidateVisitor &visitor = {}) const;
+                       IndexContext::Stats *context_stats) const;
 
   //! Clone the entity
   virtual IVFEntity::Pointer clone() const;
@@ -142,11 +121,13 @@ class IVFEntity {
   //! Retrieve the primary keys by local id in heap
   int retrieve_keys(IndexDocumentHeap *heap) const {
     for (auto &it : heap->mutable_container()) {
-      uint64_t key = this->get_key(it.index());
-      if (key == kInvalidKey) {
+      IndexStorage::MemoryBlock data;
+      const auto *key = get_keys(it.index(), 1, data);
+      if (!key) return keys_->read_error();
+      if (*key == kInvalidKey) {
         return IndexError_ReadData;
       }
-      it.set_key(key);
+      it.set_key(*key);
     }
 
     return 0;
@@ -175,6 +156,11 @@ class IVFEntity {
   //! Retrieve IndexMeta of the inverted index
   const IndexMeta &meta() const {
     return meta_;
+  }
+
+  //! True when the backing storage uses the shared BufferPool.
+  bool uses_buffer_pool() const noexcept {
+    return container_ && container_->vec_buffer_pool() != nullptr;
   }
 
   //! Retrieve a block of vectors
@@ -471,24 +457,8 @@ class IVFEntity {
   // kernels; it must not change query transformation or provider decoding.
   turbo::Quantizer::Pointer distance_quantizer_{};
   // Each context owns its entity clone and therefore its query buffer/LUT.
-  std::string query_encoding_{};
+  ailego::BudgetedStringBuffer query_encoding_;
   turbo::DistanceImpl query_distance_{};
-  std::unique_ptr<turbo::BlockScanner> block_scanner_{};
-  IndexStorage::Segment::Pointer scan_blocks_{};
-  std::shared_ptr<const std::vector<size_t>> scan_list_offsets_{};
-  int search_packed(size_t list_id, const IndexFilter *filter,
-                    uint32_t *scan_count, IndexDocumentHeap *heap,
-                    IndexContext::Stats *stats,
-                    const CandidateVisitor &visitor) const;
-  template <bool HasFilter, bool HasVisitor>
-  int search_packed_impl(size_t list_id, const IndexFilter *filter,
-                         uint32_t *scan_count, IndexDocumentHeap *heap,
-                         IndexContext::Stats *stats,
-                         const CandidateVisitor &visitor) const;
-  bool packed_scan_pruning_{true};
-  bool packed_scan_reuse_dot_{false};
-  mutable std::vector<uint64_t> scan_keys_{};
-  mutable std::vector<char> scan_buffer_{};
   turbo::PackedCodeQuantizer *packed_quantizer_{nullptr};
   // Non-owning view into query_encoding_; both belong to this context.
   std::string_view packed_query_{};

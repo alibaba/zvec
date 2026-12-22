@@ -208,14 +208,13 @@ int IVFSearcher::search_bf(
     auto &context_stats = ctx->mutable_stats(q);
     auto &heap = ctx->mutable_result_heap();
     heap.clear();
-    const auto visitor = ctx->candidate_visitor();
     if (p_keys) {
       ret = entity->search_by_p_keys(query, (*p_keys)[q], filter, &heap,
-                                     &context_stats, visitor);
+                                     &context_stats);
     } else if (!filter.is_valid()) {
-      ret = entity->search(query, &heap, &context_stats, visitor);
+      ret = entity->search(query, &heap, &context_stats);
     } else {
-      ret = entity->search(query, filter, &heap, &context_stats, visitor);
+      ret = entity->search(query, filter, &heap, &context_stats);
     }
     ivf_check_with_msg(ret, "Failed to search in entity for %s",
                        IndexError::What(ret));
@@ -226,7 +225,8 @@ int IVFSearcher::search_bf(
       ivf_check_error_code(ret);
     }
     entity->normalize(q, &heap);
-    ctx->topk_to_result(q);
+    ret = ctx->topk_to_result(q);
+    ivf_check_error_code(ret);
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
@@ -290,7 +290,6 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
     auto &context_stats = ctx->mutable_stats(q);
     auto &heap = ctx->mutable_result_heap();
     heap.clear();
-    const auto visitor = ctx->candidate_visitor();
     size_t total_scan_count = 0;
     for (size_t i = 0;
          i < centroids.size() && total_scan_count < ctx->max_scan_count();
@@ -298,11 +297,10 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
       auto cid = centroids[i].key();
       uint32_t scan_count = 0;
       if (!filter.is_valid()) {
-        ret = entity->search(cid, query, &scan_count, &heap, &context_stats,
-                             visitor);
+        ret = entity->search(cid, query, &scan_count, &heap, &context_stats);
       } else {
         ret = entity->search(cid, query, filter, &scan_count, &heap,
-                             &context_stats, visitor);
+                             &context_stats);
       }
       ivf_check_with_msg(ret, "Failed to search in entity for %s",
                          IndexError::What(ret));
@@ -315,7 +313,8 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
       ivf_check_error_code(ret);
     }
     entity->normalize(q, &heap);
-    ctx->topk_to_result(q);
+    ret = ctx->topk_to_result(q);
+    ivf_check_error_code(ret);
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
@@ -426,7 +425,8 @@ int IVFSearcher::search_many(const void *query, const IndexQueryMeta &qmeta,
       ret = entity->retrieve_keys(&heaps[q]);
       ivf_check_error_code(ret);
       entity->normalize(base + q, &heaps[q]);
-      ctx->topk_to_result(base + q, heaps[q]);
+      ret = ctx->topk_to_result(base + q, heaps[q]);
+      ivf_check_error_code(ret);
     }
   }
   return 0;
@@ -486,7 +486,7 @@ IndexProvider::Pointer IVFSearcher::create_provider() const {
   auto *provider = new (std::nothrow) IVFIndexProvider(
       (entity->has_orignal_feature() || entity->quantizer()) ? meta_
                                                              : entity->meta(),
-      entity, "IVFSearcher");
+      entity, "IVFSearcher", entity_->uses_buffer_pool());
   if (!provider) {
     LOG_ERROR("Failed to alloc IVFIndexProvider");
     return Provider::Pointer();

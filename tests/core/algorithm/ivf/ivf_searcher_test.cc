@@ -14,9 +14,11 @@
 #include "ivf_searcher.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <iostream>
+#include <new>
 #include <random>
 #include <string>
 #include <tuple>
@@ -37,6 +39,25 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-result"
 #endif
+
+namespace {
+thread_local bool fail_query_update_allocations = false;
+}  // namespace
+
+void *operator new(std::size_t size) {
+  if (!fail_query_update_allocations) {
+    if (void *ptr = std::malloc(size ? size : 1)) return ptr;
+  }
+  throw std::bad_alloc();
+}
+
+void operator delete(void *ptr) noexcept {
+  std::free(ptr);
+}
+
+void operator delete(void *ptr, std::size_t) noexcept {
+  std::free(ptr);
+}
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -4193,6 +4214,211 @@ TEST_F(IVFSearcherTest, TestNprobeMaxScanCountValue) {
   EXPECT_EQ(0, ret);
 }
 
+TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
+  IVFBuilder builder;
+  Params build_params;
+  build_params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
+  build_params.set(PARAM_IVF_BUILDER_OPTIMIZER_CLASS,
+                   std::string("IVFBuilder"));
+  Params centroid_params;
+  centroid_params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "2");
+  build_params.set(PARAM_IVF_BUILDER_OPTIMIZER_PARAMS, centroid_params);
+  ASSERT_EQ(0, builder.init(index_meta_, build_params));
+  ASSERT_EQ(0, builder.train(CreateFixedCentroidTrainer(
+                   index_meta_, {50.0f, 150.0f, 250.0f, 350.0f})));
+  prepare_index_holder(0, 400);
+  ASSERT_EQ(0, builder.build(IndexThreads::Pointer(), holder_));
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(index_path_));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+
+  Params defaults;
+  defaults.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+  defaults.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 0.25f);
+  IVFSearcher searcher;
+  IVFStreamer streamer;
+  ASSERT_EQ(0, searcher.init(defaults));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  defaults.set(PARAM_IVF_SEARCHER_NPROBE, 3U);
+  ASSERT_EQ(0, streamer.init(index_meta_, defaults));
+  ASSERT_EQ(0, streamer.open(storage));
+  auto context = searcher.create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(400);
+  auto *ivf = dynamic_cast<IVFSearcherContext *>(context.get());
+  ASSERT_NE(nullptr, ivf);
+  std::vector<float> query(dimension_, 0.0f);
+  IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension_);
+  // The centroid heap already holds one probe. Remembering the first query's
+  // overrides should succeed even when no more memory is available.
+  Params first_query;
+  first_query.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+  int first_update = IndexError_Runtime;
+  ASSERT_NO_THROW({
+    auto reset =
+        ScopeGuard::Make([]() { fail_query_update_allocations = false; });
+    fail_query_update_allocations = true;
+    first_update = context->update(first_query);
+  });
+  ASSERT_EQ(0, first_update);
+
+  auto *source =
+      dynamic_cast<IVFSearcherContext *>(ivf->centroid_searcher_ctx().get());
+  ASSERT_NE(nullptr, source);
+  const size_t one_probe_capacity =
+      source->result_heap()->container().capacity();
+  ASSERT_EQ(0, streamer.search_impl(query.data(), qmeta, context));
+  auto *destination =
+      dynamic_cast<IVFSearcherContext *>(ivf->centroid_searcher_ctx().get());
+  ASSERT_NE(nullptr, destination);
+  ASSERT_EQ(1U, destination->result().size());
+  // Rebinding must reserve the nested IVF heap for the query's single probe.
+  EXPECT_EQ(one_probe_capacity,
+            destination->result_heap()->container().capacity());
+
+  for (uint32_t nprobe : {2U, 4U, 1U, 0U, 64U, 2U}) {
+    Params query_params;
+    query_params.set(PARAM_IVF_SEARCHER_NPROBE, nprobe);
+    for (bool use_streamer : {true, false}) {
+      ASSERT_EQ(0, context->update(query_params));
+      ASSERT_EQ(0, use_streamer
+                       ? streamer.search_impl(query.data(), qmeta, context)
+                       : searcher.search_impl(query.data(), qmeta, context));
+      EXPECT_EQ(nprobe ? std::min(nprobe, 4U) : 1U,
+                ivf->centroid_searcher_ctx()->result().size());
+      EXPECT_EQ(nprobe ? 400U : 100U, ivf->max_scan_count());
+    }
+    // Retain the thread's context across an index reopen as well as switches.
+    ASSERT_EQ(0, searcher.unload());
+    ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  }
+  ASSERT_EQ(0, streamer.unload());
+  ASSERT_EQ(0, searcher.unload());
+}
+
+TEST_F(IVFSearcherTest, PartialQueryUpdatesSurviveContextRebind) {
+  IVFBuilder builder;
+  Params build_params;
+  build_params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
+  ASSERT_EQ(0, builder.init(index_meta_, build_params));
+  ASSERT_EQ(0, builder.train(CreateFixedCentroidTrainer(
+                   index_meta_, {500.0f, 1500.0f, 2500.0f, 3500.0f})));
+  prepare_index_holder(0, 4000);
+  ASSERT_EQ(0, builder.build(IndexThreads::Pointer(), holder_));
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(index_path_));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+
+  Params defaults;
+  defaults.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 0.25f);
+  defaults.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 10U);
+  defaults.set(PARAM_IVF_SEARCHER_NPROBE, 3U);
+  IVFSearcher searcher;
+  IVFStreamer streamer;
+  ASSERT_EQ(0, searcher.init(defaults));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  // The destination does not specify any of the query parameters.
+  ASSERT_EQ(0, streamer.init(index_meta_, Params()));
+  ASSERT_EQ(0, streamer.open(storage));
+  auto context = searcher.create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(4000);
+  auto *ivf = dynamic_cast<IVFSearcherContext *>(context.get());
+  ASSERT_NE(nullptr, ivf);
+  std::vector<float> query(dimension_, 0.0f);
+  IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension_);
+  auto check_rebind = [&](float ratio, uint32_t threshold, uint32_t centroids,
+                          uint32_t scan_count) {
+    EXPECT_FLOAT_EQ(ratio, ivf->scan_ratio());
+    EXPECT_EQ(threshold, ivf->bruteforce_threshold());
+    EXPECT_EQ(scan_count, ivf->max_scan_count());
+    ASSERT_EQ(0, searcher.search_impl(query.data(), qmeta, context));
+    const auto expected = context->result();
+    for (bool use_streamer : {true, false}) {
+      SCOPED_TRACE(use_streamer);
+      // Rebind after switching implementation and after reopening the searcher.
+      if (!use_streamer) {
+        ASSERT_EQ(0, searcher.unload());
+        ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+      }
+      ASSERT_EQ(0, use_streamer
+                       ? streamer.search_impl(query.data(), qmeta, context)
+                       : searcher.search_impl(query.data(), qmeta, context));
+      EXPECT_FLOAT_EQ(ratio, ivf->scan_ratio());
+      EXPECT_EQ(threshold, ivf->bruteforce_threshold());
+      EXPECT_EQ(scan_count, ivf->max_scan_count());
+      EXPECT_EQ(centroids, ivf->centroid_searcher_ctx()->result().size());
+      const auto &actual = context->result();
+      ASSERT_EQ(expected.size(), actual.size());
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i].key(), actual[i].key());
+        EXPECT_FLOAT_EQ(expected[i].score(), actual[i].score());
+      }
+    }
+  };
+
+  Params overrides;
+  overrides.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 0.5f);
+  overrides.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+  ASSERT_EQ(0, context->update(overrides));
+  Params nprobe;
+  nprobe.set(PARAM_IVF_SEARCHER_NPROBE, 0U);
+  ASSERT_EQ(0, context->update(nprobe));
+  check_rebind(0.5f, 0U, 2U, 2000U);
+
+  // A later ratio-only update retains the threshold and resets nprobe.
+  nprobe.set(PARAM_IVF_SEARCHER_NPROBE, 3U);
+  ASSERT_EQ(0, context->update(nprobe));
+  Params ratio;
+  ratio.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 0.25f);
+  ASSERT_EQ(0, context->update(ratio));
+  check_rebind(0.25f, 0U, 1U, 1000U);
+
+  // A threshold-only update retains the ratio across another nprobe update.
+  Params threshold;
+  threshold.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 2001U);
+  ASSERT_EQ(0, context->update(threshold));
+  nprobe.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+  ASSERT_EQ(0, context->update(nprobe));
+  check_rebind(0.25f, 2001U, 1U, 4000U);
+  ASSERT_EQ(0, context->update(Params()));
+  check_rebind(0.25f, 2001U, 1U, 2001U);
+
+  // Unspecified query fields still follow each index's defaults. An empty
+  // update must also keep nprobe reset when the index has a nonzero default.
+  auto default_context = searcher.create_context();
+  ASSERT_NE(nullptr, default_context);
+  default_context->set_topk(4000);
+  auto *default_ivf = dynamic_cast<IVFSearcherContext *>(default_context.get());
+  ASSERT_NE(nullptr, default_ivf);
+  ASSERT_EQ(0, streamer.search_impl(query.data(), qmeta, default_context));
+  EXPECT_EQ(1000U, default_ivf->max_scan_count());
+  ASSERT_EQ(0, searcher.search_impl(query.data(), qmeta, default_context));
+  EXPECT_EQ(3U, default_ivf->centroid_searcher_ctx()->result().size());
+  EXPECT_EQ(4000U, default_ivf->max_scan_count());
+
+  ASSERT_EQ(0, default_context->update(Params()));
+  ASSERT_EQ(0, streamer.search_impl(query.data(), qmeta, default_context));
+  EXPECT_FLOAT_EQ(0.1f, default_ivf->scan_ratio());
+  EXPECT_EQ(1000U, default_ivf->bruteforce_threshold());
+  ASSERT_EQ(0, searcher.search_impl(query.data(), qmeta, default_context));
+  EXPECT_FLOAT_EQ(0.25f, default_ivf->scan_ratio());
+  EXPECT_EQ(10U, default_ivf->bruteforce_threshold());
+  EXPECT_EQ(1U, default_ivf->centroid_searcher_ctx()->result().size());
+  EXPECT_EQ(1000U, default_ivf->max_scan_count());
+
+  ASSERT_EQ(0, streamer.unload());
+  ASSERT_EQ(0, searcher.unload());
+}
+
 // Test: nprobe exceeding inverted_list_count is clamped
 TEST_F(IVFSearcherTest, TestNprobeClampToListCount) {
   // Build index with 4 centroids and 400 vectors
@@ -5020,6 +5246,86 @@ TEST(IVFTurboCentroids, CosineNprobeUsesEveryCoordinateAndIgnoresVectorNorm) {
     }
   }
   ASSERT_EQ(0, searcher.unload());
+}
+
+TEST_F(IVFSearcherTest, CentroidRankingSkipsIdMapUnderTightBudget) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t prev_cap = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(prev_cap)); });
+
+  static constexpr uint32_t kDim = 8;
+  static constexpr uint32_t kCentroids = 1024;
+  static constexpr uint32_t kCentroidTopK = 8;
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  std::vector<float> vals(kCentroids);
+  for (uint32_t i = 0; i < kCentroids; ++i) {
+    vals[i] = static_cast<float>((i * 257u + 13u) % kCentroids);
+  }
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+  for (uint32_t i = 0; i < kCentroids; ++i) {
+    ASSERT_TRUE(holder->emplace(i, NumericalVector<float>(kDim, vals[i])));
+  }
+
+  IVFBuilder builder;
+  Params bparams;
+  bparams.set(PARAM_IVF_BUILDER_CENTROID_COUNT, std::to_string(kCentroids));
+  ASSERT_EQ(0, builder.init(meta, bparams));
+  ASSERT_EQ(0, builder.train(CreateFixedCentroidTrainer(meta, vals)));
+  ASSERT_EQ(0, builder.build(IndexThreads::Pointer(), holder));
+
+  const std::string path = "ivf_centroid_ranking_no_id_map.index";
+  const auto cleanup = ScopeGuard::Make([&] { File::Delete(path); });
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+
+  static constexpr float kQuery = 300.25f;
+  std::vector<float> query(kDim, kQuery);
+  std::vector<uint32_t> expected(kCentroids);
+  std::iota(expected.begin(), expected.end(), 0u);
+  std::sort(expected.begin(), expected.end(), [&](uint32_t a, uint32_t b) {
+    const float da = std::fabs(vals[a] - kQuery);
+    const float db = std::fabs(vals[b] - kQuery);
+    return da != db ? da < db : a < b;
+  });
+
+  for (const char *backend : {"MMapFileReadStorage", "BufferReadStorage"}) {
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(path, false));
+    const size_t headroom = std::string(backend) == "BufferReadStorage"
+                                ? 192UL * 1024
+                                : 32UL * 1024;
+    const size_t held = budget.available() - headroom;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+
+    Params sparams;
+    sparams.set(PARAM_IVF_SEARCHER_NPROBE, kCentroidTopK);
+    sparams.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 1.0);
+    sparams.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+    IVFSearcher searcher;
+    ASSERT_EQ(0, searcher.init(sparams));
+    ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+
+    auto ctx = searcher.create_context();
+    ctx->set_topk(kCentroidTopK);
+    ASSERT_EQ(
+        0, searcher.search_impl(query.data(),
+                                IndexQueryMeta(IndexMeta::DT_FP32, kDim), ctx));
+    ASSERT_EQ(kCentroidTopK, ctx->result().size());
+    for (uint32_t i = 0; i < kCentroidTopK; ++i)
+      EXPECT_EQ(expected[i], ctx->result()[i].key());
+    ctx.reset();
+    ASSERT_EQ(0, searcher.unload());
+    ASSERT_EQ(0, storage->close());
+  }
 }
 
 }  // namespace

@@ -13,16 +13,68 @@
 // limitations under the License.
 
 #include "db/sqlengine/planner/doc_filter.h"
+#include <new>
 #include <optional>
+#include <vector>
 #include <arrow/acero/exec_plan.h>
 #include <arrow/table.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/sqlengine/planner/invert_search.h"
 
 namespace zvec::sqlengine {
+namespace {
+
+arrow::Result<row_interpreter::ColumnBinding::Ptr> BindForwardColumn(
+    const ForwardColumn::Ptr &column) {
+  if (column->layout() == ForwardColumn::Layout::kRowId) {
+    return row_interpreter::ColumnBinding::MakeRowNumberChecked(
+        column->field(), column->length());
+  }
+  row_interpreter::ColumnBinding::BorrowedLayout layout;
+  layout.owner = column;
+  layout.arrays = &column->arrays();
+  layout.ends = &column->chunk_ends();
+  layout.stride = column->stride();
+  layout.buckets = &column->chunk_buckets();
+  layout.bucket_shift = column->bucket_shift();
+  layout.spans = &column->spans();
+  return row_interpreter::ColumnBinding::Bind(column->field(), column->data(),
+                                              std::move(layout));
+}
+
+}  // namespace
+
+arrow::Result<std::unique_ptr<row_interpreter::CompiledPredicate>>
+DocFilter::TryCompileRowPredicate(const arrow::compute::Expression &bound,
+                                  const ForwardReadView &view) try {
+  std::vector<row_interpreter::ColumnBinding::Ptr> columns;
+  columns.reserve(view.num_columns());
+  for (int i = 0; i < view.num_columns(); ++i) {
+    const auto &column = view.column(i);
+    if (!column->supports_typed_cpu_reads()) return nullptr;
+    ARROW_ASSIGN_OR_RAISE(auto binding, BindForwardColumn(column));
+    columns.push_back(std::move(binding));
+  }
+  ARROW_ASSIGN_OR_RAISE(
+      auto table, row_interpreter::TableBinding::Make(
+                      view.schema(), view.num_rows(), std::move(columns)));
+  auto predicate =
+      row_interpreter::CompiledPredicate::Compile(bound, std::move(table));
+  // The row interpreter has a fixed compilation budget. Larger queries
+  // can still be evaluated by the existing Arrow path.
+  if (predicate.status().IsNotImplemented() ||
+      predicate.status().IsCapacityError()) {
+    return nullptr;
+  }
+  return predicate;
+} catch (const std::bad_alloc &) {
+  return arrow::Status::OutOfMemory("Preparing the interpreted row predicate");
+}
 
 Status DocFilter::compute_filter() {
+  read_error_ = StatusCode::OK;
   forward_prepared_ = false;
+  interpreted_predicate_.reset();
   forward_view_.reset();
   forward_rows_ = 0;
   sealed_deletion_.reset();
@@ -40,6 +92,10 @@ Status DocFilter::compute_filter() {
   if (forward_plan_) {
     auto forward_result = arrow::acero::DeclarationToTable(*forward_plan_);
     if (!forward_result.ok()) {
+      if (forward_result.status().IsOutOfMemory()) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      forward_result.status().message());
+      }
       return Status::InternalError("Execute filter bitmap failed: ",
                                    forward_result.status().ToString());
     }
@@ -61,6 +117,10 @@ Status DocFilter::compute_filter() {
     const auto columns = query_info_->get_forward_filter_field_names();
     auto prepared = segment_->prepare_forward_read(columns, with_deletion);
     if (!prepared.ok()) {
+      if (prepared.status().IsOutOfMemory()) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      prepared.status().message());
+      }
       return Status::InternalError("Prepare forward read failed: ",
                                    prepared.status().ToString());
     }
@@ -80,11 +140,27 @@ Status DocFilter::compute_filter() {
     }
     auto bind_res = forward_filter_expr_->Bind(*schema);
     if (!bind_res.ok()) {
-      return Status::InternalError("Bind forward filter expression failed",
+      return Status::InternalError("Bind forward filter expression failed: ",
                                    bind_res.status().ToString());
     }
-    *forward_filter_expr_ = bind_res.MoveValueUnsafe();
+    auto bound = bind_res.MoveValueUnsafe();
+    if (!bound.type() || bound.type()->id() != arrow::Type::BOOL) {
+      return Status::InternalError("Forward filter expression is not boolean");
+    }
+    if (forward_view_) {
+      auto compiled = TryCompileRowPredicate(bound, *forward_view_);
+      if (!compiled.ok()) {
+        return Status::InternalError("Compile forward filter failed: ",
+                                     compiled.status().ToString());
+      }
+      interpreted_predicate_ = compiled.MoveValueUnsafe();
+    }
+    *forward_filter_expr_ = std::move(bound);
     forward_prepared_ = true;
+    // Record the backend once during preparation, outside the candidate loop.
+    LOG_DEBUG("Forward filter evaluator: segment[%d] backend[%s]",
+              segment_->id(),
+              interpreted_predicate_ ? "row_interpreter" : "arrow");
   } else if (with_deletion) {
     // Without a forward predicate the capture is only an optimization: on
     // any failure keep the segment's filter, which gives the same results.
@@ -138,9 +214,8 @@ std::optional<bool> DocFilter::get_forward_bit(uint64_t id) const {
     }
     rows_seen += arr->length();
   }
-  LOG_ERROR("ID is out or range: id[%zu] count[%zu]", (size_t)id,
-            (size_t)rows_seen);
-  return std::nullopt;
+  record_read_error(arrow::Status::IndexError("Row outside forward bitmap"));
+  return false;
 }
 
 std::optional<std::vector<uint64_t>> DocFilter::get_bf_by_keys_and_update(
@@ -175,26 +250,40 @@ std::optional<std::vector<uint64_t>> DocFilter::get_bf_by_keys_and_update(
 }
 
 std::optional<bool> DocFilter::is_matched_by_forward_filter(uint64_t id) const {
+  if (read_error_ != StatusCode::OK) return false;
+  if (interpreted_predicate_) {
+    return interpreted_predicate_->matches(static_cast<int64_t>(id));
+  }
   ExecBatchPtr exec_batch;
   if (forward_view_) {
     exec_batch = forward_view_->read_row(id);
   } else {
     const auto &columns = query_info_->get_forward_filter_field_names();
     // Literal predicates need a one-row batch but no scalar storage access.
-    exec_batch = columns.empty() ? std::make_shared<arrow::compute::ExecBatch>(
-                                       std::vector<arrow::Datum>{}, 1)
-                                 : segment_->fetch(columns, id);
+    if (columns.empty()) {
+      exec_batch = std::make_shared<arrow::compute::ExecBatch>(
+          std::vector<arrow::Datum>{}, 1);
+    } else {
+      auto result = segment_->fetch(columns, id);
+      if (!result.ok()) {
+        record_read_error(result.status());
+        return false;
+      }
+      exec_batch = std::move(*result);
+    }
   }
   if (!exec_batch) {
     LOG_ERROR("Fetch forward failed, id[%zu]", (size_t)id);
-    return std::nullopt;
+    record_read_error(arrow::Status::ExecutionError("Missing forward row"));
+    return false;
   }
   auto maybe_result = arrow::compute::ExecuteScalarExpression(
       *forward_filter_expr_, *exec_batch);
   if (!maybe_result.ok()) {
     LOG_ERROR("Execute scalar expression failed, id[%zu] err[%s]", (size_t)id,
               maybe_result.status().ToString().c_str());
-    return std::nullopt;
+    record_read_error(maybe_result.status());
+    return false;
   }
   arrow::Datum datum = maybe_result.MoveValueUnsafe();
   if (datum.is_scalar()) {
@@ -205,6 +294,5 @@ std::optional<bool> DocFilter::is_matched_by_forward_filter(uint64_t id) const {
             datum.type()->ToString().c_str());
   return std::nullopt;
 }
-
 
 }  // namespace zvec::sqlengine

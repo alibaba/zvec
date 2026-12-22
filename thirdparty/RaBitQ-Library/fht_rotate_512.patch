@@ -1,0 +1,21 @@
+--- a/src/simd/rotator_avx512.cpp
++++ b/src/simd/rotator_avx512.cpp
+@@ -5,6 +5,7 @@
+ #include <limits>
+ 
+ #include "rotator_backends.hpp"
++#include "turbo/rotate/avx512/fht/fht_rotate_512.h"
+ #include "rotator_kernels.hpp"
+ 
+ namespace rabitqlib::simd {
+@@ -143,6 +144,10 @@
+     float scale_factor,
+     const uint8_t* flip
+ ) {
++    if (::zvec::turbo::avx512::detail::try_fht_rotate_512(
++            data, rotated_data, dim, padded_dim, trunc_dim, scale_factor, flip)) {
++        return;
++    }
+     fht_rotate_impl<flip_sign_avx512, kacs_walk_avx512, kacs_walk_flip>(
+         data, rotated_data, dim, padded_dim, trunc_dim, scale_factor, flip
+     );

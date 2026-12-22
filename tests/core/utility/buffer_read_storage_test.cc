@@ -30,6 +30,9 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include <zvec/core/framework/index_format.h>
+#include <zvec/core/framework/index_unpacker.h>
+#include "utility/reusable_read_scratch.h"
 #include "utility/utility_params.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
@@ -81,6 +84,65 @@ class BufferReadStorageTest : public testing::Test {
   std::string file_path_{"buffer_read_storage_warmup_test_file"};
   std::string payload_;
 };
+
+TEST(IndexFormatTest, SectionRangesEndAtTheNextHeaderOrContainerEnd) {
+  constexpr size_t start = 32;
+  constexpr size_t total = 128;
+  IndexFormat::MetaFooter footer{};
+  footer.next_meta_header_offset = 96;
+  EXPECT_TRUE(footer.contains_range(start, total, 56, 8));
+  EXPECT_FALSE(footer.contains_range(start, total, 56, 9));
+  EXPECT_FALSE(footer.contains_range(start, total, 65, 0));
+
+  for (size_t next : {start - 1, start, total + 1}) {
+    SCOPED_TRACE(next);
+    footer.next_meta_header_offset = next;
+    EXPECT_FALSE(footer.contains_range(start, total, 0, 1));
+  }
+
+  footer.next_meta_header_offset = 0;
+  EXPECT_TRUE(footer.contains_range(start, total, 88, 8));
+  EXPECT_FALSE(footer.contains_range(start, total, 88, 9));
+}
+
+TEST_F(BufferReadStorageTest, PackedLimitsApplyToBothReaders) {
+  for (const char *backend : {"BufferReadStorage", "MMapFileReadStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_TRUE(storage);
+    ailego::Params params;
+    params.set(BUFFER_READ_STORAGE_WARMUP_MODE,
+               BUFFER_READ_STORAGE_WARMUP_NONE);
+    params.set(MMAPFILE_READ_STORAGE_MEMORY_LOCKED, true);
+    params.set(MMAPFILE_READ_STORAGE_MEMORY_WARMUP, true);
+    const auto packed = IndexUnpacker::Limits::Packed(2, 32, 4096);
+    params.set(READ_STORAGE_UNPACK_LIMITS, packed);
+    ASSERT_EQ(0, storage->init(params));
+    ASSERT_EQ(0, storage->open(file_path_, false));
+
+    auto too_few_segments = packed;
+    too_few_segments.max_segments = 1;
+    auto small_directory = packed;
+    small_directory.max_directory_bytes = 1;
+    auto small_version = packed;
+    small_version.max_version_bytes = 1;
+    for (const auto &limits :
+         {too_few_segments, small_directory, small_version}) {
+      params.set(READ_STORAGE_UNPACK_LIMITS, limits);
+      ASSERT_EQ(0, storage->init(params));
+      EXPECT_EQ(IndexError_NoMemory, storage->open(file_path_, false));
+      auto segment = storage->get("payload");
+      ASSERT_TRUE(segment);
+      std::array<char, 32> actual{};
+      EXPECT_EQ(actual.size(), segment->fetch(0, actual.data(), actual.size()));
+      EXPECT_EQ(0, std::memcmp(payload_.data(), actual.data(), actual.size()));
+    }
+    params.set(READ_STORAGE_UNPACK_LIMITS, "invalid");
+    EXPECT_EQ(IndexError_InvalidArgument, storage->init(params));
+    ASSERT_EQ(0, storage->init({}));
+    EXPECT_EQ(0, storage->open(file_path_, false));
+  }
+}
 
 TEST_F(BufferReadStorageTest, NoneDefersPagePopulationUntilFirstRead) {
   auto storage = create_storage(BUFFER_READ_STORAGE_WARMUP_NONE);
@@ -285,31 +347,70 @@ TEST_F(BufferReadStorageTest, BorrowedReadAvoidsOwningHandleOnResidentPage) {
 }
 
 TEST_F(BufferReadStorageTest, CrossPageReadReusesExclusiveScratchAtFullBudget) {
-  auto storage = create_storage(BUFFER_READ_STORAGE_WARMUP_SEQUENTIAL);
-  ASSERT_EQ(0, storage->open(file_path_, false));
-  auto segment = storage->get("payload");
-  const size_t offset = ailego::kVectorPageSize - segment->data_offset() + 1;
-  const size_t length = ailego::kVectorPageSize;
-  IndexStorage::MemoryBlock block;
-  ASSERT_EQ(length, segment->read(offset, block, length));
-  ASSERT_EQ(IndexStorage::MemoryBlock::MBT_REUSABLE_SCRATCH, block.type_);
-  const void *scratch = block.data();
-  auto copy = block;
-  std::array<IndexStorage::MemoryBlock, 5> pins;
-  for (size_t i = 0; i < pins.size(); ++i) {
-    ASSERT_EQ(1u, segment->read(std::min(i * ailego::kVectorPageSize,
-                                         payload_.size() - 1),
-                                pins[i], 1));
+  constexpr size_t kAlign = 4096UL;
+  for (bool large : {false, true}) {
+    SCOPED_TRACE(large ? "large_shared_copy" : "small_deep_copy");
+    size_t length = ailego::kVectorPageSize;
+    if (large) {
+      if (2 * ailego::kVectorPageSize > ReusableReadScratch::kMaxBytes) {
+        continue;
+      }
+      length = 2 * ailego::kVectorPageSize + 128;
+      size_t aligned = (length + (kAlign - 1UL)) & ~(kAlign - 1UL);
+      if (aligned > ReusableReadScratch::kMaxBytes) {
+        length = 2 * ailego::kVectorPageSize;
+        aligned = (length + (kAlign - 1UL)) & ~(kAlign - 1UL);
+      }
+      if (aligned > ReusableReadScratch::kMaxBytes) continue;
+      ASSERT_GE(aligned, 2 * ailego::kVectorPageSize);
+      ASSERT_LE(aligned, ReusableReadScratch::kMaxBytes);
+    }
+
+    auto storage = create_storage(BUFFER_READ_STORAGE_WARMUP_SEQUENTIAL);
+    ASSERT_EQ(0, storage->open(file_path_, false));
+    auto segment = storage->get("payload");
+    const size_t offset =
+        large ? 1u : (ailego::kVectorPageSize - segment->data_offset() + 1);
+    ASSERT_LE(offset + 7 + length, payload_.size());
+
+    IndexStorage::MemoryBlock block;
+    ASSERT_EQ(length, segment->read(offset, block, length));
+    ASSERT_EQ(IndexStorage::MemoryBlock::MBT_REUSABLE_SCRATCH, block.type_);
+    const void *scratch = block.data();
+    EXPECT_TRUE(block.can_reuse_scratch(length, kAlign));
+
+    IndexStorage::MemoryBlock copy;
+    if (large) {
+      // Shared-copy >=2-page block blocks writable reuse only while a copy is
+      // alive, then recovers in-place reuse once the caller is sole reader.
+      auto alias = block;
+      EXPECT_EQ(scratch, alias.data());
+      EXPECT_FALSE(block.can_reuse_scratch(length, kAlign));
+      alias.reset();
+      EXPECT_TRUE(block.can_reuse_scratch(length, kAlign));
+    } else {
+      copy = block;
+    }
+
+    std::array<IndexStorage::MemoryBlock, 5> pins;
+    for (size_t i = 0; i < pins.size(); ++i) {
+      ASSERT_EQ(1u, segment->read(std::min(i * ailego::kVectorPageSize,
+                                           payload_.size() - 1),
+                                  pins[i], 1));
+    }
+    auto &pool = ailego::PoolPayloadBudget::get_instance();
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.available());
+    const size_t charged = pool.external_used();
+    ASSERT_EQ(length, segment->read(offset + 7, block, length));
+    EXPECT_EQ(scratch, block.data());
+    EXPECT_EQ(charged, pool.external_used());
+    EXPECT_EQ(0,
+              std::memcmp(payload_.data() + offset + 7, block.data(), length));
+    if (!large) {
+      EXPECT_EQ(0, std::memcmp(payload_.data() + offset, copy.data(), length));
+    }
   }
-  auto &pool = ailego::PoolPayloadBudget::get_instance();
-  ailego::MemoryReservation pressure;
-  pressure.add(pool.available());
-  const size_t charged = pool.external_used();
-  ASSERT_EQ(length, segment->read(offset + 7, block, length));
-  EXPECT_EQ(scratch, block.data());
-  EXPECT_EQ(charged, pool.external_used());
-  EXPECT_EQ(0, std::memcmp(payload_.data() + offset + 7, block.data(), length));
-  EXPECT_EQ(0, std::memcmp(payload_.data() + offset, copy.data(), length));
 }
 
 TEST_F(BufferReadStorageTest, MemoryBlockPinsUntilReset) {

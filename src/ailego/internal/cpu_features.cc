@@ -22,6 +22,10 @@
 #include <cpuid.h>
 #endif
 
+#if defined(AILEGO_MACOS_X86_64)
+#include <sys/sysctl.h>
+#endif
+
 #if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
 #ifndef HWCAP_ASIMD
@@ -43,27 +47,34 @@ namespace internal {
 //        architecture-instruction-set-extensions-programming-reference.pdf
 //
 
+// CPUID.1:ECX must advertise both XSAVE hardware and CR4.OSXSAVE.
+constexpr uint32_t kXsaveFlags = (1u << 26) | (1u << 27);
+
 CpuFeatures::CpuFlags CpuFeatures::flags_;
 
+CpuFeatures::CpuFlags::CpuFlags() {
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
-CpuFeatures::CpuFlags::CpuFlags()
-    : L1_ECX(0), L1_EDX(0), L7_EBX(0), L7_ECX(0), L7_EDX(0) {
-  int l1[4] = {0, 0, 0, 0};
-  int l7[4] = {0, 0, 0, 0};
-
-  __cpuidex(l1, 1, 0);
-  __cpuidex(l7, 7, 0);
-  L1_ECX = l1[2];
-  L1_EDX = l1[3];
-  L7_EBX = l7[1];
-  L7_ECX = l7[2];
-  L7_EDX = l7[3];
-}
+  int regs[4];
+  __cpuidex(regs, 0, 0);
+  const auto max_leaf = static_cast<uint32_t>(regs[0]);
+  if (max_leaf >= 1) {
+    __cpuidex(regs, 1, 0);
+    L1_ECX = regs[2];
+    L1_EDX = regs[3];
+  }
+  if (max_leaf >= 7) {
+    __cpuidex(regs, 7, 0);
+    L7_EBX = regs[1];
+    L7_ECX = regs[2];
+    L7_EDX = regs[3];
+  }
+  __cpuidex(regs, static_cast<int>(0x80000000u), 0);
+  if (static_cast<uint32_t>(regs[0]) >= 0x80000001u) {
+    __cpuidex(regs, static_cast<int>(0x80000001u), 0);
+    EXT_L1_ECX = regs[2];
+  }
 #elif defined(__x86_64__) || defined(__i386__)
-CpuFeatures::CpuFlags::CpuFlags()
-    : L1_ECX(0), L1_EDX(0), L7_EBX(0), L7_ECX(0), L7_EDX(0) {
   uint32_t eax, ebx, ecx, edx;
-
   if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
     L1_ECX = ecx;
     L1_EDX = edx;
@@ -74,15 +85,45 @@ CpuFeatures::CpuFlags::CpuFlags()
     L7_ECX = ecx;
     L7_EDX = edx;
   }
-}
-#else
-CpuFeatures::CpuFlags::CpuFlags()
-    : L1_ECX(0), L1_EDX(0), L7_EBX(0), L7_ECX(0), L7_EDX(0) {}
+  if (__get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx)) {
+    EXT_L1_ECX = ecx;
+  }
 #endif
+
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || \
+    defined(__x86_64__)
+  // Only execute XGETBV when the CPU supports AVX and the OS enables XSAVE.
+  constexpr uint32_t avx_xsave = (1u << 28) | kXsaveFlags;
+  if ((L1_ECX & avx_xsave) != avx_xsave) return;
+#if defined(_MSC_VER)
+  const auto xcr0 = _xgetbv(0);
+#else
+  uint32_t xcr0, high;
+  __asm__ volatile("xgetbv" : "=a"(xcr0), "=d"(high) : "c"(0));
+#endif
+  AVX = (xcr0 & 0x6u) == 0x6u;  // XMM and YMM
+  if (!AVX || !(L7_EBX & (1u << 16))) return;
+  AVX512F = (xcr0 & 0xe0u) == 0xe0u;  // opmask and ZMM
+#if defined(AILEGO_MACOS_X86_64)
+  // Darwin can enable ZMM registers lazily after the first AVX-512 instruction.
+  if (!AVX512F) {
+    int enabled = 0;
+    size_t bytes = sizeof(enabled);
+    AVX512F = sysctlbyname("hw.optional.avx512f", &enabled, &bytes, nullptr,
+                           0) == 0 &&
+              bytes == sizeof(enabled) && enabled != 0;
+  }
+#endif
+#endif
+}
+
+bool CpuFeatures::LZCNT() {
+  return !!(flags_.EXT_L1_ECX & (1u << 5));
+}
 
 //! 16-bit FP conversions
 bool CpuFeatures::F16C() {
-  return !!(flags_.L1_ECX & (1u << 29));
+  return flags_.AVX && (flags_.L1_ECX & (1u << 29));
 }
 
 //! Multimedia Extensions
@@ -122,92 +163,92 @@ bool CpuFeatures::SSE4_2() {
 
 //! Advanced Vector Extensions
 bool CpuFeatures::AVX() {
-  return !!(flags_.L1_ECX & (1u << 28));
+  return flags_.AVX;
 }
 
 //! Advanced Vector Extensions 2
 bool CpuFeatures::AVX2() {
-  return !!(flags_.L7_EBX & (1u << 5));
+  return flags_.AVX && (flags_.L7_EBX & (1u << 5));
 }
 
 //! AVX-512 Foundation
 bool CpuFeatures::AVX512F() {
-  return !!(flags_.L7_EBX & (1u << 16));
+  return flags_.AVX512F;
 }
 
 //! AVX-512 DQ (Double/Quad granular) Instructions
 bool CpuFeatures::AVX512DQ() {
-  return !!(flags_.L7_EBX & (1u << 17));
+  return flags_.AVX512F && (flags_.L7_EBX & (1u << 17));
 }
 
 //! AVX-512 Prefetch
 bool CpuFeatures::AVX512PF() {
-  return !!(flags_.L7_EBX & (1u << 26));
+  return flags_.AVX512F && (flags_.L7_EBX & (1u << 26));
 }
 
 //! AVX-512 Exponential and Reciprocal
 bool CpuFeatures::AVX512ER() {
-  return !!(flags_.L7_EBX & (1u << 27));
+  return flags_.AVX512F && (flags_.L7_EBX & (1u << 27));
 }
 
 //! AVX-512 Conflict Detection
 bool CpuFeatures::AVX512CD() {
-  return !!(flags_.L7_EBX & (1u << 28));
+  return flags_.AVX512F && (flags_.L7_EBX & (1u << 28));
 }
 
 //! AVX-512 BW (Byte/Word granular) Instructions
 bool CpuFeatures::AVX512BW() {
-  return !!(flags_.L7_EBX & (1u << 30));
+  return flags_.AVX512F && (flags_.L7_EBX & (1u << 30));
 }
 
 //! AVX-512 VL (128/256 Vector Length) Extensions
 bool CpuFeatures::AVX512VL() {
-  return !!(flags_.L7_EBX & (1u << 31));
+  return flags_.AVX512F && (flags_.L7_EBX & (1u << 31));
 }
 
 //! AVX-512 Integer Fused Multiply-Add instructions
 bool CpuFeatures::AVX512_IFMA() {
-  return !!(flags_.L7_EBX & (1u << 21));
+  return flags_.AVX512F && (flags_.L7_EBX & (1u << 21));
 }
 
 //! AVX512 Vector Bit Manipulation instructions
 bool CpuFeatures::AVX512_VBMI() {
-  return !!(flags_.L7_ECX & (1u << 1));
+  return flags_.AVX512F && (flags_.L7_ECX & (1u << 1));
 }
 
 //! Additional AVX512 Vector Bit Manipulation Instructions
 bool CpuFeatures::AVX512_VBMI2() {
-  return !!(flags_.L7_ECX & (1u << 6));
+  return flags_.AVX512F && (flags_.L7_ECX & (1u << 6));
 }
 
 //! Vector Neural Network Instructions
 bool CpuFeatures::AVX512_VNNI() {
-  return !!(flags_.L7_ECX & (1u << 11));
+  return flags_.AVX512F && (flags_.L7_ECX & (1u << 11));
 }
 
 //! Support for VPOPCNT[B,W] and VPSHUF-BITQMB instructions
 bool CpuFeatures::AVX512_BITALG() {
-  return !!(flags_.L7_ECX & (1u << 12));
+  return flags_.AVX512F && (flags_.L7_ECX & (1u << 12));
 }
 
 //! POPCNT for vectors of DW/QW
 bool CpuFeatures::AVX512_VPOPCNTDQ() {
-  return !!(flags_.L7_ECX & (1u << 14));
+  return flags_.AVX512F && (flags_.L7_ECX & (1u << 14));
 }
 
 //! AVX-512 Neural Network Instructions
 bool CpuFeatures::AVX512_4VNNIW() {
-  return !!(flags_.L7_EDX & (1u << 2));
+  return flags_.AVX512F && (flags_.L7_EDX & (1u << 2));
 }
 
 //! AVX-512 Multiply Accumulation Single precision
 bool CpuFeatures::AVX512_4FMAPS() {
-  return !!(flags_.L7_EDX & (1u << 3));
+  return flags_.AVX512F && (flags_.L7_EDX & (1u << 3));
 }
 
 //! AVX-512 FP16 instructions
 bool CpuFeatures::AVX512_FP16() {
-  return !!(flags_.L7_EDX & (1u << 23));
+  return flags_.AVX512F && (flags_.L7_EDX & (1u << 23));
 }
 
 //! CMPXCHG8 instruction
@@ -227,7 +268,7 @@ bool CpuFeatures::PCLMULQDQ() {
 
 //! Carry-Less Multiplication Double Quadword
 bool CpuFeatures::VPCLMULQDQ() {
-  return !!(flags_.L7_ECX & (1u << 10));
+  return flags_.AVX && (flags_.L7_ECX & (1u << 10));
 }
 
 //! CMOV instructions (plus FCMOVcc, FCOMI with FPU)
@@ -250,14 +291,14 @@ bool CpuFeatures::POPCNT() {
   return !!(flags_.L1_ECX & (1u << 23));
 }
 
-//! XSAVE/XRSTOR/XSETBV/XGETBV instructions
+//! OS-enabled XSAVE/XRSTOR/XGETBV instructions
 bool CpuFeatures::XSAVE() {
-  return !!(flags_.L1_ECX & (1u << 26));
+  return (flags_.L1_ECX & kXsaveFlags) == kXsaveFlags;
 }
 
 //! Fused multiply-add
 bool CpuFeatures::FMA() {
-  return !!(flags_.L1_ECX & (1u << 12));
+  return flags_.AVX && (flags_.L1_ECX & (1u << 12));
 }
 
 //! ADCX and ADOX instructions
@@ -277,7 +318,7 @@ bool CpuFeatures::AES() {
 
 //! Vector AES
 bool CpuFeatures::VAES() {
-  return !!(flags_.L7_ECX & (1u << 9));
+  return flags_.AVX && (flags_.L7_ECX & (1u << 9));
 }
 
 //! RDSEED instruction

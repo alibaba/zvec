@@ -86,7 +86,8 @@ int VamanaAlgorithm<EntityType>::add_node(node_id_t id, VamanaContext *ctx) {
 // applies RobustPrune with the configured target alpha.
 // ============================================================================
 template <typename EntityType>
-int VamanaAlgorithm<EntityType>::refine_graph(VamanaContext *ctx, float alpha) {
+int VamanaAlgorithm<EntityType>::refine_graph(
+    VamanaContext *ctx, float alpha, const std::atomic<bool> *stop_flag) {
   if (ctx == nullptr) return IndexError_InvalidArgument;
   int ret = entity_.ensure_dist_storage();
   if (ailego_unlikely(ret != 0)) {
@@ -100,6 +101,8 @@ int VamanaAlgorithm<EntityType>::refine_graph(VamanaContext *ctx, float alpha) {
 
   ctx->check_need_adjuct_ctx(n);
   for (node_id_t id = 0; id < n; ++id) {
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+      return IndexError_Canceled;
     if (entity_.get_key(id) == kInvalidKey) continue;
     if (entity_.get_vector(id) == nullptr) continue;
     ret = refine_node(id, alpha, ctx);
@@ -154,9 +157,7 @@ int VamanaAlgorithm<EntityType>::search(VamanaContext *ctx) const {
 //   dual_heap_greedy_search:  Construction, filtered queries and BufferPool.
 //                             Uses get_vector_typed with MemBlock wrappers.
 //
-// The fast path accepts either BlockHeap or LinearPool as `HeapType`.
-// Both expose reset(capacity, block_size) / push_block(dists, ids, n);
-// LinearPool adapts via push_block and ignores the block_size hint.
+// The fast path expands the nearest pending candidate in the selected pool.
 // ============================================================================
 
 // Prefetch all cache lines covering a packed contiguous graph row.
@@ -541,9 +542,7 @@ int VamanaAlgorithm<EntityType>::greedy_search(node_id_t entry_point,
     }
   } else {
     // Fast pool-based path for mmap/contiguous entities that support
-    // direct pointer access. BlockHeap (AVX2) or LinearPool (scalar)
-    // are used for top-k tracking. BufferPool entities fall back to
-    // dual_heap_greedy_search since they lack direct pointer access.
+    // direct pointer access. BufferPool entities use dual_heap_greedy_search.
     if constexpr (std::is_same_v<MemBlockType, MmapMemoryBlock>) {
       const bool dispatched =
           dispatch_visit_filter(ctx->visit_filter(), [&](auto visit) {

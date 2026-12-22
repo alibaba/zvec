@@ -206,8 +206,10 @@ IndexProvider::Pointer IvfRabitqStreamer::create_provider() const {
     return Provider::Pointer();
   }
 
-  auto *provider = new (std::nothrow)
-      IvfRabitqIndexProvider(meta_, entity_, "IvfRabitqStreamer");
+  const bool budget_workspace =
+      storage_ && storage_->vec_buffer_pool() != nullptr;
+  auto *provider = new (std::nothrow) IvfRabitqIndexProvider(
+      meta_, entity_, "IvfRabitqStreamer", budget_workspace);
   if (!provider) {
     LOG_ERROR("Failed to alloc IvfRabitqIndexProvider");
     return Provider::Pointer();

@@ -16,6 +16,7 @@
 #pragma once
 
 
+#include <atomic>
 #include <rocksdb/utilities/checkpoint.h>
 #include "inverted_column_indexer.h"
 
@@ -37,8 +38,14 @@ class InvertedIndexer {
 
 
   virtual ~InvertedIndexer() {
-    rocksdb_context_.close();
-    LOG_INFO("Closed %s", id().c_str());
+    try {
+      rocksdb_context_.close();
+    } catch (...) {
+    }
+    try {
+      LOG_INFO("Closed %s", id().c_str());
+    } catch (...) {
+    }
   }
 
 
@@ -46,14 +53,10 @@ class InvertedIndexer {
                            const std::string &working_dir,
                            const bool create_dir_if_missing,
                            const std::vector<FieldSchema> &fields,
-                           bool read_only, Status *open_status = nullptr) {
+                           bool read_only) {
     Ptr indexer =
         std::make_shared<InvertedIndexer>(collection_name, working_dir, fields);
-    auto status = indexer->open(create_dir_if_missing, read_only);
-    if (open_status != nullptr) {
-      *open_status = status;
-    }
-    if (status.ok()) {
+    if (indexer->open(create_dir_if_missing, read_only).ok()) {
       return indexer;
     } else {
       return nullptr;
@@ -74,7 +77,17 @@ class InvertedIndexer {
 
   Status create_snapshot(const std::string &snapshot_dir);
 
-  Status seal();
+  Status seal(const std::vector<std::string> &field_names = {},
+              std::atomic<bool> *stop_flag = nullptr);
+
+  bool has_sealed_column() const {
+    for (const auto &entry : indexers_) {
+      if (entry.second && entry.second->is_sealed()) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   Status create_column_indexer(const FieldSchema &field);
 
@@ -98,6 +111,9 @@ class InvertedIndexer {
   using FILE = ailego::File;
 
   Status open(bool create_dir_if_missing, bool read_only);
+
+  void append_column_families(const FieldSchema &field,
+                              std::vector<std::string> &names) const;
 
   inline bool allow_range_optimization(const FieldSchema &field) const {
     bool not_allowed =

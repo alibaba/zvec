@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -52,6 +53,9 @@ struct StorageOptions {
 struct MergeOptions {
   uint32_t write_concurrency = 1;
   ailego::ThreadPool *pool = nullptr;
+  // For unpublished destinations. On cancellation, discard the partial index.
+  // The flag must outlive the synchronous merge and its workers.
+  std::atomic<bool> *stop_flag = nullptr;
 };
 
 using IndexMeta = core::IndexMeta;
@@ -188,32 +192,6 @@ struct PqQuantizerParam : public QuantizerParam {
       const ailego::JsonObject &json_obj) override;
 };
 
-//! RaBitQ parameters for the standard HNSW and IVF indexes. Rotation is
-//! intrinsic to RaBitQ; enable_rotate does not request a separate preprocessing
-//! stage.
-struct RabitqQuantizerParam : public QuantizerParam {
-  int total_bits = kDefaultRabitqTotalBits;
-  int num_clusters = 16;
-  int sample_count = 0;  // 0 trains on all provider vectors
-  int niters = 20;
-
-  explicit RabitqQuantizerParam(int bits = kDefaultRabitqTotalBits)
-      : QuantizerParam(QuantizerType::kRabitq), total_bits(bits) {}
-
-  QuantizerParam::Pointer clone() const override {
-    return std::make_shared<RabitqQuantizerParam>(*this);
-  }
-
-  //! Shared Turbo configuration, independent of the index algorithm.
-  ailego::Params to_params() const;
-
- protected:
-  ailego::JsonObject serialize_to_json_object(
-      bool omit_empty_value = false) const override;
-  bool deserialize_from_json_object(
-      const ailego::JsonObject &json_obj) override;
-};
-
 // preprocessor
 enum class PreprocessorType {
   kNone,
@@ -336,9 +314,6 @@ struct ZVEC_CORE_API IVFQueryParam : public BaseIndexQueryParam {
   ~IVFQueryParam() override;
 
   int nprobe = kDefaultIvfNumProbes;
-  // Turbo IVF RaBitQ only. Defaults preserve the v3 estimator.
-  bool rabitq_pruning = true;
-  bool rabitq_reuse_coarse_dot = false;
   std::shared_ptr<BaseIndexQueryParam> l1_query_param = nullptr;
   std::shared_ptr<BaseIndexQueryParam> l2_query_param = nullptr;
 

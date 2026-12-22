@@ -19,7 +19,6 @@
 #include "diskann_index_provider.h"
 #include "diskann_indexer.h"
 #include "diskann_params.h"
-#include "diskann_quantizer.h"
 
 namespace zvec {
 namespace core {
@@ -69,7 +68,7 @@ int DiskAnnStreamer::init(const IndexMeta &meta,
 
   // Commit only after every value has been validated. A failed re-init must
   // leave either the previous valid configuration or STATE_INIT untouched.
-  configured_meta_ = meta;
+  meta_ = meta;
   params_ = search_params;
   list_size_ = list_size;
   cache_nodes_num_ = cache_nodes_num;
@@ -95,7 +94,6 @@ int DiskAnnStreamer::cleanup() {
   LOG_INFO("Begin DiskAnnStreamer:cleanup");
 
   unload();
-  configured_meta_.clear();
   params_.clear();
   data_quantizer_.reset();
   list_size_ = 200;
@@ -142,41 +140,26 @@ int DiskAnnStreamer::open(IndexStorage::Pointer storage) {
     return ret;
   }
 
-#if !RABITQ_SUPPORTED
-  if (meta_.quantizer_name() == "RabitqQuantizer")
-    return IndexError_Unsupported;
-#endif
-  // Candidate codes are selected from disk. Full vectors must match the
-  // configured query and fetch layout, including any converter's reformer.
-  if (meta_.dimension() != configured_meta_.dimension() ||
-      meta_.data_type() != configured_meta_.data_type() ||
-      meta_.element_size() != configured_meta_.element_size() ||
-      meta_.metric_name() != configured_meta_.metric_name() ||
-      meta_.reformer_name() != configured_meta_.reformer_name()) {
-    return IndexError_Mismatch;
-  }
   ret = entity_.load(meta_, storage);
   if (ret != 0) {
     LOG_INFO("Searcher Entity Load Failed");
     return ret;
   }
 
-  // Construct the quantizer from the persisted meta buffer here; the entity
-  // only owns the bytes and the indexer receives the ready-to-use quantizer.
-  // The implementation is resolved from the meta buffer header, so any
-  // supported quantize type (PQ today, others later) plugs in transparently.
-  DiskAnnSearcherEntity::QuantizerMetaBuffer quantizer_meta_buffer;
-  ret = entity_.read_pq_quantizer_meta_buffer(&quantizer_meta_buffer);
-  if (ret != 0) {
-    LOG_ERROR("Read quantizer meta buffer failed, ret=%d", ret);
-    return ret;
-  }
-  auto quantizer = DiskAnnQuantizer::create_quantizer_from_meta_buffer(
-      quantizer_meta_buffer.bytes, meta_,
-      static_cast<uint32_t>(entity_.pq_chunk_num()),
-      entity_.legacy_pq_layout());
-  if (!quantizer) {
-    return IndexError_NoExist;
+  turbo::Quantizer::Pointer quantizer;
+  {
+    // Release the serialized bytes and their reservation before indexer init.
+    DiskAnnSearcherEntity::QuantizerMetaBuffer quantizer_meta_buffer;
+    ret = entity_.read_pq_quantizer_meta_buffer(&quantizer_meta_buffer);
+    if (ret != 0) {
+      LOG_ERROR("Read quantizer meta buffer failed, ret=%d", ret);
+      return ret;
+    }
+    ret = DiskAnnUtil::load_quantizer(
+        quantizer_meta_buffer.bytes, meta_,
+        static_cast<uint32_t>(entity_.pq_chunk_num()),
+        entity_.legacy_pq_layout(), entity_.uses_buffer_pool(), &quantizer);
+    if (ret != 0) return ret == IndexError_NoMemory ? ret : IndexError_NoExist;
   }
 
   diskann_indexer_ = std::make_shared<DiskAnnIndexer>(meta_);
@@ -547,8 +530,9 @@ IndexSearcher::Provider::Pointer DiskAnnStreamer::create_provider() const {
     return nullptr;
   }
   std::unique_ptr<DiskAnnIndexProvider> provider(
-      new (std::nothrow) DiskAnnIndexProvider(
-          meta_, measure_, entity, diskann_indexer_, "DiskAnnStreamer"));
+      new (std::nothrow)
+          DiskAnnIndexProvider(meta_, measure_, entity, diskann_indexer_,
+                               "DiskAnnStreamer", entity_.uses_buffer_pool()));
   if (!provider || !provider->ready()) {
     LOG_ERROR("Failed to initialize DiskAnn provider dependencies");
     return nullptr;

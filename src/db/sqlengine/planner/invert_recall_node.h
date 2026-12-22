@@ -26,15 +26,24 @@ namespace zvec::sqlengine {
 class InvertRecallNode : public std::enable_shared_from_this<InvertRecallNode> {
  public:
   InvertRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
-                   int batch_size)
+                   int batch_size, bool need_extra_columns = true)
       : segment_(std::move(segment)),
         query_info_(std::move(query_info)),
-        // need fetch for forward filter, order by
-        fetched_columns_(query_info_->get_all_fetched_scalar_field_names()),
+        fetched_columns_(need_extra_columns
+                             ? query_info_->get_all_fetched_scalar_field_names()
+                             : query_info_->get_selected_scalar_field_names()),
         seg_filter_(segment_->get_filter()),
         batch_size_(batch_size) {
     auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
-    schema_ = table->schema();
+    if (!table.ok()) {
+      schema_status_ = table.status();
+      return;
+    }
+    schema_ = (*table)->schema();
+  }
+
+  const arrow::Status &schema_status() const {
+    return schema_status_;
   }
 
   //! get schema
@@ -58,6 +67,7 @@ class InvertRecallNode : public std::enable_shared_from_this<InvertRecallNode> {
   const std::vector<std::string> &fetched_columns_;
   IndexFilter::Ptr seg_filter_;
   int batch_size_;
+  arrow::Status schema_status_;
   std::shared_ptr<arrow::Schema> schema_;
 };
 

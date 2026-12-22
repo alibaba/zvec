@@ -13,22 +13,74 @@
 // limitations under the License.
 #include "stratified_cluster_trainer.h"
 #include <cmath>
+#include <type_traits>
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_helper.h>
+#include "utility/ordinal_access_holder.h"
 #include "cluster_params.h"
+#include "cluster_sample.h"
 #include "holder_cluster.h"
+#include "workspace_cluster.h"
 
 namespace zvec {
 namespace core {
+
+namespace {
+// Mounted multi-level clusters retain row pointers until classification
+// finishes. Keep the contiguous fallback buffer charged for that lifetime.
+class TrainingFeatures : public CoherentIndexFeatures {
+ public:
+  explicit TrainingFeatures(const IndexMeta &meta)
+      : CoherentIndexFeatures(meta) {}
+  void reserve(size_t count) {
+    if (!element_size() || count > SIZE_MAX / element_size())
+      throw std::bad_alloc();
+    rows_.reserve(count * element_size());
+  }
+  void emplace(const void *data) {
+    const auto *row = static_cast<const uint8_t *>(data);
+    rows_.insert(rows_.end(), row, row + element_size());
+    mount(rows_.data(), rows_.size());
+  }
+  void replace(size_t i, const void *data) {
+    std::memcpy(rows_.data() + i * element_size(), data, element_size());
+  }
+
+ private:
+  ailego::BudgetedVector<uint8_t> rows_;
+};
+
+// Recursively release temporary row-pointer vectors and their capacity before
+// mounted features are released or the trained centroid tree is published.
+void ClearTreeSimilars(IndexCluster::CentroidList &cents) {
+  for (auto &centroid : cents) {
+    std::vector<const void *>().swap(*centroid.mutable_similars());
+    if (!centroid.subitems().empty()) {
+      ClearTreeSimilars(*centroid.mutable_subitems());
+    }
+  }
+}
+}  // namespace
 
 const std::string StratifiedClusterTrainer::SEP_TOKEN = "*";
 const std::string StratifiedClusterTrainer::DEFAULT_CLUSTER_CLASS =
     "OptKmeansCluster";
 
 int StratifiedClusterTrainer::init_params(const ailego::Params &params) {
+  sample_count_ = 0u;
+  sample_ratio_ = 0.0f;
+  thread_count_ = 0u;
+  cluster_auto_tuning_ = false;
+  suggest_centriod_cnt_ = 0u;
+  class_name_.clear();
+  cluster_class_.clear();
+  centroid_num_vec_.clear();
+  cluster_params_.clear();
+
   params.get(STRATIFIED_TRAINER_SAMPLE_COUNT, &sample_count_);
   params.get(STRATIFIED_TRAINER_SAMPLE_RATIO, &sample_ratio_);
   params.get(STRATIFIED_TRAINER_THREAD_COUNT, &thread_count_);
@@ -75,6 +127,16 @@ int StratifiedClusterTrainer::init_params(const ailego::Params &params) {
 
 int StratifiedClusterTrainer::init(const IndexMeta &index_meta,
                                    const ailego::Params &params) {
+  // Invalidate any previous configuration's published model before installing
+  // a new configuration so a failed train() cannot publish stale centroids
+  // under the new metadata.
+  cluster_ = nullptr;
+  IndexCluster::CentroidList().swap(centroids_);
+  centroid_memory_ = {};
+  stats_.set_trained_count(0u);
+  stats_.set_discarded_count(0u);
+  stats_.set_trained_costtime(0u);
+
   int err = init_params(params);
   if (err != 0) {
     LOG_ERROR("init params failed, errno:%d,%s", err, IndexError::What(err));
@@ -135,12 +197,26 @@ int StratifiedClusterTrainer::init(const IndexMeta &index_meta,
 
 int StratifiedClusterTrainer::cleanup() {
   cluster_ = nullptr;
-  centroids_.clear();
+  IndexCluster::CentroidList().swap(centroids_);
+  centroid_memory_ = {};
+  meta_.clear();
+  sample_count_ = 0u;
+  sample_ratio_ = 0.0f;
+  thread_count_ = 0u;
+  cluster_auto_tuning_ = false;
+  suggest_centriod_cnt_ = 0u;
+  class_name_.clear();
+  cluster_class_.clear();
+  centroid_num_vec_.clear();
+  cluster_params_.clear();
+  stats_.set_trained_count(0u);
+  stats_.set_discarded_count(0u);
+  stats_.set_trained_costtime(0u);
   return 0;
 }
 
 int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
-                                    IndexHolder::Pointer holder) {
+                                    IndexHolder::Pointer holder) try {
   ailego::ElapsedTime timer;
   if (!holder) {
     return IndexError_InvalidArgument;
@@ -175,13 +251,30 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
     train_sample_count = std::max(train_sample_count, ratio_sample_count);
   }
 
-  centroids_.clear();
+  // Input belongs to the first level. An explicit child-only budget must
+  // not change how the parent acquires its rows.
+  const bool budgeted = ailego::MemoryLimitPool::get_instance().capacity() &&
+                        !cluster_params_.empty() &&
+                        UsesClusterBudget(cluster_params_.front());
+  auto *streaming_cluster = dynamic_cast<HolderCluster *>(cluster_.get());
+  if (budgeted && streaming_cluster && train_sample_count &&
+      train_sample_count < holder_count) {
+    auto sample = std::make_shared<ClusterSample>();
+    int ret = sample->collect(
+        std::move(holder), train_sample_count,
+        cluster_params_.front().get_as_string(CLUSTER_TRAINING_STORAGE_PATH));
+    if (ret != 0) return ret;
+    holder = std::move(sample);
+    train_sample_count = 0;
+  }
+  ailego::MemoryReservation candidate_memory;
+  IndexCluster::CentroidList candidate;
+  size_t trained_count = holder->count();
   int result = IndexError_NotImplemented;
   // Reservoir sampling preserves every row in input order when its capacity
   // covers the known corpus. Such a request is full training, too.
-  if (has_known_count &&
-      (train_sample_count == 0 || train_sample_count >= holder_count)) {
-    auto streaming_cluster = dynamic_cast<HolderCluster *>(cluster_.get());
+  if (trained_count != SIZE_MAX &&
+      (train_sample_count == 0 || train_sample_count >= trained_count)) {
     if (streaming_cluster) {
       // A previous fallback train may still have features mounted. They are
       // not needed by a new one-shot train and must not overlap its matrix.
@@ -189,10 +282,11 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
       if (result != 0) {
         return result;
       }
-      result = streaming_cluster->cluster_holder(threads, holder, centroids_);
+      result = streaming_cluster->cluster_holder(threads, holder, candidate,
+                                                 candidate_memory);
       if (result == 0) {
-        stats_.set_trained_count(holder_count);
-        LOG_INFO("Trained directly from holder, HolderCount=%lu", holder_count);
+        LOG_INFO("Trained directly from holder, HolderCount=%lu",
+                 trained_count);
       }
     }
   }
@@ -200,48 +294,39 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
   // Only an unsupported capability may fall back. Real read/validation errors
   // must propagate, rather than retrying an already consumed holder.
   if (result == IndexError_NotImplemented) {
+    IndexHolder::Iterator::Pointer iter;
+    if (int ret = CreateHolderIterator(holder.get(), &iter)) return ret;
     IndexFeatures::Pointer features;
-    if (train_sample_count > 0) {
-      LOG_INFO(
-          "Train sampling, SampleCount=%u, SampleRatio=%f, HolderCount=%lu, "
-          "TrainCount=%lu",
-          sample_count_, sample_ratio_, holder->count(), train_sample_count);
-
-      auto sampler =
-          std::make_shared<SampleIndexFeatures<CompactIndexFeatures>>(
-              meta_, train_sample_count);
-      size_t pre_reserve = train_sample_count < holder->count()
-                               ? train_sample_count
-                               : holder->count();
-      sampler->reserve(pre_reserve);
-      for (auto iter = holder->create_iterator(); iter && iter->is_valid();
-           iter->next()) {
-        sampler->emplace(iter->data());
+    auto collect = [&](auto rows, size_t capacity) -> int {
+      if (capacity != SIZE_MAX) rows->reserve(capacity);
+      for (; iter->is_valid(); iter->next()) {
+        if (int status = iter->status()) return status;
+        const void *data = iter->data();
+        if (int status = iter->status()) return status;
+        if (!data) return IndexError_ReadData;
+        rows->emplace(data);
       }
-      features = sampler;
-    } else {
-      LOG_INFO(
-          "Do no sampling, SampleCount=%u, SampleRatio=%f, "
-          "HolderCount=%lu, TrainCount=%lu",
-          sample_count_, sample_ratio_, holder->count(), holder->count());
-
-      auto no_sampler = std::make_shared<CompactIndexFeatures>(meta_);
-      // A multipass holder normally knows its size. Avoid repeatedly
-      // reallocating the full training corpus as features are appended.
-      if (holder->count() != static_cast<size_t>(-1)) {
-        no_sampler->reserve(holder->count());
+      features = std::move(rows);
+      return iter->status();
+    };
+    auto materialize = [&](auto *tag) -> int {
+      using Rows = std::remove_pointer_t<decltype(tag)>;
+      if (train_sample_count) {
+        return collect(std::make_shared<SampleIndexFeatures<Rows>>(
+                           meta_, train_sample_count),
+                       std::min(train_sample_count, holder->count()));
       }
-      for (auto iter = holder->create_iterator(); iter && iter->is_valid();
-           iter->next()) {
-        no_sampler->emplace(iter->data());
-      }
-
-      features = no_sampler;
-    }
+      return collect(std::make_shared<Rows>(meta_), holder->count());
+    };
+    result = budgeted
+                 ? materialize(static_cast<TrainingFeatures *>(nullptr))
+                 : materialize(static_cast<CompactIndexFeatures *>(nullptr));
+    if (result) return result;
+    iter.reset();
 
     // A requested sample may exceed the corpus, and an iterator's size may be
     // unknown until it has been consumed. Report the actual training input.
-    stats_.set_trained_count(features->count());
+    trained_count = features->count();
     holder.reset();
     result = cluster_->mount(features);
     if (result != 0) {
@@ -249,7 +334,17 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
                 class_name_.c_str(), result, IndexError::What(result));
       return result;
     }
-    result = cluster_->cluster(std::move(threads), centroids_);
+    candidate.clear();
+    if (auto *workspace = dynamic_cast<WorkspaceCluster *>(cluster_.get())) {
+      AILEGO_DEFER([&] {
+        ClearTreeSimilars(candidate);
+        if (budgeted) cluster_->reset();
+      });
+      result = workspace->cluster_with_workspace(std::move(threads), candidate,
+                                                 candidate_memory);
+    } else {
+      result = cluster_->cluster(std::move(threads), candidate);
+    }
   }
 
   holder.reset();
@@ -258,7 +353,6 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
               class_name_.c_str(), result, IndexError::What(result));
     return result;
   }
-  stats_.set_discarded_count(0);
 
   // check build result
   std::vector<size_t> level_size;
@@ -276,7 +370,7 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
               }
             }
           };
-  cal_centroid_cnt(centroids_, 1);
+  cal_centroid_cnt(candidate, 1);
 
   size_t centroids_num = level_size[level_size.size() - 1];
   if (centroids_num > suggest_centriod_cnt_) {
@@ -289,9 +383,18 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
              level_size.size(), centroids_num, suggest_centriod_cnt_);
   }
 
+  // Only the tree is serialized. Drop borrowed row pointers across all levels
+  // before publication so no dangling pointers or uncharged buffers escape.
+  ClearTreeSimilars(candidate);
+  centroids_.swap(candidate);
+  centroid_memory_.swap(candidate_memory);
+  stats_.set_trained_count(trained_count);
+  stats_.set_discarded_count(0);
   stats_.set_trained_costtime(timer.milli_seconds());
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int StratifiedClusterTrainer::load(IndexStorage::Pointer cntr) {
@@ -324,29 +427,39 @@ int StratifiedClusterTrainer::load(IndexStorage::Pointer cntr) {
     bundle->set(it.first, data.data(), data_size);
   }
 
-  int result = IndexHelper::DeserializeFromStorage(cntr.get(), &meta_);
+  IndexMeta loaded_meta;
+  int result = IndexHelper::DeserializeFromStorage(cntr.get(), &loaded_meta);
   if (result != 0) {
     LOG_ERROR("Failed to deserialize meta from container");
     return result;
   }
 
-  result = IndexCluster::Deserialize(meta_, std::move(bundle), &centroids_);
+  IndexCluster::CentroidList loaded_centroids;
+  result = IndexCluster::Deserialize(loaded_meta, std::move(bundle),
+                                     &loaded_centroids);
   if (result != 0) {
     LOG_ERROR("Failed to deserialize index: %d", result);
     return result;
   }
+  meta_ = std::move(loaded_meta);
+  centroids_ = std::move(loaded_centroids);
+  centroid_memory_ = {};
+  stats_.set_trained_count(0u);
+  stats_.set_discarded_count(0u);
+  stats_.set_trained_costtime(0u);
   return 0;
 }
 
 int StratifiedClusterTrainer::dump(const IndexDumper::Pointer &dumper) {
+  const IndexMeta saved_meta = StripTrainingWorkspace(meta_);
   IndexBundle::Pointer bundle;
-  int result = IndexCluster::Serialize(meta_, centroids_, &bundle);
+  int result = IndexCluster::Serialize(saved_meta, centroids_, &bundle);
   if (result != 0) {
     LOG_ERROR("IndexCluster Serialize failed with ret %d.", result);
     return result;
   }
 
-  result = IndexHelper::SerializeToDumper(meta_, dumper.get());
+  result = IndexHelper::SerializeToDumper(saved_meta, dumper.get());
   if (result != 0) {
     LOG_ERROR("Failed to serialize meta into dumper.");
     return result;

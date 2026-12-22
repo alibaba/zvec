@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <arrow/acero/api.h>
 #include <arrow/chunked_array.h>
@@ -23,6 +24,7 @@
 #include "db/index/segment/segment.h"
 #include "db/sqlengine/analyzer/query_info.h"
 #include "db/sqlengine/analyzer/query_node.h"
+#include "db/sqlengine/row_interpreter/predicate.h"
 
 namespace zvec::sqlengine {
 
@@ -52,14 +54,44 @@ class DocFilter : public IndexFilter {
 
   bool empty() const;
 
+  TablePtr fetch_group_field(const std::string &field, int row) const {
+    if (read_error_ != StatusCode::OK) return nullptr;
+    auto result = segment_->fetch({field}, std::vector<int>{row});
+    if (!result.ok()) {
+      record_read_error(result.status());
+      return nullptr;
+    }
+    return std::move(*result);
+  }
+
+  Status read_status() const {
+    const auto code = read_error_.load();
+    if (code == StatusCode::OK) return Status::OK();
+    return Status(code, "Forward read failed during recall");
+  }
+
  private:
+  // Callbacks cannot return a status. Preserve the first error until recall
+  // completes and the caller can discard partial results.
+  void record_read_error(const arrow::Status &status) const {
+    auto expected = StatusCode::OK;
+    read_error_.compare_exchange_strong(
+        expected, status.IsOutOfMemory() ? StatusCode::RESOURCE_EXHAUSTED
+                                         : StatusCode::INTERNAL_ERROR);
+  }
+
   friend class zvec::test::ForwardFilterReadTest;
 
+  static arrow::Result<std::unique_ptr<row_interpreter::CompiledPredicate>>
+  TryCompileRowPredicate(const arrow::compute::Expression &bound,
+                         const ForwardReadView &view);
   std::optional<bool> get_forward_bit(uint64_t id) const;
   std::optional<bool> is_matched_by_forward_filter(uint64_t id) const;
 
  private:
   Segment::Ptr segment_;
+  // Shared by concurrent callbacks for this segment and checked after recall.
+  mutable std::atomic<StatusCode> read_error_{StatusCode::OK};
   QueryInfo::Ptr query_info_;
   IndexFilter::Ptr delete_filter_;
   QueryNode::Ptr invert_cond_;
@@ -76,6 +108,7 @@ class DocFilter : public IndexFilter {
   // segment is sealed later; an owning view rejects candidates beyond it.
   uint64_t forward_rows_{0};
   ForwardReadView::Ptr forward_view_;
+  std::unique_ptr<row_interpreter::CompiledPredicate> interpreted_predicate_;
   // Sealed IPC replacement for delete_filter_: same results without a
   // per-candidate segment lock. Null keeps delete_filter_.
   IndexFilter::Ptr sealed_deletion_;

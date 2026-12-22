@@ -6,7 +6,7 @@ on:
 jobs:
   lint:
     name: Code Quality Checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -31,6 +31,10 @@ jobs:
 
       - name: Run Ruff Formatter Check
         run: python -m ruff format --check .
+        shell: bash
+
+      - name: Run CI Script Unit Tests
+        run: python -m unittest discover -s .github/scripts -p "test_*.py"
         shell: bash
 
       - name: Run clang-format Check

@@ -14,6 +14,7 @@
 
 #include "query_analyzer.h"
 #include <cstddef>
+#include <unordered_set>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/ailego/utility/string_helper.h>
@@ -160,24 +161,39 @@ Result<QueryInfo::Ptr> QueryAnalyzer::analyze(const CollectionSchema &schema,
           Status::InvalidArgument("group by not "
                                   "support order by forward"));
     }
-    auto forward_field = schema.get_forward_field(group->group_by_field);
+    auto forward_field = validate_group_by_field(schema, group->group_by_field);
     if (!forward_field) {
-      return tl::make_unexpected(Status::InvalidArgument(
-          group->group_by_field, "not defined in schema"));
+      return tl::make_unexpected(forward_field.error());
     }
-    if (forward_field->is_array_type()) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("group by fields "
-                                  "should not be array data type"));
-    }
-    if (forward_field->is_vector_field()) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("group by fields "
-                                  "should not be vector data type"));
-    }
-    query_info->set_group_by_schema_ptr(forward_field);
+    query_info->set_group_by_schema_ptr(forward_field.value());
   }
   return query_info;
+}
+
+Result<const FieldSchema *> QueryAnalyzer::validate_group_by_field(
+    const CollectionSchema &schema, const std::string &group_by_field) {
+  auto forward_field = schema.get_forward_field(group_by_field);
+  if (!forward_field) {
+    return tl::make_unexpected(
+        Status::InvalidArgument(group_by_field, "not defined in schema"));
+  }
+  if (forward_field->is_array_type()) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("group by fields "
+                                "should not be array data type"));
+  }
+  if (forward_field->is_vector_field()) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("group by fields "
+                                "should not be vector data type"));
+  }
+  if (forward_field->data_type() == DataType::BINARY ||
+      forward_field->data_type() == DataType::UNDEFINED) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("group by fields "
+                                "do not support binary or undefined type"));
+  }
+  return forward_field;
 }
 
 Result<QueryInfo::Ptr> QueryAnalyzer::create_queryinfo_from_sqlinfo(
@@ -206,6 +222,7 @@ Result<QueryInfo::Ptr> QueryAnalyzer::create_queryinfo_from_sqlinfo(
   }
 
   // set select element info
+  std::unordered_set<std::string> seen_select_fields;
   for (const auto &select_elem_info : select_info->selected_elems()) {
     if (select_elem_info->is_empty()) {
       continue;  // leave query_field to be null
@@ -215,7 +232,8 @@ Result<QueryInfo::Ptr> QueryAnalyzer::create_queryinfo_from_sqlinfo(
       query_info->set_asterisk(true);
       for (auto &forward_field : schema.forward_fields()) {
         if (!zvec::FieldSchema::is_vector_field(
-                forward_field->element_data_type())) {
+                forward_field->element_data_type()) &&
+            seen_select_fields.insert(forward_field->name()).second) {
           query_info->add_query_field(std::make_shared<QueryFieldInfo>(
               forward_field->name(), "", "", "", false));
         }
@@ -223,16 +241,18 @@ Result<QueryInfo::Ptr> QueryAnalyzer::create_queryinfo_from_sqlinfo(
       continue;
     }
 
-    query_info->add_query_field(std::make_shared<QueryFieldInfo>(
-        select_elem_info->field_name(), select_elem_info->alias(),
-        select_elem_info->func_name(), select_elem_info->func_param(),
-        select_elem_info->is_func_param_asterisk()));
+    if (seen_select_fields.insert(select_elem_info->field_name()).second) {
+      query_info->add_query_field(std::make_shared<QueryFieldInfo>(
+          select_elem_info->field_name(), select_elem_info->alias(),
+          select_elem_info->func_name(), select_elem_info->func_param(),
+          select_elem_info->is_func_param_asterisk()));
+    }
   }
 
   if (select_info->include_vector()) {
     query_info->set_include_vector(true);
     for (auto &index_field : schema.vector_fields()) {
-      if (!query_info->exists_in_query_fields(index_field->name())) {
+      if (seen_select_fields.insert(index_field->name()).second) {
         query_info->add_query_field(std::make_shared<QueryFieldInfo>(
             index_field->name(), "", "", "", false));
       }

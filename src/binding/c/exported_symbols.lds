@@ -6,6 +6,7 @@
     zvec_clear_error;
     zvec_collection_add_column;
     zvec_collection_alter_column;
+    zvec_collection_cancel_optimize;
     zvec_collection_close;
     zvec_collection_create_and_open;
     zvec_collection_create_index;
@@ -32,9 +33,11 @@
     zvec_collection_options_get_enable_mmap;
     zvec_collection_options_get_max_buffer_size;
     zvec_collection_options_get_read_only;
+    zvec_collection_options_get_wal_sync_interval_ms;
     zvec_collection_options_set_enable_mmap;
     zvec_collection_options_set_max_buffer_size;
     zvec_collection_options_set_read_only;
+    zvec_collection_options_set_wal_sync_interval_ms;
     zvec_collection_query;
     zvec_collection_schema_add_field;
     zvec_collection_schema_add_index;
@@ -64,6 +67,7 @@
     zvec_collection_stats_get_index_completeness;
     zvec_collection_stats_get_index_count;
     zvec_collection_stats_get_index_name;
+    zvec_collection_sync_wal;
     zvec_collection_update;
     zvec_collection_update_with_results;
     zvec_collection_upsert;
@@ -199,6 +203,7 @@
     zvec_group_by_vector_query_set_output_fields;
     zvec_group_by_vector_query_set_query_params;
     zvec_group_by_vector_query_set_query_vector;
+    zvec_group_by_vector_query_set_sparse_vector;
     zvec_group_by_vector_query_set_topk_per_group;
     zvec_group_by_vector_query_set_vamana_params;
     zvec_group_results_free;
@@ -213,7 +218,6 @@
     zvec_index_params_get_invert_params;
     zvec_index_params_get_ivf_params;
     zvec_index_params_get_ivf_rabitq_params;
-    zvec_index_params_get_rabitq_quantizer_params;
     zvec_index_params_get_metric_type;
     zvec_index_params_get_quantize_type;
     zvec_index_params_get_quantizer_enable_rotate;
@@ -227,7 +231,6 @@
     zvec_index_params_set_invert_params;
     zvec_index_params_set_ivf_params;
     zvec_index_params_set_ivf_rabitq_params;
-    zvec_index_params_set_rabitq_quantizer_params;
     zvec_index_params_set_metric_type;
     zvec_index_params_set_quantize_type;
     zvec_index_params_set_quantizer_enable_rotate;
@@ -378,6 +381,7 @@
     zvec_vector_query_set_output_fields;
     zvec_vector_query_set_query_params;
     zvec_vector_query_set_query_vector;
+    zvec_vector_query_set_sparse_vector;
     zvec_vector_query_set_topk;
     zvec_vector_query_set_vamana_params;
     zvec_write_results_free;

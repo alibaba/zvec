@@ -13,7 +13,10 @@
 // limitations under the License
 
 #include "db/sqlengine/sqlengine_impl.h"
+#include <algorithm>
+#include <new>
 #include <unordered_map>
+#include <arrow/compute/initialize.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/doc.h>
@@ -30,8 +33,36 @@
 #include "db/sqlengine/parser/zvec_parser.h"
 #include "db/sqlengine/planner/op_register.h"
 #include "db/sqlengine/planner/query_planner.h"
+#include "db/sqlengine/row_interpreter/predicate.h"
 
 namespace zvec::sqlengine {
+
+namespace {
+
+bool contains_phrase(const fts::FtsAstNode &node) {
+  switch (node.type()) {
+    case fts::FtsNodeType::PHRASE:
+      return true;
+    case fts::FtsNodeType::AND:
+      for (const auto &child :
+           static_cast<const fts::AndNode &>(node).children) {
+        if (contains_phrase(*child)) return true;
+      }
+      return false;
+    case fts::FtsNodeType::OR:
+      for (const auto &child :
+           static_cast<const fts::OrNode &>(node).children) {
+        if (contains_phrase(*child)) return true;
+      }
+      return false;
+    case fts::FtsNodeType::TERM:
+    case fts::FtsNodeType::EMPTY:
+      return false;
+  }
+  return false;
+}
+
+}  // namespace
 
 void global_init() {
   static std::once_flag once;
@@ -40,6 +71,12 @@ void global_init() {
     auto status = arrow::compute::Initialize();
     if (!status.ok()) {
       LOG_ERROR("arrow compute init failed: [%s]", status.ToString().c_str());
+      abort();
+    }
+    status = row_interpreter::Initialize();
+    if (!status.ok()) {
+      LOG_ERROR("Row interpreter initialization failed: [%s]",
+                status.ToString().c_str());
       abort();
     }
     status = OpRegister::register_ops();
@@ -58,8 +95,14 @@ SQLEngineImpl::SQLEngineImpl(zvec::Profiler::Ptr profiler)
 
 Result<DocPtrList> SQLEngineImpl::execute(
     CollectionSchema::Ptr collection, SearchQuery query,
-    const std::vector<Segment::Ptr> &segments) {
+    const std::vector<Segment::Ptr> &segments) try {
   if (segments.empty()) {
+    // FTS capability errors must not depend on whether documents exist.
+    if (const auto *fts_clause = query.target_.get_fts_clause()) {
+      auto parsed = parse_fts_query(collection, query.target_.field_name_,
+                                    *fts_clause, query.target_.query_params_);
+      if (!parsed) return tl::make_unexpected(parsed.error());
+    }
     return DocPtrList{};
   }
 
@@ -74,28 +117,22 @@ Result<DocPtrList> SQLEngineImpl::execute(
              first_query_info.value()->to_string().c_str());
     return {};
   }
-  // Capture output field schema before query_infos are moved into the planner.
+  // Capture output field schema before moving query_info into the planner.
   auto select_item_meta_ptrs =
       first_query_info.value()->select_item_schema_ptrs();
 
-  // Build a separate QueryInfo per segment so the optimizer can mutate each
-  // independently.  Reuse first_query_info for segment 0.
-  std::vector<QueryInfo::Ptr> query_infos;
-  query_infos.reserve(segments.size());
-  query_infos.emplace_back(std::move(first_query_info.value()));
-  for (size_t i = 1; i < segments.size(); ++i) {
-    auto query_info = build_query_info(collection, query, nullptr);
-    if (!query_info) {
-      return tl::make_unexpected(query_info.error());
-    }
-    query_infos.emplace_back(std::move(query_info.value()));
-  }
-  auto reader = search_by_query_info(collection, segments, &query_infos);
+  auto reader = search_by_query_info(collection, segments,
+                                     std::move(first_query_info.value()));
   if (!reader) {
+    if (reader.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+      return tl::make_unexpected(reader.error());
+    }
     return tl::make_unexpected(Status::InternalError(
         "Execute plan failed (query): ", reader.error().c_str()));
   }
   return fill_result(select_item_meta_ptrs, reader.value().get());
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::INTERNAL_ERROR, std::string{}));
 }
 
 SearchQuery from_group_by(const GroupByVectorQuery &gq) {
@@ -112,6 +149,18 @@ Result<GroupResults> SQLEngineImpl::execute_group_by(
     CollectionSchema::Ptr collection, const GroupByVectorQuery &group_by_query,
     const std::vector<Segment::Ptr> &segments) {
   if (segments.empty()) {
+    // Apply the same FTS validation as ordinary queries on empty collections.
+    if (const auto *fts_clause = group_by_query.target_.get_fts_clause()) {
+      auto parsed =
+          parse_fts_query(collection, group_by_query.target_.field_name_,
+                          *fts_clause, group_by_query.target_.query_params_);
+      if (!parsed) return tl::make_unexpected(parsed.error());
+    }
+    auto group_field = QueryAnalyzer::validate_group_by_field(
+        *collection, group_by_query.group_by_field_name_);
+    if (!group_field) {
+      return tl::make_unexpected(group_field.error());
+    }
     return GroupResults{};
   }
 
@@ -133,27 +182,13 @@ Result<GroupResults> SQLEngineImpl::execute_group_by(
     return {};
   }
 
-  // Keep a copy, the planner will move elements out of query_infos.
-  QueryInfo::Ptr group_by_query_info = first_query_info.value();
+  QueryInfo::Ptr group_by_query_info = std::move(first_query_info.value());
 
-  // Build a separate QueryInfo per segment so the optimizer can mutate each
-  // independently.  Reuse first_query_info for segment 0.
-  std::vector<QueryInfo::Ptr> query_infos;
-  query_infos.reserve(segments.size());
-  query_infos.emplace_back(std::move(first_query_info.value()));
-  for (size_t i = 1; i < segments.size(); ++i) {
-    auto query_info = build_query_info(
-        collection, query,
-        std::make_shared<GroupBy>(group_by_query.group_by_field_name_,
-                                  group_by_query.topk_per_group_,
-                                  group_by_query.group_count_));
-    if (!query_info) {
-      return tl::make_unexpected(query_info.error());
-    }
-    query_infos.emplace_back(std::move(query_info.value()));
-  }
-  auto reader = search_by_query_info(collection, segments, &query_infos);
+  auto reader = search_by_query_info(collection, segments, group_by_query_info);
   if (!reader) {
+    if (reader.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+      return tl::make_unexpected(reader.error());
+    }
     return tl::make_unexpected(Status::InternalError(
         "Execute plan failed (group_by): ", reader.error().c_str()));
   }
@@ -229,6 +264,17 @@ Result<FtsCondInfo::Ptr> SQLEngineImpl::parse_fts_query(
       LOG_ERROR("FTS query parse failed: %s", fts_parser.err_msg().c_str());
       return tl::make_unexpected(Status::InvalidArgument(
           "FTS query parse failed: ", fts_parser.err_msg()));
+    }
+
+    // Reject every phrase, including negated or empty phrases, before AST
+    // rewriting can remove them. Auxiliary code positions are not supported
+    // by phrase matching yet; ordinary terms and match_string remain valid.
+    const auto &filters = fts_idx_param->filters();
+    if (std::find(filters.begin(), filters.end(), "code") != filters.end() &&
+        contains_phrase(*ast)) {
+      return tl::make_unexpected(Status::InvalidArgument(
+          "Phrase queries are not supported on field '", field_name,
+          "' with the 'code' token filter."));
     }
   } else {
     // Natural language match_string: tokenize and combine with default_op.
@@ -335,15 +381,15 @@ Result<QueryInfo::Ptr> SQLEngineImpl::build_query_info(
 }
 
 Result<std::unique_ptr<arrow::RecordBatchReader>>
-SQLEngineImpl::search_by_query_info(
-    CollectionSchema::Ptr collection, const std::vector<Segment::Ptr> &segments,
-    std::vector<sqlengine::QueryInfo::Ptr> *query_infos) {
+SQLEngineImpl::search_by_query_info(CollectionSchema::Ptr collection,
+                                    const std::vector<Segment::Ptr> &segments,
+                                    sqlengine::QueryInfo::Ptr query_info) {
   global_init();
 
   ScopedProfilerStage stage_guard(profiler_, "build_query_plan");
   QueryPlanner planner(collection.get());
   auto plan_info =
-      planner.make_plan(segments, profiler_->trace_id(), query_infos);
+      planner.make_plan(segments, profiler_->trace_id(), std::move(query_info));
   if (!plan_info) {
     LOG_ERROR("plan query_info failed: [%s]", plan_info.error().c_str());
     return tl::make_unexpected(plan_info.error());
@@ -538,6 +584,10 @@ Result<DocPtrList> SQLEngineImpl::fill_result(
   while (true) {
     auto read_res = reader->ReadNext(&record_batch);
     if (!read_res.ok()) {
+      if (read_res.IsOutOfMemory()) {
+        return tl::make_unexpected(
+            Status(StatusCode::RESOURCE_EXHAUSTED, read_res.message()));
+      }
       return tl::make_unexpected(
           Status::InternalError("Read next record batch failed (fill_result): ",
                                 read_res.ToString()));
@@ -571,6 +621,10 @@ Result<GroupResults> SQLEngineImpl::fill_group_by_result(
   while (true) {
     auto read_res = reader->ReadNext(&record_batch);
     if (!read_res.ok()) {
+      if (read_res.IsOutOfMemory()) {
+        return tl::make_unexpected(
+            Status(StatusCode::RESOURCE_EXHAUSTED, read_res.message()));
+      }
       return tl::make_unexpected(Status::InternalError(
           "Read next record batch failed (group_by): ", read_res.ToString()));
     }

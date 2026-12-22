@@ -16,6 +16,7 @@
 #pragma once
 
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -42,19 +43,19 @@ struct RocksdbContext {
   };
   std::unique_ptr<rocksdb::DB> db_{nullptr};
   std::string db_path_;
-  bool read_only_;
+  bool read_only_{false};
   bool enable_hash_skiplist_{false};
   std::vector<rocksdb::ColumnFamilyHandle *> cf_handles_;
   rocksdb::Options create_opts_;
   rocksdb::WriteOptions write_opts_;
   rocksdb::ReadOptions read_opts_;
   rocksdb::FlushOptions flush_opts_;
-  rocksdb::CompactRangeOptions compact_range_opts_;
-  std::mutex mutex_;
-  // Per-CF merge operators (keyed by CF name)
   std::unordered_map<std::string, std::shared_ptr<rocksdb::MergeOperator>>
       per_cf_merge_ops_;
+  std::mutex mutex_;
 
+  RocksdbContext();
+  ~RocksdbContext();
 
  public:
   // Create a Rocksdb instance
@@ -108,8 +109,9 @@ struct RocksdbContext {
   Status reset_cf(const std::string &cf_name);
 
 
-  // Compact db
-  Status compact();
+  // Compact the database to improve read performance.
+  Status compact(const std::vector<std::string> &column_names = {},
+                 std::atomic<bool> *stop_flag = nullptr);
 
 
   // Get the size of the SST files
@@ -142,6 +144,9 @@ struct RocksdbContext {
   void prepare_options(std::shared_ptr<rocksdb::MergeOperator> merge_op);
 
   Status flush_unlocked();
+
+  rocksdb::Status compact_cf(rocksdb::ColumnFamilyHandle *cf,
+                             std::atomic<bool> *stop_flag);
 
   void delete_cf_handles();
 };

@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include <memory>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 #include <zvec/ailego/io/file.h>
@@ -145,6 +147,293 @@ TEST_F(FtsQueryTest, NGramTokenizerEndToEnd) {
   auto query_result = col->query(query);
   ASSERT_TRUE(query_result.has_value()) << query_result.error().message();
   ASSERT_EQ(query_result.value().size(), 1u);
+}
+
+TEST_F(FtsQueryTest, JiebaMatchStringIgnoresWhitespace) {
+  auto schema = CreateFtsSchema();
+  schema->get_field("content")->set_index_params(FtsIndexParams("jieba"));
+  auto result = Collection::CreateAndOpen(kTestPath, *schema, {});
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  auto col = result.value();
+  std::vector<Doc> docs{MakeDoc(0, "intro", "hello world")};
+  auto inserted = col->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_EQ(inserted->size(), 1u);
+  ASSERT_TRUE(inserted->front().ok()) << inserted->front();
+
+  SearchQuery query;
+  query.target_.field_name_ = "content";
+  query.topk_ = 10;
+  FtsClause fts;
+  fts.match_string_ = "xyzzy plugh";
+  query.target_.clause_ = fts;
+  auto hits = col->query(query);
+  ASSERT_TRUE(hits.has_value()) << hits.error().message();
+  EXPECT_TRUE(hits.value().empty());
+
+  fts.match_string_ = "hello plugh";
+  query.target_.clause_ = fts;
+  hits = col->query(query);
+  ASSERT_TRUE(hits.has_value()) << hits.error().message();
+  ASSERT_EQ(hits.value().size(), 1u);
+  EXPECT_EQ(hits.value()[0]->pk(), "pk_0");
+}
+
+TEST_F(FtsQueryTest, CodeFilterBoundariesMatchString) {
+  auto schema = CreateFtsSchema();
+  auto params = std::dynamic_pointer_cast<FtsIndexParams>(
+      schema->get_field("content")->index_params());
+  ASSERT_NE(params, nullptr);
+  params->set_filters({"code", "lowercase"});
+  CollectionOptions options;
+  options.read_only_ = false;
+  auto opened = Collection::CreateAndOpen(kTestPath, *schema, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = opened.value();
+  std::vector<Doc> docs{MakeDoc(0, "", "fooBar:bazQux model's"),
+                        MakeDoc(1, "", "unrelated text")};
+  auto inserted = col->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+
+  SearchQuery query;
+  query.target_.field_name_ = "content";
+  query.topk_ = 10;
+  auto check = [&](const std::string &text, bool should_match) {
+    SCOPED_TRACE(text);
+    FtsClause clause;
+    clause.match_string_ = text;
+    query.target_.clause_ = clause;
+    auto hits = col->query(query);
+    ASSERT_TRUE(hits.has_value()) << hits.error().message();
+    ASSERT_EQ(hits.value().size(), should_match ? 1u : 0u);
+    if (should_match) {
+      EXPECT_EQ(hits.value().front()->pk(), "pk_0");
+    }
+  };
+  check("foo", true);
+  check("baz", true);
+  check("model", true);
+  check("model's", true);
+  check("model’s", true);
+  check("s", false);
+  check("foobar", true);
+}
+
+
+TEST_F(FtsQueryTest, CodeFilterCompactedOriginalsMatchString) {
+  auto schema = CreateFtsSchema();
+  auto params = std::dynamic_pointer_cast<FtsIndexParams>(
+      schema->get_field("content")->index_params());
+  ASSERT_NE(params, nullptr);
+  params->set_filters({"code", "lowercase"});
+  CollectionOptions options;
+  options.read_only_ = false;
+  auto opened = Collection::CreateAndOpen(kTestPath, *schema, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(opened.value());
+  std::vector<Doc> docs{MakeDoc(0, "", "call getHTTP_response"),
+                        MakeDoc(1, "", "call getHttpResponse"),
+                        MakeDoc(2, "", "call get HTTP response"),
+                        MakeDoc(3, "", "__deepcopy__")};
+  ASSERT_TRUE(col->insert(docs).has_value());
+  auto check = [&](const std::string &text,
+                   const std::set<std::string> &expected) {
+    SCOPED_TRACE(text);
+    for (bool structured : {false, true}) {
+      SearchQuery query;
+      query.target_.field_name_ = "content";
+      query.topk_ = 10;
+      FtsClause clause;
+      if (structured) {
+        clause.query_string_ = text;
+      } else {
+        clause.match_string_ = text;
+      }
+      query.target_.clause_ = clause;
+      auto qp = std::make_shared<FtsQueryParams>();
+      qp->set_default_operator("and");
+      query.target_.query_params_ = qp;
+      auto hits = col->query(query);
+      ASSERT_TRUE(hits.has_value()) << hits.error().message();
+      std::set<std::string> actual;
+      for (const auto &doc : hits.value()) actual.insert(doc->pk());
+      EXPECT_EQ(actual, expected);
+    }
+  };
+  check("gethttpresponse", {"pk_0", "pk_1"});
+  check("getHTTP_response", {"pk_0", "pk_1"});
+  check("getHttpResponse", {"pk_0", "pk_1"});
+  check("get http response", {"pk_0", "pk_1", "pk_2"});
+  check("deepcopy", {"pk_3"});
+  ASSERT_TRUE(col->flush().ok());
+  col.reset();
+  auto reopened = Collection::Open(kTestPath, options);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  col = std::move(reopened.value());
+  check("gethttpresponse", {"pk_0", "pk_1"});
+}
+
+TEST_F(FtsQueryTest, CodeFilterPossessivesMatchWithAndOperator) {
+  auto schema = CreateFtsSchema();
+  auto params = std::dynamic_pointer_cast<FtsIndexParams>(
+      schema->get_field("content")->index_params());
+  ASSERT_NE(params, nullptr);
+  // Keep apostrophes so this test exercises the filter's suffix handling.
+  params->set_tokenizer_name("whitespace");
+  params->set_filters({"code", "lowercase"});
+  CollectionOptions options;
+  options.read_only_ = false;
+  auto opened = Collection::CreateAndOpen(kTestPath, *schema, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(opened.value());
+  std::vector<Doc> docs{MakeDoc(0, "", "SHA256"), MakeDoc(1, "", "Win32"),
+                        MakeDoc(2, "", "packed_data_")};
+  ASSERT_TRUE(col->insert(docs).has_value());
+  auto check = [&]() {
+    for (const auto &test :
+         {std::pair<std::string, std::string>{"SHA256’s", "pk_0"},
+          {"Win32's", "pk_1"},
+          {"packed_data_'s", "pk_2"}}) {
+      SCOPED_TRACE(test.first);
+      SearchQuery query;
+      query.target_.field_name_ = "content";
+      query.topk_ = 10;
+      FtsClause clause;
+      clause.match_string_ = test.first;
+      query.target_.clause_ = clause;
+      auto qp = std::make_shared<FtsQueryParams>();
+      qp->set_default_operator("and");
+      query.target_.query_params_ = qp;
+      auto hits = col->query(query);
+      ASSERT_TRUE(hits.has_value()) << hits.error().message();
+      ASSERT_EQ(hits.value().size(), 1u);
+      EXPECT_EQ(hits.value().front()->pk(), test.second);
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(check());
+  ASSERT_TRUE(col->flush().ok());
+  col.reset();
+  auto reopened = Collection::Open(kTestPath, options);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  col = std::move(reopened.value());
+  ASSERT_NO_FATAL_FAILURE(check());
+}
+
+TEST_F(FtsQueryTest, CodeFilterRejectsPhraseQueries) {
+  auto schema = CreateFtsSchema();
+  auto params = std::dynamic_pointer_cast<FtsIndexParams>(
+      schema->get_field("content")->index_params());
+  ASSERT_NE(params, nullptr);
+  params->set_filters({"code", "lowercase"});
+  CollectionOptions options;
+  options.read_only_ = false;
+  auto opened = Collection::CreateAndOpen(kTestPath, *schema, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(opened.value());
+
+  auto check = [&]() {
+    // The first query previously matched start@0 after bar@UINT32_MAX wrapped.
+    // Reject phrase syntax even when the phrase is a single word, empty after
+    // analysis, negated, or removable by a later AST rewrite.
+    for (const auto &text :
+         {R"("bar start")", R"("start foobar")", R"("bar")", R"("fooBar")",
+          R"("")", R"("!!!")", R"(start OR "bar start")",
+          R"(start AND "bar start")", R"(start NOT "bar start")",
+          R"(-"bar start")", R"(+"bar start")",
+          R"(start AND (foobar OR (bar AND "bar start")))",
+          R"(start AND -start AND "bar start")"}) {
+      SCOPED_TRACE(text);
+      SearchQuery query;
+      query.target_.field_name_ = "content";
+      query.topk_ = 10;
+      FtsClause clause;
+      clause.query_string_ = text;
+      query.target_.clause_ = clause;
+      auto expect_error = [](const auto &result) {
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error().code(), StatusCode::INVALID_ARGUMENT);
+        EXPECT_EQ(result.error().message(),
+                  "Phrase queries are not supported on field 'content' with "
+                  "the 'code' token filter.");
+      };
+      ASSERT_NO_FATAL_FAILURE(expect_error(col->query(query)));
+
+      GroupByVectorQuery grouped;
+      grouped.target_ = query.target_;
+      grouped.group_by_field_name_ = "title";
+      ASSERT_NO_FATAL_FAILURE(expect_error(col->group_by_query(grouped)));
+
+      SubQuery ordinary;
+      ordinary.target_.field_name_ = "content";
+      FtsClause ordinary_clause;
+      ordinary_clause.match_string_ = "start";
+      ordinary.target_.clause_ = ordinary_clause;
+      SubQuery phrase;
+      phrase.target_ = query.target_;
+      MultiQuery multi;
+      multi.queries = {ordinary, phrase};
+      ASSERT_NO_FATAL_FAILURE(expect_error(col->query(multi)));
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(check());
+  std::vector<Doc> docs{MakeDoc(0, "", "start fooBar")};
+  ASSERT_TRUE(col->insert(docs).has_value());
+  ASSERT_NO_FATAL_FAILURE(check());
+  ASSERT_TRUE(col->flush().ok());
+  col.reset();
+  auto reopened = Collection::Open(kTestPath, options);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  col = std::move(reopened.value());
+  ASSERT_NO_FATAL_FAILURE(check());
+}
+
+TEST_F(FtsQueryTest, CodeFilterPhraseRestrictionIsFieldAndQuerySpecific) {
+  auto schema = CreateFtsSchema();
+  auto params = std::dynamic_pointer_cast<FtsIndexParams>(
+      schema->get_field("content")->index_params());
+  ASSERT_NE(params, nullptr);
+  params->set_filters({"code", "lowercase"});
+  schema->add_field(std::make_shared<FieldSchema>(
+      "plain", DataType::STRING, false, std::make_shared<FtsIndexParams>()));
+  CollectionOptions options;
+  options.read_only_ = false;
+  auto opened = Collection::CreateAndOpen(kTestPath, *schema, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(opened.value());
+
+  auto check = [&](const std::string &field, const std::string &text,
+                   bool structured, size_t expected_count) {
+    SCOPED_TRACE(field + ": " + text);
+    SearchQuery query;
+    query.target_.field_name_ = field;
+    query.topk_ = 10;
+    FtsClause clause;
+    if (structured) {
+      clause.query_string_ = text;
+    } else {
+      clause.match_string_ = text;
+    }
+    query.target_.clause_ = clause;
+    auto hits = col->query(query);
+    ASSERT_TRUE(hits.has_value()) << hits.error().message();
+    ASSERT_EQ(hits.value().size(), expected_count);
+    if (expected_count != 0) {
+      EXPECT_EQ(hits.value().front()->pk(), "pk_0");
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(check("content", "bar AND start", true, 0));
+  ASSERT_NO_FATAL_FAILURE(check("content", R"("bar start")", false, 0));
+  ASSERT_NO_FATAL_FAILURE(check("plain", R"("bar start")", true, 0));
+  auto doc = MakeDoc(0, "", "start fooBar");
+  doc.set<std::string>("plain", "bar start");
+  std::vector<Doc> docs{std::move(doc)};
+  ASSERT_TRUE(col->insert(docs).has_value());
+  ASSERT_NO_FATAL_FAILURE(check("content", "bar AND start", true, 1));
+  ASSERT_NO_FATAL_FAILURE(check("content", "foobar", true, 1));
+  ASSERT_NO_FATAL_FAILURE(check("content", R"(bar\" AND start)", true, 1));
+  ASSERT_NO_FATAL_FAILURE(check("content", R"("bar start")", false, 1));
+  ASSERT_NO_FATAL_FAILURE(check("plain", R"("bar start")", true, 1));
+  ASSERT_NO_FATAL_FAILURE(check("plain", R"("start bar")", true, 0));
 }
 
 TEST_F(FtsQueryTest, NGramConfigErrorIsReturnedByCreateCollection) {
