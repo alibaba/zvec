@@ -2122,12 +2122,15 @@ TEST_P(ParquetReadBudgetTest,
     }
   };
 
+  // The range predicate can become a forward scan. Allow room for both
+  // 1 MiB blocks plus decode buffers and output for this reference query.
+  q.filter_ = "id >= 10 AND id < 20";
+  ASSERT_NO_FATAL_FAILURE(check_query(4096));
+
+  // IN keeps the same rows on the inverted index path. Apply the tight
+  // budgets here to exercise prefix reuse in fetch_blocks_result.
+  q.filter_ = "id IN (10,11,12,13,14,15,16,17,18,19)";
   for (size_t kib : {2048u, 2080u, 2112u, 2144u}) {
-    q.filter_ = "id >= 10 AND id < 20";
-    ASSERT_NO_FATAL_FAILURE(check_query(kib));
-    // This fixture can convert range predicates to forward scans. IN keeps
-    // the same rows on the inverted index path through fetch_blocks_result.
-    q.filter_ = "id IN (10,11,12,13,14,15,16,17,18,19)";
     ASSERT_NO_FATAL_FAILURE(check_query(kib));
     EXPECT_GT(probe_->fetch_shared_block_scans.load(), 0);
   }
