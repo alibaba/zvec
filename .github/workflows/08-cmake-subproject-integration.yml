@@ -26,13 +26,25 @@ jobs:
         with:
           key: cmake-subproject-linux-x64
           max-size: 150M
+          save: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set up Python
+        id: setup_python
         uses: actions/setup-python@v7
         with:
           python-version: '3.10'
-          cache: 'pip'
-          cache-dependency-path: 'pyproject.toml'
+
+      - name: Compute pip cache directory
+        id: pip_cache_dir
+        run: echo "dir=$(python -m pip cache dir)" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Restore pip cache
+        id: pip_cache_restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.pip_cache_dir.outputs.dir }}
+          key: pip-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('pyproject.toml') }}
 
       - name: Set up environment variables
         run: |
@@ -93,3 +105,20 @@ jobs:
           ./bin/zvec_embed_core_example
           ./bin/zvec_embed_ailego_example
         shell: bash
+
+      - name: Trim ccache before upload
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
+
+      - name: Save pip cache
+        if: >-
+          success() &&
+          github.ref == 'refs/heads/main' &&
+          steps.pip_cache_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.pip_cache_dir.outputs.dir }}
+          key: pip-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('pyproject.toml') }}
