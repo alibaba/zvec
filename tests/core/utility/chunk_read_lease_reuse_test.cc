@@ -20,6 +20,9 @@
 
 namespace zvec::ailego {
 struct MemoryLimitPoolTestPeer {
+  static size_t watermark(MemoryLimitPool &pool) {
+    return pool.high_watermark();
+  }
   static void stop_background(MemoryLimitPool &pool) {
     pool.stop_background_evictor();
   }
@@ -128,6 +131,73 @@ TEST_F(ChunkReadLeaseReuseTest, PostingMissStreamsWithoutReclaimingWholeList) {
   }
   EXPECT_EQ(4u, storage->stats().io_calls);
   EXPECT_EQ(0u, storage->stats().cache_bytes);
+}
+
+// Model a competing reader taking some of each returned buffer before the
+// allocating thread resumes. No timing assumptions or background thread.
+TEST_F(ChunkReadLeaseReuseTest, PostingRetriesOnceOnlyOnNetProgress) {
+  using Pool = ailego::MemoryLimitPool;
+  auto &queue = ailego::BlockEvictionQueue::get_instance();
+  struct Victims : ailego::EvictableBlockOwner {
+    Pool &pool = Pool::get_instance();
+    std::array<Pool::CacheBuffer *, 3> buffers{};
+    size_t take = 0, evictions = 0;
+    bool is_dead_block(ailego::eviction_key_t, ailego::version_t) override {
+      return false;
+    }
+    size_t eviction_bytes(ailego::eviction_key_t key) const override {
+      return buffers[key]->bytes;
+    }
+    bool evict_block(ailego::eviction_key_t key) override {
+      pool.release_cache_buffer(buffers[key]);
+      buffers[key] = pool.try_acquire_cache_buffer(take);
+      EXPECT_NE(nullptr, buffers[key]);
+      ++evictions;
+      return true;
+    }
+  };
+  for (const size_t take : {4 * page, 3 * page, 2 * page}) {
+    SCOPED_TRACE(take);
+    auto reader =
+        std::dynamic_pointer_cast<ChunkReadSegment>(storage->get("payload"));
+    ASSERT_EQ(0, reader->set_read_chunks({{0, payload.size()}}));
+    Victims victims;
+    victims.take = take;
+    queue.set_valid(&victims);
+    auto cleanup = ailego::ScopeGuard::Make([&] {
+      queue.set_invalid(&victims);
+      queue.cleanup_dead_entries(std::numeric_limits<size_t>::max());
+      for (auto *buffer : victims.buffers)
+        if (buffer) pool.release_cache_buffer(buffer);
+    });
+    for (size_t i = 0; i < victims.buffers.size(); ++i) {
+      victims.buffers[i] = pool.try_acquire_cache_buffer(4 * page);
+      ASSERT_NE(nullptr, victims.buffers[i]);
+      ASSERT_TRUE(queue.add_single_block({i, 1, &victims, 0}, 0));
+    }
+    // Leave five pages for an eight-page posting. Each CLOCK pass returns
+    // four pages, of which the competitor takes four, three or two.
+    const size_t room =
+        ailego::MemoryLimitPoolTestPeer::watermark(pool) - pool.used();
+    ASSERT_GT(room, 6 * page);
+    auto *filler = pool.try_acquire_cache_buffer(room - 6 * page);
+    ASSERT_NE(nullptr, filler);
+    auto refund =
+        ailego::ScopeGuard::Make([&] { pool.release_cache_buffer(filler); });
+    const size_t missing = pool.cache_allocation_shortfall(payload.size());
+    ASSERT_GT(missing, 2 * page);
+    ASSERT_LE(missing, 4 * page);
+    PostingScan scan;
+    ASSERT_EQ(0, reader->open_posting(0, payload.size(), page, 2, scan));
+    EXPECT_EQ(take == 4 * page ? 1u : 2u, victims.evictions);
+    if (take == 2 * page) {
+      ASSERT_TRUE(scan.whole.data());
+      check(scan.whole, 0, payload.size());
+    } else {
+      EXPECT_FALSE(scan.whole.data());
+      EXPECT_TRUE(scan.workspace);
+    }
+  }
 }
 
 TEST_F(ChunkReadLeaseReuseTest, SynchronousMissReplacesFullLocalCache) {

@@ -20,6 +20,7 @@
 #include <core/quantizer/distance_quantizer.h>
 #include <core/quantizer/quantizer_params.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "metric/metric_params.h"
 #include "utility/chunk_read_storage.h"
 #include "ivf_utility.h"
@@ -1108,6 +1109,22 @@ int IVFEntity::read_list(const InvertedListMeta &list, PostingScan &scan,
   const size_t bytes =
       posting_read_size(list.offset, list.block_count, list.vector_count);
   if (!bytes) return IndexError_InvalidFormat;
+  // Skip lists already scheduled by the asynchronous lookahead window.
+  // Read a small key range before concurrent posting reads can queue ahead
+  // of it. Drop all pins before acquiring the posting or its stream workspace.
+  // The normal per-batch key read still owns error handling and key lifetime.
+  constexpr size_t kMaxKeyBytes = 32UL << 10;
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  if ((!window || !window->count) && list.vector_count &&
+      list.vector_count <= kMaxKeyBytes / sizeof(uint64_t) &&
+      pool.can_reuse_cache_backing()) {
+    const size_t key_bytes = list.vector_count * sizeof(uint64_t);
+    if (!pool.cache_allocation_shortfall(key_bytes)) {
+      IndexStorage::Segment::ScatterBlock warm;
+      keys_->read_scatter(list.id_offset * sizeof(uint64_t), warm, key_bytes);
+      warm.reset();
+    }
+  }
   return chunk_reader_->open_posting(list.offset, bytes, header_.block_size,
                                      kBatchBlocks, scan, window);
 }

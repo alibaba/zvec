@@ -3365,6 +3365,7 @@ void MemoryLimitPool::release_cache_buffer(CacheBuffer *buffer) {
     wake_all = publish_capacity_release(/*wake_all=*/false,
                                         bytes + sizeof(CacheBuffer));
   }
+  cache_return_generation_.fetch_add(1, std::memory_order_release);
   // Keep allocator-return locks out of the capacity-waiter notification path.
   wake_capacity_waiters(wake_all);
   bg_cv_.notify_one();

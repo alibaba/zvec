@@ -92,6 +92,8 @@ struct WorkspaceBuffer {
 struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
                                  Pool::SpeculativeSource,
                                  std::enable_shared_from_this<State> {
+  enum class ReadMode { kDemand, kPoint, kPosting, kScanWindow, kPrefetch };
+
   // Negative ref values exclusively own loading/eviction transitions. Pinning
   // precedes pointer access; only a successful 0 -> kEvicting may free backing.
   struct Entry {
@@ -352,8 +354,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
           continue;
         }
         slot.reserved = slot.bytes;
-        auto *buffer =
-            owner.acquire_backing(slot.layout, slot.bytes, true, window);
+        auto *buffer = owner.acquire_backing(slot.layout, slot.bytes,
+                                             ReadMode::kPrefetch, window);
         if (!buffer) {
           item.refs.store(kUnloaded, std::memory_order_release);
           owner.loaded.notify_all();
@@ -1004,10 +1006,30 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
   }
 
+  // Another reader may have taken part of the space just freed by CLOCK.
+  // Allow one more pass only after a real return and a smaller net deficit.
+  // Never wait, enqueue more background work or relax mandatory admission.
+  Pool::CacheBuffer *retry_posting(size_t capacity, size_t deficit,
+                                   uint64_t generation) {
+    auto &pool = Pool::get_instance();
+    if (!pool.can_reuse_cache_backing() ||
+        pool.cache_return_generation() == generation)
+      return nullptr;
+    const size_t remaining = pool.cache_allocation_shortfall(capacity);
+    if (remaining >= deficit || remaining > pool.evictable_cache_used())
+      return nullptr;
+    if (remaining)
+      ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
+          remaining);
+    return pool.try_acquire_cache_buffer(capacity);
+  }
+
   Pool::CacheBuffer *acquire_backing(Layout *layout, size_t capacity,
-                                     bool speculative,
+                                     ReadMode mode,
                                      const PostingWindow *window = nullptr) {
     auto &pool = Pool::get_instance();
+    const bool speculative =
+        mode == ReadMode::kPrefetch || mode == ReadMode::kScanWindow;
     if (capacity > cache_limit || capacity > pool.capacity()) return nullptr;
     if (!pool.can_reuse_cache_backing()) {
       if (speculative) reclaim_local(1, window);
@@ -1037,6 +1059,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
         if (auto *buffer = pool.try_acquire_cache_buffer(capacity))
           return buffer;
         if (pool.can_reuse_cache_backing()) {
+          const bool posting = mode == ReadMode::kPosting && layout;
+          const auto generation = posting ? pool.cache_return_generation() : 0;
           const size_t deficit = pool.cache_allocation_shortfall(capacity);
           if (deficit) {
             pool.request_cache_reclaim(deficit);
@@ -1046,6 +1070,10 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
           }
           if (auto *buffer = pool.try_acquire_cache_buffer(capacity))
             return buffer;
+          if (posting && deficit) {
+            if (auto *buffer = retry_posting(capacity, deficit, generation))
+              return buffer;
+          }
         }
       }
     }
@@ -1092,8 +1120,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     return file_size <= cache_limit &&
            missing <= Pool::get_instance().prefetch_available();
   }
-  Entry *cached(Entry *item, Layout *layout, bool scan_window = false,
-                const PostingWindow *window = nullptr, bool point = false) {
+  Entry *cached(Entry *item, Layout *layout, ReadMode mode = ReadMode::kDemand,
+                const PostingWindow *window = nullptr) {
     if (!item) {
       misses.fetch_add(1, std::memory_order_relaxed);
       return nullptr;
@@ -1101,7 +1129,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     for (;;) {
       if (pin(*item)) return item;
       int expected = item->refs.load(std::memory_order_acquire);
-      if (point && expected != kLoading) return nullptr;
+      if (mode == ReadMode::kPoint && expected != kLoading) return nullptr;
 #if defined(__linux__) && !defined(__ANDROID__)
       if (read_ahead) {
         const auto id = item->plan.load(std::memory_order_acquire);
@@ -1129,7 +1157,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
         item->requests.fetch_add(1, std::memory_order_relaxed);
     // Filling or reloading a large window can displace useful pages. Use the
     // normal page cache while the rest of this index exceeds spare capacity.
-    if (scan_window && !can_cache_scan_file()) {
+    if (mode == ReadMode::kScanWindow && !can_cache_scan_file()) {
       item->refs.store(kUnloaded, std::memory_order_release);
       return nullptr;
     }
@@ -1146,7 +1174,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
         io_alignment * io_alignment;
     const size_t capacity = item->allocation_bytes ? item->allocation_bytes
                                                    : cache_capacity(requested);
-    auto *buffer = acquire_backing(layout, capacity, scan_window, window);
+    auto *buffer = acquire_backing(layout, capacity, mode, window);
     if (!buffer) {
       item->refs.store(kUnloaded, std::memory_order_release);
       return nullptr;
@@ -1280,10 +1308,11 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       const bool point = layout && adaptive && len < first->bytes &&
                          first->bytes > max_read_bytes && len <= max_read_bytes;
       if (point || (scan_windows && len != first->bytes)) {
-        if (!cached(first, layout, false, nullptr, true))
+        if (!cached(first, layout, ReadMode::kPoint))
           return scatter(offset, len, out);
       } else {
-        item = cached(first, layout, scan_windows);
+        item = cached(first, layout,
+                      scan_windows ? ReadMode::kScanWindow : ReadMode::kDemand);
       }
       if (item) {
         out.lease = lease(out, nullptr, item);
@@ -1696,7 +1725,8 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
     });
     size_t got = len;
     if (posting) {
-      auto *item = state_->cached(posting, layout_, false, window);
+      auto *item =
+          state_->cached(posting, layout_, State::ReadMode::kPosting, window);
       if (!item) return 0;
       block.lease = state_->lease(block, nullptr, item);
     } else {
