@@ -37,6 +37,7 @@
 #include <arrow/ipc/reader.h>
 #include <arrow/table.h>
 #include <arrow/util/iterator.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/parallel/thread_queue.h>
@@ -628,7 +629,8 @@ class SegmentImpl : public Segment,
   // doc_ids_mtx_ while acquiring any other lock or awaiting FTS iterators.
   mutable std::shared_mutex doc_ids_mtx_;
   // Maps segment-local doc ID (array index) to global doc ID (stored value)
-  std::vector<uint64_t> doc_ids_;
+  using DocIds = ailego::ConditionalBudgetedVector<uint64_t>;
+  DocIds doc_ids_;
 
   // Only valid for a read-only collection; queries never modify this flag.
   bool has_identity_doc_ids_{false};
@@ -809,6 +811,7 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
 
 Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
   options_ = options;
+  doc_ids_ = DocIds(DocIds::allocator_type(!options_.enable_mmap_));
   filter_ =
       std::make_shared<SegmentIndexFilter>(delete_store_, shared_from_this());
 
@@ -1174,13 +1177,22 @@ Status SegmentImpl::prepare_forward(const Doc &doc,
     auto s = init_memory_components();
     CHECK_RETURN_STATUS(s);
   }
-  // Reserve before WAL append so publishing the ID cannot allocate. As in
-  // load_persist_scalar_blocks(), the segment's ID map outlives the write buffer.
+  // Reserve before WAL append. seg_mtx_ excludes writers, so point lookups
+  // can keep reading the old array while we copy it. Budget admission and
+  // release can take other locks and must stay outside the leaf lock.
   if (doc_ids_.size() == doc_ids_.capacity()) {
     if (doc_ids_.size() > doc_ids_.max_size() / 2) throw std::bad_alloc();
     const size_t count = std::max<size_t>(1, doc_ids_.size() * 2);
+    DocIds next(doc_ids_.get_allocator());
+    try {
+      next.reserve(count);
+    } catch (const std::bad_alloc &) {
+      return Status(StatusCode::RESOURCE_EXHAUSTED,
+                    "Insufficient memory to grow segment document IDs");
+    }
+    next.insert(next.end(), doc_ids_.cbegin(), doc_ids_.cend());
     std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
-    doc_ids_.reserve(count);
+    doc_ids_.swap(next);
   }
   // seg_mtx_ protects the next ID. Keep the predecessor in the UPDATE WAL.
   auto row = memory_store_->prepare_insert(doc, doc_id_allocator_.load());
@@ -5922,11 +5934,9 @@ const std::vector<BlockMeta> &SegmentImpl::get_persist_block_metas(
   return std::visit(visitor, persist_block_state_->metas[type_index]);
 }
 
-Status SegmentImpl::load_persist_scalar_blocks() {
-  {
-    std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
-    doc_ids_.reserve(segment_meta_->doc_count());
-  }
+Status SegmentImpl::load_persist_scalar_blocks() try {
+  DocIds ids{DocIds::allocator_type(!options_.enable_mmap_)};
+  ids.reserve(segment_meta_->doc_count());
   for (const auto &block : segment_meta_->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) {
       auto forward_path = FileHelper::MakeForwardBlockPath(
@@ -5974,16 +5984,17 @@ Status SegmentImpl::load_persist_scalar_blocks() {
           return Status::InternalError("Array type mismatch");
         }
         auto *values = uint64_array->raw_values();
-        {
-          std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
-          doc_ids_.insert(doc_ids_.end(), values,
-                          values + uint64_array->length());
-        }
+        ids.insert(ids.end(), values, values + uint64_array->length());
       }
     }
   }
 
+  std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+  doc_ids_.swap(ids);
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient memory to load persisted segment blocks");
 }
 
 Status SegmentImpl::load_scalar_index_blocks(bool create) {
