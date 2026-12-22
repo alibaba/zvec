@@ -13,18 +13,14 @@
 // limitations under the License.
 
 #include <memory>
-#include <mutex>
 #include <string>
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/interface/index.h>
 #if DISKANN_SUPPORTED
 #include "algorithm/diskann/diskann_params.h"
-#include "utility/document_slot_mapping.h"
-#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
-#include "holder_builder.h"
 #include "staged_index_publish.h"
 #endif
 
@@ -48,14 +44,6 @@ int DiskAnnIndex::open(const std::string &file_path,
   (void)storage_options;
   LOG_ERROR("DiskAnn is not supported on this platform");
   return core::IndexError_Unsupported;
-}
-
-uint32_t DiskAnnIndex::get_slot_count() const {
-  return 0;
-}
-
-uint32_t DiskAnnIndex::get_vector_count() const {
-  return 0;
 }
 
 int DiskAnnIndex::generate_holder() {
@@ -224,7 +212,6 @@ int DiskAnnIndex::open(const std::string &file_path,
     }
   }
 
-  uses_external_keys_ = false;
   std::shared_ptr<BufferedInput> input;
   bool budget_doc_cache = false;
   if (!storage_options.create_new) {
@@ -235,8 +222,6 @@ int DiskAnnIndex::open(const std::string &file_path,
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     if (!streamer_) return core::IndexError_Runtime;
-    // DiskANN releases the storage directory when its direct reader takes over.
-    uses_external_keys_ = storage->has(core::kLegacyExternalKeySlots);
     ret = open_empty_builder(storage);
     if (ret == core::IndexError_NoExist) {
       ret = streamer_->open(storage);
@@ -262,8 +247,7 @@ int DiskAnnIndex::open(const std::string &file_path,
   build_stage_ = BuildStage::kCollecting;
   holder_.reset();
   buffered_input_ = std::move(input);
-  release_build_input();
-  doc_cache_ = DocCache(DocCache::allocator_type{budget_doc_cache});
+  reset_doc_cache(budget_doc_cache);
   commit_open_session(std::move(next_session));
   is_open_ = true;
   return 0;
@@ -271,61 +255,12 @@ int DiskAnnIndex::open(const std::string &file_path,
   return core::IndexError_NoMemory;
 }
 
-uint32_t DiskAnnIndex::get_slot_count() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!is_open_) return 0;
-  if (is_trained_ || dumped_counts_ || buffered_input_)
-    return Index::get_slot_count();
-  return doc_cache_.size();
-}
-
-uint32_t DiskAnnIndex::get_vector_count() const {
-  if (!is_open_) return 0;
-  if (is_trained_ || dumped_counts_ || buffered_input_)
-    return Index::get_vector_count();
-  return doc_cache_count_.load(std::memory_order_acquire);
-}
-
 int DiskAnnIndex::generate_holder() {
-  if (buffered_input_) {
-    const int prepared = buffered_input_->prepare();
-    if (prepared != 0) return prepared;
-    core::IndexHolder::Pointer input = buffered_input_;
-    if (converter_ && input->count() != 0) {
-      const int ret =
-          core::IndexConverter::TrainAndTransform(converter_, input);
-      const int read_status = buffered_input_->status();
-      if (read_status != 0) return read_status;
-      if (ret != 0) return ret;
-      input = converter_->result();
-      if (!input) return core::IndexError_Runtime;
-      input->set_slot_count(buffered_input_->slot_count());
-    }
-    holder_ = std::move(input);
-    return 0;
-  }
-  return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                              converter_, &holder_,
-                              doc_cache_.get_allocator().enabled());
+  return BatchIndex::generate_holder();
 }
 
-int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) try {
-  if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
-  if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
-    LOG_ERROR("this diskann index is trained or has a pending build");
-    return core::IndexError_Runtime;
-  }
-  const auto *dense = std::get_if<DenseVector>(&vector.vector);
-  const bool is_null = std::holds_alternative<NullVector>(vector.vector);
-  if (!is_null && (!dense || !dense->data))
-    return core::IndexError_InvalidArgument;
-  const void *data = dense ? dense->data : nullptr;
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (buffered_input_) return buffered_input_->add(doc_id, data);
-  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, data,
-                       input_vector_meta_.element_size());
-} catch (const std::bad_alloc &) {
-  return core::IndexError_NoMemory;
+int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) {
+  return BatchIndex::add(vector, doc_id);
 }
 
 bool DiskAnnIndex::allow_deferred_dump_reads() const {
@@ -431,31 +366,11 @@ int DiskAnnIndex::dump_and_open() {
 
 int DiskAnnIndex::_dense_fetch(const uint32_t doc_id,
                                VectorDataBuffer *vector_data_buffer) try {
-  if (is_trained_) {
-    core::IndexStorage::MemoryBlock block;
-    int ret = streamer_->get_vector_by_key(doc_id, block);
-    if (ret != 0) return ret;
-    return _decode_dense_vector(block.data(), vector_data_buffer);
-  } else {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (build_stage_ == BuildStage::kDumped) {
-      return core::IndexError_NoReady;
-    }
-    if (buffered_input_) {
-      DenseVectorBuffer result;
-      const int ret = buffered_input_->fetch(doc_id, &result.data);
-      if (ret == 0) vector_data_buffer->vector_buffer = std::move(result);
-      return ret;
-    }
-    if (doc_id >= doc_cache_.size()) return core::IndexError_OutOfRange;
-    if (doc_cache_[doc_id].first == kInvalidKey)
-      return core::IndexError_NoExist;
-    DenseVectorBuffer dense_vector_buffer;
-    const auto &cached = doc_cache_[doc_id].second;
-    dense_vector_buffer.data.assign(cached.data(), cached.size());
-    vector_data_buffer->vector_buffer = std::move(dense_vector_buffer);
-    return 0;
-  }
+  if (!is_trained_) return fetch_build_input(doc_id, vector_data_buffer);
+  core::IndexStorage::MemoryBlock block;
+  int ret = streamer_->get_vector_by_key(doc_id, block);
+  if (ret != 0) return ret;
+  return _decode_dense_vector(block.data(), vector_data_buffer);
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }

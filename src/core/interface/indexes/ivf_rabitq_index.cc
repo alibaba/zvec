@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include <memory>
-#include <mutex>
 #include <new>
 #include <string>
 #include <ailego/pattern/defer.h>
@@ -23,7 +22,6 @@
 #include "zvec/ailego/io/file.h"
 #include "zvec/core/framework/index_error.h"
 #include "buffered_input.h"
-#include "holder_builder.h"
 #include "staged_index_publish.h"
 
 #if RABITQ_SUPPORTED
@@ -31,25 +29,9 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_streamer.h"
-#include "utility/document_slot_mapping.h"
 #endif
 
 namespace zvec::core_interface {
-
-uint32_t IVFRabitqIndex::get_slot_count() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!is_open_) return 0;
-  if (is_trained_ || dumped_counts_ || buffered_input_)
-    return Index::get_slot_count();
-  return doc_cache_.size();
-}
-
-uint32_t IVFRabitqIndex::get_vector_count() const {
-  if (!is_open_) return 0;
-  if (is_trained_ || dumped_counts_ || buffered_input_)
-    return Index::get_vector_count();
-  return doc_cache_count_.load(std::memory_order_acquire);
-}
 
 int IVFRabitqIndex::create_and_init_streamer(const BaseIndexParam &param) {
 #if !RABITQ_SUPPORTED
@@ -189,8 +171,6 @@ int IVFRabitqIndex::open(const std::string &file_path,
     empty_builder_.reset();
     is_trained_ = false;
   }
-  uses_external_keys_ = !storage_options.create_new &&
-                        storage->has(core::kLegacyExternalKeySlots);
   storage_ = std::move(storage);
   release_build_input();
   buffered_input_ = std::move(input);
@@ -209,51 +189,19 @@ int IVFRabitqIndex::generate_holder() {
   LOG_ERROR("%s", core::kRabitqUnsupportedPlatform);
   return core::IndexError_Unsupported;
 #else
-  if (!buffered_input_) {
-    return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                                converter_, &holder_);
-  }
-  int ret = buffered_input_->prepare();
-  if (ret != 0) return ret;
-  core::IndexHolder::Pointer input = buffered_input_;
-  if (converter_ && input->count() != 0) {
-    ret = core::IndexConverter::TrainAndTransform(converter_, input);
-    if (const int status = buffered_input_->status(); status != 0)
-      return status;
-    if (ret != 0) return ret;
-    input = converter_->result();
-    if (!input) return core::IndexError_Runtime;
-    input->set_slot_count(buffered_input_->slot_count());
-  }
-  holder_ = std::move(input);
-  return 0;
-#endif  // RABITQ_SUPPORTED
+  return BatchIndex::generate_holder();
+#endif
 }
 
-int IVFRabitqIndex::add(const VectorData &vector, uint32_t doc_id) try {
+int IVFRabitqIndex::add(const VectorData &vector, uint32_t doc_id) {
 #if !RABITQ_SUPPORTED
   (void)vector;
   (void)doc_id;
   LOG_ERROR("%s", core::kRabitqUnsupportedPlatform);
   return core::IndexError_Unsupported;
 #else
-  if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
-  if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
-    LOG_ERROR("this IVF RaBitQ index is trained or has a pending build");
-    return core::IndexError_Runtime;
-  }
-  const auto *dense = std::get_if<DenseVector>(&vector.vector);
-  const bool is_null = std::holds_alternative<NullVector>(vector.vector);
-  if (!is_null && (!dense || !dense->data))
-    return core::IndexError_InvalidArgument;
-  const void *data = dense ? dense->data : nullptr;
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (buffered_input_) return buffered_input_->add(doc_id, data);
-  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, data,
-                       input_vector_meta_.element_size());
-#endif  // RABITQ_SUPPORTED
-} catch (const std::bad_alloc &) {
-  return core::IndexError_NoMemory;
+  return BatchIndex::add(vector, doc_id);
+#endif
 }
 
 int IVFRabitqIndex::reset_builder() {

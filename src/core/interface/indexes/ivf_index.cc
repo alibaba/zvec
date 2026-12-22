@@ -22,29 +22,11 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
-#include "utility/document_slot_mapping.h"
-#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
-#include "holder_builder.h"
 #include "staged_index_publish.h"
 
 namespace zvec::core_interface {
-
-uint32_t IVFIndex::get_slot_count() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!is_open_) return 0;
-  if (is_trained_ || dumped_counts_ || buffered_input_)
-    return Index::get_slot_count();
-  return doc_cache_.size();
-}
-
-uint32_t IVFIndex::get_vector_count() const {
-  if (!is_open_) return 0;
-  if (is_trained_ || dumped_counts_ || buffered_input_)
-    return Index::get_vector_count();
-  return doc_cache_count_.load(std::memory_order_acquire);
-}
 
 int IVFIndex::create_and_init_converter_reformer(
     const QuantizerParam &param, const BaseIndexParam &index_param) {
@@ -298,58 +280,14 @@ int IVFIndex::open(const std::string &file_path,
     empty_builder_.reset();
     is_trained_ = false;
   }
-  uses_external_keys_ = !storage_options.create_new &&
-                        storage->has(core::kLegacyExternalKeySlots);
   storage_ = std::move(storage);
   buffered_input_ = std::move(input);
-  release_build_input();
-  doc_cache_ = DocCache(DocCache::allocator_type{budget_doc_cache});
+  reset_doc_cache(budget_doc_cache);
   file_path_ = std::move(next_path);
   is_read_only_ = storage_options.read_only;
   commit_open_session(std::move(next_session));
   is_open_ = true;
   return 0;
-} catch (const std::bad_alloc &) {
-  return core::IndexError_NoMemory;
-}
-
-int IVFIndex::generate_holder() {
-  if (!buffered_input_) {
-    return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                                converter_, &holder_,
-                                doc_cache_.get_allocator().enabled());
-  }
-  int ret = buffered_input_->prepare();
-  if (ret != 0) return ret;
-  core::IndexHolder::Pointer input = buffered_input_;
-  if (converter_ && input->count() != 0) {
-    ret = core::IndexConverter::TrainAndTransform(converter_, input);
-    if (const int status = buffered_input_->status(); status != 0)
-      return status;
-    if (ret != 0) return ret;
-    input = converter_->result();
-    if (!input) return core::IndexError_Runtime;
-    input->set_slot_count(buffered_input_->slot_count());
-  }
-  holder_ = std::move(input);
-  return 0;
-}
-
-int IVFIndex::add(const VectorData &vector, uint32_t doc_id) try {
-  if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
-  if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
-    LOG_ERROR("this IVF index is trained or has a pending build");
-    return core::IndexError_Runtime;
-  }
-  const auto *dense = std::get_if<DenseVector>(&vector.vector);
-  const bool is_null = std::holds_alternative<NullVector>(vector.vector);
-  if (!is_null && (!dense || !dense->data))
-    return core::IndexError_InvalidArgument;
-  const void *data = dense ? dense->data : nullptr;
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (buffered_input_) return buffered_input_->add(doc_id, data);
-  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, data,
-                       input_vector_meta_.element_size());
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -482,43 +420,19 @@ int IVFIndex::dump_and_open() {
 
 int IVFIndex::_dense_fetch(const uint32_t doc_id,
                            VectorDataBuffer *vector_data_buffer) try {
-  if (is_trained_) {
-    if (ivf_quantizer_) {
-      auto provider = streamer_->create_provider();
-      if (!provider) return core::IndexError_NoReady;
-      const void *vector = provider->get_vector(doc_id);
-      if (!vector) return core::IndexError_NoExist;
-      DenseVectorBuffer buffer;
-      buffer.data.assign(static_cast<const char *>(vector),
-                         input_vector_meta_.element_size());
-      vector_data_buffer->vector_buffer = std::move(buffer);
-      return 0;
-    }
-    return Index::_dense_fetch(doc_id, vector_data_buffer);
-  } else {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (build_stage_ == BuildStage::kDumped) {
-      return core::IndexError_NoReady;
-    }
-    if (buffered_input_) {
-      DenseVectorBuffer result;
-      const int ret = buffered_input_->fetch(doc_id, &result.data);
-      if (ret == 0) vector_data_buffer->vector_buffer = std::move(result);
-      return ret;
-    }
-    // A failed merge has no cached input; sparse doc IDs also leave holes.
-    if (doc_id >= doc_cache_.size()) {
-      return core::IndexError_OutOfRange;
-    }
-    if (doc_cache_[doc_id].first == kInvalidKey) {
-      return core::IndexError_NoExist;
-    }
-    DenseVectorBuffer dense_vector_buffer;
-    const auto &cached = doc_cache_[doc_id].second;
-    dense_vector_buffer.data.assign(cached.data(), cached.size());
-    vector_data_buffer->vector_buffer = std::move(dense_vector_buffer);
+  if (!is_trained_) return fetch_build_input(doc_id, vector_data_buffer);
+  if (ivf_quantizer_) {
+    auto provider = streamer_->create_provider();
+    if (!provider) return core::IndexError_NoReady;
+    const void *vector = provider->get_vector(doc_id);
+    if (!vector) return core::IndexError_NoExist;
+    DenseVectorBuffer buffer;
+    buffer.data.assign(static_cast<const char *>(vector),
+                       input_vector_meta_.element_size());
+    vector_data_buffer->vector_buffer = std::move(buffer);
     return 0;
   }
+  return Index::_dense_fetch(doc_id, vector_data_buffer);
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }

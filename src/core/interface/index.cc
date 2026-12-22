@@ -29,6 +29,7 @@
 #include "algorithm/hnsw/hnsw_entity.h"
 #include "algorithm/hnsw/hnsw_params.h"
 #include "indexes/buffered_input.h"
+#include "indexes/holder_builder.h"
 #include "indexes/staged_index_publish.h"
 #include "mixed_reducer/merged_provider_index_holder.h"
 #include "mixed_reducer/mixed_reducer_params.h"
@@ -371,6 +372,85 @@ uint32_t Index::get_vector_count() const {
   return streamer_->vector_count();
 }
 
+uint32_t BatchIndex::get_slot_count() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!is_open_) return 0;
+  if (is_trained_ || dumped_counts_ || buffered_input_)
+    return Index::get_slot_count();
+  return doc_cache_.size();
+}
+
+uint32_t BatchIndex::get_vector_count() const {
+  if (!is_open_) return 0;
+  if (is_trained_ || dumped_counts_ || buffered_input_)
+    return Index::get_vector_count();
+  return doc_cache_count_.load(std::memory_order_acquire);
+}
+
+void BatchIndex::reset_doc_cache(bool budget) {
+  DocCache(DocCache::allocator_type{budget}).swap(doc_cache_);
+  doc_cache_count_.store(0, std::memory_order_release);
+}
+
+int BatchIndex::add(const VectorData &vector, uint32_t doc_id) try {
+  if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
+  if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
+    LOG_ERROR("Cannot add to a trained index or a pending build");
+    return core::IndexError_Runtime;
+  }
+  const auto *dense = std::get_if<DenseVector>(&vector.vector);
+  if (!std::holds_alternative<NullVector>(vector.vector) &&
+      (!dense || !dense->data))
+    return core::IndexError_InvalidArgument;
+  const void *data = dense ? dense->data : nullptr;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (buffered_input_) return buffered_input_->add(doc_id, data);
+  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, data,
+                       input_vector_meta_.element_size());
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
+}
+
+int BatchIndex::fetch_build_input(uint32_t doc_id, VectorDataBuffer *out) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (build_stage_ == BuildStage::kDumped) return core::IndexError_NoReady;
+  DenseVectorBuffer result;
+  if (buffered_input_) {
+    const int ret = buffered_input_->fetch(doc_id, &result.data);
+    if (ret != 0) return ret;
+  } else {
+    if (doc_id >= doc_cache_.size()) return core::IndexError_OutOfRange;
+    if (doc_cache_[doc_id].first == kInvalidKey)
+      return core::IndexError_NoExist;
+    const auto &cached = doc_cache_[doc_id].second;
+    result.data.assign(cached.data(), cached.size());
+  }
+  out->vector_buffer = std::move(result);
+  return 0;
+}
+
+int BatchIndex::generate_holder() {
+  if (!buffered_input_) {
+    return BuildMultiPassHolder(
+        input_vector_meta_.data_type(), input_vector_meta_.dimension(),
+        doc_cache_, converter_, &holder_, doc_cache_.get_allocator().enabled());
+  }
+  int ret = buffered_input_->prepare();
+  if (ret != 0) return ret;
+  core::IndexHolder::Pointer input = buffered_input_;
+  if (converter_ && input->count() != 0) {
+    ret = core::IndexConverter::TrainAndTransform(converter_, input);
+    if (const int status = buffered_input_->status(); status != 0)
+      return status;
+    if (ret != 0) return ret;
+    input = converter_->result();
+    if (!input) return core::IndexError_Runtime;
+    input->set_slot_count(buffered_input_->slot_count());
+  }
+  holder_ = std::move(input);
+  return 0;
+}
+
 core::IndexStreamer::Pointer Index::index_searcher() {
   auto empty = current_empty_builder();
   return empty ? empty : streamer_;
@@ -604,7 +684,6 @@ int Index::init_converter_reformer(const std::string &converter_name,
 
 int Index::init(const BaseIndexParam &param) {
   param_ = param;  // will lose the original type info
-  uses_external_keys_ = param.use_id_map;
   if (param.index_type == IndexType::kDiskAnn && !diskann_contexts_) {
     try {
       diskann_contexts_ = std::make_shared<DiskAnnContextRegistry>();
@@ -1882,7 +1961,8 @@ int Index::validate_merge_sources(const std::vector<Pointer> &indexes) const {
     const auto streamer = source->index_searcher();
     if (!streamer) return core::IndexError_NoReady;
     const auto &param = source->param_;
-    if (source->uses_external_keys_ ||
+    // Batch indexes record their key mode in the persisted metadata.
+    if ((!source->requires_trained_reader() && param.use_id_map) ||
         streamer->meta().attributes().get_as_bool(core::kExternalVectorKeys) ||
         (param.index_type == IndexType::kFlat && param.use_external_vector)) {
       return core::IndexError_Unsupported;
