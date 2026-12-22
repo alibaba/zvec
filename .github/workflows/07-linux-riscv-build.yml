@@ -62,6 +62,13 @@ jobs:
           make -C build -j"$NPROC"
         shell: bash
 
+      - name: Trim ccache before upload
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
+
       - name: Archive entire workspace
         run: |
           cd "$GITHUB_WORKSPACE"

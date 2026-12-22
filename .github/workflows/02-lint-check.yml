@@ -5,7 +5,7 @@ on:
 
 jobs:
   lint:
-    name: Code Quality Checks
+    name: Lint Checks
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout code

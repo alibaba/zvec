@@ -531,6 +531,13 @@ jobs:
             fi
           done
 
+      - name: Trim ccache before upload
+        if: ${{ success() && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
+
       - name: Save prebuilt Apache Arrow cache
         if: >-
           success() &&

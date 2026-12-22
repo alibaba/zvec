@@ -194,6 +194,13 @@ jobs:
             exit 1
           fi
 
+      - name: Trim ccache before upload (macOS)
+        if: ${{ success() && runner.os == 'macOS' && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
+
       - name: Save prebuilt Apache Arrow cache (macOS)
         if: >-
           success() &&

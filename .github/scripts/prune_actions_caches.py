@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -81,6 +81,7 @@ PREFIX_GROUPS: dict[str, tuple[str, ...]] = {
 
 _API_BASE = "https://api.github.com"
 _API_VERSION = "2022-11-28"
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _HTTP_NOT_FOUND = 404
 _MAIN_REF = "refs/heads/main"
 _MIB = 1024 * 1024
@@ -93,6 +94,7 @@ class JobBudget(NamedTuple):
 
     job_id: str
     budget_mib: int
+    prefixes: tuple[str, ...] = ()
 
 
 class WavePlan(NamedTuple):
@@ -127,17 +129,33 @@ WAVE1_SINGLE_JOB_TARGETS: dict[str, JobBudget] = {
     "wave1-windows-2022": WAVE1_SPLIT_JOBS[2],
 }
 WAVE2_JOBS: tuple[JobBudget, ...] = (
-    JobBudget("warmup-android", 1160),
-    JobBudget("warmup-linux-x64", 490),
-    JobBudget("warmup-linux-arm64", 415),
-    JobBudget("warmup-linux-x64-clang", 390),
+    JobBudget(
+        "warmup-android",
+        1160,
+        ("ccache-android-x86_64-", "ccache-android-arm64-v8a-"),
+    ),
+    JobBudget("warmup-linux-x64", 490, ("ccache-linux-x64-ubuntu-24.04-gcc-",)),
+    JobBudget(
+        "warmup-linux-arm64",
+        415,
+        ("ccache-linux-arm64-ubuntu-24.04-arm-gcc-",),
+    ),
+    JobBudget(
+        "warmup-linux-x64-clang",
+        390,
+        ("ccache-linux-x64-clang-ubuntu-24.04-clang-",),
+    ),
 )
 WAVE3_JOBS: tuple[JobBudget, ...] = (
-    JobBudget("warmup-macos-arm64", 430),
-    JobBudget("warmup-macos-26-arm64", 430),
-    JobBudget("warmup-macos-x64", 330),
-    JobBudget("warmup-ios", 475),
-    JobBudget("warmup-musllinux", 630),
+    JobBudget("warmup-macos-arm64", 430, ("ccache-macos-arm64-macos-15-gcc-",)),
+    JobBudget("warmup-macos-26-arm64", 430, ("ccache-macos-arm64-macos-26-gcc-",)),
+    JobBudget("warmup-macos-x64", 330, ("ccache-macos-x64-macos-15-intel-gcc-",)),
+    JobBudget("warmup-ios", 475, ("ccache-ios-SIMULATORARM64-",)),
+    JobBudget(
+        "warmup-musllinux",
+        630,
+        ("musllinux-x64-gcc-", "musllinux-arm64-gcc-"),
+    ),
 )
 PLAN_TARGETS: tuple[str, ...] = (
     "wave1",
@@ -164,10 +182,12 @@ def _parse_iso_timestamp(value: str) -> datetime:
         base, frac, tz = match.groups()
         frac_norm = f".{frac[:6].ljust(6, '0')}" if frac else ""
         tz_norm = "+00:00" if tz == "Z" else (tz or "")
-        return datetime.fromisoformat(f"{base}{frac_norm}{tz_norm}")
-    if value.endswith("Z"):
-        value = f"{value[:-1]}+00:00"
-    return datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(f"{base}{frac_norm}{tz_norm}")
+    else:
+        if value.endswith("Z"):
+            value = f"{value[:-1]}+00:00"
+        parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 def match_prefix(key: str, prefixes: tuple[str, ...]) -> str | None:
@@ -243,10 +263,54 @@ def select_caches_to_delete(
     return to_delete
 
 
+def _newest_prefix_timestamps(
+    caches: list[dict[str, Any]],
+    *,
+    ref: str = _MAIN_REF,
+) -> dict[str, datetime]:
+    newest: dict[str, datetime] = {}
+    for entry in caches:
+        if entry.get("ref") != ref:
+            continue
+        prefix = match_prefix(str(entry.get("key", "")), ALL_COMPILER_PREFIXES)
+        if prefix is None or not entry.get("created_at"):
+            continue
+        ts = _parse_iso_timestamp(str(entry["created_at"]))
+        prev = newest.get(prefix)
+        if prev is None or ts > prev:
+            newest[prefix] = ts
+    return newest
+
+
+def _order_jobs_by_staleness(
+    jobs: tuple[JobBudget, ...],
+    caches: list[dict[str, Any]],
+) -> list[JobBudget]:
+    """Order jobs with missing or oldest existing ``main`` caches first.
+
+    Prevents fixed-order greedy allocation from repeatedly deferring the same
+    tail jobs across retries when free capacity stays in a narrow band.
+    """
+    newest_by_prefix = _newest_prefix_timestamps(caches)
+
+    def _sort_key(item: tuple[int, JobBudget]) -> tuple[int, datetime, int]:
+        idx, job = item
+        if not job.prefixes:
+            return (1, _EPOCH_UTC, idx)
+        timestamps = [newest_by_prefix.get(prefix) for prefix in job.prefixes]
+        if any(ts is None for ts in timestamps):
+            return (0, _EPOCH_UTC, idx)
+        oldest_prefix_ts = min(ts for ts in timestamps if ts is not None)
+        return (1, oldest_prefix_ts, idx)
+
+    return [job for _, job in sorted(enumerate(jobs), key=_sort_key)]
+
+
 def _plan_greedy_wave(
     target: str,
     jobs: tuple[JobBudget, ...],
     *,
+    caches: list[dict[str, Any]],
     used_bytes: int,
     free_bytes: int,
     quota_bytes: int,
@@ -254,7 +318,7 @@ def _plan_greedy_wave(
     allowed: list[str] = []
     deferred: list[str] = []
     planned = 0
-    for job in jobs:
+    for job in _order_jobs_by_staleness(jobs, caches):
         job_bytes = job.budget_mib * _MIB
         if planned + job_bytes <= free_bytes:
             allowed.append(job.job_id)
@@ -360,6 +424,7 @@ def plan_next_wave(
     return _plan_greedy_wave(
         target,
         wave_jobs,
+        caches=caches,
         used_bytes=used_bytes,
         free_bytes=free_bytes,
         quota_bytes=quota_bytes,

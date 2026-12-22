@@ -106,6 +106,13 @@ jobs:
           ./bin/zvec_embed_ailego_example
         shell: bash
 
+      - name: Trim ccache before upload
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
+
       - name: Save pip cache
         if: >-
           success() &&

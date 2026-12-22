@@ -175,6 +175,13 @@ jobs:
           python3 "$GITHUB_WORKSPACE/.github/scripts/run_ios_tests.py" \
             "$DEVICE_ID" "$BUILD_DIR" "$RUNNER_TEMP" "$NPROC"
 
+      - name: Trim ccache before upload
+        if: ${{ success() && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
+
       - name: Save prebuilt Apache Arrow cache (device)
         if: >-
           success() &&

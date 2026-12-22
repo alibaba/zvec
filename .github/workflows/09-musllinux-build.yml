@@ -251,6 +251,11 @@ jobs:
           python -m pytest python/tests/test_hnsw_contiguous_memory.py -v
         shell: sh
 
+      - name: Trim ccache before upload
+        if: ${{ success() && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        run: ccache --cleanup
+        shell: sh
+
       - name: Show ccache stats
         if: always()
         run: ccache -s || true
@@ -434,6 +439,11 @@ jobs:
             ./c_api_index_example
             ./c_api_optimized_example
           "
+        shell: bash
+
+      - name: Trim ccache before upload
+        if: ${{ success() && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        run: docker exec "$MUSL_CONTAINER" ccache --cleanup
         shell: bash
 
       # The container writes as root; hand the cache dirs back to the runner
