@@ -522,7 +522,7 @@ TEST(DiskAnnMobileCompatTest, IdentityPrefixPreservesTrailingDocumentSlots) {
     auto storage = IndexFactory::CreateStorage("FileReadStorage");
     ASSERT_EQ(0, storage->open(file.path(), false));
     DiskAnnSearcherEntity entity;
-    const int ret = entity.load(meta, storage, true);
+    const int ret = entity.load(meta, storage);
     if (tail != kInvalidId) {
       EXPECT_EQ(IndexError_InvalidFormat, ret);
       continue;
@@ -531,9 +531,8 @@ TEST(DiskAnnMobileCompatTest, IdentityPrefixPreservesTrailingDocumentSlots) {
     auto clone = entity.clone();
     ASSERT_NE(nullptr, clone);
     EXPECT_EQ(3U, clone->slot_count());
-    LegacyDocumentSlotCursor cursor;
     diskann_id_t id = 0;
-    ASSERT_EQ(0, clone->read_slot_id(2, &id, cursor));
+    ASSERT_EQ(0, clone->read_slot_id(2, &id));
     EXPECT_EQ(kInvalidId, id);
   }
 }

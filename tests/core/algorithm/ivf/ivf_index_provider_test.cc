@@ -115,8 +115,7 @@ class TestSegment : public IndexStorage::Segment {
 };
 
 struct MappingProvider {
-  explicit MappingProvider(bool column_major = false, bool document_ids = false,
-                           uint64_t key_scale = 1)
+  explicit MappingProvider(bool column_major = false)
       : mapping(std::make_shared<TestSegment<uint32_t>>(kVectorCount)),
         entity(std::make_shared<IVFEntity>()) {
     // IVFEntity contains a header with a flexible array member, so MSVC
@@ -150,7 +149,7 @@ struct MappingProvider {
     auto offsets = std::make_shared<TestSegment<uint8_t>>(
         kVectorCount * sizeof(InvertedVecLocation));
     for (size_t id = 0; id < kVectorCount; ++id) {
-      keys->values()[id] = key_scale * (kVectorCount - id);
+      keys->values()[id] = kVectorCount - id;
       for (size_t column = 0; column < kDimension; ++column) {
         features->values()[column_major ? column * kVectorCount + id
                                         : id * kDimension + column] =
@@ -177,7 +176,7 @@ struct MappingProvider {
     if (column_major) {
       storage->segments.erase(IVF_FEATURES_SEG_ID);
     }
-    load_status = entity->load(storage, document_ids);
+    load_status = entity->load(storage);
     if (load_status == 0) {
       provider = std::make_shared<IVFIndexProvider>(entity->meta(), entity,
                                                     "MappingProviderTest",
@@ -197,81 +196,20 @@ struct MappingProvider {
 
 }  // namespace
 
-TEST(IVFIndexProviderTest, LegacyDocumentIdsRestoreOnlyInferableSlots) {
-  MappingProvider docs(/*column_major=*/false, /*document_ids=*/true,
-                       /*key_scale=*/2);
-  ASSERT_EQ(0, docs.load_status);
-  auto provider = docs.provider;
-  ASSERT_NE(nullptr, provider);
-  EXPECT_EQ(kVectorCount, provider->count());
-  EXPECT_EQ(2 * kVectorCount + 1, provider->slot_count());
-  auto slots = provider->create_slot_iterator();
-  for (size_t slot = 0; slot < provider->slot_count(); ++slot) {
-    ASSERT_TRUE(slots->is_valid()) << slot;
-    const bool live = slot != 0 && slot % 2 == 0;
-    EXPECT_EQ(live ? slot : UINT64_MAX, slots->key()) << slot;
-    EXPECT_EQ(live, slots->data() != nullptr) << slot;
-    slots->next();
-  }
-  EXPECT_FALSE(slots->is_valid());
-  EXPECT_EQ(0, slots->status());
-
-  constexpr uint64_t kLargeKeyScale = uint64_t{1} << 40;
-  MappingProvider native(/*column_major=*/false, /*document_ids=*/false,
-                         kLargeKeyScale);
-  ASSERT_EQ(0, native.load_status);
-  ASSERT_NE(nullptr, native.provider);
-  EXPECT_EQ(kVectorCount, native.provider->slot_count());
-  auto keys = native.provider->create_slot_iterator();
-  ASSERT_TRUE(keys->is_valid());
-  EXPECT_EQ(kLargeKeyScale, keys->key());
-  EXPECT_NE(nullptr, keys->data());
-  EXPECT_NE(nullptr, native.provider->get_vector(kLargeKeyScale));
-}
-
-TEST(IVFIndexProviderTest, DeletedPostingsDoNotHideLegacyKeys) {
-  MappingProvider fixture(false, false, 4);
-  // The largest live key lies beyond the posting count. Deleted keys still
-  // sort last because the posting IDs in this fixture are in reverse order.
-  const size_t deleted = kVectorCount * 2 / 3;
-  std::fill_n(fixture.keys->values().begin(), deleted, kInvalidKey);
-  const size_t live = kVectorCount - deleted;
-  for (bool document_ids : {false, true}) {
-    ASSERT_EQ(0, fixture.entity->load(fixture.storage, document_ids));
-    EXPECT_EQ(kVectorCount - 1, fixture.entity->key_to_id(4));
-    EXPECT_EQ(deleted, fixture.entity->key_to_id(4 * live));
-    EXPECT_EQ(UINT32_MAX, fixture.entity->key_to_id(kInvalidKey));
+TEST(IVFIndexProviderTest, ValueIteratorSkipsDeletedPostings) {
+  MappingProvider fixture;
+  for (size_t deleted : {kVectorCount * 2 / 3, kVectorCount}) {
+    std::fill_n(fixture.keys->values().begin(), deleted, kInvalidKey);
+    ASSERT_EQ(0, fixture.entity->load(fixture.storage));
+    const size_t live = kVectorCount - deleted;
     EXPECT_EQ(live, fixture.provider->count());
-    EXPECT_EQ(document_ids ? live * 4 + 1 : kVectorCount,
-              fixture.provider->slot_count());
+    EXPECT_EQ(kVectorCount, fixture.provider->slot_count());
     auto values = fixture.provider->create_iterator();
     size_t rank = 0;
-    for (; values->is_valid(); values->next(), ++rank)
-      EXPECT_EQ(4 * (rank + 1), values->key());
+    for (; values->is_valid(); values->next()) EXPECT_EQ(++rank, values->key());
     EXPECT_EQ(live, rank);
     EXPECT_EQ(0, values->status());
-
-    auto slots = fixture.provider->create_slot_iterator();
-    size_t slot = 0;
-    for (; slots->is_valid(); slots->next(), ++slot) {
-      const uint64_t expected =
-          document_ids ? (slot != 0 && slot % 4 == 0 ? slot : kInvalidKey)
-                       : (slot < live ? 4 * (slot + 1) : kInvalidKey);
-      EXPECT_EQ(expected, slots->key()) << slot;
-      if (expected == kInvalidKey) {
-        EXPECT_EQ(nullptr, slots->data());
-      }
-    }
-    EXPECT_EQ(fixture.provider->slot_count(), slot);
-    EXPECT_EQ(0, slots->status());
   }
-
-  std::fill(fixture.keys->values().begin(), fixture.keys->values().end(),
-            kInvalidKey);
-  ASSERT_EQ(0, fixture.entity->load(fixture.storage, true));
-  EXPECT_EQ(kVectorCount, fixture.provider->slot_count());
-  EXPECT_EQ(0U, fixture.provider->count());
-  EXPECT_FALSE(fixture.provider->create_iterator()->is_valid());
 }
 
 TEST(IVFIndexProviderTest, ValidatesSparseSlotMappingInChunks) {
@@ -283,21 +221,20 @@ TEST(IVFIndexProviderTest, ValidatesSparseSlotMappingInChunks) {
   const auto calls = fixture.mapping->fetch_calls();
   const auto key_reads =
       fixture.keys->read_calls() + fixture.keys->fetch_calls();
-  ASSERT_EQ(0, fixture.entity->load(fixture.storage, true));
+  ASSERT_EQ(0, fixture.entity->load(fixture.storage));
   EXPECT_LT(fixture.mapping->fetch_calls() - calls, 32U);
   EXPECT_LT(
       fixture.keys->read_calls() + fixture.keys->fetch_calls() - key_reads, 4U);
 
   fixture.keys->fail_at(0, true);
-  EXPECT_EQ(IndexError_ReadData, fixture.entity->load(fixture.storage, true));
+  EXPECT_EQ(IndexError_ReadData, fixture.entity->load(fixture.storage));
   fixture.keys->clear_failure();
 
   mapping.back() = 0;
-  EXPECT_EQ(IndexError_InvalidFormat,
-            fixture.entity->load(fixture.storage, true));
+  EXPECT_EQ(IndexError_InvalidFormat, fixture.entity->load(fixture.storage));
   mapping.back() = UINT32_MAX;
   fixture.mapping->fail_at(kMappingChunkEntries * sizeof(uint32_t), true);
-  EXPECT_EQ(IndexError_ReadData, fixture.entity->load(fixture.storage, true));
+  EXPECT_EQ(IndexError_ReadData, fixture.entity->load(fixture.storage));
 }
 
 TEST(IVFIndexProviderTest, ShuffledSlotsDoNotRereadEveryKeyWindow) {

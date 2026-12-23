@@ -17,6 +17,7 @@
 #include <limits>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
+#include "utility/document_slot_mapping.h"
 #include "diskann_util.h"
 
 namespace zvec {
@@ -57,7 +58,6 @@ void DiskAnnSearcherEntity::clear() {
   legacy_pq_layout_ = false;
   slot_count_ = 0;
   deleted_count_ = 0;
-  legacy_document_slots_ = false;
   uses_buffer_pool_ = false;
 }
 
@@ -86,7 +86,6 @@ const DiskAnnEntity::Pointer DiskAnnSearcherEntity::clone() const {
   entity->legacy_pq_layout_ = legacy_pq_layout_;
   entity->slot_count_ = slot_count_;
   entity->deleted_count_ = deleted_count_;
-  entity->legacy_document_slots_ = legacy_document_slots_;
   entity->uses_buffer_pool_ = uses_buffer_pool_;
   entity->pq_codes_ = pq_codes_;
   if (!pq_codes_.data()) entity->pq_data_segment_ = pq_data_segment_;
@@ -105,10 +104,7 @@ const DiskAnnEntity::Pointer DiskAnnSearcherEntity::clone() const {
 }
 
 int DiskAnnSearcherEntity::load(const IndexMeta &meta,
-                                IndexStorage::Pointer storage,
-                                bool document_ids,
-                                bool *has_out_of_range_keys) {
-  if (has_out_of_range_keys) *has_out_of_range_keys = false;
+                                IndexStorage::Pointer storage) {
   meta_ = meta;
 
   storage_ = storage;
@@ -136,7 +132,7 @@ int DiskAnnSearcherEntity::load(const IndexMeta &meta,
     return ret;
   }
 
-  ret = load_key_mapping_segment(document_ids, has_out_of_range_keys);
+  ret = load_key_mapping_segment();
   if (ret != 0) {
     LOG_ERROR("Load Key Segment Failed, ret = %d", ret);
 
@@ -417,8 +413,7 @@ int DiskAnnSearcherEntity::load_entrypoint_segment() {
 }
 
 
-int DiskAnnSearcherEntity::load_key_mapping_segment(
-    bool document_ids, bool *has_out_of_range_keys) {
+int DiskAnnSearcherEntity::load_key_mapping_segment() {
   key_mapping_segment_ = storage_->get(kDiskAnnKeyMappingSegmentId);
   if (!key_mapping_segment_) {
     LOG_ERROR("Miss or invalid segment %s",
@@ -432,7 +427,6 @@ int DiskAnnSearcherEntity::load_key_mapping_segment(
     return IndexError_InvalidFormat;
   slot_count_ = slots;
   deleted_count_ = 0;
-  legacy_document_slots_ = false;
 
   key_mapping_buffer_.reset();
   const bool paged = storage_->vec_buffer_pool() != nullptr;
@@ -465,36 +459,17 @@ int DiskAnnSearcherEntity::load_key_mapping_segment(
                                        key_mapping_buffer_.data());
   }
 
-  size_t span = 0;
   const auto read_ordered_key = [this](size_t rank, uint64_t *key) {
     diskann_id_t id;
     int ret = read_mapping_id(rank, &id);
     return ret != 0 ? ret : read_key(id, key);
   };
-  const int ret =
-      ReadCompactDocumentSpan(*storage_, slots, document_ids, read_ordered_key,
-                              &deleted_count_, &span, has_out_of_range_keys);
-  if (ret != 0) return ret;
-  if (span != 0) {
-    slot_count_ = span;
-    legacy_document_slots_ = true;
-  }
-  return 0;
+  return CountDeletedPostings(slots, read_ordered_key, &deleted_count_);
 }
 
-int DiskAnnSearcherEntity::read_slot_id(
-    size_t slot, diskann_id_t *id, LegacyDocumentSlotCursor &cursor) const {
+int DiskAnnSearcherEntity::read_slot_id(size_t slot, diskann_id_t *id) const {
   if (!id) return IndexError_InvalidArgument;
   if (slot >= slot_count()) return IndexError_OutOfRange;
-  if (legacy_document_slots_) {
-    return cursor.read(
-        slot, vector_count(),
-        [this](size_t rank, uint32_t *local_id, uint64_t *key) {
-          const int ret = read_mapping_id(rank, local_id);
-          return ret == 0 ? read_key(*local_id, key) : ret;
-        },
-        id);
-  }
   if (slot_count() == doc_cnt() && slot >= vector_count()) {
     *id = kInvalidId;
     return 0;
@@ -524,8 +499,7 @@ int DiskAnnSearcherEntity::read_mapping_id(size_t rank, diskann_id_t *id) const
     if (!block.data()) return IndexError_ReadData;
     std::memcpy(id, block.data(), sizeof(*id));
   }
-  if (*id == kInvalidId && !legacy_document_slots_ && slot_count() > doc_cnt())
-    return 0;
+  if (*id == kInvalidId && slot_count() > doc_cnt()) return 0;
   return *id < doc_cnt() ? 0 : IndexError_InvalidFormat;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
@@ -542,7 +516,7 @@ int DiskAnnSearcherEntity::find_id(diskann_key_t key, diskann_id_t *id) const {
   if (!id) return IndexError_InvalidArgument;
   *id = kInvalidId;
   if (key == kInvalidKey) return 0;
-  if (!legacy_document_slots_ && slot_count() > doc_cnt()) {
+  if (slot_count() > doc_cnt()) {
     return key < slot_count() ? read_mapping_id(key, id) : 0;
   }
   if (sequential_keys_ && identity_mapping_) {

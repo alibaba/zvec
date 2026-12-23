@@ -38,14 +38,13 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
 
   void clear();
   void release_storage();
-  int load(const IndexMeta &meta, IndexStorage::Pointer storage,
-           bool document_ids = false, bool *has_out_of_range_keys = nullptr);
+  int load(const IndexMeta &meta, IndexStorage::Pointer storage);
   int load_pq_segment();
   void prepare_pq();
   int load_header_segment();
   int load_vector_segment();
   int load_key_segment();
-  int load_key_mapping_segment(bool document_ids, bool *has_out_of_range_keys);
+  int load_key_mapping_segment();
   int load_entrypoint_segment();
 
   //! Read the serialized PQ quantizer meta buffer from the PQ meta segment.
@@ -93,8 +92,7 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
   size_t slot_count() const override {
     return slot_count_;
   }
-  int read_slot_id(size_t slot, diskann_id_t *id,
-                   LegacyDocumentSlotCursor &cursor) const override;
+  int read_slot_id(size_t slot, diskann_id_t *id) const override;
   int read_key(diskann_id_t id, diskann_key_t *key) const override;
   int find_id(diskann_key_t key, diskann_id_t *id) const override;
 
@@ -113,7 +111,6 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
   IndexMeta meta_;
   bool legacy_pq_layout_{false};
   size_t slot_count_{0};
-  bool legacy_document_slots_{false};
   bool uses_buffer_pool_{false};
 
   //! Shared so that clone() stays cheap for every search context.

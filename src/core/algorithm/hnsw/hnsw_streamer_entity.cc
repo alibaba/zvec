@@ -510,7 +510,7 @@ int HnswStreamerEntity::read_key(node_id_t id, key_t *key) const {
   if (node_chunk_bases_ && loc.first < node_chunk_bases_->size() &&
       (*node_chunk_bases_)[loc.first]) {
     const auto *data = (*node_chunk_bases_)[loc.first] + loc.second;
-    *key = key_map_.key_for_slot(id, *reinterpret_cast<const key_t *>(data));
+    *key = *reinterpret_cast<const key_t *>(data);
     return 0;
   }
 
@@ -521,7 +521,7 @@ int HnswStreamerEntity::read_key(node_id_t id, key_t *key) const {
     LOG_ERROR("Read key failed, node_id=%u", id);
     return IndexError_ReadData;
   }
-  *key = key_map_.key_for_slot(id, *static_cast<const key_t *>(block.data()));
+  *key = *static_cast<const key_t *>(block.data());
   return 0;
 }
 

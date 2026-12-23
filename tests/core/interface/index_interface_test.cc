@@ -63,7 +63,6 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/vamana/vamana_entity.h"
 #include "algorithm/vamana/vamana_streamer.h"
-#include "tests/core/algorithm/legacy_document_slots.h"
 #include "utility/budgeted_input_policy.h"
 #include "utility/owned_vector_holder.h"
 #include "utility/prefix_index_holder.h"
@@ -354,102 +353,6 @@ TEST(NativeBuilder, PostingReorderingPreservesExternalKeysAndVectors) {
                                                       qmeta, 1, query));
       ASSERT_EQ(1U, query->result().size());
       EXPECT_EQ(key, query->result()[0].key());
-    }
-  }
-}
-
-TEST(NativeBuilder, LegacyCompactKeysOutsideDocumentRangeRejectMerge) {
-  constexpr uint32_t dim = 64, count = 16;
-  const auto storage_type = StorageOptions::StorageType::kMMAP;
-  IndexMeta meta(IndexMeta::DT_FP32, dim);
-  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
-  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
-  const auto options = NativeBuilderOptions(false);
-  const auto flat_param = FlatIndexParamBuilder()
-                              .with_data_type(DataType::DT_FP32)
-                              .with_dimension(dim)
-                              .build();
-  std::vector<std::pair<std::string, BaseIndexParam::Pointer>> families{
-      {"IVF", IVFIndexParamBuilder().with_n_list(2).build()}};
-#if RABITQ_SUPPORTED
-  families.emplace_back(
-      "IvfRabitq",
-      IVFRabitqIndexParamBuilder().with_n_list(2).with_total_bits(4).build());
-#endif
-#if DISKANN_SUPPORTED
-  families.emplace_back("DiskAnn", DiskAnnIndexParamBuilder()
-                                       .with_max_degree(8)
-                                       .with_list_size(16)
-                                       .with_pq_chunk_num(4)
-                                       .build());
-#endif
-  for (const auto &[family, param] : families) {
-    SCOPED_TRACE(family);
-    param->dimension = dim;
-    param->data_type = DataType::DT_FP32;
-    const std::string path = "legacy_external_keys." + family;
-    const std::string unmarked = path + ".unmarked";
-    const std::string target_path = path + ".merge";
-    auto cleanup = [&] {
-      for (const auto &file : {path, unmarked, target_path})
-        test_util::RemoveTestFiles(file);
-    };
-    for (uint64_t last_key : {count + 1, UINT32_MAX}) {
-      SCOPED_TRACE(last_key);
-      cleanup();
-      const auto remove = ailego::ScopeGuard::Make(cleanup);
-      auto holder =
-          std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dim);
-      std::array<float, dim> last_row{};
-      last_row[count - 1] = 1.0f;
-      for (uint32_t row = 0; row < count; ++row) {
-        ailego::NumericalVector<float> value(dim, 0.0f);
-        value[row] = 1.0f;
-        ASSERT_TRUE(holder->emplace(row == count - 1 ? last_key : row,
-                                    std::move(value)));
-      }
-      auto builder = IndexFactory::CreateBuilder(family + "Builder");
-      ASSERT_NE(nullptr, builder);
-      ASSERT_EQ(0, builder->init(meta, options));
-      auto dump = IndexFactory::CreateDumper("FileDumper");
-      ASSERT_NE(nullptr, dump);
-      ASSERT_EQ(0, dump->create(path));
-      ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dump));
-      ASSERT_EQ(0, dump->close());
-      ASSERT_NO_FATAL_FAILURE(
-          test::WriteLegacyDocumentSlotsIndex(path, unmarked));
-
-      auto source = core_interface::IndexFactory::CreateAndInitIndex(*param);
-      ASSERT_NE(nullptr, source);
-      ASSERT_EQ(0, source->open(unmarked, {storage_type, false, true}));
-      auto streamer = source->index_searcher();
-      auto context = streamer->create_context();
-      ASSERT_NE(nullptr, context);
-      context->set_topk(1);
-      ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(
-                       last_row.data(), {{last_key}}, query_meta, 1, context));
-      ASSERT_EQ(1U, context->result().size());
-      EXPECT_EQ(last_key, context->result()[0].key());
-
-      auto target =
-          core_interface::IndexFactory::CreateAndInitIndex(*flat_param);
-      ASSERT_NE(nullptr, target);
-      ASSERT_EQ(0, target->open(target_path, {storage_type, true}));
-      ASSERT_EQ(0, target->add({DenseVector{last_row.data()}}, 0));
-      size_t calls = 0;
-      IndexFilter filter;
-      filter.set([&](uint64_t) {
-        ++calls;
-        return true;
-      });
-      const bool external = last_key == UINT32_MAX;
-      EXPECT_EQ(external ? IndexError_Unsupported : 0,
-                target->merge({source}, filter));
-      EXPECT_EQ(external ? 0U : count + 2, calls);
-      EXPECT_EQ(1U, target->get_slot_count());
-      EXPECT_EQ(1U, target->get_vector_count());
-      EXPECT_EQ(0, target->close());
-      EXPECT_EQ(0, source->close());
     }
   }
 }

@@ -16,6 +16,7 @@
 #include <iostream>
 #include <numeric>
 #include <ailego/pattern/defer.h>
+#include "utility/document_slot_mapping.h"
 #include "utility/ordinal_access_holder.h"
 #include "diskann_algorithm.h"
 #include "diskann_util.h"

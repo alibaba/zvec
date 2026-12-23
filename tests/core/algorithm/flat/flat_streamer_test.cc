@@ -739,64 +739,6 @@ TEST_F(FlatStreamerTest, ContiguousBuildDistinguishesKeyReadErrorsFromHoles) {
   ASSERT_EQ(0, storage->close());
 }
 
-TEST_F(FlatStreamerTest, LegacyPositionalCandidatesKeepTheirSlotsWithFilters) {
-  const std::string path = dir_ + "LegacyPositional";
-  Params params;
-  params.set(PARAM_FLAT_USE_ID_MAP, false);
-  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
-  NumericalVector<float> vec(dim, 1.0f);
-  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
-  ASSERT_EQ(0, storage->init({}));
-  ASSERT_EQ(0, storage->open(path, true));
-  auto writer = IndexFactory::CreateStreamer("FlatStreamer");
-  ASSERT_EQ(0, writer->init(*index_meta_ptr_, params));
-  ASSERT_EQ(0, writer->open(storage));
-  auto *flat = dynamic_cast<FlatStreamer<32> *>(writer.get());
-  ASSERT_NE(nullptr, flat);
-  // The old no-map insertion path appended this key to physical slot 0.
-  auto &entity = const_cast<FlatStreamerEntity &>(flat->entity());
-  ASSERT_EQ(0, entity.add(42, vec.data(), qmeta.element_size()));
-  ASSERT_EQ(0, writer->close());
-  ASSERT_EQ(0, storage->close());
-
-  for (bool contiguous : {false, true}) {
-    SCOPED_TRACE(contiguous);
-    params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, contiguous);
-    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
-    ASSERT_EQ(0, storage->open(path, false));
-    ASSERT_EQ(0, streamer->open(storage));
-    for (bool grouped : {false, true}) {
-      SCOPED_TRACE(grouped);
-      auto ctx = streamer->create_context();
-      ctx->set_topk(2);
-      int calls = 0;
-      ctx->set_filter([&](uint64_t key) {
-        EXPECT_EQ(0U, key);
-        ++calls;
-        return false;
-      });
-      if (grouped) {
-        ctx->set_group_params(2, 1);
-        ctx->set_group_by([](uint64_t key) { return std::to_string(key); });
-      }
-      ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(
-                       vec.data(), {{0, 42, UINT64_MAX}}, qmeta, ctx));
-      EXPECT_EQ(1, calls);
-      if (grouped) {
-        ASSERT_EQ(1U, ctx->group_result().size());
-        ASSERT_EQ(1U, ctx->group_result()[0].docs().size());
-        EXPECT_EQ(0U, ctx->group_result()[0].docs()[0].key());
-      } else {
-        ASSERT_EQ(1U, ctx->result().size());
-        EXPECT_EQ(0U, ctx->result()[0].key());
-      }
-    }
-    ASSERT_EQ(0, streamer->close());
-    ASSERT_EQ(0, storage->close());
-  }
-}
-
 TEST_F(FlatStreamerTest, TestContiguousCandidateSearchAndInsertFallback) {
   const std::string path = dir_ + "Test/ContiguousEntity";
   Params params;

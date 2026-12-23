@@ -44,9 +44,7 @@ class IVFEntity {
   IVFEntity &operator=(const IVFEntity &) = delete;
 
   //! load the index from container
-  virtual int load(const IndexStorage::Pointer &container,
-                   bool document_ids = false,
-                   bool *has_out_of_range_keys = nullptr);
+  virtual int load(const IndexStorage::Pointer &container);
 
   //! Prepare the posting distance once per query, after centroid selection.
   int bind_query(const void *query, const IndexQueryMeta &qmeta);
@@ -239,7 +237,7 @@ class IVFEntity {
 
   //! Addressable slots, including NULL gaps.
   size_t slot_count() const {
-    return legacy_slot_count_ ? legacy_slot_count_ : mapping_count();
+    return mapping_count();
   }
   int slot_to_id(size_t slot, uint32_t *id) const;
 
@@ -430,7 +428,6 @@ class IVFEntity {
   //! Distinguish missing keys from storage read failures.
   int key_to_id(uint64_t key, uint32_t *id) const;
   int read_ordered_key(size_t rank, uint32_t *id, uint64_t *key) const;
-  int find_ordered_key(uint64_t key, size_t *rank, uint32_t *id) const;
   size_t mapping_count() const {
     return mapping_ ? mapping_->data_size() / sizeof(uint32_t) : vector_count();
   }
@@ -481,7 +478,6 @@ class IVFEntity {
   IndexStorage::Segment::Pointer keys_{};
   IndexStorage::Segment::Pointer offsets_{};
   IndexStorage::Segment::Pointer mapping_{};
-  size_t legacy_slot_count_{0};
   size_t deleted_count_{0};
   IndexStorage::Segment::Pointer features_{};
   IndexStorage::Segment::Pointer integer_quantizer_params_{};

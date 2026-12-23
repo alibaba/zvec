@@ -235,7 +235,7 @@ TEST_F(IVFBuilderTest, TwoPassHolderKeepsSuccessfulSecondPass) {
   }
 }
 
-TEST_F(IVFBuilderTest, LegacyTombstoneIsSkippedBeforeFiltering) {
+TEST_F(IVFBuilderTest, DeletedPostingIsSkippedBeforeFiltering) {
   auto source =
       std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
   for (uint32_t i = 0; i < 16; ++i) {
@@ -245,14 +245,13 @@ TEST_F(IVFBuilderTest, LegacyTombstoneIsSkippedBeforeFiltering) {
   auto builder = IndexFactory::CreateBuilder("IVFBuilder");
   ASSERT_EQ(0, builder->init(index_meta_, params_));
   auto dumper = IndexFactory::CreateDumper("MemoryDumper");
-  const std::string path = "ivf_filtered_legacy_tombstone";
+  const std::string path = "ivf_filtered_deleted_posting";
   ASSERT_EQ(0, dumper->create(path));
   ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, source, dumper));
   ASSERT_EQ(0, dumper->close());
   auto storage = IndexFactory::CreateStorage("MemoryReadStorage");
   ASSERT_EQ(0, storage->open(path, false));
   auto streamer = IndexFactory::CreateStreamer("IVFStreamer");
-  params_.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
   ASSERT_EQ(0, streamer->init(index_meta_, params_));
   ASSERT_EQ(0, streamer->open(storage));
   auto ctx = streamer->create_context();

@@ -123,12 +123,9 @@ class FlatStreamerDumper {
         cached_block_index = blk_idx;
         has_cached_deletion_map = true;
       }
-      if (cached_deletion_map.test(slot)) continue;
-      bool live = false;
-      const int live_status = owner_->entity().is_authoritative_slot(
-          seg_id, blk_idx, slot, key, &live);
-      if (live_status != 0) return live_status;
-      if (!live) continue;
+      if (cached_deletion_map.test(slot) ||
+          !owner_->entity().is_authoritative_slot(seg_id, blk_idx, slot, key))
+        continue;
       const void *data = iter.data();
       if (iter.status() != 0) return iter.status();
       if (!data) return IndexError_ReadData;
