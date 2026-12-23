@@ -206,6 +206,12 @@ TEST_F(BufferStorageWriteTest, SealFlushesDirtyPagesWithCleanDirectory) {
   char actual = 0;
   ASSERT_EQ(0, scratch->read(0, &actual, 1));
   EXPECT_EQ('b', actual);
+#if defined(_WIN32)
+  const auto path = ailego::FileHelper::PathFromUtf8(storage->file_path());
+  ASSERT_TRUE(std::filesystem::exists(path));
+  scratch.reset();
+  EXPECT_FALSE(std::filesystem::exists(path.parent_path()));
+#endif
 }
 
 TEST_F(BufferStorageWriteTest, SealReparsesMultipleSegments) {
@@ -308,6 +314,40 @@ TEST_F(BufferStorageWriteTest, SealClosesStorageWhenReparseFails) {
   EXPECT_NE(0, scratch->write(0, "x", 1));
   EXPECT_EQ(IndexError_NoReady, scratch->storage()->open(file_path_, true));
 }
+
+#if defined(_WIN32)
+TEST_F(BufferStorageWriteTest, SealRejectsAndPreservesReplacementFile) {
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_, &scratch));
+  const auto path = scratch->storage()->file_path();
+  const auto native = ailego::FileHelper::PathFromUtf8(path);
+  const auto directory = native.parent_path();
+  const auto original = ailego::File::IdentifyPath(path);
+  ASSERT_TRUE(original.valid);
+  auto &hook = TemporaryBufferStorage::before_reopen_hook();
+  AILEGO_DEFER([&] {
+    hook = nullptr;
+    std::error_code error;
+    std::filesystem::remove(native, error);
+    std::filesystem::remove(directory / "original", error);
+    std::filesystem::remove(directory, error);
+  });
+  // Keep the original alive and put a valid, byte-identical copy in its place.
+  hook = [](const std::string &name) {
+    const auto data = ailego::FileHelper::PathFromUtf8(name);
+    const auto saved = data.parent_path() / "original";
+    std::filesystem::rename(data, saved);
+    ASSERT_TRUE(std::filesystem::copy_file(saved, data));
+  };
+  EXPECT_EQ(IndexError_OpenFile, scratch->seal());
+  EXPECT_FALSE(scratch->storage()->vec_buffer_pool());
+  const auto replacement = ailego::File::IdentifyPath(path);
+  ASSERT_TRUE(replacement.valid);
+  ASSERT_FALSE(original == replacement);
+  scratch.reset();
+  EXPECT_TRUE(replacement == ailego::File::IdentifyPath(path));
+}
+#endif
 
 TEST_F(BufferStorageWriteTest, TemporaryAdmissionExcludesWritebackStaging) {
   using Pool = ailego::VecBufferPool;

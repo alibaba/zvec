@@ -23,12 +23,15 @@
 #include <string>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
+#include <zvec/ailego/io/file.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_storage.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -159,7 +162,11 @@ class TemporaryBufferStorage {
   // writer retires, failure to reopen leaves this scratch storage closed.
   ZVEC_CORE_API int seal();
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+  // Test-only hook between closing the writer and reopening the reader.
+  using BeforeReopenHook = void (*)(const std::string &path);
+  static ZVEC_CORE_API BeforeReopenHook &before_reopen_hook();
+#else
   // Test-only hook invoked after open_temporary() and before the early unlink.
   using BeforeEarlyUnlinkHook = void (*)(int parent_fd,
                                          const std::string &directory_name,
@@ -177,8 +184,12 @@ class TemporaryBufferStorage {
     // Only remove the file we created and our empty, exclusively owned
     // directory. Never recursively remove a caller-supplied path.
 #if defined(_WIN32)
+    try {
+      if (identity_.valid) ailego::File::DeleteIfSame(path_, identity_);
+    } catch (const std::bad_alloc &) {
+      // UTF-8 conversion can fail during teardown. Never fall back to unlink.
+    }
     std::error_code error;
-    if (!native_path_.empty()) std::filesystem::remove(native_path_, error);
     if (!directory_.empty()) std::filesystem::remove(directory_, error);
 #else
     unlink_posix(/*final_attempt=*/true);
@@ -309,8 +320,7 @@ class TemporaryBufferStorage {
                   std::to_string(unique);
 #if defined(_WIN32)
       auto directory = parent / name;
-      auto native_path = directory / "data";
-      const std::string path = ailego::FileHelper::PathToUtf8(native_path);
+      auto path = ailego::FileHelper::PathToUtf8(directory / "data");
       const bool created = std::filesystem::create_directory(directory, error);
       if (!created && error && error != std::errc::file_exists) {
         if (directory_unwritable &&
@@ -364,7 +374,7 @@ class TemporaryBufferStorage {
 #endif
 #if defined(_WIN32)
       directory_ = std::move(directory);
-      native_path_ = std::move(native_path);
+      path_ = std::move(path);
 #else
       directory_name_ = std::move(name);
       relative_path_ = std::move(relative_path);
@@ -374,7 +384,13 @@ class TemporaryBufferStorage {
       int ret = storage_->init(ailego::Params{});
       if (ret != 0) return ret;
 #if defined(_WIN32)
-      return storage_->open_temporary(path);
+      ret = storage_->open_temporary(path_);
+      if (ret != 0) return ret;
+      // seal() can leave us without a pool or with a different file at path_.
+      const int fd = storage_->vec_buffer_pool()->file_descriptor();
+      identity_ = ailego::File::Identify(
+          reinterpret_cast<ailego::File::NativeHandle>(_get_osfhandle(fd)));
+      return identity_.valid ? 0 : IndexError_OpenFile;
 #else
       ret = storage_->open_temporary(relative_path_, parent_fd_);
       if (ret != 0) return ret;
@@ -392,7 +408,8 @@ class TemporaryBufferStorage {
 
 #if defined(_WIN32)
   std::filesystem::path directory_;
-  std::filesystem::path native_path_;
+  std::string path_;
+  ailego::File::Identity identity_;
 #else
   int parent_fd_{-1};
   std::string directory_name_;

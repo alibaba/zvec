@@ -1541,7 +1541,8 @@ class BufferStorage : public IndexStorage {
     ailego::File::Identity created_file;
     bool published = false;
     AILEGO_DEFER([&] {
-      if (!temporary_ && created_file.valid && !published) {
+      // Only directory-relative POSIX scratch has its own unlinkat rollback.
+      if (temporary_parent_fd_ < 0 && created_file.valid && !published) {
         candidate.close_index(/*force=*/true);
         if (!ailego::File::DeleteIfSame(path, created_file)) {
           LOG_ERROR("Failed to remove incomplete index file %s", path.c_str());
@@ -2988,6 +2989,7 @@ int BufferStorage::seal_temporary(const char *segment_id,
   });
   file_name_ = path;
 #if defined(_WIN32)
+  if (auto hook = TemporaryBufferStorage::before_reopen_hook()) hook(path);
   // Check the reopened file before parsing its directory.
   auto reader = std::make_shared<ailego::VecBufferPool>(path, false);
   if (!(FileIdentity(reader->file_descriptor()) == identity))
@@ -3008,6 +3010,14 @@ int BufferStorage::seal_temporary(const char *segment_id,
 } catch (const std::runtime_error &) {
   return IndexError_OpenFile;
 }
+
+#if defined(_WIN32)
+TemporaryBufferStorage::BeforeReopenHook &
+TemporaryBufferStorage::before_reopen_hook() {
+  static thread_local BeforeReopenHook hook = nullptr;
+  return hook;
+}
+#endif
 
 int TemporaryBufferStorage::seal() {
   auto *store = dynamic_cast<BufferStorage *>(storage_.get());
