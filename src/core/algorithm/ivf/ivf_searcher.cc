@@ -378,7 +378,7 @@ int IVFSearcher::search_many(const void *query, const IndexQueryMeta &qmeta,
         const size_t bytes =
             column_major ? qmeta.element_size()
                          : entity->query_distance().query_storage().size();
-        batch_memory.add_for_allocation<false>(bytes, copy_query);
+        batch_memory.add_for_allocation(bytes, copy_query);
       } else {
         copy_query();
       }

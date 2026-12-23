@@ -30,6 +30,7 @@
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/core/framework/index_segment_storage.h>
 #include "utility/chunk_read_storage.h"
+#include "utility/reusable_read_scratch.h"
 #include "zvec/core/framework/index_framework.h"
 #include "ivf_batch_test_helper.h"
 #include "ivf_builder.h"
@@ -521,6 +522,134 @@ void IVFSearcherTest::build_single_list(IndexMeta::MajorOrder order,
   ASSERT_EQ(0, dumper->create(index_path_));
   ASSERT_EQ(0, builder.dump(dumper));
   ASSERT_EQ(0, dumper->close());
+}
+
+TEST_F(IVFSearcherTest, QueryReclaimsIdlePostingsAndRetriesAfterExhaustion) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr uint32_t rows = 8192;
+  constexpr size_t heap_bytes = size_t{rows} * sizeof(IndexDocument);
+  dimension_ = 96;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, rows));
+  auto storage = std::make_shared<ChunkReadStorage>();
+  Params options;
+  options.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  ASSERT_EQ(0, storage->init(options));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFStreamer streamer;
+  Params params;
+  params.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+  params.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 1U);
+  ASSERT_EQ(0, streamer.init(index_meta_, params));
+  ASSERT_EQ(0, streamer.open(storage));
+  auto context = streamer.create_context();
+  ASSERT_TRUE(context);
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> query(dimension_, 0.0f);
+  auto search = [&](uint32_t k) {
+    context->set_topk(k);
+    return streamer.search_impl(query.data(), meta, context);
+  };
+  auto check_results = [&] {
+    const auto &docs = context->result();
+    ASSERT_EQ(rows, docs.size());
+    for (size_t i = 0; i < rows; ++i) ASSERT_EQ(i, docs[i].key());
+  };
+
+  // Leave too little for the heap, then enough for the heap but not the
+  // result list. In both cases a completed scan has left the posting idle.
+  for (size_t room : {heap_bytes * 3 / 4, heap_bytes * 7 / 4}) {
+    SCOPED_TRACE(room);
+    ASSERT_EQ(0, search(1));
+    context->reset();
+    const auto warm = storage->stats();
+    ASSERT_GT(warm.cache_bytes + room, 2 * heap_bytes);
+    ASSERT_GT(pool.available(), room);
+    MemoryReservation pressure;
+    pressure.add(pool.available() - room);
+    const int status = search(rows);
+    EXPECT_EQ(0, status);
+    EXPECT_GT(storage->stats().trims, warm.trims);
+    if (status == 0) {
+      ASSERT_NO_FATAL_FAILURE(check_results());
+    }
+    context->reset();
+  }
+
+  // Even evicting the entire cache cannot fit one heap. Release the
+  // non-evictable charge and retry the same query on the same context.
+  {
+    MemoryReservation pressure;
+    ASSERT_GT(pool.available(), heap_bytes / 2);
+    pressure.add(pool.available() + storage->stats().cache_bytes -
+                 heap_bytes / 2);
+    EXPECT_EQ(IndexError_NoMemory, search(rows));
+    EXPECT_TRUE(context->result().empty());
+  }
+  ASSERT_EQ(0, search(rows));
+  ASSERT_NO_FATAL_FAILURE(check_results());
+}
+
+TEST_F(IVFSearcherTest, QueryBindingAndBatchCopiesReclaimIdleScratch) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  dimension_ = 1024;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, 2));
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFSearcher searcher;
+  ASSERT_EQ(0, searcher.init(Params()));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  auto context = searcher.create_context();
+  ASSERT_TRUE(context);
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> queries(2 * dimension_, 0.0f);
+  std::fill(queries.begin() + dimension_, queries.end(), 1.0f);
+  context->set_topk(1);
+  for (uint32_t count : {1u, 2u}) {
+    SCOPED_TRACE(count);
+    auto search = [&] {
+      return searcher.search_bf_impl(queries.data(), meta, count, context);
+    };
+    ASSERT_EQ(0, search());
+    context->reset();
+    context->set_topk(1);
+
+    // Leave a real, unpinned scratch allocation on the eviction queue.
+    ReusableReadScratch scratch;
+    constexpr size_t bytes = ReusableReadScratch::kMaxBytes;
+    std::weak_ptr<BudgetedAlignedBuffer> idle;
+    scratch.acquire(bytes, 64, /*deep_copy=*/false, [&] {
+      auto buffer = std::make_shared<BudgetedAlignedBuffer>(bytes, 64);
+      idle = buffer;
+      return IndexStorage::MemoryBlock::MakeSharedView(buffer->data(), buffer);
+    });
+    ASSERT_FALSE(idle.expired());
+    // The single query must reclaim to bind its distance handle. In the
+    // batch the first binding fits, but copying that handle does not.
+    const size_t room = meta.element_size() * (count == 1 ? 3 : 7) / 4;
+    ASSERT_GT(pool.available(), room);
+    MemoryReservation pressure;
+    pressure.add(pool.available() - room);
+    const int status = search();
+    EXPECT_EQ(0, status);
+    EXPECT_TRUE(idle.expired());
+    if (status == 0) {
+      for (uint32_t q = 0; q < count; ++q) {
+        ASSERT_EQ(1u, context->result(q).size());
+        EXPECT_EQ(q, context->result(q).front().key());
+      }
+    }
+  }
 }
 
 void IVFSearcherTest::check_uncached_search(IndexMeta::MajorOrder order,

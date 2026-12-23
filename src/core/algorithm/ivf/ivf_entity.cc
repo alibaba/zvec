@@ -836,7 +836,7 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) try {
                                  size_t bytes) {
     auto bind = [&] { query_distance_ = quantizer->distance(data, meta); };
     if (uses_buffer_pool()) {
-      distance_memory_.add_for_allocation<false>(bytes, bind);
+      distance_memory_.add_for_allocation(bytes, bind);
     } else {
       bind();
     }

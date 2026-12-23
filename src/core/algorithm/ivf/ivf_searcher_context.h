@@ -179,8 +179,8 @@ class IVFSearcherContext : public IndexSearcher::Context {
       return;
     }
     if (topk_ > heap.container().max_size()) throw std::bad_alloc();
-    memory.add_for_allocation<false>(size_t{topk_} * sizeof(IndexDocument),
-                                     [&] { heap.limit(topk_); });
+    memory.add_for_allocation(size_t{topk_} * sizeof(IndexDocument),
+                              [&] { heap.limit(topk_); });
   }
 
   void set_fetch_vector(bool v) override {
@@ -280,8 +280,8 @@ class IVFSearcherContext : public IndexSearcher::Context {
           std::make_shared<ailego::BudgetedAlignedBuffer>(size * bytes, 64);
     }
     if (entity_->uses_buffer_pool()) {
-      result_memory_.add_for_allocation<false>(size * sizeof(IndexDocument),
-                                               [&] { docs.reserve(size); });
+      result_memory_.add_for_allocation(size * sizeof(IndexDocument),
+                                        [&] { docs.reserve(size); });
     } else {
       docs.reserve(size);
     }
