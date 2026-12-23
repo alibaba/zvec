@@ -169,7 +169,6 @@ int MixedStreamerReducer::init(const ailego::Params &params) {
 }
 
 int MixedStreamerReducer::cleanup() {
-  last_layout_source_.reset();
   sources_.clear();
   merged_holder_.reset();
   document_output_base_.reset();
@@ -222,15 +221,6 @@ int MixedStreamerReducer::feed_streamer_with_reformer_session(
     IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
     const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
     const std::shared_ptr<const std::atomic<bool>> &session_active) {
-  return feed_streamer(std::move(streamer), reformer, quantizer, session_active,
-                       false);
-}
-
-int MixedStreamerReducer::feed_streamer(
-    IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
-    const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
-    const std::shared_ptr<const std::atomic<bool>> &session_active,
-    bool slots_only) {
   if (!(state_ == STATE_STREAMER_SET || state_ == STATE_FEED)) {
     LOG_ERROR("Set target streamer or feed before feed");
     return IndexError_Uninitialized;
@@ -246,10 +236,11 @@ int MixedStreamerReducer::feed_streamer(
     LOG_ERROR("Streamer meta mismatch");
     return IndexError_InvalidArgument;
   }
-  // Builders check the decoded layout in the merged holder. Empty sources
-  // contribute only slots, and quantized inputs can use different encodings.
-  if (!slots_only && last_layout_source_ && (!target_builder_ || is_sparse_)) {
-    const auto &last = last_layout_source_->meta();
+  // Index::merge validates the logical input schema. Document sources may
+  // store the same vector type with different encodings.
+  if (!document_output_base_ && !sources_.empty() &&
+      (!target_builder_ || is_sparse_)) {
+    const auto &last = sources_.back().streamer->meta();
     if (last.quantizer_name().empty() && meta.quantizer_name().empty() &&
         (last.data_type() != meta.data_type() ||
          last.dimension() != meta.dimension() ||
@@ -259,7 +250,6 @@ int MixedStreamerReducer::feed_streamer(
     }
   }
 
-  if (!slots_only) last_layout_source_ = streamer;
   sources_.push_back(
       {std::move(streamer), reformer, quantizer, session_active});
 

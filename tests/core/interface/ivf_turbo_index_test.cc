@@ -2120,6 +2120,7 @@ TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {
       ASSERT_EQ(core::IndexError_NoMemory,
                 fault.run([&] { return index->train(); }));
       EXPECT_EQ(kPqCount, index->get_doc_count());
+      EXPECT_EQ(kPqCount, index->get_vector_count());
       EXPECT_EQ(core::IndexError_NoReady, index->flush());
 
       // An empty mmap HNSW target inspects source metadata before merging.
@@ -2148,9 +2149,11 @@ TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {
       EXPECT_EQ(core::IndexError_NoMemory, index->train());
       EXPECT_FALSE(index->is_trained());
       EXPECT_EQ(kPqCount, index->get_doc_count());
+      EXPECT_EQ(kPqCount, index->get_vector_count());
     }
     ASSERT_EQ(0, index->train());
     ASSERT_EQ(kPqCount, index->get_doc_count());
+    EXPECT_EQ(kPqCount, index->get_vector_count());
     ASSERT_EQ(0, index->close());
     EXPECT_EQ(baseline, pool.external_used());
     {

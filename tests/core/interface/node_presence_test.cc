@@ -856,6 +856,34 @@ TEST_P(SparseNodePresenceTest, ConcurrentNullAndVectorAddsPreserveSlots) {
   ASSERT_EQ(0, index_->close());
 }
 
+TEST_P(SparseNodePresenceTest, MergeAllNullFlatWithQuantizedValues) {
+  auto flat = FlatIndexParamBuilder()
+                  .with_is_sparse(true)
+                  .with_data_type(DataType::DT_FP32)
+                  .with_metric_type(MetricType::kInnerProduct)
+                  .build();
+  auto empty = IndexFactory::CreateAndInitIndex(*flat);
+  ASSERT_NE(nullptr, empty);
+  ASSERT_EQ(0, empty->open(path_ + "/empty", {storage_, true}));
+  ASSERT_EQ(0, empty->add({NullVector{}}, 1));
+
+  auto encoded = param();
+  encoded->quantizer_param = QuantizerParam::Create(QuantizerType::kFP16);
+  auto values = IndexFactory::CreateAndInitIndex(*encoded);
+  ASSERT_NE(nullptr, values);
+  ASSERT_EQ(0, values->open(path_ + "/values", {storage_, true}));
+  uint32_t dimension = 17;
+  float value = 7;
+  ASSERT_EQ(0, values->add({SparseVector{1, &dimension, &value}}, 0));
+
+  ASSERT_EQ(0, index_->merge({empty, values}, {}));
+  ASSERT_EQ(0, empty->close());
+  ASSERT_EQ(0, values->close());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check({2}, 3);
+  ASSERT_EQ(0, index_->close());
+}
+
 TEST_P(SparseNodePresenceTest, AllNullMergeSurvivesReopenAndFill) {
   ASSERT_EQ(0, index_->add({NullVector{}}, 1));
   Index::Pointer source;

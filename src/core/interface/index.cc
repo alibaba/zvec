@@ -371,13 +371,12 @@ uint32_t Index::get_slot_count() const {
 }
 
 uint32_t Index::get_vector_count() const {
-  if (!is_open_ || pending_quantizer_training_ || empty_builder_ || !streamer_)
-    return 0;
+  if (!is_open_ || pending_quantizer_training_ || empty_builder_) return 0;
   if (!is_trained_) {
     if (dumped_counts_) return dumped_counts_->vectors;
     if (buffered_input_) return buffered_input_->count();
   }
-  return streamer_->vector_count();
+  return streamer_ ? streamer_->vector_count() : 0;
 }
 
 uint32_t BatchIndex::get_slot_count() const {
@@ -2186,10 +2185,10 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   for (size_t i = 0; i < indexes.size(); ++i) {
     const auto &index = indexes[i];
     const bool slots_only = index->has_only_empty_slots();
-    if (const int ret = reducer->feed_streamer(
+    if (const int ret = reducer->feed_streamer_with_reformer_session(
             source_streamers[i], slots_only ? nullptr : index->reformer_,
             slots_only ? nullptr : index->turbo_quantizer_,
-            index->open_session_, slots_only);
+            index->open_session_);
         ret != 0) {
       LOG_ERROR("Failed to feed streamer");
       return ret;
