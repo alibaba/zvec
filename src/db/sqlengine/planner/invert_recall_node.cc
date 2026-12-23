@@ -41,6 +41,7 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
       }
       state.invert_result_ = invert_ret.value();
       state.iter_ = state.invert_result_->create_iterator();
+      state.remaining = state.invert_result_->count();
     }
 
     if (!state.iter_->valid()) {
@@ -51,7 +52,7 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
 
     // collect a batch
     const size_t capacity =
-        std::min<size_t>(self->batch_size_, state.invert_result_->count());
+        std::min<size_t>(self->batch_size_, state.remaining);
     ailego::MemoryReservation indices_memory;
     std::vector<int> indices;
     try {
@@ -64,13 +65,12 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
           arrow::Status::OutOfMemory("Recall row batch exceeds budget"));
     }
-    for (size_t i = 0; state.iter_->valid() && i < capacity;
-         state.iter_->next()) {
+    for (; state.iter_->valid() && indices.size() < capacity;
+         state.iter_->next(), --state.remaining) {
       if (self->seg_filter_ &&
           self->seg_filter_->is_filtered(state.iter_->doc_id())) {
         continue;
       }
-      i++;
       indices.push_back(state.iter_->doc_id());
     }
     if (indices.empty()) {

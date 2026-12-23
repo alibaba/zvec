@@ -20,15 +20,29 @@
 namespace zvec::sqlengine {
 namespace {
 
+class CountingBitmapResult : public InvertedSearchResult {
+ public:
+  using InvertedSearchResult::InvertedSearchResult;
+  size_t count() const override {
+    ++count_calls;
+    return InvertedSearchResult::count();
+  }
+  mutable size_t count_calls{0};
+};
+
 class BitmapIndexer : public MockInvertIndexer {
  public:
-  InvertedSearchResult::Ptr search(const std::string &,
-                                   CompareOp) const override {
+  BitmapIndexer() {
     auto bitmap = roaring_bitmap_create();
     roaring_bitmap_add(bitmap, 2);
     roaring_bitmap_add(bitmap, 7);
-    return std::make_shared<InvertedSearchResult>(bitmap);
+    result = std::make_shared<CountingBitmapResult>(bitmap);
   }
+  InvertedSearchResult::Ptr search(const std::string &,
+                                   CompareOp) const override {
+    return result;
+  }
+  std::shared_ptr<CountingBitmapResult> result;
 };
 
 class QuerySegment : public MockSegment {
@@ -45,8 +59,9 @@ class QuerySegment : public MockSegment {
   }
   InvertedColumnIndexer::Ptr get_scalar_indexer(
       const std::string &) const override {
-    return std::make_shared<BitmapIndexer>();
+    return indexer;
   }
+  std::shared_ptr<BitmapIndexer> indexer = std::make_shared<BitmapIndexer>();
 
   RecordBatchReaderPtr scan(const std::vector<std::string> &) const override {
     // Keep input storage separate from the plan's compute allocations.
@@ -331,6 +346,23 @@ TEST_F(QueryBudgetTest, BufferedInMatchesArrowForNullsBitsAndCollisions) {
     ASSERT_TRUE(keys.Append(i * UINT64_C(0xf1de83e19937733d)).ok());
   auto colliding = keys.Finish().ValueOrDie();
   check(colliding, colliding->Slice(0, 65));
+}
+
+TEST_F(QueryBudgetTest, InvertRecallCountsBitmapOnceAcrossBatches) {
+  auto segment = std::make_shared<QuerySegment>(true);
+  auto node = std::make_shared<InvertRecallNode>(segment, MakeQuery(), 1);
+  auto gen = node->gen();
+  for (int row : {2, 7}) {
+    auto batch = gen().result();
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    ASSERT_TRUE(batch->has_value());
+    ASSERT_EQ(batch->value().length, 1);
+    EXPECT_EQ(batch->value()[0].array_as<arrow::Int32Array>()->Value(0), row);
+  }
+  auto eof = gen().result();
+  ASSERT_TRUE(eof.ok());
+  EXPECT_FALSE(eof->has_value());
+  EXPECT_EQ(segment->indexer->result->count_calls, 1u);
 }
 
 TEST_F(QueryBudgetTest, RecallAndVectorBuildersRejectWithoutLeaking) {
