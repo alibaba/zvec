@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <initializer_list>
 #include <vector>
 #include "fts_doc_iterator.h"
 
@@ -36,6 +37,9 @@ class CandidateDocIterator : public DocIterator {
   // outlives the iterator. Take ownership of temporary vectors instead.
   explicit CandidateDocIterator(const std::vector<uint64_t> &sorted_local_ids);
   explicit CandidateDocIterator(std::vector<uint64_t> &&sorted_local_ids);
+  explicit CandidateDocIterator(
+      std::initializer_list<uint64_t> sorted_local_ids)
+      : CandidateDocIterator(std::vector<uint64_t>(sorted_local_ids)) {}
   CandidateDocIterator(const std::vector<uint64_t> &&) = delete;
 
   // ids_ can refer to this iterator's own vector.
