@@ -32,7 +32,15 @@ namespace zvec::fts {
  */
 class CandidateDocIterator : public DocIterator {
  public:
+  // Borrow lvalues for the duration of synchronous search. FtsQueryParams
+  // outlives the iterator. Take ownership of temporary vectors instead.
   explicit CandidateDocIterator(const std::vector<uint64_t> &sorted_local_ids);
+  explicit CandidateDocIterator(std::vector<uint64_t> &&sorted_local_ids);
+  CandidateDocIterator(const std::vector<uint64_t> &&) = delete;
+
+  // ids_ can refer to this iterator's own vector.
+  CandidateDocIterator(const CandidateDocIterator &) = delete;
+  CandidateDocIterator &operator=(const CandidateDocIterator &) = delete;
 
   uint32_t next_doc() override;
   uint32_t advance(uint32_t target) override;
@@ -48,8 +56,9 @@ class CandidateDocIterator : public DocIterator {
   }
 
  private:
-  std::vector<uint32_t> ids_;  // ascending segment-local doc_ids
-  size_t pos_{0};              // index of next element to return
+  std::vector<uint64_t> owned_ids_;
+  const std::vector<uint64_t> &ids_;
+  size_t pos_{0};  // index of next element to return
 };
 
 }  // namespace zvec::fts

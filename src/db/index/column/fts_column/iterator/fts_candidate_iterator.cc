@@ -14,25 +14,24 @@
 
 #include "fts_candidate_iterator.h"
 #include <algorithm>
+#include <utility>
 
 namespace zvec::fts {
 
 CandidateDocIterator::CandidateDocIterator(
-    const std::vector<uint64_t> &sorted_local_ids) {
-  ids_.reserve(sorted_local_ids.size());
-  for (uint64_t id : sorted_local_ids) {
-    ids_.push_back(static_cast<uint32_t>(id));
-  }
-  cached_max_score_ = 0.0f;
-}
+    const std::vector<uint64_t> &sorted_local_ids)
+    : ids_(sorted_local_ids) {}
 
+CandidateDocIterator::CandidateDocIterator(
+    std::vector<uint64_t> &&sorted_local_ids)
+    : owned_ids_(std::move(sorted_local_ids)), ids_(owned_ids_) {}
 
 uint32_t CandidateDocIterator::next_doc() {
   if (pos_ >= ids_.size()) {
     cached_doc_id_ = NO_MORE_DOCS;
     return NO_MORE_DOCS;
   }
-  cached_doc_id_ = ids_[pos_++];
+  cached_doc_id_ = static_cast<uint32_t>(ids_[pos_++]);
   return cached_doc_id_;
 }
 
@@ -51,7 +50,7 @@ uint32_t CandidateDocIterator::advance(uint32_t target) {
     return NO_MORE_DOCS;
   }
   pos_ = static_cast<size_t>(it - ids_.begin()) + 1;
-  cached_doc_id_ = *it;
+  cached_doc_id_ = static_cast<uint32_t>(*it);
   return cached_doc_id_;
 }
 

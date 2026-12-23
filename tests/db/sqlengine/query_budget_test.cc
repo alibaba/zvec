@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "db/index/column/fts_column/fts_index_results.h"
+#include "db/index/column/fts_column/iterator/fts_candidate_iterator.h"
 #include "db/sqlengine/planner/doc_filter.h"
 #include "db/sqlengine/planner/invert_recall_node.h"
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
@@ -150,6 +151,30 @@ TEST_F(QueryBudgetTest, KeyRejectionPreservesFilterAndAllowsRetry) {
             baseline + keys->ids.capacity() * sizeof(uint64_t));
   keys.reset();
   EXPECT_EQ(pool.external_used(), baseline);
+}
+
+TEST_F(QueryBudgetTest, FtsIteratorBorrowsAdmittedCandidates) {
+  DocFilter filter(std::make_shared<QuerySegment>(true), MakeQuery(), nullptr,
+                   nullptr);
+  ASSERT_TRUE(filter.compute_filter().ok());
+  const auto pressure = pool.available() - 2 * sizeof(uint64_t);
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  auto keys = filter.get_bf_by_keys_and_update(1.0f);
+  ASSERT_TRUE(keys);
+  fts::FtsQueryParams params;
+  auto &ids = params.candidate_ids.emplace(std::move(keys->ids));
+  ASSERT_EQ(ids.size(), 2u);
+  ASSERT_EQ(pool.available(), 0u);
+
+  fts::CandidateDocIterator it(ids);
+  // A copy on the ordinary heap would also pass the budget check. Change a
+  // value in place, preserving sort order, to verify that the iterator borrows.
+  ids[1] = 8;
+  EXPECT_EQ(it.next_doc(), 2u);
+  EXPECT_EQ(it.advance(7), 8u);
+  EXPECT_EQ(it.next_doc(), fts::DocIterator::NO_MORE_DOCS);
 }
 
 TEST_F(QueryBudgetTest, ForwardInListRefusalAndAceroOutputUseQueryPool) {
