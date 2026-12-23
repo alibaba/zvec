@@ -19,6 +19,7 @@
 #include <zvec/core/framework/index_scan_windows.h>
 #include <zvec/core/framework/index_unpacker.h>
 #include "ailego/utility/memory_helper.h"
+#include "reusable_read_scratch.h"
 #include "utility_params.h"
 
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -73,19 +74,24 @@ struct MetadataCharge {
   size_t bytes;
 };
 struct WorkspaceBuffer {
-  explicit WorkspaceBuffer(size_t count, bool required = true) {
+  WorkspaceBuffer(std::atomic<size_t> &total, size_t count, bool required)
+      : total_bytes(total) {
     mapping =
         Pool::get_instance().try_acquire_workspace_buffer(count, required);
     if (!mapping) throw std::bad_alloc();
     data = mapping->data;
     bytes = mapping->bytes;
+    total_bytes.fetch_add(bytes, std::memory_order_relaxed);
   }
   ~WorkspaceBuffer() {
     Pool::get_instance().release_workspace_buffer(mapping);
+    total_bytes.fetch_sub(bytes, std::memory_order_relaxed);
   }
   uint8_t *data{nullptr};
   size_t bytes;
   Pool::WorkspaceBuffer *mapping{nullptr};
+  std::atomic<size_t> &total_bytes;
+  bool reserved{false};
 };
 }  // namespace
 
@@ -164,19 +170,18 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       return offset - item->offset < item->bytes ? item : nullptr;
     }
   };
-  struct View {
-    enum Use : uint8_t { kIdle, kRead, kPosting };
-    std::atomic<Use> use{kIdle};
+  struct PostingWorkspace {
+    std::atomic<bool> busy{false};
     std::atomic<size_t> capacity{0};
     std::unique_ptr<WorkspaceBuffer> workspace;
-    ailego::BudgetedVector<size_t> pins;
   };
   struct ReadSlot {
     std::atomic<bool> busy{false};
     Segment::ScatterBlock block;
   };
   struct Lease : Segment::ScatterBlock::Workspace, MemoryBlock::ScratchLease {
-    Lease(std::shared_ptr<State> owner_arg, View *view_arg, Entry *single_arg)
+    Lease(std::shared_ptr<State> owner_arg, PostingWorkspace *view_arg,
+          Entry *single_arg)
         : owner(std::move(owner_arg)), view(view_arg), single(single_arg) {}
     ~Lease() override {
       reset();
@@ -194,20 +199,19 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
     void reset() noexcept override {
       if (single) owner->unpin(*single);
+      for (Entry *entry : pins) owner->unpin(*entry);
+      pins.clear();
+      arena.reset();
+      if (buffer) owner->release_buffer(buffer);
       if (view) {
-        for (size_t key : view->pins)
-          owner->unpin(*reinterpret_cast<Entry *>(key));
-        view->pins.clear();
-        // A large one-off read (e.g. an OPQ model) must not reserve its
-        // execution slot's peak capacity for the lifetime of the reader.
-        if (owner->adaptive && view->workspace &&
-            view->workspace->bytes >
-                owner->max_read_bytes + 2 * ailego::MemoryHelper::PageSize()) {
-          owner->workspace_bytes.fetch_sub(view->workspace->bytes);
-          view->workspace.reset();
+        if (!owner->adaptive ||
+            (view->workspace &&
+             view->workspace->bytes >
+                 owner->max_read_bytes + 2 * ailego::MemoryHelper::PageSize())) {
+          owner->release_buffer(view->workspace);
           view->capacity.store(0, std::memory_order_relaxed);
         }
-        view->use.store(View::kIdle, std::memory_order_release);
+        view->busy.store(false, std::memory_order_release);
         owner->changed.notify_one();
       }
       single = nullptr;
@@ -220,8 +224,11 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
     std::shared_ptr<State> owner;
     ReadSlot *read_slot{nullptr};
-    View *view;
+    PostingWorkspace *view;
     Entry *single;
+    ailego::BudgetedVector<Entry *> pins;
+    ReusableReadScratch::SliceArena arena;
+    std::unique_ptr<WorkspaceBuffer> buffer;
     std::atomic<size_t> readers{0};
   };
 
@@ -701,29 +708,26 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       throw std::bad_alloc();
     metadata_charge = kMetadataReserve +
                       table_count * sizeof(std::atomic<TableSegment *>) +
-                      count * (2 * sizeof(View) + sizeof(ReadSlot) +
+                      count * (sizeof(PostingWorkspace) + sizeof(ReadSlot) +
+                               sizeof(std::unique_ptr<PostingWorkspace>) +
                                sizeof(std::unique_ptr<ReadSlot>));
     metadata_owner = std::make_unique<MetadataCharge>(metadata_charge);
     table = std::make_unique<std::atomic<TableSegment *>[]>(table_count);
     for (size_t i = 0; i < table_count; ++i)
       table[i].store(nullptr, std::memory_order_relaxed);
     views.reserve(count);
-    nested_views = std::make_unique<View[]>(count);
+    if (!adaptive) reserved.reserve(count);
     read_slots.reserve(count);
     // Execution backing is independent of cache chunk size. Two I/O pages,
     // rather than two chunks, cover the aligned edges of any missing range.
     for (size_t i = 0; i < count; ++i) {
-      auto view = std::make_unique<View>();
-      view->pins.reserve(max_read_bytes / chunk + 3);
-      // Adaptive readers share a budget with the codebook restored at open.
-      // Admit scratch only on a cache miss, at the actual requested size.
       if (!adaptive) {
-        view->workspace =
-            std::make_unique<WorkspaceBuffer>(max_read_bytes + 2 * page);
-        view->capacity.store(view->workspace->bytes);
-        workspace_bytes.fetch_add(view->workspace->bytes);
+        auto buffer = std::make_unique<WorkspaceBuffer>(
+            workspace_bytes, max_read_bytes + 2 * page, true);
+        buffer->reserved = true;
+        reserved.emplace_back(std::move(buffer));
       }
-      views.emplace_back(std::move(view));
+      views.emplace_back(std::make_unique<PostingWorkspace>());
       read_slots.emplace_back(std::make_unique<ReadSlot>());
     }
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -1163,24 +1167,61 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     publish(*item);
     return item;
   }
-  View *acquire_view(size_t bytes, View::Use use = View::kRead) {
+  // Fixed-size readers prepay for backing, not for an exclusive read
+  // permit. Transfer the mapping without holding a lock during I/O.
+  std::unique_ptr<WorkspaceBuffer> take_reserved() {
+    std::lock_guard<std::mutex> lock(wait_mutex);
+    if (reserved.empty()) return {};
+    auto result = std::move(reserved.back());
+    reserved.pop_back();
+    return result;
+  }
+  void release_buffer(std::unique_ptr<WorkspaceBuffer> &buffer) noexcept {
+    if (buffer && buffer->reserved) {
+      std::lock_guard<std::mutex> lock(wait_mutex);
+      reserved.emplace_back(std::move(buffer));
+    } else {
+      buffer.reset();
+    }
+  }
+  // One aligned region per result, shared by all missing runs and any
+  // subsequent coalescing. A busy scratch slot never blocks another read.
+  uint8_t *read_buffer(Lease &lease, size_t bytes) {
+    if (lease.buffer) return lease.buffer->data;
+    if (lease.arena.data()) return static_cast<uint8_t *>(lease.arena.data());
+    bytes = AlignPage(bytes);
+    if (!adaptive) {
+      lease.buffer = take_reserved();
+      if (lease.buffer) return lease.buffer->data;
+    }
+    // Bypass-only readers must not register an idle scratch cache.
+    if (cache_limit && bytes <= ReusableReadScratch::kMaxBytes) {
+      try {
+        lease.arena = read_scratch.acquire_slice_arena(
+            bytes, io_alignment, [&] {
+              auto backing = std::allocate_shared<WorkspaceBuffer>(
+                  ailego::OptionalBudgetedAllocator<WorkspaceBuffer>{},
+                  workspace_bytes, bytes, false);
+              return MemoryBlock::MakeSharedView(backing->data, backing);
+            });
+        return static_cast<uint8_t *>(lease.arena.data());
+      } catch (const std::bad_alloc &) {
+        // Only mandatory admission may reclaim or wait for budget. Do it
+        // outside the reusable scratch cache's locks.
+      }
+    }
+    lease.buffer =
+        std::make_unique<WorkspaceBuffer>(workspace_bytes, bytes, true);
+    return lease.buffer->data;
+  }
+  PostingWorkspace *acquire_posting(size_t bytes) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
     for (;;) {
-      View *fit = nullptr, *fallback = nullptr, *nested = nullptr;
+      PostingWorkspace *fit = nullptr, *fallback = nullptr;
       size_t fit_size = std::numeric_limits<size_t>::max(), fallback_size = 0;
-      for (size_t i = 0; i < views.size(); ++i) {
-        auto &view = views[i];
-        const auto active = view->use.load(std::memory_order_relaxed);
-        if (active != View::kIdle) {
-          // A scan holds its view across key reads. Only those long leases
-          // expose a spare view, and only if every primary is busy.
-          if (use == View::kRead && active == View::kPosting && !nested &&
-              nested_views[i].use.load(std::memory_order_relaxed) ==
-                  View::kIdle)
-            nested = &nested_views[i];
-          continue;
-        }
+      for (auto &view : views) {
+        if (view->busy.load(std::memory_order_relaxed)) continue;
         const size_t size = view->capacity.load(std::memory_order_relaxed);
         if (size >= bytes && size < fit_size) {
           fit = view.get();
@@ -1191,11 +1232,10 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
           fallback_size = size;
         }
       }
-      if (!fallback) fallback = nested;
       if (auto *candidate = fit ? fit : fallback) {
-        auto expected = View::kIdle;
-        if (candidate->use.compare_exchange_strong(expected, use,
-                                                   std::memory_order_acquire))
+        bool expected = false;
+        if (candidate->busy.compare_exchange_strong(expected, true,
+                                                    std::memory_order_acquire))
           return candidate;
         continue;
       }
@@ -1205,36 +1245,32 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       changed.wait_for(lock, std::chrono::milliseconds(1));
     }
   }
-  bool ensure_workspace(View &view, size_t bytes, bool required = true) {
+  bool ensure_workspace(PostingWorkspace &view, size_t bytes,
+                        bool required = true) {
     if (view.workspace && view.workspace->bytes >= bytes) return true;
-    // Nested reads allocate on demand, under the same fixed size limit.
-    if (!adaptive &&
-        bytes > max_read_bytes + 2 * ailego::MemoryHelper::PageSize())
-      return false;
+    if (!adaptive) {
+      if (bytes > max_read_bytes + 2 * ailego::MemoryHelper::PageSize())
+        return false;
+      if (!view.workspace) view.workspace = take_reserved();
+      if (view.workspace) return true;
+    }
     // Preserve the smaller stream buffer if an optional upgrade fails.
     // A required allocation can reclaim its own old backing first.
     if (required && view.workspace) {
       view.capacity.store(0, std::memory_order_relaxed);
-      workspace_bytes.fetch_sub(view.workspace->bytes,
-                                std::memory_order_relaxed);
       view.workspace.reset();
     }
     try {
-      auto next = std::make_unique<WorkspaceBuffer>(bytes, required);
-      if (view.workspace)
-        workspace_bytes.fetch_sub(view.workspace->bytes,
-                                  std::memory_order_relaxed);
-      view.workspace = std::move(next);
+      view.workspace =
+          std::make_unique<WorkspaceBuffer>(workspace_bytes, bytes, required);
       view.capacity.store(view.workspace->bytes, std::memory_order_relaxed);
-      workspace_bytes.fetch_add(view.workspace->bytes,
-                                std::memory_order_relaxed);
       return true;
     } catch (const std::bad_alloc &) {
       return false;
     }
   }
-  std::shared_ptr<Lease> lease(Segment::ScatterBlock &out, View *view,
-                               Entry *single = nullptr) {
+  std::shared_ptr<Lease> lease(Segment::ScatterBlock &out,
+                               PostingWorkspace *view, Entry *single = nullptr) {
     try {
       auto result = std::dynamic_pointer_cast<Lease>(out.workspace);
       if (result) {
@@ -1248,7 +1284,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       }
       return result;
     } catch (...) {
-      if (view) view->use.store(View::kIdle, std::memory_order_release);
+      if (view) view->busy.store(false, std::memory_order_release);
       if (single) unpin(*single);
       throw;
     }
@@ -1264,26 +1300,18 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     // Large contiguous model reads need a single owned region. Pinning all
     // pages and then coalescing would require the same bytes a second time.
     if (adaptive && !layout && len > max_read_bytes) {
-      auto *view = acquire_view(len);
-      if (!view) {
-        chunk_read_error = IndexError_NoMemory;
-        return 0;
-      }
-      out.lease = lease(out, view);
-      if (!ensure_workspace(*view, len)) {
-        chunk_read_error = IndexError_NoMemory;
-        out.reset();
-        return 0;
-      }
+      auto owner = lease(out, nullptr);
+      out.lease = owner;
+      auto *data = read_buffer(*owner, len);
       const size_t got = meta_file.read(static_cast<ssize_t>(offset),
-                                        view->workspace->data, len);
+                                        data, len);
       io_calls.fetch_add(1, std::memory_order_relaxed);
       io_bytes.fetch_add(got, std::memory_order_relaxed);
       if (got != len) {
         out.reset();
         return 0;
       }
-      out.spans.push_back({view->workspace->data, len});
+      out.spans.push_back({data, len});
       out.size = len;
       return len;
     }
@@ -1317,28 +1345,19 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       }
     }
     if (scan_windows) return scatter(offset, len, out);
-    const size_t page = ailego::MemoryHelper::PageSize();
-    auto *view = acquire_view(len + 2 * page);
-    if (!view) {
-      chunk_read_error = IndexError_NoMemory;
-      return 0;
-    }
-    auto owner = lease(out, view);
+    auto owner = lease(out, nullptr);
     out.lease = owner;
     out.spans.reserve(single ? 1 : len / chunk_bytes + 2);
     const size_t physical_base = offset / io_alignment * io_alignment;
     size_t run_first = 0, run_end = 0;
     const auto finish_run = [&]() {
       if (run_first == run_end) return true;
-      if (!ensure_workspace(*view, len + 2 * page)) {
-        chunk_read_error = IndexError_NoMemory;
-        return false;
-      }
+      auto *data = read_buffer(*owner, len + offset % io_alignment);
       const size_t begin = run_first, end = run_end;
       const size_t physical = begin / io_alignment * io_alignment;
       const size_t requested =
           (end - physical + io_alignment - 1) / io_alignment * io_alignment;
-      auto *destination = view->workspace->data + physical - physical_base;
+      auto *destination = data + (physical - physical_base);
       if (!read_data(physical, requested, destination, end - physical))
         return false;
       out.spans.push_back({destination + begin - physical, end - begin});
@@ -1354,9 +1373,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       Entry *item = single ? nullptr : cached(source, layout);
       if (item) {
         // Record the pin before any descriptor growth or I/O can throw.
-        const size_t key = reinterpret_cast<size_t>(item);
         try {
-          view->pins.push_back(key);
+          owner->pins.push_back(item);
         } catch (...) {
           unpin(*item);
           throw;
@@ -1457,8 +1475,11 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   std::unique_ptr<MetadataCharge> metadata_owner;
   std::unique_ptr<std::atomic<TableSegment *>[]> table;
   std::unique_ptr<Layout> layouts;
-  std::vector<std::unique_ptr<View>> views;
-  std::unique_ptr<View[]> nested_views;
+  // All live leases retain State. Destroy idle backing before its counter.
+  std::atomic<size_t> workspace_bytes{0};
+  ReusableReadScratch read_scratch;
+  ailego::BudgetedVector<std::unique_ptr<WorkspaceBuffer>> reserved;
+  std::vector<std::unique_ptr<PostingWorkspace>> views;
   // Bounded, precharged descriptors. The slot is held only during read();
   // returned MemoryBlocks independently retain reader leases and page pins.
   std::vector<std::unique_ptr<ReadSlot>> read_slots;
@@ -1469,7 +1490,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   ailego::version_t version{0};
   Range *victims{nullptr};
   size_t victim_index{0};
-  std::atomic<size_t> cache_bytes{0}, workspace_bytes{0}, table_metadata{0};
+  std::atomic<size_t> cache_bytes{0}, table_metadata{0};
   std::atomic<uint64_t> hits{0}, misses{0}, fills{0}, replacements{0};
   std::atomic<uint64_t> io_calls{0}, io_bytes{0}, copied{0}, workspace_waits{0};
   std::atomic<uint64_t> trims{0};
@@ -1645,7 +1666,7 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
       return (count > len / block_bytes ? len : count * block_bytes) + 2 * page;
     };
     if (block_bytes > (1UL << 30)) return IndexError_InvalidFormat;
-    auto *view = state_->acquire_view(request(n), State::View::kPosting);
+    auto *view = state_->acquire_posting(request(n));
     if (!view) return IndexError_NoMemory;
     ScatterBlock holder;
     auto owner = state_->lease(holder, view);
@@ -1767,13 +1788,14 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
     if (posting) return publish(posting->data.load(std::memory_order_relaxed));
     if (block.spans.size() == 1)
       return publish(const_cast<uint8_t *>(block.spans.front().data));
-    const size_t page = ailego::MemoryHelper::PageSize();
-    if (!state_->ensure_workspace(*owner->view, got + 2 * page)) {
+    const size_t prefix = (offset_ + offset) % state_->io_alignment;
+    uint8_t *destination;
+    try {
+      destination = state_->read_buffer(*owner, got + prefix) + prefix;
+    } catch (const std::bad_alloc &) {
       chunk_read_error = IndexError_NoMemory;
       return 0;
     }
-    auto *destination = owner->view->workspace->data +
-                        (offset_ + offset) % state_->io_alignment;
     size_t copied = 0;
     for (const auto &span : block.spans) {
       std::memmove(destination + copied, span.data, span.size);
@@ -1890,7 +1912,7 @@ int ChunkReadStorage::open(const std::string &path, bool) {
         candidate->index_offset >= end)
       return IndexError_InvalidArgument;
     const size_t container_size = end - candidate->index_offset;
-    auto &view = *candidate->views.front();
+    State::PostingWorkspace view;
     bool metadata_no_memory = false;
     auto read = [&](size_t offset, const void **data, size_t length) {
       if (offset > container_size || length > container_size - offset)
@@ -1907,6 +1929,7 @@ int ChunkReadStorage::open(const std::string &path, bool) {
     IndexUnpacker unpacker;
     if (!unpacker.unpack(read, container_size, checksum_))
       return metadata_no_memory ? IndexError_NoMemory : IndexError_UnpackIndex;
+    candidate->release_buffer(view.workspace);
     size_t estimated = 0;
     for (const auto &item : unpacker.segments()) {
       const auto &meta = item.second;

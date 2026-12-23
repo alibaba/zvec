@@ -152,6 +152,7 @@ class IVFSearcherTest : public testing::Test {
 
   void prepare_same_index_holder(uint32_t base_key, uint32_t num);
 
+  void build_nested_ivf();
   void build_single_list(IndexMeta::MajorOrder order, uint32_t count);
   void check_uncached_search(IndexMeta::MajorOrder order, size_t workspaces);
 
@@ -611,17 +612,25 @@ TEST_F(IVFSearcherTest, UncachedPointReadsReuseOutputBlock) {
   EXPECT_EQ(1u, count);
   EXPECT_EQ(0u, storage->stats().workspace_waits);
 
-  // A different caller still owns the workspace. Fail without invalidating it,
-  // then let the same entity retry once the caller releases its block.
+  // A retained result must not prevent a second point read. Exhausting
+  // the actual budget must still fail without invalidating either result.
   block.reset();
   ASSERT_EQ(0, entity.get_vector_by_key(31, block));
   IndexStorage::MemoryBlock other;
-  EXPECT_EQ(IndexError_NoMemory, entity.get_vector_by_key(7, other));
-  ASSERT_NE(nullptr, block.data());
-  EXPECT_FLOAT_EQ(31.0f, *static_cast<const float *>(block.data()));
-  block.reset();
   ASSERT_EQ(0, entity.get_vector_by_key(7, other));
   EXPECT_FLOAT_EQ(7.0f, *static_cast<const float *>(other.data()));
+  IndexStorage::MemoryBlock third;
+  {
+    const auto remaining = pool.available();
+    ASSERT_TRUE(pool.try_charge_external(remaining));
+    auto refund = ScopeGuard::Make([&] { pool.release_external(remaining); });
+    EXPECT_EQ(IndexError_NoMemory, entity.get_vector_by_key(13, third));
+  }
+  ASSERT_EQ(0, entity.get_vector_by_key(13, third));
+  EXPECT_FLOAT_EQ(13.0f, *static_cast<const float *>(third.data()));
+  EXPECT_FLOAT_EQ(31.0f, *static_cast<const float *>(block.data()));
+  EXPECT_FLOAT_EQ(7.0f, *static_cast<const float *>(other.data()));
+  EXPECT_EQ(0u, storage->stats().workspace_waits);
 }
 
 TEST_F(IVFSearcherTest, TestInit) {
@@ -4483,7 +4492,7 @@ TEST_F(IVFSearcherTest, TestNprobeMaxScanCountValue) {
   EXPECT_EQ(0, ret);
 }
 
-TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
+void IVFSearcherTest::build_nested_ivf() {
   IVFBuilder builder;
   Params build_params;
   build_params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
@@ -4501,6 +4510,62 @@ TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
   ASSERT_EQ(0, dumper->create(index_path_));
   ASSERT_EQ(0, builder.dump(dumper));
   ASSERT_EQ(0, dumper->close());
+}
+
+TEST_F(IVFSearcherTest, UncachedNestedIVFWithOneWorkspace) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  for (auto order : {IndexMeta::MO_ROW, IndexMeta::MO_COLUMN}) {
+    SCOPED_TRACE(order);
+    index_meta_.set_major_order(order);
+    ASSERT_NO_FATAL_FAILURE(build_nested_ivf());
+    auto storage = std::make_shared<ChunkReadStorage>();
+    ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+    ASSERT_EQ(0, storage->open(index_path_, false));
+
+    // The centroid IVF reads keys and vectors through IndexSegmentStorage.
+    // Both reads must remain valid even with the same underlying reader.
+    Params options;
+    options.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+    options.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+    const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+    std::vector<float> queries(2 * dimension_, 0.0f);
+    std::fill(queries.begin() + dimension_, queries.end(), 399.0f);
+    auto check = [&](auto &reader, size_t n) {
+      SCOPED_TRACE(n);
+      auto context = reader.create_context();
+      ASSERT_NE(nullptr, context);
+      context->set_topk(1);
+      ASSERT_EQ(0, reader.search_impl(queries.data(), meta, n, context));
+      for (size_t q = 0; q < n; ++q) {
+        const auto &result = context->result(q);
+        ASSERT_EQ(1u, result.size());
+        EXPECT_EQ(q ? 399u : 0u, result.front().key());
+        EXPECT_FLOAT_EQ(0.0f, result.front().score());
+      }
+    };
+    IVFSearcher searcher;
+    ASSERT_EQ(0, searcher.init(options));
+    ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+    check(searcher, 1);
+    check(searcher, 2);
+    ASSERT_EQ(0, searcher.unload());
+    IVFStreamer streamer;
+    ASSERT_EQ(0, streamer.init(index_meta_, options));
+    ASSERT_EQ(0, streamer.open(storage));
+    check(streamer, 1);
+    check(streamer, 2);
+    ASSERT_EQ(0, streamer.close());
+    EXPECT_EQ(0u, storage->stats().workspace_waits);
+    EXPECT_EQ(0u, storage->stats().cache_bytes);
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
+  ASSERT_NO_FATAL_FAILURE(build_nested_ivf());
   auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
   ASSERT_EQ(0, storage->init(Params()));
   ASSERT_EQ(0, storage->open(index_path_, false));

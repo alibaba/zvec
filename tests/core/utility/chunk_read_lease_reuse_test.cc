@@ -322,6 +322,79 @@ TEST_F(ChunkReadLeaseReuseTest, EvictedScanWindowUsesPagesUntilBudgetRecovers) {
   check(block, 0, window);
   EXPECT_EQ(copied, storage->stats().copied_bytes);
 }
+TEST_F(ChunkReadLeaseReuseTest, NestedReadsDoNotBorrowPostingSlots) {
+  segment.reset();
+  ASSERT_EQ(0, storage->close());
+  ailego::Params params;
+  params.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  params.set(CHUNK_READ_STORAGE_CACHE_BYTES, size_t{0});
+  params.set(CHUNK_READ_STORAGE_WORKSPACE_COUNT, size_t{1});
+  params.set(CHUNK_READ_STORAGE_WAIT_MS, size_t{0});
+  params.set(CHUNK_READ_STORAGE_MAX_READ_BYTES, page);
+  ASSERT_EQ(0, storage->init(params));
+  ASSERT_EQ(0, storage->open(path, false));
+  auto reader =
+      std::dynamic_pointer_cast<ChunkReadSegment>(storage->get("payload"));
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(0, reader->set_read_chunks({{0, payload.size()}}));
+
+  IndexStorage::MemoryBlock first, next;
+  ASSERT_EQ(64u, reader->read(17, first, 64));
+  IndexStorage::Segment::ScatterBlock mixed, batch;
+  ASSERT_EQ(96u, reader->read_scatter(page - 32, mixed, 96));
+  ASSERT_EQ(1u, mixed.spans.size());
+  auto lease = mixed.lease;
+  const auto *bytes = mixed.spans.front().data;
+  mixed.reset();
+  PostingScan scan;
+  ASSERT_EQ(0, reader->open_posting(0, payload.size(), page, 1, scan));
+  ASSERT_EQ(0, reader->read_stream(scan, 0, page, batch));
+  ASSERT_EQ(64u, reader->read(page + 9, next, 64));
+  std::array<char, 32> copied;
+  ASSERT_EQ(copied.size(),
+            reader->fetch(2 * page, copied.data(), copied.size()));
+  EXPECT_EQ(0, std::memcmp(copied.data(), payload.data() + 2 * page,
+                           copied.size()));
+  EXPECT_EQ(0u, storage->stats().workspace_waits);
+  EXPECT_EQ(0u, storage->stats().cache_bytes);
+  reader.reset();
+  ASSERT_EQ(0, storage->close());
+  check(first, 17, 64);
+  check(next, page + 9, 64);
+  EXPECT_EQ(0, std::memcmp(bytes, payload.data() + page - 32, 96));
+  EXPECT_EQ(0, std::memcmp(batch.spans.front().data, payload.data(), page));
+}
+
+TEST_F(ChunkReadLeaseReuseTest, OrdinaryScratchReusesOnlyReleasedBacking) {
+  segment.reset();
+  ASSERT_EQ(0, storage->close());
+  ailego::Params params;
+  params.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  params.set(CHUNK_READ_STORAGE_CACHE_BYTES, page);
+  params.set(CHUNK_READ_STORAGE_WORKSPACE_COUNT, size_t{1});
+  params.set(CHUNK_READ_STORAGE_WAIT_MS, size_t{0});
+  params.set(CHUNK_READ_STORAGE_MAX_READ_BYTES, page);
+  ASSERT_EQ(0, storage->init(params));
+  ASSERT_EQ(0, storage->open(path, false));
+  segment = storage->get("payload");
+  ASSERT_NE(nullptr, segment);
+  const size_t len = 2 * page;
+  IndexStorage::MemoryBlock first, second;
+  ASSERT_EQ(len, segment->read(0, first, len));
+  const void *original = first.data();
+  auto retained = first;
+  first.reset();
+  ASSERT_EQ(len, segment->read(page, second, len));
+  EXPECT_NE(original, second.data());
+  check(retained, 0, len);
+  retained.reset();
+  ASSERT_EQ(len, segment->read(3 * page, first, len));
+  EXPECT_EQ(original, first.data());
+  check(first, 3 * page, len);
+  check(second, page, len);
+  EXPECT_EQ(0u, storage->stats().workspace_waits);
+}
+
 TEST_F(ChunkReadLeaseReuseTest, WarmHitReusesChargedDescriptorAtFullBudget) {
   IndexStorage::MemoryBlock block, other;
   ASSERT_EQ(64u, segment->read(32, block, 64));
