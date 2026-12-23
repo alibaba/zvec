@@ -73,7 +73,7 @@ class Doc:
         self.id = id
         self.score = score
         self.vectors = _normalize_vectors(vectors)
-        self.fields = fields or {}
+        self.fields = dict(fields) if fields else {}
 
     def has_field(self, name: str) -> bool:
         """Check if the document contains a scalar field with the given name.
@@ -106,7 +106,7 @@ class Doc:
         Returns:
             Any: The vector (as a list) if it exists, otherwise None.
         """
-        return self.vectors and self.vectors.get(name)
+        return self.vectors.get(name)
 
     def field(self, name: str):
         """Get a scalar field by name.
@@ -117,7 +117,7 @@ class Doc:
         Returns:
             Any: The field value if it exists, otherwise None.
         """
-        return self.fields and self.fields.get(name)
+        return self.fields.get(name)
 
     def vector_names(self) -> list[str]:
         """Get the list of all vector names in this document.
@@ -163,7 +163,7 @@ class Doc:
         obj = object.__new__(cls)
         obj.id = data_tuple[0]
         obj.score = data_tuple[1]
-        obj.fields = data_tuple[2] or {}
+        obj.fields = dict(data_tuple[2]) if data_tuple[2] else {}
 
         vectors = data_tuple[3]
         if vectors is not None:
@@ -178,10 +178,14 @@ def _normalize_vectors(
 ) -> dict[str, VectorType]:
     if vectors is None:
         return {}
-    return {
-        name: (vec.tolist() if hasattr(vec, "tolist") else vec)
-        for name, vec in vectors.items()
-    }
+    def _copy(vec):
+        if hasattr(vec, "tolist"):
+            return vec.tolist()
+        if isinstance(vec, (list, dict)):
+            return vec.copy()
+        return vec
+
+    return {name: _copy(vec) for name, vec in vectors.items()}
 
 
 #: Type alias for query results: a list of documents returned by a single query route.
