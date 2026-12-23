@@ -24,6 +24,22 @@ int IVFDumper::reserve_keys(size_t count, const std::string &prefix) {
   return 0;
 }
 
+void IVFDumper::prepare_overwrite(size_t rows, size_t quantizer_count) {
+  auto &buffers = overwrite_.emplace();
+  const size_t batch = std::min(rows, kKeyBatch);
+  buffers.batch.records.reserve(batch);
+  buffers.batch.keys.reserve(batch);
+  buffers.batch.ids.reserve(batch);
+  buffers.offsets.reserve(std::min(rows, kOffsetBatch));
+  if (quantizer_count > 1 && (meta_.reformer_name() == kInt8ReformerName ||
+                              meta_.reformer_name() == kInt4ReformerName))
+    buffers.params.reserve(inverted_lists_meta_.size());
+  if (rows && dynamic_cast<turbo::PackedCodeQuantizer *>(quantizer_.get()))
+    buffers.packed.reserve(block_.block_size());
+  if (rows >= block_.capacity() && block_.major_order() == IndexMeta::MO_COLUMN)
+    block_.reserve_transpose();
+}
+
 int IVFDumper::append_keys(const uint64_t *keys, size_t count) {
   if (!key_records_) {
     keys_.insert(keys_.end(), keys, keys + count);
@@ -43,16 +59,17 @@ int IVFDumper::append_keys(const uint64_t *keys, size_t count) {
   return 0;
 }
 
-int IVFDumper::dump_key_column(bool mapping) const {
-  constexpr size_t kBatch = 1024;
-  const size_t nmax = std::min(key_count_, kBatch);
-  ailego::BudgetedVector<IVFBuildRecords::Record> records(nmax);
-  ailego::BudgetedVector<uint64_t> keys(mapping ? 0 : nmax);
-  ailego::BudgetedVector<uint32_t> ids(mapping ? nmax : 0);
+int IVFDumper::dump_key_column(bool mapping) {
+  const size_t nmax = std::min(key_count_, kKeyBatch);
+  KeyBatch local;
+  auto &[records, keys, ids] = overwrite_ ? overwrite_->batch : local;
+  records.resize(nmax);
+  keys.resize(mapping ? 0 : nmax);
+  ids.resize(mapping ? nmax : 0);
   const size_t stride = mapping ? sizeof(uint32_t) : sizeof(uint64_t);
   uint32_t crc = 0;
   for (size_t begin = 0; begin < key_count_;) {
-    const size_t n = std::min(kBatch, key_count_ - begin);
+    const size_t n = std::min(kKeyBatch, key_count_ - begin);
     int ret = key_records_->read(begin, records.data(), n);
     if (ret != 0) return ret;
     for (size_t i = 0; i < n; ++i) {
@@ -306,8 +323,9 @@ int IVFDumper::dump_quantizer_params(
     return IndexError_Logic;
   }
   bool int8_quantizer = meta_.reformer_name() == kInt8ReformerName;
-  ailego::ConditionalBudgetedVector<InvertedIntegerQuantizerParams> params(
+  ailego::ConditionalBudgetedVector<InvertedIntegerQuantizerParams> local(
       inverted_lists_meta_.get_allocator());
+  auto &params = overwrite_ ? overwrite_->params : local;
   params.resize(header_.inverted_list_count);
   for (size_t i = 0; i < quantizers.size(); ++i) {
     auto &p = quantizers[i]->meta().reformer_params();
@@ -429,13 +447,13 @@ int IVFDumper::check_dump_inverted_list(uint32_t inverted_list_id) {
   return 0;
 }
 
-int IVFDumper::dump_offsets_segment() const {
+int IVFDumper::dump_offsets_segment() {
   bool col_pri = meta_.major_order() == IndexMeta::MajorOrder::MO_COLUMN;
   size_t total_size = 0;
-  constexpr size_t kBatch = 4096;
-  ailego::ConditionalBudgetedVector<InvertedVecLocation> offsets(
+  ailego::ConditionalBudgetedVector<InvertedVecLocation> local(
       inverted_lists_meta_.get_allocator());
-  offsets.reserve(std::min<size_t>(kBatch, header_.total_vector_count));
+  auto &offsets = overwrite_ ? overwrite_->offsets : local;
+  offsets.reserve(std::min<size_t>(kOffsetBatch, header_.total_vector_count));
   auto flush = [&]() -> int {
     const size_t bytes = offsets.size() * sizeof(InvertedVecLocation);
     if (bytes && dumper_->write(offsets.data(), bytes) != bytes)
@@ -456,7 +474,7 @@ int IVFDumper::dump_offsets_segment() const {
       } else {
         offsets.emplace_back(off + idx * block_.element_size(), false);
       }
-      if (offsets.size() == kBatch) {
+      if (offsets.size() == kOffsetBatch) {
         int ret = flush();
         if (ret != 0) return ret;
       }
@@ -536,13 +554,13 @@ int IVFDumper::dump_block() {
 
   size_t size = ailego_align(block_.bytes(), 32);
   const void *data = block_.data();
-  ailego::ConditionalBudgetedString packed(
-      inverted_lists_meta_.get_allocator());
+  ailego::ConditionalBudgetedString local(inverted_lists_meta_.get_allocator());
+  auto &packed = overwrite_ ? overwrite_->packed : local;
   if (auto *packer =
           dynamic_cast<turbo::PackedCodeQuantizer *>(quantizer_.get())) {
     // Packed blocks have a fixed 32-code stride, including the final block.
     size = block_.block_size();
-    packed.resize(size, '\0');
+    packed.assign(size, '\0');
     int ret = packer->pack_codes(data, block_.size(), block_.element_size(),
                                  &packed[0]);
     ivf_check_error_code(ret);

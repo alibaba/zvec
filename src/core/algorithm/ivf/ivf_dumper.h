@@ -142,10 +142,16 @@ class IVFDumper {
       return major_order_ == column_major;
     }
 
+    void reserve_transpose() {
+      transpose_buffer_.reserve(data_.size());
+    }
+
    private:
     //! Transpose the block vectors
     void transpose() {
-      decltype(data_) buf(data_.size(), data_.get_allocator());
+      decltype(data_) local(data_.get_allocator());
+      auto &buf = transpose_buffer_.capacity() ? transpose_buffer_ : local;
+      buf.resize(data_.size());
       IVFUtility::Transpose(align_size_, data_.data(), count_, units_,
                             buf.data());
       data_.swap(buf);
@@ -173,6 +179,7 @@ class IVFDumper {
    private:
     //! Members
     ailego::ConditionalBudgetedVector<uint8_t> data_;
+    decltype(data_) transpose_buffer_{data_.get_allocator()};
     ailego::ConditionalBudgetedVector<uint64_t> keys_;
     uint32_t count_{0u};
     uint32_t units_{0u};
@@ -209,6 +216,7 @@ class IVFDumper {
   // Builders know the number of rows. Standalone dumpers can still append
   // blocks without declaring the final size.
   int reserve_keys(size_t count, const std::string &prefix);
+  void prepare_overwrite(size_t rows, size_t quantizer_count);
 
   //! Dump a vector in row major order
   int dump_inverted_vector(uint32_t inverted_list_id, uint64_t key,
@@ -255,10 +263,10 @@ class IVFDumper {
   int check_dump_inverted_list(uint32_t inverted_list_id);
 
   int append_keys(const uint64_t *keys, size_t count);
-  int dump_key_column(bool mapping) const;
+  int dump_key_column(bool mapping);
 
   //! Dump offsets segment
-  int dump_offsets_segment() const;
+  int dump_offsets_segment();
 
   //! Dump a segment
   int dump_segment(const std::string &segment_id, const void *data,
@@ -273,6 +281,23 @@ class IVFDumper {
  private:
   //! Constants
   static constexpr size_t kDefaultBlockCount = 32u;
+  static constexpr size_t kKeyBatch = 1024;
+  static constexpr size_t kOffsetBatch = 4096;
+
+  struct KeyBatch {
+    ailego::BudgetedVector<IVFBuildRecords::Record> records;
+    ailego::BudgetedVector<uint64_t> keys;
+    ailego::BudgetedVector<uint32_t> ids;
+  };
+
+  // Only an in-place overwrite needs all batches ready before the first write.
+  struct OverwriteBuffers {
+    KeyBatch batch;
+    ailego::ConditionalBudgetedVector<InvertedVecLocation> offsets;
+    ailego::ConditionalBudgetedVector<InvertedIntegerQuantizerParams> params;
+    ailego::ConditionalBudgetedString packed;
+  };
+  std::optional<OverwriteBuffers> overwrite_;
 
   //! Members
   Block block_;             // vectors grouped in block

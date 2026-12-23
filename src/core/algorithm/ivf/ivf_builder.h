@@ -69,6 +69,13 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   //! Dump index into file system
   int dump(const IndexDumper::Pointer &dumper) override;
 
+  // The build-time decision survives retries, including a partially written
+  // new target that now exists on disk.
+  bool budgeted_overwrite() const {
+    return budget_workspace_ && paged_build_override_ == false;
+  }
+  int dump(const IndexDumper::Pointer &dumper, const std::string *output_path);
+
   void release_deferred_dump_cache() override {
     source_reader_.reset();
   }
@@ -319,7 +326,8 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
                         const IndexHolder::Pointer &holder);
 
   //! Dump the index to dumper
-  int dump_index(const IndexDumper::Pointer &dumper);
+  int dump_index(const IndexDumper::Pointer &dumper,
+                 const std::string *output_path);
 
   //! Read one original vector; the returned data is consumed before next read.
   int read_vector(size_t id, uint64_t *key, const void **data);

@@ -22,6 +22,7 @@
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/ivf/ivf_builder.h"
 #include "algorithm/ivf/ivf_index_provider.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
@@ -446,9 +447,12 @@ int IVFIndex::reset_builder() {
 
 int IVFIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
-    int ret = PublishDumpedIndex(
-        file_path_, [&](const core::IndexDumper::Pointer &dumper) -> int {
-          int dump_ret = builder_->dump(dumper);
+    auto *ivf = dynamic_cast<core::IVFBuilder *>(builder_.get());
+    const bool overwrite = ivf && ivf->budgeted_overwrite();
+    auto write_contents =
+        [&](const core::IndexDumper::Pointer &dumper) -> int {
+          int dump_ret = overwrite ? ivf->dump(dumper, &file_path_)
+                                   : builder_->dump(dumper);
           if (const int status =
                   buffered_input_ ? buffered_input_->status() : 0;
               status != 0) {
@@ -463,7 +467,9 @@ int IVFIndex::dump_and_open() {
             return core::IndexError_Runtime;
           }
           return 0;
-        });
+        };
+    int ret = overwrite ? WithFileDumper(write_contents)
+                        : PublishDumpedIndex(file_path_, write_contents);
     if (ret != 0) {
       core::ReleaseBuilderDeferredDumpCache(builder_.get());
       return ret;

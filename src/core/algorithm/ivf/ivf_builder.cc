@@ -760,7 +760,12 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   return IndexError_NoMemory;
 }
 
-int IVFBuilder::dump(const IndexDumper::Pointer &dumper) try {
+int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
+  return dump(dumper, nullptr);
+}
+
+int IVFBuilder::dump(const IndexDumper::Pointer &dumper,
+                     const std::string *output_path) try {
   LOG_INFO("Begin IVFBuilder::dump");
 
   if (state_ != BUILT) {
@@ -769,7 +774,7 @@ int IVFBuilder::dump(const IndexDumper::Pointer &dumper) try {
   }
 
   ailego::ElapsedTime timer;
-  int ret = this->dump_index(dumper);
+  int ret = this->dump_index(dumper, output_path);
   ivf_check_with_msg(ret, "Failed to dump index with ret=%d", ret);
 
   // the fitting function for the follow points: 1000000(0.02) 10000000(0.01)
@@ -1203,7 +1208,8 @@ int IVFBuilder::read_vector(size_t id, uint64_t *key, const void **data) {
   return ret == 0 ? holder_->read_element(id, &read_buffer_, data) : ret;
 }
 
-int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
+int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
+                           const std::string *output_path) try {
   AILEGO_DEFER([&]() {
     read_buffer_.clear();
     if (source_reader_) {
@@ -1292,12 +1298,21 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
   ailego::ConditionalBudgetedVector<uint32_t> dumped_ids{
       ailego::ConditionalBudgetedAllocator<uint32_t>(budget_workspace_)};
   TemporaryBufferStorage::Pointer id_file;
+  auto create_for_overwrite = [&]() -> int {
+    if (!output_path) return 0;
+    // FileDumper::create truncates in place. Acquire the actual dump buffers
+    // first so a rejected reservation leaves the previous index intact.
+    ivf_dumper->prepare_overwrite(stats_.built_count(), quantizers_.size());
+    return dumper->create(*output_path);
+  };
   if (quantizers_.empty()) {
     ailego::ConditionalBudgetedVector<char> code{
         ailego::ConditionalBudgetedAllocator<char>(budget_workspace_)};
     if (turbo_quantizer_) {
       code.resize(turbo_quantizer_->quantized_datapoint_vector_length());
     }
+    ret = create_for_overwrite();
+    ivf_check_error_code(ret);
     ret = visit_rows([&](size_t list, uint64_t key, const void *data) -> int {
       if (turbo_quantizer_) {
         turbo_quantizer_->quantize_data(data, code.data());
@@ -1318,6 +1333,8 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
         dumped_ids.reserve(stats_.built_count());
       }
     }
+    ret = create_for_overwrite();
+    ivf_check_error_code(ret);
     for (size_t i = 0; i < lists; ++i) {
       auto holder = label_holder(i);
       if (!holder) {

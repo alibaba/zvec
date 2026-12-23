@@ -23,13 +23,12 @@
 
 namespace zvec::core_interface {
 
-namespace {
-
 namespace fs = std::filesystem;
 
-int DumpToPath(const std::string &output_utf8,
-               const std::function<int(const core::IndexDumper::Pointer &)>
-                   &write_contents) {
+int WithFileDumper(
+    const std::function<int(const core::IndexDumper::Pointer &)>
+        &write_contents) try {
+  if (!write_contents) return core::IndexError_InvalidArgument;
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   if (!dumper) return core::IndexError_NoExist;
   auto *abortable = dynamic_cast<core::AbortableFileDumper *>(dumper.get());
@@ -47,10 +46,7 @@ int DumpToPath(const std::string &output_utf8,
     }
   });
 
-  int ret = dumper->create(output_utf8);
-  if (ret != 0) return ret;
-
-  ret = write_contents(dumper);
+  int ret = write_contents(dumper);
   if (ret != 0) return ret;
 
   ret = dumper->close();
@@ -58,9 +54,9 @@ int DumpToPath(const std::string &output_utf8,
   committed = true;
   dumper.reset();
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
-
-}  // namespace
 
 bool TargetPathExistsForOverwrite(const std::string &target_path) {
   if (target_path.empty()) return false;
@@ -93,7 +89,10 @@ int PublishDumpedIndex(
   if (target_path.empty() || !write_contents) {
     return core::IndexError_InvalidArgument;
   }
-  return DumpToPath(target_path, write_contents);
+  return WithFileDumper([&](const core::IndexDumper::Pointer &dumper) {
+    int ret = dumper->create(target_path);
+    return ret != 0 ? ret : write_contents(dumper);
+  });
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
