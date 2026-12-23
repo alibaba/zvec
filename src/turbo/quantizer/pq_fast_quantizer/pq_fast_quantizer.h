@@ -176,6 +176,9 @@ class PqFastQuantizer : public Quantizer,
   int deserialize(const void *data, size_t len) override;
 
  private:
+  friend class PqRowEncoder<PqFastQuantizer>;
+  void encode_row(const void *vec, float vec_norm, void *output) const;
+
   friend struct PqTraining;
   int load_model(const void *data, size_t len);
   size_t chunk_dim(size_t) const {

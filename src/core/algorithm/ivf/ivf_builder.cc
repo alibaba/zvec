@@ -1311,15 +1311,28 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
     if (turbo_quantizer_) {
       code.resize(turbo_quantizer_->quantized_datapoint_vector_length());
     }
-    ret = create_for_overwrite();
-    ivf_check_error_code(ret);
-    ret = visit_rows([&](size_t list, uint64_t key, const void *data) -> int {
-      if (turbo_quantizer_) {
-        turbo_quantizer_->quantize_data(data, code.data());
-        data = code.data();
-      }
-      return ivf_dumper->dump_inverted_vector(list, key, data);
-    });
+    auto dump_rows = [&](auto encode) -> int {
+      const int status = create_for_overwrite();
+      if (status != 0) return status;
+      return visit_rows([&](size_t list, uint64_t key, const void *data) {
+        if (turbo_quantizer_) {
+          encode(data, code.data());
+          data = code.data();
+        }
+        return ivf_dumper->dump_inverted_vector(list, key, data);
+      });
+    };
+    auto *pq = output_path ? turbo_quantizer_.get() : nullptr;
+    if (auto *pq8 = dynamic_cast<turbo::PqInt8Quantizer *>(pq))
+      ret = dump_rows(turbo::PqRowEncoder(*pq8));
+    else if (auto *pq4 = dynamic_cast<turbo::PqInt4Quantizer *>(pq))
+      ret = dump_rows(turbo::PqRowEncoder(*pq4));
+    else if (auto *fast = dynamic_cast<turbo::PqFastQuantizer *>(pq))
+      ret = dump_rows(turbo::PqRowEncoder(*fast));
+    else
+      ret = dump_rows([&](const void *data, void *out) {
+        turbo_quantizer_->quantize_data(data, out);
+      });
     ivf_check_error_code(ret);
   } else {
     if (store_original_features_) {

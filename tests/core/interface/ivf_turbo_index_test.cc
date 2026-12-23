@@ -39,6 +39,7 @@
 #include "algorithm/ivf/ivf_builder.h"
 #include "algorithm/ivf/ivf_dumper.h"
 #include "algorithm/ivf/ivf_searcher.h"
+#include "algorithm/ivf/ivf_streamer.h"
 #include "interface/indexes/buffered_input.h"
 #include "tests/ailego/buffer/pool_payload_budget.h"
 #include "tests/lloyd_allocation_probe.h"
@@ -1990,6 +1991,120 @@ TEST(IVFTraining, MipsRetryAfterOverwriteMatchesFreshBuild) {
   }
   ASSERT_EQ(0, retried->close());
   ASSERT_EQ(0, fresh->close());
+}
+
+TEST(IVFPqStorage, OverwriteReservesEncodingWorkspaceBeforeTruncate) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr uint32_t dim = 24, rows = 4099;
+  const std::string path = "ivf_pq_overwrite_retry.index";
+  auto contents = [&] {
+    std::ifstream file(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  auto add_rows = [&](const Index::Pointer &index, uint32_t count) {
+    std::mt19937 random(963);
+    std::normal_distribution<float> value;
+    std::array<float, dim> row;
+    for (uint32_t i = 0; i < count; ++i) {
+      for (auto &v : row) v = value(random);
+      ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
+    }
+  };
+  struct Case {
+    const char *name;
+    int bits;
+    bool fast_scan;
+    bool opq;
+    MetricType metric;
+  };
+  for (const auto &item : {
+           Case{"Cosine PQ8", 8, false, false, MetricType::kCosine},
+           Case{"Cosine PQ4", 4, false, false, MetricType::kCosine},
+           Case{"Cosine FastScan", 4, true, false, MetricType::kCosine},
+           Case{"OPQ", 4, false, true, MetricType::kL2sq},
+           Case{"Cosine OPQ", 8, false, true, MetricType::kCosine},
+       }) {
+    SCOPED_TRACE(item.name);
+    test_util::RemoveTestFiles(path);
+    auto cleanup =
+        ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+    PqQuantizerParam pq(6, item.bits, item.opq);
+    pq.fast_scan = item.fast_scan;
+    pq.opq_iter = pq.opq_pq_iter = 1;
+    auto params = IVFIndexParamBuilder()
+                      .with_dimension(dim)
+                      .with_data_type(DataType::DT_FP32)
+                      .with_metric_type(item.metric)
+                      .with_n_list(1)
+                      .with_n_iters(1)
+                      .with_quantizer_param(pq)
+                      .build();
+    auto seed = IndexFactory::CreateAndInitIndex(*params);
+    ASSERT_TRUE(seed);
+    ASSERT_EQ(0, seed->open(path, {mmap, true}));
+    ASSERT_NO_FATAL_FAILURE(add_rows(seed, kPqCount));
+    ASSERT_EQ(0, seed->train());
+    auto quantizer = std::static_pointer_cast<core::IVFStreamer>(
+                         seed->index_searcher())->quantizer();
+    ASSERT_TRUE(quantizer);
+    ASSERT_EQ(0, seed->close());
+    const auto original = contents();
+    ASSERT_FALSE(original.empty());
+
+    auto target = IndexFactory::CreateAndInitIndex(*params);
+    ASSERT_TRUE(target);
+    ASSERT_EQ(0, target->open(path, {bp, true}));
+    ASSERT_NO_FATAL_FAILURE(add_rows(target, rows));
+    // The first record table holds labels. Reject the second (dump keys)
+    // to isolate the completed build from training's higher memory peak.
+    using Records = ailego::BudgetedVector<core::IVFBuildRecords::Record>;
+    AllocationProbe stop{AllocationProbe::Measure<Records>(
+                             [&](auto &v) { v.resize(rows); }),
+                         false, 2};
+    stop.aligned = true;
+    ASSERT_EQ(core::IndexError_NoMemory,
+              stop.run([&] { return target->train(); }));
+    ASSERT_EQ(2, stop.hits.load());
+    ASSERT_TRUE(original == contents());
+    {
+      // Measure actual charges, including allocator headers and packing.
+      // For Cosine + OPQ allow one input copy but no rotation buffer.
+      ailego::MemoryReservation pressure;
+      {
+        core::IVFDumper buffers(quantizer->meta(), nullptr, 1, 32, quantizer,
+                                true, rows);
+        ASSERT_EQ(0, buffers.reserve_keys(rows, {}));
+        buffers.prepare_overwrite(rows, 0);
+        ailego::BudgetedVector<char> code(
+            quantizer->quantized_datapoint_vector_length());
+        ailego::BudgetedVector<float> input;
+        if (item.opq && item.metric == MetricType::kCosine) input.resize(dim);
+        pressure.add(pool.capacity() - pool.used());
+      }
+      EXPECT_EQ(core::IndexError_NoMemory, target->train());
+      EXPECT_TRUE(original == contents());
+    }
+    auto reader = IndexFactory::CreateAndInitIndex(*params);
+    ASSERT_TRUE(reader);
+    const int status = reader->open(path, {mmap, false, true});
+    EXPECT_EQ(0, status);
+    if (status == 0) {
+      EXPECT_EQ(kPqCount, reader->get_doc_count());
+      ASSERT_EQ(0, reader->close());
+    }
+    ASSERT_EQ(0, target->train());
+    EXPECT_EQ(rows, target->get_doc_count());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, reader->open(path, {bp, false, true}));
+    EXPECT_EQ(rows, reader->get_doc_count());
+    ASSERT_EQ(0, reader->close());
+  }
 }
 
 TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {

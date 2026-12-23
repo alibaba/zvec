@@ -158,6 +158,9 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   int deserialize(const void *data, size_t len) override;
 
  private:
+  friend class PqRowEncoder<PqInt4Quantizer>;
+  void encode_row(const void *vec, float vec_norm, void *output) const;
+
   friend struct PqTraining;
   friend struct PqSdc;
   int load_model(const void *data, size_t len);
