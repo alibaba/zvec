@@ -74,8 +74,8 @@ struct InState final : cp::KernelState {
     return arrow::Status::CapacityError(e.what());
   }
 
-  static arrow::Status Execute(cp::KernelContext *ctx, const cp::ExecSpan &batch,
-                               cp::ExecResult *out) {
+  static arrow::Status Execute(cp::KernelContext *ctx,
+                               const cp::ExecSpan &batch, cp::ExecResult *out) {
     const auto &state = *static_cast<const InState *>(ctx->state());
     const auto &input = batch[0].array;
     auto *result = out->array_span_mutable();
@@ -132,9 +132,10 @@ arrow::Status AddKernel(cp::ScalarFunction *func) {
 arrow::Status RegisterBufferedIn() {
   static const cp::FunctionDoc doc{"Test SQL IN membership",
                                    "Return null for inconclusive membership",
-                                   {"values"}, "SetLookupOptions"};
-  auto func = std::make_shared<cp::ScalarFunction>(
-      kBufferedIn, cp::Arity::Unary(), doc);
+                                   {"values"},
+                                   "SetLookupOptions"};
+  auto func = std::make_shared<cp::ScalarFunction>(kBufferedIn,
+                                                   cp::Arity::Unary(), doc);
   ARROW_RETURN_NOT_OK(AddKernel<arrow::Int32Type>(func.get()));
   ARROW_RETURN_NOT_OK(AddKernel<arrow::UInt32Type>(func.get()));
   ARROW_RETURN_NOT_OK(AddKernel<arrow::Int64Type>(func.get()));

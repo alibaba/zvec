@@ -1841,7 +1841,8 @@ TEST_P(ParquetReadBudgetTest, ForwardInLookupRefusalAndRetry) {
   q.filter_ += ")";
 
   auto &pool = ailego::MemoryLimitPool::get_instance();
-  auto resume = ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+  auto resume =
+      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
   {
     // Enough for the literal array but not its hash table during Bind.
     Pressure pressure(24u << 10);
@@ -1858,7 +1859,8 @@ TEST_P(ParquetReadBudgetTest, ForwardInLookupRefusalAndRetry) {
 
 TEST_P(ParquetReadBudgetTest, StringNotInExcludesNullAndRetriesAfterRefusal) {
   CollectionSchema schema("not_in_budget");
-  schema.add_field(std::make_shared<FieldSchema>("tag", DataType::STRING, true));
+  schema.add_field(
+      std::make_shared<FieldSchema>("tag", DataType::STRING, true));
   ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
   std::vector<Doc> docs(3);
   for (int i = 0; i < 3; ++i) docs[i].set_pk("p" + std::to_string(i));

@@ -328,7 +328,8 @@ TEST_F(QueryBudgetTest, BufferedInMatchesArrowForNullsBitsAndCollisions) {
         ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
     cp::SetLookupOptions options(text, cp::SetLookupOptions::INCONCLUSIVE);
     EXPECT_TRUE(cp::CallFunction(kBufferedIn, {text}, &options)
-                    .status().IsOutOfMemory());
+                    .status()
+                    .IsOutOfMemory());
   }
   check(text, text);
 
