@@ -18,6 +18,7 @@
 #include <limits>
 #include <random>
 #include <vector>
+#include <ailego/internal/cpu_features.h>
 #include <gtest/gtest.h>
 #include <turbo/quantized_graph/quantized_graph_distance.h>
 #include <turbo/quantized_graph/quantized_graph_kernels.h>
@@ -123,6 +124,19 @@ TEST(QuantizedGraphKernels, WideDotMatchesReferenceIncludingTails) {
       if (n < center.size()) reference += int64_t(center[n]) * query[n];
     }
   }
+}
+
+TEST(QuantizedGraphKernels, ScanWithoutAvx512LeavesOutputUntouched) {
+  if (ailego::internal::CpuFeatures::static_flags_.AVX512F) GTEST_SKIP();
+
+  constexpr size_t n = 128;
+  std::array<uint8_t, n * 4> codes{}, lut{};
+  std::array<float, 32> add{}, scale{}, distances;
+  distances.fill(-1.f);
+  EXPECT_FALSE(quantized_graph_scan(codes.data(), lut.data(), n, add.data(),
+                                    scale.data(), 0, 1, 0, 0,
+                                    distances.data()));
+  for (float distance : distances) EXPECT_EQ(-1.f, distance);
 }
 
 #if RABITQ_SUPPORTED
