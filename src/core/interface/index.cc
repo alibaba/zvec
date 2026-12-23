@@ -246,16 +246,16 @@ Index::QueryContext::~QueryContext() {
   }
 }
 
-// An untrained converter cannot decode a live row. Propagate key read errors
-// so an unreadable index cannot be reopened or merged as an all-NULL index.
+// A source without a decoder can still contribute NULL slots. Propagate
+// key read errors so an unreadable index never looks empty.
 int Index::read_empty_slot_count(const core::IndexProvider::Pointer &provider,
-                                 uint32_t *slots) {
+                                 uint32_t *slots, int nonempty_error) {
   if (!provider) return core::IndexError_ReadData;
   auto iter = provider->create_iterator();
   if (!iter) return core::IndexError_ReadData;
   const bool has_value = iter->is_valid();
   if (iter->status() != 0) return iter->status();
-  if (has_value) return core::IndexError_Mismatch;
+  if (has_value) return nonempty_error;
   const auto span = provider->slot_count();
   if (span > UINT32_MAX) return core::IndexError_Overflow;
   *slots = static_cast<uint32_t>(span);
@@ -2013,9 +2013,15 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   source_streamers.reserve(indexes.size());
   for (const auto &index : indexes) {
     auto source = index->index_searcher();
-    if (index->has_untrained_streamer_converter()) {
+    // HNSW RaBitQ stores search codes. Only its NULL slots can be merged
+    // without the original Flat source.
+    const bool hnsw_rabitq = index->param_.index_type == IndexType::kHNSWRabitq;
+    if (hnsw_rabitq || index->has_untrained_streamer_converter()) {
       uint32_t slots;
-      int ret = read_empty_slot_count(source->create_provider(), &slots);
+      const int ret =
+          read_empty_slot_count(source->create_provider(), &slots,
+                                hnsw_rabitq ? core::IndexError_Unsupported
+                                            : core::IndexError_Mismatch);
       if (ret != 0) return ret;
       // An all-NULL source describes the original layout of its field.
       source = std::make_shared<EmptyBuilder>(

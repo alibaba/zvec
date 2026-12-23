@@ -143,8 +143,10 @@ class ZVEC_CORE_API Index {
   virtual int train();
 
   // The filter receives document IDs in concatenated source order. Key-mapped
-  // streamers cannot be merged as document rows.
-  // Merge source indexes into this index.
+  // streamers cannot be merged as document rows. Sources must expose values
+  // that the merge can decode. For HNSW RaBitQ with live rows, pass the
+  // original Flat index as the source.
+  //
   // Source borrowing contract for deferred-dump indexes (IVF, DiskANN): every
   // source must stay unmodified in the same open session from merge() until
   // publication completes (including across train() retries after a failed
@@ -300,8 +302,9 @@ class ZVEC_CORE_API Index {
     return current_empty_builder() ||
            (untrained_streamer_is_empty_ && has_untrained_streamer_converter());
   }
-  static int read_empty_slot_count(const core::IndexProvider::Pointer &provider,
-                                   uint32_t *slots);
+  static int read_empty_slot_count(
+      const core::IndexProvider::Pointer &provider, uint32_t *slots,
+      int nonempty_error = core::IndexError_Mismatch);
   int add_null(uint32_t doc_id);
   int open_empty_builder(const core::IndexStorage::Pointer &storage);
   int persist_empty_builder(uint32_t slots);

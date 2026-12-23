@@ -5161,14 +5161,33 @@ TEST(IndexInterface, HNSWRabitqGeneral) {
     auto index = IndexFactory::CreateAndInitIndex(*param);
     ASSERT_NE(nullptr, index);
 
-    index->open(index_name, {StorageOptions::StorageType::kMMAP, true});
+    const StorageOptions create{StorageOptions::StorageType::kMMAP, true};
+    ASSERT_EQ(0, index->open(index_name, create));
 
     std::vector<float> vector(kDimension);
     vector[1] = 1.0f;
     vector[2] = 2.0f;
     VectorData vector_data;
     vector_data.vector = DenseVector{vector.data()};
-    ASSERT_TRUE(0 == index->add(vector_data, 233));
+    auto flat = FlatIndexParamBuilder()
+                    .with_metric_type(param->metric_type)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_dimension(kDimension)
+                    .build();
+    auto target = IndexFactory::CreateAndInitIndex(*flat);
+    flat->quantizer_param = QuantizerParam::Create(QuantizerType::kInt8);
+    auto first = IndexFactory::CreateAndInitIndex(*flat);
+    ASSERT_NE(nullptr, target);
+    ASSERT_NE(nullptr, first);
+    ASSERT_EQ(0, target->open(index_name + ".target", create));
+    ASSERT_EQ(0, first->open(index_name + ".first", create));
+    ASSERT_EQ(0, first->add(vector_data, 0));
+    ASSERT_EQ(0, index->add({NullVector{}}, 0));
+    ASSERT_EQ(0, target->merge({first, index}, {}));
+    ASSERT_EQ(2U, target->get_slot_count());
+    ASSERT_EQ(1U, target->get_vector_count());
+
+    ASSERT_EQ(0, index->add(vector_data, 233));
     ASSERT_TRUE(0 == index->train());
 
     SearchResult result;
@@ -5178,8 +5197,21 @@ TEST(IndexInterface, HNSWRabitqGeneral) {
     ASSERT_EQ(1, result.doc_list_.size());
     ASSERT_EQ(233, result.doc_list_[0].key());
 
-    // Fetch is meaningless for HNSWRabitq
-    index->close();
+    // Reject the entire merge before filtering or appending the first source.
+    size_t calls = 0;
+    IndexFilter filter;
+    filter.set([&](uint64_t id) {
+      ++calls;
+      return id != 0;
+    });
+    EXPECT_EQ(zvec::core::IndexError_Unsupported,
+              target->merge({first, index}, filter));
+    EXPECT_EQ(0U, calls);
+    EXPECT_EQ(2U, target->get_slot_count());
+    EXPECT_EQ(1U, target->get_vector_count());
+    ASSERT_EQ(0, first->close());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, index->close());
     zvec::test_util::RemoveTestFiles(cleanup_pattern);
   };
 
