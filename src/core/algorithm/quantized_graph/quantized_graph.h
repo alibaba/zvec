@@ -89,8 +89,12 @@ class QuantizedGraph {
   }
 
  private:
+  // Keep the ISA local to search. File-wide AVX-512 flags also specialize
+  // shared STL instantiations that the linker may select for non-QG callers.
   template <bool Cosine, class Graph, class Context>
-  int search_impl(NodeId entry, const Graph &graph, Context &ctx) const;
+  __attribute__((
+      target("avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma"))) int
+  search_impl(NodeId entry, const Graph &graph, Context &ctx) const;
 
   using Bucket = QuantizedGraphBucket;
   using LocalVisitSet = QuantizedGraphVisitSet;
