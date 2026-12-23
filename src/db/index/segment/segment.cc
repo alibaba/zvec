@@ -6035,6 +6035,7 @@ VectorColumnIndexer::Ptr SegmentImpl::create_vector_indexer(
   auto vector_indexer =
       std::make_shared<VectorColumnIndexer>(index_file_path, field);
   vector_column_params::ReadOptions options{true, true};
+  options.buffered_segment = uses_buffer_storage();
   auto status = vector_indexer->open(options);
   if (!status.ok()) {
     LOG_ERROR("Failed to open vector indexer for field: %s, err: %s",

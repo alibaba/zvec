@@ -333,7 +333,8 @@ Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
       } else {
         try {
           block_keys = std::make_shared<QueryKeys>(
-              n, candidates && candidates->budgeted);
+              n, candidates ? candidates->budgeted
+                            : indexers_[i]->budget_query_keys());
         } catch (const std::bad_alloc &) {
           return tl::make_unexpected(
               Status(StatusCode::RESOURCE_EXHAUSTED,

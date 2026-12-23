@@ -68,6 +68,8 @@ struct ReadOptions {
   bool use_mmap{true};
   bool create_new{false};
   bool read_only{false};
+  // Writable vector blocks use mmap even in a buffered segment.
+  bool buffered_segment{false};
 };
 
 using MergeOptions = core_interface::MergeOptions;
