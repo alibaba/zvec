@@ -33,6 +33,7 @@ repos:
       - id: gitleaks
         name: Detect hardcoded secrets (gitleaks)
         description: Scans staged files for secrets using gitleaks rules
+        args: [--config=.gitleaks.toml, --ignore-gitleaks-allow]
 
 
   - repo: https://github.com/compilerla/conventional-pre-commit
