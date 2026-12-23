@@ -103,28 +103,13 @@ class FlatStreamerDumper {
 
   template <typename Emit>
   int for_each_live_row(FlatStreamerEntity::Iterator &iter, Emit &&emit) {
-    uint32_t cached_segment_id = 0;
-    uint32_t cached_block_index = 0;
-    bool has_cached_deletion_map = false;
-    DeletionMap cached_deletion_map{};
     for (; iter.is_valid(); iter.next()) {
       const uint64_t key = iter.key();
       if (iter.status() != 0) return iter.status();
-      if (key == kInvalidKey) continue;
       const uint32_t seg_id = iter.segment_id();
       const uint32_t blk_idx = iter.block_index();
       const uint32_t slot = iter.slot();
-      if (!has_cached_deletion_map || seg_id != cached_segment_id ||
-          blk_idx != cached_block_index) {
-        const int del_status = owner_->entity().get_block_deletion_map_value(
-            seg_id, blk_idx, &cached_deletion_map);
-        if (del_status != 0) return del_status;
-        cached_segment_id = seg_id;
-        cached_block_index = blk_idx;
-        has_cached_deletion_map = true;
-      }
-      if (cached_deletion_map.test(slot) ||
-          !owner_->entity().is_authoritative_slot(seg_id, blk_idx, slot, key))
+      if (!owner_->entity().is_authoritative_slot(seg_id, blk_idx, slot, key))
         continue;
       const void *data = iter.data();
       if (iter.status() != 0) return iter.status();

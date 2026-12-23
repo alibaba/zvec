@@ -74,7 +74,7 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
 
   //! Retrieve count of vectors
   size_t count() const override {
-    return owner_->stats().loaded_count();
+    return total_vector_count_;
   }
 
   //! Retrieve dimension of vector
@@ -137,14 +137,13 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
               owner->use_pool_budget())),
           include_empty_(include_empty) {
       next_block();
-      skip_empty_features();
     }
 
     //! Retrieve pointer of data
     //! NOTICE: the vec feature will be changed after iterating to next, so
     //! the caller need to keep a copy of it before iterator to next vector
     const void *data() const override {
-      return is_valid() && key() != kInvalidKey ? data_ : nullptr;
+      return is_valid() && has_feature() ? data_ : nullptr;
     }
 
     //! Test if the iterator is valid
@@ -184,18 +183,9 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
     //! Next iterator
     void next() override {
       if (!is_valid()) return;
-      if (has_feature()) next_feature();
+      const bool advance = has_feature();
       ++slot_;
-      skip_empty_features();
-    }
-
-   protected:
-    bool has_feature() const {
-      return cursor_index_ < total_vector_count_ &&
-             (!include_empty_ || owner_->slot_position(cursor_index_) == slot_);
-    }
-
-    void next_feature() {
+      if (!advance) return;
       ++cursor_index_;
       if (cursor_index_ < total_vector_count_ && cursor_index_ % BATCH_SIZE) {
         data_ += feature_size_;
@@ -204,9 +194,10 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
       }
     }
 
-    void skip_empty_features() {
-      if (include_empty_ || !owner_->has_empty_features()) return;
-      while (is_valid() && key() == kInvalidKey) next_feature();
+   protected:
+    bool has_feature() const {
+      return cursor_index_ < total_vector_count_ &&
+             (!include_empty_ || owner_->slot_position(cursor_index_) == slot_);
     }
 
     //! Read a block of data

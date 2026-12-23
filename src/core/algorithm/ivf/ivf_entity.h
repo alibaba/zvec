@@ -133,13 +133,9 @@ class IVFEntity {
     return 0;
   }
 
-  //! Compact posting count, including legacy deleted postings.
+  //! Compact posting count, excluding NULL slots.
   size_t vector_count() const {
     return header_.total_vector_count;
-  }
-
-  size_t live_vector_count() const {
-    return vector_count() - deleted_count_;
   }
 
   //! Retrieve the inverted list count
@@ -237,22 +233,11 @@ class IVFEntity {
 
   //! Addressable slots, including NULL gaps.
   size_t slot_count() const {
-    return mapping_count();
-  }
-  int slot_to_id(size_t slot, uint32_t *id) const;
-
-  //! Test whether the sorted-rank to local-id mapping is available.
-  bool has_key_order_mapping() const {
-    return mapping_ != nullptr;
-  }
-
-  size_t key_order_mapping_count(bool include_empty) const {
-    return include_empty ? slot_count() : mapping_count() - deleted_count_;
+    return mapping_ ? mapping_->data_size() / sizeof(uint32_t) : 0;
   }
 
   //! Fetch a range of sorted slots. Copying avoids retaining transient reads.
-  size_t get_key_order_mapping(size_t rank, uint32_t *out, size_t count,
-                               bool include_empty = true) const;
+  size_t get_key_order_mapping(size_t rank, uint32_t *out, size_t count) const;
 
   //! Retrieve vector by local id
   int get_vector(size_t id, IndexStorage::MemoryBlock &block) const;
@@ -427,10 +412,7 @@ class IVFEntity {
 
   //! Distinguish missing keys from storage read failures.
   int key_to_id(uint64_t key, uint32_t *id) const;
-  int read_ordered_key(size_t rank, uint32_t *id, uint64_t *key) const;
-  size_t mapping_count() const {
-    return mapping_ ? mapping_->data_size() / sizeof(uint32_t) : vector_count();
-  }
+  int read_mapping(size_t rank, uint32_t *id) const;
 
   int key_normalize_value(uint32_t id, float *value) const;
 
@@ -478,7 +460,6 @@ class IVFEntity {
   IndexStorage::Segment::Pointer keys_{};
   IndexStorage::Segment::Pointer offsets_{};
   IndexStorage::Segment::Pointer mapping_{};
-  size_t deleted_count_{0};
   IndexStorage::Segment::Pointer features_{};
   IndexStorage::Segment::Pointer integer_quantizer_params_{};
   mutable std::string vector_{};  // temporary buffer for colomn major order

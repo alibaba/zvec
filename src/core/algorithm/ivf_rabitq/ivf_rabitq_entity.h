@@ -80,9 +80,6 @@ class IvfRabitqEntity {
   uint32_t total_vector_count() const {
     return header_.total_vector_count;
   }
-  size_t live_vector_count() const {
-    return total_vector_count() - deleted_count_;
-  }
   uint32_t padded_dim() const {
     return header_.padded_dim;
   }
@@ -106,7 +103,7 @@ class IvfRabitqEntity {
   int key_to_id(uint64_t key, uint32_t *id) const;
   //! Addressable slots, including NULL gaps.
   size_t slot_count() const {
-    return mapping_count();
+    return mapping_ ? mapping_->data_size() / sizeof(uint32_t) : 0;
   }
   int slot_to_id(size_t slot, uint32_t *id) const {
     if (slot >= slot_count()) return IndexError_OutOfRange;
@@ -137,7 +134,6 @@ class IvfRabitqEntity {
   IndexStorage::MemoryBlock ex_data_block_;
   IndexStorage::MemoryBlock keys_block_;
   IndexStorage::Segment::Pointer mapping_;
-  size_t deleted_count_{0};
 
   const char *batch_data_{nullptr};
   const char *ex_data_{nullptr};
@@ -171,10 +167,6 @@ class IvfRabitqEntity {
   int validate_cluster_metas() const;
 
   int load_key_order_mapping(IndexStorage::Pointer storage);
-  size_t mapping_count() const {
-    return mapping_ ? mapping_->data_size() / sizeof(uint32_t)
-                    : total_vector_count();
-  }
   int read_mapping(size_t rank, uint32_t *id) const;
 };
 

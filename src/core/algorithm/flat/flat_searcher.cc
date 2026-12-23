@@ -224,37 +224,32 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
         std::hash<key_t>{}, std::equal_to<key_t>{},
         KeyIdMapAllocator(use_pool_budget));
     key_id_mapping->reserve(keys_count);
-  }
 
-  // Read bounded chunks before inserting into the map. Legacy dumps may
-  // contain rows for empty slots, even when the ID map is disabled.
-  size_t live_count = 0;
-  std::array<key_t, 512> key_chunk;
-  const auto *mapped_keys = static_cast<const char *>(keys_block.data());
-  for (size_t first = 0; first < keys_count;) {
-    const size_t count = std::min(keys_count - first, key_chunk.size());
-    const size_t offset = first * sizeof(key_t);
-    const char *chunk;
-    if (mapped_keys) {
-      chunk = mapped_keys + offset;
-    } else {
-      const size_t bytes = count * sizeof(key_t);
-      if (keys_segment->fetch(offset, key_chunk.data(), bytes) != bytes) {
-        const int ret = keys_segment->read_error();
-        return ret != 0 ? ret : IndexError_ReadData;
+    // Release key reads before inserting into the budgeted map.
+    std::array<key_t, 512> key_chunk;
+    const auto *mapped_keys = static_cast<const char *>(keys_block.data());
+    for (size_t first = 0; first < keys_count;) {
+      const size_t count = std::min(keys_count - first, key_chunk.size());
+      const size_t offset = first * sizeof(key_t);
+      const char *chunk;
+      if (mapped_keys) {
+        chunk = mapped_keys + offset;
+      } else {
+        const size_t bytes = count * sizeof(key_t);
+        if (keys_segment->fetch(offset, key_chunk.data(), bytes) != bytes) {
+          const int ret = keys_segment->read_error();
+          return ret != 0 ? ret : IndexError_ReadData;
+        }
+        chunk = reinterpret_cast<const char *>(key_chunk.data());
       }
-      chunk = reinterpret_cast<const char *>(key_chunk.data());
-    }
-    for (size_t i = 0; i < count; ++i) {
-      key_t key;
-      std::memcpy(&key, chunk + i * sizeof(key), sizeof(key));
-      if (key == kInvalidKey) continue;
-      ++live_count;
-      if (key_id_mapping)
+      for (size_t i = 0; i < count; ++i) {
+        key_t key;
+        std::memcpy(&key, chunk + i * sizeof(key), sizeof(key));
         key_id_mapping->insert_or_assign(key,
                                          static_cast<node_id_t>(first + i));
+      }
+      first += count;
     }
-    first += count;
   }
 
   meta_ = std::move(meta);
@@ -267,10 +262,9 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   keys_block_ = std::move(keys_block);
   key_id_mapping_ = std::move(key_id_mapping);
   slot_positions_ = std::move(slot_positions);
-  feature_count_ = keys_count;
   container_ = std::move(cntr);
   magic_ = IndexContext::GenerateMagic();
-  stats_.set_loaded_count(live_count);
+  stats_.set_loaded_count(keys_count);
   stats_.set_loaded_costtime(stamp.milli_seconds());
   return 0;
 } catch (const std::bad_alloc &) {

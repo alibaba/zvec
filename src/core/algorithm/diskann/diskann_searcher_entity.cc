@@ -57,7 +57,6 @@ void DiskAnnSearcherEntity::clear() {
   pq_meta_ = {};
   legacy_pq_layout_ = false;
   slot_count_ = 0;
-  deleted_count_ = 0;
   uses_buffer_pool_ = false;
 }
 
@@ -85,7 +84,6 @@ const DiskAnnEntity::Pointer DiskAnnSearcherEntity::clone() const {
   entity->meta_ = meta_;
   entity->legacy_pq_layout_ = legacy_pq_layout_;
   entity->slot_count_ = slot_count_;
-  entity->deleted_count_ = deleted_count_;
   entity->uses_buffer_pool_ = uses_buffer_pool_;
   entity->pq_codes_ = pq_codes_;
   if (!pq_codes_.data()) entity->pq_data_segment_ = pq_data_segment_;
@@ -426,7 +424,6 @@ int DiskAnnSearcherEntity::load_key_mapping_segment() {
       slots > UINT32_MAX)
     return IndexError_InvalidFormat;
   slot_count_ = slots;
-  deleted_count_ = 0;
 
   key_mapping_buffer_.reset();
   const bool paged = storage_->vec_buffer_pool() != nullptr;
@@ -458,22 +455,12 @@ int DiskAnnSearcherEntity::load_key_mapping_segment() {
                                        key_buffer_.data(), key_segment_.get(),
                                        key_mapping_buffer_.data());
   }
-
-  const auto read_ordered_key = [this](size_t rank, uint64_t *key) {
-    diskann_id_t id;
-    int ret = read_mapping_id(rank, &id);
-    return ret != 0 ? ret : read_key(id, key);
-  };
-  return CountDeletedPostings(slots, read_ordered_key, &deleted_count_);
+  return 0;
 }
 
 int DiskAnnSearcherEntity::read_slot_id(size_t slot, diskann_id_t *id) const {
   if (!id) return IndexError_InvalidArgument;
   if (slot >= slot_count()) return IndexError_OutOfRange;
-  if (slot_count() == doc_cnt() && slot >= vector_count()) {
-    *id = kInvalidId;
-    return 0;
-  }
   return read_mapping_id(slot, id);
 }
 
@@ -520,12 +507,12 @@ int DiskAnnSearcherEntity::find_id(diskann_key_t key, diskann_id_t *id) const {
     return key < slot_count() ? read_mapping_id(key, id) : 0;
   }
   if (sequential_keys_ && identity_mapping_) {
-    if (key >= first_key_ && key - first_key_ < vector_count())
+    if (key >= first_key_ && key - first_key_ < doc_cnt())
       *id = static_cast<diskann_id_t>(key - first_key_);
     return 0;
   }
   diskann_id_t start = 0;
-  diskann_id_t end = vector_count();
+  diskann_id_t end = doc_cnt();
   while (start < end) {
     const diskann_id_t mid = start + (end - start) / 2;
     diskann_id_t local_id;

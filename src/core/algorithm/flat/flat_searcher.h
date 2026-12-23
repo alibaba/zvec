@@ -78,7 +78,6 @@ class FlatSearcher : public IndexSearcher {
     key_id_mapping_.reset();
     slot_positions_ = ailego::ConditionalBudgetedVector<uint32_t>{
         ailego::ConditionalBudgetedAllocator<uint32_t>{false}};
-    feature_count_ = 0;
     return 0;
   }
 
@@ -150,19 +149,11 @@ class FlatSearcher : public IndexSearcher {
   // Physical slots include gaps. Feature rows are stored compactly in slot
   // order.
   size_t slot_count() const {
-    return slot_positions_.empty() ? feature_count_ : slot_positions_.back();
-  }
-
-  size_t feature_count() const {
-    return feature_count_;
+    return slot_positions_.empty() ? key_count() : slot_positions_.back();
   }
 
   size_t slot_position(size_t row) const {
     return slot_positions_.empty() ? row : slot_positions_[row];
-  }
-
-  bool has_empty_features() const {
-    return feature_count_ != stats_.loaded_count();
   }
 
   // Retrieve index id via primary key, distinguishing missing keys from read
@@ -268,7 +259,6 @@ class FlatSearcher : public IndexSearcher {
   //! Members
   ailego::ConditionalBudgetedVector<uint32_t> slot_positions_{
       ailego::ConditionalBudgetedAllocator<uint32_t>{false}};
-  size_t feature_count_{0};
   IndexStorage::Segment::Pointer keys_segment_;
   IndexStorage::MemoryBlock keys_block_{};
   std::shared_ptr<KeyIdMap> key_id_mapping_;

@@ -107,8 +107,7 @@ class FlatStreamerEntity {
   //! Search in a block with filter
   int search_block(const void *query, const BlockLocation &bl,
                    const BlockHeader *hd, float norm_val,
-                   const IndexFilter &filter, const DeletionMap *deletion_map,
-                   IndexDocumentHeap *heap,
+                   const IndexFilter &filter, IndexDocumentHeap *heap,
                    IndexContext::Stats *context_stats) const;
 
   //! Flat Search with filter
@@ -266,14 +265,10 @@ class FlatStreamerEntity {
     return out ? get_key_by_position(id, out) : IndexError_InvalidArgument;
   }
 
-  //! Read keys from one physical block for a logical scan. Deleted rows,
-  //! holes, and rows superseded by another binding yield kInvalidKey.
+  //! Read keys from one physical block for a logical scan. Holes
+  //! and rows superseded by another binding yield kInvalidKey.
   int get_live_keys_in_block(uint64_t first, size_t count, uint64_t *keys,
                              const IndexFilter *filter = nullptr) const;
-
-  //! Fetch the deletion map for a specific physical block.
-  int get_block_deletion_map_value(uint32_t segment_id, uint32_t block_index,
-                                   DeletionMap *deleted) const;
 
   //! A mapped key may have been rebound to a later row.
   bool is_authoritative_slot(uint32_t segment_id, uint32_t block_index,
@@ -331,7 +326,6 @@ class FlatStreamerEntity {
                               IndexStorage::MemoryBlock &block) const;
 
   int get_key_by_position(uint32_t id, uint64_t *key) const;
-  int get_deletion_map_by_position(uint32_t id, DeletionMap &deleted) const;
 
   void copy_key_positions(
       std::unordered_map<uint64_t, uint32_t> &positions) const;
@@ -894,14 +888,8 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
     std::shared_ptr<char> vector_memory{};
     size_t vector_stride{0};
     size_t vector_count{0};
-    size_t deleted_count{0};
-    std::vector<bool> deleted_rows{};
     std::unordered_map<uint64_t, uint32_t> key_to_position{};
     std::vector<uint64_t> position_to_key{};
-
-    bool is_deleted(size_t position) const {
-      return position < deleted_rows.size() && deleted_rows[position];
-    }
   };
 
   // Same lifetime model as HNSW/Vamana contiguous entity clones: a search

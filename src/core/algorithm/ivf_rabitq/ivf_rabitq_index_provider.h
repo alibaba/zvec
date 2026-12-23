@@ -51,7 +51,7 @@ class IvfRabitqIndexProvider : public StorageBackedIndexProvider {
 
   //! Retrieve count of vectors
   size_t count() const override {
-    return entity_->live_vector_count();
+    return entity_->total_vector_count();
   }
 
   //! Retrieve dimension of vector
@@ -90,9 +90,7 @@ class IvfRabitqIndexProvider : public StorageBackedIndexProvider {
    public:
     explicit Iterator(const IvfRabitqEntity::Pointer &entity,
                       bool include_empty = false)
-        : entity_(entity), include_empty_(include_empty) {
-      skip_deleted();
-    }
+        : entity_(entity), include_empty_(include_empty) {}
 
     //! Retrieve pointer of data
     const void *data() const override {
@@ -123,18 +121,9 @@ class IvfRabitqIndexProvider : public StorageBackedIndexProvider {
     //! Next iterator
     void next() override {
       ++id_;
-      skip_deleted();
     }
 
    private:
-    void skip_deleted() {
-      if (!include_empty_ &&
-          entity_->live_vector_count() != entity_->total_vector_count())
-        while (id_ < entity_->total_vector_count() &&
-               entity_->get_key(id_) == UINT64_MAX)
-          ++id_;
-    }
-
     IvfRabitqEntity::Pointer entity_;
     size_t id_{0};
     bool include_empty_{false};

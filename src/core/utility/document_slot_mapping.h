@@ -54,31 +54,6 @@ inline int BuildDocumentSlotMapping(const uint64_t *keys, size_t count,
   return IndexError_NoMemory;
 }
 
-// Compact mappings sort deleted postings after all live keys. The mapping
-// length is the slot count, regardless of the range of the keys.
-template <class ReadOrderedKey>
-int CountDeletedPostings(size_t count, ReadOrderedKey read_key,
-                         size_t *deleted_count) {
-  *deleted_count = 0;
-  if (count == 0) return 0;
-
-  uint64_t key;
-  int ret = read_key(count - 1, &key);
-  if (ret != 0 || key != UINT64_MAX) return ret;
-  size_t first = 0, end = count - 1;
-  while (first < end) {
-    const size_t mid = first + (end - first) / 2;
-    ret = read_key(mid, &key);
-    if (ret != 0) return ret;
-    if (key == UINT64_MAX)
-      end = mid;
-    else
-      first = mid + 1;
-  }
-  *deleted_count = count - first;
-  return 0;
-}
-
 // Every live slot must map back to its own document key exactly once.
 // Sequential reads keep long NULL tails cheap even with the page cache off.
 inline int ValidateDocumentSlotMapping(const IndexStorage::Segment &mapping,

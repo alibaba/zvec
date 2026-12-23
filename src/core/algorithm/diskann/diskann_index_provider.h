@@ -99,7 +99,7 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
   }
 
   size_t count() const override {
-    return entity_->vector_count();
+    return entity_->doc_cnt();
   }
 
   size_t dimension() const override {
@@ -194,8 +194,7 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
     }
 
     const void *data() const override {
-      if (!is_valid() || !ready() || current_key_ == kInvalidKey)
-        return nullptr;
+      if (!is_valid() || !ready() || local_id_ == kInvalidId) return nullptr;
       if (!data_loaded_) {
         // Allocate fetch workspace only when a real vector is requested.
         if (!context_) {
@@ -232,19 +231,15 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
     friend class DiskAnnProviderTestPeer;
 
     void advance(diskann_id_t start_id) {
-      const size_t total =
-          include_empty_ ? entity_->slot_count() : entity_->doc_cnt();
+      cur_id_ = start_id;
       current_key_ = kInvalidKey;
-      for (cur_id_ = start_id; cur_id_ < total; ++cur_id_) {
-        local_id_ = cur_id_;
-        if (include_empty_) {
-          status_ = entity_->read_slot_id(cur_id_, &local_id_);
-          if (status_ != 0 || local_id_ == kInvalidId) return;
-        }
-        status_ = entity_->read_key(local_id_, &current_key_);
-        if (status_ != 0 || include_empty_ || current_key_ != kInvalidKey)
-          return;
+      if (!is_valid()) return;
+      local_id_ = cur_id_;
+      if (include_empty_) {
+        status_ = entity_->read_slot_id(cur_id_, &local_id_);
+        if (status_ != 0 || local_id_ == kInvalidId) return;
       }
+      status_ = entity_->read_key(local_id_, &current_key_);
     }
 
     IndexMeta meta_;

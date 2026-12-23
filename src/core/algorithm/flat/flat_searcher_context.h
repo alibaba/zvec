@@ -235,11 +235,13 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
   int search_row(const void *query, const IndexQueryMeta &qmeta) {
     if ((quantizer_ || row_batch_distance_) &&
         topk_ < features_segment_->data_size() / feature_size_) {
-      return needs_filter() ? this->search_row_topk<true>(query, qmeta)
-                            : this->search_row_topk<false>(query, qmeta);
+      return this->filter().is_valid()
+                 ? this->search_row_topk<true>(query, qmeta)
+                 : this->search_row_topk<false>(query, qmeta);
     }
-    return (needs_filter() ? this->search_row_filter(query, qmeta)
-                           : this->search_row_nofilter(query, qmeta));
+    return (this->filter().is_valid()
+                ? this->search_row_filter(query, qmeta)
+                : this->search_row_nofilter(query, qmeta));
   }
 
   //! Similarity search
@@ -247,24 +249,26 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
     if ((quantizer_ || row_batch_distance_) &&
         topk_ < features_segment_->data_size() / feature_size_) {
       if (count == 1) return search_row(query, qmeta);
-      return needs_filter()
+      return this->filter().is_valid()
                  ? this->batch_search_row_topk<true>(query, qmeta, count)
                  : this->batch_search_row_topk<false>(query, qmeta, count);
     }
-    return (needs_filter() ? this->batch_search_row_filter(query, qmeta)
-                           : this->batch_search_row_nofilter(query, qmeta));
+    return (this->filter().is_valid()
+                ? this->batch_search_row_filter(query, qmeta)
+                : this->batch_search_row_nofilter(query, qmeta));
   }
 
   //! Similarity search
   int search_column(const void *query, const IndexQueryMeta &qmeta) {
-    return (needs_filter() ? this->search_column_filter(query, qmeta)
-                           : this->search_column_nofilter(query, qmeta));
+    return (this->filter().is_valid()
+                ? this->search_column_filter(query, qmeta)
+                : this->search_column_nofilter(query, qmeta));
   }
 
   //! Similarity search
   int search_column(const void *query, const IndexQueryMeta &qmeta,
                     size_t count) {
-    return (needs_filter()
+    return (this->filter().is_valid()
                 ? this->batch_search_column_filter(query, qmeta, count)
                 : this->batch_search_column_nofilter(query, qmeta, count));
   }
@@ -277,14 +281,6 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
                                const IndexQueryMeta &qmeta, uint32_t count);
 
  protected:
-  bool needs_filter() const {
-    return owner_->has_empty_features() || this->filter().is_valid();
-  }
-
-  bool excluded(uint64_t key) const {
-    return key == kInvalidKey || this->filter()(key);
-  }
-
   int score_vector(const FlatSearcherProvider<BATCH_SIZE> &provider,
                    node_id_t id, const void *query, dist_t *dist) const {
     IndexStorage::MemoryBlock feature;
@@ -540,7 +536,7 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
           uint64_t key;
           if (const int ret = read_scan_key(feature_index, key); ret != 0)
             return ret;
-          if (excluded(key)) continue;
+          if (this->filter()(key)) continue;
         }
         row_batch_pointers_[pending] = rows + row_offset;
         if (row_extra_size_) {
@@ -633,7 +629,7 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
           uint64_t key;
           if (const int ret = read_scan_key(feature_index, key); ret != 0)
             return ret;
-          if (excluded(key)) continue;
+          if (this->filter()(key)) continue;
         }
         row_batch_pointers_[pending] = rows + row_offset;
         if (row_extra_size_) {
@@ -924,7 +920,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
         if (const int ret = read_scan_key(feature_index, feature_key); ret != 0)
           return ret;
 
-        if (!excluded(feature_key)) {
+        if (!this->filter()(feature_key)) {
           heap->emplace(feature_key, scores_[i], feature_index);
         }
         feature_index += 1;
@@ -935,7 +931,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
       uint64_t feature_key;
       if (const int ret = read_scan_key(feature_index, feature_key); ret != 0)
         return ret;
-      if (!excluded(feature_key)) {
+      if (!this->filter()(feature_key)) {
         float score;
         matrix.template distance<1>((const char *)data.data() + offset, query,
                                     qmeta.dimension(), &score);
@@ -998,7 +994,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_filter(
       uint64_t feature_key;
       if (const int ret = read_scan_key(feature_index, feature_key); ret != 0)
         return ret;
-      if (!excluded(feature_key)) {
+      if (!this->filter()(feature_key)) {
         float score;
         this->feature_distance((const char *)data.data() + offset, query,
                                qmeta.dimension(), &score);
@@ -1089,7 +1085,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
         if (const int ret = read_scan_key(block_index + i, key); ret != 0)
           return ret;
         block_keys[i] = key;
-        if (!excluded(key)) {
+        if (!this->filter()(key)) {
           block_mask |= (1 << i);
         }
       }
@@ -1104,7 +1100,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
          offset += feature_size_) {
       uint64_t key;
       if (const int ret = read_scan_key(block_index, key); ret != 0) return ret;
-      if (!excluded(key)) {
+      if (!this->filter()(key)) {
         this->single_enqueue_nofilter<BATCH_SIZE>(
             (const char *)data.data() + offset, block_index, 0, qmeta,
             query_count, key);
@@ -1180,7 +1176,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
       if (const int ret = read_scan_key(feature_index, feature_key); ret != 0)
         return ret;
 
-      if (!excluded(feature_key)) {
+      if (!this->filter()(feature_key)) {
         size_t query_offset = 0;
         const void *feature = (const char *)data.data() + offset;
 
@@ -1214,15 +1210,17 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
   auto provider = owner_->create_flat_provider();
   if (!provider) return IndexError_NoReady;
 
-  const size_t total = owner_->key_count();
-  if (total > 0 && !owner_->has_id_map()) return IndexError_Unsupported;
+  const size_t total = provider->count();
+  if (total > 0 && !owner_->has_id_map()) {
+    return IndexError_Unsupported;
+  }
   for (size_t q = 0; q < count; ++q) {
     this->group_topk_heaps().clear();
 
     for (node_id_t id = 0; id < total; ++id) {
       uint64_t key;
       if (const int ret = read_scan_key(id, key); ret != 0) return ret;
-      if (!excluded(key)) {
+      if (!this->filter().is_valid() || !this->filter()(key)) {
         node_id_t target_id = kInvalidNodeId;
         int ret = owner_->lookup_id(key, &target_id);
         if (ret != 0) return ret;
@@ -1263,7 +1261,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
       const int lookup_ret = owner_->lookup_id(key, &id);
       if (lookup_ret == IndexError_NoExist) continue;
       if (lookup_ret != 0) return lookup_ret;
-      if (excluded(key)) continue;
+      if (this->filter()(key)) continue;
 
       dist_t dist = 0;
       const int ret = score_vector(*provider, id, query, &dist);

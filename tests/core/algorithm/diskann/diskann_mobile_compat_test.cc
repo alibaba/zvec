@@ -479,7 +479,7 @@ static bool write_key_fixture(const char *path,
 TEST(DiskAnnMobileCompatTest, CompactKeysAndFallbackSurviveCloneAndReload) {
   std::vector<diskann_key_t> sequential(2051);
   std::iota(sequential.begin(), sequential.end(), uint64_t{100});
-  const uint64_t high = std::numeric_limits<uint64_t>::max();
+  constexpr uint64_t high = kInvalidKey - 1;
   const std::vector<std::vector<diskann_key_t>> cases{
       sequential,          {8, 12, 31}, {90, 4, 77}, {high - 2, high - 1, high},
       {high - 1, high, 0}, {42}};
@@ -501,12 +501,9 @@ TEST(DiskAnnMobileCompatTest, CompactKeysAndFallbackSurviveCloneAndReload) {
     entity.clear();
     storage.reset();
     EXPECT_EQ(clone->slot_count(), keys.size());
-    EXPECT_EQ(clone->vector_count(),
-              keys.size() - std::count(keys.begin(), keys.end(), kInvalidKey));
     for (size_t i = 0; i < keys.size(); ++i) {
       EXPECT_EQ(clone->get_key(i), keys[i]);
-      EXPECT_EQ(clone->get_id(keys[i]),
-                keys[i] == kInvalidKey ? kInvalidId : i);
+      EXPECT_EQ(clone->get_id(keys[i]), i);
     }
     EXPECT_EQ(clone->get_id(3), kInvalidId);
     EXPECT_EQ(clone->get_id(99), kInvalidId);

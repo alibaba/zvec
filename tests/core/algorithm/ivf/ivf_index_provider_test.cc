@@ -196,22 +196,6 @@ struct MappingProvider {
 
 }  // namespace
 
-TEST(IVFIndexProviderTest, ValueIteratorSkipsDeletedPostings) {
-  MappingProvider fixture;
-  for (size_t deleted : {kVectorCount * 2 / 3, kVectorCount}) {
-    std::fill_n(fixture.keys->values().begin(), deleted, kInvalidKey);
-    ASSERT_EQ(0, fixture.entity->load(fixture.storage));
-    const size_t live = kVectorCount - deleted;
-    EXPECT_EQ(live, fixture.provider->count());
-    EXPECT_EQ(kVectorCount, fixture.provider->slot_count());
-    auto values = fixture.provider->create_iterator();
-    size_t rank = 0;
-    for (; values->is_valid(); values->next()) EXPECT_EQ(++rank, values->key());
-    EXPECT_EQ(live, rank);
-    EXPECT_EQ(0, values->status());
-  }
-}
-
 TEST(IVFIndexProviderTest, ValidatesSparseSlotMappingInChunks) {
   MappingProvider fixture;
   auto &mapping = fixture.mapping->values();
