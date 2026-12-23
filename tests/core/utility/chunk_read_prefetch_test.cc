@@ -387,7 +387,7 @@ TEST_F(ChunkReadPrefetchTest, OversizedHintFallsBackWithoutBlockingNextChunk) {
   EXPECT_EQ(0u, storage->stats().prefetch_pending_requests);
 }
 
-TEST_F(ChunkReadPrefetchTest, EvictedOnceReadIsTransientThenAdmittedOnReuse) {
+TEST_F(ChunkReadPrefetchTest, FirstPrefetchAfterEvictionReadmitsOnce) {
   IndexStorage::MemoryBlock block;
   ASSERT_EQ(64u, segment->read(17, block, 64));
   block.reset();
@@ -398,13 +398,17 @@ TEST_F(ChunkReadPrefetchTest, EvictedOnceReadIsTransientThenAdmittedOnReuse) {
   ASSERT_EQ(64u, segment->read(17, block, 64));
   ASSERT_EQ(0, std::memcmp(block.data(), payload.data() + 17, 64));
   block.reset();
-  EXPECT_EQ(0u, storage->stats().cache_bytes);
-  EXPECT_EQ(before.fills, storage->stats().fills);
+  const auto reloaded = storage->stats();
+  EXPECT_EQ(before.prefetch_submitted + 1, reloaded.prefetch_submitted);
+  EXPECT_EQ(before.replacements + 1, reloaded.replacements);
+  EXPECT_EQ(before.fills + 1, reloaded.fills);
+  EXPECT_GT(reloaded.cache_bytes, 0u);
+  EXPECT_EQ(0u, pool.speculative_bytes());
   segment->prefetch(0, page);
   ASSERT_EQ(64u, segment->read(17, block, 64));
   block.reset();
-  EXPECT_EQ(before.fills + 1, storage->stats().fills);
-  EXPECT_GT(storage->stats().cache_bytes, 0u);
+  EXPECT_EQ(reloaded.io_calls, storage->stats().io_calls);
+  EXPECT_EQ(reloaded.fills, storage->stats().fills);
 }
 
 TEST_F(ChunkReadPrefetchTest, ByteLimitIncludesPhysicalAlignmentPadding) {
@@ -514,21 +518,19 @@ TEST_F(ChunkReadPrefetchTest, DifferentSmallLengthsReuseResidentBacking) {
   EXPECT_LE(pool.used(), pool.capacity());
 }
 
-TEST_F(ChunkReadPrefetchTest, FullBudgetUsesExistingSynchronousWorkspace) {
-  IndexStorage::MemoryBlock block;
-  ASSERT_EQ(64u, segment->read(17, block, 64));
-  block.reset();
-  reclaim_all();
-  ASSERT_EQ(0u, storage->stats().cache_bytes);
+TEST_F(ChunkReadPrefetchTest, FullBudgetRejectsPrefetchAndRefundsQuota) {
   const size_t remaining = pool.capacity() - pool.used();
   ASSERT_TRUE(pool.try_charge_external(remaining));
   auto refund =
       ailego::ScopeGuard::Make([&] { pool.release_external(remaining); });
   const auto before = storage->stats();
-  segment->prefetch(page, page);
-  ASSERT_EQ(before.prefetch_submitted, storage->stats().prefetch_submitted);
-  ASSERT_EQ(64u, segment->read(page + 17, block, 64));
-  EXPECT_EQ(0, std::memcmp(block.data(), payload.data() + page + 17, 64));
+  ASSERT_TRUE(segment->try_prefetch(
+      page, page, IndexStorage::Segment::CachePriority::kNormal));
+  const auto after = storage->stats();
+  EXPECT_EQ(before.prefetch_submitted, after.prefetch_submitted);
+  EXPECT_EQ(0u, after.prefetch_pending_requests);
+  EXPECT_EQ(0u, after.prefetch_pending_bytes);
+  EXPECT_EQ(0u, pool.speculative_bytes());
   EXPECT_LE(pool.used(), pool.capacity());
 }
 

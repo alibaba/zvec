@@ -140,8 +140,8 @@ inline constexpr const char *CHUNK_READ_STORAGE_WAIT_MS =
     "proxima.chunk_read_storage.wait_ms";
 inline constexpr const char *CHUNK_READ_STORAGE_DIRECT_IO =
     "proxima.chunk_read_storage.direct_io";
-// Size initial workspaces to the file and shared budget. Larger reads
-// may grow a leased execution slot through normal workspace admission.
+// Scale the slot count and retained workspace size at open. Backing is
+// always acquired on demand. Posting batches keep the configured read size.
 inline constexpr const char *CHUNK_READ_STORAGE_ADAPTIVE =
     "proxima.chunk_read_storage.adaptive";
 // Linux direct I/O lookahead. Zero depth preserves synchronous operation.

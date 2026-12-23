@@ -147,20 +147,44 @@ TEST_F(ChunkReadLeaseReuseTest, PostingUsesTemporaryWholeReadWithPinnedCache) {
   check(pinned, 0, 3 * page);
 }
 
-TEST_F(ChunkReadLeaseReuseTest, PostingReusesReservedWorkspaceUnderPressure) {
-  auto reader = std::dynamic_pointer_cast<ChunkReadSegment>(segment);
+TEST_F(ChunkReadLeaseReuseTest, PostingReusesStreamWorkspaceUnderPressure) {
+  segment.reset();
+  ASSERT_EQ(0, storage->close());
+  ailego::Params params;
+  params.set(CHUNK_READ_STORAGE_CACHE_BYTES, 2 * page);
+  params.set(CHUNK_READ_STORAGE_MAX_READ_BYTES, 4 * page);
+  params.set(CHUNK_READ_STORAGE_DIRECT_IO, false);
+  ASSERT_EQ(0, storage->init(params));
+  ASSERT_EQ(0, storage->open(path, false));
+  ASSERT_EQ(0u, storage->stats().workspace_bytes);
+  auto reader =
+      std::dynamic_pointer_cast<ChunkReadSegment>(storage->get("payload"));
   ASSERT_NE(nullptr, reader);
   ASSERT_EQ(0, reader->set_read_chunks({{0, payload.size()}}));
+  const void *first = nullptr;
+  auto read_batch = [&](size_t offset) {
+    PostingScan scan;
+    ASSERT_EQ(0, reader->open_posting(0, payload.size(), page, 4, scan));
+    ASSERT_FALSE(scan.whole.data());
+    ASSERT_EQ(4u, scan.blocks_per_batch);
+    IndexStorage::Segment::ScatterBlock batch;
+    ASSERT_EQ(0, reader->read_stream(scan, offset, 4 * page, batch));
+    ASSERT_EQ(1u, batch.spans.size());
+    if (!first) first = batch.spans.front().data;
+    EXPECT_EQ(first, batch.spans.front().data);
+    EXPECT_EQ(0, std::memcmp(first, payload.data() + offset, 4 * page));
+  };
+  ASSERT_NO_FATAL_FAILURE(read_batch(0));
   const auto before = storage->stats();
+  ASSERT_GT(before.workspace_bytes, 0u);
+  // Leave room for the next lease and spans, but not a new stream buffer.
   const auto available = pool.available();
   ASSERT_GT(available, page);
   const size_t pressure = available - page;
   ASSERT_TRUE(pool.try_charge_external(pressure));
   auto refund =
       ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
-  PostingScan scan;
-  ASSERT_EQ(0, reader->open_posting(0, payload.size(), page, 4, scan));
-  EXPECT_EQ(4u, scan.blocks_per_batch);
+  ASSERT_NO_FATAL_FAILURE(read_batch(4 * page));
   EXPECT_EQ(before.workspace_bytes, storage->stats().workspace_bytes);
 }
 
@@ -305,12 +329,18 @@ TEST_F(ChunkReadLeaseReuseTest, EvictedScanWindowUsesPagesUntilBudgetRecovers) {
   IndexStorage::MemoryBlock first_page, second_page;
   ASSERT_EQ(1u, segment->read(0, first_page, 1));
   ASSERT_EQ(1u, segment->read(page, second_page, 1));
-  const size_t reserved = pool.available() - 4 * page;
+  // Allow two missing pages, a contiguous result and its descriptors. The
+  // remaining budget still cannot cover the rest of the eight-page file.
+  const size_t remaining = window + 3 * page;
+  ASSERT_GT(pool.available(), remaining);
+  const size_t reserved = pool.available() - remaining;
   ASSERT_TRUE(pool.try_charge_external(reserved));
   {
     auto refund =
         ailego::ScopeGuard::Make([&] { pool.release_external(reserved); });
     const auto before = storage->stats();
+    ASSERT_LT(pool.prefetch_available(),
+              segment->data_offset() + payload.size() - before.cache_bytes);
     ASSERT_EQ(window, segment->read(0, block, window));
     check(block, 0, window);
     EXPECT_LT(storage->stats().io_bytes - before.io_bytes, cold_io);
@@ -388,6 +418,11 @@ TEST_F(ChunkReadLeaseReuseTest, OrdinaryScratchReusesOnlyReleasedBacking) {
   EXPECT_NE(original, second.data());
   check(retained, 0, len);
   retained.reset();
+  // No cache admission or eviction between releasing and borrowing the arena.
+  const size_t remaining = pool.capacity() - pool.used();
+  ASSERT_TRUE(pool.try_charge_external(remaining));
+  auto refund =
+      ailego::ScopeGuard::Make([&] { pool.release_external(remaining); });
   ASSERT_EQ(len, segment->read(3 * page, first, len));
   EXPECT_EQ(original, first.data());
   check(first, 3 * page, len);
@@ -532,8 +567,7 @@ TEST_F(ChunkReadLeaseReuseTest, WorkspaceWitnessFollowsEscapedReadAndUnmap) {
   ASSERT_EQ(0, storage->open(path, false));
   segment = storage->get("payload");
   ASSERT_NE(nullptr, segment);
-  // Opening the storage can touch the first workspace while reading file
-  // metadata. Hold it busy so the measured read uses an untouched workspace.
+  // Keep a separate read alive while measuring the second mapping.
   IndexStorage::MemoryBlock preceding;
   ASSERT_EQ(1u, segment->read(0, preceding, 1));
   const auto before = ailego::MemoryLimitPoolTestPeer::resident(false);
