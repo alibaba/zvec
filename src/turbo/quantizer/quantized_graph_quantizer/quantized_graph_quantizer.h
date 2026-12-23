@@ -14,6 +14,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -360,7 +361,7 @@ class QuantizedGraphBlockQuantizer {
     for (size_t j = 0; j < 16 && structured_; ++j)
       for (size_t d = 0; d < block_dim_; ++d) {
         const float expected =
-            (__builtin_popcount(unsigned(d & (j & 7))) & 1 ? -1.f : 1.f) *
+            (std::bitset<3>(d & j).count() & 1 ? -1.f : 1.f) *
             (j < 8 ? 1.f : -1.f);
         if (words_[j * block_dim_ + d] != expected) structured_ = false;
       }

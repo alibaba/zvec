@@ -14,6 +14,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -313,7 +314,7 @@ class QuantizedGraphCodecBuilder {
       for (size_t j = 0; j < 16; ++j)
         for (size_t d = 0; d < dim; ++d)
           words[j * dim + d] =
-              (__builtin_popcount(unsigned(d & (j & 7))) & 1 ? -1.f : 1.f) *
+              (std::bitset<3>(d & j).count() & 1 ? -1.f : 1.f) *
               (j < 8 ? 1.f : -1.f);
       return words;
     }
