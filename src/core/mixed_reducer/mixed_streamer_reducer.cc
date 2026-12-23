@@ -299,12 +299,12 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
 
   // Source order defines filter IDs. Only the writes run in parallel.
   auto stream = [&](auto create_provider, auto &queue, auto add) -> int {
-    uint32_t next_id = 0;
-    if (auto target = std::invoke(create_provider, target_streamer_)) {
-      const size_t slots = target->slot_count();
-      if (slots > UINT32_MAX) return IndexError_Overflow;
-      next_id = slots;
-    }
+    auto target = std::invoke(create_provider, target_streamer_);
+    if (!target) return IndexError_Runtime;
+    const size_t slots = target->slot_count();
+    if (slots > UINT32_MAX) return IndexError_Overflow;
+    target.reset();
+    uint32_t next_id = static_cast<uint32_t>(slots);
     std::vector<int> results(num_of_add_threads_, -1);
     {
       auto group = thread_pool_->make_group();
@@ -330,7 +330,7 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
       return IndexError_Runtime;
 
     // A retained NULL tail has no add() call to extend the target.
-    auto target = std::invoke(create_provider, target_streamer_);
+    target = std::invoke(create_provider, target_streamer_);
     if (!target) return IndexError_Runtime;
     if (target->slot_count() >= next_id) return 0;
     target.reset();
@@ -385,12 +385,14 @@ int MixedStreamerReducer::read_slots(size_t source_index, Provider &provider,
   auto iterator = provider.create_slot_iterator();
   if (!iterator) return IndexError_Runtime;
 
+  const auto input = document_output_base_ ? MergeSlot::Input::kDocumentSlots
+                                           : MergeSlot::Input::kNativeSlots;
   size_t ordinal = 0;
   for (; iterator->is_valid(); iterator->next(), ++ordinal) {
     if (iterator->status() != 0) return iterator->status();
     if (cancelled()) return IndexError_Canceled;
     MergeSlot slot;
-    if (int ret = slot.read(*iterator, ordinal, id_offset, true); ret != 0)
+    if (int ret = slot.read(*iterator, ordinal, id_offset, input); ret != 0)
       return ret;
 
     // Quantizer training may already have evaluated the filter for this row.

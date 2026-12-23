@@ -2099,6 +2099,8 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
   has_filter_ = filter.is_valid();
   uint64_t logical_id_base = 0;
   size_t kept_slots = output_base_.value_or(0);
+  const auto input = output_base_ ? MergeSlot::Input::kDocumentSlots
+                                  : MergeSlot::Input::kNativeValues;
   // Fixed 2 KiB stack scratch buffer reused across all sources and 16K chunks
   // in this init() call so every chunk is committed once at exact minimum
   // incremental budgeted cost without mid-chunk guessing or overlap.
@@ -2170,8 +2172,8 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         return this->status();
       }
       MergeSlot slot;
-      if (const int ret = slot.read(*iter, ordinal, source.logical_id_base,
-                                    output_base_.has_value());
+      if (const int ret =
+              slot.read(*iter, ordinal, source.logical_id_base, input);
           ret != 0) {
         this->set_status(ret);
         return this->status();

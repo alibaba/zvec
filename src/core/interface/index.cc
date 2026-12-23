@@ -1382,11 +1382,8 @@ int Index::search(const VectorData &vector_data,
 int Index::_dense_fetch(const uint32_t doc_id,
                         VectorDataBuffer *vector_data_buffer) {
   core::IndexStorage::MemoryBlock vector_block;
-  int ret = streamer_->get_vector_by_id(doc_id, vector_block);
-  if (ret != 0) {
-    LOG_ERROR("Failed to fetch vector, doc_id: %u", doc_id);
-    return normalize_read_status(ret);
-  }
+  const int ret = streamer_->get_vector_by_id(doc_id, vector_block);
+  if (ret != 0) return ret;
   return _decode_dense_vector(vector_block.data(), vector_data_buffer);
 }
 
@@ -1424,12 +1421,10 @@ int Index::_sparse_fetch(const uint32_t doc_id,
                          VectorDataBuffer *vector_data_buffer) {
   SparseVectorBuffer sparse_vector_buffer;
 
-  if (0 != streamer_->get_sparse_vector_by_id(
-               doc_id, &sparse_vector_buffer.count,
-               &sparse_vector_buffer.indices, &sparse_vector_buffer.values)) {
-    LOG_ERROR("Failed to fetch vector");
-    return core::IndexError_Runtime;
-  }
+  const int ret = streamer_->get_sparse_vector_by_id(
+      doc_id, &sparse_vector_buffer.count, &sparse_vector_buffer.indices,
+      &sparse_vector_buffer.values);
+  if (ret != 0) return ret;
 
   if (reformer_ != nullptr) {
     std::string reverted_sparse_values_buffer;

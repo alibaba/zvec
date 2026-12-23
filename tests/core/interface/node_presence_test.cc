@@ -552,7 +552,7 @@ TEST_P(NodePresenceTest, NullInsertionPersistsTrailingDocumentIds) {
   EXPECT_TRUE(CountsAre(index_, 4, 1));
   for (uint32_t row : {1U, 2U, 3U}) {
     VectorDataBuffer value;
-    EXPECT_NE(0, index_->fetch(row, &value));
+    EXPECT_EQ(core::IndexError_NoExist, index_->fetch(row, &value));
   }
   std::vector<float> query(kDimension, 0);
   SearchResult result;
@@ -818,7 +818,8 @@ TEST_P(SparseNodePresenceTest, NullInsertionPersistsTrailingSparseDocumentIds) {
   EXPECT_EQ(0, index_->fetch(1, &fetched));
   ASSERT_EQ(0, index_->fetch(2, &fetched));
   EXPECT_EQ(0U, std::get<SparseVectorBuffer>(fetched.vector_buffer).count);
-  EXPECT_NE(0, index_->fetch(4, &fetched));
+  for (uint32_t row : {0U, 3U, 4U})
+    EXPECT_EQ(core::IndexError_NoExist, index_->fetch(row, &fetched)) << row;
   ASSERT_EQ(0, index_->close());
 }
 
@@ -882,7 +883,7 @@ TEST_P(SparseNodePresenceTest, AllNullMergeSurvivesReopenAndFill) {
   VectorDataBuffer fetched;
   ASSERT_EQ(0, index_->fetch(4, &fetched));
   EXPECT_EQ(0U, std::get<SparseVectorBuffer>(fetched.vector_buffer).count);
-  EXPECT_NE(0, index_->fetch(5, &fetched));
+  EXPECT_EQ(core::IndexError_NoExist, index_->fetch(5, &fetched));
   ASSERT_EQ(0, index_->close());
 }
 
@@ -960,7 +961,7 @@ TEST(PhysicalSlotsTest, StreamerMergePreservesNullTailsWithDefaultOptions) {
           if (id < vectors) {
             EXPECT_EQ(0, target->fetch(id, &fetched));
           } else {
-            EXPECT_NE(0, target->fetch(id, &fetched));
+            EXPECT_EQ(core::IndexError_NoExist, target->fetch(id, &fetched));
           }
         }
         ASSERT_EQ(0, target->close());
@@ -1253,7 +1254,8 @@ TEST(PhysicalSlotsTest, MergeRotatedIvfWithAllNullIvfOfSameSchema) {
     ASSERT_EQ(0, target->fetch(prefix ? 11 : 3, &actual));
     EXPECT_EQ(std::get<DenseVectorBuffer>(expected.vector_buffer).data,
               std::get<DenseVectorBuffer>(actual.vector_buffer).data);
-    EXPECT_NE(0, target->fetch(prefix ? 0 : 39, &actual));
+    EXPECT_EQ(core::IndexError_NoExist,
+              target->fetch(prefix ? 0 : 39, &actual));
     ASSERT_EQ(0, target->close());
   }
   auto wrong = IndexFactory::CreateAndInitIndex(*FlatParam(32));

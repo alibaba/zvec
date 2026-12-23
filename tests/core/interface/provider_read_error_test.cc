@@ -16,13 +16,38 @@
 #include <cstring>
 #include <tuple>
 #include <gtest/gtest.h>
+#include <zvec/core/interface/index.h>
 #include "algorithm/hnsw/hnsw_index_provider.h"
+#include "algorithm/hnsw/hnsw_streamer.h"
 #include "algorithm/hnsw/hnsw_streamer_entity.h"
 #include "algorithm/vamana/vamana_index_provider.h"
 #include "algorithm/vamana/vamana_streamer_entity.h"
 
 namespace zvec::core {
 namespace {
+
+TEST(IndexFetchTest, PropagatesVectorReadErrors) {
+  struct FailingStreamer : HnswStreamer {
+    int get_vector_by_id(uint32_t, IndexStorage::MemoryBlock &) const override {
+      return IndexError_ReadData;
+    }
+    int get_sparse_vector_by_id(uint32_t, uint32_t *, std::string *,
+                                std::string *) const override {
+      return IndexError_ReadData;
+    }
+  };
+  struct FailingIndex : core_interface::HNSWIndex {
+    explicit FailingIndex(bool sparse) {
+      is_open_ = true;
+      is_sparse_ = sparse;
+      streamer_ = std::make_shared<FailingStreamer>();
+    }
+  };
+  for (bool sparse : {false, true}) {
+    core_interface::VectorDataBuffer result;
+    EXPECT_EQ(IndexError_ReadData, FailingIndex(sparse).fetch(0, &result));
+  }
+}
 
 class FailingSegment : public IndexStorage::Segment {
  public:
