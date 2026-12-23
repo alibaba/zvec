@@ -47,10 +47,10 @@ class QueryPlanner {
 
  private:
   Result<cp::Expression> parse_filter(const QueryNode *node,
-                                      arrow::MemoryPool *pool);
+                                      const Segment &segment);
 
   Result<cp::Expression> create_filter_node(const QueryNode *node,
-                                            arrow::MemoryPool *pool);
+                                            const Segment &segment);
 
   Result<PlanInfo::Ptr> vector_scan(
       Segment::Ptr seg, QueryInfo::Ptr query_info,

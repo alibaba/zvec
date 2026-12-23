@@ -34,6 +34,7 @@
 #include "db/sqlengine/planner/ops/check_not_filtered_op.h"
 #include "db/sqlengine/planner/ops/contain_op.h"
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
+#include "db/sqlengine/planner/ops/in_op.h"
 #include "db/sqlengine/planner/plan_info.h"
 #include "db/sqlengine/planner/segment_node.h"
 #include "db/sqlengine/planner/topk_merge_node.h"
@@ -154,7 +155,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> create_array_from_list_node(
 }
 
 Result<cp::Expression> QueryPlanner::create_filter_node(
-    const QueryNode *query_node, arrow::MemoryPool *pool) {
+    const QueryNode *query_node, const Segment &segment) {
   const QueryNode *left = query_node->left_node();
   const QueryNode *right = query_node->right_node();
 
@@ -197,7 +198,8 @@ Result<cp::Expression> QueryPlanner::create_filter_node(
       op == QueryNodeOp::Q_CONTAIN_ANY) {
     const QueryListNode *list_node = dynamic_cast<const QueryListNode *>(right);
     auto array_res = create_array_from_list_node(
-        FieldSchema::get_element_data_type(data_type), list_node, pool);
+        FieldSchema::get_element_data_type(data_type), list_node,
+        segment.query_memory_pool());
     if (!array_res.ok()) {
       if (array_res.status().IsOutOfMemory()) {
         return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
@@ -209,7 +211,8 @@ Result<cp::Expression> QueryPlanner::create_filter_node(
     if (op == QueryNodeOp::Q_IN) {
       // Keep NULL inputs inconclusive so NOT IN cannot select them.
       auto in_filter = cp::call(
-          "is_in", {std::move(left_exp)},
+          segment.uses_buffer_storage() ? kBufferedIn : "is_in",
+          {std::move(left_exp)},
           std::make_shared<cp::SetLookupOptions>(
               array_res.MoveValueUnsafe(), cp::SetLookupOptions::INCONCLUSIVE));
       if (list_node->exclude()) {
@@ -323,19 +326,19 @@ Result<cp::Expression> QueryPlanner::create_filter_node(
 }
 
 Result<cp::Expression> QueryPlanner::parse_filter(const QueryNode *query_node,
-                                                  arrow::MemoryPool *pool) {
+                                                  const Segment &segment) {
   if (!query_node) {
     return cp::literal(true);
   }
   if (query_node->type() == QueryNode::QueryNodeType::REL_EXPR) {
-    return create_filter_node(query_node, pool);
+    return create_filter_node(query_node, segment);
   }
   if (query_node->type() == QueryNode::QueryNodeType::LOGIC_EXPR) {
-    auto left = parse_filter(query_node->left_node(), pool);
+    auto left = parse_filter(query_node->left_node(), segment);
     if (!left) {
       return left;
     }
-    auto right = parse_filter(query_node->right_node(), pool);
+    auto right = parse_filter(query_node->right_node(), segment);
     if (!right) {
       return right;
     }
@@ -525,8 +528,8 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
         forward_filter =
             std::make_unique<cp::Expression>(*parsed_base_forward_filter);
       } else {
-        auto filter = parse_filter(segment_query_info->filter_cond().get(),
-                                   segment->query_memory_pool());
+        auto filter =
+            parse_filter(segment_query_info->filter_cond().get(), *segment);
         if (!filter) {
           LOG_ERROR("Parse filter failed: %s", filter.error().c_str());
           return tl::make_unexpected(filter.error());

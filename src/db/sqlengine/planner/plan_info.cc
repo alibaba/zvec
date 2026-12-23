@@ -18,6 +18,7 @@
 #include <arrow/api.h>
 #include <arrow/compute/api.h>
 #include <zvec/ailego/pattern/expected.hpp>
+#include "db/sqlengine/planner/ops/in_op.h"
 
 namespace zvec::sqlengine {
 namespace {
@@ -102,6 +103,7 @@ arrow::Result<arrow::acero::ExecNode *> AttachCompletionCallback(
 
 const arrow::Status &PlanInfo::register_factories() {
   static const auto status = []() -> arrow::Status {
+    ARROW_RETURN_NOT_OK(RegisterBufferedIn());
     auto *registry = ac::default_exec_factory_registry();
     ARROW_RETURN_NOT_OK(
         registry->AddFactory(kCompletionFactory, AttachCompletionCallback));

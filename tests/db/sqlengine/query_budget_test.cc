@@ -1,5 +1,6 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
+#include <limits>
 #include <memory>
 #include <vector>
 #include <ailego/pattern/defer.h>
@@ -10,6 +11,7 @@
 #include "db/sqlengine/planner/doc_filter.h"
 #include "db/sqlengine/planner/invert_recall_node.h"
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
+#include "db/sqlengine/planner/ops/in_op.h"
 #include "db/sqlengine/planner/query_planner.h"
 #include "db/sqlengine/planner/topk_merge_node.h"
 #include "mock_segment.h"
@@ -185,6 +187,31 @@ TEST_F(QueryBudgetTest, ForwardInListRefusalAndAceroOutputUseQueryPool) {
     EXPECT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED);
     EXPECT_TRUE(make_plan(false));
   }
+  {
+    auto plan = make_plan(true);
+    ASSERT_TRUE(plan);
+    auto mmap = make_plan(false);
+    ASSERT_TRUE(mmap);
+    const auto pressure = pool.available();
+    ASSERT_TRUE(pool.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    auto reader = (*plan)->execute_to_reader();
+    ASSERT_TRUE(reader);
+    // DeclarationToReader exposes a binding failure on the first read.
+    std::shared_ptr<arrow::RecordBatch> batch;
+    const auto status = (*reader)->ReadNext(&batch);
+    EXPECT_TRUE(status.IsOutOfMemory()) << status;
+    EXPECT_NE(status.message().find("IN lookup"), std::string::npos);
+    EXPECT_FALSE(batch);
+    auto unbudgeted = (*mmap)->execute_to_reader();
+    ASSERT_TRUE(unbudgeted);
+    ASSERT_TRUE((*unbudgeted)->ReadNext(&batch).ok());
+    ASSERT_TRUE(batch);
+    EXPECT_EQ(batch->num_rows(), 2);
+    ASSERT_TRUE((*unbudgeted)->Close().ok());
+  }
+  EXPECT_EQ(pool.external_used(), baseline);
   std::shared_ptr<arrow::RecordBatch> batch;
   {
     auto plan = make_plan(true);
@@ -203,6 +230,82 @@ TEST_F(QueryBudgetTest, ForwardInListRefusalAndAceroOutputUseQueryPool) {
   EXPECT_EQ(
       std::static_pointer_cast<arrow::Int32Array>(batch->column(0))->Value(1),
       7);
+}
+
+TEST_F(QueryBudgetTest, BufferedInMatchesArrowForNullsBitsAndCollisions) {
+  ASSERT_TRUE(arrow::compute::Initialize().ok());
+  ASSERT_TRUE(PlanInfo::register_factories().ok());
+  auto check = [&](const std::shared_ptr<arrow::Array> &input,
+                   const std::shared_ptr<arrow::Array> &values) {
+    cp::SetLookupOptions options(values, cp::SetLookupOptions::INCONCLUSIVE);
+    auto expected = cp::CallFunction("is_in", {input}, &options);
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    auto actual = cp::CallFunction(kBufferedIn, {input}, &options);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_TRUE(actual->Equals(*expected)) << actual->ToString();
+  };
+  arrow::DoubleBuilder numbers;
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  ASSERT_TRUE(numbers.AppendValues({0.0, -0.0, nan, 1.0, -nan}).ok());
+  ASSERT_TRUE(numbers.AppendNull().ok());
+  auto input = numbers.Finish().ValueOrDie();
+  check(input, input->Slice(1, 2));
+  check(input, input->Slice(2));
+  check(input, input->Slice(0, 0));
+
+  auto check_numeric = [&](auto &&builder) {
+    ASSERT_TRUE(builder.AppendValues({0, 1, 2, 3, 4, 5}).ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    auto array = builder.Finish().ValueOrDie();
+    check(array, array->Slice(2, 3));
+    check(array, array->Slice(4));
+  };
+  check_numeric(arrow::Int32Builder{});
+  check_numeric(arrow::Int64Builder{});
+  check_numeric(arrow::UInt32Builder{});
+  check_numeric(arrow::FloatBuilder{});
+
+  arrow::BooleanBuilder flags;
+  for (int i = 0; i < 80; ++i) {
+    const auto status = i % 3 ? flags.Append(i % 2 != 0) : flags.AppendNull();
+    ASSERT_TRUE(status.ok());
+  }
+  auto bits = flags.Finish().ValueOrDie();
+  check(bits->Slice(5, 73), bits->Slice(1, 1));
+  check(bits->Slice(5, 73), bits->Slice(0, 2));
+
+  arrow::StringBuilder strings;
+  for (const auto &s : {"skip", "a", "", "a", "b"})
+    ASSERT_TRUE(strings.Append(s).ok());
+  ASSERT_TRUE(strings.AppendNull().ok());
+  auto text = strings.Finish().ValueOrDie()->Slice(1);
+  check(text, text->Slice(0, 3));
+  check(text, text->Slice(3));
+  {
+    const auto pressure = pool.available();
+    ASSERT_TRUE(pool.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    cp::SetLookupOptions options(text, cp::SetLookupOptions::INCONCLUSIVE);
+    EXPECT_TRUE(cp::CallFunction(kBufferedIn, {text}, &options)
+                    .status().IsOutOfMemory());
+  }
+  check(text, text);
+
+  for (int n : {7, 8, 9, 15, 16, 17, 64}) {
+    std::string value(n, 'x');
+    value[n / 2] = '\0';
+    ASSERT_TRUE(strings.AppendValues({value, std::string(n, 'x'), value}).ok());
+    auto sliced = strings.Finish().ValueOrDie()->Slice(1);
+    check(sliced, sliced->Slice(1));
+  }
+
+  // All 65 keys hash to the same bucket, exceeding the 64-probe limit.
+  arrow::UInt64Builder keys;
+  for (uint64_t i = 0; i < 66; ++i)
+    ASSERT_TRUE(keys.Append(i * UINT64_C(0xf1de83e19937733d)).ok());
+  auto colliding = keys.Finish().ValueOrDie();
+  check(colliding, colliding->Slice(0, 65));
 }
 
 TEST_F(QueryBudgetTest, RecallAndVectorBuildersRejectWithoutLeaking) {
