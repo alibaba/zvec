@@ -26,6 +26,7 @@
 #include "rabitq_converter.h"
 #include "rabitq_reformer.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
+#include "../streamer_layout_test_helper.h"
 
 using namespace std;
 using namespace zvec::ailego;
@@ -60,6 +61,13 @@ void HnswRabitqStreamerTest::SetUp() {
 
 void HnswRabitqStreamerTest::TearDown() {
   ailego::FileHelper::RemovePath(dir_.c_str());
+}
+
+TEST_F(HnswRabitqStreamerTest, FailedBackfillKeepsEmptySlot) {
+  CheckFailedDenseBackfill<HnswRabitqStreamerEntity>([](auto &entity) {
+    entity.set_ex_bits(6);
+    entity.update_rabitq_params_and_vector_size(dim);
+  });
 }
 
 TEST_F(HnswRabitqStreamerTest, TestFirstUpperNeighbor) {

@@ -941,18 +941,8 @@ int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
     return IndexError_WriteData;
   }
 
-  size =
-      node_chunk->write(chunk_offset + sparse_meta_size(), &key, sizeof(key_t));
-  if (ailego_unlikely(size != sizeof(key_t))) {
-    LOG_ERROR("SparseChunk write vec failed, ret=%zu", size);
-    return IndexError_WriteData;
-  }
-
-  //! level 0 neighbors is inited to zero by default
-  int ret = add_upper_neighbor(level, id);
-  if (ret != 0) {
-    return ret;
-  }
+  // A failed upper-layer allocation must leave a reserved slot empty.
+  if (int ret = add_upper_neighbor(level, id); ret != 0) return ret;
 
   if (sparse_vector_len > 0) {
     sparse_chunk_offset += sparse_vector_len;
@@ -963,16 +953,22 @@ int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
     }
   }
 
-  if (*mutable_doc_cnt() <= id) {
-    *mutable_doc_cnt() = id + 1;
+  size =
+      node_chunk->write(chunk_offset + sparse_meta_size(), &key, sizeof(key_t));
+  if (ailego_unlikely(size != sizeof(key_t))) {
+    LOG_ERROR("SparseChunk write key failed, ret=%zu", size);
+    return IndexError_WriteData;
+  }
+
+  if (id >= doc_cnt()) {
     chunk_offset += node_size();
     if (ailego_unlikely(node_chunk->resize(chunk_offset) != chunk_offset)) {
       LOG_ERROR("Chunk resize to %zu failed", chunk_offset);
       return IndexError_Runtime;
     }
+    *mutable_doc_cnt() = id + 1;
   }
   *mutable_total_sparse_count() += sparse_count;
-
 
   broker_->mark_dirty();
 

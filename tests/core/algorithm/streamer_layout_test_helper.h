@@ -17,9 +17,13 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <string>
 #include <vector>
+#include <gtest/gtest.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_storage.h>
+#include <zvec/core/framework/index_streamer.h>
 
 namespace zvec {
 namespace core {
@@ -138,6 +142,63 @@ class LayoutTestStorage : public IndexStorage {
   int appends{0};
   int flushes{0};
 };
+
+// Fail the first upper-neighbor chunk after reserving three empty slots.
+template <typename Entity, typename Open, typename Reserve, typename Fill>
+void CheckFailedHnswBackfill(Open open, Reserve reserve, Fill fill) {
+  struct Storage : LayoutTestStorage {
+    bool fail = false;
+    int append(const std::string &id, size_t size) override {
+      if (fail && id == "HnswT4S0") return IndexError_NoMemory;
+      return LayoutTestStorage::append(id, size);
+    }
+  };
+  auto storage = std::make_shared<Storage>();
+  IndexStreamer::Stats stats;
+  Entity writer(stats);
+  ASSERT_EQ(0, open(writer, storage));
+  ASSERT_EQ(0, reserve(writer, 2));
+  storage->fail = true;
+  ASSERT_EQ(IndexError_NoMemory, fill(writer, 1));
+  storage->fail = false;
+  EXPECT_EQ(3U, writer.slot_count());
+  EXPECT_EQ(0U, writer.vector_count());
+  EXPECT_EQ(UINT64_MAX, writer.get_key(1));
+  ASSERT_EQ(0, writer.close());
+
+  Entity reader(stats);
+  ASSERT_EQ(0, open(reader, storage));
+  EXPECT_EQ(0U, reader.vector_count());
+  ASSERT_EQ(0, fill(reader, 1));
+  reader.update_ep_and_level(1, 1);
+  EXPECT_EQ(3U, reader.slot_count());
+  EXPECT_EQ(1U, reader.vector_count());
+  EXPECT_EQ(1U, reader.get_key(1));
+  EXPECT_EQ(0, reader.close());
+}
+
+template <typename Entity, typename Configure>
+void CheckFailedDenseBackfill(Configure configure) {
+  auto open = [&](Entity &entity, const IndexStorage::Pointer &storage) {
+    configure(entity);
+    entity.set_use_key_info_map(false);
+    entity.set_l0_neighbor_cnt(16);
+    entity.set_upper_neighbor_cnt(16);
+    entity.set_scaling_factor(16);
+    entity.set_ef_construction(100);
+    int ret = entity.init(10000);
+    return ret ? ret : entity.open(storage, 32 * 1024 * 1024, false);
+  };
+  CheckFailedHnswBackfill<Entity>(
+      open,
+      [](Entity &e, uint32_t id) {
+        return e.add_vector_with_id(0, id, nullptr);
+      },
+      [](Entity &e, uint32_t id) {
+        std::string data(e.vector_size(), 0);
+        return e.add_vector_with_id(1, id, data.data());
+      });
+}
 
 }  // namespace
 }  // namespace core

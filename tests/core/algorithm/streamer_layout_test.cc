@@ -178,6 +178,11 @@ TYPED_TEST(StreamerLayoutTest, DirtyClosePersistsRecoveredWriterLayout) {
   EXPECT_EQ(4096u, words[14]);
 }
 
+TEST(StreamerLayoutGrowth, FailedDenseBackfillKeepsEmptySlot) {
+  CheckFailedDenseBackfill<HnswMmapStreamerEntity>(
+      [](auto &entity) { entity.set_vector_size(sizeof(float)); });
+}
+
 TEST(StreamerLayoutGrowth, DenseNeighborsDoNotConsumeReaderPadding) {
   auto storage = std::make_shared<LayoutTestStorage>();
   storage->seed_legacy(4096);
