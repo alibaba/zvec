@@ -13,13 +13,76 @@
 // limitations under the License.
 
 #include "plan_info.h"
+#include <arrow/acero/map_node.h>
+#include <arrow/acero/query_context.h>
 #include <arrow/api.h>
+#include <arrow/compute/api.h>
 #include <zvec/ailego/pattern/expected.hpp>
 
 namespace zvec::sqlengine {
 namespace {
 
+namespace ac = arrow::acero;
+namespace cp = arrow::compute;
+
 constexpr char kCompletionFactory[] = "zvec_plan_completion";
+
+// Arrow 21's filter node evaluates the predicate with the plan context but
+// omits that context when filtering each output column. Keep both allocations
+// on the query pool. MapNode preserves ordering and propagates backpressure.
+class BufferedFilterNode final : public ac::MapNode {
+ public:
+  BufferedFilterNode(ac::ExecPlan *plan, ac::ExecNode *input,
+                     cp::Expression filter)
+      : MapNode(plan, {input}, input->output_schema()),
+        filter_(std::move(filter)) {}
+
+  static arrow::Result<ac::ExecNode *> Make(
+      ac::ExecPlan *plan, std::vector<ac::ExecNode *> inputs,
+      const ac::ExecNodeOptions &options) {
+    const auto *filter = dynamic_cast<const ac::FilterNodeOptions *>(&options);
+    if (inputs.size() != 1 || !filter) {
+      return arrow::Status::Invalid("Invalid buffered filter inputs");
+    }
+    auto expr = filter->filter_expression;
+    if (!expr.IsBound()) {
+      ARROW_ASSIGN_OR_RAISE(expr,
+                            expr.Bind(*inputs[0]->output_schema(),
+                                      plan->query_context()->exec_context()));
+    }
+    if (!expr.type() || expr.type()->id() != arrow::Type::BOOL) {
+      return arrow::Status::TypeError("Expected a boolean predicate");
+    }
+    return plan->EmplaceNode<BufferedFilterNode>(plan, inputs[0],
+                                                 std::move(expr));
+  }
+
+  const char *kind_name() const override {
+    return PlanInfo::kBufferedFilter;
+  }
+
+  arrow::Result<cp::ExecBatch> ProcessBatch(cp::ExecBatch batch) override {
+    auto *ctx = plan()->query_context()->exec_context();
+    ARROW_ASSIGN_OR_RAISE(auto expr,
+                          cp::SimplifyWithGuarantee(filter_, batch.guarantee));
+    ARROW_ASSIGN_OR_RAISE(auto mask,
+                          cp::ExecuteScalarExpression(expr, batch, ctx));
+    if (mask.is_scalar()) {
+      const auto &value = mask.scalar_as<arrow::BooleanScalar>();
+      if (value.is_valid && value.value) return batch;
+      return batch.Slice(0, 0);
+    }
+    for (auto &column : batch.values) {
+      if (column.is_scalar()) continue;
+      ARROW_ASSIGN_OR_RAISE(
+          column, cp::Filter(column, mask, cp::FilterOptions::Defaults(), ctx));
+    }
+    return cp::ExecBatch::Make(std::move(batch.values));
+  }
+
+ private:
+  cp::Expression filter_;
+};
 
 arrow::Result<arrow::acero::ExecNode *> AttachCompletionCallback(
     arrow::acero::ExecPlan *plan, std::vector<arrow::acero::ExecNode *> inputs,
@@ -37,10 +100,13 @@ arrow::Result<arrow::acero::ExecNode *> AttachCompletionCallback(
 
 }  // namespace
 
-const arrow::Status &PlanInfo::register_completion_factory() {
-  static const auto status =
-      arrow::acero::default_exec_factory_registry()->AddFactory(
-          kCompletionFactory, AttachCompletionCallback);
+const arrow::Status &PlanInfo::register_factories() {
+  static const auto status = []() -> arrow::Status {
+    auto *registry = ac::default_exec_factory_registry();
+    ARROW_RETURN_NOT_OK(
+        registry->AddFactory(kCompletionFactory, AttachCompletionCallback));
+    return registry->AddFactory(kBufferedFilter, BufferedFilterNode::Make);
+  }();
   return status;
 }
 
@@ -54,16 +120,21 @@ Result<PlanInfo::Reader> PlanInfo::execute_to_reader() {
   }
   // SQL initialization registers this before dispatch. Standalone PlanInfo
   // callers also share the same one-time registration.
-  const auto &status = register_completion_factory();
+  const auto &status = register_factories();
   if (!status.ok()) {
     return tl::make_unexpected(Status::InternalError(
-        "register plan completion failed: ", status.ToString()));
+        "register query nodes failed: ", status.ToString()));
   }
   const auto &root = std::get<arrow::acero::Declaration>(plan_);
   arrow::acero::Declaration declaration{
       kCompletionFactory, {root}, arrow::acero::ExecNodeOptions{}, root.label};
-  auto res = arrow::acero::DeclarationToReader(std::move(declaration));
+  auto res = arrow::acero::DeclarationToReader(std::move(declaration), true,
+                                               memory_pool_);
   if (!res.ok()) {
+    if (res.status().IsOutOfMemory()) {
+      return tl::make_unexpected(
+          Status(StatusCode::RESOURCE_EXHAUSTED, res.status().message()));
+    }
     return tl::make_unexpected(Status::InternalError(
         "execute plan_info failed: ", res.status().ToString()));
   }

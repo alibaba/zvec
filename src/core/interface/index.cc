@@ -22,6 +22,7 @@
 #include <ailego/pattern/defer.h>
 #include <magic_enum/magic_enum.hpp>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
@@ -34,6 +35,26 @@
 namespace zvec::core_interface {
 
 namespace {
+
+// The streamer accepts a batch even for one query. Avoid the initializer
+// list's extra copy and account the one required list for its whole lifetime.
+struct SearchKeyBatch {
+  bool prepare(const std::vector<uint64_t> &keys,
+               const core::IndexStorage::Pointer &storage) try {
+    batch.resize(1);
+    if (storage && (storage->name() == "BufferStorage" ||
+                    storage->name() == "BufferReadStorage")) {
+      ailego::ReserveVectorCapacity(batch.front(), memory, keys.size());
+    }
+    batch.front().assign(keys.begin(), keys.end());
+    return true;
+  } catch (const std::bad_alloc &) {
+    return false;
+  }
+
+  ailego::MemoryReservation memory;
+  std::vector<std::vector<uint64_t>> batch;
+};
 
 bool has_group_by_search(const BaseIndexQueryParam::Pointer &search_param) {
   return search_param->group_by_param && search_param->group_by_param->group_by;
@@ -1404,9 +1425,11 @@ int Index::_execute_dense_search(
     std::vector<uint64_t> *candidate_keys) {
   if (candidate_keys) candidate_keys->clear();
   if (search_param->bf_pks != nullptr) {
-    const int ret = streamer_->search_bf_by_p_keys_impl(
-        vector, std::vector<std::vector<uint64_t>>{*search_param->bf_pks},
-        new_meta, 1, context);
+    SearchKeyBatch keys;
+    if (!keys.prepare(*search_param->bf_pks, storage_))
+      return core::IndexError_NoMemory;
+    const int ret = streamer_->search_bf_by_p_keys_impl(vector, keys.batch,
+                                                        new_meta, 1, context);
     if (ret != 0) {
       LOG_ERROR("Failed to search_bf_by_p_keys_impl vector");
       return normalize_read_status(ret);
@@ -1685,12 +1708,14 @@ int Index::_sparse_search(const VectorData &vector_data,
   }
 
   if (search_param->bf_pks != nullptr) {
-    if (streamer_->search_bf_by_p_keys_impl(
-            sparse_vector.count, indices, values,
-            std::vector<std::vector<uint64_t>>{*search_param->bf_pks}, new_meta,
-            context) != 0) {
+    SearchKeyBatch keys;
+    if (!keys.prepare(*search_param->bf_pks, storage_))
+      return core::IndexError_NoMemory;
+    const int ret = streamer_->search_bf_by_p_keys_impl(
+        sparse_vector.count, indices, values, keys.batch, new_meta, context);
+    if (ret != 0) {
       LOG_ERROR("Failed to search_bf_by_p_keys_impl vector");
-      return core::IndexError_Runtime;
+      return normalize_read_status(ret);
     }
   } else if (search_param->is_linear) {
     if (streamer_->search_bf_impl(sparse_vector.count, indices, values,

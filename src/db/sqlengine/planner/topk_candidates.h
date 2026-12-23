@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <utility>
 #include <vector>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/heap.h>
 
 namespace zvec::sqlengine {
@@ -38,10 +39,11 @@ class TopKCandidates {
     }
   };
 
-  TopKCandidates(size_t limit, bool descending)
+  TopKCandidates(size_t limit, bool descending, bool budgeted = false)
       : limit_(limit),
-        heap_(ailego::Heap<RankedDoc, Better>::OnDemandTag{}, limit,
-              Better{descending}) {}
+        budgeted_(budgeted),
+        heap_(ailego::Heap<RankedDoc, Better>::OnDemandTag{},
+              budgeted ? 0 : limit, Better{descending}) {}
 
   void offer(RankedDoc candidate) {
     if (limit_ == 0) return;
@@ -52,11 +54,23 @@ class TopKCandidates {
         if (cap < limit_) {
           const size_t next =
               cap == 0 ? 16 : (cap > limit_ - cap ? limit_ : cap * 2);
-          buf.reserve(std::min(limit_, next));
+          if (budgeted_) {
+            ailego::ReserveVectorCapacity(buf, memory_, std::min(limit_, next));
+            // Heap eagerly reserves small limits even with OnDemandTag.
+            // Install the real limit only after admitting the first buffer.
+            if (cap == 0) heap_.limit_on_demand(limit_);
+          } else {
+            buf.reserve(std::min(limit_, next));
+          }
         }
       }
     }
     heap_.push(std::move(candidate));
+  }
+
+  void release() {
+    std::vector<RankedDoc>().swap(heap_.mutable_container());
+    memory_.retain_at_most(0);
   }
 
   void finish() {
@@ -69,6 +83,8 @@ class TopKCandidates {
 
  private:
   size_t limit_{0};
+  bool budgeted_;
+  ailego::MemoryReservation memory_;
   ailego::Heap<RankedDoc, Better> heap_;
 };
 

@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "vector_column_indexer.h"
 #include <zvec/ailego/pattern/expected.hpp>
+#include <zvec/core/framework/index_error.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/db/status.h>
 #include "engine_helper.hpp"
@@ -158,7 +159,12 @@ Result<vector_column_params::VectorDataBuffer> VectorColumnIndexer::fetch(
 
   auto vector_data_buffer = core_interface::VectorDataBuffer();
 
-  if (0 != index->fetch(doc_id, &vector_data_buffer)) {
+  const int ret = index->fetch(doc_id, &vector_data_buffer);
+  if (ret == core::IndexError_NoMemory) {
+    return tl::make_unexpected(
+        Status(StatusCode::RESOURCE_EXHAUSTED, "Vector fetch exceeds budget"));
+  }
+  if (ret != 0) {
     return tl::make_unexpected(
         Status::InternalError("Failed to fetch vector from index"));
   }
@@ -188,6 +194,9 @@ Result<IndexResults::Ptr> VectorColumnIndexer::search(
     LOG_ERROR("bf_pks size > 1 is not supported");
     return tl::make_unexpected(
         Status::InvalidArgument("bf_pks size > 1 is not supported"));
+  } else if (const auto &keys = query_params.candidate_keys) {
+    engine_query_param->bf_pks =
+        std::shared_ptr<std::vector<uint64_t>>(keys, &keys->ids);
   } else if (query_params.bf_pks.size() == 1) {
     auto &bf_pks = query_params.bf_pks[0];
     engine_query_param->bf_pks =
@@ -195,8 +204,13 @@ Result<IndexResults::Ptr> VectorColumnIndexer::search(
   } else {
     engine_query_param->bf_pks = nullptr;
   }
-  if (0 != index->search(engine_vector_data.value(),
-                         std::move(engine_query_param), &search_result)) {
+  const int ret = index->search(engine_vector_data.value(),
+                                std::move(engine_query_param), &search_result);
+  if (ret == core::IndexError_NoMemory) {
+    return tl::make_unexpected(
+        Status(StatusCode::RESOURCE_EXHAUSTED, "Vector search exceeds budget"));
+  }
+  if (ret != 0) {
     return tl::make_unexpected(
         Status::InternalError("Failed to search vector"));
   }

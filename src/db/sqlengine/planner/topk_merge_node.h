@@ -48,6 +48,7 @@ class TopKMergeNode : public arrow::RecordBatchReader {
   std::vector<RecallTask> tasks_;
   std::vector<Segment::Ptr> segments_;
   uint32_t topn_;
+  bool budgeted_;
   TopKCandidates candidates_;
   const auto &winners() const {
     return candidates_.rows();

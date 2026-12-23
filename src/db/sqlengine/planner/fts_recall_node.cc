@@ -14,6 +14,7 @@
 
 #include "db/sqlengine/planner/fts_recall_node.h"
 #include <arrow/api.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/config.h>
 #include "db/sqlengine/common/util.h"
@@ -69,17 +70,27 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
           std::nullopt);
     }
 
+    const size_t capacity =
+        std::min<size_t>(self->batch_size_, state.fts_result_->count());
+    ailego::MemoryReservation indices_memory;
     std::vector<int> indices;
-    indices.reserve(self->batch_size_);
-    arrow::FloatBuilder score_builder;
-    for (int i = 0; state.iter_->valid() && i < self->batch_size_;
+    try {
+      if (self->segment_->uses_buffer_storage()) {
+        ailego::ReserveVectorCapacity(indices, indices_memory, capacity);
+      } else {
+        indices.reserve(capacity);
+      }
+    } catch (const std::bad_alloc &) {
+      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+          arrow::Status::OutOfMemory("Recall row batch exceeds budget"));
+    }
+    arrow::FloatBuilder score_builder(self->segment_->query_memory_pool());
+    for (size_t i = 0; state.iter_->valid() && i < capacity;
          i++, state.iter_->next()) {
       indices.push_back(state.iter_->doc_id());
       auto s = score_builder.Append(state.iter_->score());
       if (!s.ok()) {
-        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("score builder append failed:",
-                                          s.ToString()));
+        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(s);
       }
     }
     if (indices.empty()) {
@@ -96,8 +107,7 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
     auto score_array = score_builder.Finish();
     if (!score_array.ok()) {
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::ExecutionError("finish score builder failed:",
-                                        score_array.status().ToString()));
+          score_array.status());
     }
     auto record_batch = std::move(batch.ValueUnsafe());
     auto with_score =
@@ -123,7 +133,7 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
 
 Result<IndexResults::Ptr> FtsRecallNode::Recall(
     const Segment::Ptr &segment, const QueryInfo::Ptr &query_info,
-    const DocFilter::Ptr &doc_filter) {
+    const DocFilter::Ptr &doc_filter) try {
   auto filter_status = doc_filter->compute_filter();
   if (!filter_status.ok()) {
     return tl::make_unexpected(filter_status);
@@ -135,13 +145,14 @@ Result<IndexResults::Ptr> FtsRecallNode::Recall(
         Status::InvalidArgument("FtsRecallNode: no fts_cond_info in query"));
   }
 
-  fts::FtsQueryParams params;
-  params.topk = query_info->query_topn();
   // Brute-force path: get_bf_by_keys_and_update also clears invert_filter_
   // when it returns ids, so the filter set below won't double-check them.
-  if (auto bf_keys = doc_filter->get_bf_by_keys_and_update(
-          GlobalConfig::Instance().fts_brute_force_by_keys_ratio())) {
-    params.candidate_ids = std::move(bf_keys.value());
+  auto keys = doc_filter->get_bf_by_keys_and_update(
+      GlobalConfig::Instance().fts_brute_force_by_keys_ratio());
+  fts::FtsQueryParams params;
+  params.topk = query_info->query_topn();
+  if (keys) {
+    params.candidate_ids = std::move(keys->ids);
   }
   // Push down remaining filters (delete / forward) so filtered docs are
   // skipped during scoring and we still return up to topk results.
@@ -156,6 +167,9 @@ Result<IndexResults::Ptr> FtsRecallNode::Recall(
   }
 
   return std::make_shared<FtsIndexResults>(std::move(results.value()));
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, "Recall allocation failed"));
 }
 
 Result<IndexResults::Ptr> FtsRecallNode::prepare() {

@@ -29,11 +29,15 @@ class PlanInfo {
   using Ptr = std::shared_ptr<PlanInfo>;
   using Reader = std::unique_ptr<arrow::RecordBatchReader>;
 
-  static const arrow::Status &register_completion_factory();
+  static constexpr const char *kBufferedFilter = "zvec_buffered_filter";
+  static const arrow::Status &register_factories();
 
   PlanInfo(arrow::acero::Declaration plan,
-           std::shared_ptr<arrow::Schema> schema)
-      : plan_(std::move(plan)), schema_(std::move(schema)) {}
+           std::shared_ptr<arrow::Schema> schema,
+           arrow::MemoryPool *memory_pool = arrow::default_memory_pool())
+      : plan_(std::move(plan)),
+        schema_(std::move(schema)),
+        memory_pool_(memory_pool) {}
 
   // A terminal merge already produces batches. Transfer its reader once.
   explicit PlanInfo(Reader reader)
@@ -52,6 +56,7 @@ class PlanInfo {
  private:
   std::variant<arrow::acero::Declaration, Reader> plan_;
   std::shared_ptr<arrow::Schema> schema_;
+  arrow::MemoryPool *memory_pool_{nullptr};
 };
 
 }  // namespace zvec::sqlengine

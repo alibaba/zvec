@@ -30,6 +30,10 @@ SegmentNode::gen() {
     if (!self->prepared_.exchange(true)) {
       auto status = self->prepare();
       if (!status.ok()) {
+        if (status.code() == StatusCode::RESOURCE_EXHAUSTED) {
+          return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+              arrow::Status::OutOfMemory(status.message()));
+        }
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
             arrow::Status::ExecutionError("prepare segment node failed:",
                                           status.c_str()));

@@ -246,6 +246,11 @@ class Segment {
     return fetch(g_doc_id, output_fields, include_vector);
   }
 
+  virtual bool uses_buffer_storage() const {
+    return false;
+  }
+  arrow::MemoryPool *query_memory_pool() const;
+
   // Query reads must distinguish an exhausted budget from other failures.
   virtual arrow::Result<TablePtr> fetch(
       const std::vector<std::string> &columns,

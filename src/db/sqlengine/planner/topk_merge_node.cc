@@ -50,7 +50,8 @@ TopKMergeNode::TopKMergeNode(PrivateTag, std::vector<RecallTask> tasks,
     : tasks_(std::move(tasks)),
       segments_(std::move(segments)),
       topn_(topn),
-      candidates_(topn, descending),
+      budgeted_(segments_.front()->uses_buffer_storage()),
+      candidates_(topn, descending, budgeted_),
       pool_(pool),
       schema_(std::move(schema)),
       output_(std::move(output)) {}
@@ -78,8 +79,12 @@ arrow::Status TopKMergeNode::prepare() {
   const bool dispatch = pool_ && pool_->count() && pool_->indexof_this() < 0;
   const size_t window =
       dispatch ? std::min<size_t>(pool_->count(), tasks_.size()) : 1;
-  std::vector<Result<IndexResults::Ptr>> results(window);
-  std::vector<std::exception_ptr> exceptions(window);
+  using Slot = Result<IndexResults::Ptr>;
+  ailego::ConditionalBudgetedVector<Slot> results(
+      window, ailego::ConditionalBudgetedAllocator<Slot>(budgeted_));
+  ailego::ConditionalBudgetedVector<std::exception_ptr> exceptions(
+      window,
+      ailego::ConditionalBudgetedAllocator<std::exception_ptr>(budgeted_));
   for (size_t end = tasks_.size(); end > 0;) {
     const size_t count = std::min(window, end);
     auto recall = [&](size_t i) {
@@ -138,18 +143,24 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> TopKMergeNode::fetch(
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 TopKMergeNode::materialize() {
-  auto *memory_pool = arrow::default_memory_pool();
+  auto *memory_pool = segments_.front()->query_memory_pool();
   constexpr size_t kBatchRows = 1024;
   constexpr size_t kNoGroup = std::numeric_limits<size_t>::max();
   const auto &winners = this->winners();
   const size_t count = std::min(kBatchRows, winners.size() - offset_);
 
   struct SegmentGroup {
+    SegmentGroup(size_t id, bool budgeted)
+        : segment(id),
+          ranks(ailego::ConditionalBudgetedAllocator<uint32_t>(budgeted)) {}
     size_t segment;
-    std::vector<uint32_t> ranks;
+    ailego::ConditionalBudgetedVector<uint32_t> ranks;
   };
-  std::vector<size_t> seg_to_group(segments_.size(), kNoGroup);
-  std::vector<SegmentGroup> groups;
+  ailego::ConditionalBudgetedVector<size_t> seg_to_group(
+      segments_.size(), kNoGroup,
+      ailego::ConditionalBudgetedAllocator<size_t>(budgeted_));
+  ailego::ConditionalBudgetedVector<SegmentGroup> groups{
+      ailego::ConditionalBudgetedAllocator<SegmentGroup>(budgeted_)};
   groups.reserve(std::min(count, segments_.size()));
   bool interleaved = false;
   size_t prev_group = kNoGroup;
@@ -159,7 +170,7 @@ TopKMergeNode::materialize() {
     if (group_idx == kNoGroup) {
       group_idx = groups.size();
       seg_to_group[segment] = group_idx;
-      groups.push_back(SegmentGroup{segment, {}});
+      groups.emplace_back(segment, budgeted_);
     } else if (group_idx != prev_group) {
       interleaved = true;
     }
@@ -168,10 +179,16 @@ TopKMergeNode::materialize() {
   }
 
   std::array<uint32_t, kBatchRows> take_indices;
+  ailego::MemoryReservation batch_memory, row_memory;
   std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
   std::vector<int> rows;
-  batches.reserve(groups.size());
-  rows.reserve(count);
+  if (budgeted_) {
+    ailego::ReserveVectorCapacity(batches, batch_memory, groups.size());
+    ailego::ReserveVectorCapacity(rows, row_memory, count);
+  } else {
+    batches.reserve(groups.size());
+    rows.reserve(count);
+  }
   uint32_t fetched_position = 0;
   for (const auto &group : groups) {
     rows.clear();
@@ -248,6 +265,7 @@ arrow::Status TopKMergeNode::ReadNext(
 arrow::Status TopKMergeNode::Close() {
   tasks_.clear();
   segments_.clear();
+  candidates_.release();
   output_.reset();
   return arrow::Status::OK();
 }

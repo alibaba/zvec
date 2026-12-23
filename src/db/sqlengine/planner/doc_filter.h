@@ -19,6 +19,7 @@
 #include <arrow/acero/api.h>
 #include <arrow/chunked_array.h>
 #include <zvec/db/status.h>
+#include "db/index/column/common/query_keys.h"
 #include "db/index/column/inverted_column/inverted_search_result.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/segment/segment.h"
@@ -50,7 +51,7 @@ class DocFilter : public IndexFilter {
   //! clear invert_filter_ so the caller drives evaluation by ids instead of
   //! bitmap-checking. Ratio is per-caller (vector vs FTS use different
   //! GlobalConfig knobs) because per-candidate cost differs.
-  std::optional<std::vector<uint64_t>> get_bf_by_keys_and_update(float ratio);
+  std::shared_ptr<QueryKeys> get_bf_by_keys_and_update(float ratio);
 
   bool empty() const;
 

@@ -301,32 +301,48 @@ Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
   VectorResultAccumulator vector_results;
   GroupResultAccumulator group_results;
 
-  // query_params.bf_pks is segment level, here we need to convert it to block
-  // level
-  std::vector<std::vector<uint64_t>> block_bf_pks(indexers_.size());
-
-  if (!query_params.bf_pks.empty()) {
-    // dispatcher pks to corresponding block_bf_pks
-    for (auto &pk : query_params.bf_pks[0]) {
-      for (size_t i = 0; i < block_offsets_.size(); ++i) {
-        if (pk >= block_offsets_[i] &&
-            pk < block_offsets_[i] + blocks_[i].doc_count_) {
-          block_bf_pks[i].push_back(
-              static_cast<uint64_t>(pk - block_offsets_[i]));
-          break;
-        }
-      }
-    }
-  }
-
+  const auto &candidates = query_params.candidate_keys;
+  const auto *keys = candidates ? &candidates->ids : nullptr;
+  if (!keys && !query_params.bf_pks.empty())
+    keys = &query_params.bf_pks.front();
+  // Bitmap iteration produces sorted IDs. Avoid scanning the full list for
+  // each block while still accepting arbitrary key order from direct callers.
+  const bool sorted = keys && std::is_sorted(keys->begin(), keys->end());
   auto q_params = query_params.query_params;
   for (size_t i = 0; i < indexers_.size(); ++i) {
-    if (!query_params.bf_pks.empty() && block_bf_pks[i].empty()) {
-      LOG_DEBUG(
-          "query_params has bf_pks, but block_bf_pks[%zu] is empty, just skip "
-          "this indexer",
-          i);
-      continue;
+    // Only one translated list is live. Preserve the caller's key order and
+    // reuse the original owner when every key already has a block-local ID.
+    std::shared_ptr<QueryKeys> block_keys;
+    if (keys) {
+      const uint64_t begin = block_offsets_[i];
+      const uint64_t end = begin + blocks_[i].doc_count_;
+      const auto belongs = [begin, end](uint64_t key) {
+        return key >= begin && key < end;
+      };
+      auto first = keys->cbegin();
+      auto last = keys->cend();
+      if (sorted) {
+        first = std::lower_bound(first, last, begin);
+        last = std::lower_bound(first, last, end);
+      }
+      const size_t n =
+          sorted ? last - first : std::count_if(first, last, belongs);
+      if (n == 0) continue;
+      if (candidates && begin == 0 && n == keys->size()) {
+        block_keys = candidates;
+      } else {
+        try {
+          block_keys = std::make_shared<QueryKeys>(
+              n, candidates && candidates->budgeted);
+        } catch (const std::bad_alloc &) {
+          return tl::make_unexpected(
+              Status(StatusCode::RESOURCE_EXHAUSTED,
+                     "Block candidate keys exceed budget"));
+        }
+        for (auto it = first; it != last; ++it) {
+          if (sorted || belongs(*it)) block_keys->ids.push_back(*it - begin);
+        }
+      }
     }
     zvec::Result<zvec::IndexResults::Ptr> result{nullptr};
     float scale_factor{};
@@ -382,9 +398,7 @@ Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
                     : nullptr,
         query_params.extra_params};
 
-    if (!query_params.bf_pks.empty()) {
-      modified_query_params.bf_pks.emplace_back(block_bf_pks[i]);
-    }
+    modified_query_params.candidate_keys = std::move(block_keys);
 
     result = indexers_[i]->search(vector_data, modified_query_params);
     if (!result) {
