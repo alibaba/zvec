@@ -86,6 +86,11 @@ void FinishMappedPages(size_t bytes, bool materialized) {
 
 }  // namespace
 
+bool File::DeleteIfSame(const std::string &path,
+                        const Identity &identity) noexcept {
+  return DeleteIfSameAt(-1, path, identity);
+}
+
 bool File::close_checked() {
   if (!is_valid()) return true;
   const auto handle = native_handle_;
@@ -130,12 +135,27 @@ File::Identity File::IdentifyPath(const std::string &path) {
           true};
 }
 
-bool File::DeleteIfSame(const std::string &path, const Identity &identity) {
+// Keep the caller's directory anchor and never follow a replacement symlink.
+// POSIX has no atomic compare-and-unlink, so callers still need a private
+// directory or external serialization against concurrent renames.
+static bool UnlinkIfSameAt(int dir_fd, const char *path,
+                           const File::Identity &identity,
+                           bool directory) noexcept {
   if (!identity.valid) return false;
-  const auto current = IdentifyPath(path);
-  if (!current.valid) return errno == ENOENT;
+  struct stat st {};
+  if (::fstatat(dir_fd, path, &st, AT_SYMLINK_NOFOLLOW) != 0)
+    return errno == ENOENT;
+  const File::Identity current{static_cast<uint64_t>(st.st_dev),
+                               static_cast<uint64_t>(st.st_ino), true};
   if (!(current == identity)) return true;
-  return ::unlink(path.c_str()) == 0 || errno == ENOENT;
+  return ::unlinkat(dir_fd, path, directory ? AT_REMOVEDIR : 0) == 0 ||
+         errno == ENOENT;
+}
+
+bool File::DeleteIfSameAt(int dir_fd, const std::string &path,
+                          const Identity &identity, bool directory) noexcept {
+  return UnlinkIfSameAt(dir_fd == -1 ? AT_FDCWD : dir_fd, path.c_str(),
+                        identity, directory);
 }
 
 static inline int OpenSafely(const char *path, int flags) {
@@ -294,8 +314,8 @@ bool File::create_exclusive_at(int dir_fd, const char *path) {
   // O_RDWR succeeds even under restrictive process umasks (e.g. umask 0200).
   if (::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
     const int err = errno;
+    UnlinkIfSameAt(dir_fd, path, Identify(fd), /*directory=*/false);
     ::close(fd);
-    ::unlinkat(dir_fd, path, 0);
     errno = err;
     return false;
   }
@@ -700,14 +720,23 @@ File::Identity File::IdentifyPath(const std::string &path) {
   return identity;
 }
 
-bool File::DeleteIfSame(const std::string &path, const Identity &identity) {
-  if (!identity.valid) return false;
-  const auto wpath = FileHelper::Utf8ToWide(path);
+bool File::DeleteIfSameAt(int dir_fd, const std::string &path,
+                          const Identity &identity, bool directory) noexcept {
+  if (dir_fd != -1 || !identity.valid) return false;
+  std::wstring wpath;
+  try {
+    wpath = FileHelper::Utf8ToWide(path);
+  } catch (...) {
+    // UTF-8 conversion may allocate while unwinding a failed creation.
+    return false;
+  }
   if (!Utf8PathOk(path.c_str(), wpath)) return false;
-  const HANDLE handle = ::CreateFileW(
-      wpath.c_str(), DELETE | FILE_READ_ATTRIBUTES,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT |
+                      (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
+  const HANDLE handle =
+      ::CreateFileW(wpath.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, flags, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
     const auto error = ::GetLastError();
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;

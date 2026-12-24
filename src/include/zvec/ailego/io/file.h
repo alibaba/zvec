@@ -101,7 +101,13 @@ class ZVEC_AILEGO_API File {
 
   static Identity Identify(NativeHandle handle);
   static Identity IdentifyPath(const std::string &path);
-  static bool DeleteIfSame(const std::string &path, const Identity &identity);
+  //! Safe for rollback guards. Missing or replaced names need no more cleanup.
+  static bool DeleteIfSame(const std::string &path,
+                           const Identity &identity) noexcept;
+  //! Use -1 for an ordinary path, or an open parent directory on POSIX.
+  static bool DeleteIfSameAt(int dir_fd, const std::string &path,
+                             const Identity &identity,
+                             bool directory = false) noexcept;
 
   //! Create a local file
   bool create(const char *path, size_t size, bool direct);

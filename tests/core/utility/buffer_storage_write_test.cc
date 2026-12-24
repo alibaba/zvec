@@ -347,7 +347,94 @@ TEST_F(BufferStorageWriteTest, SealRejectsAndPreservesReplacementFile) {
   scratch.reset();
   EXPECT_TRUE(replacement == ailego::File::IdentifyPath(path));
 }
+#else
+TEST_F(BufferStorageWriteTest, TemporaryUnlinkPreservesReplacement) {
+  namespace fs = std::filesystem;
+  const fs::path root(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  auto &hook = TemporaryBufferStorage::before_early_unlink_hook();
+  AILEGO_DEFER([&] {
+    hook = nullptr;
+    std::error_code error;
+    fs::remove_all(root, error);
+  });
+  hook = [](int parent, const std::string &dir, const std::string &path) {
+    ASSERT_EQ(0, ::renameat(parent, path.c_str(), parent,
+                            (dir + "/original").c_str()));
+    ailego::File replacement;
+    ASSERT_TRUE(replacement.create_exclusive_at(parent, path.c_str()));
+  };
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_ + "/scratch",
+                                                   &scratch));
+  const auto data = root / scratch->storage()->file_path();
+  ASSERT_TRUE(fs::exists(data));
+  ASSERT_FALSE(fs::equivalent(data, data.parent_path() / "original"));
+  ASSERT_EQ(0, scratch->seal());
+  scratch.reset();
+  EXPECT_TRUE(fs::exists(data));
+}
+
+TEST_F(BufferStorageWriteTest, TemporaryUnlinkRechecksIdentityOnRetry) {
+  if (::geteuid() == 0) GTEST_SKIP() << "root bypasses directory permissions";
+  namespace fs = std::filesystem;
+  const fs::path root(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  auto &hook = TemporaryBufferStorage::before_early_unlink_hook();
+  AILEGO_DEFER([&] {
+    hook = nullptr;
+    std::error_code error;
+    fs::remove_all(root, error);
+  });
+  hook = [](int parent, const std::string &dir, const std::string &) {
+    ASSERT_EQ(0, ::fchmodat(parent, dir.c_str(), 0500, 0));
+  };
+  for (bool replace : {false, true}) {
+    SCOPED_TRACE(replace);
+    TemporaryBufferStorage::Pointer scratch;
+    ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_ + "/scratch",
+                                                     &scratch));
+    const auto data = root / scratch->storage()->file_path();
+    const auto dir = data.parent_path();
+    ASSERT_EQ(0, ::chmod(dir.c_str(), 0700));
+    ASSERT_TRUE(fs::exists(data));
+    if (replace) {
+      fs::rename(data, dir / "original");
+      // Following this link would report the original inode.
+      fs::create_symlink("original", data);
+    }
+    scratch.reset();
+    EXPECT_EQ(replace, fs::exists(dir));
+    if (replace) EXPECT_TRUE(fs::is_symlink(data));
+  }
+}
 #endif
+
+TEST_F(BufferStorageWriteTest, TemporaryOpenFailureRemovesOnlyOwnedFiles) {
+  namespace fs = std::filesystem;
+  const fs::path root(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  AILEGO_DEFER([&] {
+    std::error_code error;
+    fs::remove_all(root, error);
+  });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  // Fail first during mapping initialization, then during pool admission.
+  const size_t metadata =
+      ailego::VecBufferPool::metadata_bytes_for_page_count(1, true, true);
+  for (size_t room : {size_t{0}, metadata / 2}) {
+    SCOPED_TRACE(room);
+    ASSERT_GT(pool.available(), room);
+    const size_t held = pool.available() - room;
+    ASSERT_TRUE(pool.try_charge_external(held));
+    AILEGO_DEFER([&] { pool.release_external(held); });
+    TemporaryBufferStorage::Pointer scratch;
+    EXPECT_EQ(IndexError_NoMemory, TemporaryBufferStorage::CreateEmpty(
+                                       file_path_ + "/scratch", &scratch));
+    EXPECT_FALSE(scratch);
+    EXPECT_TRUE(fs::is_empty(root));
+  }
+}
 
 TEST_F(BufferStorageWriteTest, TemporaryAdmissionExcludesWritebackStaging) {
   using Pool = ailego::VecBufferPool;

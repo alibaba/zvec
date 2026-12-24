@@ -172,27 +172,21 @@ class TemporaryBufferStorage {
                                          const std::string &directory_name,
                                          const std::string &relative_path);
   static BeforeEarlyUnlinkHook &before_early_unlink_hook() {
-    static BeforeEarlyUnlinkHook hook = nullptr;
+    static thread_local BeforeEarlyUnlinkHook hook = nullptr;
     return hook;
   }
 #endif
 
   ~TemporaryBufferStorage() {
+#if !defined(_WIN32)
+    // Retry before dropping the descriptors that keep the inode alive.
+    cleanup(/*final_attempt=*/true);
+#endif
     segment_.reset();
     if (storage_) storage_->close();
     storage_.reset();
-    // Only remove the file we created and our empty, exclusively owned
-    // directory. Never recursively remove a caller-supplied path.
 #if defined(_WIN32)
-    try {
-      if (identity_.valid) ailego::File::DeleteIfSame(path_, identity_);
-    } catch (const std::bad_alloc &) {
-      // UTF-8 conversion can fail during teardown. Never fall back to unlink.
-    }
-    std::error_code error;
-    if (!directory_.empty()) std::filesystem::remove(directory_, error);
-#else
-    unlink_posix(/*final_attempt=*/true);
+    cleanup(/*final_attempt=*/true);
 #endif
   }
 
@@ -232,31 +226,28 @@ class TemporaryBufferStorage {
  private:
   TemporaryBufferStorage() = default;
 
+  // Forget a missing or replaced name permanently. Only transient errors
+  // keep the original identity and parent descriptor for a teardown retry.
+  void cleanup(bool final_attempt) noexcept {
+    if (identity_.valid &&
+        ailego::File::DeleteIfSameAt(parent_fd_, path_, identity_)) {
+      identity_ = {};
+    }
+    if (!identity_.valid && directory_identity_.valid &&
+        ailego::File::DeleteIfSameAt(parent_fd_, directory_,
+                                     directory_identity_,
+                                     /*directory=*/true)) {
+      directory_identity_ = {};
+    }
 #if !defined(_WIN32)
-  void unlink_posix(bool final_attempt) noexcept {
-    // Resolve these names relative to the parent we opened at creation,
-    // even if that directory has moved. Only clear a target after removal
-    // succeeds or confirms ENOENT; otherwise retain parent_fd_ so teardown can
-    // retry once permissions or transient errors clear.
-    if (parent_fd_ == -1) return;
-    if (!relative_path_.empty()) {
-      if (::unlinkat(parent_fd_, relative_path_.c_str(), 0) == 0 ||
-          errno == ENOENT) {
-        relative_path_.clear();
-      }
-    }
-    if (relative_path_.empty() && !directory_name_.empty()) {
-      if (::unlinkat(parent_fd_, directory_name_.c_str(), AT_REMOVEDIR) == 0 ||
-          errno == ENOENT) {
-        directory_name_.clear();
-      }
-    }
-    if (final_attempt || (relative_path_.empty() && directory_name_.empty())) {
+    if (parent_fd_ >= 0 && (final_attempt || !directory_identity_.valid)) {
       ::close(parent_fd_);
       parent_fd_ = -1;
     }
-  }
+#else
+    (void)final_attempt;
 #endif
+  }
 
   int init(const std::string &prefix, bool *directory_unwritable) {
     // FileDumper normally creates the output's parent directories. Scratch is
@@ -321,6 +312,7 @@ class TemporaryBufferStorage {
 #if defined(_WIN32)
       auto directory = parent / name;
       auto path = ailego::FileHelper::PathToUtf8(directory / "data");
+      name = ailego::FileHelper::PathToUtf8(directory);
       const bool created = std::filesystem::create_directory(directory, error);
       if (!created && error && error != std::errc::file_exists) {
         if (directory_unwritable &&
@@ -331,7 +323,7 @@ class TemporaryBufferStorage {
         return IndexError_OpenFile;
       }
 #else
-      auto relative_path = name + "/data";
+      auto path = name + "/data";
       const bool created = ::mkdirat(parent_fd_, name.c_str(), S_IRWXU) == 0;
       if (!created && errno != EEXIST) {
         if (directory_unwritable &&
@@ -342,7 +334,10 @@ class TemporaryBufferStorage {
       }
 #endif
       if (!created) continue;
-#if !defined(_WIN32)
+#if defined(_WIN32)
+      directory_identity_ = ailego::File::IdentifyPath(name);
+      if (!directory_identity_.valid) return IndexError_OpenFile;
+#else
       // Ensure owner rwx on the private staging directory regardless of
       // process umask (e.g. umask 0200), while preserving any inherited
       // S_ISGID bit from a setgid parent directory.
@@ -367,54 +362,49 @@ class TemporaryBufferStorage {
               (::fchmodat(parent_fd_, name.c_str(), desired, 0) == 0);
         }
       }
-      if (!dir_chmod_ok) {
-        ::unlinkat(parent_fd_, name.c_str(), AT_REMOVEDIR);
-        return IndexError_CreateFile;
+      if (S_ISDIR(dir_st.st_mode)) {
+        directory_identity_ = {static_cast<uint64_t>(dir_st.st_dev),
+                               static_cast<uint64_t>(dir_st.st_ino), true};
       }
 #endif
-#if defined(_WIN32)
-      directory_ = std::move(directory);
+      directory_ = std::move(name);
       path_ = std::move(path);
-#else
-      directory_name_ = std::move(name);
-      relative_path_ = std::move(relative_path);
+#if !defined(_WIN32)
+      if (!dir_chmod_ok) return IndexError_CreateFile;
 #endif
       storage_ = IndexFactory::CreateStorage("BufferStorage");
       if (!storage_) return IndexError_NoExist;
       int ret = storage_->init(ailego::Params{});
       if (ret != 0) return ret;
-#if defined(_WIN32)
-      ret = storage_->open_temporary(path_);
+      ret = storage_->open_temporary(path_, parent_fd_);
       if (ret != 0) return ret;
-      // seal() can leave us without a pool or with a different file at path_.
+      // The open verified this descriptor against the exclusively created file.
       const int fd = storage_->vec_buffer_pool()->file_descriptor();
+#if defined(_WIN32)
       identity_ = ailego::File::Identify(
           reinterpret_cast<ailego::File::NativeHandle>(_get_osfhandle(fd)));
-      return identity_.valid ? 0 : IndexError_OpenFile;
 #else
-      ret = storage_->open_temporary(relative_path_, parent_fd_);
-      if (ret != 0) return ret;
+      identity_ = ailego::File::Identify(fd);
+#endif
+      if (!identity_.valid) return IndexError_OpenFile;
+#if !defined(_WIN32)
       if (auto *hook = before_early_unlink_hook()) {
-        hook(parent_fd_, directory_name_, relative_path_);
+        hook(parent_fd_, directory_, path_);
       }
       // Unlink while the BufferStorage descriptors are open so abnormal exit
       // cannot leave scratch files behind. BufferStorage never reopens by path.
-      unlink_posix(/*final_attempt=*/false);
-      return 0;
+      cleanup(/*final_attempt=*/false);
 #endif
+      return 0;
     }
     return IndexError_OpenFile;
   }
 
-#if defined(_WIN32)
-  std::filesystem::path directory_;
-  std::string path_;
-  ailego::File::Identity identity_;
-#else
   int parent_fd_{-1};
-  std::string directory_name_;
-  std::string relative_path_;
-#endif
+  std::string directory_;
+  std::string path_;
+  ailego::File::Identity directory_identity_;
+  ailego::File::Identity identity_;
   IndexStorage::Pointer storage_;
   IndexStorage::Segment::Pointer segment_;
   size_t size_{0};

@@ -40,6 +40,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_mapping.h>
 #include <zvec/core/framework/index_version.h>
+#include "core/framework/index_file_cleanup.h"
 #include "core/framework/index_file_write_lock.h"
 #include "utility/staged_write_segment.h"
 #include "reusable_read_scratch.h"
@@ -1541,12 +1542,9 @@ class BufferStorage : public IndexStorage {
     ailego::File::Identity created_file;
     bool published = false;
     AILEGO_DEFER([&] {
-      // Only directory-relative POSIX scratch has its own unlinkat rollback.
-      if (temporary_parent_fd_ < 0 && created_file.valid && !published) {
+      if (created_file.valid && !published) {
         candidate.close_index(/*force=*/true);
-        if (!ailego::File::DeleteIfSame(path, created_file)) {
-          LOG_ERROR("Failed to remove incomplete index file %s", path.c_str());
-        }
+        RemoveIncompleteIndexFile(temporary_parent_fd_, path, created_file);
       }
     });
     ret = candidate.open_unpublished(path, options, &created_file);
@@ -1671,7 +1669,7 @@ class BufferStorage : public IndexStorage {
                        ailego::File::Identity *created_file) {
     const bool writable = !options.read_only;
     if (temporary_) {
-      // The scratch owner holds an exclusive directory and removes its file.
+      // The scratch owner takes over cleanup only after a successful open.
       const int ret = init_index(path, created_file);
       if (ret != 0) return ret;
     } else if (!ailego::File::IsExist(path) && options.create_if_missing) {
@@ -2150,6 +2148,7 @@ class BufferStorage : public IndexStorage {
     }
     *created_file = mapping.file_identity();
     AILEGO_DEFER([&] { mapping.close(); });
+    if (temporary_ && !created_file->valid) return IndexError_OpenFile;
     ret = this->init_version_segment(mapping);
     if (ret != 0) {
       LOG_ERROR(

@@ -21,6 +21,7 @@
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_mapping.h>
 #include "ailego/utility/memory_helper.h"
+#include "index_file_cleanup.h"
 #include "index_file_write_lock.h"
 
 #ifdef __linux__
@@ -182,10 +183,7 @@ int IndexMapping::create_impl(const std::string &path, size_t seg_meta_capacity,
   AILEGO_DEFER([&] {
     if (initialized) return;
     close();
-    if (dir_fd < 0 && exclusive && created.valid &&
-        !ailego::File::DeleteIfSame(path, created)) {
-      LOG_ERROR("Failed to remove incomplete index mapping %s", path.c_str());
-    }
+    if (exclusive) RemoveIncompleteIndexFile(dir_fd, path, created);
   });
   path_ = path;
   seg_meta_capacity_ = seg_meta_capacity;

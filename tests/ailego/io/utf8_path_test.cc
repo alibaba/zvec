@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -72,6 +73,28 @@ TEST_F(Utf8PathTest, MakePath_Chinese) {
 
   ASSERT_TRUE(FileHelper::RemoveDirectory(dir.c_str()));
   EXPECT_FALSE(FileHelper::IsExist(dir.c_str()));
+}
+
+TEST_F(Utf8PathTest, CleanupPreservesReplacedDirectory) {
+  const std::string dir = "cleanup_" + kChinese;
+  const std::string saved = dir + "_original";
+  schedule_cleanup(dir);
+  schedule_cleanup(saved);
+  ASSERT_TRUE(FileHelper::MakePath(dir.c_str()));
+  const auto original = File::IdentifyPath(dir);
+  ASSERT_TRUE(original.valid);
+  static_assert(noexcept(File::DeleteIfSame(dir, original)));
+  static_assert(noexcept(File::DeleteIfSameAt(-1, dir, original, true)));
+  std::filesystem::rename(FileHelper::PathFromUtf8(dir),
+                          FileHelper::PathFromUtf8(saved));
+  ASSERT_TRUE(FileHelper::MakePath(dir.c_str()));
+  const auto replacement = File::IdentifyPath(dir);
+  ASSERT_TRUE(replacement.valid);
+  ASSERT_FALSE(original == replacement);
+  EXPECT_TRUE(File::DeleteIfSameAt(-1, dir, original, /*directory=*/true));
+  EXPECT_TRUE(replacement == File::IdentifyPath(dir));
+  EXPECT_TRUE(File::DeleteIfSameAt(-1, saved, original, /*directory=*/true));
+  EXPECT_FALSE(FileHelper::IsExist(saved.c_str()));
 }
 
 // ---------------------------------------------------------------------------
