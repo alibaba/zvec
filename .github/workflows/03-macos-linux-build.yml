@@ -21,6 +21,11 @@ on:
         required: false
         type: boolean
         default: false
+      save_cache:
+        description: 'Allow saving compiler, Arrow, and pip caches (main warmup only)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -56,15 +61,28 @@ jobs:
           # Avoid slow/broken Homebrew builds on macOS (especially Intel macOS).
           install: ${{ runner.os == 'macOS' && 'binary' || 'detect' }}
           key: ${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}
-          max-size: 600M
-          save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+          # Keep 2G locally on read-only builds so restored archives are not evicted
+          # mid-build; enforce per-platform upload caps only on main cache warmups.
+          max-size: ${{ !(inputs.save_cache && github.ref == 'refs/heads/main') && '2G' || inputs.platform == 'linux-x64' && '450M' || inputs.platform == 'macos-x64' && '250M' || '350M' }}
+          save: ${{ inputs.save_cache && github.ref == 'refs/heads/main' }}
 
       - name: Set up Python
+        id: setup_python
         uses: actions/setup-python@v7
         with:
           python-version: '3.10'
-          cache: 'pip'
-          cache-dependency-path: 'pyproject.toml'
+
+      - name: Compute pip cache directory
+        id: pip_cache_dir
+        run: echo "dir=$(python -m pip cache dir)" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Restore pip cache
+        id: pip_cache_restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.pip_cache_dir.outputs.dir }}
+          key: pip-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('pyproject.toml') }}
 
       - name: Install Linux toolchain packages
         if: runner.os == 'Linux'
@@ -79,8 +97,11 @@ jobs:
 
       - name: Compute Arrow cache key
         id: arrow_rev
+        env:
+          ARROW_PATCH_HASH: ${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}
         run: |
-          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          ARROW_SHA=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)
+          echo "sha=${ARROW_SHA}" >> "$GITHUB_OUTPUT"
           if [[ "${{ runner.os }}" == "macOS" ]]; then
             CXX_BIN="clang++"
             SDK_VER=$(xcrun --show-sdk-version)
@@ -95,14 +116,15 @@ jobs:
           echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
           echo "sdk_ver=${SDK_VER}" >> "$GITHUB_OUTPUT"
           echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+          echo "ARROW_CACHE_KEY=arrow-v2-${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}-${COMPILER_VER}-sdk${SDK_VER}-Release-${ARROW_PATCH_HASH}-${ARROW_SHA}" >> "$GITHUB_ENV"
         shell: bash
 
-      - name: Cache prebuilt Apache Arrow
+      - name: Restore prebuilt Apache Arrow
         id: arrow_cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/zvec-arrow-cache
-          key: arrow-v2-${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}-${{ steps.arrow_rev.outputs.compiler_ver }}-sdk${{ steps.arrow_rev.outputs.sdk_ver }}-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: ${{ env.ARROW_CACHE_KEY }}
 
       - name: Print CPU info
         if: runner.os == 'Linux'
@@ -399,3 +421,32 @@ jobs:
           cd "$GITHUB_WORKSPACE/build"
           ctest -R diskann --output-on-failure --parallel $NPROC
         shell: bash
+
+      - name: Trim ccache before upload
+        if: ${{ success() && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
+
+      - name: Save prebuilt Apache Arrow cache
+        if: >-
+          success() &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.arrow_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: ${{ env.ARROW_CACHE_KEY }}
+
+      - name: Save pip cache
+        if: >-
+          success() &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.pip_cache_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.pip_cache_dir.outputs.dir }}
+          key: pip-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('pyproject.toml') }}

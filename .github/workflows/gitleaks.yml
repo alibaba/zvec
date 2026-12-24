@@ -1,0 +1,112 @@
+name: PR secret scanning
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+# All Git objects are public. No token, PR checkout, or contributor scripts are needed.
+permissions: {}
+
+concurrency:
+  group: gitleaks-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Gitleaks PR scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Fetch the PR history without checking out files
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$PR_NUMBER" =~ ^[0-9]+$ ]]
+          git init -q history
+          # A newly opened PR can trigger this job before its Git ref is visible.
+          for delay in 0 3 8 15 30; do
+            sleep "$delay"
+            if git -C history fetch --quiet --no-tags --no-recurse-submodules \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+              "$BASE_SHA" "+refs/pull/$PR_NUMBER/head:refs/heads/pr" && \
+              [[ "$(git -C history rev-parse refs/heads/pr)" == "$HEAD_SHA" ]]; then
+              break
+            fi
+          done
+          test "$(git -C history rev-parse refs/heads/pr)" = "$HEAD_SHA"
+          git -C history merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null
+          echo "PR commits: $(git -C history rev-list --count "$BASE_SHA..$HEAD_SHA")"
+
+      - name: Verify and install Gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --retry 3 --max-time 90 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            -o gitleaks.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+
+      - name: Check every commit introduced by this PR
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep rules outside the scanned tree. Use built-in detectors as well as project-specific patterns.
+          cat > scan.toml <<'TOML'
+          [extend]
+          useDefault = true
+
+          [[rules]]
+          id = "aliyun-access-key-secret"
+          description = "Alibaba Cloud AccessKey Secret in an assignment"
+          regex = '''(?i)\b(?:alibaba_cloud_access_key_secret|aliyun_access_key_secret|access[_-]?key[_-]?secret)["']?[ \t]*[:=][ \t]*["']?([a-z0-9]{30})\b'''
+          secretGroup = 1
+
+          [[rules]]
+          id = "bailian-api-key"
+          description = "Bailian workspace, subscription, or legacy-style API key"
+          regex = '''\bsk-(?:(?:ws|sp)-[A-Za-z0-9._-]{16,}|[A-Za-z0-9]{20,})'''
+          TOML
+
+          range="$BASE_SHA..$HEAD_SHA"
+          errors=$(mktemp "$RUNNER_TEMP/gitleaks-errors.XXXXXX")
+          trap 'rm -- "$errors"' EXIT
+
+          scan_failed() {
+            echo "::error::Gitleaks could not complete the scan."
+            exit 1
+          }
+
+          scan_range() {
+            local result=0
+            # An absolute config path keeps a tracked scan.toml in scope.
+            ./gitleaks git --config "$PWD/scan.toml" --ignore-gitleaks-allow --no-banner \
+              --redact=100 --exit-code=2 --log-level error \
+              --log-opts="--full-history $1 $range" \
+              history > /dev/null 2>"$errors" || result=$?
+
+            # Git read errors can be logged even when Gitleaks exits successfully.
+            # Never print the raw diagnostics, which may include sensitive content.
+            [[ -f "$errors" && ! -s "$errors" ]] || scan_failed
+            case "$result" in
+              0) return 0 ;;
+              2) echo "::error::Gitleaks detected a potential secret. Remove it from all PR commits and rotate any exposed credentials."
+                 exit 2 ;;
+              *) scan_failed ;;
+            esac
+          }
+
+          # Compare two-parent merges with Git's automatic merge to isolate manual edits.
+          scan_range "--max-parents=2 --diff-merges=remerge"
+
+          # Git cannot remerge octopus merges. Scan those conservatively against parent one.
+          octopus=$(git -C history rev-list --min-parents=3 --max-count=1 "$range" 2>"$errors") || scan_failed
+          [[ ! -s "$errors" ]] || scan_failed
+          if [[ -n "$octopus" ]]; then
+            scan_range "--min-parents=3 --diff-merges=first-parent"
+          fi
+          echo "Gitleaks found no secrets in the PR commits."
