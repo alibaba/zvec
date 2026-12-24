@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
+#include <chrono>
 #include <limits>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/internal/platform.h>
@@ -117,6 +119,46 @@ bool File::TryMemoryUnmapFile(void *addr, size_t len, size_t offset) {
     return false;
   }
   return TryMemoryUnmap(static_cast<char *>(addr) - excess, len + excess);
+}
+
+bool File::create_temporary(std::filesystem::path parent,
+                            TemporaryPath &scratch, std::error_code &error) {
+  if (is_valid() || !scratch.path.empty()) {
+    error = std::make_error_code(std::errc::invalid_argument);
+    return false;
+  }
+#if defined(_WIN32)
+  // Reopening after seal must not depend on the current working directory.
+  if (!parent.is_absolute()) {
+    parent = parent.empty() ? std::filesystem::current_path(error)
+                            : std::filesystem::absolute(parent, error);
+    if (error) return false;
+  }
+#endif
+  // Caller-owned parents can be missing when scratch precedes the index dump.
+  if (!parent.empty()) {
+    std::filesystem::create_directories(parent, error);
+    if (error) return false;
+  }
+  static std::atomic<uint64_t> sequence{0};
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  for (size_t attempt = 0; attempt < 64; ++attempt) {
+    const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
+    const auto name = ".zvec-buffer-build-" + std::to_string(stamp) + "-" +
+                      std::to_string(unique);
+    if (create_scratch_file(parent, name, scratch, error)) {
+      scratch.identity = identity();
+      if (!scratch.identity.valid) {
+        error = std::make_error_code(std::errc::io_error);
+        return false;
+      }
+      error.clear();
+      return true;
+    }
+    if (!scratch.path.empty() || error != std::errc::file_exists) return false;
+  }
+  return false;
 }
 
 #if !defined(_WIN64) && !defined(_WIN32)
@@ -324,7 +366,92 @@ bool File::create_exclusive_at(int dir_fd, const char *path) {
   return true;
 }
 
+bool File::create_scratch_file(const std::filesystem::path &parent,
+                               const std::string &name, TemporaryPath &scratch,
+                               std::error_code &error) {
+  // Keep relative parents relative, even when the cwd exceeds PATH_MAX.
+#if defined(O_SEARCH)
+  constexpr int kAccess = O_SEARCH;
+#elif defined(O_PATH)
+  constexpr int kAccess = O_PATH;
+#else
+  constexpr int kAccess = O_RDONLY;
+#endif
+  auto fail = [&](int code) {
+    error.assign(code, std::generic_category());
+    return false;
+  };
+  scratch.directory = name;
+  auto &parent_fd = scratch.parent_fd;
+  if (parent_fd < 0) {
+    parent_fd = ::open(parent.empty() ? "." : parent.c_str(),
+                       kAccess | O_DIRECTORY | O_CLOEXEC);
+    if (parent_fd < 0) return fail(errno);
+  }
+  auto path = name + "/data";
+  if (::mkdirat(parent_fd, name.c_str(), S_IRWXU) != 0) return fail(errno);
+  scratch.path = std::move(path);
+
+  // Restore owner access under a restrictive umask, preserving inherited
+  // setgid.
+  struct stat st {};
+  const int fd = ::openat(parent_fd, name.c_str(),
+                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  const int open_error = errno;
+  const int status =
+      fd >= 0 ? ::fstat(fd, &st)
+              : ::fstatat(parent_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW);
+  if (status != 0 || !S_ISDIR(st.st_mode)) {
+    const int code = status != 0 ? errno : ENOTDIR;
+    if (fd >= 0) ::close(fd);
+    return fail(code);
+  }
+  // Even on EMFILE the identity is needed to roll back the empty directory.
+  scratch.directory_identity = {static_cast<uint64_t>(st.st_dev),
+                                static_cast<uint64_t>(st.st_ino), true};
+  const mode_t desired = (st.st_mode & S_ISGID) | S_IRWXU;
+  if (fd >= 0) {
+    const bool ok =
+        (st.st_mode & S_IRWXU) == S_IRWXU || ::fchmod(fd, desired) == 0;
+    const int code = errno;
+    ::close(fd);
+    if (!ok) return fail(code);
+  } else {
+    if (open_error != EACCES) return fail(open_error);
+    if (::fchmodat(parent_fd, name.c_str(), desired, 0) != 0)
+      return fail(errno);
+  }
+  if (!create_exclusive_at(parent_fd, scratch.path.c_str())) return fail(errno);
+  return true;
+}
+
+void File::UnlinkTemporary(TemporaryPath &scratch,
+                           bool final_attempt) noexcept {
+  // Only transient errors keep an identity for a teardown retry.
+  if (scratch.identity.valid &&
+      DeleteIfSameAt(scratch.parent_fd, scratch.path, scratch.identity)) {
+    scratch.identity = {};
+  }
+  if (!scratch.identity.valid && scratch.directory_identity.valid &&
+      DeleteIfSameAt(scratch.parent_fd, scratch.directory,
+                     scratch.directory_identity, /*directory=*/true)) {
+    scratch.directory_identity = {};
+  }
+  if (scratch.parent_fd >= 0 &&
+      (final_attempt || !scratch.directory_identity.valid)) {
+    ::close(scratch.parent_fd);
+    scratch.parent_fd = -1;
+  }
+}
+
+void File::detach_temporary(TemporaryPath &scratch,
+                            bool final_attempt) noexcept {
+  UnlinkTemporary(scratch, final_attempt);
+  close();
+}
+
 bool File::open_at(int dir_fd, const char *path, bool rdonly, bool direct) {
+  if (dir_fd == -1) return open(path, rdonly, direct);
   ailego_false_if_false(native_handle_ == File::InvalidHandle && dir_fd >= 0 &&
                         path);
   int flags = (rdonly ? O_RDONLY : O_RDWR) | O_CLOEXEC;
@@ -700,21 +827,29 @@ bool File::create_exclusive(const char *path) {
   return true;
 }
 
-bool File::create_temporary(const std::filesystem::path &path,
-                            std::error_code &error) {
-  if (is_valid() || path.empty()) {
-    error = std::make_error_code(std::errc::invalid_argument);
-    return false;
-  }
+bool File::create_scratch_file(const std::filesystem::path &parent,
+                               const std::string &name, TemporaryPath &scratch,
+                               std::error_code &error) {
+  const auto path = parent / name;
+  auto utf8 = FileHelper::PathToUtf8(path);
   native_handle_ = CreateExclusiveFile(
       path.c_str(), FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE);
   if (!is_valid()) {
     error.assign(static_cast<int>(::GetLastError()), std::system_category());
     return false;
   }
-  error.clear();
+  scratch.path = std::move(utf8);
   read_only_ = false;
   return true;
+}
+
+void File::detach_temporary(TemporaryPath &, bool final_attempt) noexcept {
+  // The delete-on-close handle must survive the writer-to-reader transition.
+  if (final_attempt) close();
+}
+
+bool File::open_at(int dir_fd, const char *path, bool rdonly, bool direct) {
+  return dir_fd == -1 && open(path, rdonly, direct);
 }
 
 File::Identity File::Identify(NativeHandle handle) {

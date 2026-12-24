@@ -117,22 +117,38 @@ class ZVEC_AILEGO_API File {
   //! Create an empty file only when the path is unused.
   bool create_exclusive(const char *path);
 
-#if defined(_WIN32)
-  //! Exclusively create scratch storage. Keep this handle until the last
-  //! reopen. All other opens must allow shared deletion.
-  bool create_temporary(const std::filesystem::path &path,
-                        std::error_code &error);
+  // Only scratch files need a name and a directory anchor during admission.
+  struct TemporaryPath {
+    TemporaryPath() = default;
+    TemporaryPath(const TemporaryPath &) = delete;
+    TemporaryPath &operator=(const TemporaryPath &) = delete;
+    std::string path;
+    int parent_fd{-1};
+    Identity identity;
+#if !defined(_WIN32)
+    std::string directory;
+    Identity directory_identity;
+    ~TemporaryPath() {
+      if (parent_fd >= 0) UnlinkTemporary(*this, true);
+    }
 #endif
+  };
+
+  //! Create exclusive scratch storage. Keep the owner through all reopens.
+  bool create_temporary(std::filesystem::path parent, TemporaryPath &scratch,
+                        std::error_code &error);
+  //! Detach after opening the I/O channels. Retry on teardown before close.
+  void detach_temporary(TemporaryPath &scratch, bool final_attempt) noexcept;
 
   //! Open a local file
   bool open(const char *path, bool rdonly, bool direct);
 
+  //! Open relative to an anchor, or use an ordinary path for -1.
+  bool open_at(int dir_fd, const char *path, bool rdonly, bool direct);
+
 #if !defined(_WIN32)
   //! Create an empty file relative to an open directory descriptor.
   bool create_exclusive_at(int dir_fd, const char *path);
-
-  //! Open a local file relative to an open directory descriptor.
-  bool open_at(int dir_fd, const char *path, bool rdonly, bool direct);
 #endif
 
   //! Close the local file
@@ -361,6 +377,14 @@ class ZVEC_AILEGO_API File {
   File &operator=(const File &) = delete;
 
  private:
+#if !defined(_WIN32)
+  static void UnlinkTemporary(TemporaryPath &scratch,
+                              bool final_attempt) noexcept;
+#endif
+  bool create_scratch_file(const std::filesystem::path &parent,
+                           const std::string &name, TemporaryPath &scratch,
+                           std::error_code &error);
+
   //! Members
   NativeHandle native_handle_;
   bool read_only_;

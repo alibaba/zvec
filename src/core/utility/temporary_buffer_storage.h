@@ -13,9 +13,6 @@
 // limitations under the License.
 #pragma once
 
-#include <atomic>
-#include <cerrno>
-#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -28,12 +25,6 @@
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_storage.h>
-
-#if !defined(_WIN32)
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 namespace zvec::core {
 
@@ -164,7 +155,7 @@ class TemporaryBufferStorage {
   using BeforeReopenHook = void (*)(const std::string &path);
   static ZVEC_CORE_API BeforeReopenHook &before_reopen_hook();
 #else
-  // Test-only hook invoked after open_temporary() and before the early unlink.
+  // Test-only hook invoked after open and before the early unlink.
   using BeforeEarlyUnlinkHook = void (*)(int parent_fd,
                                          const std::string &directory_name,
                                          const std::string &relative_path);
@@ -175,10 +166,7 @@ class TemporaryBufferStorage {
 #endif
 
   ~TemporaryBufferStorage() {
-#if !defined(_WIN32)
-    // Retry before dropping the descriptors that keep the inode alive.
-    cleanup(/*final_attempt=*/true);
-#endif
+    temporary_file_.detach_temporary(scratch_, /*final_attempt=*/true);
     segment_.reset();
     if (storage_) storage_->close();
     storage_.reset();
@@ -220,184 +208,38 @@ class TemporaryBufferStorage {
  private:
   TemporaryBufferStorage() = default;
 
-#if defined(_WIN32)
-  ZVEC_CORE_API int open_temporary_file(const std::string &path);
-#else
-  // Forget a missing or replaced name permanently. Only transient errors
-  // keep the original identity and parent descriptor for a teardown retry.
-  void cleanup(bool final_attempt) noexcept {
-    if (identity_.valid &&
-        ailego::File::DeleteIfSameAt(parent_fd_, path_, identity_)) {
-      identity_ = {};
-    }
-    if (!identity_.valid && directory_identity_.valid &&
-        ailego::File::DeleteIfSameAt(parent_fd_, directory_,
-                                     directory_identity_,
-                                     /*directory=*/true)) {
-      directory_identity_ = {};
-    }
-    if (parent_fd_ >= 0 && (final_attempt || !directory_identity_.valid)) {
-      ::close(parent_fd_);
-      parent_fd_ = -1;
-    }
-  }
-#endif
+  ZVEC_CORE_API int open_temporary_file();
 
   int init(const std::string &prefix, bool *directory_unwritable) {
-    // FileDumper normally creates the output's parent directories. Scratch is
-    // needed before dump, so preserve that behavior here, including UTF-8
-    // paths on Windows. These caller-owned parents are never removed by us.
     auto parent = ailego::FileHelper::PathFromUtf8(prefix).parent_path();
     std::error_code error;
-#if defined(_WIN32)
-    // Keep subsequent opens tied to the original working directory.
-    if (!parent.is_absolute()) {
-      parent = parent.empty() ? std::filesystem::current_path(error)
-                              : std::filesystem::absolute(parent, error);
-      if (error) return IndexError_OpenFile;
-    }
-    std::filesystem::create_directories(parent, error);
-    if (error) {
-      if (directory_unwritable && (error == std::errc::permission_denied ||
-                                   error == std::errc::read_only_file_system)) {
+    if (!temporary_file_.create_temporary(std::move(parent), scratch_, error)) {
+      if (directory_unwritable &&
+          (error == std::errc::permission_denied ||
+           error == std::errc::operation_not_permitted ||
+           error == std::errc::read_only_file_system)) {
         *directory_unwritable = true;
       }
-      return IndexError_OpenFile;
+      return scratch_.path.empty() ? IndexError_OpenFile
+                                   : IndexError_CreateFile;
     }
-#else
-    // Keep relative parents relative on POSIX so deeply nested working
-    // directories (> PATH_MAX) do not fail with ENAMETOOLONG. All scratch
-    // operations use parent_fd_ directly.
-    if (!parent.empty()) {
-      std::filesystem::create_directories(parent, error);
-      if (error) {
-        if (directory_unwritable &&
-            (error == std::errc::permission_denied ||
-             error == std::errc::read_only_file_system)) {
-          *directory_unwritable = true;
-        }
-        return IndexError_OpenFile;
-      }
-    }
-    // Search permission is sufficient when the platform supports it.
-#if defined(O_SEARCH)
-    constexpr int kAccess = O_SEARCH;
-#elif defined(O_PATH)
-    constexpr int kAccess = O_PATH;
-#else
-    constexpr int kAccess = O_RDONLY;
-#endif
-    const char *open_parent = parent.empty() ? "." : parent.c_str();
-    parent_fd_ = ::open(open_parent, kAccess | O_DIRECTORY | O_CLOEXEC);
-    if (parent_fd_ == -1) {
-      if (directory_unwritable && (errno == EACCES || errno == EPERM)) {
-        *directory_unwritable = true;
-      }
-      return IndexError_OpenFile;
+    storage_ = IndexFactory::CreateStorage("BufferStorage");
+    if (!storage_) return IndexError_NoExist;
+    int ret = storage_->init(ailego::Params{});
+    if (ret != 0) return ret;
+    ret = open_temporary_file();
+    if (ret != 0) return ret;
+#if !defined(_WIN32)
+    if (auto *hook = before_early_unlink_hook()) {
+      hook(scratch_.parent_fd, scratch_.directory, scratch_.path);
     }
 #endif
-    static std::atomic<uint64_t> sequence{0};
-    const auto stamp =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    for (size_t attempt = 0; attempt < 64; ++attempt) {
-      const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
-      auto name = ".zvec-buffer-build-" + std::to_string(stamp) + "-" +
-                  std::to_string(unique);
-#if defined(_WIN32)
-      const auto native = parent / name;
-      const auto path = ailego::FileHelper::PathToUtf8(native);
-      if (!temporary_file_.create_temporary(native, error)) {
-        if (error == std::errc::file_exists) continue;
-        if (directory_unwritable &&
-            (error == std::errc::permission_denied ||
-             error == std::errc::read_only_file_system)) {
-          *directory_unwritable = true;
-        }
-        return IndexError_OpenFile;
-      }
-#else
-      auto path = name + "/data";
-      const bool created = ::mkdirat(parent_fd_, name.c_str(), S_IRWXU) == 0;
-      if (!created && errno != EEXIST) {
-        if (directory_unwritable &&
-            (errno == EACCES || errno == EPERM || errno == EROFS)) {
-          *directory_unwritable = true;
-        }
-        return IndexError_OpenFile;
-      }
-      if (!created) continue;
-      // Ensure owner rwx on the private staging directory regardless of
-      // process umask (e.g. umask 0200), while preserving any inherited
-      // S_ISGID bit from a setgid parent directory.
-      struct stat dir_st {};
-      bool dir_chmod_ok = false;
-      const int dir_fd =
-          ::openat(parent_fd_, name.c_str(),
-                   O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-      if (dir_fd >= 0) {
-        if (::fstat(dir_fd, &dir_st) == 0) {
-          const mode_t desired = (dir_st.st_mode & S_ISGID) | S_IRWXU;
-          dir_chmod_ok = ((dir_st.st_mode & S_IRWXU) == S_IRWXU) ||
-                         (::fchmod(dir_fd, desired) == 0);
-        }
-        ::close(dir_fd);
-      } else {
-        // Capture the directory identity for rollback even on EMFILE.
-        const bool permission_denied = errno == EACCES;
-        if (::fstatat(parent_fd_, name.c_str(), &dir_st, AT_SYMLINK_NOFOLLOW) !=
-                0 ||
-            !S_ISDIR(dir_st.st_mode)) {
-          return IndexError_CreateFile;
-        }
-        if (permission_denied) {
-          const mode_t desired = (dir_st.st_mode & S_ISGID) | S_IRWXU;
-          dir_chmod_ok =
-              (::fchmodat(parent_fd_, name.c_str(), desired, 0) == 0);
-        }
-      }
-      if (S_ISDIR(dir_st.st_mode)) {
-        directory_identity_ = {static_cast<uint64_t>(dir_st.st_dev),
-                               static_cast<uint64_t>(dir_st.st_ino), true};
-      }
-      directory_ = std::move(name);
-      path_ = std::move(path);
-      if (!dir_chmod_ok) return IndexError_CreateFile;
-#endif
-      storage_ = IndexFactory::CreateStorage("BufferStorage");
-      if (!storage_) return IndexError_NoExist;
-      int ret = storage_->init(ailego::Params{});
-      if (ret != 0) return ret;
-#if defined(_WIN32)
-      return open_temporary_file(path);
-#else
-      ret = storage_->open_temporary(path_, parent_fd_);
-      if (ret != 0) return ret;
-      // The open verified this descriptor against the exclusively created file.
-      const int fd = storage_->vec_buffer_pool()->file_descriptor();
-      identity_ = ailego::File::Identify(fd);
-      if (!identity_.valid) return IndexError_OpenFile;
-      if (auto *hook = before_early_unlink_hook()) {
-        hook(parent_fd_, directory_, path_);
-      }
-      // Unlink while the BufferStorage descriptors are open so abnormal exit
-      // cannot leave scratch files behind. BufferStorage never reopens by path.
-      cleanup(/*final_attempt=*/false);
-      return 0;
-#endif
-    }
-    return IndexError_OpenFile;
+    temporary_file_.detach_temporary(scratch_, /*final_attempt=*/false);
+    return 0;
   }
 
-#if defined(_WIN32)
-  // The delete-on-close handle must survive the gap between writer and reader.
   ailego::File temporary_file_;
-#else
-  int parent_fd_{-1};
-  std::string directory_;
-  std::string path_;
-  ailego::File::Identity directory_identity_;
-  ailego::File::Identity identity_;
-#endif
+  ailego::File::TemporaryPath scratch_;
   IndexStorage::Pointer storage_;
   IndexStorage::Segment::Pointer segment_;
   size_t size_{0};

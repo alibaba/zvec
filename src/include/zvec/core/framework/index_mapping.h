@@ -121,11 +121,10 @@ class IndexMapping {
   //! Create a new index file relative to an open directory descriptor.
   int create_exclusive_at(int dir_fd, const std::string &path,
                           size_t segs_size);
-#else
-  //! Initialize only the empty file held by the delete-on-close owner.
-  int init_temporary(const std::string &path, size_t segs_size,
-                     const ailego::File::Identity &owner);
 #endif
+  //! Initialize only the empty file held by the temporary owner.
+  int init_temporary(const std::string &path, size_t segs_size,
+                     const ailego::File::Identity &owner, int dir_fd = -1);
 
   ailego::File::Identity file_identity() const {
     return file_.identity();
@@ -209,7 +208,8 @@ class IndexMapping {
   friend class HnswBuildDumper;
 
   int create_impl(const std::string &path, size_t seg_meta_capacity,
-                  bool exclusive, int dir_fd = -1);
+                  bool exclusive, int dir_fd = -1,
+                  const ailego::File::Identity *owner = nullptr);
   void reset_mappings();
   static void unmap_segment(SegmentInfo &segment_info);
   int check_backing_file();

@@ -173,28 +173,22 @@ int IndexMapping::create_exclusive_at(int dir_fd, const std::string &path,
   if (ret == 0) swap(candidate);
   return ret;
 }
-#else
-int IndexMapping::init_temporary(const std::string &path,
-                                 size_t seg_meta_capacity,
-                                 const ailego::File::Identity &owner) {
-  IndexMapping candidate;
-  // Never truncate or initialize a replacement at the scratch path.
-  if (!candidate.file_.open(path, false) ||
-      !(candidate.file_identity() == owner) || candidate.file_.size() != 0) {
-    return IndexError_OpenFile;
-  }
-  candidate.path_ = path;
-  candidate.seg_meta_capacity_ = seg_meta_capacity;
-  const int ret = candidate.init_meta_section();
-  if (ret != 0) return ret;
-  candidate.backing_file_size_ = candidate.file_.size();
-  swap(candidate);
-  return 0;
-}
 #endif
 
+int IndexMapping::init_temporary(const std::string &path,
+                                 size_t seg_meta_capacity,
+                                 const ailego::File::Identity &owner,
+                                 int dir_fd) {
+  IndexMapping candidate;
+  const int ret =
+      candidate.create_impl(path, seg_meta_capacity, false, dir_fd, &owner);
+  if (ret == 0) swap(candidate);
+  return ret;
+}
+
 int IndexMapping::create_impl(const std::string &path, size_t seg_meta_capacity,
-                              bool exclusive, int dir_fd) try {
+                              bool exclusive, int dir_fd,
+                              const ailego::File::Identity *owner) try {
   close();
   ailego::File::Identity created;
   bool initialized = false;
@@ -209,14 +203,19 @@ int IndexMapping::create_impl(const std::string &path, size_t seg_meta_capacity,
 
   // write() & copying to mmap() will auto extend the file size
   bool opened = false;
+  if (owner) {
+    // Validate the actual handle before writing any metadata.
+    opened = file_.open_at(dir_fd, path.c_str(), false, false);
+    if (!opened || !(file_identity() == *owner) || file_.size() != 0) {
+      return IndexError_OpenFile;
+    }
+  }
 #if !defined(_WIN32)
-  if (dir_fd >= 0) {
+  else if (dir_fd >= 0) {
     opened = file_.create_exclusive_at(dir_fd, path.c_str());
-  } else
-#else
-  (void)dir_fd;
+  }
 #endif
-  {
+  else {
     opened = exclusive ? file_.create_exclusive(path.c_str())
                        : file_.create(path.c_str(), 0);
   }
@@ -226,7 +225,7 @@ int IndexMapping::create_impl(const std::string &path, size_t seg_meta_capacity,
     return IndexError_CreateFile;
   }
   if (exclusive) created = file_identity();
-  huge_page_ = dir_fd < 0 && ishugetlbfs(path);
+  huge_page_ = !owner && dir_fd < 0 && ishugetlbfs(path);
   const int ret =
       huge_page_ ? init_hugepage_meta_section() : init_meta_section();
   initialized = ret == 0;

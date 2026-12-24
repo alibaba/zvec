@@ -1530,7 +1530,6 @@ class BufferStorage : public IndexStorage {
     if (sealed_) return IndexError_NoReady;
     BufferStorage candidate;
     candidate.temporary_ = temporary_;
-    candidate.temporary_parent_fd_ = temporary_parent_fd_;
     candidate.segment_meta_capacity_ = segment_meta_capacity_;
     AllShardsExclusiveLatch latch(mapping_shards_);
     if (has_prepared_writes()) return IndexError_Runtime;
@@ -1544,7 +1543,7 @@ class BufferStorage : public IndexStorage {
     AILEGO_DEFER([&] {
       if (created_file.valid && !published) {
         candidate.close_index(/*force=*/true);
-        RemoveIncompleteIndexFile(temporary_parent_fd_, path, created_file);
+        RemoveIncompleteIndexFile(-1, path, created_file);
       }
     });
     ret = candidate.open_unpublished(path, options, &created_file);
@@ -1666,11 +1665,12 @@ class BufferStorage : public IndexStorage {
   }
 
   int open_unpublished(const std::string &path, const OpenOptions &options,
-                       ailego::File::Identity *created_file) {
+                       ailego::File::Identity *created_file,
+                       const ailego::File *owner = nullptr,
+                       int parent_fd = -1) {
     const bool writable = !options.read_only;
     if (temporary_) {
-      // Windows already owns the file. POSIX creates it relative to the parent.
-      const int ret = init_index(path, created_file);
+      const int ret = init_index(path, created_file, parent_fd);
       if (ret != 0) return ret;
     } else if (!ailego::File::IsExist(path) && options.create_if_missing) {
       ailego::File::Identity private_identity;
@@ -1695,21 +1695,12 @@ class BufferStorage : public IndexStorage {
     }
 
     const auto &io_path = staged_file_ ? staged_file_->path() : path;
-    ailego::File locked_file;
-    bool locked_open = false;
-    if (writable) {
-#if !defined(_WIN32)
-      locked_open = temporary_parent_fd_ >= 0
-                        ? locked_file.open_at(temporary_parent_fd_,
-                                              io_path.c_str(), false, false)
-                        : locked_file.open(io_path.c_str(), false, false);
-#else
-      locked_open = locked_file.open(io_path.c_str(), false, false);
-#endif
-      if (!locked_open) {
-        return IndexError_OpenFile;
-      }
+    // Scratch already has a writable handle. Reuse it for the admission lock.
+    ailego::File opened_file;
+    if (writable && !owner && !opened_file.open(io_path, false)) {
+      return IndexError_OpenFile;
     }
+    const auto &locked_file = owner ? *owner : opened_file;
     IndexFileWriteLock file_lock(locked_file.native_handle());
     if (writable) {
       const int status = file_lock.try_lock();
@@ -1717,8 +1708,7 @@ class BufferStorage : public IndexStorage {
     }
     try {
       auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
-          io_path, writable, temporary_ || staged_file_ != nullptr,
-          temporary_parent_fd_);
+          io_path, writable, temporary_ || staged_file_ != nullptr, parent_fd);
       if (temporary_) candidate_pool->discard_on_close();
       const auto identity = FileIdentity(candidate_pool->file_descriptor());
       if ((created_file->valid && !(identity == *created_file)) ||
@@ -2053,26 +2043,17 @@ class BufferStorage : public IndexStorage {
   // Rebind the optional segment only after the writer can be retired.
   int seal_temporary(const char *segment_id, Segment::Pointer &segment);
 
-#if defined(_WIN32)
-  int open_temporary_file(const std::string &path,
-                          ailego::File::Identity owner) {
+  int open_temporary_file(const ailego::File &file,
+                          const ailego::File::TemporaryPath &scratch) {
     // This storage is fresh and unpublished. The caller owns rollback even
     // when mapping or pool admission fails.
     temporary_ = true;
-    file_name_ = path;
-    return open_unpublished(path, OpenOptions{true, false}, &owner);
+    file_name_ = scratch.path;
+    auto owner = scratch.identity;
+    return open_unpublished(scratch.path, OpenOptions{true, false}, &owner,
+                            &file, scratch.parent_fd);
   }
-#else
- private:
-  int open_temporary(const std::string &path, int parent_fd = -1) override {
-    temporary_ = true;
-    temporary_parent_fd_ = parent_fd;
-    AILEGO_DEFER([&] { temporary_parent_fd_ = -1; });
-    return open(path, true);
-  }
-#endif
 
- public:
   //! Append a segment into storage
   int append(const std::string &id, size_t size) override {
     return this->append_segment(id, size);
@@ -2139,23 +2120,13 @@ class BufferStorage : public IndexStorage {
   }
 
   //! Create an index compatible with the mmap storage format.
-  int init_index(const std::string &path,
-                 ailego::File::Identity *created_file) {
+  int init_index(const std::string &path, ailego::File::Identity *created_file,
+                 int parent_fd = -1) {
     IndexMapping mapping;
-    int ret = 0;
-#if !defined(_WIN32)
-    if (temporary_parent_fd_ >= 0) {
-      ret = mapping.create_exclusive_at(temporary_parent_fd_, path,
-                                        segment_meta_capacity_);
-    } else
-#else
-    if (temporary_) {
-      ret = mapping.init_temporary(path, segment_meta_capacity_, *created_file);
-    } else
-#endif
-    {
-      ret = mapping.create_exclusive(path, segment_meta_capacity_);
-    }
+    int ret = temporary_
+                  ? mapping.init_temporary(path, segment_meta_capacity_,
+                                           *created_file, parent_fd)
+                  : mapping.create_exclusive(path, segment_meta_capacity_);
     if (ret != 0) {
       LOG_ERROR(
           "BufferStorage failed to create index file: path[%s], errno[%d]",
@@ -2915,7 +2886,6 @@ class BufferStorage : public IndexStorage {
   bool temporary_{false};
   // Set once under exclusive access. Closing the reader never permits reopen.
   bool sealed_{false};
-  int temporary_parent_fd_{-1};
   ailego::VecBufferPoolHandle::Pointer buffer_pool_handle_{nullptr};
 
   // Segment metadata capacity written by init_index().
@@ -3027,13 +2997,13 @@ int BufferStorage::seal_temporary(const char *segment_id,
   return IndexError_OpenFile;
 }
 
-#if defined(_WIN32)
-int TemporaryBufferStorage::open_temporary_file(const std::string &path) {
+int TemporaryBufferStorage::open_temporary_file() {
   auto *store = dynamic_cast<BufferStorage *>(storage_.get());
   if (!store) return IndexError_NoReady;
-  return store->open_temporary_file(path, temporary_file_.identity());
+  return store->open_temporary_file(temporary_file_, scratch_);
 }
 
+#if defined(_WIN32)
 TemporaryBufferStorage::BeforeReopenHook &
 TemporaryBufferStorage::before_reopen_hook() {
   static thread_local BeforeReopenHook hook = nullptr;

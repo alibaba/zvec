@@ -21,6 +21,7 @@
 #if !defined(_WIN32)
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 #include <filesystem>
@@ -352,27 +353,37 @@ TEST_F(BufferStorageWriteTest, SealClosesStorageWhenReparseFails) {
   EXPECT_EQ(IndexError_NoReady, scratch->storage()->open(file_path_, true));
 }
 
-#if defined(_WIN32)
 TEST_F(BufferStorageWriteTest, TemporaryMappingRejectsReplacementBeforeWrite) {
+  namespace fs = std::filesystem;
+  const auto root = ailego::FileHelper::PathFromUtf8(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  AILEGO_DEFER([&] {
+    std::error_code error;
+    fs::remove_all(root, error);
+  });
   ailego::File owner, replacement;
-  const auto path = ailego::FileHelper::PathFromUtf8(file_path_);
+  ailego::File::TemporaryPath scratch;
   std::error_code error;
-  ASSERT_TRUE(owner.create_temporary(path, error));
-  const auto original = owner.identity();
-  ASSERT_TRUE(original.valid);
+  ASSERT_TRUE(owner.create_temporary(root, scratch, error));
+  const auto path = root / ailego::FileHelper::PathFromUtf8(scratch.path);
   auto saved = path;
-  saved += L".original";
-  std::filesystem::rename(path, saved);
-  ASSERT_TRUE(replacement.create_exclusive(file_path_.c_str()));
+  saved += ".original";
+  fs::rename(path, saved);
+  const auto name = ailego::FileHelper::PathToUtf8(path);
+  ASSERT_TRUE(replacement.create_exclusive(name.c_str()));
   IndexMapping mapping;
   EXPECT_EQ(IndexError_OpenFile,
-            mapping.init_temporary(file_path_, 4096, original));
+            mapping.init_temporary(scratch.path, 4096, scratch.identity,
+                                   scratch.parent_fd));
   EXPECT_EQ(0u, replacement.size());
-  owner.close();
-  EXPECT_FALSE(std::filesystem::exists(saved));
-  EXPECT_TRUE(replacement.identity() == ailego::File::IdentifyPath(file_path_));
+  owner.detach_temporary(scratch, true);
+  EXPECT_TRUE(replacement.identity() == ailego::File::IdentifyPath(name));
+#if defined(_WIN32)
+  EXPECT_FALSE(fs::exists(saved));
+#endif
 }
 
+#if defined(_WIN32)
 #if GTEST_HAS_DEATH_TEST
 TEST_F(BufferStorageWriteTest, TemporaryFileRemovedOnProcessExit) {
   namespace fs = std::filesystem;
