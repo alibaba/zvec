@@ -129,6 +129,13 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
     if (empty_.load(std::memory_order_acquire)) {
       return 0;
     }
+    // Fast path: ids form a contiguous ascending range [front, back] (no gaps,
+    // no duplicates). This is the common case for a write segment's doc_ids_
+    // (and streaming-prefix deletes); a single rank difference replaces the
+    // O(N) per-id lookup with an O(N/65536) container walk.
+    if (!ids.empty() && ids.back() - ids.front() == ids.size() - 1) {
+      return range_count(ids.front(), ids.back());
+    }
     return bitmap_.count_present(ids);
   }
 
