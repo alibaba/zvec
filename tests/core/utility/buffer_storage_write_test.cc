@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #if !defined(_WIN32)
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -348,6 +349,43 @@ TEST_F(BufferStorageWriteTest, SealRejectsAndPreservesReplacementFile) {
   EXPECT_TRUE(replacement == ailego::File::IdentifyPath(path));
 }
 #else
+#if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__)
+TEST_F(BufferStorageWriteTest, TemporaryDirectoryCleanupOnEmfile) {
+  const auto run = [this] {
+    namespace fs = std::filesystem;
+    struct rlimit original {};
+    ASSERT_EQ(0, ::getrlimit(RLIMIT_NOFILE, &original));
+    ASSERT_TRUE(fs::create_directory(file_path_));
+    AILEGO_DEFER([&] {
+      ::setrlimit(RLIMIT_NOFILE, &original);
+      std::error_code error;
+      fs::remove_all(file_path_, error);
+    });
+    // dup returns the lowest free descriptor. Leave just that slot for the
+    // parent so mkdirat succeeds but opening the new directory hits EMFILE.
+    const int slot = ::dup(STDERR_FILENO);
+    ASSERT_GE(slot, 0);
+    auto limit = original;
+    limit.rlim_cur = static_cast<rlim_t>(slot) + 1;
+    ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &limit));
+    ASSERT_EQ(0, ::close(slot));
+    for (int i = 0; i < 3; ++i) {
+      TemporaryBufferStorage::Pointer scratch;
+      ASSERT_EQ(IndexError_CreateFile, TemporaryBufferStorage::CreateEmpty(
+                                           file_path_ + "/scratch", &scratch));
+    }
+    EXPECT_TRUE(fs::is_empty(file_path_));
+  };
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        run();
+        std::_Exit(HasFailure() ? 1 : 0);
+      },
+      testing::ExitedWithCode(0), "");
+}
+#endif
+
 TEST_F(BufferStorageWriteTest, TemporaryUnlinkPreservesReplacement) {
   namespace fs = std::filesystem;
   const fs::path root(file_path_);

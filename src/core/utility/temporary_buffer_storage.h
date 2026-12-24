@@ -353,10 +353,15 @@ class TemporaryBufferStorage {
                          (::fchmod(dir_fd, desired) == 0);
         }
         ::close(dir_fd);
-      } else if (errno == EACCES) {
-        if (::fstatat(parent_fd_, name.c_str(), &dir_st, AT_SYMLINK_NOFOLLOW) ==
-                0 &&
-            S_ISDIR(dir_st.st_mode)) {
+      } else {
+        // Capture the directory identity for rollback even on EMFILE.
+        const bool permission_denied = errno == EACCES;
+        if (::fstatat(parent_fd_, name.c_str(), &dir_st, AT_SYMLINK_NOFOLLOW) !=
+                0 ||
+            !S_ISDIR(dir_st.st_mode)) {
+          return IndexError_CreateFile;
+        }
+        if (permission_denied) {
           const mode_t desired = (dir_st.st_mode & S_ISGID) | S_IRWXU;
           dir_chmod_ok =
               (::fchmodat(parent_fd_, name.c_str(), desired, 0) == 0);
