@@ -455,6 +455,14 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
     }
 
     if (pred) {
+      // Only re-check max_id against `view_rows` when `doc_count` did not
+      // already prove `max_id < doc_count <= view_rows`.
+      if (!(doc_count > 0 && view_rows >= doc_count)) {
+        auto view_range = validate_invert_max_id(*inv, view_rows);
+        if (!view_range.ok()) {
+          return view_range;
+        }
+      }
       int64_t batch_rows[64];
       bool batch_matches[64];
       size_t batch_len = 0;
@@ -476,13 +484,6 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
         return collector.status.ok() && collector.remaining() > 0;
       };
       auto visit = [&](uint64_t id) -> bool {
-        if (id >= view_rows ||
-            id > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-          collector.status = Status::InternalError(
-              "Inverted candidate row ID out of range: id=", id,
-              " num_rows=", view_rows);
-          return false;
-        }
         if (del_ptr && del_ptr->is_filtered(id)) {
           return true;
         }
@@ -1006,23 +1007,13 @@ Status execute_scalar_impl(const CollectionSchema &schema,
     return Status::OK();
   }
 
-  // Validate requested vector indexers up front before lazy early-stop so
-  // invalid-argument errors are still surfaced consistently.
-  if (out_docs && base_query_info->is_include_vector()) {
-    for (const auto &seg : segments) {
-      for (const auto &vec_field : base_query_info->selected_vector_fields()) {
-        if (!seg->get_combined_vector_indexer(vec_field.field_name)) {
-          return Status::InvalidArgument("vector indexer not found:",
-                                         vec_field.field_name);
-        }
-      }
-    }
+  const bool has_base_invert = base_query_info->invert_cond() != nullptr;
+  Optimizer::Ptr optimizer;
+  if (has_base_invert) {
+    optimizer = InvertCondOptimizer::CreateInvertCondOptimizer(
+        const_cast<CollectionSchema *>(&schema));
   }
-
-  auto optimizer = InvertCondOptimizer::CreateInvertCondOptimizer(
-      const_cast<CollectionSchema *>(&schema));
-  const bool clone_per_segment =
-      (segments.size() > 1) && (base_query_info->invert_cond() != nullptr);
+  const bool clone_per_segment = (segments.size() > 1) && has_base_invert;
   // Cache ONLY the unbound base Arrow expression for non-rewritten segments.
   std::optional<cp::Expression> cached_base_filter;
 
@@ -1051,8 +1042,8 @@ Status execute_scalar_impl(const CollectionSchema &schema,
   constexpr uint64_t kParallelScalarMinRows = 65536;
   constexpr size_t kParallelDocMaxRemaining = 10000;
   auto *pool = GlobalResource::Instance().query_thread_pool();
-  const bool has_predicate = (base_query_info->filter_cond() != nullptr) ||
-                             (base_query_info->invert_cond() != nullptr);
+  const bool has_predicate =
+      (base_query_info->filter_cond() != nullptr) || has_base_invert;
   const bool can_parallel = (segments.size() > 1) && has_predicate && pool &&
                             pool->count() > 1 && pool->indexof_this() < 0;
 
@@ -1060,22 +1051,26 @@ Status execute_scalar_impl(const CollectionSchema &schema,
     return run_serial_range(segments.size());
   }
 
-  uint64_t total_docs = 0;
-  for (const auto &seg : segments) {
-    total_docs += seg->doc_count_snapshot();
-  }
-  if (total_docs < kParallelScalarMinRows) {
-    return run_serial_range(segments.size());
-  }
+  auto meets_parallel_row_threshold = [&]() -> bool {
+    uint64_t total_docs = 0;
+    for (const auto &seg : segments) {
+      total_docs += seg->doc_count_snapshot();
+      if (total_docs >= kParallelScalarMinRows) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   size_t end = segments.size();
   size_t window = pool->count() * 4;
 
-  // For normal bounded queries, probe the newest segment inline first so
+  // For normal bounded queries, probe the newest segment inline FIRST so
   // selective queries that satisfy `topn` in one segment pay zero thread
-  // dispatch overhead. For `delete_by_filter` (`out_doc_ids`), all segments
-  // must be scanned anyway so dispatch immediately across work-stealing workers
-  // to avoid per-wave barrier stalls on heterogeneous cores.
+  // dispatch and zero doc_count_snapshot() locks on older segments. For
+  // `delete_by_filter` (`out_doc_ids`), all segments must be scanned anyway so
+  // dispatch immediately across work-stealing workers once the row threshold
+  // is met.
   if (out_docs != nullptr) {
     auto first_plan = prepare_scalar_segment(
         schema, segments[end - 1], base_query_info, clone_per_segment,
@@ -1092,7 +1087,8 @@ Status execute_scalar_impl(const CollectionSchema &schema,
     }
     const size_t remaining = topn - first_hits;
     if (end == 1 ||
-        (remaining > kParallelDocMaxRemaining && first_hits * 4 >= remaining)) {
+        (remaining > kParallelDocMaxRemaining && first_hits * 4 >= remaining) ||
+        !meets_parallel_row_threshold()) {
       return run_serial_range(end);
     }
     // Start with a smaller window when the first segment already produced hits
@@ -1104,6 +1100,8 @@ Status execute_scalar_impl(const CollectionSchema &schema,
     } else {
       window = std::min<size_t>(pool->count(), size_t{4});
     }
+  } else if (!meets_parallel_row_threshold()) {
+    return run_serial_range(segments.size());
   }
 
   // Unbounded doc-ID scans (delete_by_filter, topn == INT32_MAX) stream

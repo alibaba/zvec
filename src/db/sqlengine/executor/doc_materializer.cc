@@ -271,16 +271,10 @@ Status fill_user_field_from_column(
         break;
     }
   }
-  // Arrow Array fallback (ARRAY_* list columns and any non-typed layout).
-  const auto &arrays = col.arrays();
-  for (size_t i = 0; i < locs.size(); ++i) {
-    const auto *arr = arrays[static_cast<size_t>(locs[i].chunk_index)];
-    auto s = ConvertArrowValueToDocField(arr, locs[i].offset, field, docs[i]);
-    if (!s.ok()) {
-      return s;
-    }
-  }
-  return Status::OK();
+  // Arrow Array fallback (ARRAY_* list columns and any non-typed layout):
+  // single field-type dispatch per column, zero per-row slice allocations.
+  return ConvertArrowChunkRowsToDocPtrs(col.arrays(), field, locs.data(),
+                                        locs.size(), docs.data());
 }
 
 // Compute locations once for a group of columns sharing identical chunk
@@ -784,9 +778,10 @@ Status DocMaterializer::materialize_batch_rows(const Segment &segment,
   }
   const auto *pk_arr =
       static_cast<const arrow::StringArray *>(user_id_col.get());
+  const bool pk_no_null = pk_arr->null_count() == 0;
   for (size_t i = 0; i < count; ++i) {
     const int64_t row = static_cast<int64_t>(rows[i]);
-    if (pk_arr->IsNull(row)) {
+    if (!pk_no_null && pk_arr->IsNull(row)) {
       return Status::InternalError("Null USER_ID encountered in scan batch");
     }
     auto view = pk_arr->GetView(row);
@@ -806,9 +801,10 @@ Status DocMaterializer::materialize_batch_rows(const Segment &segment,
     }
     const auto *id_arr =
         static_cast<const arrow::UInt64Array *>(doc_id_col.get());
+    const bool id_no_null = id_arr->null_count() == 0;
     for (size_t i = 0; i < count; ++i) {
       const int64_t row = static_cast<int64_t>(rows[i]);
-      if (id_arr->IsNull(row)) {
+      if (!id_no_null && id_arr->IsNull(row)) {
         return Status::InternalError(
             "Null GLOBAL_DOC_ID encountered in scan batch");
       }

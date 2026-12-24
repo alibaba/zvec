@@ -90,7 +90,8 @@ class DocFilter : public IndexFilter {
   friend class zvec::test::ForwardFilterReadTest;
 
   Status prepare_per_candidate_forward(bool with_deletion);
-  Status prepare_precomputed_forward(bool with_deletion);
+  Status prepare_precomputed_forward(bool with_deletion,
+                                     size_t validated_doc_count);
   Status evaluate_precomputed_via_arrow();
   void refresh_live_deletion();
   void record_callback_error(const Status &status) const;

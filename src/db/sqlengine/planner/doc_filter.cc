@@ -804,7 +804,8 @@ Status DocFilter::evaluate_precomputed_via_arrow() {
   return Status::OK();
 }
 
-Status DocFilter::prepare_precomputed_forward(bool with_deletion) {
+Status DocFilter::prepare_precomputed_forward(bool with_deletion,
+                                              size_t validated_doc_count) {
   const auto &columns = query_info_->get_forward_filter_field_names();
   // Fast path: when inverted index already narrowed candidates very tightly on
   // a sealed IPC segment with a compilable row predicate (~<3% of rows),
@@ -835,6 +836,15 @@ Status DocFilter::prepare_precomputed_forward(bool with_deletion) {
                                    "Compile forward filter failed: ");
         }
         if (compiled.ValueUnsafe()) {
+          // Only validate against `total_rows` when `validated_doc_count` did
+          // not already prove `max_id < validated_doc_count <= total_rows`.
+          if (!(validated_doc_count > 0 && total_rows >= validated_doc_count)) {
+            auto range_status =
+                validate_invert_result_max_id(*invert_result_, total_rows);
+            if (!range_status.ok()) {
+              return range_status;
+            }
+          }
           auto pred = compiled.MoveValueUnsafe();
           sealed_deletion_ = std::move(state.deletion_filter);
           static_mask_.reset(static_cast<size_t>(total_rows), false);
@@ -858,14 +868,7 @@ Status DocFilter::prepare_precomputed_forward(bool with_deletion) {
             batch_len = 0;
           };
 
-          Status range_err = Status::OK();
           auto visit = [&](uint64_t id) -> bool {
-            if (id >= total_rows) {
-              range_err = Status::InternalError(
-                  "Inverted candidate row ID out of range: id=", id,
-                  " num_rows=", total_rows);
-              return false;
-            }
             batch_rows[batch_len++] = static_cast<int64_t>(id);
             if (batch_len == 64) flush();
             return true;
@@ -878,9 +881,6 @@ Status DocFilter::prepare_precomputed_forward(bool with_deletion) {
             for (; iter && iter->valid(); iter->next()) {
               if (!visit(iter->doc_id())) break;
             }
-          }
-          if (!range_err.ok()) {
-            return range_err;
           }
           flush();
 
@@ -929,6 +929,7 @@ Status DocFilter::compute_filter(float bf_ratio) {
     delete_filter_ = segment_->get_filter();
   }
   bool with_deletion = delete_filter_ != nullptr;
+  size_t validated_doc_count = 0;
 
   if (invert_cond_) {
     InvertSearch search(segment_.get());
@@ -966,6 +967,7 @@ Status DocFilter::compute_filter(float bf_ratio) {
       if (!range_status.ok()) {
         return range_status;
       }
+      validated_doc_count = doc_count;
     }
 
     // Early original-inverted BF routing check: preserve the exact original
@@ -993,6 +995,17 @@ Status DocFilter::compute_filter(float bf_ratio) {
           if (!s.ok()) {
             return s;
           }
+          if ((interpreted_predicate_ || forward_view_) &&
+              !(validated_doc_count > 0 &&
+                forward_rows_ >= validated_doc_count)) {
+            for (uint32_t id : ids) {
+              if (id >= forward_rows_) {
+                return Status::InternalError(
+                    "Inverted candidate row ID out of range: id=", id,
+                    " num_rows=", forward_rows_);
+              }
+            }
+          }
           std::vector<uint64_t> surviving;
           surviving.reserve(ids.size());
           if (interpreted_predicate_) {
@@ -1001,11 +1014,6 @@ Status DocFilter::compute_filter(float bf_ratio) {
             for (size_t off = 0; off < ids.size(); off += 64) {
               const size_t n = std::min<size_t>(64, ids.size() - off);
               for (size_t i = 0; i < n; ++i) {
-                if (ids[off + i] >= forward_rows_) {
-                  return Status::InternalError(
-                      "Inverted candidate row ID out of range: id=",
-                      ids[off + i], " num_rows=", forward_rows_);
-                }
                 batch_rows[i] = static_cast<int64_t>(ids[off + i]);
               }
               if (interpreted_predicate_->match_many(batch_rows, n,
@@ -1018,13 +1026,6 @@ Status DocFilter::compute_filter(float bf_ratio) {
               }
             }
           } else if (forward_view_) {
-            for (uint32_t id : ids) {
-              if (id >= forward_rows_) {
-                return Status::InternalError(
-                    "Inverted candidate row ID out of range: id=", id,
-                    " num_rows=", forward_rows_);
-              }
-            }
             constexpr size_t kSmallBfScalarLimit = 16;
             if (ids.size() <= kSmallBfScalarLimit) {
               for (uint32_t id : ids) {
@@ -1081,7 +1082,7 @@ Status DocFilter::compute_filter(float bf_ratio) {
 
   if (forward_mode_ == ForwardFilterMode::kPrecomputed &&
       forward_filter_expr_) {
-    auto s = prepare_precomputed_forward(with_deletion);
+    auto s = prepare_precomputed_forward(with_deletion, validated_doc_count);
     if (s.ok()) {
       forward_prepared_ = true;
     }

@@ -30,6 +30,7 @@
 #include "db/common/global_resource.h"
 #include "db/index/column/fts_column/fts_index_results.h"
 #include "db/index/column/fts_column/fts_query_ast.h"
+#include "db/index/common/doc_field_converter.h"
 #include "db/index/common/version_manager.h"
 #include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/flat_bitset.h"
@@ -4670,6 +4671,286 @@ TEST(PlanLifetimeTest,
 
   EXPECT_EQ(reader_errors.load(), 0) << "First query error: " << first_error;
   ASSERT_TRUE(col->close().ok());
+}
+
+TEST(PlanLifetimeTest, UnifiedDocFieldConverterVectorAndZeroSliceLists) {
+  // 1. Unified dense/sparse vector conversion: legacy sets empty vectors,
+  // checked leaves empty buffers unset and rejects mismatched dim/alignment.
+  {
+    auto dense_field =
+        std::make_shared<FieldSchema>("v", DataType::VECTOR_FP32, 2, true);
+    vector_column_params::VectorDataBuffer empty_dense;
+    empty_dense.vector_buffer = vector_column_params::DenseVectorBuffer{""};
+    Doc d_legacy, d_checked;
+    ASSERT_TRUE(
+        ConvertVectorDataBufferToDocField(dense_field, empty_dense, &d_legacy)
+            .ok());
+    EXPECT_TRUE(d_legacy.has("v"));
+    EXPECT_TRUE(d_legacy.get<std::vector<float>>("v")->empty());
+    ASSERT_TRUE(ConvertVectorDataBufferToDocFieldChecked(
+                    *dense_field, empty_dense, &d_checked)
+                    .ok());
+    EXPECT_FALSE(d_checked.has("v"));
+
+    // Wrong dimension (3 floats instead of 2) fails checked conversion.
+    std::vector<float> bad_vals{1.f, 2.f, 3.f};
+    vector_column_params::VectorDataBuffer bad_dense;
+    bad_dense.vector_buffer = vector_column_params::DenseVectorBuffer{
+        std::string(reinterpret_cast<const char *>(bad_vals.data()),
+                    bad_vals.size() * sizeof(float))};
+    EXPECT_EQ(ConvertVectorDataBufferToDocFieldChecked(*dense_field, bad_dense,
+                                                       &d_checked)
+                  .code(),
+              StatusCode::INVALID_ARGUMENT);
+
+    // Valid 2-dim dense vector succeeds on both paths.
+    std::vector<float> good_vals{1.5f, -2.5f};
+    vector_column_params::VectorDataBuffer good_dense;
+    good_dense.vector_buffer = vector_column_params::DenseVectorBuffer{
+        std::string(reinterpret_cast<const char *>(good_vals.data()),
+                    good_vals.size() * sizeof(float))};
+    ASSERT_TRUE(ConvertVectorDataBufferToDocFieldChecked(*dense_field,
+                                                         good_dense, &d_checked)
+                    .ok());
+    EXPECT_EQ(*d_checked.get<std::vector<float>>("v"), good_vals);
+
+    // Sparse vector empty vs misaligned vs valid.
+    auto sparse_field = std::make_shared<FieldSchema>(
+        "sv", DataType::SPARSE_VECTOR_FP32, 0, true);
+    vector_column_params::VectorDataBuffer empty_sparse;
+    empty_sparse.vector_buffer =
+        vector_column_params::SparseVectorBuffer{"", ""};
+    Doc ds_legacy, ds_checked;
+    ASSERT_TRUE(ConvertVectorDataBufferToDocField(sparse_field, empty_sparse,
+                                                  &ds_legacy)
+                    .ok());
+    EXPECT_TRUE(ds_legacy.has("sv"));
+    ASSERT_TRUE(ConvertVectorDataBufferToDocFieldChecked(
+                    *sparse_field, empty_sparse, &ds_checked)
+                    .ok());
+    EXPECT_FALSE(ds_checked.has("sv"));
+
+    vector_column_params::VectorDataBuffer bad_sparse;
+    bad_sparse.vector_buffer =
+        vector_column_params::SparseVectorBuffer{"1234", "12"};
+    EXPECT_EQ(ConvertVectorDataBufferToDocFieldChecked(*sparse_field,
+                                                       bad_sparse, &ds_checked)
+                  .code(),
+              StatusCode::INVALID_ARGUMENT);
+  }
+
+  // 2. Sliced multi-chunk ListArray zero-slice conversion across all Arrow
+  // converter entrypoints + single-dispatch type mismatch rejection.
+  {
+    auto sb = std::make_shared<arrow::StringBuilder>();
+    arrow::ListBuilder lb(arrow::default_memory_pool(), sb);
+    // Row 0: ["skip"], Row 1: ["a", "bb"], Row 2: NULL, Row 3: ["ccc"]
+    ASSERT_TRUE(lb.Append().ok());
+    ASSERT_TRUE(sb->Append("skip").ok());
+    ASSERT_TRUE(lb.Append().ok());
+    ASSERT_TRUE(sb->Append("a").ok());
+    ASSERT_TRUE(sb->Append("bb").ok());
+    ASSERT_TRUE(lb.AppendNull().ok());
+    ASSERT_TRUE(lb.Append().ok());
+    ASSERT_TRUE(sb->Append("ccc").ok());
+    std::shared_ptr<arrow::Array> full_list;
+    ASSERT_TRUE(lb.Finish(&full_list).ok());
+
+    // Slice starting at offset 1 (length 3: ["a","bb"], NULL, ["ccc"]).
+    auto sliced = full_list->Slice(1, 3);
+    FieldSchema str_list_field("tags", DataType::ARRAY_STRING, true);
+    FieldSchema wrong_field("tags", DataType::ARRAY_INT32, true);
+
+    // ConvertArrowColumnToDocPtrs (checked single-dispatch).
+    Doc d0, d1, d2;
+    std::vector<Doc *> ptrs{&d0, &d1, &d2};
+    ASSERT_TRUE(
+        ConvertArrowColumnToDocPtrs(sliced.get(), str_list_field, ptrs.data())
+            .ok());
+    EXPECT_EQ(*d0.get<std::vector<std::string>>("tags"),
+              (std::vector<std::string>{"a", "bb"}));
+    EXPECT_FALSE(d1.has("tags"));
+    EXPECT_EQ(*d2.get<std::vector<std::string>>("tags"),
+              (std::vector<std::string>{"ccc"}));
+    EXPECT_FALSE(
+        ConvertArrowColumnToDocPtrs(sliced.get(), wrong_field, ptrs.data())
+            .ok());
+
+    // ConvertArrowChunkRowsToDocPtrs across 2 chunks (chunk 0 sliced, chunk 1
+    // full) with out-of-bounds and type-mismatch checks.
+    Doc c0, c1, c2;
+    std::vector<Doc *> cptrs{&c0, &c1, &c2};
+    std::vector<const arrow::Array *> chunks{sliced.get(), full_list.get()};
+    std::vector<ArrowChunkLocation> locs{{0, 0}, {0, 1}, {1, 3}};
+    ASSERT_TRUE(ConvertArrowChunkRowsToDocPtrs(chunks, str_list_field,
+                                               locs.data(), locs.size(),
+                                               cptrs.data())
+                    .ok());
+    EXPECT_EQ(*c0.get<std::vector<std::string>>("tags"),
+              (std::vector<std::string>{"a", "bb"}));
+    EXPECT_FALSE(c1.has("tags"));
+    EXPECT_EQ(*c2.get<std::vector<std::string>>("tags"),
+              (std::vector<std::string>{"ccc"}));
+    EXPECT_FALSE(ConvertArrowChunkRowsToDocPtrs(chunks, wrong_field,
+                                                locs.data(), locs.size(),
+                                                cptrs.data())
+                     .ok());
+  }
+
+  // 3. BufferPoolForwardStore (Parquet enable_mmap=false) fetch on ARRAY_*
+  // exercises the shared ExtractTypedArraySlice path in ReadListDocField.
+  {
+    ScopedTempDir tmp("bp_list_slice_check");
+    ASSERT_TRUE(tmp.ok());
+    CollectionSchema schema(
+        "bp_list",
+        {
+            std::make_shared<FieldSchema>("tags", DataType::ARRAY_STRING, true),
+            std::make_shared<FieldSchema>("nums", DataType::ARRAY_INT32, true),
+        });
+    auto created = Collection::CreateAndOpen(
+        tmp.path() + "/col", schema,
+        CollectionOptions{/*read_only=*/false, /*enable_mmap=*/false});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = created.value();
+    std::vector<Doc> docs;
+    for (int i = 0; i < 4; ++i) {
+      Doc d;
+      d.set_pk("p" + std::to_string(i));
+      d.set<std::vector<std::string>>("tags", {"t" + std::to_string(i), "x"});
+      d.set<std::vector<int32_t>>("nums", {i, i * 10});
+      docs.push_back(std::move(d));
+    }
+    ASSERT_TRUE(col->insert(docs).has_value());
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->close().ok());
+
+    auto reopened = Collection::Open(
+        tmp.path() + "/col",
+        CollectionOptions{/*read_only=*/true, /*enable_mmap=*/false});
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    auto fetched = reopened.value()->fetch({"p1", "p3"});
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    EXPECT_EQ(*(*fetched)["p1"]->get<std::vector<std::string>>("tags"),
+              (std::vector<std::string>{"t1", "x"}));
+    EXPECT_EQ(*(*fetched)["p3"]->get<std::vector<int32_t>>("nums"),
+              (std::vector<int32_t>{3, 30}));
+    ASSERT_TRUE(reopened.value()->close().ok());
+  }
+}
+
+TEST(PlanLifetimeTest,
+     ScalarScanSkipsUpfrontVectorIndexerAndSnapshotOnUntouchedSegments) {
+  ASSERT_TRUE(arrow::compute::Initialize().ok());
+
+  class SpyScalarSegment : public MockSegment {
+   public:
+    SpyScalarSegment(std::string prefix, bool has_hits, bool fail_vec_indexer)
+        : prefix_(std::move(prefix)),
+          has_hits_(has_hits),
+          fail_vec_indexer_(fail_vec_indexer) {}
+
+    mutable std::atomic<int> vec_indexer_calls{0};
+    mutable std::atomic<int> doc_count_calls{0};
+
+    const IndexFilter::Ptr get_filter() override {
+      return nullptr;
+    }
+
+    uint64_t doc_count_snapshot() const override {
+      doc_count_calls.fetch_add(1, std::memory_order_relaxed);
+      return 100000;
+    }
+
+    CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
+        const std::string &field_name) const override {
+      vec_indexer_calls.fetch_add(1, std::memory_order_relaxed);
+      if (fail_vec_indexer_) {
+        return nullptr;
+      }
+      return MockSegment::get_combined_vector_indexer(field_name);
+    }
+
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &, bool) override {
+      return arrow::Status::NotImplemented("scan fallback");
+    }
+
+    RecordBatchReaderPtr scan(
+        const std::vector<std::string> &columns) const override {
+      constexpr int64_t kRows = 4;
+      arrow::FieldVector fields;
+      arrow::ArrayVector arrays;
+      for (const auto &col : columns) {
+        if (col == USER_ID) {
+          arrow::StringBuilder b;
+          for (int i = 0; i < kRows; ++i) {
+            if (!b.Append(prefix_ + "_" + std::to_string(i)).ok()) {
+              return nullptr;
+            }
+          }
+          std::shared_ptr<arrow::Array> arr;
+          if (!b.Finish(&arr).ok()) return nullptr;
+          fields.push_back(arrow::field(USER_ID, arrow::utf8()));
+          arrays.push_back(std::move(arr));
+        } else if (col == "tag") {
+          arrow::Int32Builder b;
+          for (int i = 0; i < kRows; ++i) {
+            if (!b.Append(has_hits_ ? 1 : 0).ok()) return nullptr;
+          }
+          std::shared_ptr<arrow::Array> arr;
+          if (!b.Finish(&arr).ok()) return nullptr;
+          fields.push_back(arrow::field("tag", arrow::int32()));
+          arrays.push_back(std::move(arr));
+        }
+      }
+      auto sch = arrow::schema(fields);
+      auto batch = arrow::RecordBatch::Make(sch, kRows, arrays);
+      auto reader = arrow::RecordBatchReader::Make({std::move(batch)}, sch);
+      return reader.ok() ? reader.MoveValueUnsafe() : nullptr;
+    }
+
+   private:
+    std::string prefix_;
+    bool has_hits_;
+    bool fail_vec_indexer_;
+  };
+
+  auto schema = std::make_shared<CollectionSchema>(
+      "spy_skip_upfront",
+      std::vector<FieldSchema::Ptr>{
+          std::make_shared<FieldSchema>("tag", DataType::INT32, false),
+          std::make_shared<FieldSchema>(
+              "vec", DataType::SPARSE_VECTOR_FP32, 4, false,
+              std::make_shared<FlatIndexParams>(MetricType::IP)),
+      });
+  auto qinfo = std::make_shared<QueryInfo>();
+  qinfo->set_query_topn(2);
+  qinfo->set_include_vector(true);
+  qinfo->add_select_item_schema_ptr("tag", schema->get_field("tag"));
+  qinfo->add_select_item_schema_ptr("vec", schema->get_field("vec"));
+  qinfo->add_forward_filter_schema_ptr("tag", schema->get_field("tag"));
+  auto cond = std::make_shared<QueryRelNode>();
+  cond->set_op(QueryNodeOp::Q_EQ);
+  auto lhs = std::make_shared<QueryIDNode>("tag");
+  lhs->set_op(QueryNodeOp::Q_ID);
+  auto rhs = std::make_shared<QueryConstantNode>("1");
+  rhs->set_op(QueryNodeOp::Q_INT_VALUE);
+  cond->set_left(lhs);
+  cond->set_right(rhs);
+  qinfo->set_filter_cond(cond);
+
+  // seg1 (newest) satisfies topn=2 on its own; seg0 (older) has a missing
+  // vector indexer and must never be probed for vector indexers or doc_count.
+  auto seg0 = std::make_shared<SpyScalarSegment>("s0", false, true);
+  auto seg1 = std::make_shared<SpyScalarSegment>("s1", true, false);
+  auto res = ScalarScanExecutor::execute(*schema, {seg0, seg1}, qinfo);
+  ASSERT_TRUE(res.has_value()) << res.error().message();
+  ASSERT_EQ(res->size(), 2u);
+  EXPECT_EQ((*res)[0]->pk(), "s1_0");
+  EXPECT_EQ((*res)[1]->pk(), "s1_1");
+  EXPECT_EQ(seg0->vec_indexer_calls.load(), 0);
+  EXPECT_EQ(seg0->doc_count_calls.load(), 0);
 }
 
 }  // namespace

@@ -66,11 +66,7 @@ class ForwardColumn final {
   };
 
   using Span = ArrowChunkSpan;
-
-  struct Location {
-    int chunk_index;  // Index into spans() and arrays(); empty chunks skipped.
-    int64_t offset;   // Row within that chunk, before Arrow's array offset.
-  };
+  using Location = ArrowChunkLocation;
 
   const std::shared_ptr<arrow::Field> &field() const {
     return field_;
