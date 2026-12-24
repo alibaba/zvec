@@ -12,29 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// This translation unit hosts the AVX2-accelerated push_block implementation
-// for BlockHeap. The build system compiles this .cc with an AVX2-capable
-// `-march` when the toolchain/host supports it (see src/core/CMakeLists.txt
-// and src/core/utility/CMakeLists.txt); otherwise the scalar fallback below
-// is used. Callers must still runtime-gate invocation on CpuFeatures::AVX2
-// because a binary compiled on an AVX2 host may be deployed on a lower-arch
-// machine, in which case the AVX2 code here would fault.
-
-// linear_pool.h (pulled in by block_heap.h) uses printf but does not
-// #include <cstdio>; include it here before block_heap.h so the template
-// non-dependent name lookup at definition time succeeds.
+// Only this translation unit gets the AVX2 flags. SearchPool checks CPU
+// support before dispatching a query to BlockHeap.
 #include "block_heap.h"
 #include <algorithm>
 #include <cstddef>
-#include <cstdio>
+#include <turbo/isa.h>
 #include "zvec/ailego/internal/platform.h"
 
-#if defined(__AVX2__)
+#if defined(ZVEC_TURBO_HAVE_BLOCK_HEAP_AVX2)
 #include <immintrin.h>
 #endif
 
 namespace zvec {
-namespace core {
+namespace turbo {
 
 void BlockHeap::reset(int32_t capacity, int32_t block_size) {
   ef_ = capacity;
@@ -64,7 +55,7 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
   // Phase 1: collect candidates with dist < current threshold into tmp_.
   if (static_cast<int32_t>(data_.size()) == ef_) {
     const float max_dist = data_.back().second;
-#if defined(__AVX2__)
+#if defined(ZVEC_TURBO_HAVE_BLOCK_HEAP_AVX2)
     const __m256 threshold_vec = _mm256_set1_ps(max_dist);
     int32_t i = 0;
     for (; i + 8 <= block_size; i += 8) {
@@ -171,5 +162,5 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
   tmp_.clear();
 }
 
-}  // namespace core
+}  // namespace turbo
 }  // namespace zvec

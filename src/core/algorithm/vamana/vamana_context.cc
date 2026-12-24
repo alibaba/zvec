@@ -63,7 +63,7 @@ int VamanaContext::init(ContextType type) {
 
   type_ = type;
   results_.resize(1);
-  search_heap_.limit(std::max(topk_, ef_));
+  search_result_.limit(std::max(topk_, ef_));
   update_heap_.limit(entity_->max_degree());
 
   switch (type) {
@@ -145,7 +145,7 @@ int VamanaContext::update(const ailego::Params &params) {
 void VamanaContext::update_query_params(uint32_t ef, uint32_t requested_po,
                                         uint32_t requested_pl) {
   ef_ = ef;
-  search_heap_.limit(std::max(topk_, ef_));
+  search_result_.limit(std::max(topk_, ef_));
   // Compare requests, not effective values: an automatic PO may have resolved
   // to the same number as a new manual PO but must retain different semantics.
   if (!query_prefetch_ready_ || requested_po != requested_po_ ||
@@ -217,7 +217,7 @@ void VamanaContext::topk_to_result(uint32_t idx) {
 void VamanaContext::topk_to_keys(std::vector<uint64_t> &keys,
                                  std::vector<float> *scores) {
   keys.clear();
-  keys.reserve((std::min)(static_cast<size_t>(topk_), search_heap_.size()));
+  keys.reserve((std::min)(static_cast<size_t>(topk_), search_result_.size()));
   if (scores) {
     scores->clear();
     scores->reserve(keys.capacity());
@@ -232,8 +232,8 @@ void VamanaContext::topk_to_keys(std::vector<uint64_t> &keys,
 }
 
 void VamanaContext::fill_random_to_topk_full() {
-  search_heap_.dispatch([&](auto &heap) {
-    const size_t capacity = SearchHeap::capacity(heap);
+  search_result_.dispatch([&](auto &heap) {
+    const size_t capacity = SearchResult::capacity(heap);
     if (static_cast<size_t>(heap.size()) >= capacity ||
         static_cast<size_t>(heap.size()) >= entity_->doc_cnt()) {
       return;
@@ -247,7 +247,7 @@ void VamanaContext::fill_random_to_topk_full() {
       node_id_t random_id = rng() % doc_cnt;
       if (entity_->get_key(random_id) != kInvalidKey) {
         dist_t random_dist = dc_.dist(random_id);
-        SearchHeap::emplace(heap, random_id, random_dist);
+        SearchResult::emplace(heap, random_id, random_dist);
       }
       ++attempts;
     }
