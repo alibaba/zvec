@@ -56,6 +56,11 @@ def convert_to_numpy(vec: Union[list, np.ndarray], dtype: np.dtype) -> np.ndarra
         ) from e
 
 
+def _is_native_reranker(reranker: ReRanker) -> bool:
+    """Whether the reranker runs inside the C++ MultiQuery."""
+    return isinstance(reranker, (RrfReRanker, WeightedReRanker, CallbackReRanker))
+
+
 class QueryContext:
     def __init__(
         self,
@@ -121,14 +126,19 @@ class QueryExecutor:
         """Execute a query, routing by query count.
 
         A single (or vector-less) query is sent to C++ as a ``_SearchQuery``;
-        multiple queries are assembled into a ``_MultiQuery``.
+        multiple queries are assembled into a ``_MultiQuery``. A Python-only
+        reranker (e.g. a model/API-based one) is applied to single-query
+        results as well.
         """
         queries = self._build_queries(ctx, collection)
         if not queries:
             raise ValueError("No query to execute")
 
         if len(queries) == 1:
-            return self._execute_single_query(queries[0], collection)
+            docs = self._execute_single_query(queries[0], collection)
+            if ctx.reranker is not None and not _is_native_reranker(ctx.reranker):
+                return self._merge_and_rerank(ctx, [docs])
+            return docs
         return self._execute_multi_query(ctx, queries, collection)
 
     def _execute_single_query(
@@ -159,7 +169,7 @@ class QueryExecutor:
                 "A reranker is required to merge results from multiple queries; "
                 "specify the 'reranker' argument."
             )
-        if not isinstance(reranker, (RrfReRanker, WeightedReRanker, CallbackReRanker)):
+        if not _is_native_reranker(reranker):
             docs_list = self._execute_python_pipeline(queries, collection)
             return self._merge_and_rerank(ctx, docs_list)
 

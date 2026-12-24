@@ -25,7 +25,11 @@ from zvec.executor.query_executor import (
     QueryContext,
     QueryExecutor,
 )
+import zvec
 from zvec import (
+    Doc,
+    FlatIndexParam,
+    ReRanker,
     RrfReRanker,
     WeightedReRanker,
     HnswQueryParam,
@@ -328,6 +332,76 @@ class TestQueryExecutor:
             (("raw2",), {}),
         ]
         assert results == [("doc", "raw1"), None, ("doc", "raw2")]
+
+    def test_execute_single_query_applies_python_reranker(self):
+        # A Python-only reranker (model/API based) must also rerank the
+        # results of a single query instead of being silently ignored.
+        executor = QueryExecutor(MagicMock())
+        collection = MagicMock()
+        reranker = MagicMock()
+        reranker.rerank.return_value = ["reranked"]
+        ctx = QueryContext(topk=3, reranker=reranker)
+
+        with patch.object(
+            executor, "_execute_single_query", return_value=["d1", "d2"]
+        ) as single:
+            result = executor.execute(ctx, collection)
+
+        single.assert_called_once()
+        reranker.rerank.assert_called_once_with([["d1", "d2"]], 3)
+        assert result == ["reranked"]
+
+    def test_collection_single_query_applies_python_reranker(self, tmp_path):
+        class ReverseReRanker(ReRanker):
+            def rerank(self, query_results, topn=10, *, fields=None):
+                docs = [doc for docs in query_results for doc in docs]
+                return [
+                    doc._replace(score=float(i)) for i, doc in enumerate(reversed(docs))
+                ][:topn]
+
+        schema = CollectionSchema(
+            name="single_query_rerank",
+            vectors=VectorSchema(
+                "v",
+                DataType.VECTOR_FP32,
+                2,
+                index_param=FlatIndexParam(metric_type=MetricType.L2),
+            ),
+        )
+        collection = zvec.create_and_open(path=str(tmp_path / "db"), schema=schema)
+        try:
+            collection.insert(
+                [Doc(id=str(i), vectors={"v": [float(i), 0.0]}) for i in range(5)]
+            )
+            results = collection.query(
+                Query(field_name="v", vector=[0.0, 0.0]),
+                topk=3,
+                reranker=ReverseReRanker(),
+            )
+        finally:
+            collection.destroy()
+
+        assert [doc.id for doc in results] == ["2", "1", "0"]
+        assert [doc.score for doc in results] == [0.0, 1.0, 2.0]
+
+    @pytest.mark.parametrize(
+        "reranker",
+        [
+            RrfReRanker(),
+            WeightedReRanker(weights=[1.0]),
+            CallbackReRanker(callback=lambda results, fields, topn: []),
+        ],
+    )
+    def test_execute_single_query_skips_native_reranker(self, reranker):
+        # Built-in fusion rerankers only merge multiple routes; a single
+        # query keeps its native results and scores.
+        executor = QueryExecutor(MagicMock())
+        ctx = QueryContext(topk=3, reranker=reranker)
+
+        with patch.object(executor, "_execute_single_query", return_value=["d1", "d2"]):
+            result = executor.execute(ctx, MagicMock())
+
+        assert result == ["d1", "d2"]
 
     def test_build_search_query_by_missing_id_raises_value_error(self):
         vector_schema = VectorSchema(name="test", data_type=DataType.VECTOR_FP32)
