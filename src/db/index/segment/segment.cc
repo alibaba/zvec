@@ -1214,7 +1214,9 @@ Status SegmentImpl::insert(Doc &doc) {
   uint64_t existing_id;
   auto s = id_map_->get(doc.pk_ref(), &existing_id);
   CHECK_RETURN_STATUS(s);
-  if (existing_id != INVALID_DOC_ID) {
+  // Deleting by filter leaves the primary key mapped to a deleted document.
+  if (existing_id != INVALID_DOC_ID &&
+      !delete_store_->is_deleted(existing_id)) {
     return Status::AlreadyExists("doc with id '", doc.pk_ref(),
                                  "' already exists");
   }
