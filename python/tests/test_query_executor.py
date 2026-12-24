@@ -28,7 +28,9 @@ from zvec.executor.query_executor import (
 import zvec
 from zvec import (
     Doc,
+    FieldSchema,
     FlatIndexParam,
+    InvertIndexParam,
     ReRanker,
     RrfReRanker,
     WeightedReRanker,
@@ -351,16 +353,27 @@ class TestQueryExecutor:
         reranker.rerank.assert_called_once_with([["d1", "d2"]], 3)
         assert result == ["reranked"]
 
-    def test_collection_single_query_applies_python_reranker(self, tmp_path):
-        class ReverseReRanker(ReRanker):
-            def rerank(self, query_results, topn=10, *, fields=None):
-                docs = [doc for docs in query_results for doc in docs]
-                return [
-                    doc._replace(score=float(i)) for i, doc in enumerate(reversed(docs))
-                ][:topn]
+    @staticmethod
+    def _reverse_rerank(query_results, topn):
+        if not query_results or not query_results[0]:
+            raise ValueError("No documents to rerank")
+        docs = [doc for docs in query_results for doc in docs]
+        return [doc._replace(score=float(i)) for i, doc in enumerate(reversed(docs))][
+            :topn
+        ]
 
+    @pytest.fixture
+    def rerank_collection(self, tmp_path):
         schema = CollectionSchema(
             name="single_query_rerank",
+            fields=[
+                FieldSchema(
+                    "n",
+                    DataType.INT64,
+                    nullable=False,
+                    index_param=InvertIndexParam(enable_range_optimization=True),
+                )
+            ],
             vectors=VectorSchema(
                 "v",
                 DataType.VECTOR_FP32,
@@ -369,32 +382,96 @@ class TestQueryExecutor:
             ),
         )
         collection = zvec.create_and_open(path=str(tmp_path / "db"), schema=schema)
+        collection.insert(
+            [
+                Doc(id=str(i), fields={"n": i}, vectors={"v": [float(i), 0.0]})
+                for i in range(5)
+            ]
+        )
         try:
-            collection.insert(
-                [Doc(id=str(i), vectors={"v": [float(i), 0.0]}) for i in range(5)]
-            )
-            results = collection.query(
-                Query(field_name="v", vector=[0.0, 0.0]),
-                topk=3,
-                reranker=ReverseReRanker(),
-            )
+            yield collection
         finally:
             collection.destroy()
+
+    def _python_reranker(self):
+        rerank = self._reverse_rerank
+
+        class ReverseReRanker(ReRanker):
+            def rerank(self, query_results, topn=10, *, fields=None):
+                return rerank(query_results, topn)
+
+        return ReverseReRanker()
+
+    def _callback_reranker(self):
+        rerank = self._reverse_rerank
+        return CallbackReRanker(
+            callback=lambda results, fields, topn: rerank(results, topn)
+        )
+
+    @pytest.mark.parametrize("kind", ["python", "callback"])
+    def test_collection_single_query_applies_reranker(self, rerank_collection, kind):
+        reranker = getattr(self, f"_{kind}_reranker")()
+        results = rerank_collection.query(
+            Query(field_name="v", vector=[0.0, 0.0]), topk=3, reranker=reranker
+        )
 
         assert [doc.id for doc in results] == ["2", "1", "0"]
         assert [doc.score for doc in results] == [0.0, 1.0, 2.0]
 
+    @pytest.mark.parametrize("kind", ["python", "callback"])
+    def test_collection_filter_only_query_applies_reranker(
+        self, rerank_collection, kind
+    ):
+        reranker = getattr(self, f"_{kind}_reranker")()
+        results = rerank_collection.query(topk=10, filter="n < 3", reranker=reranker)
+
+        assert sorted(doc.id for doc in results) == ["0", "1", "2"]
+        assert [doc.score for doc in results] == [0.0, 1.0, 2.0]
+
+    @pytest.mark.parametrize("kind", ["python", "callback"])
+    @pytest.mark.parametrize("with_vector", [True, False])
+    def test_collection_single_query_no_hits_skips_reranker(
+        self, rerank_collection, kind, with_vector
+    ):
+        # A reranker such as QwenReRanker raises on an empty input, so it
+        # must not be called when the single query has no hits.
+        reranker = getattr(self, f"_{kind}_reranker")()
+        query = Query(field_name="v", vector=[0.0, 0.0]) if with_vector else None
+        results = rerank_collection.query(
+            query, topk=3, filter="n > 100", reranker=reranker
+        )
+
+        assert results == []
+
+    def test_execute_single_query_applies_callback_reranker(self):
+        executor = QueryExecutor(MagicMock())
+        callback = MagicMock(return_value=["reranked"])
+        ctx = QueryContext(topk=3, reranker=CallbackReRanker(callback=callback))
+
+        with patch.object(executor, "_execute_single_query", return_value=["d1", "d2"]):
+            result = executor.execute(ctx, MagicMock())
+
+        callback.assert_called_once_with([["d1", "d2"]], None, 3)
+        assert result == ["reranked"]
+
+    def test_execute_single_query_no_hits_skips_reranker(self):
+        executor = QueryExecutor(MagicMock())
+        reranker = MagicMock()
+        ctx = QueryContext(topk=3, reranker=reranker)
+
+        with patch.object(executor, "_execute_single_query", return_value=[]):
+            result = executor.execute(ctx, MagicMock())
+
+        reranker.rerank.assert_not_called()
+        assert result == []
+
     @pytest.mark.parametrize(
         "reranker",
-        [
-            RrfReRanker(),
-            WeightedReRanker(weights=[1.0]),
-            CallbackReRanker(callback=lambda results, fields, topn: []),
-        ],
+        [RrfReRanker(), WeightedReRanker(weights=[1.0])],
     )
-    def test_execute_single_query_skips_native_reranker(self, reranker):
-        # Built-in fusion rerankers only merge multiple routes; a single
-        # query keeps its native results and scores.
+    def test_execute_single_query_skips_fusion_reranker(self, reranker):
+        # RRF/Weighted only fuse multiple routes; a single query keeps its
+        # native results and scores.
         executor = QueryExecutor(MagicMock())
         ctx = QueryContext(topk=3, reranker=reranker)
 

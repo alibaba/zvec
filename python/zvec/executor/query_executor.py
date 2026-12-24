@@ -126,9 +126,10 @@ class QueryExecutor:
         """Execute a query, routing by query count.
 
         A single (or vector-less) query is sent to C++ as a ``_SearchQuery``;
-        multiple queries are assembled into a ``_MultiQuery``. A Python-only
-        reranker (e.g. a model/API-based one) is applied to single-query
-        results as well.
+        multiple queries are assembled into a ``_MultiQuery``. Any reranker
+        other than the fusion-only RRF/Weighted ones (a model/API-based one or
+        a ``CallbackReRanker``) is applied to single-query results as well,
+        unless the query returned no documents.
         """
         queries = self._build_queries(ctx, collection)
         if not queries:
@@ -136,7 +137,11 @@ class QueryExecutor:
 
         if len(queries) == 1:
             docs = self._execute_single_query(queries[0], collection)
-            if ctx.reranker is not None and not _is_native_reranker(ctx.reranker):
+            if not docs:
+                return []
+            if ctx.reranker is not None and not isinstance(
+                ctx.reranker, (RrfReRanker, WeightedReRanker)
+            ):
                 return self._merge_and_rerank(ctx, [docs])
             return docs
         return self._execute_multi_query(ctx, queries, collection)
