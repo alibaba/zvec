@@ -75,6 +75,23 @@ TEST_F(Utf8PathTest, MakePath_Chinese) {
   EXPECT_FALSE(FileHelper::IsExist(dir.c_str()));
 }
 
+#if defined(_WIN32)
+TEST_F(Utf8PathTest, TemporaryFileCleanupOnAllocationFailure) {
+  const auto path = "temporary_" + kChinese;
+  schedule_cleanup(path);
+  const auto native = FileHelper::PathFromUtf8(path);
+  const auto create = [&] {
+    File owner;
+    std::error_code error;
+    ASSERT_TRUE(owner.create_temporary(native, error));
+    // Fail before any identity lookup or registration of a cleanup path.
+    throw std::bad_alloc();
+  };
+  EXPECT_THROW(create(), std::bad_alloc);
+  EXPECT_FALSE(std::filesystem::exists(native));
+}
+#endif
+
 TEST_F(Utf8PathTest, CleanupPreservesReplacedDirectory) {
   const std::string dir = "cleanup_" + kChinese;
   const std::string saved = dir + "_original";

@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <filesystem>
+#include <system_error>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/export.h>
@@ -114,6 +116,13 @@ class ZVEC_AILEGO_API File {
 
   //! Create an empty file only when the path is unused.
   bool create_exclusive(const char *path);
+
+#if defined(_WIN32)
+  //! Exclusively create scratch storage. Keep this handle until the last
+  //! reopen. All other opens must allow shared deletion.
+  bool create_temporary(const std::filesystem::path &path,
+                        std::error_code &error);
+#endif
 
   //! Open a local file
   bool open(const char *path, bool rdonly, bool direct);

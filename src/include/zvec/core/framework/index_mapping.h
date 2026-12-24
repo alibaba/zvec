@@ -121,6 +121,10 @@ class IndexMapping {
   //! Create a new index file relative to an open directory descriptor.
   int create_exclusive_at(int dir_fd, const std::string &path,
                           size_t segs_size);
+#else
+  //! Initialize only the empty file held by the delete-on-close owner.
+  int init_temporary(const std::string &path, size_t segs_size,
+                     const ailego::File::Identity &owner);
 #endif
 
   ailego::File::Identity file_identity() const {

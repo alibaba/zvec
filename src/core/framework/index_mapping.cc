@@ -173,6 +173,24 @@ int IndexMapping::create_exclusive_at(int dir_fd, const std::string &path,
   if (ret == 0) swap(candidate);
   return ret;
 }
+#else
+int IndexMapping::init_temporary(const std::string &path,
+                                 size_t seg_meta_capacity,
+                                 const ailego::File::Identity &owner) {
+  IndexMapping candidate;
+  // Never truncate or initialize a replacement at the scratch path.
+  if (!candidate.file_.open(path, false) ||
+      !(candidate.file_identity() == owner) || candidate.file_.size() != 0) {
+    return IndexError_OpenFile;
+  }
+  candidate.path_ = path;
+  candidate.seg_meta_capacity_ = seg_meta_capacity;
+  const int ret = candidate.init_meta_section();
+  if (ret != 0) return ret;
+  candidate.backing_file_size_ = candidate.file_.size();
+  swap(candidate);
+  return 0;
+}
 #endif
 
 int IndexMapping::create_impl(const std::string &path, size_t seg_meta_capacity,

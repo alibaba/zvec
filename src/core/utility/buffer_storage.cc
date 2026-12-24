@@ -1669,7 +1669,7 @@ class BufferStorage : public IndexStorage {
                        ailego::File::Identity *created_file) {
     const bool writable = !options.read_only;
     if (temporary_) {
-      // The scratch owner takes over cleanup only after a successful open.
+      // Windows already owns the file. POSIX creates it relative to the parent.
       const int ret = init_index(path, created_file);
       if (ret != 0) return ret;
     } else if (!ailego::File::IsExist(path) && options.create_if_missing) {
@@ -1717,7 +1717,8 @@ class BufferStorage : public IndexStorage {
     }
     try {
       auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
-          io_path, writable, staged_file_ != nullptr, temporary_parent_fd_);
+          io_path, writable, temporary_ || staged_file_ != nullptr,
+          temporary_parent_fd_);
       if (temporary_) candidate_pool->discard_on_close();
       const auto identity = FileIdentity(candidate_pool->file_descriptor());
       if ((created_file->valid && !(identity == *created_file)) ||
@@ -2052,6 +2053,16 @@ class BufferStorage : public IndexStorage {
   // Rebind the optional segment only after the writer can be retired.
   int seal_temporary(const char *segment_id, Segment::Pointer &segment);
 
+#if defined(_WIN32)
+  int open_temporary_file(const std::string &path,
+                          ailego::File::Identity owner) {
+    // This storage is fresh and unpublished. The caller owns rollback even
+    // when mapping or pool admission fails.
+    temporary_ = true;
+    file_name_ = path;
+    return open_unpublished(path, OpenOptions{true, false}, &owner);
+  }
+#else
  private:
   int open_temporary(const std::string &path, int parent_fd = -1) override {
     temporary_ = true;
@@ -2059,6 +2070,7 @@ class BufferStorage : public IndexStorage {
     AILEGO_DEFER([&] { temporary_parent_fd_ = -1; });
     return open(path, true);
   }
+#endif
 
  public:
   //! Append a segment into storage
@@ -2135,6 +2147,10 @@ class BufferStorage : public IndexStorage {
     if (temporary_parent_fd_ >= 0) {
       ret = mapping.create_exclusive_at(temporary_parent_fd_, path,
                                         segment_meta_capacity_);
+    } else
+#else
+    if (temporary_) {
+      ret = mapping.init_temporary(path, segment_meta_capacity_, *created_file);
     } else
 #endif
     {
@@ -2990,7 +3006,8 @@ int BufferStorage::seal_temporary(const char *segment_id,
 #if defined(_WIN32)
   if (auto hook = TemporaryBufferStorage::before_reopen_hook()) hook(path);
   // Check the reopened file before parsing its directory.
-  auto reader = std::make_shared<ailego::VecBufferPool>(path, false);
+  auto reader = std::make_shared<ailego::VecBufferPool>(
+      path, false, /*share_delete_for_publish=*/true);
   if (!(FileIdentity(reader->file_descriptor()) == identity))
     return IndexError_OpenFile;
 #else
@@ -3011,6 +3028,12 @@ int BufferStorage::seal_temporary(const char *segment_id,
 }
 
 #if defined(_WIN32)
+int TemporaryBufferStorage::open_temporary_file(const std::string &path) {
+  auto *store = dynamic_cast<BufferStorage *>(storage_.get());
+  if (!store) return IndexError_NoReady;
+  return store->open_temporary_file(path, temporary_file_.identity());
+}
+
 TemporaryBufferStorage::BeforeReopenHook &
 TemporaryBufferStorage::before_reopen_hook() {
   static thread_local BeforeReopenHook hook = nullptr;

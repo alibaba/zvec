@@ -1253,6 +1253,14 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
   };
   fd_ = open_descriptor();
   meta_fd_ = open_descriptor();
+  // Shared deletion permits a rename between the data and metadata opens.
+  if (share_delete_for_publish && fd_ >= 0 && meta_fd_ >= 0 &&
+      !(File::Identify(reinterpret_cast<HANDLE>(_get_osfhandle(fd_))) ==
+        File::Identify(reinterpret_cast<HANDLE>(_get_osfhandle(meta_fd_))))) {
+    _close(fd_);
+    _close(meta_fd_);
+    throw std::runtime_error("Backing file changed while opening: " + filename);
+  }
 #else
   (void)share_delete_for_publish;
   auto open_fd = [&](int flags) {

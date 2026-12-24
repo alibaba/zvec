@@ -684,17 +684,36 @@ bool File::create(const char *path, size_t len, bool direct) {
   return true;
 }
 
+static HANDLE CreateExclusiveFile(const wchar_t *path, DWORD flags) {
+  return ::CreateFileW(path, GENERIC_WRITE | GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       nullptr, CREATE_NEW, flags, nullptr);
+}
+
 bool File::create_exclusive(const char *path) {
   ailego_false_if_false(native_handle_ == File::InvalidHandle && path);
   const std::wstring wpath = FileHelper::Utf8ToWide(path);
   ailego_false_if_false(Utf8PathOk(path, wpath));
-  HANDLE file_handle =
-      ::CreateFileW(wpath.c_str(), GENERIC_WRITE | GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-  ailego_false_if_false(file_handle != INVALID_HANDLE_VALUE);
+  native_handle_ = CreateExclusiveFile(wpath.c_str(), FILE_ATTRIBUTE_NORMAL);
+  ailego_false_if_false(is_valid());
   read_only_ = false;
-  native_handle_ = file_handle;
+  return true;
+}
+
+bool File::create_temporary(const std::filesystem::path &path,
+                            std::error_code &error) {
+  if (is_valid() || path.empty()) {
+    error = std::make_error_code(std::errc::invalid_argument);
+    return false;
+  }
+  native_handle_ = CreateExclusiveFile(
+      path.c_str(), FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE);
+  if (!is_valid()) {
+    error.assign(static_cast<int>(::GetLastError()), std::system_category());
+    return false;
+  }
+  error.clear();
+  read_only_ = false;
   return true;
 }
 

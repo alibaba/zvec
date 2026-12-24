@@ -211,8 +211,44 @@ TEST_F(BufferStorageWriteTest, SealFlushesDirtyPagesWithCleanDirectory) {
   const auto path = ailego::FileHelper::PathFromUtf8(storage->file_path());
   ASSERT_TRUE(std::filesystem::exists(path));
   scratch.reset();
-  EXPECT_FALSE(std::filesystem::exists(path.parent_path()));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(std::filesystem::is_directory(path.parent_path()));
 #endif
+}
+
+TEST_F(BufferStorageWriteTest, SealedReadOutlivesTemporaryStorage) {
+  namespace fs = std::filesystem;
+  const fs::path root(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  AILEGO_DEFER([&] {
+    std::error_code error;
+    fs::remove_all(root, error);
+  });
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_ + "/scratch", "zvec-test", 32, &scratch));
+  ASSERT_EQ(0, scratch->write(0, "abc", 3));
+  ASSERT_EQ(0, scratch->seal());
+#if defined(_WIN32)
+  const auto path =
+      ailego::FileHelper::PathFromUtf8(scratch->storage()->file_path());
+  ASSERT_TRUE(fs::equivalent(root, path.parent_path()));
+  ASSERT_TRUE(fs::is_regular_file(path));
+#endif
+  std::weak_ptr<ailego::VecBufferPool> reader =
+      scratch->storage()->vec_buffer_pool();
+  IndexStorage::MemoryBlock block;
+  auto segment = scratch->storage()->get("workspace");
+  ASSERT_TRUE(segment);
+  ASSERT_EQ(3u, segment->read(0, block, 3));
+  ASSERT_EQ(IndexStorage::MemoryBlock::MBT_BUFFERPOOL, block.type_);
+  segment.reset();
+  scratch.reset();
+  EXPECT_FALSE(reader.expired());
+  EXPECT_EQ(0, std::memcmp("abc", block.data(), 3));
+  block.reset();
+  EXPECT_TRUE(reader.expired());
+  EXPECT_TRUE(fs::is_empty(root));
 }
 
 TEST_F(BufferStorageWriteTest, SealReparsesMultipleSegments) {
@@ -317,28 +353,74 @@ TEST_F(BufferStorageWriteTest, SealClosesStorageWhenReparseFails) {
 }
 
 #if defined(_WIN32)
+TEST_F(BufferStorageWriteTest, TemporaryMappingRejectsReplacementBeforeWrite) {
+  ailego::File owner, replacement;
+  const auto path = ailego::FileHelper::PathFromUtf8(file_path_);
+  std::error_code error;
+  ASSERT_TRUE(owner.create_temporary(path, error));
+  const auto original = owner.identity();
+  ASSERT_TRUE(original.valid);
+  auto saved = path;
+  saved += L".original";
+  std::filesystem::rename(path, saved);
+  ASSERT_TRUE(replacement.create_exclusive(file_path_.c_str()));
+  IndexMapping mapping;
+  EXPECT_EQ(IndexError_OpenFile,
+            mapping.init_temporary(file_path_, 4096, original));
+  EXPECT_EQ(0u, replacement.size());
+  owner.close();
+  EXPECT_FALSE(std::filesystem::exists(saved));
+  EXPECT_TRUE(replacement.identity() == ailego::File::IdentifyPath(file_path_));
+}
+
+#if GTEST_HAS_DEATH_TEST
+TEST_F(BufferStorageWriteTest, TemporaryFileRemovedOnProcessExit) {
+  namespace fs = std::filesystem;
+  // A re-executed child has a different fixture address. Use a common parent.
+  const std::string root = "buffer_storage_write_test_dir/exit_without_close";
+  ASSERT_EXIT(
+      {
+        if (!fs::create_directory(root)) std::_Exit(1);
+        TemporaryBufferStorage::Pointer scratch;
+        if (TemporaryBufferStorage::CreateEmpty(root + "/scratch", &scratch))
+          std::_Exit(2);
+        std::_Exit(0);  // Skip the storage and pool destructors.
+      },
+      testing::ExitedWithCode(0), "");
+  EXPECT_TRUE(fs::is_empty(root));
+  EXPECT_TRUE(fs::remove(root));
+}
+#endif
+
 TEST_F(BufferStorageWriteTest, SealRejectsAndPreservesReplacementFile) {
+  namespace fs = std::filesystem;
+  const fs::path root(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  AILEGO_DEFER([&] {
+    std::error_code error;
+    fs::remove_all(root, error);
+  });
   TemporaryBufferStorage::Pointer scratch;
-  ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_, &scratch));
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_ + "/scratch",
+                                                   &scratch));
   const auto path = scratch->storage()->file_path();
-  const auto native = ailego::FileHelper::PathFromUtf8(path);
-  const auto directory = native.parent_path();
   const auto original = ailego::File::IdentifyPath(path);
   ASSERT_TRUE(original.valid);
   auto &hook = TemporaryBufferStorage::before_reopen_hook();
-  AILEGO_DEFER([&] {
-    hook = nullptr;
-    std::error_code error;
-    std::filesystem::remove(native, error);
-    std::filesystem::remove(directory / "original", error);
-    std::filesystem::remove(directory, error);
-  });
+  AILEGO_DEFER([&] { hook = nullptr; });
   // Keep the original alive and put a valid, byte-identical copy in its place.
   hook = [](const std::string &name) {
     const auto data = ailego::FileHelper::PathFromUtf8(name);
     const auto saved = data.parent_path() / "original";
-    std::filesystem::rename(data, saved);
-    ASSERT_TRUE(std::filesystem::copy_file(saved, data));
+    fs::rename(data, saved);
+    // The source requires delete sharing even when copying its contents.
+    ailego::File source, copy;
+    ASSERT_TRUE(source.open(ailego::FileHelper::PathToUtf8(saved), true));
+    std::vector<char> bytes(source.size());
+    ASSERT_FALSE(bytes.empty());
+    ASSERT_EQ(bytes.size(), source.read(bytes.data(), bytes.size()));
+    ASSERT_TRUE(copy.create_exclusive(name.c_str()));
+    ASSERT_EQ(bytes.size(), copy.write(bytes.data(), bytes.size()));
   };
   EXPECT_EQ(IndexError_OpenFile, scratch->seal());
   EXPECT_FALSE(scratch->storage()->vec_buffer_pool());
@@ -347,6 +429,7 @@ TEST_F(BufferStorageWriteTest, SealRejectsAndPreservesReplacementFile) {
   ASSERT_FALSE(original == replacement);
   scratch.reset();
   EXPECT_TRUE(replacement == ailego::File::IdentifyPath(path));
+  EXPECT_FALSE(fs::exists(root / "original"));
 }
 #else
 #if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__)
