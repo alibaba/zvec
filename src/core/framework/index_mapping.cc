@@ -165,16 +165,6 @@ int IndexMapping::create_exclusive(const std::string &path,
   return ret;
 }
 
-#if !defined(_WIN32)
-int IndexMapping::create_exclusive_at(int dir_fd, const std::string &path,
-                                      size_t seg_meta_capacity) {
-  IndexMapping candidate;
-  const int ret = candidate.create_impl(path, seg_meta_capacity, true, dir_fd);
-  if (ret == 0) swap(candidate);
-  return ret;
-}
-#endif
-
 int IndexMapping::init_temporary(const std::string &path,
                                  size_t seg_meta_capacity,
                                  const ailego::File::Identity &owner,
@@ -195,37 +185,30 @@ int IndexMapping::create_impl(const std::string &path, size_t seg_meta_capacity,
   AILEGO_DEFER([&] {
     if (initialized) return;
     close();
-    if (exclusive) RemoveIncompleteIndexFile(dir_fd, path, created);
+    if (exclusive) RemoveIncompleteIndexFile(path, created);
   });
   path_ = path;
   seg_meta_capacity_ = seg_meta_capacity;
   current_header_start_offset_ = 0;
 
   // write() & copying to mmap() will auto extend the file size
-  bool opened = false;
   if (owner) {
     // Validate the actual handle before writing any metadata.
-    opened = file_.open_at(dir_fd, path.c_str(), false, false);
-    if (!opened || !(file_identity() == *owner) || file_.size() != 0) {
+    if (!file_.open_at(dir_fd, path.c_str(), false, false) ||
+        !(file_identity() == *owner) || file_.size() != 0) {
       return IndexError_OpenFile;
     }
+  } else {
+    const bool opened = exclusive ? file_.create_exclusive(path.c_str())
+                                  : file_.create(path.c_str(), 0);
+    if (!opened) {
+      LOG_ERROR("Failed to create file %s, %s", path.c_str(),
+                ailego::FileHelper::GetLastErrorString().c_str());
+      return IndexError_CreateFile;
+    }
+    if (exclusive) created = file_identity();
   }
-#if !defined(_WIN32)
-  else if (dir_fd >= 0) {
-    opened = file_.create_exclusive_at(dir_fd, path.c_str());
-  }
-#endif
-  else {
-    opened = exclusive ? file_.create_exclusive(path.c_str())
-                       : file_.create(path.c_str(), 0);
-  }
-  if (!opened) {
-    LOG_ERROR("Failed to create file %s, %s", path.c_str(),
-              ailego::FileHelper::GetLastErrorString().c_str());
-    return IndexError_CreateFile;
-  }
-  if (exclusive) created = file_identity();
-  huge_page_ = !owner && dir_fd < 0 && ishugetlbfs(path);
+  huge_page_ = !owner && ishugetlbfs(path);
   const int ret =
       huge_page_ ? init_hugepage_meta_section() : init_meta_section();
   initialized = ret == 0;

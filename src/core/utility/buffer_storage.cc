@@ -1543,7 +1543,7 @@ class BufferStorage : public IndexStorage {
     AILEGO_DEFER([&] {
       if (created_file.valid && !published) {
         candidate.close_index(/*force=*/true);
-        RemoveIncompleteIndexFile(-1, path, created_file);
+        RemoveIncompleteIndexFile(path, created_file);
       }
     });
     ret = candidate.open_unpublished(path, options, &created_file);

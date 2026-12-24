@@ -117,11 +117,6 @@ class IndexMapping {
   //! Create a new index file without replacing an existing path.
   int create_exclusive(const std::string &path, size_t segs_size);
 
-#if !defined(_WIN32)
-  //! Create a new index file relative to an open directory descriptor.
-  int create_exclusive_at(int dir_fd, const std::string &path,
-                          size_t segs_size);
-#endif
   //! Initialize only the empty file held by the temporary owner.
   int init_temporary(const std::string &path, size_t segs_size,
                      const ailego::File::Identity &owner, int dir_fd = -1);
