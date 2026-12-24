@@ -1716,7 +1716,7 @@ class BufferStorage : public IndexStorage {
         LOG_ERROR("Index file was replaced during open %s", path.c_str());
         return IndexError_OpenFile;
       }
-      return attach_pool(path, std::move(candidate_pool));
+      return attach_pool(std::move(candidate_pool));
     } catch (const std::bad_alloc &) {
       LOG_ERROR("Out of memory opening BufferStorage: %s", path.c_str());
       return IndexError_NoMemory;
@@ -1727,8 +1727,7 @@ class BufferStorage : public IndexStorage {
     }
   }
 
-  int attach_pool(const std::string &path,
-                  ailego::VecBufferPool::Pointer candidate) {
+  int attach_pool(ailego::VecBufferPool::Pointer candidate) {
     const bool writable = candidate->writable();
     auto handle = std::make_shared<ailego::VecBufferPoolHandle>(candidate);
     auto generation = std::allocate_shared<DirectoryGeneration>(
@@ -1808,7 +1807,8 @@ class BufferStorage : public IndexStorage {
       LOG_INFO(
           "Read-only BufferStorage opened in bypass-only mode: file=%s "
           "available=%zu metadata=%zu page_size=%zu",
-          path.c_str(), available, metadata_bytes, ailego::kVectorPageSize);
+          file_name_.c_str(), available, metadata_bytes,
+          ailego::kVectorPageSize);
     }
     LOG_INFO("BufferStorage opened: file=%s, writable=%d, segment_count=%zu",
              file_name_.c_str(), static_cast<int>(writable), segments_.size());
@@ -2041,7 +2041,8 @@ class BufferStorage : public IndexStorage {
   }
 
   // Rebind the optional segment only after the writer can be retired.
-  int seal_temporary(const char *segment_id, Segment::Pointer &segment);
+  int seal_temporary(const ailego::File::TemporaryPath &scratch,
+                     const char *segment_id, Segment::Pointer &segment);
 
   int open_temporary_file(const ailego::File &file,
                           const ailego::File::TemporaryPath &scratch) {
@@ -2133,9 +2134,8 @@ class BufferStorage : public IndexStorage {
           path.c_str(), ret);
       return ret;
     }
-    *created_file = mapping.file_identity();
-    AILEGO_DEFER([&] { mapping.close(); });
-    if (temporary_ && !created_file->valid) return IndexError_OpenFile;
+    // init_temporary already verified the handle against the owner's identity.
+    if (!temporary_) *created_file = mapping.file_identity();
     ret = this->init_version_segment(mapping);
     if (ret != 0) {
       LOG_ERROR(
@@ -2935,12 +2935,10 @@ class BufferStorage : public IndexStorage {
   ailego::BudgetedVector<MetaChain> meta_chains_{};
 };
 
-int BufferStorage::seal_temporary(const char *segment_id,
+int BufferStorage::seal_temporary(const ailego::File::TemporaryPath &scratch,
+                                  const char *segment_id,
                                   Segment::Pointer &segment) try {
-  std::string path;
-#if defined(_WIN32)
-  ailego::File::Identity identity;
-#else
+#if !defined(_WIN32)
   std::optional<ailego::VecBufferPool::SealedFile> file;
 #endif
   {
@@ -2955,11 +2953,7 @@ int BufferStorage::seal_temporary(const char *segment_id,
     const int status = flush_index_locked(/*holds_file_lock=*/false,
                                           /*ensure_data_flush=*/true);
     if (status != 0) return status;
-    path = file_path();
-#if defined(_WIN32)
-    identity = FileIdentity(buffer_pool_->file_descriptor());
-    if (!identity.valid) return IndexError_OpenFile;
-#else
+#if !defined(_WIN32)
     file.emplace(*buffer_pool_);
 #endif
   }
@@ -2972,18 +2966,20 @@ int BufferStorage::seal_temporary(const char *segment_id,
   AILEGO_DEFER([&] {
     if (!ready) close_index(/*force=*/true, /*flush_pending=*/false);
   });
-  file_name_ = path;
+  file_name_ = scratch.path;
 #if defined(_WIN32)
-  if (auto hook = TemporaryBufferStorage::before_reopen_hook()) hook(path);
+  if (auto hook = TemporaryBufferStorage::before_reopen_hook())
+    hook(scratch.path);
   // Check the reopened file before parsing its directory.
   auto reader = std::make_shared<ailego::VecBufferPool>(
-      path, false, /*share_delete_for_publish=*/true);
-  if (!(FileIdentity(reader->file_descriptor()) == identity))
+      scratch.path, false, /*share_delete_for_publish=*/true);
+  if (!(FileIdentity(reader->file_descriptor()) == scratch.identity))
     return IndexError_OpenFile;
 #else
-  auto reader = std::make_shared<ailego::VecBufferPool>(path, std::move(*file));
+  auto reader =
+      std::make_shared<ailego::VecBufferPool>(scratch.path, std::move(*file));
 #endif
-  ret = attach_pool(path, std::move(reader));
+  ret = attach_pool(std::move(reader));
   if (ret != 0) return ret;
   if (segment_id) {
     segment = get(segment_id, /*level=*/-1);
@@ -3014,7 +3010,8 @@ TemporaryBufferStorage::before_reopen_hook() {
 int TemporaryBufferStorage::seal() {
   auto *store = dynamic_cast<BufferStorage *>(storage_.get());
   if (!store) return IndexError_NoReady;
-  return store->seal_temporary(size_ ? "workspace" : nullptr, segment_);
+  return store->seal_temporary(scratch_, size_ ? kWorkspace : nullptr,
+                               segment_);
 }
 
 INDEX_FACTORY_REGISTER_STORAGE(BufferStorage);

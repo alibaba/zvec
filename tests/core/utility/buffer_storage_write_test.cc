@@ -51,6 +51,7 @@
 
 using namespace zvec;
 using namespace zvec::core;
+namespace fs = std::filesystem;
 
 class BufferStorageWriteTest : public ::testing::Test {
  protected:
@@ -68,6 +69,13 @@ class BufferStorageWriteTest : public ::testing::Test {
 
   void TearDown() override {
     ailego::File::Delete(file_path_);
+  }
+
+  static auto remove_on_exit(const fs::path &root) {
+    return ailego::ScopeGuard::Make([root] {
+      std::error_code error;
+      fs::remove_all(root, error);
+    });
   }
 
   // Open BufferStorage in writable mode, creating it when missing.
@@ -218,13 +226,9 @@ TEST_F(BufferStorageWriteTest, SealFlushesDirtyPagesWithCleanDirectory) {
 }
 
 TEST_F(BufferStorageWriteTest, SealedReadOutlivesTemporaryStorage) {
-  namespace fs = std::filesystem;
   const fs::path root(file_path_);
   ASSERT_TRUE(fs::create_directory(root));
-  AILEGO_DEFER([&] {
-    std::error_code error;
-    fs::remove_all(root, error);
-  });
+  auto cleanup = remove_on_exit(root);
   TemporaryBufferStorage::Pointer scratch;
   ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
                    file_path_ + "/scratch", "zvec-test", 32, &scratch));
@@ -354,13 +358,9 @@ TEST_F(BufferStorageWriteTest, SealClosesStorageWhenReparseFails) {
 }
 
 TEST_F(BufferStorageWriteTest, TemporaryMappingRejectsReplacementBeforeWrite) {
-  namespace fs = std::filesystem;
   const auto root = ailego::FileHelper::PathFromUtf8(file_path_);
   ASSERT_TRUE(fs::create_directory(root));
-  AILEGO_DEFER([&] {
-    std::error_code error;
-    fs::remove_all(root, error);
-  });
+  auto cleanup = remove_on_exit(root);
   ailego::File owner, replacement;
   ailego::File::TemporaryPath scratch;
   std::error_code error;
@@ -386,7 +386,6 @@ TEST_F(BufferStorageWriteTest, TemporaryMappingRejectsReplacementBeforeWrite) {
 #if defined(_WIN32)
 #if GTEST_HAS_DEATH_TEST
 TEST_F(BufferStorageWriteTest, TemporaryFileRemovedOnProcessExit) {
-  namespace fs = std::filesystem;
   // A re-executed child has a different fixture address. Use a common parent.
   const std::string root = "buffer_storage_write_test_dir/exit_without_close";
   ASSERT_EXIT(
@@ -404,13 +403,9 @@ TEST_F(BufferStorageWriteTest, TemporaryFileRemovedOnProcessExit) {
 #endif
 
 TEST_F(BufferStorageWriteTest, SealRejectsAndPreservesReplacementFile) {
-  namespace fs = std::filesystem;
   const fs::path root(file_path_);
   ASSERT_TRUE(fs::create_directory(root));
-  AILEGO_DEFER([&] {
-    std::error_code error;
-    fs::remove_all(root, error);
-  });
+  auto cleanup = remove_on_exit(root);
   TemporaryBufferStorage::Pointer scratch;
   ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_ + "/scratch",
                                                    &scratch));
@@ -446,15 +441,11 @@ TEST_F(BufferStorageWriteTest, SealRejectsAndPreservesReplacementFile) {
 #if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__)
 TEST_F(BufferStorageWriteTest, TemporaryDirectoryCleanupOnEmfile) {
   const auto run = [this] {
-    namespace fs = std::filesystem;
     struct rlimit original {};
     ASSERT_EQ(0, ::getrlimit(RLIMIT_NOFILE, &original));
     ASSERT_TRUE(fs::create_directory(file_path_));
-    AILEGO_DEFER([&] {
-      ::setrlimit(RLIMIT_NOFILE, &original);
-      std::error_code error;
-      fs::remove_all(file_path_, error);
-    });
+    auto cleanup = remove_on_exit(file_path_);
+    AILEGO_DEFER([&] { ::setrlimit(RLIMIT_NOFILE, &original); });
     // dup returns the lowest free descriptor. Leave just that slot for the
     // parent so mkdirat succeeds but opening the new directory hits EMFILE.
     const int slot = ::dup(STDERR_FILENO);
@@ -481,15 +472,11 @@ TEST_F(BufferStorageWriteTest, TemporaryDirectoryCleanupOnEmfile) {
 #endif
 
 TEST_F(BufferStorageWriteTest, TemporaryUnlinkPreservesReplacement) {
-  namespace fs = std::filesystem;
   const fs::path root(file_path_);
   ASSERT_TRUE(fs::create_directory(root));
+  auto cleanup = remove_on_exit(root);
   auto &hook = TemporaryBufferStorage::before_early_unlink_hook();
-  AILEGO_DEFER([&] {
-    hook = nullptr;
-    std::error_code error;
-    fs::remove_all(root, error);
-  });
+  AILEGO_DEFER([&] { hook = nullptr; });
   hook = [](int parent, const std::string &dir, const std::string &path) {
     ASSERT_EQ(0, ::renameat(parent, path.c_str(), parent,
                             (dir + "/original").c_str()));
@@ -509,15 +496,11 @@ TEST_F(BufferStorageWriteTest, TemporaryUnlinkPreservesReplacement) {
 
 TEST_F(BufferStorageWriteTest, TemporaryUnlinkRechecksIdentityOnRetry) {
   if (::geteuid() == 0) GTEST_SKIP() << "root bypasses directory permissions";
-  namespace fs = std::filesystem;
   const fs::path root(file_path_);
   ASSERT_TRUE(fs::create_directory(root));
+  auto cleanup = remove_on_exit(root);
   auto &hook = TemporaryBufferStorage::before_early_unlink_hook();
-  AILEGO_DEFER([&] {
-    hook = nullptr;
-    std::error_code error;
-    fs::remove_all(root, error);
-  });
+  AILEGO_DEFER([&] { hook = nullptr; });
   hook = [](int parent, const std::string &dir, const std::string &) {
     ASSERT_EQ(0, ::fchmodat(parent, dir.c_str(), 0500, 0));
   };
@@ -543,13 +526,9 @@ TEST_F(BufferStorageWriteTest, TemporaryUnlinkRechecksIdentityOnRetry) {
 #endif
 
 TEST_F(BufferStorageWriteTest, TemporaryOpenFailureRemovesOnlyOwnedFiles) {
-  namespace fs = std::filesystem;
   const fs::path root(file_path_);
   ASSERT_TRUE(fs::create_directory(root));
-  AILEGO_DEFER([&] {
-    std::error_code error;
-    fs::remove_all(root, error);
-  });
+  auto cleanup = remove_on_exit(root);
   auto &pool = ailego::MemoryLimitPool::get_instance();
   // Fail first during mapping initialization, then during pool admission.
   const size_t metadata =

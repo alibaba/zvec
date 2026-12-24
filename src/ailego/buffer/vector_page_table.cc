@@ -107,6 +107,21 @@ const size_t kVectorPageSize = MemoryHelper::PageSize();
 namespace {
 constexpr size_t kBlockingAioBatchSize = VecBufferPool::kWritebackBatchPages;
 
+size_t WritebackStagingBytes(bool writable, bool discard_on_close) {
+  return writable && !discard_on_close ? kBlockingAioBatchSize * kVectorPageSize
+                                       : 0;
+}
+
+void ClosePoolFiles(int data_fd, int meta_fd) noexcept {
+#if defined(_MSC_VER)
+  if (data_fd >= 0) _close(data_fd);
+  if (meta_fd >= 0) _close(meta_fd);
+#else
+  if (data_fd >= 0) ::close(data_fd);
+  if (meta_fd >= 0) ::close(meta_fd);
+#endif
+}
+
 template <typename Log>
 void LogWritebackFailure(Log log) noexcept {
   try {
@@ -250,13 +265,7 @@ VecBufferPool::~VecBufferPool() {
   writeback_staging_size_ = 0;
   writeback_io_staging_charge_ = 0;
   initialized_ = false;
-#if defined(_MSC_VER)
-  _close(fd_);
-  _close(meta_fd_);
-#else
-  close(fd_);
-  close(meta_fd_);
-#endif
+  ClosePoolFiles(fd_, meta_fd_);
 }
 
 version_t VectorPageTable::next_owner_version() {
@@ -1214,8 +1223,7 @@ VecBufferPool::SealedFile::SealedFile(const VecBufferPool &source)
 }
 
 VecBufferPool::SealedFile::~SealedFile() {
-  if (data_ >= 0) ::close(data_);
-  if (meta_ >= 0) ::close(meta_);
+  ClosePoolFiles(data_, meta_);
 }
 
 VecBufferPool::VecBufferPool(const std::string &filename, SealedFile &&file)
@@ -1223,7 +1231,7 @@ VecBufferPool::VecBufferPool(const std::string &filename, SealedFile &&file)
   page_table_.set_adaptive_priority(true);
   fd_ = std::exchange(file.data_, -1);
   meta_fd_ = std::exchange(file.meta_, -1);
-  finish_open(filename);
+  finish_open();
 }
 #endif
 
@@ -1257,8 +1265,7 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
   if (share_delete_for_publish && fd_ >= 0 && meta_fd_ >= 0 &&
       !(File::Identify(reinterpret_cast<HANDLE>(_get_osfhandle(fd_))) ==
         File::Identify(reinterpret_cast<HANDLE>(_get_osfhandle(meta_fd_))))) {
-    _close(fd_);
-    _close(meta_fd_);
+    ClosePoolFiles(fd_, meta_fd_);
     throw std::runtime_error("Backing file changed while opening: " + filename);
   }
 #else
@@ -1311,49 +1318,31 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
 #endif
 #endif
   if (fd_ < 0 || meta_fd_ < 0) {
-    if (fd_ >= 0) {
-#if defined(_MSC_VER)
-      _close(fd_);
-#else
-      ::close(fd_);
-#endif
-    }
-    if (meta_fd_ >= 0) {
-#if defined(_MSC_VER)
-      _close(meta_fd_);
-#else
-      ::close(meta_fd_);
-#endif
-    }
+    ClosePoolFiles(fd_, meta_fd_);
     throw std::runtime_error("Failed to open file: " + filename);
   }
-  finish_open(filename);
+  finish_open();
 }
 
-void VecBufferPool::finish_open(const std::string &filename) {
+void VecBufferPool::finish_open() {
 #if defined(_MSC_VER)
   struct _stat64 st;
   if (_fstat64(fd_, &st) < 0) {
-    _close(fd_);
-    _close(meta_fd_);
 #else
   struct stat st;
   if (fstat(fd_, &st) < 0) {
-    ::close(fd_);
-    ::close(meta_fd_);
 #endif
-    throw std::runtime_error("Failed to stat file: " + filename);
+    ClosePoolFiles(fd_, meta_fd_);
+    throw std::runtime_error("Failed to stat file: " + file_name_);
   }
 #if !defined(_MSC_VER)
-  // Atomic replacement between the two opens must not mix metadata from one
-  // file with pages from another. Windows CRT opens prevent deletion while
-  // either descriptor is live; POSIX needs an explicit identity check.
+  // A rename between opens must not mix metadata and pages from two files.
   struct stat meta_st;
   if (fstat(meta_fd_, &meta_st) < 0 || st.st_dev != meta_st.st_dev ||
       st.st_ino != meta_st.st_ino) {
-    ::close(fd_);
-    ::close(meta_fd_);
-    throw std::runtime_error("Backing file changed while opening: " + filename);
+    ClosePoolFiles(fd_, meta_fd_);
+    throw std::runtime_error("Backing file changed while opening: " +
+                             file_name_);
   }
 #endif
   initial_file_size_.store(st.st_size, std::memory_order_relaxed);
@@ -1386,9 +1375,8 @@ size_t VecBufferPool::metadata_bytes_for_page_count(size_t page_count,
   const size_t mutex_count = writable ? kMutexBucketCount : 0;
   const size_t mutex_bytes = BudgetedMappedBuffer::mapping_size(
       mutex_count * sizeof(std::shared_mutex));
-  const size_t staging_bytes = writable && !discard_on_close
-                                   ? kBlockingAioBatchSize * kVectorPageSize
-                                   : 0;
+  const size_t staging_bytes =
+      WritebackStagingBytes(writable, discard_on_close);
   if (mutex_bytes > std::numeric_limits<size_t>::max() - staging_bytes)
     return std::numeric_limits<size_t>::max();
   const size_t writable_bytes = mutex_bytes + staging_bytes;
@@ -1447,9 +1435,8 @@ int VecBufferPool::init() {
   const size_t mutex_count = writable_ ? kMutexBucketCount : 0;
   const size_t mutex_charge = BudgetedMappedBuffer::mapping_size(
       mutex_count * sizeof(std::shared_mutex));
-  const size_t staging_charge = writable_ && !discard_on_close_
-                                    ? kBlockingAioBatchSize * kVectorPageSize
-                                    : 0;
+  const size_t staging_charge =
+      WritebackStagingBytes(writable_, discard_on_close_);
   const size_t writable_metadata_charge = mutex_charge + staging_charge;
   auto &pool = MemoryLimitPool::get_instance();
   using Pending = MemoryLimitPool::PendingAllocation;

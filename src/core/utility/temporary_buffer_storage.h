@@ -105,7 +105,6 @@ class TemporaryBufferStorage {
     int ret = CreateEmptyWithDefault(prefix, default_name, &candidate,
                                      /*allow_current_dir=*/true);
     if (ret != 0) return ret;
-    constexpr const char *kWorkspace = "workspace";
     ret = candidate->storage_->append(kWorkspace, bytes);
     if (ret != 0) return ret;
     candidate->segment_ = candidate->storage_->get(kWorkspace);
@@ -169,7 +168,6 @@ class TemporaryBufferStorage {
     temporary_file_.detach_temporary(scratch_, /*final_attempt=*/true);
     segment_.reset();
     if (storage_) storage_->close();
-    storage_.reset();
   }
 
   int read(size_t offset, void *out, size_t bytes) const {
@@ -206,6 +204,8 @@ class TemporaryBufferStorage {
   }
 
  private:
+  static constexpr const char *kWorkspace = "workspace";
+
   TemporaryBufferStorage() = default;
 
   ZVEC_CORE_API int open_temporary_file();

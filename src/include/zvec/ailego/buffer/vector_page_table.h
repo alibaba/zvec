@@ -986,7 +986,7 @@ class ZVEC_AILEGO_API VecBufferPool {
   }
 
  private:
-  void finish_open(const std::string &filename);
+  void finish_open();
   bool shrink_unused_tail(size_t new_size, bool already_truncated);
 
   friend class VecBufferPoolHandle;
