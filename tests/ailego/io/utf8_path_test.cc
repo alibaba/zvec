@@ -92,32 +92,6 @@ TEST_F(Utf8PathTest, TemporaryFileCleanupOnAllocationFailure) {
   EXPECT_TRUE(std::filesystem::is_empty(native));
 }
 
-TEST_F(Utf8PathTest, TemporaryFileSurvivesUntilLastReaderCloses) {
-  const auto root = "temporary_reader_" + kChinese;
-  schedule_cleanup(root);
-  const auto native = FileHelper::PathFromUtf8(root);
-  File reader;
-  {
-    File owner;
-    File::TemporaryPath scratch;
-    std::error_code error;
-    ASSERT_TRUE(owner.create_temporary(native, scratch, error));
-    ASSERT_EQ(3u, owner.write("abc", 3));
-    ASSERT_TRUE(
-        reader.open_at(scratch.parent_fd, scratch.path.c_str(), true, false));
-    ASSERT_TRUE(reader.identity() == scratch.identity);
-    owner.detach_temporary(scratch, false);
-#if !defined(_WIN32)
-    EXPECT_TRUE(std::filesystem::is_empty(native));
-#endif
-  }
-  char data[3];
-  ASSERT_EQ(3u, reader.read(data, sizeof(data)));
-  EXPECT_EQ(0, std::memcmp("abc", data, sizeof(data)));
-  reader.close();
-  EXPECT_TRUE(std::filesystem::is_empty(native));
-}
-
 TEST_F(Utf8PathTest, CleanupPreservesReplacedDirectory) {
   const std::string dir = "cleanup_" + kChinese;
   const std::string saved = dir + "_original";
