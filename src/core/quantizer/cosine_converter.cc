@@ -297,12 +297,12 @@ class CosineConverterHolder : public IndexHolder,
       std::memcpy(row_.data(), raw, bytes);
       float norm = 0.0f;
       if (front_->data_type() == IndexMeta::DT_FP32) {
-        turbo::Normalizer<float>::L2(
-            static_cast<float *>(row_.data()), front_->dimension(), &norm);
+        turbo::Normalizer<float>::L2(static_cast<float *>(row_.data()),
+                                     front_->dimension(), &norm);
       } else {
         turbo::Normalizer<ailego::Float16>::L2(
-            static_cast<ailego::Float16 *>(row_.data()),
-            front_->dimension(), &norm);
+            static_cast<ailego::Float16 *>(row_.data()), front_->dimension(),
+            &norm);
       }
       std::memcpy(static_cast<char *>(row_.data()) + bytes, &norm, NORM_SIZE);
       *key = source_key;

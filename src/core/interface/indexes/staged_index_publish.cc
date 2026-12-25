@@ -25,9 +25,8 @@ namespace zvec::core_interface {
 
 namespace fs = std::filesystem;
 
-int WithFileDumper(
-    const std::function<int(const core::IndexDumper::Pointer &)>
-        &write_contents) try {
+int WithFileDumper(const std::function<int(const core::IndexDumper::Pointer &)>
+                       &write_contents) try {
   if (!write_contents) return core::IndexError_InvalidArgument;
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   if (!dumper) return core::IndexError_NoExist;

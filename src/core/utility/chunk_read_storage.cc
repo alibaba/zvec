@@ -449,8 +449,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       owner.loaded.notify_all();
       lock.lock();
       slot.phase = Done;
-      if (!valid || slot.consumed || item.plan.load() != slot.id)
-        release(slot);
+      if (!valid || slot.consumed || item.plan.load() != slot.id) release(slot);
     }
 
     void join(Entry &item, uint64_t id, const PostingWindow *window) {
@@ -1019,8 +1018,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   }
   void publish(Entry &item, bool prefetched = false) {
     item.unconsumed_prefetch.store(prefetched, std::memory_order_relaxed);
-    if (item.ever_loaded)
-      replacements.fetch_add(1, std::memory_order_relaxed);
+    if (item.ever_loaded) replacements.fetch_add(1, std::memory_order_relaxed);
     item.ever_loaded = true;
     item.referenced.store(false, std::memory_order_relaxed);
     item.priority.store(0, std::memory_order_relaxed);
@@ -1115,8 +1113,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     // Bypass-only readers must not register an idle scratch cache.
     if (cache_limit && bytes <= ReusableReadScratch::kMaxBytes) {
       try {
-        lease.arena = read_scratch.acquire_slice_arena(
-            bytes, io_alignment, [&] {
+        lease.arena =
+            read_scratch.acquire_slice_arena(bytes, io_alignment, [&] {
               auto backing = std::allocate_shared<WorkspaceBuffer>(
                   ailego::OptionalBudgetedAllocator<WorkspaceBuffer>{},
                   workspace_bytes, bytes, false);
@@ -1182,7 +1180,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
   }
   std::shared_ptr<Lease> lease(Segment::ScatterBlock &out,
-                               PostingWorkspace *view, Entry *single = nullptr) {
+                               PostingWorkspace *view,
+                               Entry *single = nullptr) {
     try {
       auto result = std::dynamic_pointer_cast<Lease>(out.workspace);
       if (result) {
@@ -1215,8 +1214,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       auto owner = lease(out, nullptr);
       out.lease = owner;
       auto *data = read_buffer(*owner, len);
-      const size_t got = meta_file.read(static_cast<ssize_t>(offset),
-                                        data, len);
+      const size_t got =
+          meta_file.read(static_cast<ssize_t>(offset), data, len);
       io_calls.fetch_add(1, std::memory_order_relaxed);
       io_bytes.fetch_add(got, std::memory_order_relaxed);
       if (got != len) {

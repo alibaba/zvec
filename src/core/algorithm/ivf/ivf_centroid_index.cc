@@ -339,8 +339,9 @@ int IVFCentroidIndex::search_nearest_centroid(
   return 0;
 }
 
-int IVFCentroidIndex::search_nearest_centroids(
-    const void *queries, size_t len, uint32_t count, uint32_t *centroids) try {
+int IVFCentroidIndex::search_nearest_centroids(const void *queries, size_t len,
+                                               uint32_t count,
+                                               uint32_t *centroids) try {
   if (!count || len != meta_.element_size()) return IndexError_InvalidArgument;
   if (builder_class_ != kDefaultBuilder || !quantizer_class_.empty() ||
       searcher_class_ != meta_.searcher_name() ||
@@ -354,8 +355,7 @@ int IVFCentroidIndex::search_nearest_centroids(
   constexpr size_t kTopOneBytes = sizeof(turbo::BatchTopK) +
                                   sizeof(IndexDocumentHeap) +
                                   sizeof(IndexDocument);
-  if (len > SIZE_MAX - kTopOneBytes ||
-      count > SIZE_MAX / (kTopOneBytes + len))
+  if (len > SIZE_MAX - kTopOneBytes || count > SIZE_MAX / (kTopOneBytes + len))
     return IndexError_Overflow;
   IndexSearcher::Context::Pointer context;
   int ret = IndexError_NoMemory;
@@ -673,8 +673,8 @@ int IVFCentroidIndex::build_index(
     return dump(IndexFactory::CreateDumper("MemoryDumper"));
   }
 
-  if (!can_page || (builder_class_ == kDefaultBuilder &&
-                    quantizer_class_.empty())) {
+  if (!can_page ||
+      (builder_class_ == kDefaultBuilder && quantizer_class_.empty())) {
     // Pre-size for Flat centroid layout plus metadata/version framing so the
     // common dump uses a single exact allocation. Any larger output still
     // admits growth and overlap before reallocating.
@@ -703,8 +703,8 @@ int IVFCentroidIndex::build_index(
     size_t limit = std::numeric_limits<size_t>::max();
     if (can_page) {
       auto &pool = ailego::MemoryLimitPool::get_instance();
-      limit = std::min<size_t>({4UL << 20, pool.capacity() / 64,
-                                pool.prefetch_available() / 2});
+      limit = std::min<size_t>(
+          {4UL << 20, pool.capacity() / 64, pool.prefetch_available() / 2});
     }
     if (estimate <= limit) {
       auto memory = std::make_shared<BudgetedMemoryDumper>(limit);

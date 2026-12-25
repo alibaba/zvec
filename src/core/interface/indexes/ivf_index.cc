@@ -449,25 +449,23 @@ int IVFIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
     auto *ivf = dynamic_cast<core::IVFBuilder *>(builder_.get());
     const bool overwrite = ivf && ivf->budgeted_overwrite();
-    auto write_contents =
-        [&](const core::IndexDumper::Pointer &dumper) -> int {
-          int dump_ret = overwrite ? ivf->dump(dumper, &file_path_)
-                                   : builder_->dump(dumper);
-          if (const int status =
-                  buffered_input_ ? buffered_input_->status() : 0;
-              status != 0) {
-            return status;
-          }
-          if (dump_ret != 0) {
-            return dump_ret;
-          }
-          // Dump converter state (e.g., rotator for INT8+rotate) to dumper
-          if (converter_ && converter_->dump(dumper) != 0) {
-            LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
-            return core::IndexError_Runtime;
-          }
-          return 0;
-        };
+    auto write_contents = [&](const core::IndexDumper::Pointer &dumper) -> int {
+      int dump_ret =
+          overwrite ? ivf->dump(dumper, &file_path_) : builder_->dump(dumper);
+      if (const int status = buffered_input_ ? buffered_input_->status() : 0;
+          status != 0) {
+        return status;
+      }
+      if (dump_ret != 0) {
+        return dump_ret;
+      }
+      // Dump converter state (e.g., rotator for INT8+rotate) to dumper
+      if (converter_ && converter_->dump(dumper) != 0) {
+        LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
+        return core::IndexError_Runtime;
+      }
+      return 0;
+    };
     int ret = overwrite ? WithFileDumper(write_contents)
                         : PublishDumpedIndex(file_path_, write_contents);
     if (ret != 0) {
