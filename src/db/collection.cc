@@ -172,11 +172,14 @@ class CollectionImpl : public Collection {
   template <typename Query>
   Result<internal::QueryResultSnapshot> query_result_snapshot_impl(
       const Query &query) const;
+  Result<internal::ScoredKeys> query_scored_keys(
+      const SearchQuery &query) const;
 
  private:
   // Query bodies without locking; the caller must hold schema_handle_mtx_
   // (at least shared) for the whole duration.
-  Result<DocPtrList> query_unsafe(const SearchQuery &query) const;
+  Result<DocPtrList> query_unsafe(const SearchQuery &query,
+                                  internal::ScoredKeys *hits = nullptr) const;
 
   Result<DocPtrList> query_unsafe(const MultiQuery &query) const;
 
@@ -2253,8 +2256,79 @@ CollectionImpl::query_result_snapshot_impl(const Query &query) const {
                                        std::move(schema_snapshot)};
 }
 
-Result<DocPtrList> CollectionImpl::query_unsafe(
+// An unfiltered, single-block index already returns segment row IDs. For
+// ID/score-only queries the owning IPC view is sufficient to recover user
+// keys. Keep the normal execution plan for mutable rows or missing indexes.
+static Result<DocPtrList> query_pq(const SearchQuery &query,
+                                   const Segment::DenseRead &read,
+                                   const VectorViewClause &vector,
+                                   MetricType metric,
+                                   internal::ScoredKeys *hits) {
+  const auto &target = query.target_;
+  const bool refine = target.query_params_->is_using_refiner();
+  const auto &column = read.keys;
+  const size_t k = query.topk_;
+  std::vector<int64_t> ids(k);
+  std::vector<float> scores(k);
+  const auto status = ProximaEngineHelper::search_internal_ids(
+      *read.primary,
+      core_interface::VectorData{
+          core_interface::DenseVector{vector.query_vector_.data()}},
+      target.query_params_, k, nullptr, refine ? read.reference.get() : nullptr,
+      ids.data(), scores.data());
+  if (!status.ok()) return tl::make_unexpected(status);
+  CombinedVectorColumnIndexer::sort_query_results(metric, ids.data(),
+                                                  scores.data(), k);
+  DocPtrList docs;
+  if (hits)
+    hits->reserve(k);
+  else
+    docs.reserve(k);
+  for (size_t i = 0; i < k && ids[i] != -1; ++i) {
+    const auto loc = column->locate(ids[i]);
+    if (!loc)
+      return tl::make_unexpected(
+          Status::InternalError("Invalid dense query row ID"));
+    const auto &keys = static_cast<const arrow::StringArray &>(
+        *column->arrays()[loc->chunk_index]);
+    if (keys.IsNull(loc->offset))
+      return tl::make_unexpected(
+          Status::InternalError("Missing dense query primary key"));
+    if (hits) {
+      hits->emplace_back(keys.GetString(loc->offset), scores[i]);
+      continue;
+    }
+    auto doc = std::make_shared<Doc>();
+    doc->set_pk(keys.GetString(loc->offset));
+    doc->set_score(scores[i]);
+    docs.push_back(std::move(doc));
+  }
+  return docs;
+}
+
+Result<internal::ScoredKeys> CollectionImpl::query_scored_keys(
     const SearchQuery &query) const {
+  std::shared_lock lock(schema_handle_mtx_);
+  CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
+  CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
+  internal::ScoredKeys hits;
+  auto docs = query_unsafe(query, &hits);
+  if (!docs) return tl::make_unexpected(docs.error());
+  // A general query plan produced ordinary documents instead.
+  if (!docs->empty()) {
+    hits.reserve(docs->size());
+    for (const auto &doc : *docs) {
+      if (!doc)
+        return tl::make_unexpected(
+            Status::InternalError("Missing result document"));
+      hits.emplace_back(doc->pk_ref(), doc->score());
+    }
+  }
+  return hits;
+}
+
+Result<DocPtrList> CollectionImpl::query_unsafe(
+    const SearchQuery &query, internal::ScoredKeys *hits) const {
   // When field_name_ is set, use get_field to retrieve the schema uniformly.
   // validate checks that the field type matches the query type
   // (FTS query requires an FTS field, vector query requires a vector field).
@@ -2346,11 +2420,33 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
       return DocPtrList();
     }
 
-    auto result = sql_engine_->execute(schema_, *exec_query, segments);
+    auto result = [&]() -> Result<DocPtrList> {
+      const auto &params = query.target_.query_params_;
+      if (segments.size() == 1 && field_schema && no_fields &&
+          !query.include_vector_ && !query.include_doc_id_ &&
+          query.filter_.empty() && query.topk_ > 0 && query.topk_ <= 1024 &&
+          field_schema->index_type() == IndexType::IVF &&
+          field_schema->is_dense_vector() && params &&
+          params->type() == IndexType::IVF && !segments[0]->get_filter()) {
+        const auto *index = dynamic_cast<const IVFIndexParams *>(
+            field_schema->index_params().get());
+        if (index && index->quantize_type() == QuantizeType::PQ) {
+          // Fall back only before execution. A failed index search must not
+          // be retried through the SQL plan or lose its original status.
+          const auto read = segments[0]->prepare_dense_read(field_name);
+          const auto vector = query.target_.get_vector_view();
+          if (vector && read.primary &&
+              read.primary->field_schema().index_type() == IndexType::IVF)
+            return query_pq(query, read, *vector, index->metric_type(), hits);
+        }
+      }
+      return sql_engine_->execute(schema_, *exec_query, segments);
+    }();
     if (attempt == 0 && result.has_value() && started_without_deletions &&
         !delete_store_->empty()) {
       // The first deletion arrived while this query ran unfiltered; reacquire
       // segments and rebuild the whole plan once with active delete filters.
+      if (hits) hits->clear();
       continue;
     }
     return result;
@@ -3093,6 +3189,15 @@ Result<QueryResultSnapshot> query_result_snapshot_dispatch(
   return impl->query_result_snapshot_impl(query);
 }
 }  // namespace
+
+Result<ScoredKeys> query_scored_keys(const Collection &collection,
+                                     const SearchQuery &query) {
+  const auto *impl = dynamic_cast<const CollectionImpl *>(&collection);
+  if (!impl)
+    return tl::make_unexpected(
+        Status::NotSupported("Unsupported Collection implementation"));
+  return impl->query_scored_keys(query);
+}
 
 Result<QueryResultSnapshot> query_result_snapshot(const Collection &collection,
                                                   const SearchQuery &query) {

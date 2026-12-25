@@ -190,6 +190,94 @@ def test_pq_collection_reopen_and_refine(
         coll.close()
 
 
+@pytest.mark.parametrize(
+    "metric", [zvec.MetricType.L2, zvec.MetricType.IP, zvec.MetricType.COSINE]
+)
+def test_ivf_pq_id_score_projection(tmp_path, metric):
+    """The ID/score shortcut matches a materialized query, including ties."""
+    data = np.random.default_rng(22).normal(size=(550, 16)).astype(np.float32)
+    data = np.repeat(data, 2, axis=0)
+    index = index_param(
+        "ivf",
+        metric_type=metric,
+        quantize_type=zvec.QuantizeType.PQ,
+        quantizer_param=zvec.QuantizerParam(num_chunk=4, num_bits=4, fast_scan=True),
+    )
+    schema = zvec.CollectionSchema(
+        "fastscan",
+        fields=[zvec.FieldSchema("num", zvec.DataType.INT64)],
+        vectors=[
+            zvec.VectorSchema("v", zvec.DataType.VECTOR_FP32, 16, index_param=index)
+        ],
+    )
+    path = str(tmp_path / "index")
+    coll = zvec.create_and_open(path, schema)
+    try:
+        docs = [
+            zvec.Doc(id=f"商品-{i}", vectors={"v": v.tolist()}, fields={"num": i})
+            for i, v in enumerate(data)
+        ]
+        for start in range(0, len(docs), 512):
+            assert all(status.ok() for status in coll.insert(docs[start : start + 512]))
+        coll.optimize()
+    finally:
+        coll.close()
+
+    for read_only in (True, False):
+        coll = zvec.open(path, zvec.CollectionOption(read_only=read_only))
+        try:
+
+            def compare(vector, refine, **kwargs):
+                param = query_param("ivf", is_using_refiner=refine, scale_factor=4)
+                query = zvec.Query("v", vector=vector, param=param)
+                expected = coll.query(query, topk=9, output_fields=["num"], **kwargs)
+                hits = coll.query(query, topk=9, output_fields=[], **kwargs)
+                assert len(hits) == 9
+                assert [(d.id, d.score) for d in hits] == [
+                    (d.id, d.score) for d in expected
+                ]
+                assert all(
+                    isinstance(d, zvec.Doc) and not d.fields and not d.vectors
+                    for d in hits
+                )
+                hits[0].fields["num"] = -1
+                assert not hits[1].fields
+                return hits
+
+            for refine in (False, True):
+                for vector in (data[0], data[0].tolist(), data[0].astype(np.float64)):
+                    compare(vector, refine)
+                # A dense view with negative strides must gather its values.
+                view = data[0, ::-1]
+                assert [d.id for d in compare(view, refine)] == [
+                    d.id for d in compare(view.copy(), refine)
+                ]
+            compare(data[0], True, filter="num >= 20")
+            if read_only:
+                # Both projections must respect NumPy's overflow policy.
+                for value in (1e40, -1e40):
+                    vector = data[0].tolist()
+                    vector[0] = value
+                    query = zvec.Query("v", vector=vector, param=query_param("ivf"))
+                    with np.errstate(over="raise"):
+                        for fields in (["num"], []):
+                            with pytest.raises(FloatingPointError):
+                                coll.query(query, topk=9, output_fields=fields)
+
+                # A failed direct search should surface the original error
+                # without retrying and wrapping it in a SQL execution error.
+                invalid = query_param("ivf", is_using_refiner=True, scale_factor=-1)
+                query = zvec.Query("v", vector=data[0], param=invalid)
+                with pytest.raises(RuntimeError, match="^Failed to search vector"):
+                    coll.query(query, topk=9, output_fields=[])
+            else:
+                first = compare(data[0], True)[0].id
+                assert coll.delete(first).ok()
+                assert all(d.id != first for d in compare(data[0], True))
+        finally:
+            coll.close()
+
+
 def test_legacy_hnsw_pickle():
     for state in [
         (zvec.MetricType.L2, 16, 100, zvec.QuantizeType.INT8, False),

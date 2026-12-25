@@ -286,34 +286,7 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
   for (size_t q = 0; q < count; ++q) {
     ret = entity->bind_query(query, iv_qmeta);
     ivf_check_error_code(ret);
-    auto &centroids = centroid_index_ctx->result(q);
-    auto &context_stats = ctx->mutable_stats(q);
-    auto &heap = ctx->mutable_result_heap();
-    heap.clear();
-    size_t total_scan_count = 0;
-    for (size_t i = 0;
-         i < centroids.size() && total_scan_count < ctx->max_scan_count();
-         ++i) {
-      auto cid = centroids[i].key();
-      uint32_t scan_count = 0;
-      if (!filter.is_valid()) {
-        ret = entity->search(cid, query, &scan_count, &heap, &context_stats);
-      } else {
-        ret = entity->search(cid, query, filter, &scan_count, &heap,
-                             &context_stats);
-      }
-      ivf_check_with_msg(ret, "Failed to search in entity for %s",
-                         IndexError::What(ret));
-      total_scan_count += scan_count;
-    }
-    heap.sort();  // sort the results
-    if (!filter.is_valid()) {
-      // mapping the local id to key if query without filter
-      ret = entity->retrieve_keys(&heap);
-      ivf_check_error_code(ret);
-    }
-    entity->normalize(q, &heap);
-    ret = ctx->topk_to_result(q);
+    ret = ctx->scan_lists(q, query);
     ivf_check_error_code(ret);
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }

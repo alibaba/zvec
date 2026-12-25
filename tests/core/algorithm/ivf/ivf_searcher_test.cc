@@ -63,6 +63,64 @@ using namespace zvec::core;
 using namespace zvec::ailego;
 using namespace std;
 
+TEST(IVFPqHeapTest, MatchesDocumentHeapAcrossBlocksAndTies) {
+  IVFPqHeap actual;
+  std::mt19937 rng(17);
+  for (size_t limit : {1, 7, 32, 100, 513}) {
+    for (float threshold : {0.0f, 8.0f, 100.0f}) {
+      actual.reset(limit, threshold);
+      IndexDocumentHeap expected(limit, threshold);
+      for (size_t batch = 0; batch < 25; ++batch) {
+        const size_t count = batch % 2 == 0 ? 32 : batch;
+        std::vector<uint64_t> keys(count);
+        std::vector<float> scores(count);
+        for (size_t i = 0; i < count; ++i) {
+          keys[i] = (uint64_t{1} << 35) + 32 * batch + i;
+          scores[i] = static_cast<float>(rng() % 16) - 3.0f;
+          if (i == 5) keys[i] = kInvalidKey;
+          if (i == 7) scores[i] = std::numeric_limits<float>::quiet_NaN();
+          if (keys[i] != kInvalidKey) expected.emplace(keys[i], scores[i], i);
+        }
+        actual.push_block(keys.data(), scores.data(), count);
+        ASSERT_EQ(expected.size(), actual.size());
+        for (size_t i = 0; i < actual.size(); ++i) {
+          EXPECT_EQ(expected[i].key(), actual[i].key());
+          EXPECT_EQ(expected[i].score(), actual[i].score());
+        }
+      }
+    }
+  }
+}
+
+TEST(IVFPqHeapTest, PreservesPostingOrderAtHeapDepthBoundaries) {
+  IVFPqHeap actual;
+  std::mt19937 rng(231);
+  // Straddle each size dispatch, including incomplete levels, a single
+  // left child and full trees. Force replacements even for the largest k.
+  for (size_t k : {6,  7,   8,   14,  15,  16,  30,  31,  32,  62,  63,
+                   64, 110, 126, 127, 128, 254, 255, 256, 510, 511, 512}) {
+    SCOPED_TRACE(k);
+    actual.reset(k, 100.0f);
+    IndexDocumentHeap expected(k, 100.0f);
+    for (size_t block = 0; block < 12; ++block) {
+      constexpr size_t count = 317;
+      uint64_t keys[count];
+      float scores[count];
+      for (size_t i = 0; i < count; ++i) {
+        keys[i] = (uint64_t{1} << 40) + block * count + i;
+        scores[i] = static_cast<float>(rng() % 29) - 5.0f * block;
+        expected.emplace(keys[i], scores[i], i);
+      }
+      actual.push_block(keys, scores, count);
+      ASSERT_EQ(expected.size(), actual.size());
+      for (size_t i = 0; i < actual.size(); ++i) {
+        ASSERT_EQ(expected[i].key(), actual[i].key());
+        ASSERT_EQ(expected[i].score(), actual[i].score());
+      }
+    }
+  }
+}
+
 class FixedCentroidTrainer : public IndexTrainer {
  public:
   FixedCentroidTrainer(const IndexMeta &meta, IndexBundle::Pointer bundle)

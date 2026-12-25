@@ -157,6 +157,20 @@ class Doc:
         return type(self)._from_tuple(new_tuple)
 
     @classmethod
+    def _from_hits(cls, hits):
+        """Materialize ID/score pairs with independent, empty projections."""
+        docs = []
+        new = object.__new__
+        for key, score in hits:
+            doc = new(cls)
+            doc.id = key
+            doc.score = score
+            doc.fields = {}
+            doc.vectors = {}
+            docs.append(doc)
+        return docs
+
+    @classmethod
     def _from_tuple(
         cls, data_tuple: tuple[str, float, dict[str, Any], dict[str, VectorType]]
     ):

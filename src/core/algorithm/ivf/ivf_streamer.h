@@ -78,6 +78,11 @@ class IVFStreamer : public IndexStreamer {
   int search_impl(const void *query, const IndexQueryMeta &qmeta,
                   uint32_t count, Context::Pointer &context) const override;
 
+  int search_candidates_impl(
+      const void *query, const IndexQueryMeta &qmeta,
+      std::vector<uint64_t> &keys, Context::Pointer &context,
+      std::vector<float> *scores = nullptr) const override;
+
   //! Retrieve statistics
   const Stats &stats() const override;
 
@@ -106,6 +111,11 @@ class IVFStreamer : public IndexStreamer {
   }
 
  protected:
+  int search_lists_impl(const void *query, const IndexQueryMeta &qmeta,
+                        uint32_t count, Context::Pointer &context,
+                        std::vector<uint64_t> *keys,
+                        std::vector<float> *scores) const;
+
   int update_context(IVFSearcherContext *ctx) const {
     auto entity = entity_->clone();
     if (!entity) {

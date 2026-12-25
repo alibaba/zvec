@@ -20,6 +20,7 @@
 #include <numeric>
 #include <shared_mutex>
 #include <ailego/pattern/scope_guard.h>
+#include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
 #include "utility/staged_write_segment.h"
@@ -1009,13 +1010,85 @@ int FlatStreamerEntity::search_batch_rows(
   return 0;
 }
 
+bool FlatStreamerEntity::mmap_batch_distances(
+    const void *query, const std::vector<uint64_t> &keys,
+    FlatSearchScratch *scratch) const {
+#if defined(AILEGO_ARM64_NEON)
+  if (use_external_vector_ || use_key_info_map_ || overwrite_state_ ||
+      !quantizer_ || quantizer_->type() != turbo::QuantizeType::kFp32 ||
+      keys.empty() || keys.size() > 512 || !storage_ ||
+      storage_->memory_block_type() != IndexStorage::MemoryBlock::MBT_MMAP)
+    return false;
+  const size_t width = block_vector_count();
+  const size_t bytes = stored_vector_size();
+  if (!width || !bytes) return false;
+  auto &ptrs = scratch->vector_ptrs;
+  ptrs.resize(keys.size());
+  const size_t lines = std::min<size_t>(4, ailego_cache_line_count(bytes));
+
+  // Resolve positional rows under one segment-cache lock. base_data()
+  // guarantees a stable address. Reject any miss before publishing scores.
+  {
+    std::lock_guard<std::mutex> lock(segments_mutex_);
+    const auto &starts = segment_first_id_;
+    const size_t count = vector_count();
+    if (starts.size() < 2 || segments_.size() < starts.size()) return false;
+    const size_t stride = starts.size() > 2 ? starts[2] : count;
+    if (!stride) return false;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const auto key = keys[i];
+      if (key >= count) return false;
+      // Full segments normally have equal capacity. Check the estimate
+      // against both boundaries before using it on an irregular layout.
+      size_t id = 1 + key / stride;
+      if (id >= starts.size() || starts[id] > key ||
+          (id + 1 < starts.size() && starts[id + 1] <= key)) {
+        id = std::upper_bound(starts.begin() + 1, starts.end(), key) -
+             starts.begin() - 1;
+      }
+      const auto &segment = segments_[id];
+      if (!segment) return false;
+      const auto *base = segment->base_data();
+      const size_t local = key - starts[id];
+      const size_t offset =
+          get_block_vector_offset(local / width, local % width);
+      const size_t size = segment->data_size();
+      if (!base || offset > size || bytes > size - offset) return false;
+      const auto *row = base + offset;
+      ailego_prefetch_lines(row, lines);
+      // The keys and header can shift the start of the next block into
+      // a cache line. Cover the last byte even for unaligned rows.
+      if (bytes <= 4 * AILEGO_CACHE_LINE_SIZE) ailego_prefetch(row + bytes - 1);
+      ptrs[i] = row;
+    }
+  }
+  // The NEON FP32 batch kernel preserves the pairwise reduction order.
+  scratch->distances.resize(keys.size());
+  quantizer_->calc_distance_dp_query_batch(ptrs.data(),
+                                           static_cast<int>(keys.size()), query,
+                                           scratch->distances.data());
+  return true;
+#else
+  (void)query;
+  (void)keys;
+  (void)scratch;
+  return false;
+#endif
+}
+
 int FlatStreamerEntity::search_by_p_keys(const void *query,
                                          const std::vector<uint64_t> &p_keys,
                                          const IndexFilter &filter,
                                          IndexDocumentHeap *heap,
-                                         FlatSearchScratch * /*scratch*/,
+                                         FlatSearchScratch *scratch,
                                          size_t /*batch_size*/) const {
   if (use_external_vector_) return IndexError_Unsupported;
+  if (scratch && !filter.is_valid() &&
+      mmap_batch_distances(query, p_keys, scratch)) {
+    for (size_t i = 0; i < p_keys.size(); ++i)
+      heap->emplace(p_keys[i], scratch->distances[i], kInvalidNodeId);
+    return 0;
+  }
   for (uint64_t key : p_keys) {
     if (filter.is_valid() && filter(key)) {
       continue;
@@ -1413,16 +1486,59 @@ int FlatContiguousStreamerEntity::search_by_p_keys(
                             scratch, nullptr, heap);
 }
 
-int FlatStreamerEntity::search_by_p_keys_fast(
-    const void * /*query*/, const std::vector<uint64_t> & /*keys*/,
-    int64_t * /*output_ids*/, float * /*output_scores*/, size_t /*topk*/,
-    FlatSearchScratch * /*scratch*/) const {
-  return IndexError_NotImplemented;
+static int SelectRefinedKeys(const std::vector<uint64_t> &keys,
+                             const std::vector<float> &distances, size_t topk,
+                             int64_t *output_ids, float *output_scores,
+                             bool require_unique_topk) {
+  const auto count = keys.size();
+  // Use the same heap operations and score-only ordering as IndexDocumentHeap,
+  // with lightweight key/score entries rather than full result documents.
+  ailego::KeyValueHeap<uint64_t, float> documents(topk);
+  for (size_t i = 0; i < count; ++i) {
+    // Match the regular heap: NaN and positive overflow are not candidates.
+    // Let that path decide the result count without modifying caller output.
+    if (!(distances[i] <= std::numeric_limits<float>::max())) {
+      return IndexError_NotImplemented;
+    }
+    if (!documents.full() || distances[i] < documents.front().second)
+      documents.emplace(keys[i], distances[i]);
+  }
+  documents.sort();
+  if (require_unique_topk) {
+    // Winners strictly inside the cut must be unique, and no discarded
+    // candidate may tie the last winner. Check before publishing any ID.
+    for (size_t i = 1; i < topk; ++i)
+      if (documents[i - 1].second == documents[i].second)
+        return IndexError_NotImplemented;
+    const auto cutoff = documents[topk - 1].second;
+    if (std::count(distances.begin(), distances.end(), cutoff) > 1)
+      return IndexError_NotImplemented;
+  }
+  for (size_t i = 0; i < topk; ++i) {
+    output_ids[i] = static_cast<int64_t>(documents[i].first);
+    if (output_scores) output_scores[i] = documents[i].second;
+  }
+  return 0;
+}
+
+int FlatStreamerEntity::search_by_p_keys_fast(const void *query,
+                                              const std::vector<uint64_t> &keys,
+                                              int64_t *output_ids,
+                                              float *output_scores, size_t topk,
+                                              FlatSearchScratch *scratch,
+                                              bool require_unique_topk) const {
+  if (!scratch || !query || !output_ids || !topk || keys.size() < topk ||
+      !mmap_batch_distances(query, keys, scratch)) {
+    return IndexError_NotImplemented;
+  }
+  return SelectRefinedKeys(keys, scratch->distances, topk, output_ids,
+                           output_scores, require_unique_topk);
 }
 
 int FlatContiguousStreamerEntity::search_by_p_keys_fast(
     const void *query, const std::vector<uint64_t> &keys, int64_t *output_ids,
-    float *output_scores, size_t topk, FlatSearchScratch *scratch) const {
+    float *output_scores, size_t topk, FlatSearchScratch *scratch,
+    bool require_unique_topk) const {
   if (!query || !output_ids || topk == 0 || !scratch) {
     return IndexError_InvalidArgument;
   }
@@ -1444,9 +1560,20 @@ int FlatContiguousStreamerEntity::search_by_p_keys_fast(
   ptrs.resize(count);
   extras.resize(has_extras ? count : 0);
   distances.resize(count);
+#if defined(AILEGO_ARM64_NEON)
+  // Cap speculative traffic at 256 rows of four cache lines each. Larger
+  // batches can evict the first rows before the distance kernel starts.
+  const size_t lines =
+      count <= 256
+          ? std::min<size_t>(4, ailego_cache_line_count(vector_data_size))
+          : 0;
+#endif
   for (size_t i = 0; i < count; ++i) {
     ptrs[i] = get_vector_ptr_by_key(*storage, keys[i]);
     if (!ptrs[i]) return IndexError_NotImplemented;
+#if defined(AILEGO_ARM64_NEON)
+    ailego_prefetch_lines(ptrs[i], lines);
+#endif
     if (has_extras) {
       extras[i] = static_cast<const char *>(ptrs[i]) + vector_data_size;
     }
@@ -1474,23 +1601,8 @@ int FlatContiguousStreamerEntity::search_by_p_keys_fast(
       }
     }
   }
-  // Use the same heap operations and score-only ordering as IndexDocumentHeap,
-  // with lightweight key/score entries rather than full result documents.
-  ailego::KeyValueHeap<uint64_t, float> documents(topk);
-  for (size_t i = 0; i < count; ++i) {
-    // Match the regular heap: NaN and positive overflow are not candidates.
-    // Let that path decide the result count without modifying caller output.
-    if (!(distances[i] <= std::numeric_limits<float>::max())) {
-      return IndexError_NotImplemented;
-    }
-    documents.emplace(keys[i], distances[i]);
-  }
-  documents.sort();
-  for (size_t i = 0; i < topk; ++i) {
-    output_ids[i] = static_cast<int64_t>(documents[i].first);
-    if (output_scores) output_scores[i] = documents[i].second;
-  }
-  return 0;
+  return SelectRefinedKeys(keys, distances, topk, output_ids, output_scores,
+                           require_unique_topk);
 }
 
 int FlatContiguousStreamerEntity::build_contiguous_memory() {

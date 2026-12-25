@@ -98,13 +98,15 @@ class FlatStreamer : public IndexStreamer {
                                const IndexQueryMeta &qmeta, uint32_t count,
                                Context::UPointer &context) const override;
 
-  // Candidate-only output for a contiguous reference. Returns NotImplemented
-  // without writing output if the request or storage needs full-result search.
+  // Candidate-only output for a mapped or contiguous reference. When the
+  // coarse ordering was deferred, a tie requests ordered refinement instead.
+  // NotImplemented leaves the output buffers untouched.
   int search_by_p_keys_fast(const void *query,
                             const std::vector<uint64_t> &keys,
                             int64_t *output_ids, float *output_scores,
                             size_t topk, const IndexQueryMeta &qmeta,
-                            Context::UPointer &context) const;
+                            Context::UPointer &context,
+                            bool require_unique_topk = false) const;
 
   int group_by_search_impl(const void *query, const IndexQueryMeta &qmeta,
                            uint32_t count, Context::UPointer &context) const;

@@ -203,6 +203,8 @@ class SegmentImpl : public Segment,
   CombinedVectorColumnIndexer::Ptr get_quant_combined_vector_indexer(
       const std::string &field_name) const override;
 
+  DenseRead prepare_dense_read(const std::string &field_name) const override;
+
   VectorColumnIndexer::Ptr get_memory_vector_indexer(
       const std::string &field_name);
 
@@ -2377,6 +2379,33 @@ CombinedVectorColumnIndexer::Ptr SegmentImpl::get_combined_vector_indexer(
   return std::make_shared<CombinedVectorColumnIndexer>(
       indexers, normal_indexers, *field, *segment_meta_, std::move(blocks),
       metric_type);
+}
+
+Segment::DenseRead SegmentImpl::prepare_dense_read(
+    const std::string &field_name) const {
+  std::shared_lock lock(seg_mtx_);
+  const auto &state = persisted_read_state_;
+  if (!state || !state->owning_views || closed_ ||
+      !quant_memory_vector_indexers_.empty() ||
+      !memory_vector_indexers_.empty())
+    return {};
+  const auto q = quant_vector_indexers_.find(field_name);
+  const auto raw = vector_indexers_.find(field_name);
+  const auto key = state->columns.find(USER_ID);
+  if (q == quant_vector_indexers_.end() || q->second.size() != 1 ||
+      raw == vector_indexers_.end() || raw->second.size() != 1 ||
+      key == state->columns.end() || !key->second.forward.ok())
+    return {};
+  const auto &primary = q->second.front();
+  const auto &reference = raw->second.front();
+  const auto &column = *key->second.forward;
+  const auto rows = static_cast<size_t>(state->num_rows);
+  if (!primary || !reference || !column ||
+      !column->supports_typed_cpu_reads() || primary->doc_count() != rows ||
+      reference->doc_count() != rows ||
+      column->field()->type()->id() != arrow::Type::STRING)
+    return {};
+  return {primary, reference, column};
 }
 
 CombinedVectorColumnIndexer::Ptr SegmentImpl::get_quant_combined_vector_indexer(

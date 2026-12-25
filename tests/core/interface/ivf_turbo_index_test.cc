@@ -2731,6 +2731,64 @@ TEST(IVFPqStorage, BufferedTrainingAndHeapReloadShareCodebookFormat) {
   EXPECT_EQ(baseline, pool.external_used());
 }
 
+// Stay above the IVF brute-force threshold so both storage backends scan
+// multiple posting blocks. Cosine reserves additional space after each block.
+TEST(IVFPqStorage, CosineFastScanPaddedBlocks) {
+  const std::string path = "ivf_pq_cosine_padded.index";
+  struct Cleanup {
+    std::string path;
+    ~Cleanup() {
+      test_util::RemoveTestFiles(path);
+    }
+  } cleanup{path};
+  constexpr uint32_t count = 1300;
+  PqQuantizerParam pq(4, 4);
+  pq.fast_scan = true;
+  auto config = IVFIndexParamBuilder()
+                    .with_dimension(16)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kCosine)
+                    .with_n_list(8)
+                    .with_n_iters(3)
+                    .with_quantizer_param(pq)
+                    .build();
+  auto index = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  std::mt19937 random(903);
+  std::normal_distribution<float> value;
+  std::vector<float> row(16);
+  for (uint32_t id = 0; id < count; ++id) {
+    for (auto &v : row) v = value(random);
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, index->train());
+  ASSERT_EQ(0, index->close());
+  for (auto storage : {StorageOptions::StorageType::kMMAP,
+                       StorageOptions::StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    auto reader = IndexFactory::CreateAndInitIndex(*config);
+    ASSERT_NE(nullptr, reader);
+    ASSERT_EQ(0, reader->open(path, {storage, false}));
+    auto param = IVFQueryParamBuilder().with_nprobe(8).with_topk(count).build();
+    const VectorData query{DenseVector{row.data()}};
+    SearchResult batched, per_block;
+    ASSERT_EQ(0, reader->search(query, param, &batched));
+    // The all-pass filter scores blocks individually, using the stored stride.
+    param->filter = std::make_shared<IndexFilter>();
+    param->filter->set([](uint64_t) { return false; });
+    ASSERT_EQ(0, reader->search(query, param, &per_block));
+    ASSERT_EQ(count, batched.doc_list_.size());
+    ASSERT_EQ(count, per_block.doc_list_.size());
+    std::map<uint64_t, float> scores;
+    for (const auto &doc : per_block.doc_list_)
+      scores.emplace(doc.key(), doc.score());
+    for (const auto &doc : batched.doc_list_)
+      ASSERT_FLOAT_EQ(scores.at(doc.key()), doc.score()) << doc.key();
+    ASSERT_EQ(0, reader->close());
+  }
+}
+
 TEST(IVFPqStorage, PackedBlocksAcrossPages) {
   const std::string path = "ivf_pq_cross_page.index";
   struct Cleanup {
@@ -2796,6 +2854,29 @@ TEST(IVFPqStorage, PackedBlocksAcrossPages) {
       for (int pass = 0; pass < 3; ++pass) {
         // Cold contiguous reads and warm resident page spans must agree.
         EXPECT_EQ(expected, run(pooled, nprobe, filtered));
+      }
+    }
+  }
+  // Compare the keys-only refiner path with regular document materialization.
+  // The small codebook produces ties, including at the selection boundary.
+  for (const auto &index : {mmap, pooled}) {
+    for (uint32_t k : {1u, 17u, 100u}) {
+      auto param = IVFQueryParamBuilder().with_nprobe(7).with_topk(k).build();
+      const VectorData query{DenseVector{vector.data()}};
+      SearchResult expected;
+      ASSERT_EQ(0, index->search(query, param, &expected));
+      ASSERT_EQ(k, expected.doc_list_.size());
+      std::vector<int64_t> ids(k);
+      std::vector<float> scores(k);
+      for (bool with_scores : {true, false}) {
+        std::fill(ids.begin(), ids.end(), -1);
+        ASSERT_EQ(0, index->search_internal_ids(
+                         query, param, ids.data(),
+                         with_scores ? scores.data() : nullptr));
+        for (uint32_t i = 0; i < k; ++i) {
+          EXPECT_EQ(expected.doc_list_[i].key(), static_cast<uint64_t>(ids[i]));
+          if (with_scores) EXPECT_EQ(expected.doc_list_[i].score(), scores[i]);
+        }
       }
     }
   }

@@ -168,6 +168,14 @@ class _Collection:
     def Query(
         self, arg0: param._SearchQuery
     ) -> list[tuple[str, float, dict | None, dict | None] | None]: ...
+    def _QueryFloatHits(
+        self,
+        collection_schema: schema._CollectionSchema,
+        name: str,
+        vector: typing.Any,
+        params: param.IVFQueryParam,
+        topk: int,
+    ) -> list[tuple[str, float]] | None: ...
     def QueryInternalIds(
         self, query: param._SearchQuery, return_scores: bool = False
     ) -> typing.Any: ...

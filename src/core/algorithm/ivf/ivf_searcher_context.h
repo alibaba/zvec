@@ -15,6 +15,8 @@
 
 #include <optional>
 #include <zvec/ailego/container/heap.h>
+#include <zvec/ailego/internal/platform.h>
+#include "deferred_candidate_order.h"
 #include "ivf_entity.h"
 #include "ivf_utility.h"
 
@@ -23,7 +25,8 @@ namespace core {
 
 /*! IVF Searcher Context
  */
-class IVFSearcherContext : public IndexSearcher::Context {
+class IVFSearcherContext : public IndexSearcher::Context,
+                           public DeferredCandidateOrder {
  public:
   IVFSearcherContext(const IVFEntity::Pointer &ivf_entity,
                      IndexSearcher::Context::Pointer &centroid_ctx)
@@ -237,12 +240,90 @@ class IVFSearcherContext : public IndexSearcher::Context {
     return topk_to_result(idx, result_heap_);
   }
 
-  int topk_to_result(uint32_t idx, IndexDocumentHeap &heap) {
+  static bool use_pq_heap(const turbo::Quantizer::Pointer &quantizer) {
+#if defined(AILEGO_ARM64_NEON)
+    return quantizer && (quantizer->type() == turbo::QuantizeType::kPQ ||
+                         quantizer->type() == turbo::QuantizeType::kPQFast);
+#else
+    (void)quantizer;
+    return false;
+#endif
+  }
+
+  // The compact refiner can consume heap order when the winning exact
+  // scores are distinct. Restore the normal candidate order on a tie.
+  void restore_pq_order(std::vector<uint64_t> &keys) override {
+    if (!order_pending_) return;
+    pq_heap_.sort();
+    pq_heap_.sort();
+    keys.clear();
+    for (const auto &hit : pq_heap_) keys.push_back(hit.key());
+    order_pending_ = false;
+  }
+
+  // Both the streamer and the read-only searcher scan lists in centroid order.
+  int scan_lists(uint32_t q, const void *query,
+                 std::vector<uint64_t> *keys = nullptr,
+                 std::vector<float> *scores = nullptr) {
+    auto &heap = result_heap_;
+    heap.clear();
+    IVFPqHeap *pq = nullptr;
+    if (!filter().is_valid() && use_pq_heap(entity_->quantizer())) {
+      pq = &pq_heap_;
+      pq->reset(heap.limit(), heap.threshold());
+    }
+    size_t scanned = 0;
+    for (const auto &centroid : centroid_searcher_ctx_->result(q)) {
+      if (scanned >= max_scan_count()) break;
+      uint32_t count = 0;
+      int ret;
+      if (filter().is_valid()) {
+        ret = entity_->search(centroid.key(), query, filter(), &count, &heap,
+                              &mutable_stats(q));
+      } else {
+        ret = entity_->search(centroid.key(), query, &count, &heap,
+                              &mutable_stats(q), pq);
+      }
+      ivf_check_with_msg(ret, "Failed to search in entity for %s",
+                         IndexError::What(ret));
+      scanned += count;
+    }
+    // PQ reads final keys from the posting block and uses unit scaling.
+    if (pq) {
+      // Keep both ordering steps of the generic path. Sorting only at the
+      // output boundary changes the order of tied PQ distances.
+      if (defer_order_ && keys && !scores && pq->size() <= topk_) {
+        keys->reserve(pq->size());
+        for (const auto &hit : *pq) keys->push_back(hit.key());
+        order_pending_ = true;
+        return 0;
+      }
+      pq->sort();
+      return topk_to_result(q, *pq, keys, scores);
+    }
+    heap.sort();
+    if (!filter().is_valid()) {
+      int ret = entity_->retrieve_keys(&heap);
+      ivf_check_error_code(ret);
+    }
+    entity_->normalize(q, &heap);
+    return topk_to_result(q);
+  }
+
+  template <typename Heap>
+  int topk_to_result(uint32_t idx, Heap &heap,
+                     std::vector<uint64_t> *keys = nullptr,
+                     std::vector<float> *scores = nullptr) {
     ailego_assert_with(idx < results_.size(), "invalid idx");
     results_[idx].clear();
     if (ailego_unlikely(heap.size() == 0)) return 0;
     int size = std::min(topk_, static_cast<uint32_t>(heap.size()));
     heap.sort();
+    if (keys) {
+      // Refinement consumes the retained keys directly, without documents.
+      keys->reserve(size);
+      if (scores) scores->reserve(size);
+    }
     for (int i = 0; i < size; ++i) {
       auto score = heap[i].score();
       if (score > this->threshold()) {
@@ -250,7 +331,10 @@ class IVFSearcherContext : public IndexSearcher::Context {
       }
 
       key_t key = heap[i].key();
-      if (fetch_vector_) {
+      if (keys) {
+        keys->push_back(key);
+        if (scores) scores->push_back(score);
+      } else if (fetch_vector_) {
         IndexStorage::MemoryBlock block;
         const int ret = entity_->get_vector_by_key(key, block);
         if (ret != 0) {
@@ -277,6 +361,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
   std::optional<uint32_t> query_nprobe_;
   IndexSearcher::Context::Pointer centroid_searcher_ctx_{};
   IndexDocumentHeap result_heap_;
+  IVFPqHeap pq_heap_;
   std::vector<IndexDocumentList> results_{};
   std::vector<Stats> stats_vec_{};
 
