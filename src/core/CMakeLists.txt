@@ -1,3 +1,17 @@
+# Copyright 2025-present the zvec project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 include(${PROJECT_ROOT_DIR}/cmake/option.cmake)
 
@@ -31,6 +45,9 @@ cc_directory(interface)
 cc_directory(mixed_reducer)
 
 file(GLOB_RECURSE ALL_CORE_SRCS CONFIGURE_DEPENDS *.cc *.c *.h)
+list(FILTER ALL_CORE_SRCS EXCLUDE REGEX "/algorithm/quantized_graph/.*[.]cc$")
+get_target_property(qg_sources core_quantized_graph_builder SOURCES)
+list(APPEND ALL_CORE_SRCS ${qg_sources})
 
 # Remove algorithm/hnsw_rabitq implementation files if not supported.
 # interface/indexes/hnsw_rabitq_index.cc is kept because it provides the vtable

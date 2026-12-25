@@ -15,6 +15,7 @@
 
 #include <map>
 #include <string_view>
+#include <vector>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/lazy_map.h>
 #include <zvec/ailego/internal/platform.h>
@@ -151,6 +152,14 @@ class IndexMapping {
   //! Test if the segment is exist
   bool has(const std::string &id) const {
     return (segments_.find(id) != segments_.end());
+  }
+
+  //! Snapshot segment names; callers synchronize against append/close.
+  std::vector<std::string> segment_ids() const {
+    std::vector<std::string> ids;
+    ids.reserve(segments_.size());
+    for (const auto &entry : segments_) ids.emplace_back(entry.first);
+    return ids;
   }
 
   //! Retrieve count of segments

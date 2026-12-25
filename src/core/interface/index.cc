@@ -238,8 +238,13 @@ thread_local static std::array<core::IndexContext::Pointer,
 
 
 bool Index::init_context() {
-  context_index_ = (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
-                   static_cast<size_t>(is_sparse_);
+  if (param_.index_type == IndexType::kQuantizedGraph) {
+    thread_local std::weak_ptr<core::IndexStreamer> owner;
+    if (owner.lock() != streamer_) {
+      context_list[context_index_].reset();
+      owner = streamer_;
+    }
+  }
   if (context_list[context_index_] == nullptr) {
     if ((context_list[context_index_] = streamer_->create_context()) ==
         nullptr) {
@@ -353,6 +358,9 @@ uint32_t Index::get_doc_count() const {
   if (is_sparse_) {
     auto provider = streamer_->create_sparse_provider();
     return provider ? provider->count() : 0;
+  }
+  if (param_.index_type == IndexType::kQuantizedGraph) {
+    return streamer_->stats().loaded_count();
   }
   auto provider = streamer_->create_provider();
   return provider ? provider->count() : 0;
@@ -601,6 +609,8 @@ int Index::init(const BaseIndexParam &param) {
   }
 
   is_sparse_ = param.is_sparse;
+  context_index_ = (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
+                   static_cast<size_t>(is_sparse_);
   is_huge_page_ = param.is_huge_page;
 
   proxima_index_meta_.set_meta(param.data_type, param.dimension);
@@ -748,6 +758,13 @@ int Index::open_with_session(
   int ret = storage_options.type == StorageOptions::StorageType::kBufferPool
                 ? next_storage->open(file_path, open_options)
                 : next_storage->open(file_path, storage_options.create_new);
+  if (ret == core::IndexError_Unsupported && storage_options.read_only &&
+      storage_options.type == StorageOptions::StorageType::kBufferPool) {
+    next_storage = core::IndexFactory::CreateStorage("BufferReadStorage");
+    if (!next_storage) return core::IndexError_Runtime;
+    ret = next_storage->init(storage_params);
+    if (ret == 0) ret = next_storage->open(file_path, false);
+  }
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path.c_str(),
               core::IndexError::What(ret));
@@ -810,8 +827,9 @@ int Index::open_with_session(
     }
     ret = streamer_->open(storage_, storage_options.read_only);
     if (ret != 0) {
-      LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
-      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+      LOG_ERROR("Failed to open streamer, path: %s, err: %s", file_path.c_str(),
+                core::IndexError::What(ret));
+      return ret;
     }
   }
 
@@ -971,7 +989,6 @@ int Index::close() {
   // alive until another IVF search or thread exit.
   if (context_index_ < context_list.size()) {
     context_list[context_index_].reset();
-    context_index_ = std::numeric_limits<size_t>::max();
   }
   if (query_contexts_) {
     std::lock_guard<std::mutex> lock(query_contexts_->mutex);

@@ -584,11 +584,17 @@ class IndexStorage : public IndexModule {
     //! are responsible for budgeting any intermediate buffers they allocate.
     virtual size_t fetch(size_t offset, void *buf, size_t len) const = 0;
 
+    // Optional hint after a one-pass copy. Data and existing read handles stay
+    // valid; read-only mappings may drop resident pages that can be faulted
+    // back from the file. Mutable/owned buffers intentionally do nothing.
+    virtual void release_read_cache(size_t, size_t) {}
+
     //! Inspect immediately after a failed read/fetch on this thread. Backends
     //! with only byte-count APIs may expose a more specific failure reason.
     virtual int read_error() const {
       return IndexError_ReadData;
     }
+
     //! Read data from segment. Keep the block alive while using its data.
     //! Resetting or destroying the block releases owned buffers/cache pins;
     //! mmap and memory-backed views still require their segment to stay alive.

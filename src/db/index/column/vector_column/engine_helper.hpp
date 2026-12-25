@@ -24,6 +24,7 @@
 #include <zvec/db/status.h>
 #include "zvec/db/index_params.h"
 #include "zvec/db/type.h"
+#include "quantized_graph_column.h"
 #include "vector_column_indexer.h"
 #include "vector_column_params.h"
 
@@ -107,6 +108,13 @@ class ProximaEngineHelper {
       bool preserve_refine_order = false) {
     auto *index = indexer.index.get();
     if (!index) return Status::InvalidArgument("Index not opened");
+    if (indexer.qg_) {
+      if (reference_indexer)
+        return Status::NotSupported("QG uses its stored FP32 distances");
+      return indexer.qg_->search_ids(
+          std::get<core_interface::DenseVector>(vector_data.vector).data,
+          query_params, topk, filter, output_ids, output_scores);
+    }
     auto search = [&](auto engine_query_param) -> Status {
       engine_query_param.topk = topk;
       if (query_params) {
@@ -251,6 +259,10 @@ class ProximaEngineHelper {
     }
     bool valid = false;
     switch (index_type) {
+      case IndexType::QUANTIZED_GRAPH:
+        valid = !params ||
+                dynamic_cast<const QuantizedGraphQueryParams *>(params.get());
+        break;
       case IndexType::VAMANA:
         valid = _update_query_param<VamanaQueryParams,
                                     core_interface::VamanaQueryParam>(
@@ -578,6 +590,11 @@ class ProximaEngineHelper {
     }
 
     switch (field_schema.index_params()->type()) {
+      case IndexType::QUANTIZED_GRAPH: {
+        FieldSchema backing = field_schema;
+        backing.set_index_params(FlatIndexParams(MetricType::L2));
+        return convert_to_engine_index_param(backing);
+      }
       case IndexType::FLAT: {
         auto index_param_builder =
             _build_common_index_param<FlatIndexParams,
