@@ -1741,7 +1741,10 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
   for (auto &&doc : docs) {
     if (need_switch_to_new_segment()) {
       auto s = switch_to_new_segment_for_writing();
-      CHECK_RETURN_STATUS_EXPECTED(s);
+      if (!s.ok()) {
+        results.resize(docs.size(), s);
+        break;
+      }
     }
 
     Status s;
