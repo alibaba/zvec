@@ -1069,6 +1069,9 @@ bool FlatStreamerEntity::mmap_batch_distances(
                                            scratch->distances.data());
   return true;
 #else
+  (void)query;
+  (void)keys;
+  (void)scratch;
   return false;
 #endif
 }
