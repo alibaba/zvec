@@ -4104,8 +4104,8 @@ TEST_F(BufferPoolTest, DirtyReleaseMakesProgressWithNoQueueMemory) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   const auto run = [](bool async) {
     auto &memory = MemoryLimitPool::get_instance();
-    const size_t metadata =
-        VecBufferPool::metadata_bytes_for_page_count(2, /*writable=*/true);
+    const size_t metadata = VecBufferPool::metadata_bytes_for_page_count(
+        2, /*writable=*/true, /*discard_on_close=*/!async);
     // One slab header and one data page leave no room for a queue producer.
     ASSERT_EQ(0, memory.init(memory.queue_allocated() + metadata +
                              2 * kVectorPageSize));

@@ -410,6 +410,26 @@ TEST(KmeansCluster, OrdinalInputSkipsStagingAndUsesPerWorkerReaders) {
   EXPECT_EQ(1u, input->iterator_calls.load());
   EXPECT_EQ(kCount / 2, cents[0].follows());
   EXPECT_EQ(kCount / 2, cents[1].follows());
+
+  // Force paged shards. Leave room for a second worker, but less than one
+  // persistent writer's staging buffer beyond the two metadata estimates.
+  const size_t temporary =
+      VecBufferPool::metadata_bytes_for_page_count(1, true, true);
+  const size_t staging = VecBufferPool::kWritebackBatchPages * kVectorPageSize;
+  ASSERT_EQ(0, pool.init(2 * temporary + staging / 2));
+  update_params.set(CLUSTER_TRAINING_STORAGE_PATH, "./kmeans-test");
+  ASSERT_EQ(0, cluster->update(update_params));
+  input->reader_error = 0;
+  const auto readers = input->reader_calls.load();
+  auto two_threads = std::make_shared<SingleQueueIndexThreads>(2, false);
+  auto paged = seeds;
+  ASSERT_EQ(0, streaming->cluster_holder(two_threads, input, paged));
+  EXPECT_EQ(readers + 2, input->reader_calls.load());
+  ASSERT_EQ(cents.size(), paged.size());
+  for (size_t i = 0; i < cents.size(); ++i) {
+    EXPECT_EQ(cents[i].follows(), paged[i].follows());
+    EXPECT_EQ(cents[i].buffer(), paged[i].buffer());
+  }
 }
 
 TEST(KmeansCluster, MultiThreadRequestFallsBackToSingleWorkerUnderTightBudget) {

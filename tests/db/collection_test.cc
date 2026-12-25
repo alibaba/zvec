@@ -2165,6 +2165,26 @@ TEST_F(CollectionTest, Feature_Delete_Repeated) {
   func(100);
 }
 
+TEST_F(CollectionTest, DeleteByFilterAllowsReinsertingDeletedKey) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial{make_doc("target", 1), make_doc("other", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 2));
+  auto status = collection_->delete_by_filter("value = 1");
+  ASSERT_TRUE(status.ok()) << status.message();
+
+  std::vector<Doc> batch{make_doc("target", 3), make_doc("other", 4)};
+  auto result = collection_->insert(batch);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  ASSERT_EQ(result->size(), 2u);
+  EXPECT_TRUE((*result)[0].ok()) << (*result)[0].message();
+  EXPECT_EQ((*result)[1].code(), StatusCode::ALREADY_EXISTS);
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_EQ(collection_->stats().value().doc_count, 2u);
+  ASSERT_NO_FATAL_FAILURE(expect_value("target", 3));
+  ASSERT_NO_FATAL_FAILURE(expect_value("other", 2));
+}
+
 TEST_F(CollectionTest, Feature_DeleteByFilter_General) {
   auto func = [&](bool enable_mmap, int doc_count) {
     auto schema = TestHelper::CreateNormalSchema();
@@ -3513,6 +3533,11 @@ TEST_F(CollectionTest, Feature_Optimize_Cancel) {
                 std::future_status::ready)
           << "optimize finished without staging an index";
     }
+    // A duplicate must return before we cancel the original build. It must
+    // neither queue a replacement build nor disarm cancellation.
+    auto duplicate = collection_->optimize();
+    ASSERT_EQ(duplicate.code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_NE(duplicate.message().find("already in progress"), std::string::npos);
     ASSERT_NO_FATAL_FAILURE(check_search());
     if (merge) {
       ASSERT_NO_FATAL_FAILURE(
