@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "version_manager.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -29,6 +30,7 @@
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/db/status.h>
+#include "db/common/durable_file.h"
 #include "db/common/file_helper.h"
 #include "db/common/typedef.h"
 #include "db/index/common/manifest_codec.h"
@@ -95,62 +97,19 @@ Status Version::Save(const std::string &path, const Version &version) {
     return Status::InternalError("Failed to serialize manifest to file");
   }
 
-  const std::string staged_path = path + ".tmp";
-  if (FileHelper::FileExists(staged_path) &&
-      !FileHelper::RemoveFile(staged_path)) {
-    LOG_ERROR("Failed to remove stale staged manifest: %s, err: %s",
-              staged_path.c_str(),
-              ailego::FileHelper::GetLastErrorString().c_str());
-    return Status::InternalError("Failed to remove stale staged manifest: ",
-                                 staged_path);
-  }
-
-  // Declared before `writer` so the file handle closes before cleanup on
-  // failure or exception (required on Windows).
-  struct StagedFileGuard {
-    const std::string &staged;
-    bool active = false;
-    ~StagedFileGuard() noexcept {
-      if (!active) return;
-      try {
-        FileHelper::RemoveFile(staged);
-      } catch (...) {
-      }
-    }
-  } staged_guard{staged_path};
-
-  ailego::File writer;
-  if (!writer.create_exclusive(staged_path.c_str())) {
-    LOG_ERROR("Failed to open file: %s, err: %s", staged_path.c_str(),
-              ailego::FileHelper::GetLastErrorString().c_str());
-    return Status::InternalError("Failed to open file: ", path);
-  }
-  staged_guard.active = true;
-
   if (before_save_for_test) {
     before_save_for_test();
   }
 
-  if (writer.write(encoded.data(), encoded.size()) != encoded.size()) {
-    LOG_ERROR("Failed to serialize manifest to file: %s, err: %s",
-              staged_path.c_str(),
-              ailego::FileHelper::GetLastErrorString().c_str());
-    return Status::InternalError("Failed to serialize manifest to file");
-  }
-
-  if (!writer.close_checked()) {
-    LOG_ERROR("Failed to close staged manifest file: %s, err: %s",
-              staged_path.c_str(),
-              ailego::FileHelper::GetLastErrorString().c_str());
-    return Status::InternalError("Failed to close manifest file: ", path);
-  }
-
-  if (!FileHelper::MoveFile(staged_path, path)) {
+  // DurableFile::Replace writes a sibling staged file, fsyncs it, closes it,
+  // atomically replaces the destination, and fsyncs the parent directory.
+  // A failure before the rename leaves an existing manifest untouched.
+  auto outcome = DurableFile::Replace(path, encoded);
+  if (!outcome.status.ok()) {
     LOG_ERROR("Failed to publish manifest file: %s, err: %s", path.c_str(),
-              ailego::FileHelper::GetLastErrorString().c_str());
-    return Status::InternalError("Failed to publish manifest file: ", path);
+              outcome.status.message().c_str());
+    return outcome.status;
   }
-  staged_guard.active = false;
 
   return Status::OK();
 }
@@ -247,37 +206,44 @@ Result<VersionManager::Ptr> VersionManager::Recovery(const std::string &path) {
   std::regex regex(manifest_pattern);
   std::smatch match;
 
-  uint64_t max_id = UINT64_MAX;
-  std::string version_path;
-
+  std::vector<std::pair<uint64_t, std::string>> manifests;
   for (const auto &entry : fs::directory_iterator(u8path)) {
     if (entry.is_regular_file()) {
       std::string filename = entry.path().filename().u8string();
       if (std::regex_match(filename, match, regex)) {
         uint64_t id = std::stoull(match[1].str());
-        if (id > max_id || max_id == UINT64_MAX) {
-          max_id = id;
-          version_path = entry.path().u8string();
-        }
+        manifests.emplace_back(id, entry.path().u8string());
       }
     }
   }
 
-  if (max_id == UINT64_MAX) {
+  if (manifests.empty()) {
     LOG_ERROR("Failed to find the version file in collction_path(%s)",
               path.c_str());
     return tl::make_unexpected(
         Status::NotFound("Failed to find the version file"));
   }
 
-  Version version;
-  auto s = Version::Load(version_path, &version);
-  CHECK_RETURN_STATUS_EXPECTED(s);
+  std::sort(manifests.begin(), manifests.end(),
+            [](const auto &lhs, const auto &rhs) {
+              return lhs.first > rhs.first;
+            });
 
-  VersionManager::Ptr manager =
-      VersionManager::Ptr(new VersionManager(path, version, max_id + 1));
+  const uint64_t max_id = manifests.front().first;
+  for (const auto &[id, version_path] : manifests) {
+    Version version;
+    auto s = Version::Load(version_path, &version);
+    if (s.ok()) {
+      return VersionManager::Ptr(new VersionManager(path, version, max_id + 1));
+    }
+    LOG_WARN("Failed to load manifest %s (version %llu); trying previous",
+             version_path.c_str(), static_cast<unsigned long long>(id));
+  }
 
-  return manager;
+  LOG_ERROR("Failed to load any version file in collection_path(%s)",
+            path.c_str());
+  return tl::make_unexpected(
+      Status::InternalError("Failed to load any manifest file"));
 }
 
 Result<VersionManager::Ptr> VersionManager::Create(
@@ -351,26 +317,46 @@ Status VersionManager::commit_checkpoint(
 }
 
 Status VersionManager::save_locked(const Version &version) {
-  std::string current_path;
-  if (version_id_ != 0) {
-    current_path =
-        FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_ - 1);
-  }
-
   auto s = Version::Save(
       FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_),
       version);
   CHECK_RETURN_STATUS(s);
   ++version_id_;
 
-  // Callers still own cleanup guards for the newly committed artifacts.
-  // Nothing after Save may unwind through those guards.
-  if (!current_path.empty()) {
+  // Keep the newest generations as recovery checkpoints. Retiring older
+  // manifests is best effort: Save has already durably published the new
+  // manifest, so nothing after it may fail the commit.
+  constexpr uint64_t kManifestKeepGenerations = 3;
+  if (version_id_ > kManifestKeepGenerations) {
+    const uint64_t keep_from = version_id_ - kManifestKeepGenerations;
     try {
-      FileHelper::RemoveFile(current_path);
+      namespace fs = std::filesystem;
+      auto u8path = ailego::FileHelper::PathFromUtf8(path_);
+      if (fs::is_directory(u8path)) {
+        const std::string prefix = GetFileName(FileID::MANIFEST_FILE);
+        const std::regex regex("^" + prefix + R"(\.(\d+)$)");
+        std::vector<std::string> retired;
+        for (const auto &entry : fs::directory_iterator(u8path)) {
+          std::error_code type_ec;
+          if (!entry.is_regular_file(type_ec)) continue;
+          const std::string filename = entry.path().filename().u8string();
+          std::smatch match;
+          if (!std::regex_match(filename, match, regex)) continue;
+          try {
+            const uint64_t id = std::stoull(match[1].str());
+            if (id < keep_from) retired.push_back(entry.path().u8string());
+          } catch (...) {
+          }
+        }
+        for (const auto &retired_path : retired) {
+          try {
+            FileHelper::RemoveFile(retired_path);
+          } catch (...) {
+          }
+        }
+      }
     } catch (...) {
-      // Retiring the previous manifest is best effort, even if path
-      // conversion fails. Recovery selects the newest manifest.
+      // Recovery can still select the newest valid manifest.
     }
   }
 

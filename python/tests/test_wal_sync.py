@@ -65,7 +65,7 @@ class TestWalSync:
         wal.mkdir()  # The open WAL can be synced, but its name cannot be unlinked.
         with pytest.raises(RuntimeError, match="Failed to remove WAL"):
             coll.flush()
-        (manifest,) = path.glob("manifest.*")
+        assert list(path.glob("manifest.*"))
         with pytest.raises(RuntimeError, match="Failed to remove WAL"):
             coll.flush()
         assert "Failed to remove WAL" in coll.insert(_make_doc("next", 2)).message()
@@ -80,7 +80,11 @@ class TestWalSync:
         (active_wal,) = path.rglob("*.wal")
         # A delete-only checkpoint reuses the same block and WAL name.
         assert (active_wal == wal) == delete_only
-        assert list(path.glob("manifest.*")) == [manifest]
+        manifests = sorted(
+            path.glob("manifest.*"), key=lambda p: int(p.name.rsplit(".", 1)[1])
+        )
+        assert manifests
+        assert len(manifests) <= 3
         coll.close()
         reopened = zvec.open(str(path))
         expected = {"next"} if delete_only else {"first", "next"}
