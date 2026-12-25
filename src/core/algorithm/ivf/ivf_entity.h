@@ -17,6 +17,7 @@
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/container/heap.h>
 #include <zvec/core/framework/index_framework.h>
 #include "ivf_distance_calculator.h"
 #include "ivf_index_format.h"
@@ -24,6 +25,38 @@
 
 namespace zvec {
 namespace core {
+
+// PQ postings already carry the final key and score. Keep only these two
+// fields in the hot loop, with the same score-only ordering as IndexDocument.
+struct IVFPqHit {
+  uint64_t key_;
+  float score_;
+
+  IVFPqHit(uint64_t key, float score) : key_(key), score_(score) {}
+  uint64_t key() const {
+    return key_;
+  }
+  float score() const {
+    return score_;
+  }
+  bool operator<(const IVFPqHit &other) const {
+    return score_ < other.score_;
+  }
+};
+
+class IVFPqHeap : public ailego::Heap<IVFPqHit> {
+ public:
+  void reset(size_t k, float threshold) {
+    clear();
+    limit_on_demand(k);
+    threshold_ = threshold;
+  }
+
+  void push_block(const uint64_t *keys, const float *scores, size_t count);
+
+ private:
+  float threshold_{std::numeric_limits<float>::max()};
+};
 
 /*! IVF Entity
  */
@@ -92,7 +125,8 @@ class IVFEntity {
 
   //! search in inverted list without filter
   int search(size_t inverted_list_id, const void *query, uint32_t *scan_count,
-             IndexDocumentHeap *heap, IndexContext::Stats *context_stats) const;
+             IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
+             IVFPqHeap *pq_heap = nullptr) const;
 
   //! search all inverted list with filter
   int search(const void *query, const IndexFilter &filter,

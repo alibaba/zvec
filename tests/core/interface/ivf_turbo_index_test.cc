@@ -2799,6 +2799,29 @@ TEST(IVFPqStorage, PackedBlocksAcrossPages) {
       }
     }
   }
+  // Compare the keys-only refiner path with regular document materialization.
+  // The small codebook produces ties, including at the selection boundary.
+  for (const auto &index : {mmap, pooled}) {
+    for (uint32_t k : {1u, 17u, 100u}) {
+      auto param = IVFQueryParamBuilder().with_nprobe(7).with_topk(k).build();
+      const VectorData query{DenseVector{vector.data()}};
+      SearchResult expected;
+      ASSERT_EQ(0, index->search(query, param, &expected));
+      ASSERT_EQ(k, expected.doc_list_.size());
+      std::vector<int64_t> ids(k);
+      std::vector<float> scores(k);
+      for (bool with_scores : {true, false}) {
+        std::fill(ids.begin(), ids.end(), -1);
+        ASSERT_EQ(0, index->search_internal_ids(
+                         query, param, ids.data(),
+                         with_scores ? scores.data() : nullptr));
+        for (uint32_t i = 0; i < k; ++i) {
+          EXPECT_EQ(expected.doc_list_[i].key(), static_cast<uint64_t>(ids[i]));
+          if (with_scores) EXPECT_EQ(expected.doc_list_[i].score(), scores[i]);
+        }
+      }
+    }
+  }
   auto all_scores = run(mmap, 7, false);
   // Restricted-key scoring must retain complete packed blocks across pages.
   auto candidates = IVFQueryParamBuilder().with_topk(8193).build();

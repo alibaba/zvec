@@ -20,6 +20,11 @@
 #include <limits>
 #include <vector>
 #include <turbo/norm/normalizer.h>
+#include <zvec/ailego/internal/platform.h>
+#if defined(AILEGO_ARM64_NEON)
+#include <arm_neon.h>
+#include "neon/pq_quantizer_fast/pq_distance.h"
+#endif
 #include <zvec/core/framework/index_factory.h>
 #include "common/fast_scan_common.h"
 #include "quantizer/common/pq_training.h"
@@ -394,12 +399,27 @@ int PqFastQuantizer::quantize_lut(const float *lut, void *output) const {
   // unrecoverable; one +Inf makes delta infinite and all distances 0 * Inf.
   float lo = std::numeric_limits<float>::max();
   float hi = std::numeric_limits<float>::lowest();
+#if defined(AILEGO_ARM64_NEON)
+  // Each subquantizer contributes exactly 16 entries, so no partial loads.
+  auto mins = vdupq_n_f32(lo);
+  auto maxs = vdupq_n_f32(hi);
+  const auto finite_limit = vdupq_n_f32(lo);
+  for (size_t i = 0; i < lut_size; i += 4) {
+    const auto x = vld1q_f32(lut + i);
+    const auto finite = vcleq_f32(vabsq_f32(x), finite_limit);
+    mins = vminq_f32(mins, vbslq_f32(finite, x, mins));
+    maxs = vmaxq_f32(maxs, vbslq_f32(finite, x, maxs));
+  }
+  lo = vminvq_f32(mins);
+  hi = vmaxvq_f32(maxs);
+#else
   for (size_t i = 0; i < lut_size; ++i) {
     if (std::isfinite(lut[i])) {
       lo = std::min(lo, lut[i]);
       hi = std::max(hi, lut[i]);
     }
   }
+#endif
   if (lo > hi) {  // no finite entry at all
     lo = 0.0f;
     hi = 0.0f;
@@ -408,6 +428,24 @@ int PqFastQuantizer::quantize_lut(const float *lut, void *output) const {
   const float delta = std::max(hi - lo, epsilon) / 255.0f;
   const float inv_delta = 1.0f / delta;
 
+  uint8_t *out = reinterpret_cast<uint8_t *>(output);
+#if defined(AILEGO_ARM64_NEON)
+  // Round ties away from zero as in std::round, then narrow four groups of
+  // four directly into the packed table. Map non-finite distances to 255.
+  const auto encode = [&](const float *p) {
+    const auto x = vld1q_f32(p);
+    const auto finite = vcleq_f32(vabsq_f32(x), finite_limit);
+    const auto scaled = vmulq_n_f32(vsubq_f32(x, vdupq_n_f32(lo)), inv_delta);
+    return vmovn_u32(
+        vbslq_u32(finite, vcvtaq_u32_f32(scaled), vdupq_n_u32(255)));
+  };
+  for (size_t i = 0; i < lut_size; i += 16) {
+    const auto a = vcombine_u16(encode(lut + i), encode(lut + i + 4));
+    const auto b = vcombine_u16(encode(lut + i + 8), encode(lut + i + 12));
+    vst1q_u8(out + i, vcombine_u8(vqmovn_u16(a), vqmovn_u16(b)));
+  }
+  if (num_chunk_ & 1) vst1q_u8(out + lut_size, vdupq_n_u8(0));
+#else
   PqModel::Vector<uint8_t> u8_lut(lut_size, model_.allocator<uint8_t>());
   for (size_t i = 0; i < lut_size; ++i) {
     // Non-finite entries go to the far end: NaN slips through the clamp
@@ -420,9 +458,9 @@ int PqFastQuantizer::quantize_lut(const float *lut, void *output) const {
     u8_lut[i] = static_cast_from_float_to_uint8(q);
   }
 
-  // [packed u8 LUT | float delta | float bias]
-  uint8_t *out = reinterpret_cast<uint8_t *>(output);
   fast_scan_pack_lut(u8_lut.data(), num_chunk_, out);
+#endif
+  // [packed u8 LUT | float delta | float bias]
   const float bias = static_cast<float>(num_chunk_) * lo;
   std::memcpy(out + fast_scan_packed_lut_size(num_chunk_), &delta,
               sizeof(float));
@@ -671,6 +709,13 @@ void PqFastQuantizer::calc_distance_packed_block(const void *block, size_t num,
   const size_t block_bytes = fast_scan_packed_block_size(num_chunk_);
   int32_t accu32[kFastScanBlockSize];
   size_t done = 0;
+#if defined(AILEGO_ARM64_NEON)
+  if (scan_fn_ == neon::pq_adc_fast_scan_neon) {
+    done = neon::pq_adc_fast_scan_blocks_neon(packed, q, num_chunk_, num, delta,
+                                              bias, dist_list);
+    packed += (done / kFastScanBlockSize) * block_bytes;
+  }
+#endif
   while (done < num) {
     const size_t n = std::min<size_t>(kFastScanBlockSize, num - done);
     scan_fn_(packed, q, num_chunk_, accu32);

@@ -20,6 +20,7 @@
 #include <numeric>
 #include <shared_mutex>
 #include <ailego/pattern/scope_guard.h>
+#include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
 #include "utility/staged_write_segment.h"
@@ -1444,9 +1445,20 @@ int FlatContiguousStreamerEntity::search_by_p_keys_fast(
   ptrs.resize(count);
   extras.resize(has_extras ? count : 0);
   distances.resize(count);
+#if defined(AILEGO_ARM64_NEON)
+  // Cap speculative traffic at 256 rows of four cache lines each. Larger
+  // batches can evict the first rows before the distance kernel starts.
+  const size_t lines =
+      count <= 256
+          ? std::min<size_t>(4, ailego_cache_line_count(vector_data_size))
+          : 0;
+#endif
   for (size_t i = 0; i < count; ++i) {
     ptrs[i] = get_vector_ptr_by_key(*storage, keys[i]);
     if (!ptrs[i]) return IndexError_NotImplemented;
+#if defined(AILEGO_ARM64_NEON)
+    ailego_prefetch_lines(ptrs[i], lines);
+#endif
     if (has_extras) {
       extras[i] = static_cast<const char *>(ptrs[i]) + vector_data_size;
     }

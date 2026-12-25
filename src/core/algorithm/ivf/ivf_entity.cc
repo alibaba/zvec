@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_entity.h"
+#include <zvec/ailego/internal/platform.h>
+#if defined(AILEGO_ARM64_NEON)
+#include <arm_neon.h>
+#endif
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -1080,10 +1084,67 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   return 0;
 }
 
+void IVFPqHeap::push_block(const uint64_t *keys, const float *scores,
+                           size_t count) {
+  size_t i = 0;
+#if defined(AILEGO_ARM64_NEON) && !defined(__AARCH64EB__)
+  while (i < count && !full()) {
+    if (scores[i] <= threshold_ && keys[i] != kInvalidKey)
+      emplace(keys[i], scores[i]);
+    ++i;
+  }
+  // After the heap fills the bound can only tighten. Visit surviving lanes
+  // in posting order, rechecking the bound after each replacement.
+  if (full()) {
+    auto &hits = mutable_container();
+    for (; i + 16 <= count; i += 16) {
+      // For small top-k most blocks contribute no hits. A numeric min
+      // ignores NaNs, which must never hide a valid candidate.
+      if (limit() <= 32 && i + 32 <= count) {
+        const auto *p = scores + i;
+        auto min8 = [](const float *x) {
+          return vminnmq_f32(vld1q_f32(x), vld1q_f32(x + 4));
+        };
+        const auto m0 = vminnmq_f32(min8(p), min8(p + 8));
+        const auto m1 = vminnmq_f32(min8(p + 16), min8(p + 24));
+        if (vminnmvq_f32(vminnmq_f32(m0, m1)) >= front().score()) {
+          i += 16;
+          continue;
+        }
+      }
+      const auto bound = vdupq_n_f32(front().score());
+      auto mask8 = [&](const float *p) {
+        return vcombine_u16(vmovn_u32(vcltq_f32(vld1q_f32(p), bound)),
+                            vmovn_u32(vcltq_f32(vld1q_f32(p + 4), bound)));
+      };
+      const auto lanes = vcombine_u8(vmovn_u16(mask8(scores + i)),
+                                     vmovn_u16(mask8(scores + i + 8)));
+      // Pack the 16 comparisons into one bit per nibble.
+      const auto bits = vshrn_n_u16(vreinterpretq_u16_u8(lanes), 4);
+      uint64_t mask =
+          vget_lane_u64(vreinterpret_u64_u8(bits), 0) & 0x1111111111111111ULL;
+      while (mask) {
+        const size_t j = i + ailego_ctz64(mask) / 4;
+        if (scores[j] < front().score() && keys[j] != kInvalidKey) {
+          replace_heap(hits.begin(), hits.end(), IVFPqHit(keys[j], scores[j]));
+        }
+        mask &= mask - 1;
+      }
+    }
+  }
+#endif
+  for (; i < count; ++i) {
+    if (scores[i] <= threshold_ && (!full() || scores[i] < front().score()) &&
+        keys[i] != kInvalidKey)
+      emplace(keys[i], scores[i]);
+  }
+}
+
 //! search in inverted list without filter
 int IVFEntity::search(size_t inverted_list_id, const void *query,
                       uint32_t *scan_count, IndexDocumentHeap *heap,
-                      IndexContext::Stats *context_stats) const {
+                      IndexContext::Stats *context_stats,
+                      IVFPqHeap *pq_heap) const {
   if ((quantizer_ || distance_quantizer_) && !query_distance_.valid() &&
       packed_query_.empty()) {
     return IndexError_InvalidArgument;
@@ -1096,7 +1157,8 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
 
   IndexStorage::MemoryBlock data;
   const size_t block_vecs = header_.block_vector_count;
-  scatter_distances_.resize(block_vecs);
+  const bool packed_batch = pq_heap && packed_quantizer_;
+  scatter_distances_.resize(block_vecs * (packed_batch ? kBatchBlocks : 1));
   auto &distances = scatter_distances_;
   const size_t batch_size = kBatchBlocks;
   const size_t block_size = header_.block_size;
@@ -1140,6 +1202,17 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
     }
     ScatterCursor scatter_cursor(scatter_data);
 
+    // One packed LUT serves the entire contiguous run. Keep the per-block
+    // gather path for split pages and never read an incomplete padded tail.
+    if (packed_batch && row_major && size == blocks * block_size &&
+        scatter_cursor.contiguous_size() >= size) {
+      packed_quantizer_->calc_distance_packed_block(
+          scatter_cursor.data(), items, packed_query_.data(), distances.data());
+      pq_heap->push_block(keys, distances.data(), items);
+      *(context_stats->mutable_dist_calced_count()) += items;
+      continue;
+    }
+
     //! Compute distances for each block
     for (size_t b = 0; b < blocks; ++b) {
       const size_t vecs_count =
@@ -1172,10 +1245,14 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
         query_features_distance(query, block_data, vecs_count,
                                 distances.data());
       }
-      for (size_t k = 0; k < vecs_count; ++k) {
-        if (block_keys[k] != kInvalidKey) {
-          uint32_t id = list_meta->id_offset + (i + b) * block_vecs + k;
-          heap->emplace(block_keys[k], distances[k] * norm_val, id);
+      if (pq_heap) {
+        pq_heap->push_block(block_keys, distances.data(), vecs_count);
+      } else {
+        for (size_t k = 0; k < vecs_count; ++k) {
+          if (block_keys[k] != kInvalidKey) {
+            uint32_t id = list_meta->id_offset + (i + b) * block_vecs + k;
+            heap->emplace(block_keys[k], distances[k] * norm_val, id);
+          }
         }
       }
       *(context_stats->mutable_dist_calced_count()) += vecs_count;
