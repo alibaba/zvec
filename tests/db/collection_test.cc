@@ -3513,6 +3513,11 @@ TEST_F(CollectionTest, Feature_Optimize_Cancel) {
                 std::future_status::ready)
           << "optimize finished without staging an index";
     }
+    // A duplicate must return before we cancel the original build. It must
+    // neither queue a replacement build nor disarm cancellation.
+    auto duplicate = collection_->optimize();
+    ASSERT_EQ(duplicate.code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_NE(duplicate.message().find("already in progress"), std::string::npos);
     ASSERT_NO_FATAL_FAILURE(check_search());
     if (merge) {
       ASSERT_NO_FATAL_FAILURE(
