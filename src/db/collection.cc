@@ -2259,29 +2259,24 @@ CollectionImpl::query_result_snapshot_impl(const Query &query) const {
 // An unfiltered, single-block index already returns segment row IDs. For
 // ID/score-only queries the owning IPC view is sufficient to recover user
 // keys. Keep the normal execution plan for mutable rows or missing indexes.
-static std::optional<DocPtrList> try_query_pq(const SearchQuery &query,
-                                              Segment &segment,
-                                              MetricType metric,
-                                              internal::ScoredKeys *hits) {
+static Result<DocPtrList> query_pq(const SearchQuery &query,
+                                   const Segment::DenseRead &read,
+                                   const VectorViewClause &vector,
+                                   MetricType metric,
+                                   internal::ScoredKeys *hits) {
   const auto &target = query.target_;
-  const auto read = segment.prepare_dense_read(target.field_name_);
-  if (!read.primary ||
-      read.primary->field_schema().index_type() != IndexType::IVF)
-    return std::nullopt;
   const bool refine = target.query_params_->is_using_refiner();
   const auto &column = read.keys;
-  const auto vector = target.get_vector_view();
-  if (!vector) return std::nullopt;
   const size_t k = query.topk_;
   std::vector<int64_t> ids(k);
   std::vector<float> scores(k);
   const auto status = ProximaEngineHelper::search_internal_ids(
       *read.primary,
       core_interface::VectorData{
-          core_interface::DenseVector{vector->query_vector_.data()}},
+          core_interface::DenseVector{vector.query_vector_.data()}},
       target.query_params_, k, nullptr, refine ? read.reference.get() : nullptr,
       ids.data(), scores.data());
-  if (!status.ok()) return std::nullopt;
+  if (!status.ok()) return tl::make_unexpected(status);
   CombinedVectorColumnIndexer::sort_query_results(metric, ids.data(),
                                                   scores.data(), k);
   DocPtrList docs;
@@ -2291,10 +2286,14 @@ static std::optional<DocPtrList> try_query_pq(const SearchQuery &query,
     docs.reserve(k);
   for (size_t i = 0; i < k && ids[i] != -1; ++i) {
     const auto loc = column->locate(ids[i]);
-    if (!loc) return std::nullopt;
+    if (!loc)
+      return tl::make_unexpected(
+          Status::InternalError("Invalid dense query row ID"));
     const auto &keys = static_cast<const arrow::StringArray &>(
         *column->arrays()[loc->chunk_index]);
-    if (keys.IsNull(loc->offset)) return std::nullopt;
+    if (keys.IsNull(loc->offset))
+      return tl::make_unexpected(
+          Status::InternalError("Missing dense query primary key"));
     if (hits) {
       hits->emplace_back(keys.GetString(loc->offset), scores[i]);
       continue;
@@ -2432,10 +2431,13 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
         const auto *index = dynamic_cast<const IVFIndexParams *>(
             field_schema->index_params().get());
         if (index && index->quantize_type() == QuantizeType::PQ) {
-          auto direct =
-              try_query_pq(query, *segments[0], index->metric_type(), hits);
-          if (direct) return std::move(*direct);
-          if (hits) hits->clear();
+          // Fall back only before execution. A failed index search must not
+          // be retried through the SQL plan or lose its original status.
+          const auto read = segments[0]->prepare_dense_read(field_name);
+          const auto vector = query.target_.get_vector_view();
+          if (vector && read.primary &&
+              read.primary->field_schema().index_type() == IndexType::IVF)
+            return query_pq(query, read, *vector, index->metric_type(), hits);
         }
       }
       return sql_engine_->execute(schema_, *exec_query, segments);

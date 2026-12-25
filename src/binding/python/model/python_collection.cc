@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include "python_collection.h"
+#include <cmath>
+#include <limits>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <zvec/db/collection.h>
@@ -120,7 +122,11 @@ py::object query_float_hits(const Collection &self,
     for (size_t i = 0; i < n; ++i) {
       PyObject *value = PyList_GET_ITEM(values.ptr(), i);
       if (!PyFloat_CheckExact(value)) return py::none();
-      owned[i] = static_cast<float>(PyFloat_AS_DOUBLE(value));
+      const double number = PyFloat_AS_DOUBLE(value);
+      // Let NumPy apply its configured overflow policy before narrowing.
+      if (std::abs(number) > std::numeric_limits<float>::max())
+        return py::none();
+      owned[i] = static_cast<float>(number);
     }
     data = owned.data();
   } else if (py::array_t<float, py::array::c_style>::check_(values)) {

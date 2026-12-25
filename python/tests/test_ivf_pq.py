@@ -253,7 +253,24 @@ def test_ivf_pq_id_score_projection(tmp_path, metric):
                     d.id for d in compare(view.copy(), refine)
                 ]
             compare(data[0], True, filter="num >= 20")
-            if not read_only:
+            if read_only:
+                # Both projections must respect NumPy's overflow policy.
+                for value in (1e40, -1e40):
+                    vector = data[0].tolist()
+                    vector[0] = value
+                    query = zvec.Query("v", vector=vector, param=query_param("ivf"))
+                    with np.errstate(over="raise"):
+                        for fields in (["num"], []):
+                            with pytest.raises(FloatingPointError):
+                                coll.query(query, topk=9, output_fields=fields)
+
+                # A failed direct search should surface the original error
+                # without retrying and wrapping it in a SQL execution error.
+                invalid = query_param("ivf", is_using_refiner=True, scale_factor=-1)
+                query = zvec.Query("v", vector=data[0], param=invalid)
+                with pytest.raises(RuntimeError, match="^Failed to search vector"):
+                    coll.query(query, topk=9, output_fields=[])
+            else:
                 first = compare(data[0], True)[0].id
                 assert coll.delete(first).ok()
                 assert all(d.id != first for d in compare(data[0], True))

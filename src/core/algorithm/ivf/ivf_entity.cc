@@ -1208,7 +1208,11 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
 
   IndexStorage::MemoryBlock data;
   const size_t block_vecs = header_.block_vector_count;
-  const bool packed_batch = pq_heap && packed_quantizer_;
+  // The multi-block kernel advances by packed code bytes only. Cosine
+  // reserves extra metadata space in the persisted stride, so read those
+  // blocks individually on both mapped and scatter paths.
+  const bool packed_batch =
+      pq_heap && packed_quantizer_ && meta_.extra_meta_size() == 0;
   scatter_distances_.resize(block_vecs * (packed_batch ? kBatchBlocks : 1));
   auto &distances = scatter_distances_;
   const size_t batch_size = kBatchBlocks;
