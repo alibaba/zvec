@@ -190,8 +190,14 @@ class CollectionSchema:
         Returns:
             Optional[FieldSchema]: The field if found, otherwise None.
         """
-        _field = self._cpp_obj.get_forward_field(name)
-        return FieldSchema._from_core(_field) if _field else None
+        # Look the field up in the shared_ptr list rather than via
+        # get_forward_field(): that returns a borrowed reference which
+        # pybind11 cannot pass to APIs taking FieldSchema::Ptr (e.g. a new
+        # CollectionSchema, add_column, WeightedReRanker.rerank).
+        for _field in self._cpp_obj.forward_fields():
+            if _field.name == name:
+                return FieldSchema._from_core(_field)
+        return None
 
     def vector(self, name: str) -> Optional[VectorSchema]:
         """Retrieve a vector field by name.
@@ -202,8 +208,11 @@ class CollectionSchema:
         Returns:
             Optional[VectorSchema]: The vector field if found, otherwise None.
         """
-        _field = self._cpp_obj.get_vector_field(name)
-        return VectorSchema._from_core(_field) if _field else None
+        # See field(): return an owning (shared_ptr) handle, not a borrowed one.
+        for _field in self._cpp_obj.vector_fields():
+            if _field.name == name:
+                return VectorSchema._from_core(_field)
+        return None
 
     @property
     def fields(self) -> list[FieldSchema]:

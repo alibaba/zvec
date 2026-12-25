@@ -17,13 +17,16 @@ import pytest
 from zvec import (
     CollectionSchema,
     CollectionStats,
+    Doc,
     FieldSchema,
+    FlatIndexParam,
     VectorSchema,
     HnswIndexParam,
     InvertIndexParam,
     DataType,
     IndexType,
     MetricType,
+    WeightedReRanker,
 )
 
 # ----------------------------
@@ -231,6 +234,56 @@ class TestCollectionSchema:
         assert sparse.index_param.type == IndexType.HNSW
 
         assert str(collection_schema) is not None
+
+    def test_looked_up_fields_can_build_new_schema(self):
+        source = CollectionSchema(
+            name="source",
+            fields=[FieldSchema("title", DataType.STRING, nullable=True)],
+            vectors=[
+                VectorSchema(
+                    "dense",
+                    DataType.VECTOR_FP32,
+                    dimension=4,
+                    index_param=HnswIndexParam(metric_type=MetricType.L2),
+                )
+            ],
+        )
+
+        # Objects returned by field()/vector() must be reusable wherever a
+        # FieldSchema is accepted, e.g. to clone part of an existing schema.
+        cloned = CollectionSchema(
+            name="clone",
+            fields=[source.field("title")],
+            vectors=[source.vector("dense")],
+        )
+
+        assert cloned.field("title") == source.field("title")
+        assert cloned.vector("dense") == source.vector("dense")
+        assert source.field("missing") is None
+        assert source.vector("missing") is None
+        assert source.field("dense") is None
+        assert source.vector("title") is None
+
+    def test_looked_up_vectors_work_with_weighted_reranker(self):
+        schema = CollectionSchema(
+            name="source",
+            vectors=[
+                VectorSchema(
+                    "dense",
+                    DataType.VECTOR_FP32,
+                    dimension=4,
+                    index_param=FlatIndexParam(metric_type=MetricType.L2),
+                )
+            ],
+        )
+
+        results = WeightedReRanker([1.0]).rerank(
+            [[Doc(id="a", score=0.0), Doc(id="b", score=1.0)]],
+            topn=2,
+            fields=[schema.vector("dense")],
+        )
+
+        assert [doc.id for doc in results] == ["a", "b"]
 
 
 # ----------------------------
