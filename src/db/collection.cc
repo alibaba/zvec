@@ -180,6 +180,32 @@ class CollectionImpl : public Collection {
 
   Result<DocPtrList> query_unsafe(const MultiQuery &query) const;
 
+  Result<GroupResults> group_by_query_unsafe(
+      const GroupByVectorQuery &query) const;
+
+  Result<DocPtrMap> fetch_unsafe(
+      const std::vector<std::string> &pks,
+      const std::optional<std::vector<std::string>> &output_fields,
+      bool include_vector) const;
+
+  // Reads may overlap a write, including updates to the shared ID map and
+  // deletion bitmap. Wait for any in-flight batch before returning its view.
+  // Do not hold write_mtx_ across query execution or worker fanout.
+  template <typename Read>
+  auto checked_read(Read read) const -> decltype(read()) {
+    if (options_.read_only_ || options_.enable_mmap_) return read();
+    auto check = [&] {
+      std::shared_lock lock(write_mtx_);
+      return writing_segment_->check_wal_applied();
+    };
+    auto s = check();
+    CHECK_RETURN_STATUS_EXPECTED(s);
+    auto result = read();
+    s = check();
+    CHECK_RETURN_STATUS_EXPECTED(s);
+    return result;
+  }
+
   Result<InternalIdsQueryResult> query_internal_ids_unsafe(
       const SearchQuery &query, bool return_scores,
       bool preserve_refine_order = false) const;
@@ -636,6 +662,8 @@ Result<CollectionStats> CollectionImpl::stats() const {
   // of which Insert mutates under the exclusive write_mtx_.
   std::shared_lock<std::shared_mutex> write_lock(write_mtx_);
 
+  auto applied = writing_segment_->check_wal_applied();
+  CHECK_RETURN_STATUS_EXPECTED(applied);
   auto segments = get_all_segments_unsafe();
 
   CollectionStats stats;
@@ -702,6 +730,8 @@ Status CollectionImpl::create_index(const std::string &column_name,
 
   CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS(closed_, false);
+  auto applied = writing_segment_->check_wal_applied();
+  CHECK_RETURN_STATUS(applied);
 
   if (index_params == nullptr) {
     return Status::InvalidArgument("create_index: index_params is null");
@@ -895,6 +925,8 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
 
   CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS(closed_, false);
+  auto applied = writing_segment_->check_wal_applied();
+  CHECK_RETURN_STATUS(applied);
 
   auto new_schema = std::make_shared<CollectionSchema>(*schema_);
   auto s = new_schema->drop_index(column_name);
@@ -1061,6 +1093,8 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
     CHECK_CLOSED_RETURN_STATUS(closed_, false);
 
+    auto applied = writing_segment_->check_wal_applied();
+    CHECK_RETURN_STATUS(applied);
     if (optimize_stop_.load(std::memory_order_relaxed)) {
       return Status::Cancelled();
     }
@@ -1158,6 +1192,9 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     std::unique_lock schema_lock(schema_handle_mtx_);
     std::lock_guard write_lock(write_mtx_);
 
+    // A buffered apply can fail while the compaction tasks run unlocked.
+    auto applied = writing_segment_->check_wal_applied();
+    CHECK_RETURN_STATUS(applied);
     s = publish_pending_segment_switch();
     CHECK_RETURN_STATUS(s);
 
@@ -1478,6 +1515,8 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
 
   CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS(closed_, false);
+  auto applied = writing_segment_->check_wal_applied();
+  CHECK_RETURN_STATUS(applied);
 
   auto field_copy =
       column_schema ? std::make_shared<FieldSchema>(*column_schema) : nullptr;
@@ -1537,6 +1576,8 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
 
   CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS(closed_, false);
+  auto applied = writing_segment_->check_wal_applied();
+  CHECK_RETURN_STATUS(applied);
 
   // validate
   auto s = validate(column_name, nullptr, "", "", ColumnOp::DROP);
@@ -1596,6 +1637,8 @@ Status CollectionImpl::alter_column(const std::string &column_name,
 
   CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS(closed_, false);
+  auto applied = writing_segment_->check_wal_applied();
+  CHECK_RETURN_STATUS(applied);
 
   auto field_copy = new_column_schema
                         ? std::make_shared<FieldSchema>(*new_column_schema)
@@ -1739,6 +1782,11 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
   }
 
   for (auto &&doc : docs) {
+    if (auto s = writing_segment_->check_wal_applied(); !s.ok()) {
+      // Preserve earlier results and never start another row of this batch.
+      results.resize(docs.size(), s);
+      break;
+    }
     if (need_switch_to_new_segment()) {
       auto s = switch_to_new_segment_for_writing();
       CHECK_RETURN_STATUS_EXPECTED(s);
@@ -1928,6 +1976,10 @@ Result<WriteResults> CollectionImpl::delete_(
   }
   WriteResults results;
   for (auto &&pk : pks) {
+    if (auto s = writing_segment_->check_wal_applied(); !s.ok()) {
+      results.resize(pks.size(), s);
+      break;
+    }
     Status s = writing_segment_->Delete(pk);
     results.push_back(s);
   }
@@ -1953,8 +2005,10 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
   // collection state: hold write_mtx_ shared across the scan to exclude
   // concurrent write batches. Plain queries tolerate a mid-write view and skip
   // this; delete needs the stronger guarantee.
-  auto ret = [&]() {
+  auto ret = [&]() -> Result<DocPtrList> {
     std::shared_lock<std::shared_mutex> write_lock(write_mtx_);
+    auto applied = writing_segment_->check_wal_applied();
+    CHECK_RETURN_STATUS_EXPECTED(applied);
     return sql_engine_->execute(schema_, std::move(query),
                                 get_all_segments_unsafe());
   }();
@@ -1964,6 +2018,8 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
 
   // TODO: The granularity of the write_lock is too coarse.
   std::lock_guard write_lock(write_mtx_);
+  auto applied = writing_segment_->check_wal_applied();
+  CHECK_RETURN_STATUS(applied);
   {
     auto s = publish_pending_segment_switch();
     CHECK_RETURN_STATUS(s);
@@ -1985,7 +2041,7 @@ Result<DocPtrList> CollectionImpl::query(const SearchQuery &query) const {
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
-  return query_unsafe(query);
+  return checked_read([&] { return query_unsafe(query); });
 }
 
 void CollectionImpl::prepare_query_internal_ids() {
@@ -2229,7 +2285,7 @@ Result<DocPtrList> CollectionImpl::query(const MultiQuery &query) const {
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
-  return query_unsafe(query);
+  return checked_read([&] { return query_unsafe(query); });
 }
 
 template <typename Query>
@@ -2240,7 +2296,7 @@ CollectionImpl::query_result_snapshot_impl(const Query &query) const {
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
-  auto docs = query_unsafe(query);
+  auto docs = checked_read([&] { return query_unsafe(query); });
   if (!docs) {
     return tl::make_unexpected(docs.error());
   }
@@ -2471,6 +2527,11 @@ Result<GroupResults> CollectionImpl::group_by_query(
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
+  return checked_read([&] { return group_by_query_unsafe(query); });
+}
+
+Result<GroupResults> CollectionImpl::group_by_query_unsafe(
+    const GroupByVectorQuery &query) const {
   if (query.group_by_field_name_.empty() || query.group_count_ == 0 ||
       query.topk_per_group_ == 0) {
     return tl::make_unexpected(Status::InvalidArgument(
@@ -2531,6 +2592,17 @@ Result<DocPtrMap> CollectionImpl::fetch(
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
+  return checked_read(
+      [&] { return fetch_unsafe(pks, output_fields, include_vector); });
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient memory to fetch documents"));
+}
+
+Result<DocPtrMap> CollectionImpl::fetch_unsafe(
+    const std::vector<std::string> &pks,
+    const std::optional<std::vector<std::string>> &output_fields,
+    bool include_vector) const {
   auto segments = get_all_segments();
 
   DocPtrMap results;
@@ -2616,9 +2688,6 @@ Result<DocPtrMap> CollectionImpl::fetch(
   }
 
   return results;
-} catch (const std::bad_alloc &) {
-  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                    "Insufficient memory to fetch documents"));
 }
 
 Result<std::string> CollectionImpl::debug_get_hnsw_storage_mode(
@@ -2628,11 +2697,14 @@ Result<std::string> CollectionImpl::debug_get_hnsw_storage_mode(
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
+  std::shared_lock write_lock(write_mtx_);
+  auto applied = writing_segment_->check_wal_applied();
+  CHECK_RETURN_STATUS_EXPECTED(applied);
   // Try all segments (including the writing one). The first segment that has
   // a fully-built HNSW index wins; if only a building segment exists we still
   // surface its current storage mode so that tests can observe the entity
   // type right after open().
-  auto segments = get_all_segments();
+  auto segments = get_all_segments_unsafe();
 
   for (const auto &segment : segments) {
     if (!segment) {
@@ -3153,6 +3225,8 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
+  auto applied = writing_segment_->check_wal_applied();
+  CHECK_RETURN_STATUS_EXPECTED(applied);
   auto impl = std::make_unique<DocIterator::Impl>();
   impl->schema = schema_;
   impl->include_vector = options.include_vector_;

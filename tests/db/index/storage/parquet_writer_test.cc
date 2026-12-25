@@ -13,11 +13,13 @@
 // limitations under the License.
 
 #include "db/index/storage/parquet_writer.h"
+#include <cstdio>
 #include <iostream>
 #include <arrow/array/builder_primitive.h>
 #include <arrow/record_batch.h>
 #include <arrow/status.h>
 #include <gtest/gtest.h>
+#include <parquet/file_reader.h>
 
 using namespace zvec;
 
@@ -58,6 +60,24 @@ std::shared_ptr<arrow::RecordBatchReader> CreateTestReader(int start_id,
     return nullptr;
   }
   return *maybe_reader;
+}
+
+TEST(ParquetWriter, CoalescesSmallBatchesWithoutExceedingRowLimit) {
+  const std::string path = "bounded.parquet";
+  ParquetWriter writer(path, 4);
+  for (int i = 0; i < 9; ++i) {
+    ASSERT_TRUE(writer.insert(CreateTestReader(i, 1)).ok());
+  }
+  ASSERT_TRUE(writer.finalize().ok());
+  auto file = parquet::ParquetFileReader::OpenFile(path, false);
+  auto meta = file->metadata();
+  ASSERT_EQ(meta->num_rows(), 9);
+  ASSERT_EQ(meta->num_row_groups(), 3);
+  EXPECT_EQ(meta->RowGroup(0)->num_rows(), 4);
+  EXPECT_EQ(meta->RowGroup(1)->num_rows(), 4);
+  EXPECT_EQ(meta->RowGroup(2)->num_rows(), 1);
+  file->Close();
+  std::remove(path.c_str());
 }
 
 TEST(ParquetWriter, General) {

@@ -16,15 +16,20 @@
 #include <cstdint>
 #include <iostream>
 #include <arrow/compute/api_vector.h>
+#include <arrow/compute/exec.h>
+#include "parquet_memory_pool.h"
+#include "parquet_write_batch.h"
 
 namespace zvec {
 
 ParquetWriter::ParquetWriter(const std::string &filepath,
                              int64_t max_rows_per_group)
-    : filepath_(filepath), max_rows_per_group_(max_rows_per_group) {}
+    : filepath_(filepath),
+      max_rows_per_group_(max_rows_per_group),
+      batch_writer_(max_rows_per_group) {}
 
 ParquetWriter::~ParquetWriter() {
-  if (!finalized_ && writer_) {
+  if (!finalized_ && writer_ && batch_writer_.status().ok()) {
     auto status = finalize();
     if (!status.ok()) {
       std::cerr << "Auto-finalize failed: " << status.ToString() << std::endl;
@@ -48,13 +53,8 @@ arrow::Status ParquetWriter::insert(
     ARROW_ASSIGN_OR_RAISE(outfile_,
                           arrow::io::FileOutputStream::Open(filepath_));
 
-    parquet::WriterProperties::Builder builder;
-    std::shared_ptr<parquet::WriterProperties> props = builder.build();
-
-    auto writer = parquet::arrow::FileWriter::Open(
-        *schema, arrow::default_memory_pool(), outfile_, props);
-    ARROW_RETURN_NOT_OK(writer);
-    writer_ = std::move(writer.ValueOrDie());
+    ARROW_ASSIGN_OR_RAISE(writer_,
+                          detail::ParquetBatchWriter::Open(*schema, outfile_));
   }
 
   std::shared_ptr<arrow::RecordBatch> batch;
@@ -99,13 +99,8 @@ arrow::Status ParquetWriter::insert_batch(
     ARROW_ASSIGN_OR_RAISE(outfile_,
                           arrow::io::FileOutputStream::Open(filepath_));
 
-    parquet::WriterProperties::Builder builder;
-    std::shared_ptr<parquet::WriterProperties> props = builder.build();
-
-    auto writer = parquet::arrow::FileWriter::Open(
-        *schema, arrow::default_memory_pool(), outfile_, props);
-    ARROW_RETURN_NOT_OK(writer);
-    writer_ = std::move(writer.ValueOrDie());
+    ARROW_ASSIGN_OR_RAISE(writer_,
+                          detail::ParquetBatchWriter::Open(*schema, outfile_));
   }
 
   if (max_rows_per_group_ > 0 && batch->num_rows() > max_rows_per_group_) {
@@ -129,38 +124,39 @@ arrow::Status ParquetWriter::insert_batch(
 arrow::Status ParquetWriter::write_batch(const arrow::RecordBatch &batch,
                                          const IndexFilter::Ptr &filter) {
   if (!filter) {
-    return writer_->WriteRecordBatch(batch);
+    return batch_writer_.write(writer_.get(), batch);
   }
 
-  std::vector<int64_t> selected_indices;
+  auto *pool = detail::parquet_memory_pool();
+  arrow::Int64Builder builder(pool);
   for (int64_t i = 0; i < batch.num_rows(); ++i) {
     if (filter->is_filtered(i)) {
-      selected_indices.push_back(i);
+      ARROW_RETURN_NOT_OK(builder.Append(i));
     }
   }
 
-  if (selected_indices.empty()) {
+  if (builder.length() == 0) {
     return arrow::Status::OK();
   }
 
-  arrow::Int64Builder builder;
-  ARROW_RETURN_NOT_OK(builder.AppendValues(selected_indices));
   std::shared_ptr<arrow::Array> selection_array;
   ARROW_RETURN_NOT_OK(builder.Finish(&selection_array));
 
+  arrow::compute::ExecContext context(pool);
   std::vector<std::shared_ptr<arrow::Array>> filtered_columns;
   for (int i = 0; i < batch.num_columns(); ++i) {
     arrow::Datum out;
     ARROW_ASSIGN_OR_RAISE(
-        out, arrow::compute::Take(batch.column(i), selection_array));
+        out, arrow::compute::Take(batch.column(i), selection_array,
+                                  arrow::compute::TakeOptions::Defaults(),
+                                  &context));
     filtered_columns.push_back(out.make_array());
   }
 
   auto filtered_batch = arrow::RecordBatch::Make(
-      batch.schema(), static_cast<int64_t>(selected_indices.size()),
-      filtered_columns);
+      batch.schema(), selection_array->length(), filtered_columns);
 
-  return writer_->WriteRecordBatch(*filtered_batch);
+  return batch_writer_.write(writer_.get(), *filtered_batch);
 }
 
 arrow::Status ParquetWriter::finalize() {
@@ -172,7 +168,7 @@ arrow::Status ParquetWriter::finalize() {
         "No data written, cannot finalize empty file");
   }
 
-  ARROW_RETURN_NOT_OK(writer_->Close());
+  ARROW_RETURN_NOT_OK(batch_writer_.close(writer_.get()));
   writer_.reset();
 
   ARROW_RETURN_NOT_OK(outfile_->Close());
