@@ -308,9 +308,9 @@ Status materialize_scalars_from_view(const ForwardReadView &view,
     return Status::InternalError("ForwardReadView column count mismatch");
   }
 
-  // Map each selected column index directly to its role/schema without
-  // allocating a per-segment hash map.
-  const auto &select_items = query_info.select_item_schema_ptrs();
+  // Map each selected column index directly to its role/schema in O(1) average
+  // time via QueryInfo's pre-built schema map.
+  const auto &fetched_schemas = query_info.all_fetched_schemas();
   std::vector<ViewColMeta> col_metas(selected_cols.size());
   for (size_t c = 0; c < selected_cols.size(); ++c) {
     const auto &name = selected_cols[c];
@@ -319,13 +319,11 @@ Status materialize_scalars_from_view(const ForwardReadView &view,
     } else if (name == GLOBAL_DOC_ID) {
       col_metas[c].kind = ViewColKind::kDocId;
     } else {
-      for (const auto &item : select_items) {
-        if (item.field_name == name && item.field_schema_ptr &&
-            !FieldSchema::is_vector_field(item.field_schema_ptr->data_type())) {
-          col_metas[c].kind = ViewColKind::kUserField;
-          col_metas[c].schema = item.field_schema_ptr;
-          break;
-        }
+      auto it = fetched_schemas.find(name);
+      if (it != fetched_schemas.end() && it->second &&
+          !FieldSchema::is_vector_field(it->second->data_type())) {
+        col_metas[c].kind = ViewColKind::kUserField;
+        col_metas[c].schema = it->second;
       }
     }
   }

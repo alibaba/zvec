@@ -30,11 +30,10 @@
 #include "db/index/column/fts_column/fts_index_results.h"
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "db/sqlengine/executor/doc_materializer.h"
-#include "db/sqlengine/executor/filter_expr_builder.h"
 #include "db/sqlengine/executor/group_key_reader.h"
 #include "db/sqlengine/executor/scalar_scan.h"
+#include "db/sqlengine/executor/segment_planner.h"
 #include "db/sqlengine/executor/topk_candidates.h"
-#include "db/sqlengine/planner/optimizer.h"
 
 namespace zvec::sqlengine {
 namespace cp = ::arrow::compute;
@@ -144,82 +143,42 @@ Status run_bounded_recall_windows(
   return Status::OK();
 }
 
-// Builds per-segment recall tasks for Vector or FTS queries (reusing PR1's
-// single QueryInfo analysis and unbound base forward Expression cache).
+// Builds per-segment recall tasks for Vector or FTS queries via the shared
+// query-scoped SegmentPlanner.
 Result<std::vector<NativeExecutor::RecallTask>> build_ranked_recall_tasks(
     const CollectionSchema &schema, const std::vector<Segment::Ptr> &segments,
     const QueryInfo::Ptr &base_query_info, bool is_vector) {
-  const bool has_base_invert = base_query_info->invert_cond() != nullptr;
-  Optimizer::Ptr optimizer;
-  if (has_base_invert) {
-    optimizer = InvertCondOptimizer::CreateInvertCondOptimizer(
-        const_cast<CollectionSchema *>(&schema));
-  }
-  const bool clone_per_segment = (segments.size() > 1) && has_base_invert;
-  // Cache ONLY the unbound base Arrow compute::Expression for segments where
-  // InvertCondOptimizer did not rewrite filter_cond. Every segment still binds
-  // and initializes its own independent KernelState inside DocFilter.
-  std::optional<cp::Expression> parsed_base_forward_filter;
+  SegmentPlanner planner(schema, base_query_info, segments.size());
+  auto recall_fn =
+      is_vector ? NativeExecutor::recall_vector : NativeExecutor::recall_fts;
 
   std::vector<NativeExecutor::RecallTask> tasks(segments.size());
   for (size_t idx = 0; idx < segments.size(); ++idx) {
-    const auto &segment = segments[idx];
-    QueryInfo::Ptr seg_info =
-        clone_per_segment ? base_query_info->clone() : base_query_info;
-
-    const bool only_invert_before_opt = seg_info->invert_cond() != nullptr &&
-                                        seg_info->filter_cond() == nullptr;
-    bool rewritten = false;
-    if (optimizer && seg_info->invert_cond()) {
-      rewritten = optimizer->optimize(segment.get(), seg_info.get());
-      LOG_DEBUG(
-          "Segment filter plan. collection[%s] segment[%zu] "
-          "invert_to_forward_rewrite[%s] has_invert_filter[%d] "
-          "has_forward_filter[%d]",
-          schema.name().c_str(), static_cast<size_t>(segment->id()),
-          rewritten ? "applied" : "unchanged",
-          seg_info->invert_cond() != nullptr,
-          seg_info->filter_cond() != nullptr);
+    auto prepared_res = planner.prepare(segments[idx]);
+    if (!prepared_res) {
+      return tl::make_unexpected(prepared_res.error());
     }
-    const bool only_forward_after_opt = seg_info->invert_cond() == nullptr &&
-                                        seg_info->filter_cond() != nullptr;
-    const bool single_stage_search =
-        only_invert_before_opt && only_forward_after_opt;
+    auto prepared = std::move(prepared_res.value());
 
     std::unique_ptr<cp::Expression> forward_filter;
-    if (seg_info->filter_cond()) {
-      if (!rewritten && parsed_base_forward_filter.has_value()) {
-        forward_filter =
-            std::make_unique<cp::Expression>(*parsed_base_forward_filter);
-      } else {
-        auto parsed =
-            FilterExprBuilder::Build(schema, seg_info->filter_cond().get());
-        if (!parsed) {
-          LOG_ERROR("Parse filter failed: %s", parsed.error().c_str());
-          return tl::make_unexpected(parsed.error());
-        }
-        if (!rewritten) {
-          parsed_base_forward_filter = parsed.value();
-        }
-        forward_filter =
-            std::make_unique<cp::Expression>(std::move(parsed.value()));
-      }
-    }
-
     ForwardFilterMode fwd_mode = ForwardFilterMode::kNone;
-    if (forward_filter) {
-      fwd_mode = single_stage_search ? ForwardFilterMode::kPerCandidate
-                                     : ForwardFilterMode::kPrecomputed;
+    if (prepared.forward_expr.has_value()) {
+      forward_filter =
+          std::make_unique<cp::Expression>(std::move(*prepared.forward_expr));
+      fwd_mode = prepared.inverted_only_to_forward_only
+                     ? ForwardFilterMode::kPerCandidate
+                     : ForwardFilterMode::kPrecomputed;
     }
     DocFilter::Ptr doc_filter;
-    if (seg_info->invert_cond() || forward_filter || segment->get_filter()) {
-      doc_filter = std::make_shared<DocFilter>(
-          segment, seg_info, std::move(forward_filter), fwd_mode);
+    if (prepared.query_info->invert_cond() || forward_filter ||
+        prepared.segment->get_filter()) {
+      doc_filter =
+          std::make_shared<DocFilter>(prepared.segment, prepared.query_info,
+                                      std::move(forward_filter), fwd_mode);
     }
 
-    auto recall_fn =
-        is_vector ? NativeExecutor::recall_vector : NativeExecutor::recall_fts;
-    tasks[idx] = [segment, info = std::move(seg_info),
+    tasks[idx] = [segment = std::move(prepared.segment),
+                  info = std::move(prepared.query_info),
                   filter = std::move(doc_filter),
                   recall_fn] { return recall_fn(segment, info, filter); };
   }

@@ -34,9 +34,9 @@
 #include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/filter_expr_builder.h"
 #include "db/sqlengine/executor/flat_bitset.h"
+#include "db/sqlengine/executor/segment_planner.h"
 #include "db/sqlengine/planner/doc_filter.h"
 #include "db/sqlengine/planner/invert_search.h"
-#include "db/sqlengine/planner/optimizer.h"
 
 namespace zvec::sqlengine {
 namespace cp = ::arrow::compute;
@@ -250,6 +250,16 @@ Status validate_invert_max_id(const InvertedSearchResult &inv,
   return Status::OK();
 }
 
+// Segment-local Arrow expression binding state kept alive across outer
+// candidate batches for the same segment so predicates like residual IN do not
+// rebuild lookup tables on every batch, while remaining strictly private to
+// each worker thread.
+struct ArrowFilterBindState {
+  cp::ExecContext exec_ctx{arrow::default_memory_pool()};
+  std::optional<cp::Expression> bound;
+  std::shared_ptr<arrow::Schema> bound_schema;
+};
+
 // Evaluates a batch of candidate row IDs fetched from `segment` against
 // `forward_filter` using Arrow Compute (fallback for Writing/Parquet or
 // predicates outside row_interpreter). Backs off on Arrow CapacityError and
@@ -259,14 +269,12 @@ Status filter_candidate_ids_via_arrow(
     const Segment &segment, const std::vector<std::string> &filter_cols,
     const cp::Expression &forward_filter, const std::vector<int> &candidate_ids,
     size_t max_take, size_t max_batch_rows, size_t *byte_budget_row_cap,
-    std::vector<int> *out_matched) {
+    ArrowFilterBindState *bind_state, std::vector<int> *out_matched) {
   if (candidate_ids.empty() || max_take == 0) {
     return Status::OK();
   }
   constexpr size_t kTargetFilterBatchBytes = 32 * 1024 * 1024;
   std::vector<int> sub_ids;
-  cp::ExecContext exec_ctx(arrow::default_memory_pool());
-  std::optional<cp::Expression> bound;
   std::vector<uint32_t> local_offsets;
 
   size_t cap = (byte_budget_row_cap && *byte_budget_row_cap > 0)
@@ -300,17 +308,21 @@ Status filter_candidate_ids_via_arrow(
     if (!table || table->num_rows() != static_cast<int64_t>(n)) {
       return Status::InternalError("Fetch forward filter columns failed");
     }
-    if (!bound.has_value()) {
+    if (!bind_state->bound.has_value() || !bind_state->bound_schema ||
+        !bind_state->bound_schema->Equals(*table->schema(),
+                                          /*check_metadata=*/false)) {
       auto bind_res = forward_filter.Bind(*table->schema());
       if (!bind_res.ok()) {
         return status_from_arrow(bind_res.status(),
                                  "Bind forward filter failed: ");
       }
-      bound = bind_res.MoveValueUnsafe();
-      if (!bound->type() || bound->type()->id() != arrow::Type::BOOL) {
+      auto bound_expr = bind_res.MoveValueUnsafe();
+      if (!bound_expr.type() || bound_expr.type()->id() != arrow::Type::BOOL) {
         return Status::InternalError(
             "Forward filter expression is not boolean");
       }
+      bind_state->bound = std::move(bound_expr);
+      bind_state->bound_schema = table->schema();
     }
 
     arrow::TableBatchReader reader(*table);
@@ -325,8 +337,9 @@ Status filter_candidate_ids_via_arrow(
         break;
       }
       const size_t need = max_take - out_matched->size();
-      auto st = extract_batch_selected_offsets(*batch, 0, &(*bound), &exec_ctx,
-                                               nullptr, need, &local_offsets);
+      auto st = extract_batch_selected_offsets(*batch, 0, &(*bind_state->bound),
+                                               &bind_state->exec_ctx, nullptr,
+                                               need, &local_offsets);
       if (!st.ok()) return st;
       for (uint32_t local_off : local_offsets) {
         out_matched->push_back(candidate_ids[off + base + local_off]);
@@ -520,6 +533,7 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
       batch_ids.reserve(batch_cap);
       std::vector<int> batch_matched;
       batch_matched.reserve(batch_cap);
+      ArrowFilterBindState arrow_bind_state;
       Status batch_status = Status::OK();
 
       auto flush_arrow = [&]() -> bool {
@@ -531,7 +545,7 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
         batch_status = filter_candidate_ids_via_arrow(
             *segment, filter_cols, *forward_filter, batch_ids,
             collector.remaining(), kMaxInvertArrowBatch, &byte_budget_row_cap,
-            &batch_matched);
+            &arrow_bind_state, &batch_matched);
         batch_ids.clear();
         // Flush already-validated matches from completed sub-batches before
         // returning an error so deferred parallel merging preserves exact
@@ -937,59 +951,18 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
   return collector.finish(seg_info, out_docs);
 }
 
-struct PreparedScalarSegment {
-  Segment::Ptr segment;
-  QueryInfo::Ptr seg_info;
-  std::optional<cp::Expression> forward_filter;
-  Status status{Status::OK()};
-};
-
-PreparedScalarSegment prepare_scalar_segment(
-    const CollectionSchema &schema, const Segment::Ptr &segment,
-    const QueryInfo::Ptr &base_query_info, bool clone_per_segment,
-    Optimizer *optimizer, std::optional<cp::Expression> *cached_base_filter) {
-  PreparedScalarSegment plan;
-  plan.segment = segment;
-  plan.seg_info =
-      clone_per_segment ? base_query_info->clone() : base_query_info;
-  bool rewritten = false;
-  if (optimizer && plan.seg_info->invert_cond()) {
-    rewritten = optimizer->optimize(segment.get(), plan.seg_info.get());
-  }
-  if (plan.seg_info->filter_cond()) {
-    if (!rewritten && cached_base_filter->has_value()) {
-      plan.forward_filter = *cached_base_filter;
-    } else {
-      auto parsed =
-          FilterExprBuilder::Build(schema, plan.seg_info->filter_cond().get());
-      if (!parsed) {
-        plan.status = parsed.error();
-        return plan;
-      }
-      if (!rewritten) {
-        *cached_base_filter = parsed.value();
-      }
-      plan.forward_filter = std::move(parsed.value());
-    }
-  }
-  return plan;
-}
-
-Status run_prepared_scalar_segment(PreparedScalarSegment &plan,
-                                   size_t remaining, DocPtrList *out_docs,
+Status run_prepared_scalar_segment(PreparedSegment &plan, size_t remaining,
+                                   DocPtrList *out_docs,
                                    std::vector<uint64_t> *out_doc_ids,
                                    std::vector<int> *out_local_rows = nullptr) {
-  if (!plan.status.ok()) {
-    return plan.status;
-  }
   const cp::Expression *filter_ptr =
-      plan.forward_filter.has_value() ? &(*plan.forward_filter) : nullptr;
-  if (plan.seg_info->invert_cond()) {
-    return run_invert_scan_segment(plan.segment, *plan.seg_info, filter_ptr,
+      plan.forward_expr.has_value() ? &(*plan.forward_expr) : nullptr;
+  if (plan.query_info->invert_cond()) {
+    return run_invert_scan_segment(plan.segment, *plan.query_info, filter_ptr,
                                    remaining, out_docs, out_doc_ids,
                                    out_local_rows);
   }
-  return run_forward_scan_segment(plan.segment, *plan.seg_info, filter_ptr,
+  return run_forward_scan_segment(plan.segment, *plan.query_info, filter_ptr,
                                   remaining, out_docs, out_doc_ids,
                                   out_local_rows);
 }
@@ -1007,15 +980,7 @@ Status execute_scalar_impl(const CollectionSchema &schema,
     return Status::OK();
   }
 
-  const bool has_base_invert = base_query_info->invert_cond() != nullptr;
-  Optimizer::Ptr optimizer;
-  if (has_base_invert) {
-    optimizer = InvertCondOptimizer::CreateInvertCondOptimizer(
-        const_cast<CollectionSchema *>(&schema));
-  }
-  const bool clone_per_segment = (segments.size() > 1) && has_base_invert;
-  // Cache ONLY the unbound base Arrow expression for non-rewritten segments.
-  std::optional<cp::Expression> cached_base_filter;
+  SegmentPlanner planner(schema, base_query_info, segments.size());
 
   auto current_size = [&]() -> size_t {
     return out_doc_ids ? out_doc_ids->size() : out_docs->size();
@@ -1027,11 +992,12 @@ Status execute_scalar_impl(const CollectionSchema &schema,
       if (cur >= topn) {
         break;
       }
-      auto plan = prepare_scalar_segment(schema, segments[i - 1],
-                                         base_query_info, clone_per_segment,
-                                         optimizer.get(), &cached_base_filter);
-      auto s =
-          run_prepared_scalar_segment(plan, topn - cur, out_docs, out_doc_ids);
+      auto plan = planner.prepare(segments[i - 1]);
+      if (!plan) {
+        return plan.error();
+      }
+      auto s = run_prepared_scalar_segment(plan.value(), topn - cur, out_docs,
+                                           out_doc_ids);
       if (!s.ok()) {
         return s;
       }
@@ -1042,8 +1008,8 @@ Status execute_scalar_impl(const CollectionSchema &schema,
   constexpr uint64_t kParallelScalarMinRows = 65536;
   constexpr size_t kParallelDocMaxRemaining = 10000;
   auto *pool = GlobalResource::Instance().query_thread_pool();
-  const bool has_predicate =
-      (base_query_info->filter_cond() != nullptr) || has_base_invert;
+  const bool has_predicate = (base_query_info->filter_cond() != nullptr) ||
+                             (base_query_info->invert_cond() != nullptr);
   const bool can_parallel = (segments.size() > 1) && has_predicate && pool &&
                             pool->count() > 1 && pool->indexof_this() < 0;
 
@@ -1072,11 +1038,12 @@ Status execute_scalar_impl(const CollectionSchema &schema,
   // dispatch immediately across work-stealing workers once the row threshold
   // is met.
   if (out_docs != nullptr) {
-    auto first_plan = prepare_scalar_segment(
-        schema, segments[end - 1], base_query_info, clone_per_segment,
-        optimizer.get(), &cached_base_filter);
-    auto first_status =
-        run_prepared_scalar_segment(first_plan, topn, out_docs, nullptr);
+    auto first_plan = planner.prepare(segments[end - 1]);
+    if (!first_plan) {
+      return first_plan.error();
+    }
+    auto first_status = run_prepared_scalar_segment(first_plan.value(), topn,
+                                                    out_docs, nullptr);
     if (!first_status.ok()) {
       return first_status;
     }
@@ -1127,13 +1094,12 @@ Status execute_scalar_impl(const CollectionSchema &schema,
     }
 
     // Prepare plans on the calling thread so each worker owns its own
-    // QueryInfo and unbound Arrow expression with zero shared mutable state.
-    std::vector<PreparedScalarSegment> plans;
+    // QueryInfo and unbound Arrow expression with zero shared mutable state,
+    // retaining any preparation error in segment LIFO order.
+    std::vector<Result<PreparedSegment>> plans;
     plans.reserve(count);
     for (size_t k = 0; k < count; ++k) {
-      plans.push_back(prepare_scalar_segment(
-          schema, segments[end - 1 - k], base_query_info, clone_per_segment,
-          optimizer.get(), &cached_base_filter));
+      plans.push_back(planner.prepare(segments[end - 1 - k]));
     }
 
     std::vector<SlotResult> slots(count);
@@ -1145,16 +1111,18 @@ Status execute_scalar_impl(const CollectionSchema &schema,
           break;
         }
         try {
-          if (!plans[k].status.ok()) {
-            slots[k].status = plans[k].status;
+          if (!plans[k].has_value()) {
+            slots[k].status = plans[k].error();
             continue;
           }
           if (stream_parallel_doc_ids) {
             slots[k].status = run_prepared_scalar_segment(
-                plans[k], remaining, nullptr, &slots[k].doc_ids, nullptr);
+                plans[k].value(), remaining, nullptr, &slots[k].doc_ids,
+                nullptr);
           } else {
             slots[k].status = run_prepared_scalar_segment(
-                plans[k], remaining, nullptr, nullptr, &slots[k].local_rows);
+                plans[k].value(), remaining, nullptr, nullptr,
+                &slots[k].local_rows);
           }
         } catch (...) {
           slots[k].exception = std::current_exception();
@@ -1219,9 +1187,10 @@ Status execute_scalar_impl(const CollectionSchema &schema,
         Status ms;
         if (out_doc_ids) {
           ms = DocMaterializer::materialize_global_doc_ids(
-              *plans[k].segment, slots[k].local_rows, out_doc_ids);
+              *plans[k].value().segment, slots[k].local_rows, out_doc_ids);
         } else {
-          ms = materialize_rows_into_docs(*plans[k].segment, *plans[k].seg_info,
+          ms = materialize_rows_into_docs(*plans[k].value().segment,
+                                          *plans[k].value().query_info,
                                           slots[k].local_rows, out_docs);
         }
         std::vector<int>().swap(slots[k].local_rows);

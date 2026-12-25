@@ -37,6 +37,7 @@
 #include "db/sqlengine/executor/group_key_reader.h"
 #include "db/sqlengine/executor/native_executor.h"
 #include "db/sqlengine/executor/scalar_scan.h"
+#include "db/sqlengine/executor/segment_planner.h"
 #include "db/sqlengine/planner/doc_filter.h"
 #include "db/sqlengine/sqlengine.h"
 #include "zvec/db/collection.h"
@@ -4951,6 +4952,277 @@ TEST(PlanLifetimeTest,
   EXPECT_EQ((*res)[1]->pk(), "s1_1");
   EXPECT_EQ(seg0->vec_indexer_calls.load(), 0);
   EXPECT_EQ(seg0->doc_count_calls.load(), 0);
+}
+
+TEST(PlanLifetimeTest, SegmentPlannerAndMultiBatchArrowBindReuse) {
+  ASSERT_TRUE(arrow::compute::Initialize().ok());
+
+  // 1. Multi-batch inverted+forward Arrow fallback with residual IN predicate
+  // reuses the segment-local bound expression across outer flush_arrow()
+  // batches and safely re-binds when a batch schema changes.
+  {
+    class SeqInvertIndexer : public InvertedColumnIndexer {
+     public:
+      explicit SeqInvertIndexer(size_t n)
+          : InvertedColumnIndexer(ctx_), n_(n) {}
+
+      InvertedSearchResult::Ptr search(const std::string &,
+                                       CompareOp) const override {
+        roaring_bitmap_t *bm = roaring_bitmap_create();
+        for (size_t i = 0; i < n_; ++i) {
+          roaring_bitmap_add(bm, static_cast<uint32_t>(i));
+        }
+        return std::make_shared<InvertedSearchResult>(bm);
+      }
+
+     private:
+      RocksdbContext ctx_;
+      size_t n_;
+    };
+
+    class MultiBatchInSegment : public MockSegment {
+     public:
+      using MockSegment::fetch;
+      MultiBatchInSegment(size_t n, bool flip_nullable_on_second_fetch)
+          : n_(n),
+            flip_nullable_(flip_nullable_on_second_fetch),
+            inv_(std::make_shared<SeqInvertIndexer>(n)) {}
+
+      mutable std::atomic<int> filter_fetches{0};
+
+      const IndexFilter::Ptr get_filter() override {
+        return nullptr;
+      }
+
+      uint64_t doc_count_snapshot() const override {
+        return n_;
+      }
+
+      InvertedColumnIndexer::Ptr get_scalar_indexer(
+          const std::string &field_name) const override {
+        return field_name == "tag" ? inv_ : nullptr;
+      }
+
+      arrow::Result<ForwardReadState> prepare_forward_read(
+          const std::vector<std::string> &, bool) override {
+        return arrow::Status::NotImplemented("parquet fallback");
+      }
+
+      arrow::Result<TablePtr> fetch(
+          const std::vector<std::string> &columns,
+          const std::vector<int> &indices) const override {
+        if (columns.size() == 1 && columns[0] == "val") {
+          const int call_idx =
+              filter_fetches.fetch_add(1, std::memory_order_relaxed);
+          const bool nullable = !(flip_nullable_ && call_idx == 0);
+          arrow::Int32Builder b;
+          for (int row : indices) {
+            ARROW_RETURN_NOT_OK(b.Append(row));
+          }
+          std::shared_ptr<arrow::Array> arr;
+          ARROW_RETURN_NOT_OK(b.Finish(&arr));
+          return arrow::Table::Make(
+              arrow::schema({arrow::field("val", arrow::int32(), nullable)}),
+              {std::move(arr)}, static_cast<int64_t>(indices.size()));
+        }
+        arrow::FieldVector fields;
+        arrow::ArrayVector arrays;
+        for (const auto &col : columns) {
+          if (col == USER_ID) {
+            arrow::StringBuilder b;
+            for (int row : indices) {
+              ARROW_RETURN_NOT_OK(b.Append("pk_" + std::to_string(row)));
+            }
+            std::shared_ptr<arrow::Array> arr;
+            ARROW_RETURN_NOT_OK(b.Finish(&arr));
+            fields.push_back(arrow::field(USER_ID, arrow::utf8()));
+            arrays.push_back(std::move(arr));
+          } else if (col == "val") {
+            arrow::Int32Builder b;
+            for (int row : indices) {
+              ARROW_RETURN_NOT_OK(b.Append(row));
+            }
+            std::shared_ptr<arrow::Array> arr;
+            ARROW_RETURN_NOT_OK(b.Finish(&arr));
+            fields.push_back(arrow::field("val", arrow::int32()));
+            arrays.push_back(std::move(arr));
+          }
+        }
+        return arrow::Table::Make(arrow::schema(fields), arrays,
+                                  static_cast<int64_t>(indices.size()));
+      }
+
+     private:
+      size_t n_;
+      bool flip_nullable_;
+      InvertedColumnIndexer::Ptr inv_;
+    };
+
+    auto inv_params = std::make_shared<InvertIndexParams>(true);
+    auto schema = std::make_shared<CollectionSchema>(
+        "multibatch_in_bind",
+        std::vector<FieldSchema::Ptr>{
+            std::make_shared<FieldSchema>("tag", DataType::INT32, false,
+                                          inv_params),
+            std::make_shared<FieldSchema>("val", DataType::INT32, false),
+        });
+
+    auto make_in_qinfo = [&]() {
+      auto qinfo = std::make_shared<QueryInfo>();
+      qinfo->set_query_topn(10);
+      qinfo->add_select_item_schema_ptr("val", schema->get_field("val"));
+      auto inv_cond = std::make_shared<QueryRelNode>();
+      inv_cond->set_op(QueryNodeOp::Q_EQ);
+      auto il = std::make_shared<QueryIDNode>("tag");
+      il->set_op(QueryNodeOp::Q_ID);
+      auto ir = std::make_shared<QueryConstantNode>("1");
+      ir->set_op(QueryNodeOp::Q_INT_VALUE);
+      inv_cond->set_left(il);
+      inv_cond->set_right(ir);
+      qinfo->set_invert_cond(inv_cond);
+
+      qinfo->add_forward_filter_schema_ptr("val", schema->get_field("val"));
+      auto in_cond = std::make_shared<QueryRelNode>();
+      in_cond->set_op(QueryNodeOp::Q_IN);
+      auto fl = std::make_shared<QueryIDNode>("val");
+      fl->set_op(QueryNodeOp::Q_ID);
+      auto list = std::make_shared<QueryListNode>();
+      list->set_op(QueryNodeOp::Q_LIST_VALUE);
+      for (int target : {500, 1500, 2999}) {
+        auto c = std::make_shared<QueryConstantNode>(std::to_string(target));
+        c->set_op(QueryNodeOp::Q_INT_VALUE);
+        list->add_value_expr(std::move(c));
+      }
+      in_cond->set_left(fl);
+      in_cond->set_right(list);
+      qinfo->set_filter_cond(in_cond);
+      return qinfo;
+    };
+
+    for (bool flip_nullable : {false, true}) {
+      auto seg = std::make_shared<MultiBatchInSegment>(3500, flip_nullable);
+      auto res = ScalarScanExecutor::execute(*schema, {seg}, make_in_qinfo());
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      ASSERT_GE(seg->filter_fetches.load(), 3);
+      ASSERT_EQ(res->size(), 3u);
+      EXPECT_EQ((*res)[0]->pk(), "pk_500");
+      EXPECT_EQ((*res)[1]->pk(), "pk_1500");
+      EXPECT_EQ((*res)[2]->pk(), "pk_2999");
+    }
+  }
+
+  // 2. SegmentPlanner shares per-segment cloning, rewrite detection, and
+  // unbound expression caching cleanly across low-ratio (kept inverted) and
+  // high-ratio (rewritten to forward) segments.
+  {
+    class RatioInvertIndexer : public InvertedColumnIndexer {
+     public:
+      explicit RatioInvertIndexer(uint64_t range_size)
+          : InvertedColumnIndexer(ctx_), range_size_(range_size) {}
+
+      Status evaluate_ratio(const std::string &, CompareOp,
+                            uint64_t *total_size,
+                            uint64_t *range_size) const override {
+        *total_size = 1000;
+        *range_size = range_size_;
+        return Status::OK();
+      }
+
+     private:
+      RocksdbContext ctx_;
+      uint64_t range_size_;
+    };
+
+    class RatioSegment : public MockSegment {
+     public:
+      explicit RatioSegment(uint64_t range_size)
+          : inv_(std::make_shared<RatioInvertIndexer>(range_size)) {}
+      InvertedColumnIndexer::Ptr get_scalar_indexer(
+          const std::string &field_name) const override {
+        return field_name == "tag" ? inv_ : nullptr;
+      }
+
+     private:
+      InvertedColumnIndexer::Ptr inv_;
+    };
+
+    auto inv_params = std::make_shared<InvertIndexParams>(true);
+    CollectionSchema schema("seg_planner_shared",
+                            {std::make_shared<FieldSchema>(
+                                "tag", DataType::INT32, false, inv_params)});
+    auto base = std::make_shared<QueryInfo>();
+    auto inv_cond = std::make_shared<QueryRelNode>();
+    inv_cond->set_op(QueryNodeOp::Q_GT);
+    auto lhs = std::make_shared<QueryIDNode>("tag");
+    lhs->set_op(QueryNodeOp::Q_ID);
+    auto rhs = std::make_shared<QueryConstantNode>("0");
+    rhs->set_op(QueryNodeOp::Q_INT_VALUE);
+    inv_cond->set_left(lhs);
+    inv_cond->set_right(rhs);
+    base->set_invert_cond(inv_cond);
+
+    auto seg_low_ratio = std::make_shared<RatioSegment>(10);
+    auto seg_high_ratio = std::make_shared<RatioSegment>(990);
+    SegmentPlanner planner(schema, base, 2);
+
+    auto p1 = planner.prepare(seg_low_ratio);
+    ASSERT_TRUE(p1.has_value()) << p1.error().message();
+    EXPECT_NE(p1->query_info->invert_cond(), nullptr);
+    EXPECT_EQ(p1->query_info->filter_cond(), nullptr);
+    EXPECT_FALSE(p1->forward_expr.has_value());
+    EXPECT_FALSE(p1->inverted_only_to_forward_only);
+
+    auto p2 = planner.prepare(seg_high_ratio);
+    ASSERT_TRUE(p2.has_value()) << p2.error().message();
+    EXPECT_EQ(p2->query_info->invert_cond(), nullptr);
+    EXPECT_NE(p2->query_info->filter_cond(), nullptr);
+    EXPECT_TRUE(p2->forward_expr.has_value());
+    EXPECT_TRUE(p2->inverted_only_to_forward_only);
+  }
+
+  // 3. Wide scalar projection (64 fields) over sealed IPC ForwardReadView
+  // exercises O(1) ViewColMeta lookup via QueryInfo::all_fetched_schemas().
+  {
+    ScopedTempDir tmp("wide_projection_view_meta");
+    ASSERT_TRUE(tmp.ok());
+    std::vector<FieldSchema::Ptr> fields;
+    std::vector<std::string> output_fields;
+    constexpr int kNumCols = 64;
+    for (int c = 0; c < kNumCols; ++c) {
+      std::string name = "f_" + std::to_string(c);
+      fields.push_back(std::make_shared<FieldSchema>(name, DataType::INT32));
+      output_fields.push_back(std::move(name));
+    }
+    CollectionSchema schema("wide_proj", std::move(fields));
+    {
+      auto created = Collection::CreateAndOpen(tmp.path() + "/col", schema,
+                                               CollectionOptions{false, true});
+      ASSERT_TRUE(created.has_value()) << created.error().message();
+      Doc d;
+      d.set_pk("wide_0");
+      for (int c = 0; c < kNumCols; ++c) {
+        d.set<int32_t>(output_fields[c], c * 10 + 1);
+      }
+      std::vector<Doc> one{std::move(d)};
+      ASSERT_TRUE(created.value()->insert(one).has_value());
+      ASSERT_TRUE(created.value()->flush().ok());
+      ASSERT_TRUE(created.value()->close().ok());
+    }
+    auto opened =
+        Collection::Open(tmp.path() + "/col", CollectionOptions{true, true});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    SearchQuery q;
+    q.topk_ = 4;
+    q.output_fields_ = output_fields;
+    auto res = opened.value()->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), 1u);
+    EXPECT_EQ((*res)[0]->pk(), "wide_0");
+    for (int c = 0; c < kNumCols; ++c) {
+      EXPECT_EQ((*res)[0]->get<int32_t>(output_fields[c]), c * 10 + 1);
+    }
+    ASSERT_TRUE(opened.value()->close().ok());
+  }
 }
 
 }  // namespace
