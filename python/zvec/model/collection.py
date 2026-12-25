@@ -262,6 +262,8 @@ class Collection:
                 Defaults to ``OptimizeOption()``.
 
         Raises:
+            RuntimeError: Another optimize on this collection is waiting,
+                running or cleaning up. The overlapping call fails immediately.
             InterruptedError: A cancellation request was accepted and cleanup
                 has finished. The collection can be queried or optimized again.
         """

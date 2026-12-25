@@ -430,6 +430,9 @@ class CollectionImpl : public Collection {
   // acquire maintenance_mtx_ after any of the others.
   mutable std::shared_mutex maintenance_mtx_;
 
+  // Includes time waiting for maintenance and unwinding after cancellation.
+  std::atomic<bool> optimize_in_progress_{false};
+
   // Only the optimize holding maintenance_mtx_ can arm this flag (false).
   // The cancelling thread and the publishing thread both disarm it (true).
   static_assert(std::atomic<bool>::is_always_lock_free);
@@ -1438,6 +1441,14 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_drop_scalar_index_task(
 
 Status CollectionImpl::optimize(const OptimizeOptions &options) {
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
+
+  // Reject duplicates before queuing behind DDL or another maintenance call.
+  if (optimize_in_progress_.exchange(true, std::memory_order_relaxed)) {
+    return Status::FailedPrecondition(
+        "optimize is already in progress on this collection");
+  }
+  AILEGO_DEFER(
+      [&]() { optimize_in_progress_.store(false, std::memory_order_relaxed); });
 
   // Serialize against other maintenance operations for the whole optimize.
   std::lock_guard maintenance_lock(maintenance_mtx_);

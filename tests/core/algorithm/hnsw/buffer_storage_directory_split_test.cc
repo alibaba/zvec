@@ -51,6 +51,7 @@
 #include <zvec/core/framework/index_format.h>
 #include <zvec/core/framework/index_version.h>
 #include "algorithm/hnsw/hnsw_chunk.h"
+#include "utility/temporary_buffer_storage.h"
 #include "utility/utility_params.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
@@ -825,6 +826,27 @@ TEST_F(BufferStorageDirectorySplitTest,
               segment->fetch(kOldData.size(), actual.data(), actual.size()));
     EXPECT_EQ(kNewData, actual);
   }
+}
+
+TEST_F(BufferStorageDirectorySplitTest, FailedSealKeepsWriterForRetry) {
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   path_, "zvec-test", page_size_, &scratch));
+  ASSERT_EQ(0, scratch->write(0, "a", 1));
+  IndexFormat::MetaHeader header{};
+  ASSERT_EQ(0, scratch->storage()->vec_buffer_pool()->get_meta(
+                   0, sizeof(header), reinterpret_cast<char *>(&header)));
+  {
+    ScopedWriteFailure fault(header.meta_footer_offset);
+    ASSERT_EQ(IndexError_WriteData, scratch->seal());
+    ASSERT_TRUE(fault.hit);
+  }
+  ASSERT_TRUE(scratch->storage()->is_dirty());
+  ASSERT_EQ(0, scratch->write(1, "b", 1));
+  ASSERT_EQ(0, scratch->seal());
+  char actual[2];
+  ASSERT_EQ(0, scratch->read(0, actual, sizeof(actual)));
+  EXPECT_EQ("ab", std::string(actual, sizeof(actual)));
 }
 
 TEST_F(BufferStorageDirectorySplitTest, FailedClosePreservesWritebackForRetry) {

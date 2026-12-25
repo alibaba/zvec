@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <filesystem>
+#include <system_error>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/export.h>
@@ -99,9 +101,18 @@ class ZVEC_AILEGO_API File {
     return Identify(native_handle_);
   }
 
+  //! True only if one handle query confirms both identity and zero length.
+  bool matches_empty_file(const Identity &expected) const;
+
   static Identity Identify(NativeHandle handle);
   static Identity IdentifyPath(const std::string &path);
-  static bool DeleteIfSame(const std::string &path, const Identity &identity);
+  //! Safe for rollback guards. Missing or replaced names need no more cleanup.
+  static bool DeleteIfSame(const std::string &path,
+                           const Identity &identity) noexcept;
+  //! Use -1 for an ordinary path, or an open parent directory on POSIX.
+  static bool DeleteIfSameAt(int dir_fd, const std::string &path,
+                             const Identity &identity,
+                             bool directory = false) noexcept;
 
   //! Create a local file
   bool create(const char *path, size_t size, bool direct);
@@ -109,15 +120,41 @@ class ZVEC_AILEGO_API File {
   //! Create an empty file only when the path is unused.
   bool create_exclusive(const char *path);
 
+  // Only scratch files need a name and a directory anchor during admission.
+  struct TemporaryPath {
+    TemporaryPath() = default;
+    TemporaryPath(const TemporaryPath &) = delete;
+    TemporaryPath &operator=(const TemporaryPath &) = delete;
+    std::string path;
+    int parent_fd{-1};
+    Identity identity;
+#if !defined(_WIN32)
+    std::string directory;
+    Identity directory_identity;
+    ~TemporaryPath() {
+      if (parent_fd >= 0) UnlinkTemporary(*this, true);
+    }
+#endif
+  };
+
+  //! Create exclusive scratch storage. Keep the owner through all reopens.
+  //! On failure a fresh owner and scratch can be reused. creation_started
+  //! distinguishes failures after creating the private directory or file.
+  bool create_temporary(std::filesystem::path parent, TemporaryPath &scratch,
+                        std::error_code &error,
+                        bool *creation_started = nullptr);
+  //! Detach after opening the I/O channels. Retry on teardown before close.
+  void detach_temporary(TemporaryPath &scratch, bool final_attempt) noexcept;
+
   //! Open a local file
   bool open(const char *path, bool rdonly, bool direct);
+
+  //! Open relative to an anchor, or use an ordinary path for -1.
+  bool open_at(int dir_fd, const char *path, bool rdonly, bool direct);
 
 #if !defined(_WIN32)
   //! Create an empty file relative to an open directory descriptor.
   bool create_exclusive_at(int dir_fd, const char *path);
-
-  //! Open a local file relative to an open directory descriptor.
-  bool open_at(int dir_fd, const char *path, bool rdonly, bool direct);
 #endif
 
   //! Close the local file
@@ -346,6 +383,14 @@ class ZVEC_AILEGO_API File {
   File &operator=(const File &) = delete;
 
  private:
+#if !defined(_WIN32)
+  static void UnlinkTemporary(TemporaryPath &scratch,
+                              bool final_attempt) noexcept;
+#endif
+  bool create_scratch_file(const std::filesystem::path &parent,
+                           const std::string &name, TemporaryPath &scratch,
+                           std::error_code &error);
+
   //! Members
   NativeHandle native_handle_;
   bool read_only_;

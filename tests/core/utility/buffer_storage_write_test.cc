@@ -15,11 +15,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #if !defined(_WIN32)
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 #include <filesystem>
@@ -28,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <ailego/io/temporary_file.h>
 #include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
@@ -48,6 +52,7 @@
 
 using namespace zvec;
 using namespace zvec::core;
+namespace fs = std::filesystem;
 
 class BufferStorageWriteTest : public ::testing::Test {
  protected:
@@ -65,6 +70,13 @@ class BufferStorageWriteTest : public ::testing::Test {
 
   void TearDown() override {
     ailego::File::Delete(file_path_);
+  }
+
+  static auto remove_on_exit(const fs::path &root) {
+    return ailego::ScopeGuard::Make([root] {
+      std::error_code error;
+      fs::remove_all(root, error);
+    });
   }
 
   // Open BufferStorage in writable mode, creating it when missing.
@@ -116,11 +128,16 @@ TEST_F(BufferStorageWriteTest, TrainingScratchPreservesDataAcrossPageBoundary) {
                    file_path_, "zvec-test", bytes, &scratch));
   const size_t pages = (bytes + 4096U - 1) / ailego::kVectorPageSize + 1;
   const size_t mandatory_meta =
-      ailego::VecBufferPool::metadata_bytes_for_page_count(pages, true);
+      ailego::VecBufferPool::metadata_bytes_for_page_count(pages, true, true);
+  EXPECT_EQ(mandatory_meta + io_staging,
+            ailego::VecBufferPool::metadata_bytes_for_page_count(pages, true));
   // Temporary discard-on-close storage must not lock optional Linux io_uring
   // writeback staging or spawn a background writeback thread (which would
   // charge and retain WorkerMemoryLease under a configured process RSS limit).
   EXPECT_LT(pool.metadata_used() - before_meta, mandatory_meta + io_staging);
+  const auto stats = scratch->storage()->vec_buffer_pool()->stats();
+  EXPECT_EQ(0u, stats.writeback_staging_bytes);
+  EXPECT_EQ(0u, stats.writeback_io_staging_bytes);
   EXPECT_LT(pool.external_used() - before_ext, 256UL << 10);
   std::array<char, 32> row{}, actual{};
   std::iota(row.begin(), row.end(), 1);
@@ -133,6 +150,408 @@ TEST_F(BufferStorageWriteTest, TrainingScratchPreservesDataAcrossPageBoundary) {
   EXPECT_EQ(row, actual);
   scratch.reset();
   EXPECT_EQ(before_ext, pool.external_used());
+}
+
+TEST_F(BufferStorageWriteTest, SealRetiresWriterBeforeReadOnlyAdmission) {
+  const size_t page = ailego::kVectorPageSize;
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_, "zvec-test", 2 * page, &scratch));
+  const std::string payload(page + 1, 'a');
+  ASSERT_EQ(0, scratch->write(0, payload.data(), payload.size()));
+  const auto &storage = scratch->storage();
+  std::weak_ptr<ailego::VecBufferPool> writer = storage->vec_buffer_pool();
+  IndexStorage::MemoryBlock pin;
+  ASSERT_EQ(1u, storage->get("workspace")->read_immutable(0, pin, 1));
+  ASSERT_EQ(IndexError_Runtime, scratch->seal());
+  pin.reset();
+
+  // The reader can only fit after the writer releases its budget.
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  ailego::MemoryReservation filler;
+  filler.add(pool.available());
+  ASSERT_EQ(0, scratch->seal());
+  EXPECT_TRUE(writer.expired());
+  auto reader = storage->vec_buffer_pool();
+  ASSERT_TRUE(reader);
+  EXPECT_FALSE(reader->writable());
+  EXPECT_TRUE(reader->cache_enabled());
+  EXPECT_EQ(0u, reader->stats().page_lock_metadata_bytes);
+  EXPECT_EQ(IndexError_NoReady, scratch->seal());
+  EXPECT_EQ(IndexError_NoReady, scratch->write(0, "b", 1));
+  EXPECT_EQ(IndexError_NoReady, scratch->write(0, nullptr, 0));
+  std::string actual(payload.size(), '\0');
+  ASSERT_EQ(0, scratch->read(0, actual.data(), actual.size()));
+  EXPECT_EQ(payload, actual);
+}
+
+TEST_F(BufferStorageWriteTest, SealedReadOutlivesTemporaryStorage) {
+  const fs::path root(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  auto cleanup = remove_on_exit(root);
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_ + "/scratch", "zvec-test", 32, &scratch));
+  ASSERT_EQ(0, scratch->write(0, "abc", 3));
+  ASSERT_EQ(0, scratch->seal());
+#if defined(_WIN32)
+  ASSERT_FALSE(fs::is_empty(root));
+#else
+  EXPECT_TRUE(fs::is_empty(root));
+#endif
+  std::weak_ptr<ailego::VecBufferPool> reader =
+      scratch->storage()->vec_buffer_pool();
+  IndexStorage::MemoryBlock block;
+  auto segment = scratch->storage()->get("workspace");
+  ASSERT_TRUE(segment);
+  ASSERT_EQ(3u, segment->read(0, block, 3));
+  ASSERT_EQ(IndexStorage::MemoryBlock::MBT_BUFFERPOOL, block.type_);
+  segment.reset();
+  scratch.reset();
+  ASSERT_FALSE(reader.expired());
+  EXPECT_EQ(0, std::memcmp("abc", block.data(), 3));
+  block.reset();
+  EXPECT_TRUE(reader.expired());
+  EXPECT_TRUE(fs::is_empty(root));
+}
+
+TEST_F(BufferStorageWriteTest, SealRejectsSegmentMutationsAndReopen) {
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_, &scratch));
+  const auto &storage = scratch->storage();
+  ASSERT_EQ(0, storage->append("data", 32));
+  ASSERT_EQ(0, storage->append("keys", 8));
+  char value = 'a';
+  const IndexStorage::SegmentData fragment{0, 1, &value};
+  std::unique_ptr<IndexStorage::Segment::PreparedWrite> prepared;
+  auto keys = storage->get("keys");
+  ASSERT_TRUE(keys);
+  ASSERT_EQ(0, keys->prepare_write_batch(&fragment, 1, &prepared));
+  ASSERT_TRUE(prepared);
+  ASSERT_EQ(IndexError_Runtime, scratch->seal());
+  prepared->commit();
+  prepared.reset();
+  keys->update_data_crc(17);
+  keys.reset();
+  ASSERT_EQ(0, scratch->seal());
+
+  EXPECT_TRUE(storage->has("data"));
+  keys = storage->get("keys");
+  ASSERT_TRUE(keys);
+  EXPECT_EQ(0u, keys->write(0, "x", 1));
+  EXPECT_EQ(IndexError_NoReady, keys->write_error());
+  EXPECT_FALSE(keys->write_batch(&fragment, 1));
+  EXPECT_EQ(IndexError_NoReady,
+            keys->prepare_write_batch(&fragment, 1, &prepared));
+  keys->resize(0);
+  keys->update_data_crc(42);
+  EXPECT_EQ(1u, keys->data_size());
+  EXPECT_EQ(17u, keys->data_crc());
+  EXPECT_FALSE(storage->is_dirty());
+  EXPECT_NE(0, storage->append("other", 8));
+  char actual = 0;
+  ASSERT_EQ(1u, keys->fetch(0, &actual, 1));
+  EXPECT_EQ(value, actual);
+  EXPECT_EQ(IndexError_NoReady, storage->open(file_path_, true));
+  ASSERT_EQ(0, storage->close());
+  EXPECT_EQ(IndexError_NoReady, storage->open(file_path_, true));
+}
+
+TEST_F(BufferStorageWriteTest, SealClosesStorageWhenReparseFails) {
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_, &scratch));
+  {
+    ailego::VecBufferPoolHandle handle(scratch->storage()->vec_buffer_pool());
+    std::array<char, 64> invalid{};
+    ASSERT_EQ(0, handle.write_meta(0, invalid.size(), invalid.data()));
+  }
+  ASSERT_NE(0, scratch->seal());
+  EXPECT_FALSE(scratch->storage()->vec_buffer_pool());
+  EXPECT_EQ(IndexError_NoReady, scratch->storage()->open(file_path_, true));
+}
+
+TEST_F(BufferStorageWriteTest, TemporaryMappingPreservesNonemptyOwnedFile) {
+  ailego::File owner;
+  ASSERT_TRUE(owner.create_exclusive(file_path_.c_str()));
+  const auto identity = owner.identity();
+  ASSERT_TRUE(identity.valid);
+  const std::string data = "original";
+  ASSERT_EQ(data.size(), owner.write(data.data(), data.size()));
+
+  IndexMapping mapping;
+  EXPECT_EQ(IndexError_OpenFile,
+            mapping.init_temporary(file_path_, 4096, identity));
+  EXPECT_EQ(data.size(), owner.size());
+  std::string actual(data.size(), '\0');
+  ASSERT_EQ(actual.size(), owner.read(0, actual.data(), actual.size()));
+  EXPECT_EQ(data, actual);
+}
+
+TEST_F(BufferStorageWriteTest, TemporaryMappingRejectsReplacementBeforeWrite) {
+  const auto root = ailego::FileHelper::PathFromUtf8(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  auto cleanup = remove_on_exit(root);
+  ailego::File owner, replacement;
+  ailego::File::TemporaryPath scratch;
+  std::error_code error;
+  ASSERT_TRUE(owner.create_temporary(root, scratch, error));
+  const auto path = root / ailego::FileHelper::PathFromUtf8(scratch.path);
+  auto saved = path;
+  saved += ".original";
+  fs::rename(path, saved);
+  const auto name = ailego::FileHelper::PathToUtf8(path);
+  ASSERT_TRUE(replacement.create_exclusive(name.c_str()));
+  IndexMapping mapping;
+  EXPECT_EQ(IndexError_OpenFile,
+            mapping.init_temporary(scratch.path, 4096, scratch.identity,
+                                   scratch.parent_fd));
+  EXPECT_EQ(0u, replacement.size());
+  owner.detach_temporary(scratch, true);
+  EXPECT_TRUE(replacement.identity() == ailego::File::IdentifyPath(name));
+#if defined(_WIN32)
+  EXPECT_FALSE(fs::exists(saved));
+#endif
+}
+
+#if defined(_WIN32)
+TEST_F(BufferStorageWriteTest, SealRejectsAndPreservesReplacementFile) {
+  const fs::path root(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  auto cleanup = remove_on_exit(root);
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_ + "/scratch",
+                                                   &scratch));
+  const auto path = scratch->storage()->file_path();
+  const auto original = ailego::File::IdentifyPath(path);
+  ASSERT_TRUE(original.valid);
+  auto &hook = TemporaryBufferStorage::before_reopen_hook();
+  AILEGO_DEFER([&] { hook = nullptr; });
+  // Keep the original alive and put a valid, byte-identical copy in its place.
+  hook = [](const std::string &name) {
+    const auto data = ailego::FileHelper::PathFromUtf8(name);
+    const auto saved = data.parent_path() / "original";
+    fs::rename(data, saved);
+    // The source requires delete sharing even when copying its contents.
+    ailego::File source, copy;
+    ASSERT_TRUE(source.open(ailego::FileHelper::PathToUtf8(saved), true));
+    std::vector<char> bytes(source.size());
+    ASSERT_FALSE(bytes.empty());
+    ASSERT_EQ(bytes.size(), source.read(bytes.data(), bytes.size()));
+    ASSERT_TRUE(copy.create_exclusive(name.c_str()));
+    ASSERT_EQ(bytes.size(), copy.write(bytes.data(), bytes.size()));
+  };
+  EXPECT_EQ(IndexError_OpenFile, scratch->seal());
+  EXPECT_FALSE(scratch->storage()->vec_buffer_pool());
+  const auto replacement = ailego::File::IdentifyPath(path);
+  ASSERT_TRUE(replacement.valid);
+  ASSERT_FALSE(original == replacement);
+  scratch.reset();
+  EXPECT_TRUE(replacement == ailego::File::IdentifyPath(path));
+  EXPECT_FALSE(fs::exists(root / "original"));
+}
+#else
+TEST_F(BufferStorageWriteTest, TemporaryIdentityFailureRollsBackCreation) {
+  const fs::path root(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  auto cleanup = remove_on_exit(root);
+  auto &hook = ailego::internal::temporary_fstat_for_test;
+  AILEGO_DEFER([&] { hook = nullptr; });
+  static thread_local int remaining, fault;
+  hook = [](int fd, struct stat *st) {
+    if (--remaining != 0) return ::fstat(fd, st);
+    errno = fault;
+    return -1;
+  };
+  for (int entry : {1, 2}) {  // Private directory, then its data file.
+    SCOPED_TRACE(entry);
+    for (int code : {EINTR, EIO}) {
+      SCOPED_TRACE(code);
+      remaining = entry;
+      fault = code;
+      TemporaryBufferStorage::Pointer scratch;
+      EXPECT_EQ(code == EINTR ? 0 : IndexError_CreateFile,
+                TemporaryBufferStorage::CreateEmpty(file_path_ + "/scratch",
+                                                    &scratch));
+      EXPECT_LT(remaining, 0);  // Retried while the descriptor was live.
+      scratch.reset();
+      EXPECT_TRUE(fs::is_empty(root));
+    }
+  }
+}
+
+TEST_F(BufferStorageWriteTest, TemporaryFailureReleasesHandlesBeforeRetry) {
+  const fs::path root(file_path_);
+  const auto first = root / "first";
+  const auto second = root / "second";
+  ASSERT_TRUE(fs::create_directories(first));
+  auto cleanup = remove_on_exit(root);
+  auto &hook = ailego::internal::temporary_fstat_for_test;
+  AILEGO_DEFER([&] { hook = nullptr; });
+  ailego::File owner;
+  ailego::File::TemporaryPath scratch;
+  std::error_code error;
+  static thread_local int failed_fd;
+  hook = [](int fd, struct stat *st) {
+    if (::fstat(fd, st) != 0) return -1;
+    if (S_ISDIR(st->st_mode)) return 0;
+    failed_fd = fd;
+    errno = EIO;
+    return -1;
+  };
+  failed_fd = -1;
+  ASSERT_FALSE(owner.create_temporary(first, scratch, error));
+  EXPECT_EQ(std::errc::io_error, error);
+  ASSERT_GE(failed_fd, 0);
+  EXPECT_TRUE(::fcntl(failed_fd, F_GETFD) == -1 && errno == EBADF);
+  EXPECT_FALSE(owner.is_valid());
+  EXPECT_EQ(-1, scratch.parent_fd);
+  EXPECT_TRUE(scratch.path.empty());
+  EXPECT_TRUE(scratch.directory.empty());
+  EXPECT_FALSE(scratch.identity.valid);
+  EXPECT_FALSE(scratch.directory_identity.valid);
+  // A persistent failure cannot justify deleting a file by name alone.
+  ASSERT_FALSE(fs::is_empty(first));
+  const auto data = fs::directory_iterator(first)->path() / "data";
+  ASSERT_TRUE(fs::is_regular_file(data));
+  hook = nullptr;
+  ASSERT_TRUE(owner.create_temporary(second, scratch, error));
+  EXPECT_FALSE(error);
+  EXPECT_TRUE(fs::exists(second / scratch.path));
+  owner.detach_temporary(scratch, true);
+  EXPECT_TRUE(fs::is_empty(second));
+  EXPECT_TRUE(fs::exists(data));
+}
+
+TEST_F(BufferStorageWriteTest, TemporaryMkdirFailureDoesNotBindRetryToParent) {
+  if (::geteuid() == 0) GTEST_SKIP() << "root bypasses directory permissions";
+  const fs::path root(file_path_);
+  const auto first = root / "first";
+  const auto second = root / "second";
+  ASSERT_TRUE(fs::create_directories(first));
+  auto cleanup = remove_on_exit(root);
+  ASSERT_EQ(0, ::chmod(first.c_str(), 0500));
+  ailego::File owner;
+  ailego::File::TemporaryPath scratch;
+  std::error_code error;
+  ASSERT_FALSE(owner.create_temporary(first, scratch, error));
+  EXPECT_EQ(std::errc::permission_denied, error);
+  EXPECT_EQ(-1, scratch.parent_fd);
+  ASSERT_EQ(0, ::chmod(first.c_str(), 0700));
+  ASSERT_TRUE(owner.create_temporary(second, scratch, error));
+  EXPECT_TRUE(fs::is_empty(first));
+  EXPECT_TRUE(fs::exists(second / scratch.path));
+  owner.detach_temporary(scratch, true);
+  EXPECT_TRUE(fs::is_empty(second));
+}
+
+#if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__)
+TEST_F(BufferStorageWriteTest, TemporaryDirectoryCleanupOnEmfile) {
+  const auto run = [this] {
+    struct rlimit original {};
+    ASSERT_EQ(0, ::getrlimit(RLIMIT_NOFILE, &original));
+    ASSERT_TRUE(fs::create_directory(file_path_));
+    auto cleanup = remove_on_exit(file_path_);
+    AILEGO_DEFER([&] { ::setrlimit(RLIMIT_NOFILE, &original); });
+    // dup returns the lowest free descriptor. Leave just that slot for the
+    // parent so mkdirat succeeds but opening the new directory hits EMFILE.
+    const int slot = ::dup(STDERR_FILENO);
+    ASSERT_GE(slot, 0);
+    auto limit = original;
+    limit.rlim_cur = static_cast<rlim_t>(slot) + 1;
+    ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &limit));
+    ASSERT_EQ(0, ::close(slot));
+    for (int i = 0; i < 3; ++i) {
+      TemporaryBufferStorage::Pointer scratch;
+      ASSERT_EQ(IndexError_CreateFile, TemporaryBufferStorage::CreateEmpty(
+                                           file_path_ + "/scratch", &scratch));
+    }
+    EXPECT_TRUE(fs::is_empty(file_path_));
+  };
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        run();
+        std::_Exit(HasFailure() ? 1 : 0);
+      },
+      testing::ExitedWithCode(0), "");
+}
+#endif
+
+TEST_F(BufferStorageWriteTest, TemporaryUnlinkPreservesReplacement) {
+  const fs::path root(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  auto cleanup = remove_on_exit(root);
+  auto &hook = TemporaryBufferStorage::before_early_unlink_hook();
+  AILEGO_DEFER([&] { hook = nullptr; });
+  hook = [](int parent, const std::string &dir, const std::string &path) {
+    ASSERT_EQ(0, ::renameat(parent, path.c_str(), parent,
+                            (dir + "/original").c_str()));
+    // Following this replacement would report the original inode.
+    ASSERT_EQ(0, ::symlinkat("original", parent, path.c_str()));
+  };
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(file_path_ + "/scratch",
+                                                   &scratch));
+  const auto data = root / scratch->storage()->file_path();
+  ASSERT_TRUE(fs::is_symlink(data));
+  ASSERT_EQ(0, scratch->seal());
+  scratch.reset();
+  EXPECT_TRUE(fs::is_symlink(data));
+}
+#endif
+
+TEST_F(BufferStorageWriteTest, TemporaryAdmissionAndCleanupUnderTightBudget) {
+  const fs::path root(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  auto cleanup = remove_on_exit(root);
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  using Pool = ailego::VecBufferPool;
+  const size_t metadata = Pool::metadata_bytes_for_page_count(1, true, true);
+  const size_t budget =
+      TemporaryBufferStorage::EstimatedOverheadBytes(ailego::kVectorPageSize);
+  ASSERT_LT(budget, Pool::metadata_bytes_for_page_count(1, true));
+  // Fail mapping, fail pool admission, then open without persistent staging.
+  for (size_t room : {size_t{0}, metadata / 2, budget}) {
+    SCOPED_TRACE(room);
+    ASSERT_GT(pool.available(), room);
+    ailego::MemoryReservation filler;
+    filler.add(pool.available() - room);
+    TemporaryBufferStorage::Pointer scratch;
+    EXPECT_EQ(
+        room == budget ? 0 : IndexError_NoMemory,
+        TemporaryBufferStorage::CreateEmpty(file_path_ + "/scratch", &scratch));
+    EXPECT_EQ(room == budget, static_cast<bool>(scratch));
+    scratch.reset();
+    EXPECT_TRUE(fs::is_empty(root));
+  }
+}
+
+TEST_F(BufferStorageWriteTest, TemporaryFlushBatchesOnlyWithHeadroom) {
+  const size_t page = ailego::kVectorPageSize;
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_, "zvec-test", 2 * page, &scratch));
+  auto segment = scratch->storage()->get("workspace");
+  ASSERT_TRUE(segment);
+  auto cache = scratch->storage()->vec_buffer_pool();
+  for (bool constrained : {false, true}) {
+    SCOPED_TRACE(constrained);
+    // Pin adjacent dirty pages so eviction cannot free space for staging.
+    std::array<IndexStorage::MemoryBlock, 2> pins;
+    for (size_t i = 0; i < pins.size(); ++i) {
+      ASSERT_EQ(0, scratch->write(i * page, "x", 1));
+      ASSERT_EQ(1u, segment->read_immutable(i * page, pins[i], 1));
+    }
+    ailego::MemoryReservation filler;
+    if (constrained)
+      filler.add(ailego::MemoryLimitPool::get_instance().available());
+    const auto before = cache->stats();
+    ASSERT_EQ(0, scratch->flush());
+    const auto after = cache->stats();
+    EXPECT_EQ(2u, after.writeback_pages - before.writeback_pages);
+    EXPECT_EQ(constrained ? 2u : 1u,
+              after.writeback_batches - before.writeback_batches);
+  }
 }
 
 #if !defined(_WIN32)
@@ -1005,6 +1424,12 @@ TEST_F(BufferStorageWriteTest, WriteReadOnlyNoOp) {
     std::string new_data = "overwrite_attempt";
     // Should return len (silent no-op)
     EXPECT_EQ(new_data.size(), seg->write(0, new_data.data(), new_data.size()));
+    const auto crc = seg->data_crc();
+    seg->resize(0);
+    seg->update_data_crc(crc + 1);
+    EXPECT_EQ(7u, seg->data_size());
+    EXPECT_EQ(crc, seg->data_crc());
+    EXPECT_FALSE(storage->is_dirty());
 
     // Data should remain unchanged (still "initial")
     std::vector<char> buf(7);

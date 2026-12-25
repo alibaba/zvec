@@ -718,7 +718,7 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
             : ailego::VecBufferPool::metadata_bytes_for_page_count(
                   (shard_bytes + ailego::kVectorPageSize - 1) /
                       ailego::kVectorPageSize,
-                  true);
+                  /*writable=*/true, /*discard_on_close=*/true);
     const size_t reader_row_cost =
         ordinal ? std::max(observed_reader_bytes, mapped_row) : 0;
     size_t per_worker_pages = 0;

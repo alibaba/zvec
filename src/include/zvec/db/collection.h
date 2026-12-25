@@ -85,6 +85,10 @@ class ZVEC_API Collection {
   // To downgrade, restore that backup and replay subsequent changes.
   // Legacy terms over 4,000 bytes must be reindexed before upgrading.
   // The new writer accepts serialized rows up to 64 MiB minus 84 bytes.
+  //
+  // An overlapping optimize on this collection immediately returns
+  // FAILED_PRECONDITION, even while the first call waits for maintenance
+  // or cleans up after cancellation.
   virtual Status optimize(const OptimizeOptions &options = OptimizeOptions{
                               0}) = 0;
 
