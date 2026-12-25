@@ -29,16 +29,21 @@ namespace zvec::fts {
  */
 class TokenizerPipeline {
  public:
-  TokenizerPipeline(TokenizerPtr tokenizer, std::vector<TokenFilterPtr> filters)
-      : tokenizer_(std::move(tokenizer)), filters_(std::move(filters)) {}
+  TokenizerPipeline(TokenizerPtr tokenizer, std::vector<TokenFilterPtr> filters,
+                    std::vector<TokenFilterPtr> expansions = {})
+      : tokenizer_(std::move(tokenizer)),
+        filters_(std::move(filters)),
+        expansions_(std::move(expansions)) {}
 
-  /*! Tokenize text and apply all filters
-   */
-  std::vector<Token> process(const std::string &text) const;
+  // AND queries require only the original analyzed terms. Indexing and OR
+  // queries also include optional code expansions.
+  std::vector<Token> process(const std::string &text,
+                             bool expand_code = true) const;
 
  private:
   TokenizerPtr tokenizer_;
   std::vector<TokenFilterPtr> filters_;
+  std::vector<TokenFilterPtr> expansions_;
 };
 
 using TokenizerPipelinePtr = std::shared_ptr<TokenizerPipeline>;
