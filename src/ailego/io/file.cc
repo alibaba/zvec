@@ -163,9 +163,12 @@ bool File::create_temporary(std::filesystem::path parent,
 
 #if !defined(_WIN64) && !defined(_WIN32)
 
-File::Identity File::Identify(NativeHandle handle) {
+static File::Identity IdentifyHandle(File::NativeHandle handle,
+                                     bool require_empty) {
   struct stat st {};
-  if (::fstat(handle, &st) != 0) return {};
+  if (::fstat(handle, &st) != 0 || (require_empty && st.st_size != 0)) {
+    return {};
+  }
   return {static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
           true};
 }
@@ -852,9 +855,13 @@ bool File::open_at(int dir_fd, const char *path, bool rdonly, bool direct) {
   return dir_fd == -1 && open(path, rdonly, direct);
 }
 
-File::Identity File::Identify(NativeHandle handle) {
+static File::Identity IdentifyHandle(File::NativeHandle handle,
+                                     bool require_empty) {
   BY_HANDLE_FILE_INFORMATION info{};
-  if (!::GetFileInformationByHandle(handle, &info)) return {};
+  if (!::GetFileInformationByHandle(handle, &info) ||
+      (require_empty && (info.nFileSizeHigh != 0 || info.nFileSizeLow != 0))) {
+    return {};
+  }
   const uint64_t index =
       (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
   return {info.dwVolumeSerialNumber, index, true};
@@ -1190,6 +1197,14 @@ bool File::MemoryUnlock(void *addr, size_t len) {
 }
 
 #endif
+
+File::Identity File::Identify(NativeHandle handle) {
+  return IdentifyHandle(handle, /*require_empty=*/false);
+}
+
+bool File::matches_empty_file(const Identity &expected) const {
+  return IdentifyHandle(native_handle_, /*require_empty=*/true) == expected;
+}
 
 bool File::MemoryLock(void *addr, size_t len) {
   const size_t reserved = addr ? ReserveMappedPages(addr, len) : 0;

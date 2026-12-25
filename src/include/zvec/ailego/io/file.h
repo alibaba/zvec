@@ -101,6 +101,9 @@ class ZVEC_AILEGO_API File {
     return Identify(native_handle_);
   }
 
+  //! True only if one handle query confirms both identity and zero length.
+  bool matches_empty_file(const Identity &expected) const;
+
   static Identity Identify(NativeHandle handle);
   static Identity IdentifyPath(const std::string &path);
   //! Safe for rollback guards. Missing or replaced names need no more cleanup.

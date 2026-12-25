@@ -267,6 +267,23 @@ TEST_F(BufferStorageWriteTest, SealClosesStorageWhenReparseFails) {
   EXPECT_EQ(IndexError_NoReady, scratch->storage()->open(file_path_, true));
 }
 
+TEST_F(BufferStorageWriteTest, TemporaryMappingPreservesNonemptyOwnedFile) {
+  ailego::File owner;
+  ASSERT_TRUE(owner.create_exclusive(file_path_.c_str()));
+  const auto identity = owner.identity();
+  ASSERT_TRUE(identity.valid);
+  const std::string data = "original";
+  ASSERT_EQ(data.size(), owner.write(data.data(), data.size()));
+
+  IndexMapping mapping;
+  EXPECT_EQ(IndexError_OpenFile,
+            mapping.init_temporary(file_path_, 4096, identity));
+  EXPECT_EQ(data.size(), owner.size());
+  std::string actual(data.size(), '\0');
+  ASSERT_EQ(actual.size(), owner.read(0, actual.data(), actual.size()));
+  EXPECT_EQ(data, actual);
+}
+
 TEST_F(BufferStorageWriteTest, TemporaryMappingRejectsReplacementBeforeWrite) {
   const auto root = ailego::FileHelper::PathFromUtf8(file_path_);
   ASSERT_TRUE(fs::create_directory(root));

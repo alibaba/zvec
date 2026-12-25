@@ -195,7 +195,7 @@ int IndexMapping::create_impl(const std::string &path, size_t seg_meta_capacity,
   if (owner) {
     // Validate the actual handle before writing any metadata.
     if (!file_.open_at(dir_fd, path.c_str(), false, false) ||
-        !(file_identity() == *owner) || file_.size() != 0) {
+        !file_.matches_empty_file(*owner)) {
       return IndexError_OpenFile;
     }
   } else {
