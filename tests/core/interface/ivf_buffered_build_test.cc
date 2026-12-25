@@ -206,7 +206,7 @@ TEST(IVFBufferedBuildTest, CloseReleasesContextsWhileQueryWorkerIsIdle) {
 
 TEST(IVFBufferedBuildTest, ExternalLabelSortPreservesOriginalVectorOrder) {
   using Storage = StorageOptions::StorageType;
-  constexpr uint32_t kDim = 8;
+  static constexpr uint32_t kDim = 8;
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   const auto previous = pool.capacity();
   const size_t metadata =

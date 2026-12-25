@@ -2001,7 +2001,7 @@ TEST(IVFPqStorage, OverwriteReservesEncodingWorkspaceBeforeTruncate) {
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   constexpr auto bp = StorageOptions::StorageType::kBufferPool;
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr uint32_t dim = 24, rows = 4099;
+  static constexpr uint32_t dim = 24, rows = 4099;
   const std::string path = "ivf_pq_overwrite_retry.index";
   auto contents = [&] {
     std::ifstream file(path, std::ios::binary);
