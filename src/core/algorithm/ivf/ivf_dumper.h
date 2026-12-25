@@ -13,11 +13,13 @@
 // limitations under the License.
 #pragma once
 
+#include <optional>
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_framework.h>
 #include "metric/metric_params.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
+#include "ivf_build_records.h"
 #include "ivf_index_format.h"
 #include "ivf_params.h"
 #include "ivf_utility.h"
@@ -34,11 +36,17 @@ class IVFDumper {
   //! Vectors block
   class Block {
    public:
+    explicit Block(bool budget)
+        : data_(ailego::ConditionalBudgetedAllocator<uint8_t>(budget)),
+          keys_(ailego::ConditionalBudgetedAllocator<uint64_t>(budget)) {}
+
     //! Initialize block
-    void init(const IndexMeta &meta, uint32_t max_vec_count) {
+    void init(const IndexMeta &meta, uint32_t max_vec_count, size_t rows) {
       element_size_ = meta.element_size();
-      auto bsize = IVFUtility::AlignedSize(max_vec_count, element_size_);
-      data_.resize(bsize);
+      // A tiny index can have very wide vectors. Keep the on-disk stride
+      // independent of how many rows can actually reach this block.
+      data_.resize(IVFUtility::AlignedSize(
+          std::min<size_t>(max_vec_count, rows), element_size_));
       count_ = 0u;
       major_order_ = meta.major_order();
       align_size_ = IndexMeta::AlignSizeof(meta.data_type());
@@ -51,6 +59,9 @@ class IVFDumper {
     //! If the block is full and the block order is column, make a
     //! transpose
     void emplace(uint64_t key, const void *vec, IndexMeta::MajorOrder order) {
+      if (data_.size() < (count_ + 1ULL) * element_size_) {
+        data_.resize(block_size());
+      }
       // Turbo records can include tails or packed codes whose byte lengths
       // are not multiples of the legacy transposition unit.
       if (major_order_ == IndexMeta::MO_ROW && order == IndexMeta::MO_ROW) {
@@ -116,14 +127,14 @@ class IVFDumper {
 
     //! Retrieve max block size in bytes
     size_t block_size() const {
-      return data_.size();
+      return IVFUtility::AlignedSize(max_vec_count_, element_size_);
     }
 
     IndexMeta::MajorOrder major_order() const {
       return major_order_;
     }
 
-    const std::vector<uint64_t> &keys() const {
+    const auto &keys() const {
       return keys_;
     }
 
@@ -131,10 +142,16 @@ class IVFDumper {
       return major_order_ == column_major;
     }
 
+    void reserve_transpose() {
+      transpose_buffer_.reserve(data_.size());
+    }
+
    private:
     //! Transpose the block vectors
     void transpose() {
-      std::vector<uint8_t> buf(data_.size());
+      decltype(data_) local(data_.get_allocator());
+      auto &buf = transpose_buffer_.capacity() ? transpose_buffer_ : local;
+      buf.resize(data_.size());
       IVFUtility::Transpose(align_size_, data_.data(), count_, units_,
                             buf.data());
       data_.swap(buf);
@@ -161,8 +178,9 @@ class IVFDumper {
 
    private:
     //! Members
-    std::vector<uint8_t> data_{};
-    std::vector<uint64_t> keys_{};
+    ailego::ConditionalBudgetedVector<uint8_t> data_;
+    decltype(data_) transpose_buffer_{data_.get_allocator()};
+    ailego::ConditionalBudgetedVector<uint64_t> keys_;
     uint32_t count_{0u};
     uint32_t units_{0u};
     uint32_t align_size_{0u};
@@ -174,13 +192,19 @@ class IVFDumper {
   //! Constructor
   IVFDumper(const IndexMeta &meta, const IndexDumper::Pointer &dumper,
             size_t inverted_list_count, size_t block_vector_count,
-            turbo::Quantizer::Pointer quantizer = nullptr)
-      : meta_(meta),
+            turbo::Quantizer::Pointer quantizer = nullptr, bool budget = false,
+            size_t rows = SIZE_MAX)
+      : block_(budget),
+        meta_(meta),
         dumper_(dumper),
         quantizer_(std::move(quantizer)),
         block_vector_count_(block_vector_count),
-        inverted_lists_meta_(inverted_list_count) {
-    block_.init(meta, block_vector_count_);
+        inverted_lists_meta_(
+            inverted_list_count,
+            ailego::ConditionalBudgetedAllocator<InvertedListMeta>(budget)) {
+    if (budget) key_records_.emplace();
+    block_.init(meta, block_vector_count_, rows);
+    std::fill_n(header_.reserved_, sizeof(header_.reserved_), 0);
     header_.block_vector_count = block_vector_count_;
   }
 
@@ -189,16 +213,10 @@ class IVFDumper {
             size_t inverted_list_count)
       : IVFDumper(meta, dumper, inverted_list_count, kDefaultBlockCount) {}
 
-  //! Destructor
-  ~IVFDumper() {
-    // Check the dumper status
-    if (dumped_feature_count_ > 0 &&
-        dumped_feature_count_ != header_.total_vector_count) {
-      LOG_ERROR("Dumped features=%u mismatch from invertedVecs=%u",
-                dumped_feature_count_, header_.total_vector_count);
-      ailego_assert_with(false, "invalid status");
-    }
-  }
+  // Builders know the number of rows. Standalone dumpers can still append
+  // blocks without declaring the final size.
+  int reserve_keys(size_t count, const std::string &prefix);
+  void prepare_overwrite(size_t rows, size_t quantizer_count);
 
   //! Dump a vector in row major order
   int dump_inverted_vector(uint32_t inverted_list_id, uint64_t key,
@@ -213,6 +231,9 @@ class IVFDumper {
 
   //! Dump the centroids index
   int dump_centroid_index(const void *data, size_t size);
+
+  int dump_centroid_index(
+      size_t size, const std::function<int(size_t, void *, size_t)> &read);
 
   //! Dump params for each inverted list quantizer
   int dump_quantizer_params(
@@ -241,8 +262,11 @@ class IVFDumper {
  private:
   int check_dump_inverted_list(uint32_t inverted_list_id);
 
+  int append_keys(const uint64_t *keys, size_t count);
+  int dump_key_column(bool mapping);
+
   //! Dump offsets segment
-  int dump_offsets_segment() const;
+  int dump_offsets_segment();
 
   //! Dump a segment
   int dump_segment(const std::string &segment_id, const void *data,
@@ -257,14 +281,33 @@ class IVFDumper {
  private:
   //! Constants
   static constexpr size_t kDefaultBlockCount = 32u;
+  static constexpr size_t kKeyBatch = 1024;
+  static constexpr size_t kOffsetBatch = 4096;
+
+  struct KeyBatch {
+    ailego::BudgetedVector<IVFBuildRecords::Record> records;
+    ailego::BudgetedVector<uint64_t> keys;
+    ailego::BudgetedVector<uint32_t> ids;
+  };
+
+  // Only an in-place overwrite needs all batches ready before the first write.
+  struct OverwriteBuffers {
+    KeyBatch batch;
+    ailego::ConditionalBudgetedVector<InvertedVecLocation> offsets;
+    ailego::ConditionalBudgetedVector<InvertedIntegerQuantizerParams> params;
+    ailego::ConditionalBudgetedString packed;
+  };
+  std::optional<OverwriteBuffers> overwrite_;
 
   //! Members
-  Block block_{};           // vectors grouped in block
+  Block block_;             // vectors grouped in block
   const IndexMeta meta_{};  // IndexMeta of the inverted index
   const IndexDumper::Pointer dumper_{};
   turbo::Quantizer::Pointer quantizer_{};
   size_t block_vector_count_{kDefaultBlockCount};
-  std::vector<InvertedListMeta> inverted_lists_meta_{};
+  ailego::ConditionalBudgetedVector<InvertedListMeta> inverted_lists_meta_;
+  std::optional<IVFBuildRecords> key_records_;
+  size_t key_count_{0};
   std::vector<uint64_t> keys_{};
   uint32_t cur_list_id_{0};
   uint32_t dumped_feature_count_{0};

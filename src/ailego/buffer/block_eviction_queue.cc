@@ -2178,6 +2178,70 @@ void MemoryLimitPool::stop_background_evictor() {
   }
 }
 
+void MemoryLimitPool::register_speculative_source(
+    const std::shared_ptr<SpeculativeSource> &source) {
+  auto &registry = speculative_registry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  auto &sources = registry.sources;
+  sources.erase(std::remove_if(sources.begin(), sources.end(),
+                               [](const auto &p) { return p.expired(); }),
+                sources.end());
+  sources.emplace_back(source);
+}
+
+void MemoryLimitPool::poll_speculative_sources() {
+  auto &registry = speculative_registry();
+  std::array<std::shared_ptr<SpeculativeSource>, 16> batch;
+  size_t count = 0;
+  {
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto &sources = registry.sources;
+    for (size_t i = 0; i < std::min(batch.size(), sources.size()); ++i) {
+      if (registry.cursor >= sources.size()) registry.cursor = 0;
+      if (auto owner = sources[registry.cursor++].lock())
+        batch[count++] = std::move(owner);
+    }
+  }
+  // Both callbacks and dropping the last owner can return pool memory.
+  for (size_t i = 0; i < count; ++i) batch[i]->poll_completions();
+}
+
+size_t MemoryLimitPool::speculative_bytes() const {
+  return speculative_inflight_bytes_.load(std::memory_order_acquire);
+}
+
+bool MemoryLimitPool::try_reserve_speculative(size_t bytes) {
+  const size_t total = capacity();
+  const size_t limit =
+      std::min<size_t>(768UL << 20, total - total / 4 - (total % 4 != 0));
+  if (!bytes || bytes > limit || !can_reuse_cache_backing()) return false;
+  auto used = speculative_bytes();
+  while (used <= limit - bytes) {
+    if (speculative_inflight_bytes_.compare_exchange_weak(
+            used, used + bytes, std::memory_order_acq_rel)) {
+      if (can_reuse_cache_backing()) return true;
+      release_speculative(bytes);
+      return false;
+    }
+  }
+  return false;
+}
+
+void MemoryLimitPool::release_speculative(size_t bytes) {
+  const auto previous =
+      speculative_inflight_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
+  assert(previous >= bytes);
+  (void)previous;
+  // Publication changes eligibility without refunding used or committed.
+  if (can_reuse_cache_backing()) return;
+  {
+    std::lock_guard<std::mutex> lock(capacity_mutex_);
+    reclaimable_generation_.fetch_add(1, std::memory_order_release);
+  }
+  capacity_cv_.notify_all();
+  request_cache_reclaim(bytes);
+}
+
 void MemoryLimitPool::background_evict_loop() {
   {
     std::lock_guard<std::mutex> lock(bg_identity_mutex_);
@@ -2240,17 +2304,22 @@ void MemoryLimitPool::background_evict_loop() {
   while (bg_running_.load()) {
     {
       std::unique_lock<std::mutex> lk(bg_mutex_);
-      bg_cv_.wait_for(lk, milliseconds(5),
-                      [this, &page_admission_pressure, &idle_progress] {
-                        return !bg_running_.load() || idle_progress ||
-                               should_background_reclaim() ||
-                               cache_reclaim_requested_.load(
-                                   std::memory_order_relaxed) != 0 ||
-                               page_admission_pressure();
-                      });
+      bg_cv_.wait_for(
+          lk, milliseconds(5),
+          [this, &page_admission_pressure, &idle_progress] {
+            return !bg_running_.load() || idle_progress ||
+                   harvest_requested_.load(std::memory_order_relaxed) ||
+                   should_background_reclaim() ||
+                   cache_reclaim_requested_.load(std::memory_order_relaxed) !=
+                       0 ||
+                   page_admission_pressure();
+          });
     }
     if (!bg_running_.load()) break;
     if (pool_size_.load(std::memory_order_relaxed) == 0) continue;
+    harvest_requested_.store(false, std::memory_order_relaxed);
+    if (speculative_bytes() && !can_reuse_cache_backing())
+      poll_speculative_sources();
     const size_t requested =
         cache_reclaim_requested_.exchange(0, std::memory_order_relaxed);
     process_rss_.refresh();
@@ -2769,6 +2838,8 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
     } while (!native_waiting_bytes_.compare_exchange_weak(
         waiting, waiting + request.native_bytes, std::memory_order_relaxed));
     mandatory_waiters_.fetch_add(1, std::memory_order_relaxed);
+    if (speculative_bytes())
+      harvest_requested_.store(true, std::memory_order_release);
     bg_cv_.notify_one();
   }
   auto release_priority = ScopeGuard::Make([this, request, wait] {
@@ -2811,6 +2882,8 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
   if (wait && retry()) return true;
   size_t previous_shortfall = std::numeric_limits<size_t>::max();
   while (Clock::now() < deadline) {
+    const auto observed =
+        reclaimable_generation_.load(std::memory_order_acquire);
     const size_t shortfall = admission_shortfall(request);
     // Retry inline only after useful reclamation. A failed combined RSS gate
     // must never retry merely because either component would fit by itself.
@@ -2855,7 +2928,9 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
           now < first_wait_end ? first_wait_end : now + milliseconds(100);
       const bool progress =
           capacity_cv_.wait_until(lock, std::min(deadline, poll_until), [&] {
-            if (denials.used.changed_since_attempt(
+            if (observed !=
+                    reclaimable_generation_.load(std::memory_order_acquire) ||
+                denials.used.changed_since_attempt(
                     used_release_generation_.load(std::memory_order_acquire)) ||
                 denials.committed.changed_since_attempt(
                     committed_release_generation_.load(
@@ -2886,7 +2961,7 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
       const bool waiting_for_rss_proof =
           denials.rss && process_rss_.has_resident_uncertainty();
       const auto &queue = BlockEvictionQueue::get_instance();
-      if (!exhausted && !waiting_for_rss_proof) {
+      if (!exhausted && !waiting_for_rss_proof && !speculative_bytes()) {
         exhausted = std::all_of(
             queue.approximate_queue_sizes_.begin(),
             queue.approximate_queue_sizes_.end(), [](const auto &depth) {
@@ -2899,6 +2974,8 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
         // reclaim pass can still return capacity after its last dequeue.
         if (!process_reclaimer_ && !process_reclaimer_running_ &&
             queue.active_reclaim_passes_.load(std::memory_order_acquire) == 0 &&
+            observed ==
+                reclaimable_generation_.load(std::memory_order_acquire) &&
             !has_recovery_progress())
           break;
       }

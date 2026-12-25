@@ -476,6 +476,24 @@ class ZVEC_AILEGO_API MemoryLimitPool {
     return !process_rss_.pressure() &&
            mandatory_waiters_.load(std::memory_order_relaxed) == 0;
   }
+  // A subset of charged cache memory, temporarily unavailable to CLOCK.
+  // This quota is shared even by readers using zero-growth handoff.
+  class SpeculativeSource {
+   public:
+    virtual ~SpeculativeSource() = default;
+    virtual void poll_completions() = 0;
+  };
+  void register_speculative_source(
+      const std::shared_ptr<SpeculativeSource> &source);
+  bool try_reserve_speculative(size_t bytes);
+  void release_speculative(size_t bytes);
+  size_t speculative_bytes() const;
+  size_t cache_allocation_shortfall(size_t bytes) const {
+    const size_t limit = high_watermark();
+    const size_t room = limit - std::min(limit, used());
+    const size_t payload = room - std::min(room, sizeof(CacheBuffer));
+    return bytes - std::min(bytes, payload);
+  }
   void request_cache_reclaim(size_t bytes);
 
   void release_metadata(const size_t buffer_size);
@@ -704,6 +722,21 @@ class ZVEC_AILEGO_API MemoryLimitPool {
     bool attempted_backing;
   };
 
+  // Use the singleton's inline linkage also for optional reader state.
+  // Locally bound images must share both the counter and its registry.
+  struct SpeculativeRegistry {
+    std::mutex mutex;
+    std::vector<std::weak_ptr<SpeculativeSource>> sources;
+    size_t cursor{0};
+  };
+  static SpeculativeRegistry &speculative_registry() {
+    static auto *const registry = new SpeculativeRegistry;
+    return *registry;
+  }
+  inline static std::atomic<size_t> speculative_inflight_bytes_{0};
+  inline static std::atomic<uint64_t> reclaimable_generation_{0};
+  inline static std::atomic<bool> harvest_requested_{false};
+  void poll_speculative_sources();
   MemoryLimitPool() = default;
   ~MemoryLimitPool();
 

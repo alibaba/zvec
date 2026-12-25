@@ -19,7 +19,7 @@ class ClusterSample final : public IndexHolder,
                             public std::enable_shared_from_this<ClusterSample> {
  public:
   int collect(IndexHolder::Pointer source, size_t limit,
-              const std::string &path) {
+              const std::string &path, const std::string &default_path = {}) {
     const size_t expected = source->count();
     limit = std::min(limit, expected);
     width_ = source->element_size();
@@ -56,7 +56,8 @@ class ClusterSample final : public IndexHolder,
         rows_.resize(bytes);
       } else {
         int ret = TemporaryBufferStorage::CreateWithDefault(
-            path, "zvec-ivf-sample", bytes, &storage_);
+            path.empty() ? default_path : path, "zvec-ivf-sample", bytes,
+            &storage_);
         if (ret) return ret;
       }
     }

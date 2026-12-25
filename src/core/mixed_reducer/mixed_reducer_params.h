@@ -30,12 +30,17 @@ namespace core {
 // 3-argument pure virtual signature.
 class SourceSessionStreamerReducer {
  public:
+  struct SourceSession {
+    std::shared_ptr<const std::atomic<bool>> active;
+    bool read_only{false};
+  };
+
   virtual ~SourceSessionStreamerReducer() = default;
 
   virtual int feed_streamer_with_reformer_session(
       IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
       const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
-      const std::shared_ptr<const std::atomic<bool>> &session_active) = 0;
+      const SourceSession &session) = 0;
 };
 
 

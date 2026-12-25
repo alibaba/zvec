@@ -22,6 +22,8 @@ inline const std::string SEPARATOR("/");
 inline const std::string CENTROID_SEPERATOR = "*";
 
 // builder params
+inline const std::string PARAM_IVF_BUILDER_PAGED_BUILD(
+    "proxima.ivf.builder.paged_build");
 inline const std::string PARAM_IVF_BUILDER_CENTROID_COUNT(
     "proxima.ivf.builder.centroid_count");
 inline const std::string PARAM_IVF_BUILDER_CLUSTER_CLASS(

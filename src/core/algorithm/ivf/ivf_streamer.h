@@ -84,6 +84,9 @@ class IVFStreamer : public IndexStreamer {
   //! Create a searcher context
   Context::Pointer create_context() const override;
 
+  //! Create a searcher context and report exact failure status.
+  int create_context_with_status(Context::Pointer &context) const override;
+
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
 

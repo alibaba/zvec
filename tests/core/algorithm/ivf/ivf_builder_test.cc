@@ -14,12 +14,13 @@
 #include "ivf_builder.h"
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <future>
 #include <iostream>
 #include <limits>
 #include <vector>
-#include <gtest/gtest.h>
 #include <ailego/pattern/scope_guard.h>
+#include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
@@ -28,6 +29,7 @@
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "utility/budgeted_input_policy.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec::core;
@@ -78,6 +80,221 @@ void IVFBuilderTest::prepare_index_holder(uint32_t base_key, uint32_t num) {
   }
 
   holder_.reset(holder);
+}
+
+TEST_F(IVFBuilderTest, DefaultTrainingDirectoryDoesNotForceOrEnablePaging) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto path = IVFUtility::GenerateRandomPath("ivf-training-hint");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  params_.set(PARAM_IVF_BUILDER_PAGED_BUILD, false);
+  params_.set(CLUSTER_DEFAULT_STORAGE_PATH, path + "/scratch");
+  params_.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "OptKmeansCluster");
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
+  dimension_ = 512;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  // The parent directory is created only on a real spill. The ordinary
+  // holder does not request budgeted training on its own.
+  for (int mode = 0; mode < 4; ++mode) {
+    SCOPED_TRACE(mode);
+    prepare_index_holder(100, mode == 1 ? 32 : 4096);
+    auto params = params_;
+    params.set(CLUSTER_BUDGET_WORKSPACE, mode != 0);
+    if (mode == 2) {
+      Params child;
+      child.set(CLUSTER_BUDGET_WORKSPACE, false);
+      params.set(PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1", child);
+    }
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params));
+    ASSERT_EQ(0, builder.train(threads_, holder_));
+    EXPECT_EQ(mode == 3, std::filesystem::is_directory(path));
+    ASSERT_NE(nullptr, builder.centroid_index()->data());
+  }
+}
+
+TEST_F(IVFBuilderTest, PagingOverrideDoesNotLeakToPublishedMetadata) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  prepare_index_holder(100, 64);
+  const auto path = IVFUtility::GenerateRandomPath("ivf-no-paged-dump");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, path + ".train");
+  params_.set(CLUSTER_DEFAULT_STORAGE_PATH, path + ".default");
+  params_.set(PARAM_IVF_BUILDER_PAGED_BUILD, false);
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(threads_, holder_));
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  IndexMeta saved;
+  ASSERT_EQ(0, IndexHelper::DeserializeFromStorage(storage.get(), &saved));
+  const auto &params = saved.builder_params();
+  EXPECT_FALSE(params.has(PARAM_IVF_BUILDER_PAGED_BUILD));
+  EXPECT_FALSE(params.has(CLUSTER_DEFAULT_STORAGE_PATH));
+  EXPECT_FALSE(params.has(CLUSTER_TRAINING_STORAGE_PATH));
+  EXPECT_FALSE(params.has(CLUSTER_BUDGET_WORKSPACE));
+}
+
+TEST_F(IVFBuilderTest, BufferedAssignmentAndDumpRetryAfterBudgetPressure) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  prepare_index_holder(100, 64);
+  params_.set(CLUSTER_BUDGET_WORKSPACE, true);
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, "ivf-buffered-retry");
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(threads_, holder_));
+  {
+    MemoryReservation filler;
+    filler.add(pool.available());
+    EXPECT_EQ(IndexError_NoMemory, builder.build(threads_, holder_));
+  }
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  holder_.reset();
+
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  const auto path = IVFUtility::GenerateRandomPath("ivf-budget-retry");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  ASSERT_EQ(0, dumper->create(path));
+  {
+    MemoryReservation filler;
+    filler.add(pool.available());
+    EXPECT_EQ(IndexError_NoMemory, builder.dump(dumper));
+  }
+  ASSERT_EQ(0, dumper->close());
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, builder.dump(dumper));
+  EXPECT_EQ(64u, builder.stats().dumped_count());
+  ASSERT_EQ(0, dumper->close());
+}
+
+TEST(IVFCentroidIndexBudget, SmallFlatPackageUsesAvailableHeadroom) {
+  if (!StagedPath::supported()) GTEST_SKIP();
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t baseline = pool.external_used();
+
+  IndexMeta meta(IndexMeta::DT_FP32, 768);
+  meta.set_major_order(IndexMeta::MO_ROW);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  IndexCluster::CentroidList centroids;
+  std::vector<float> row(meta.dimension());
+  for (size_t i = 0; i < 256; ++i) {
+    row[0] = static_cast<float>(i);
+    centroids.emplace_back(row.data(), meta.element_size());
+  }
+  const auto prefix = IVFUtility::GenerateRandomPath("ivf-resident-centroids");
+  for (bool tight : {false, true}) {
+    MemoryReservation filler;
+    if (tight) {
+      ASSERT_GT(pool.available(), 1UL << 20);
+      filler.add(pool.available() - (1UL << 20));
+    }
+    IVFCentroidIndex index;
+    ASSERT_EQ(0, index.init(meta, {}));
+    ASSERT_EQ(0, index.build(centroids, true, prefix));
+    EXPECT_EQ(!tight, index.data() != nullptr);
+    if (!tight) EXPECT_GE(pool.external_used() - baseline, index.size());
+    EXPECT_GT(index.size(), 768UL << 10);
+
+    std::vector<float> queries(10 * meta.dimension());
+    for (size_t i = 0; i < 10; ++i)
+      queries[i * meta.dimension()] = static_cast<float>((79 * i + 9) % 256);
+    for (uint32_t count : {10U, 3U}) {
+      std::vector<uint32_t> labels(count);
+      ASSERT_EQ(0, index.search_nearest_centroids(
+                       queries.data(), meta.element_size(), count, labels.data()));
+      IndexSearcher::Context::Pointer context;
+      for (uint32_t i = 0; i < count; ++i) {
+        uint32_t scalar = 0;
+        ASSERT_EQ(0, index.search_nearest_centroid(
+                         queries.data() + i * meta.dimension(),
+                         meta.element_size(), context, &scalar));
+        EXPECT_EQ((79 * i + 9) % 256, labels[i]);
+        EXPECT_EQ(scalar, labels[i]);
+      }
+    }
+    if (!tight) {
+      // Scalar assignment can still read the resident index when the extra
+      // batch workspace is denied. Optional work must not stall the builder.
+      MemoryReservation pressure;
+      pressure.add(pool.available());
+      const auto timeouts = pool.stats().capacity_wait_timeouts;
+      uint32_t labels[10]{};
+      EXPECT_EQ(IndexError_NoMemory, index.search_nearest_centroids(
+                                         queries.data(), meta.element_size(),
+                                         10, labels));
+      IndexSearcher::Context::Pointer context;
+      ASSERT_EQ(0, index.search_nearest_centroid(
+                       queries.data(), meta.element_size(), context, labels));
+      EXPECT_EQ(9u, labels[0]);
+      EXPECT_EQ(timeouts, pool.stats().capacity_wait_timeouts);
+    }
+    EXPECT_LE(pool.committed(), pool.capacity());
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+TEST_F(IVFBuilderTest, PagedCentroidPackageSurvivesRepeatedDumps) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  dimension_ = 8192;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "48");
+  prepare_index_holder(100, 96);
+  const auto path = IVFUtility::GenerateRandomPath("ivf-centroid-package");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  params_.set(CLUSTER_BUDGET_WORKSPACE, true);
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, path + ".train");
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(threads_, holder_));
+  ASSERT_GT(builder.centroid_index()->size(), pool.capacity() / 64);
+  if (StagedPath::supported())
+    EXPECT_EQ(nullptr, builder.centroid_index()->data());
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  for (int pass = 0; pass < 2; ++pass) {
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, builder.dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, false));
+    auto streamer = IndexFactory::CreateStreamer("IVFStreamer");
+    ASSERT_EQ(0, streamer->init(index_meta_, {}));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto provider = streamer->create_provider();
+    ASSERT_NE(nullptr, provider);
+    for (auto it = holder_->create_iterator(); it->is_valid(); it->next()) {
+      const void *row = provider->get_vector(it->key());
+      ASSERT_NE(nullptr, row);
+      ASSERT_EQ(0, std::memcmp(row, it->data(), holder_->element_size()));
+    }
+    provider.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
 }
 
 enum class IteratorErrorOperation { kValidity, kKey, kData };
@@ -553,6 +770,86 @@ TEST_F(IVFBuilderTest, HalfFloatOrdinalReaderConvertsLazilyAndRetainsSource) {
   other.reset();
   reader.reset();
   EXPECT_TRUE(weak.expired());
+}
+
+TEST_F(IVFBuilderTest, BudgetedCosineOrdinalRowsMatchSequentialConversion) {
+  class BudgetedSource : public OrdinalTestHolder, public BudgetedInputPolicy {
+   public:
+    using OrdinalTestHolder::OrdinalTestHolder;
+    bool budget_workspace() const override {
+      return true;
+    }
+  };
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  for (auto type : {IndexMeta::DT_FP32, IndexMeta::DT_FP16}) {
+    SCOPED_TRACE(type);
+    prepare_index_holder(100, 7);
+    if (type == IndexMeta::DT_FP16) {
+      auto half = IndexFactory::CreateConverter("HalfFloatConverter");
+      ASSERT_NE(nullptr, half);
+      ASSERT_EQ(0, half->init(index_meta_, Params()));
+      ASSERT_EQ(0, IndexConverter::TrainAndTransform(half, holder_));
+      holder_ = half->result();
+    }
+    auto source = std::make_shared<BudgetedSource>(holder_);
+    IndexMeta meta(type, dimension_);
+    meta.set_metric("Cosine", 0, Params());
+    auto converter = IndexFactory::CreateConverter(
+        type == IndexMeta::DT_FP32 ? "CosineFp32Converter"
+                                   : "CosineHalfFloatConverter");
+    ASSERT_NE(nullptr, converter);
+    ASSERT_EQ(0, converter->init(meta, Params()));
+    ASSERT_EQ(0, IndexConverter::TrainAndTransform(converter, source));
+    auto converted = converter->result();
+    auto *ordinal = dynamic_cast<OrdinalAccessHolder *>(converted.get());
+    ASSERT_NE(nullptr, ordinal);
+    OrdinalAccessHolder::Reader::Pointer reader;
+    ASSERT_EQ(0, ordinal->create_ordinal_reader(&reader));
+    EXPECT_EQ(0u, source->iterations);
+    EXPECT_EQ(0u, source->reads);
+    uint64_t key = 999;
+    const void *data = nullptr;
+    const size_t used = pool.used();
+    {
+      MemoryReservation filler;
+      filler.add(pool.available());
+      EXPECT_EQ(IndexError_NoMemory, reader->read(3, &key, &data));
+      EXPECT_EQ(0u, source->reads);
+    }
+    source->read_error = IndexError_Canceled;
+    EXPECT_EQ(IndexError_Canceled, reader->read(3, &key, &data));
+    EXPECT_EQ(nullptr, data);
+    EXPECT_EQ(999u, key);
+    source->read_error = 0;
+    auto iter = converted->create_iterator();
+    ASSERT_NE(nullptr, iter);
+    for (size_t i = 0; i < source->count(); ++i, iter->next()) {
+      ASSERT_TRUE(iter->is_valid());
+      ASSERT_EQ(0, reader->read(i, &key, &data));
+      EXPECT_EQ(iter->key(), key);
+      EXPECT_EQ(0, std::memcmp(iter->data(), data, converted->element_size()));
+    }
+    EXPECT_GT(pool.used(), used);
+    reader->reset();
+    EXPECT_EQ(used, pool.used());
+
+    auto plain = std::make_shared<OrdinalTestHolder>(holder_);
+    ASSERT_EQ(0, converter->transform(plain));
+    auto *fallback =
+        dynamic_cast<OrdinalAccessHolder *>(converter->result().get());
+    ASSERT_NE(nullptr, fallback);
+    EXPECT_EQ(IndexError_NotImplemented,
+              fallback->create_ordinal_reader(&reader));
+    EXPECT_EQ(0u, plain->reads);
+    converted.reset();
+    source.reset();
+    ASSERT_EQ(0, reader->read(1, &key, &data));
+    EXPECT_EQ(101u, key);
+  }
 }
 
 TEST_F(IVFBuilderTest, HalfFloatOrdinalReaderPreservesErrorsAndFallback) {

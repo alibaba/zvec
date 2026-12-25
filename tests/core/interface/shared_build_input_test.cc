@@ -24,11 +24,13 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
+#include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_meta.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
+#include "algorithm/ivf/ivf_build_records.h"
 #include "interface/indexes/buffered_input.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 #if !defined(_WIN32)
@@ -349,6 +351,66 @@ TEST_F(SharedBuildInputTest,
   EXPECT_EQ(st_before.st_ino, st_after.st_ino);
 #endif
   verify_reopened(*ivf_param, dst, bp, kDim, kNewCount, 50.0F);
+}
+
+TEST_F(SharedBuildInputTest, OverwriteDumpBudgetFailureKeepsFileAndRetries) {
+  using namespace core_interface;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr uint32_t kDim = 4;
+  constexpr uint32_t kRows = 32768;
+  auto param = IVFIndexParamBuilder()
+                   .with_data_type(DataType::DT_FP32)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_dimension(kDim)
+                   .with_n_list(1)
+                   .build();
+  const auto dst = directory_ / "overwrite-retry.ivf";
+  const auto path = ailego::FileHelper::PathToUtf8(dst);
+  {
+    auto src = build_flat_source(directory_ / "old.flat", kDim, 16, 1.F, mmap);
+    auto seed = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_EQ(0, seed->open(path, {mmap, true}));
+    ASSERT_EQ(0, seed->merge({src}, {}));
+    ASSERT_EQ(0, seed->close());
+    ASSERT_EQ(0, src->close());
+  }
+  const auto original = read_file_bytes(dst);
+  ASSERT_FALSE(original.empty());
+#if !defined(_WIN32)
+  struct stat before {};
+  ASSERT_EQ(0, ::stat(path.c_str(), &before));
+#endif
+
+  auto src = build_flat_source(directory_ / "new.flat", kDim, kRows, 50.F, mmap);
+  auto target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(path, {bp, true}));
+  {
+    // Fit the snapshot, borrowed key/pointer tables and labels. Leave less
+    // than the additional 512 KiB needed for the dump's key records.
+    using Row = std::pair<uint64_t, ailego::NumericalVector<float>>;
+    constexpr size_t kBuiltRow =
+        sizeof(Row) + kDim * sizeof(float) + sizeof(uint64_t) + sizeof(void *) +
+        sizeof(core::IVFBuildRecords::Record);
+    ailego::MemoryReservation filler;
+    reserve_all_except(&filler, kRows * kBuiltRow + (256UL << 10));
+    ASSERT_EQ(core::IndexError_NoMemory, target->merge({src}, {}));
+    EXPECT_EQ(original, read_file_bytes(dst));
+    EXPECT_EQ(core::IndexError_NoMemory, target->train());
+    EXPECT_EQ(original, read_file_bytes(dst));
+  }
+  verify_reopened(*param, dst, mmap, kDim, 16, 1.F);
+  // A retry without supplying the source again must publish the built rows.
+  ASSERT_EQ(0, target->train());
+  ASSERT_EQ(kRows, target->get_doc_count());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, src->close());
+#if !defined(_WIN32)
+  struct stat after {};
+  ASSERT_EQ(0, ::stat(path.c_str(), &after));
+  EXPECT_EQ(before.st_ino, after.st_ino);
+#endif
+  verify_reopened(*param, dst, bp, kDim, kRows, 50.F);
 }
 
 #if DISKANN_SUPPORTED

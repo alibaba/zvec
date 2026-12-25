@@ -15,8 +15,10 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
+#include <turbo/norm/normalizer.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include "pq_quantizer/pq_opq.h"
 
@@ -68,6 +70,55 @@ struct PqModel {
   Vector<float> sub_centroid_norms;
   std::shared_ptr<const Vector<float>>
       dist_table;  // Only populated for SDC; shared with sym_distance handles.
+};
+
+// One encoder belongs to one caller. Overwrites construct it before
+// truncation so every row can use the same charged scratch.
+template <class Pq>
+class PqRowEncoder {
+ public:
+  explicit PqRowEncoder(const Pq &pq)
+      : pq_(pq),
+        row_(pq.model_.template allocator<uint8_t>()),
+        rotated_(pq.model_.template allocator<float>()) {
+    if (pq.meta_.metric_name() == "Cosine" || pq.use_zero_mean_)
+      row_.resize(size_t{pq.original_dim_} * pq.element_size());
+    if (pq.model_.opq.enabled()) rotated_.resize(pq.original_dim_);
+  }
+
+  void operator()(const void *input, void *output) {
+    float norm = 0.0f;
+    if (!row_.empty()) {
+      std::memcpy(row_.data(), input, row_.size());
+      if (pq_.input_data_type_ == DataType::kFp16)
+        transform(reinterpret_cast<ailego::Float16 *>(row_.data()), &norm);
+      else
+        transform(reinterpret_cast<float *>(row_.data()), &norm);
+      input = row_.data();
+    }
+    // OPQ needs distinct input and output even for a single row.
+    if (!rotated_.empty()) {
+      pq_.model_.opq.rotate(static_cast<const float *>(input), rotated_.data());
+      input = rotated_.data();
+    }
+    pq_.encode_row(input, norm, output);
+  }
+
+ private:
+  // Keep the training order and save the original norm for dequantization.
+  template <class T>
+  void transform(T *values, float *norm) const {
+    if (pq_.meta_.metric_name() == "Cosine")
+      Normalizer<T>::L2(values, pq_.original_dim_, norm);
+    if (pq_.use_zero_mean_) {
+      for (size_t i = 0; i < pq_.original_dim_; ++i)
+        values[i] -= pq_.model_.centroid[i];
+    }
+  }
+
+  const Pq &pq_;
+  PqModel::Vector<uint8_t> row_;
+  PqModel::Vector<float> rotated_;
 };
 
 }  // namespace zvec::turbo

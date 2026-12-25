@@ -12,9 +12,88 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_dumper.h"
+#include <array>
+#include <numeric>
 
 namespace zvec {
 namespace core {
+
+int IVFDumper::reserve_keys(size_t count, const std::string &prefix) {
+  if (key_records_) return key_records_->init(count, prefix);
+  keys_.reserve(count);
+  return 0;
+}
+
+void IVFDumper::prepare_overwrite(size_t rows, size_t quantizer_count) {
+  auto &buffers = overwrite_.emplace();
+  const size_t batch = std::min(rows, kKeyBatch);
+  buffers.batch.records.reserve(batch);
+  buffers.batch.keys.reserve(batch);
+  buffers.batch.ids.reserve(batch);
+  buffers.offsets.reserve(std::min(rows, kOffsetBatch));
+  if (quantizer_count > 1 && (meta_.reformer_name() == kInt8ReformerName ||
+                              meta_.reformer_name() == kInt4ReformerName))
+    buffers.params.reserve(inverted_lists_meta_.size());
+  if (rows && dynamic_cast<turbo::PackedCodeQuantizer *>(quantizer_.get()))
+    buffers.packed.reserve(block_.block_size());
+  if (rows >= block_.capacity() && block_.major_order() == IndexMeta::MO_COLUMN)
+    block_.reserve_transpose();
+}
+
+int IVFDumper::append_keys(const uint64_t *keys, size_t count) {
+  if (!key_records_) {
+    keys_.insert(keys_.end(), keys, keys + count);
+    return 0;
+  }
+  std::array<IVFBuildRecords::Record, kDefaultBlockCount> records;
+  while (count) {
+    const size_t n = std::min(count, records.size());
+    for (size_t i = 0; i < n; ++i)
+      records[i] = {keys[i], static_cast<uint32_t>(key_count_ + i)};
+    const int ret = key_records_->write(key_count_, records.data(), n);
+    if (ret != 0) return ret;
+    key_count_ += n;
+    keys += n;
+    count -= n;
+  }
+  return 0;
+}
+
+int IVFDumper::dump_key_column(bool mapping) {
+  const size_t nmax = std::min(key_count_, kKeyBatch);
+  KeyBatch local;
+  auto &[records, keys, ids] = overwrite_ ? overwrite_->batch : local;
+  records.resize(nmax);
+  keys.resize(mapping ? 0 : nmax);
+  ids.resize(mapping ? nmax : 0);
+  const size_t stride = mapping ? sizeof(uint32_t) : sizeof(uint64_t);
+  uint32_t crc = 0;
+  for (size_t begin = 0; begin < key_count_;) {
+    const size_t n = std::min(kKeyBatch, key_count_ - begin);
+    int ret = key_records_->read(begin, records.data(), n);
+    if (ret != 0) return ret;
+    for (size_t i = 0; i < n; ++i) {
+      if (mapping)
+        ids[i] = records[i].id;
+      else
+        keys[i] = records[i].key;
+    }
+    const void *data = mapping ? static_cast<const void *>(ids.data())
+                               : static_cast<const void *>(keys.data());
+    if (dumper_->write(data, n * stride) != n * stride)
+      return IndexError_WriteData;
+    crc = ailego::Crc32c::Hash(data, n * stride, crc);
+    begin += n;
+  }
+  const size_t bytes = key_count_ * stride;
+  size_t padding = 0;
+  int ret = dump_padding(bytes, &padding);
+  if (ret != 0) return ret;
+  ret = dumper_->append(mapping ? IVF_MAPPING_SEG_ID : IVF_KEYS_SEG_ID, bytes,
+                        padding, crc);
+  if (ret == 0) dumped_size_ += bytes + padding;
+  return ret;
+}
 
 int IVFDumper::dump_inverted_vector(uint32_t inverted_list_id, uint64_t key,
                                     const void *vec) {
@@ -54,7 +133,8 @@ int IVFDumper::dump_inverted_block(uint32_t inverted_list_id,
         return IndexError_WriteData;
       }
     }
-    std::copy(keys, keys + vector_count, std::back_inserter(keys_));
+    ret = append_keys(keys, vector_count);
+    ivf_check_error_code(ret);
     ++inverted_lists_meta_[cur_list_id_].block_count;
     ++header_.block_count;
     header_.inverted_body_size += size + pd_size;
@@ -171,18 +251,28 @@ int IVFDumper::dump_inverted_vector_finished() {
                            inverted_lists_meta_.data(), segment_size);
   ivf_check_error_code(ret);
 
-  //! Dump Keys Segment
-  ret = this->dump_segment(IVF_KEYS_SEG_ID, keys_.data(),
-                           keys_.size() * sizeof(keys_[0]));
-  ivf_check_error_code(ret);
-
-  //! Dump Mapping Segment
-  auto mapping = std::make_shared<std::vector<uint32_t>>();
-  IVFUtility::Sort(keys_.data(), mapping.get(), keys_.size());
-  ret = this->dump_segment(IVF_MAPPING_SEG_ID, mapping->data(),
-                           mapping->size() * sizeof(uint32_t));
-  ivf_check_error_code(ret);
-  mapping.reset();
+  if (key_records_) {
+    if (key_count_ != header_.total_vector_count) return IndexError_Mismatch;
+    ret = dump_key_column(false);
+    ivf_check_error_code(ret);
+    ret = key_records_->sort();
+    ivf_check_error_code(ret);
+    ret = dump_key_column(true);
+    ivf_check_error_code(ret);
+    key_records_.reset();
+  } else {
+    ret = dump_segment(IVF_KEYS_SEG_ID, keys_.data(),
+                       keys_.size() * sizeof(keys_[0]));
+    ivf_check_error_code(ret);
+    // Keys are already serialized. Only the forward permutation is needed.
+    std::vector<uint32_t> mapping(keys_.size());
+    std::iota(mapping.begin(), mapping.end(), 0u);
+    std::sort(mapping.begin(), mapping.end(),
+              [&](uint32_t a, uint32_t b) { return keys_[a] < keys_[b]; });
+    ret = dump_segment(IVF_MAPPING_SEG_ID, mapping.data(),
+                       mapping.size() * sizeof(uint32_t));
+    ivf_check_error_code(ret);
+  }
 
   //! Dump the Offsets Segment
   return this->dump_offsets_segment();
@@ -193,6 +283,26 @@ int IVFDumper::dump_centroid_index(const void *data, size_t size) {
   ivf_check_error_code(ret);
 
   return 0;
+}
+
+int IVFDumper::dump_centroid_index(
+    size_t size, const std::function<int(size_t, void *, size_t)> &read) {
+  ailego::BudgetedVector<uint8_t> scratch(std::min<size_t>(size, 64 * 1024));
+  uint32_t crc = 0;
+  for (size_t offset = 0; offset < size;) {
+    const size_t bytes = std::min(scratch.size(), size - offset);
+    int ret = read(offset, scratch.data(), bytes);
+    if (ret != 0) return ret;
+    if (dumper_->write(scratch.data(), bytes) != bytes)
+      return IndexError_WriteData;
+    crc = ailego::Crc32c::Hash(scratch.data(), bytes, crc);
+    offset += bytes;
+  }
+  size_t padding = 0;
+  int ret = dump_padding(size, &padding);
+  if (ret == 0) ret = dumper_->append(IVF_CENTROID_SEG_ID, size, padding, crc);
+  if (ret == 0) dumped_size_ += size + padding;
+  return ret;
 }
 
 int IVFDumper::dump_quantizer_params(
@@ -213,7 +323,9 @@ int IVFDumper::dump_quantizer_params(
     return IndexError_Logic;
   }
   bool int8_quantizer = meta_.reformer_name() == kInt8ReformerName;
-  std::vector<InvertedIntegerQuantizerParams> params;
+  ailego::ConditionalBudgetedVector<InvertedIntegerQuantizerParams> local(
+      inverted_lists_meta_.get_allocator());
+  auto &params = overwrite_ ? overwrite_->params : local;
   params.resize(header_.inverted_list_count);
   for (size_t i = 0; i < quantizers.size(); ++i) {
     auto &p = quantizers[i]->meta().reformer_params();
@@ -335,11 +447,22 @@ int IVFDumper::check_dump_inverted_list(uint32_t inverted_list_id) {
   return 0;
 }
 
-int IVFDumper::dump_offsets_segment() const {
+int IVFDumper::dump_offsets_segment() {
   bool col_pri = meta_.major_order() == IndexMeta::MajorOrder::MO_COLUMN;
   size_t total_size = 0;
+  ailego::ConditionalBudgetedVector<InvertedVecLocation> local(
+      inverted_lists_meta_.get_allocator());
+  auto &offsets = overwrite_ ? overwrite_->offsets : local;
+  offsets.reserve(std::min<size_t>(kOffsetBatch, header_.total_vector_count));
+  auto flush = [&]() -> int {
+    const size_t bytes = offsets.size() * sizeof(InvertedVecLocation);
+    if (bytes && dumper_->write(offsets.data(), bytes) != bytes)
+      return IndexError_WriteData;
+    total_size += bytes;
+    offsets.clear();
+    return 0;
+  };
   for (size_t i = 0; i < inverted_lists_meta_.size(); ++i) {
-    std::vector<InvertedVecLocation> offsets;
     const auto &m = inverted_lists_meta_[i];
     size_t vec_cnt = m.vector_count;
     size_t idx = 0;
@@ -351,6 +474,10 @@ int IVFDumper::dump_offsets_segment() const {
       } else {
         offsets.emplace_back(off + idx * block_.element_size(), false);
       }
+      if (offsets.size() == kOffsetBatch) {
+        int ret = flush();
+        if (ret != 0) return ret;
+      }
       ++idx;
       if (idx == block_vector_count_) {
         off += header_.block_size;
@@ -360,16 +487,10 @@ int IVFDumper::dump_offsets_segment() const {
     if (idx != 0) {
       off += (vec_cnt - align_idx) * meta_.element_size();
     }
-
-    size_t len = offsets.size() * sizeof(offsets[0]);
-    size_t actual_len = dumper_->write(offsets.data(), len);
-    if (actual_len != len) {
-      LOG_ERROR("Write offsets failed expect %zu, actual: %zu.", len,
-                actual_len);
-      return IndexError_WriteData;
-    }
-    total_size += len;
   }
+
+  int status = flush();
+  if (status != 0) return status;
 
   size_t padding_size = 0;
   int ret = this->dump_padding(total_size, &padding_size);
@@ -433,12 +554,13 @@ int IVFDumper::dump_block() {
 
   size_t size = ailego_align(block_.bytes(), 32);
   const void *data = block_.data();
-  std::string packed;
+  ailego::ConditionalBudgetedString local(inverted_lists_meta_.get_allocator());
+  auto &packed = overwrite_ ? overwrite_->packed : local;
   if (auto *packer =
           dynamic_cast<turbo::PackedCodeQuantizer *>(quantizer_.get())) {
     // Packed blocks have a fixed 32-code stride, including the final block.
     size = block_.block_size();
-    packed.resize(size, '\0');
+    packed.assign(size, '\0');
     int ret = packer->pack_codes(data, block_.size(), block_.element_size(),
                                  &packed[0]);
     ivf_check_error_code(ret);
@@ -449,7 +571,8 @@ int IVFDumper::dump_block() {
     return IndexError_WriteData;
   }
   auto &keys = block_.keys();
-  std::copy(keys.begin(), keys.end(), std::back_inserter(keys_));
+  int ret = append_keys(keys.data(), keys.size());
+  ivf_check_error_code(ret);
   ++inverted_lists_meta_[cur_list_id_].block_count;
   ++header_.block_count;
   header_.inverted_body_size += size;

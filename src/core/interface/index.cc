@@ -28,6 +28,7 @@
 #include <zvec/core/interface/index.h>
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/chunk_read_storage.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 
@@ -1846,9 +1847,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
 
   reducer->set_stop_flag(options.stop_flag);
   const bool allow_deferred_dump = allow_deferred_dump_reads();
-  const bool is_buffer_pool_storage =
-      storage_ && (storage_->name() == "BufferStorage" ||
-                   storage_->name() == "BufferReadStorage");
+  const bool is_buffer_pool_storage = core::IsBufferPoolStorage(storage_);
   const bool memory_budget_enabled =
       ailego::MemoryLimitPool::get_instance().capacity() != 0;
   const bool budget_build_input =
@@ -1957,7 +1956,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         session_reducer
             ? session_reducer->feed_streamer_with_reformer_session(
                   index->streamer_, index->reformer_, index->turbo_quantizer_,
-                  index->open_session_)
+                  {index->open_session_, index->is_read_only_})
             : reducer->feed_streamer_with_reformer(
                   index->streamer_, index->reformer_, index->turbo_quantizer_);
     if (feed_ret != 0) {

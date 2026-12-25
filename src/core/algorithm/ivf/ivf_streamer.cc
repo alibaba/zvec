@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_streamer.h"
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_segment_storage.h>
 #include "ivf_centroid_index.h"
@@ -169,7 +170,7 @@ int IVFStreamer::search_bf_by_p_keys_impl(
 int IVFStreamer::search_bf(
     const void *query, const IndexQueryMeta &qmeta, uint32_t count,
     Context::Pointer &context,
-    const std::vector<std::vector<uint64_t>> *p_keys) const {
+    const std::vector<std::vector<uint64_t>> *p_keys) const try {
   if (searcher_state_ != STATE_LOADED) {
     return IndexError_Runtime;
   }
@@ -191,6 +192,10 @@ int IVFStreamer::search_bf(
   }
 
   ctx->reset_results(count);
+  bool completed = false;
+  AILEGO_DEFER([&]() {
+    if (!completed) ctx->clear_results();
+  });
   auto &entity = ctx->entity();
   auto &filter = ctx->filter();
 
@@ -200,6 +205,7 @@ int IVFStreamer::search_bf(
   ivf_check_with_msg(ret, "Failed to transform querys");
 
   // TODO: do batch search in matrix
+  AILEGO_DEFER([&]() { entity->reset_query(); });
   for (size_t q = 0; q < count; ++q) {
     ret = entity->bind_query(query, iv_qmeta);
     ivf_check_error_code(ret);
@@ -228,7 +234,10 @@ int IVFStreamer::search_bf(
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
+  completed = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
@@ -237,7 +246,8 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
 }
 
 int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
-                             uint32_t count, Context::Pointer &context) const {
+                             uint32_t count, Context::Pointer &context) const
+    try {
   if (searcher_state_ != STATE_LOADED) {
     return IndexError_Runtime;
   }
@@ -263,11 +273,16 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
   }
 
   ctx->reset_results(count);
+  bool completed = false;
+  AILEGO_DEFER([&]() {
+    if (!completed) ctx->clear_results();
+  });
   auto &entity = ctx->entity();
   auto &filter = ctx->filter();
 
   auto &centroid_index_ctx = ctx->centroid_searcher_ctx();
-  int ret = centroid_index_->search(query, qmeta, count, centroid_index_ctx);
+  int ret = centroid_index_->search(query, qmeta, count, centroid_index_ctx,
+                                    entity->uses_buffer_pool());
   ivf_check_error_code(ret);
 
   //! Transform the querys for querying in inverted vector index later
@@ -275,6 +290,7 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
   ret = entity->transform(query, qmeta, count, &query, &iv_qmeta);
   ivf_check_with_msg(ret, "Failed to transform querys");
 
+  AILEGO_DEFER([&]() { entity->reset_query(); });
   for (size_t q = 0; q < count; ++q) {
     ret = entity->bind_query(query, iv_qmeta);
     ivf_check_error_code(ret);
@@ -282,22 +298,9 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
     auto &context_stats = ctx->mutable_stats(q);
     auto &heap = ctx->mutable_result_heap();
     heap.clear();
-    size_t total_scan_count = 0;
-    for (size_t i = 0;
-         i < centroids.size() && total_scan_count < ctx->max_scan_count();
-         ++i) {
-      auto cid = centroids[i].key();
-      uint32_t scan_count = 0;
-      if (!filter.is_valid()) {
-        ret = entity->search(cid, query, &scan_count, &heap, &context_stats);
-      } else {
-        ret = entity->search(cid, query, filter, &scan_count, &heap,
-                             &context_stats);
-      }
-      ivf_check_with_msg(ret, "Failed to search in entity for %s",
-                         IndexError::What(ret));
-      total_scan_count += scan_count;
-    }
+    ret = entity->search_lists(centroids, ctx->max_scan_count(), query, filter,
+                               &heap, &context_stats);
+    ivf_check_error_code(ret);
     heap.sort();  // sort the results
     if (!filter.is_valid()) {
       // mapping the local id to key if query without filter
@@ -310,7 +313,10 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
+  completed = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 const IndexSearcher::Stats &IVFStreamer::stats() const {
@@ -318,38 +324,60 @@ const IndexSearcher::Stats &IVFStreamer::stats() const {
 }
 
 IndexSearcher::Context::Pointer IVFStreamer::create_context() const {
+  Context::Pointer context;
+  create_context_with_status(context);
+  return context;
+}
+
+int IVFStreamer::create_context_with_status(Context::Pointer &context) const
+    try {
+  auto idle = std::move(context);
   if (searcher_state_ != STATE_LOADED) {
     LOG_ERROR("Load the index first before create context");
-    return nullptr;
+    return IndexError_NoReady;
   }
 
+  auto *reused = dynamic_cast<IVFSearcherContext *>(idle.get());
+  if (reused) {
+    reused->reset();
+  } else {
+    idle.reset();
+  }
   auto entity = entity_->clone();
   if (!entity) {
     LOG_ERROR("Failed to clone IVFEntity");
-    return nullptr;
+    return IndexError_NoMemory;
   }
 
   auto centroid_index_ctx = centroid_index_->create_context();
   if (!centroid_index_ctx) {
     LOG_ERROR("Failed to create centroid index context");
-    return nullptr;
+    return IndexError_NoMemory;
   }
 
-  auto context =
-      new (std::nothrow) IVFSearcherContext(entity, centroid_index_ctx);
-  if (!context) {
+  if (reused) {
+    const int ret =
+        reused->update_context(entity, centroid_index_ctx, params_, magic_);
+    if (ret == 0) context = std::move(idle);
+    return ret;
+  }
+  std::unique_ptr<IVFSearcherContext> ctx(
+      new (std::nothrow) IVFSearcherContext(entity, centroid_index_ctx));
+  if (!ctx) {
     LOG_ERROR("Failed to alloc IVFSearcherContext");
-    return nullptr;
+    return IndexError_NoMemory;
   }
-  int ret = context->init(params_);
+  int ret = ctx->init(params_);
   if (ret != 0) {
-    delete context;
-    return nullptr;
+    return ret;
   }
 
-  context->set_magic(magic_);
+  ctx->set_magic(magic_);
 
-  return Context::Pointer(context);
+  context = Context::Pointer(std::move(ctx));
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 IndexProvider::Pointer IVFStreamer::create_provider() const {

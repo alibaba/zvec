@@ -17,6 +17,7 @@
 #include <turbo/norm/norm2_matrix.h>
 #include <turbo/norm/normalizer.h>
 #include <turbo/quantizer/entropy_integer_quantizer/integer_quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/turbo/turbo.h>
 #include "rotator/rotator.h"
@@ -45,7 +46,7 @@ turbo::ConvertFunc ResolveFp16ConvertFunc() {
 /*! Cosine Converter Holder
  */
 class CosineConverterHolder : public IndexHolder,
-                              public SequentialIteratorHolder,
+                              public OrdinalAccessHolder,
                               public virtual BudgetedInputPolicy {
  public:
   static constexpr size_t NORM_SIZE = sizeof(float);
@@ -274,6 +275,72 @@ class CosineConverterHolder : public IndexHolder,
     } catch (const std::bad_alloc &) {
       return IndexError_NoMemory;
     }
+  }
+
+  // Each training lane normalizes one source row into its own scratch.
+  class OrdinalReader final : public OrdinalAccessHolder::Reader {
+   public:
+    OrdinalReader(IndexHolder::Pointer front, Reader::Pointer source)
+        : front_(std::move(front)), source_(std::move(source)) {}
+
+    int read(size_t ordinal, uint64_t *key, const void **data) override try {
+      if (data) *data = nullptr;
+      if (!data || !key) return IndexError_InvalidArgument;
+      if (ordinal >= front_->count()) return IndexError_OutOfRange;
+      const size_t bytes = front_->element_size();
+      row_.resize(bytes + NORM_SIZE, 64);
+      uint64_t source_key = 0;
+      const void *raw = nullptr;
+      const int ret = source_->read(ordinal, &source_key, &raw);
+      if (ret != 0) return ret;
+      if (!raw) return IndexError_Runtime;
+      std::memcpy(row_.data(), raw, bytes);
+      float norm = 0.0f;
+      if (front_->data_type() == IndexMeta::DT_FP32) {
+        turbo::Normalizer<float>::L2(static_cast<float *>(row_.data()),
+                                     front_->dimension(), &norm);
+      } else {
+        turbo::Normalizer<ailego::Float16>::L2(
+            static_cast<ailego::Float16 *>(row_.data()), front_->dimension(),
+            &norm);
+      }
+      std::memcpy(static_cast<char *>(row_.data()) + bytes, &norm, NORM_SIZE);
+      *key = source_key;
+      *data = row_.data();
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
+
+    void reset() override {
+      source_->reset();
+      row_ = {};
+    }
+
+   private:
+    // The underlying reader borrows its holder, including during teardown.
+    IndexHolder::Pointer front_;
+    Reader::Pointer source_;
+    ailego::BudgetedAlignedBuffer row_;
+  };
+
+  int create_ordinal_reader(Reader::Pointer *out) override try {
+    if (!out) return IndexError_InvalidArgument;
+    if (!budget_workspace() || type_ != original_type_ ||
+        front_->element_size() != element_size() - NORM_SIZE ||
+        (type_ != IndexMeta::DT_FP32 && type_ != IndexMeta::DT_FP16)) {
+      return IndexError_NotImplemented;
+    }
+    auto *source = dynamic_cast<OrdinalAccessHolder *>(front_.get());
+    if (!source) return IndexError_NotImplemented;
+    Reader::Pointer reader;
+    const int ret = source->create_ordinal_reader(&reader);
+    if (ret != 0) return ret;
+    if (!reader) return IndexError_Runtime;
+    *out = std::make_unique<OrdinalReader>(front_, std::move(reader));
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   static size_t ExtraDimension(IndexMeta::DataType type) {
