@@ -148,7 +148,7 @@ bool File::create_temporary(std::filesystem::path parent,
   // Keep the parent across name collisions within this call only. Roll back
   // before closing the owner, including on allocation failure during a retry.
   bool ready = false;
-  AILEGO_DEFER([&] {
+  const auto rollback = ScopeGuard::Make([&] {
     if (creation_started) *creation_started = !scratch.path.empty();
     if (ready) return;
 #if !defined(_WIN32)
