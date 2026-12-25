@@ -13,7 +13,10 @@
 // limitations under the License.
 
 #include "db/index/common/version_manager.h"
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <gtest/gtest.h>
 #include "db/common/file_helper.h"
@@ -21,6 +24,30 @@
 #include "zvec/db/schema.h"
 
 namespace zvec {
+
+namespace {
+
+std::vector<uint64_t> ListManifestIds(const std::string &dir) {
+  std::vector<uint64_t> ids;
+  const std::string prefix = "manifest.";
+  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+    if (!entry.is_regular_file()) continue;
+    const std::string name = entry.path().filename().string();
+    if (name.rfind(prefix, 0) != 0) continue;
+    const std::string suffix = name.substr(prefix.size());
+    if (suffix.empty() ||
+        !std::all_of(suffix.begin(), suffix.end(), [](unsigned char c) {
+          return std::isdigit(c) != 0;
+        })) {
+      continue;
+    }
+    ids.push_back(std::stoull(suffix));
+  }
+  std::sort(ids.begin(), ids.end());
+  return ids;
+}
+
+}  // namespace
 
 class VersionManagerTest : public ::testing::Test {
  protected:
@@ -364,6 +391,112 @@ TEST_F(VersionManagerTest, SegmentMetaOperations) {
   // Test min/max doc id
   EXPECT_EQ(segment_meta.min_doc_id(), 0);
   EXPECT_EQ(segment_meta.max_doc_id(), 100);
+}
+
+TEST_F(VersionManagerTest, ManifestRetentionKeepsRecentGenerations) {
+  const std::string version_path = test_path_ + "/retention";
+  ASSERT_TRUE(std::filesystem::create_directories(version_path));
+
+  Version initial;
+  CollectionSchema schema;
+  schema.set_name("retention_collection");
+  initial.set_schema(schema);
+  auto created = VersionManager::Create(version_path, initial);
+  ASSERT_TRUE(created.has_value());
+  auto vm = created.value();
+
+  for (int i = 1; i <= 5; ++i) {
+    auto segment_meta = std::make_shared<SegmentMeta>(i);
+    segment_meta->set_id(i);
+    ASSERT_TRUE(vm->add_persisted_segment_meta(segment_meta).ok());
+    ASSERT_TRUE(vm->flush().ok());
+  }
+
+  // Five flushes write manifest.0..manifest.4; keep the newest three.
+  const auto ids = ListManifestIds(version_path);
+  EXPECT_EQ(ids, (std::vector<uint64_t>{2, 3, 4}));
+  for (uint64_t id : ids) {
+    Version loaded;
+    const auto path =
+        FileHelper::MakeFilePath(version_path, FileID::MANIFEST_FILE, id);
+    EXPECT_TRUE(Version::Load(path, &loaded).ok()) << path;
+    EXPECT_FALSE(FileHelper::FileExists(path + ".tmp")) << path;
+    EXPECT_FALSE(FileHelper::FileExists(path + ".pending")) << path;
+  }
+  auto recovered = VersionManager::Recovery(version_path);
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+  EXPECT_EQ(
+      recovered.value()->get_current_version().persisted_segment_metas().size(),
+      5u);
+}
+
+TEST_F(VersionManagerTest, RecoveryFallsBackWhenNewestManifestIsCorrupt) {
+  const std::string version_path = test_path_ + "/fallback";
+  ASSERT_TRUE(std::filesystem::create_directories(version_path));
+
+  Version initial;
+  CollectionSchema schema;
+  schema.set_name("fallback_collection");
+  initial.set_schema(schema);
+  auto created = VersionManager::Create(version_path, initial);
+  ASSERT_TRUE(created.has_value());
+  auto vm = created.value();
+  ASSERT_TRUE(vm->flush().ok());
+
+  auto segment_meta = std::make_shared<SegmentMeta>(7);
+  segment_meta->set_id(7);
+  ASSERT_TRUE(vm->add_persisted_segment_meta(segment_meta).ok());
+  ASSERT_TRUE(vm->flush().ok());
+
+  const auto newest =
+      FileHelper::MakeFilePath(version_path, FileID::MANIFEST_FILE, 1);
+  {
+    std::ofstream truncate(newest, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(truncate.good());
+  }
+  ASSERT_EQ(std::filesystem::file_size(newest), 0u);
+
+  auto recovered = VersionManager::Recovery(version_path);
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+  auto version = recovered.value()->get_current_version();
+  EXPECT_EQ(version.schema().name(), "fallback_collection");
+  EXPECT_EQ(version.persisted_segment_metas().size(), 0u);
+
+  // The next save must not reuse the corrupt manifest id.
+  auto next_meta = std::make_shared<SegmentMeta>(8);
+  next_meta->set_id(8);
+  ASSERT_TRUE(recovered.value()->add_persisted_segment_meta(next_meta).ok());
+  ASSERT_TRUE(recovered.value()->flush().ok());
+  const auto ids = ListManifestIds(version_path);
+  ASSERT_FALSE(ids.empty());
+  EXPECT_EQ(ids.back(), 2u);
+}
+
+TEST_F(VersionManagerTest, VersionSaveReplacesDestinationWithoutStaging) {
+  const std::string manifest_path = test_path_ + "/manifest.save";
+
+  Version version;
+  CollectionSchema schema;
+  schema.set_name("save_collection");
+  version.set_schema(schema);
+  version.set_next_segment_id(1);
+  ASSERT_TRUE(Version::Save(manifest_path, version).ok());
+  EXPECT_FALSE(FileHelper::FileExists(manifest_path + ".tmp"));
+  EXPECT_FALSE(FileHelper::FileExists(manifest_path + ".pending"));
+
+  version.set_next_segment_id(9);
+  {
+    std::ofstream stale(manifest_path + ".pending",
+                        std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(stale.good());
+    stale << "stale";
+  }
+  ASSERT_TRUE(Version::Save(manifest_path, version).ok());
+  EXPECT_FALSE(FileHelper::FileExists(manifest_path + ".tmp"));
+  EXPECT_FALSE(FileHelper::FileExists(manifest_path + ".pending"));
+  Version loaded;
+  ASSERT_TRUE(Version::Load(manifest_path, &loaded).ok());
+  EXPECT_EQ(loaded.next_segment_id(), 9u);
 }
 
 }  // namespace zvec
