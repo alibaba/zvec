@@ -138,8 +138,11 @@ class ZVEC_AILEGO_API File {
   };
 
   //! Create exclusive scratch storage. Keep the owner through all reopens.
+  //! On failure a fresh owner and scratch can be reused. creation_started
+  //! distinguishes failures after creating the private directory or file.
   bool create_temporary(std::filesystem::path parent, TemporaryPath &scratch,
-                        std::error_code &error);
+                        std::error_code &error,
+                        bool *creation_started = nullptr);
   //! Detach after opening the I/O channels. Retry on teardown before close.
   void detach_temporary(TemporaryPath &scratch, bool final_attempt) noexcept;
 

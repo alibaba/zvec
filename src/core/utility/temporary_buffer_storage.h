@@ -213,15 +213,16 @@ class TemporaryBufferStorage {
   int init(const std::string &prefix, bool *directory_unwritable) {
     auto parent = ailego::FileHelper::PathFromUtf8(prefix).parent_path();
     std::error_code error;
-    if (!temporary_file_.create_temporary(std::move(parent), scratch_, error)) {
-      if (directory_unwritable &&
+    bool creation_started = false;
+    if (!temporary_file_.create_temporary(std::move(parent), scratch_, error,
+                                          &creation_started)) {
+      if (!creation_started && directory_unwritable &&
           (error == std::errc::permission_denied ||
            error == std::errc::operation_not_permitted ||
            error == std::errc::read_only_file_system)) {
         *directory_unwritable = true;
       }
-      return scratch_.path.empty() ? IndexError_OpenFile
-                                   : IndexError_CreateFile;
+      return creation_started ? IndexError_CreateFile : IndexError_OpenFile;
     }
     storage_ = IndexFactory::CreateStorage("BufferStorage");
     if (!storage_) return IndexError_NoExist;

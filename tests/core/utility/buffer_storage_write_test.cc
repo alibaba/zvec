@@ -15,12 +15,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #if !defined(_WIN32)
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 #include <filesystem>
@@ -29,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <ailego/io/temporary_file.h>
 #include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
@@ -347,6 +350,100 @@ TEST_F(BufferStorageWriteTest, SealRejectsAndPreservesReplacementFile) {
   EXPECT_FALSE(fs::exists(root / "original"));
 }
 #else
+TEST_F(BufferStorageWriteTest, TemporaryIdentityFailureRollsBackCreation) {
+  const fs::path root(file_path_);
+  ASSERT_TRUE(fs::create_directory(root));
+  auto cleanup = remove_on_exit(root);
+  auto &hook = ailego::internal::temporary_fstat_for_test;
+  AILEGO_DEFER([&] { hook = nullptr; });
+  static thread_local int remaining, fault;
+  hook = [](int fd, struct stat *st) {
+    if (--remaining != 0) return ::fstat(fd, st);
+    errno = fault;
+    return -1;
+  };
+  for (int entry : {1, 2}) {  // Private directory, then its data file.
+    SCOPED_TRACE(entry);
+    for (int code : {EINTR, EIO}) {
+      SCOPED_TRACE(code);
+      remaining = entry;
+      fault = code;
+      TemporaryBufferStorage::Pointer scratch;
+      EXPECT_EQ(code == EINTR ? 0 : IndexError_CreateFile,
+                TemporaryBufferStorage::CreateEmpty(file_path_ + "/scratch",
+                                                    &scratch));
+      EXPECT_LT(remaining, 0);  // Retried while the descriptor was live.
+      scratch.reset();
+      EXPECT_TRUE(fs::is_empty(root));
+    }
+  }
+}
+
+TEST_F(BufferStorageWriteTest, TemporaryFailureReleasesHandlesBeforeRetry) {
+  const fs::path root(file_path_);
+  const auto first = root / "first";
+  const auto second = root / "second";
+  ASSERT_TRUE(fs::create_directories(first));
+  auto cleanup = remove_on_exit(root);
+  auto &hook = ailego::internal::temporary_fstat_for_test;
+  AILEGO_DEFER([&] { hook = nullptr; });
+  ailego::File owner;
+  ailego::File::TemporaryPath scratch;
+  std::error_code error;
+  static thread_local int failed_fd;
+  hook = [](int fd, struct stat *st) {
+    if (::fstat(fd, st) != 0) return -1;
+    if (S_ISDIR(st->st_mode)) return 0;
+    failed_fd = fd;
+    errno = EIO;
+    return -1;
+  };
+  failed_fd = -1;
+  ASSERT_FALSE(owner.create_temporary(first, scratch, error));
+  EXPECT_EQ(std::errc::io_error, error);
+  ASSERT_GE(failed_fd, 0);
+  EXPECT_TRUE(::fcntl(failed_fd, F_GETFD) == -1 && errno == EBADF);
+  EXPECT_FALSE(owner.is_valid());
+  EXPECT_EQ(-1, scratch.parent_fd);
+  EXPECT_TRUE(scratch.path.empty());
+  EXPECT_TRUE(scratch.directory.empty());
+  EXPECT_FALSE(scratch.identity.valid);
+  EXPECT_FALSE(scratch.directory_identity.valid);
+  // A persistent failure cannot justify deleting a file by name alone.
+  ASSERT_FALSE(fs::is_empty(first));
+  const auto data = fs::directory_iterator(first)->path() / "data";
+  ASSERT_TRUE(fs::is_regular_file(data));
+  hook = nullptr;
+  ASSERT_TRUE(owner.create_temporary(second, scratch, error));
+  EXPECT_FALSE(error);
+  EXPECT_TRUE(fs::exists(second / scratch.path));
+  owner.detach_temporary(scratch, true);
+  EXPECT_TRUE(fs::is_empty(second));
+  EXPECT_TRUE(fs::exists(data));
+}
+
+TEST_F(BufferStorageWriteTest, TemporaryMkdirFailureDoesNotBindRetryToParent) {
+  if (::geteuid() == 0) GTEST_SKIP() << "root bypasses directory permissions";
+  const fs::path root(file_path_);
+  const auto first = root / "first";
+  const auto second = root / "second";
+  ASSERT_TRUE(fs::create_directories(first));
+  auto cleanup = remove_on_exit(root);
+  ASSERT_EQ(0, ::chmod(first.c_str(), 0500));
+  ailego::File owner;
+  ailego::File::TemporaryPath scratch;
+  std::error_code error;
+  ASSERT_FALSE(owner.create_temporary(first, scratch, error));
+  EXPECT_EQ(std::errc::permission_denied, error);
+  EXPECT_EQ(-1, scratch.parent_fd);
+  ASSERT_EQ(0, ::chmod(first.c_str(), 0700));
+  ASSERT_TRUE(owner.create_temporary(second, scratch, error));
+  EXPECT_TRUE(fs::is_empty(first));
+  EXPECT_TRUE(fs::exists(second / scratch.path));
+  owner.detach_temporary(scratch, true);
+  EXPECT_TRUE(fs::is_empty(second));
+}
+
 #if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__)
 TEST_F(BufferStorageWriteTest, TemporaryDirectoryCleanupOnEmfile) {
   const auto run = [this] {

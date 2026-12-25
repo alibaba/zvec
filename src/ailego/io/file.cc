@@ -15,9 +15,12 @@
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <ailego/io/temporary_file.h>
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/io/file.h>
+#include <zvec/ailego/logger/logger.h>
 #if !defined(_WIN64) && !defined(_WIN32)
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -122,8 +125,10 @@ bool File::TryMemoryUnmapFile(void *addr, size_t len, size_t offset) {
 }
 
 bool File::create_temporary(std::filesystem::path parent,
-                            TemporaryPath &scratch, std::error_code &error) {
-  if (is_valid() || !scratch.path.empty()) {
+                            TemporaryPath &scratch, std::error_code &error,
+                            bool *creation_started) {
+  if (creation_started) *creation_started = false;
+  if (is_valid() || !scratch.path.empty() || scratch.parent_fd >= 0) {
     error = std::make_error_code(std::errc::invalid_argument);
     return false;
   }
@@ -140,6 +145,21 @@ bool File::create_temporary(std::filesystem::path parent,
     std::filesystem::create_directories(parent, error);
     if (error) return false;
   }
+  // Keep the parent across name collisions within this call only. Roll back
+  // before closing the owner, including on allocation failure during a retry.
+  bool ready = false;
+  AILEGO_DEFER([&] {
+    if (creation_started) *creation_started = !scratch.path.empty();
+    if (ready) return;
+#if !defined(_WIN32)
+    UnlinkTemporary(scratch, /*final_attempt=*/true);
+    scratch.directory.clear();
+    scratch.directory_identity = {};
+#endif
+    close_checked();
+    scratch.path.clear();
+    scratch.identity = {};
+  });
   static std::atomic<uint64_t> sequence{0};
   const auto stamp =
       std::chrono::steady_clock::now().time_since_epoch().count();
@@ -148,11 +168,7 @@ bool File::create_temporary(std::filesystem::path parent,
     const auto name = ".zvec-buffer-build-" + std::to_string(stamp) + "-" +
                       std::to_string(unique);
     if (create_scratch_file(parent, name, scratch, error)) {
-      scratch.identity = identity();
-      if (!scratch.identity.valid) {
-        error = std::make_error_code(std::errc::io_error);
-        return false;
-      }
+      ready = true;
       error.clear();
       return true;
     }
@@ -163,14 +179,52 @@ bool File::create_temporary(std::filesystem::path parent,
 
 #if !defined(_WIN64) && !defined(_WIN32)
 
+template <typename Operation>
+static int RetryOnEintr(Operation op) {
+  int result;
+  do {
+    result = op();
+  } while (result == -1 && errno == EINTR);
+  return result;
+}
+
+static void LogTemporaryCleanupFailure(const char *path, int code) noexcept {
+  try {
+    LOG_WARN("Could not clean up temporary entry %s, errno=%d", path, code);
+  } catch (...) {
+    // Logging must not interrupt rollback.
+  }
+}
+
+static File::Identity StatIdentity(const struct stat &st) {
+  return {static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+          true};
+}
+
+// Preserve the first hard error. A second query on the still-open descriptor
+// can recover the identity for rollback, never for continuing initialization.
+static int StatCreated(int fd, struct stat &st, File::Identity &identity,
+                       const char *path) {
+  const auto query = [&] {
+    if (auto hook = internal::temporary_fstat_for_test) return hook(fd, &st);
+    return ::fstat(fd, &st);
+  };
+  const int code = RetryOnEintr(query) == 0 ? 0 : errno;
+  if (code && RetryOnEintr(query) != 0) {
+    LogTemporaryCleanupFailure(path, errno);
+    return code;
+  }
+  identity = StatIdentity(st);
+  return code;
+}
+
 static File::Identity IdentifyHandle(File::NativeHandle handle,
                                      bool require_empty) {
   struct stat st {};
   if (::fstat(handle, &st) != 0 || (require_empty && st.st_size != 0)) {
     return {};
   }
-  return {static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
-          true};
+  return StatIdentity(st);
 }
 
 File::Identity File::IdentifyPath(const std::string &path) {
@@ -187,20 +241,35 @@ static bool UnlinkIfSameAt(int dir_fd, const char *path,
                            const File::Identity &identity,
                            bool directory) noexcept {
   if (!identity.valid) return false;
-  struct stat st {};
-  if (::fstatat(dir_fd, path, &st, AT_SYMLINK_NOFOLLOW) != 0)
-    return errno == ENOENT;
-  const File::Identity current{static_cast<uint64_t>(st.st_dev),
-                               static_cast<uint64_t>(st.st_ino), true};
-  if (!(current == identity)) return true;
-  return ::unlinkat(dir_fd, path, directory ? AT_REMOVEDIR : 0) == 0 ||
-         errno == ENOENT;
+  const int result = RetryOnEintr([&] {
+    struct stat st {};
+    if (::fstatat(dir_fd, path, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+    if (!(StatIdentity(st) == identity)) return 0;
+    return ::unlinkat(dir_fd, path, directory ? AT_REMOVEDIR : 0);
+  });
+  return result == 0 || errno == ENOENT;
 }
 
 bool File::DeleteIfSameAt(int dir_fd, const std::string &path,
                           const Identity &identity, bool directory) noexcept {
   return UnlinkIfSameAt(dir_fd == -1 ? AT_FDCWD : dir_fd, path.c_str(),
                         identity, directory);
+}
+
+static void UnlinkTemporaryEntry(int dir_fd, const char *path,
+                                 File::Identity &identity, bool directory,
+                                 bool final_attempt) noexcept {
+  if (!identity.valid) return;
+  // Early unlink can defer a failure to teardown. On rollback or teardown
+  // retry once before giving up the anchor, rechecking identity each time.
+  const int attempts = final_attempt ? 2 : 1;
+  for (int i = 0; i < attempts; ++i) {
+    if (UnlinkIfSameAt(dir_fd, path, identity, directory)) {
+      identity = {};
+      return;
+    }
+  }
+  if (final_attempt) LogTemporaryCleanupFailure(path, errno);
 }
 
 static inline int OpenSafely(const char *path, int flags) {
@@ -352,14 +421,20 @@ bool File::create_exclusive(const char *path) {
 bool File::create_exclusive_at(int dir_fd, const char *path) {
   ailego_false_if_false(native_handle_ == File::InvalidHandle && dir_fd >= 0 &&
                         path);
-  int fd = ::openat(dir_fd, path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+  const int fd = RetryOnEintr([&] {
+    return ::openat(dir_fd, path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
                     S_IRUSR | S_IWUSR);
+  });
   ailego_false_if_lt_zero(fd);
   // Restore 0600 on the exclusive handle so reopening the private file with
   // O_RDWR succeeds even under restrictive process umasks (e.g. umask 0200).
-  if (::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+  if (RetryOnEintr([&] { return ::fchmod(fd, S_IRUSR | S_IWUSR); }) != 0) {
     const int err = errno;
-    UnlinkIfSameAt(dir_fd, path, Identify(fd), /*directory=*/false);
+    Identity created;
+    struct stat st {};
+    StatCreated(fd, st, created, path);
+    UnlinkTemporaryEntry(dir_fd, path, created, /*directory=*/false,
+                         /*final_attempt=*/true);
     ::close(fd);
     errno = err;
     return false;
@@ -387,61 +462,74 @@ bool File::create_scratch_file(const std::filesystem::path &parent,
   scratch.directory = name;
   auto &parent_fd = scratch.parent_fd;
   if (parent_fd < 0) {
-    parent_fd = ::open(parent.empty() ? "." : parent.c_str(),
-                       kAccess | O_DIRECTORY | O_CLOEXEC);
+    parent_fd = RetryOnEintr([&] {
+      return ::open(parent.empty() ? "." : parent.c_str(),
+                    kAccess | O_DIRECTORY | O_CLOEXEC);
+    });
     if (parent_fd < 0) return fail(errno);
   }
   auto path = name + "/data";
-  if (::mkdirat(parent_fd, name.c_str(), S_IRWXU) != 0) return fail(errno);
+  if (RetryOnEintr(
+          [&] { return ::mkdirat(parent_fd, name.c_str(), S_IRWXU); }) != 0) {
+    return fail(errno);
+  }
   scratch.path = std::move(path);
 
   // Restore owner access under a restrictive umask, preserving inherited
   // setgid.
   struct stat st {};
-  const int fd = ::openat(parent_fd, name.c_str(),
-                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  const int fd = RetryOnEintr([&] {
+    return ::openat(parent_fd, name.c_str(),
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  });
   const int open_error = errno;
-  const int status =
-      fd >= 0 ? ::fstat(fd, &st)
-              : ::fstatat(parent_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW);
-  if (status != 0 || !S_ISDIR(st.st_mode)) {
-    const int code = status != 0 ? errno : ENOTDIR;
-    if (fd >= 0) ::close(fd);
-    return fail(code);
-  }
-  // Even on EMFILE the identity is needed to roll back the empty directory.
-  scratch.directory_identity = {static_cast<uint64_t>(st.st_dev),
-                                static_cast<uint64_t>(st.st_ino), true};
-  const mode_t desired = (st.st_mode & S_ISGID) | S_IRWXU;
   if (fd >= 0) {
-    const bool ok =
-        (st.st_mode & S_IRWXU) == S_IRWXU || ::fchmod(fd, desired) == 0;
-    const int code = errno;
-    ::close(fd);
-    if (!ok) return fail(code);
+    AILEGO_DEFER([&] { ::close(fd); });
+    const int code =
+        StatCreated(fd, st, scratch.directory_identity, name.c_str());
+    if (code) return fail(code);
+    if (!S_ISDIR(st.st_mode)) return fail(ENOTDIR);
+    const mode_t desired = (st.st_mode & S_ISGID) | S_IRWXU;
+    if ((st.st_mode & S_IRWXU) != S_IRWXU &&
+        RetryOnEintr([&] { return ::fchmod(fd, desired); }) != 0) {
+      return fail(errno);
+    }
   } else {
+    // Even on EMFILE we need the identity to roll back the empty directory.
+    if (RetryOnEintr([&] {
+          return ::fstatat(parent_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW);
+        }) != 0) {
+      const int code = errno;
+      LogTemporaryCleanupFailure(name.c_str(), code);
+      return fail(code);
+    }
+    if (!S_ISDIR(st.st_mode)) return fail(ENOTDIR);
+    scratch.directory_identity = StatIdentity(st);
     if (open_error != EACCES) return fail(open_error);
-    if (::fchmodat(parent_fd, name.c_str(), desired, 0) != 0)
+    const mode_t desired = (st.st_mode & S_ISGID) | S_IRWXU;
+    if (RetryOnEintr([&] {
+          return ::fchmodat(parent_fd, name.c_str(), desired, 0);
+        }) != 0)
       return fail(errno);
   }
   if (!create_exclusive_at(parent_fd, scratch.path.c_str())) return fail(errno);
+  const int code =
+      StatCreated(native_handle_, st, scratch.identity, scratch.path.c_str());
+  if (code) return fail(code);
   return true;
 }
 
 void File::UnlinkTemporary(TemporaryPath &scratch,
                            bool final_attempt) noexcept {
-  // Only transient errors keep an identity for a teardown retry.
-  if (scratch.identity.valid &&
-      DeleteIfSameAt(scratch.parent_fd, scratch.path, scratch.identity)) {
-    scratch.identity = {};
+  if (scratch.parent_fd < 0) return;
+  UnlinkTemporaryEntry(scratch.parent_fd, scratch.path.c_str(),
+                       scratch.identity, /*directory=*/false, final_attempt);
+  if (!scratch.identity.valid) {
+    UnlinkTemporaryEntry(scratch.parent_fd, scratch.directory.c_str(),
+                         scratch.directory_identity, /*directory=*/true,
+                         final_attempt);
   }
-  if (!scratch.identity.valid && scratch.directory_identity.valid &&
-      DeleteIfSameAt(scratch.parent_fd, scratch.directory,
-                     scratch.directory_identity, /*directory=*/true)) {
-    scratch.directory_identity = {};
-  }
-  if (scratch.parent_fd >= 0 &&
-      (final_attempt || !scratch.directory_identity.valid)) {
+  if (final_attempt || !scratch.directory_identity.valid) {
     ::close(scratch.parent_fd);
     scratch.parent_fd = -1;
   }
@@ -843,6 +931,11 @@ bool File::create_scratch_file(const std::filesystem::path &parent,
   }
   scratch.path = std::move(utf8);
   read_only_ = false;
+  scratch.identity = identity();
+  if (!scratch.identity.valid) {
+    error = std::make_error_code(std::errc::io_error);
+    return false;
+  }
   return true;
 }
 
