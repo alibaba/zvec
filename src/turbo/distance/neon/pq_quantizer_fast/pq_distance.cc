@@ -71,13 +71,14 @@ size_t pq_adc_fast_scan_blocks_neon(const uint8_t *codes, const uint8_t *lut,
   const size_t chunks = fast_scan_even_chunk(num_chunk);
   if (chunks > kSpillPeriod) return 0;
   const size_t rows = count / kFastScanBlockSize * kFastScanBlockSize;
+  const auto bias_vec = vdupq_n_f32(bias);
   auto store = [&](const uint16x8x4_t &sums, size_t i) {
     for (size_t j = 0; j < 4; ++j) {
       const auto x = sums.val[j];
       const auto lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(x)));
       const auto hi = vcvtq_f32_u32(vmovl_high_u16(x));
-      vst1q_f32(out + i + 8 * j, lo * delta + bias);
-      vst1q_f32(out + i + 8 * j + 4, hi * delta + bias);
+      vst1q_f32(out + i + 8 * j, vmlaq_n_f32(bias_vec, lo, delta));
+      vst1q_f32(out + i + 8 * j + 4, vmlaq_n_f32(bias_vec, hi, delta));
     }
   };
   // Scan two blocks together to share LUT loads and overlap table lookups.
