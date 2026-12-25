@@ -969,8 +969,11 @@ Result<CollectionStats> CollectionImpl::stats() const {
     return stats;
   }
 
-  for (auto &segment : segments) {
-    stats.doc_count += segment->doc_count(delete_store_->make_filter());
+  auto filter = delete_store_->make_filter();
+  std::vector<uint64_t> live(segments.size());
+  for (size_t i = 0; i < segments.size(); ++i) {
+    live[i] = segments[i]->doc_count(filter);
+    stats.doc_count += live[i];
   }
 
   for (auto &field : vector_fields) {
@@ -979,10 +982,10 @@ Result<CollectionStats> CollectionImpl::stats() const {
       continue;
     }
 
-    uint32_t indexed_doc_count{0};
-    for (auto &segment : segments) {
-      if (segment->meta()->vector_indexed(field->name())) {
-        indexed_doc_count += segment->doc_count(delete_store_->make_filter());
+    uint64_t indexed_doc_count{0};
+    for (size_t i = 0; i < segments.size(); ++i) {
+      if (segments[i]->meta()->vector_indexed(field->name())) {
+        indexed_doc_count += live[i];
       }
     }
     stats.index_completeness[field->name()] =
