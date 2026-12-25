@@ -244,6 +244,10 @@ class CollectionImpl : public Collection {
   // Let one writer wait for write_mtx_ without competing with repeated
   // single-key deletes. Release the admission mutex as soon as the write
   // lock is acquired, so the next waiter can line up during the mutation.
+  // Every exclusive write_mtx_ acquirer under shared schema_handle_mtx_ must
+  // use this. Otherwise overlapping single-key deletes can keep write_mtx_
+  // shared indefinitely on reader-preferring rwlocks such as glibc's.
+  // Callers holding schema_handle_mtx_ exclusively already exclude them.
   std::unique_lock<std::shared_mutex> acquire_write_lock() {
     std::lock_guard admission(writer_admission_mtx_);
     return std::unique_lock(write_mtx_);
@@ -610,7 +614,7 @@ Status CollectionImpl::sync_wal() {
     segment = writing_segment_;
   }
   if (has_pending_switch) {
-    std::lock_guard write_lock(write_mtx_);
+    auto write_lock = acquire_write_lock();
     auto s = publish_pending_segment_switch();
     CHECK_RETURN_STATUS(s);
     segment = writing_segment_;
@@ -1948,7 +1952,7 @@ Result<WriteResults> CollectionImpl::delete_(
     // shared lock in place.
   }
 
-  std::lock_guard write_lock(write_mtx_);
+  auto write_lock = acquire_write_lock();
   {
     auto s = publish_pending_segment_switch();
     CHECK_RETURN_STATUS_EXPECTED(s);
@@ -1991,7 +1995,7 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
   }
 
   // TODO: The granularity of the write_lock is too coarse.
-  std::lock_guard write_lock(write_mtx_);
+  auto write_lock = acquire_write_lock();
   {
     auto s = publish_pending_segment_switch();
     CHECK_RETURN_STATUS(s);
