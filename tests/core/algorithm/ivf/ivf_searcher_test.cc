@@ -433,7 +433,7 @@ TEST_F(IVFSearcherTest, RowPostingStreamsUnderPinnedBudgetIncludingTail) {
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   dimension_ = 768;
   // Force cross-page key reads even with 16 KiB pages.
-  constexpr uint32_t count = 4099;
+  static constexpr uint32_t count = 4099;
   index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
   index_meta_.set_major_order(IndexMeta::MO_ROW);
   params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
@@ -659,7 +659,7 @@ void IVFSearcherTest::check_uncached_search(IndexMeta::MajorOrder order,
   ASSERT_EQ(0, pool.init(32UL << 20));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   // Cross the ten-block batch boundary and include a partial tail.
-  constexpr uint32_t last = 320;
+  static constexpr uint32_t last = 320;
   ASSERT_NO_FATAL_FAILURE(build_single_list(order, last + 1));
   const auto before = pool.used();
   auto storage = std::make_shared<ChunkReadStorage>();
