@@ -248,14 +248,30 @@ Status InvertedColumnIndexer::generate_statistical_indexes(
     return Status::PermissionDenied();
   }
 
-  if (auto status = ctx_.reset_cf(cf_name_ranges()); !status.ok()) {
-    LOG_ERROR("Failed to reset range index: %s", status.c_str());
+  // The segment can already be in the manifest. Dropping and recreating
+  // this CF would leave it impossible to open after a crash between the two.
+  auto clear_ranges = [&]() -> Status {
+    std::unique_ptr<rocksdb::Iterator> it(
+        ctx_.db_->NewIterator(ctx_.read_opts_, cf_ranges_));
+    it->SeekToLast();
+    if (!it->status().ok()) {
+      return Status::InternalError("Failed to read ranges: ",
+                                   it->status().ToString());
+    }
+    if (!it->Valid()) {
+      return Status::OK();
+    }
+    // DeleteRange excludes its upper bound. Keys use bytewise ordering.
+    auto end = it->key().ToString();
+    end.push_back('\0');
+    auto rs = ctx_.db_->DeleteRange(ctx_.write_opts_, cf_ranges_, "", end);
+    if (!rs.ok()) {
+      return Status::InternalError("Failed to clear ranges: ", rs.ToString());
+    }
+    return Status::OK();
+  };
+  if (auto status = clear_ranges(); !status.ok()) {
     return status;
-  }
-  cf_ranges_ = ctx_.get_cf(cf_name_ranges());
-  if (!cf_ranges_) {
-    LOG_ERROR("Failed to get column families for %s", id().c_str());
-    return Status::InternalError();
   }
 
   // TODO: make them configurable
@@ -398,14 +414,8 @@ Status InvertedColumnIndexer::generate_statistical_indexes(
     LOG_DEBUG(
         "Drop range index in %s, range_slot_count[%ld] vs term_count[%ld].",
         id().c_str(), num_range_slot_created, term_count);
-    if (auto status = ctx_.reset_cf(cf_name_ranges()); !status.ok()) {
-      LOG_ERROR("Failed to drop range index: %s", status.c_str());
+    if (auto status = clear_ranges(); !status.ok()) {
       return status;
-    }
-    cf_ranges_ = ctx_.get_cf(cf_name_ranges());
-    if (!cf_ranges_) {
-      LOG_ERROR("Failed to get cf_ranges for %s", id().c_str());
-      return Status::InternalError();
     }
   }
 
@@ -458,13 +468,20 @@ Status InvertedColumnIndexer::seal(const std::atomic<bool> *stop_flag) {
     return status;
   }
 
-  rocksdb::WriteBatch batch;
   std::unique_ptr<InvertedRangeCache> cache;
   if (enable_range_optimization_) {
     status = generate_statistical_indexes(stop_flag);
     if (!status.ok()) {
       LOG_ERROR("Failed to generate statistical indexes in %s", id().c_str());
       return status;
+    }
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+      return Status::Cancelled();
+    }
+    // The default CF can persist the seal marker independently of ranges.
+    // Readers that see the marker must find the complete set of ranges.
+    if (auto rs = ctx_.db_->Flush(ctx_.flush_opts_, cf_ranges_); !rs.ok()) {
+      return Status::InternalError("Failed to flush ranges: ", rs.ToString());
     }
     status =
         InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
@@ -474,19 +491,31 @@ Status InvertedColumnIndexer::seal(const std::atomic<bool> *stop_flag) {
                 status.c_str());
       return status;
     }
+    rocksdb::WriteBatch batch;
     auto rs = cache ? cache->store(batch, cf_cdf_, field_.name())
                     : InvertedRangeCache::Delete(batch, cf_cdf_, field_.name());
     if (!rs.ok()) {
       return Status::InternalError("Failed to update range prefixes: ",
                                    rs.ToString());
     }
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+      return Status::Cancelled();
+    }
+    // WAL is disabled and column families can flush independently. The
+    // marker must never outlive the statistics and prefixes it publishes.
+    rs = ctx_.db_->Write(ctx_.write_opts_, &batch);
+    if (!rs.ok()) {
+      return Status::InternalError("Failed to write range prefixes: ",
+                                   rs.ToString());
+    }
+    rs = ctx_.db_->Flush(ctx_.flush_opts_, cf_cdf_);
+    if (!rs.ok()) {
+      return Status::InternalError("Failed to flush range statistics: ",
+                                   rs.ToString());
+    }
   }
 
-  auto rs = batch.Put(key_sealed(), "sealed");
-  if (!rs.ok()) {
-    return Status::InternalError("Failed to add seal marker: ", rs.ToString());
-  }
-  rs = ctx_.db_->Write(ctx_.write_opts_, &batch);
+  auto rs = ctx_.db_->Put(ctx_.write_opts_, key_sealed(), "sealed");
   if (!rs.ok()) {
     LOG_ERROR("Failed to seal %s: %s", id().c_str(), rs.ToString().c_str());
     return Status::InternalError("Failed to persist sealed index: ",

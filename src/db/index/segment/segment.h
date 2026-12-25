@@ -103,13 +103,18 @@ class Segment {
 
   virtual bool has_record() = 0;
 
+  // Only for a newly created, unpublished writer. Its predecessor can keep
+  // accepting inserts until the collection commits the switch.
+  virtual void set_initial_doc_id(uint64_t min_doc_id) = 0;
+
   // True when dump() has already persisted a seal marker on at least one
   // column indexer, so the segment cannot accept further writes.
   virtual bool has_sealed_indexer() const {
     return false;
   }
 
-  // True after dump() has completed sealing all indexers for this segment.
+  // True after dump() has completed. An optimize may still need to seal
+  // the deferred inverted index after switching writers.
   virtual bool is_dumped() const {
     return false;
   }
@@ -303,7 +308,9 @@ class Segment {
   virtual Status flush() = 0;
   virtual Status sync_wal() = 0;
 
-  virtual Status dump() = 0;
+  // With an output pointer, checkpoint the inverted index but leave its
+  // optional statistics and compaction to the caller after the writer switch.
+  virtual Status dump(InvertedIndexer::Ptr *deferred_invert_seal = nullptr) = 0;
 
   // Drops the writing forward block under the exclusive segment lock. Callers
   // must use this instead of meta()->remove_writing_forward_block(): readers

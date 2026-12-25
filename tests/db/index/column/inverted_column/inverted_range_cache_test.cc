@@ -96,9 +96,19 @@ class ReadCounter : public rocksdb::StackableDB {
     return StackableDB::Write(options, batch);
   }
 
+  using StackableDB::Flush;
+  rocksdb::Status Flush(const rocksdb::FlushOptions &options,
+                        rocksdb::ColumnFamilyHandle *cf) override {
+    if (fail_cdf_flush && cf && cf->GetName() == INVERT_CDF) {
+      return rocksdb::Status::IOError("injected CDF flush failure");
+    }
+    return StackableDB::Flush(options, cf);
+  }
+
   std::optional<std::string> fail_get_key;
   std::string fail_iterator_cf;
   bool fail_next_write{false};
+  bool fail_cdf_flush{false};
   std::atomic<size_t> reads{0};
   std::atomic<size_t> term_gets{0};
   std::atomic<size_t> term_iters{0};
@@ -490,6 +500,31 @@ TEST_F(InvertedRangeCacheTest, FailedSealWriteDoesNotPublishAndCanBeRetried) {
   reopen();
   ASSERT_NE(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
+}
+
+
+TEST_F(InvertedRangeCacheTest, CdfFlushFailureKeepsSealUnpublished) {
+  create();
+  const auto data = values();
+  {
+    auto original = std::move(context_.db_);
+    auto db = std::make_unique<ReadCounter>(original.get());
+    db->fail_cdf_flush = true;
+    context_.db_ = std::move(db);
+    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+    auto status = column_->seal();
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.message().find("injected CDF flush failure"),
+              std::string::npos);
+  }
+  EXPECT_FALSE(column_->is_sealed());
+  std::string value;
+  EXPECT_TRUE(
+      context_.db_->Get({}, "value" + INVERT_KEY_SEALED, &value).IsNotFound());
+  ASSERT_TRUE(column_->seal().ok());
+  reopen();
+  ASSERT_NE(cached_range(column_), nullptr);
+  verify(data, {-1, 0, 1}, Raw);
 }
 
 
