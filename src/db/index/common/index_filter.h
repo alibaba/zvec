@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
 
 namespace zvec {
@@ -38,6 +39,25 @@ class IndexFilter {
    * @return false if the document is not filtered (should be included)
    */
   virtual bool is_filtered(uint64_t id) const = 0;
+
+  /**
+   * Count how many of `ids` are filtered out.
+   *
+   * The default implementation calls is_filtered() per id. Subclasses backed by
+   * a shared structure (e.g. the delete-store bitmap) can override this to do a
+   * single lock acquisition / batch lookup instead of one per id.
+   *
+   * @return number of ids for which is_filtered() is true
+   */
+  virtual uint64_t count_filtered(const std::vector<uint64_t> &ids) const {
+    uint64_t count = 0;
+    for (auto id : ids) {
+      if (is_filtered(id)) {
+        ++count;
+      }
+    }
+    return count;
+  }
 };
 
 class EasyIndexFilter : public IndexFilter {

@@ -885,16 +885,11 @@ uint64_t SegmentImpl::doc_count_snapshot() const {
 }
 
 uint64_t SegmentImpl::doc_count(const IndexFilter::Ptr filter) {
-  uint64_t doc_count = doc_ids_.size();
-  if (filter) {
-    for (const auto &doc_id : doc_ids_) {
-      if (filter->is_filtered(doc_id)) {
-        doc_count--;
-      }
-    }
+  uint64_t total = doc_ids_.size();
+  if (!filter) {
+    return total;
   }
-
-  return doc_count;
+  return total - filter->count_filtered(doc_ids_);
 }
 
 bool SegmentImpl::has_record() {
