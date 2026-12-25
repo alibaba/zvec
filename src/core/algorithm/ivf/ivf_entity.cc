@@ -1088,31 +1088,38 @@ void IVFPqHeap::push_block(const uint64_t *keys, const float *scores,
                            size_t count) {
   size_t i = 0;
 #if defined(AILEGO_ARM64_NEON) && !defined(__AARCH64EB__)
-  while (i < count && !full()) {
-    if (scores[i] <= threshold_ && keys[i] != kInvalidKey)
-      emplace(keys[i], scores[i]);
-    ++i;
+  if (!full()) {
+    auto &heap = mutable_container();
+    const size_t target = limit();
+    while (i < count && heap.size() < target) {
+      if (scores[i] <= threshold_ && keys[i] != kInvalidKey) {
+        heap.emplace_back(keys[i], scores[i]);
+        std::push_heap(heap.begin(), heap.end());
+      }
+      ++i;
+    }
   }
   // After the heap fills the bound can only tighten. Visit surviving lanes
   // in posting order, rechecking the bound after each replacement.
   if (full()) {
-    auto &hits = mutable_container();
+    auto *const hits = mutable_container().data();
+    const size_t n = size();
     for (; i + 16 <= count; i += 16) {
       // For small top-k most blocks contribute no hits. A numeric min
       // ignores NaNs, which must never hide a valid candidate.
-      if (limit() <= 32 && i + 32 <= count) {
+      if (n <= 32 && i + 32 <= count) {
         const auto *p = scores + i;
         auto min8 = [](const float *x) {
           return vminnmq_f32(vld1q_f32(x), vld1q_f32(x + 4));
         };
         const auto m0 = vminnmq_f32(min8(p), min8(p + 8));
         const auto m1 = vminnmq_f32(min8(p + 16), min8(p + 24));
-        if (vminnmvq_f32(vminnmq_f32(m0, m1)) >= front().score()) {
+        if (vminnmvq_f32(vminnmq_f32(m0, m1)) >= hits[0].score()) {
           i += 16;
           continue;
         }
       }
-      const auto bound = vdupq_n_f32(front().score());
+      const auto bound = vdupq_n_f32(hits[0].score());
       auto mask8 = [&](const float *p) {
         return vcombine_u16(vmovn_u32(vcltq_f32(vld1q_f32(p), bound)),
                             vmovn_u32(vcltq_f32(vld1q_f32(p + 4), bound)));
@@ -1125,8 +1132,24 @@ void IVFPqHeap::push_block(const uint64_t *keys, const float *scores,
           vget_lane_u64(vreinterpret_u64_u8(bits), 0) & 0x1111111111111111ULL;
       while (mask) {
         const size_t j = i + ailego_ctz64(mask) / 4;
-        if (scores[j] < front().score() && keys[j] != kInvalidKey) {
-          replace_heap(hits.begin(), hits.end(), IVFPqHit(keys[j], scores[j]));
+        if (scores[j] < hits[0].score() && keys[j] != kInvalidKey) {
+          // Comparing the two child scores before indexing the winner
+          // avoids a dependent reload of the score at each heap level.
+          const IVFPqHit value(keys[j], scores[j]);
+          size_t hole = 0;
+          while (2 * hole + 2 < n) {
+            const size_t left = 2 * hole + 1;
+            const float a = hits[left].score(), b = hits[left + 1].score();
+            const size_t child = left + (a < b);
+            if (!(value.score() < std::max(a, b))) break;
+            hits[hole] = hits[child];
+            hole = child;
+          }
+          if (2 * hole + 2 == n && value < hits[n - 1]) {
+            hits[hole] = hits[n - 1];
+            hole = n - 1;
+          }
+          hits[hole] = value;
         }
         mask &= mask - 1;
       }

@@ -16,6 +16,7 @@
 #include <optional>
 #include <zvec/ailego/container/heap.h>
 #include <zvec/ailego/internal/platform.h>
+#include "deferred_candidate_order.h"
 #include "ivf_entity.h"
 #include "ivf_utility.h"
 
@@ -24,7 +25,8 @@ namespace core {
 
 /*! IVF Searcher Context
  */
-class IVFSearcherContext : public IndexSearcher::Context {
+class IVFSearcherContext : public IndexSearcher::Context,
+                           public DeferredCandidateOrder {
  public:
   IVFSearcherContext(const IVFEntity::Pointer &ivf_entity,
                      IndexSearcher::Context::Pointer &centroid_ctx)
@@ -248,6 +250,17 @@ class IVFSearcherContext : public IndexSearcher::Context {
 #endif
   }
 
+  // The compact refiner can consume heap order when the winning exact
+  // scores are distinct. Restore the normal candidate order on a tie.
+  void restore_pq_order(std::vector<uint64_t> &keys) override {
+    if (!order_pending_) return;
+    pq_heap_.sort();
+    pq_heap_.sort();
+    keys.clear();
+    for (const auto &hit : pq_heap_) keys.push_back(hit.key());
+    order_pending_ = false;
+  }
+
   // Both the streamer and the read-only searcher scan lists in centroid order.
   int scan_lists(uint32_t q, const void *query,
                  std::vector<uint64_t> *keys = nullptr,
@@ -279,6 +292,12 @@ class IVFSearcherContext : public IndexSearcher::Context {
     if (pq) {
       // Keep both ordering steps of the generic path. Sorting only at the
       // output boundary changes the order of tied PQ distances.
+      if (defer_order_ && keys && !scores && pq->size() <= topk_) {
+        keys->reserve(pq->size());
+        for (const auto &hit : *pq) keys->push_back(hit.key());
+        order_pending_ = true;
+        return 0;
+      }
       pq->sort();
       return topk_to_result(q, *pq, keys, scores);
     }

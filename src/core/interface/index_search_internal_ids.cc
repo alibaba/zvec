@@ -14,11 +14,13 @@
 
 #include <algorithm>
 #include <limits>
+#include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/diskann/diskann_read_memory.h"
 #include "algorithm/flat/flat_streamer.h"
+#include "algorithm/ivf/deferred_candidate_order.h"
 
 namespace zvec::core_interface {
 
@@ -200,7 +202,14 @@ int Index::_search_refine_internal_ids(
   core::IndexQueryMeta query_meta;
   ret = _prepare_dense_query(vector_data, &coarse_query_storage, &query,
                              &query_meta);
+  auto *ivf = param_.index_type == IndexType::kIVF
+                  ? dynamic_cast<core::DeferredCandidateOrder *>(context.get())
+                  : nullptr;
   if (ret == 0) {
+    if (ivf) ivf->defer_pq_order(true);
+    AILEGO_DEFER([&] {
+      if (ivf) ivf->defer_pq_order(false);
+    });
     ret =
         _execute_dense_search(query, query_meta, search_param, context, &keys);
   }
@@ -222,7 +231,8 @@ int Index::_search_refine_internal_ids(
         int fast_status = core::IndexError_NotImplemented;
         auto run_fast = [&](int64_t *ids, float *scores) {
           fast_status = flat->search_by_p_keys_fast(
-              query, keys, ids, scores, topk, query_meta, reference_context);
+              query, keys, ids, scores, topk, query_meta, reference_context,
+              ivf && ivf->order_pending());
           if (fast_status != 0 || !scores) return fast_status;
           return reference->_normalize_buffer_scores(vector_data, ids, scores,
                                                      topk, is_diskann());
@@ -253,6 +263,7 @@ int Index::_search_refine_internal_ids(
           // with the ordinary refiner instead of repeating the entire search.
           reference_context->reset();
           std::vector<std::vector<uint64_t>> candidates(1);
+          if (ivf) ivf->restore_pq_order(keys);
           candidates[0].swap(keys);
           thread_local SearchResult result;
           ret = reference->_refine_dense_candidates(vector_data, search_param,

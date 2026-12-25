@@ -40,6 +40,7 @@ from .param import (
     IndexOption,
     InvertIndexParam,
     IVFIndexParam,
+    IVFQueryParam,
     IvfRabitqIndexParam,
     OptimizeOption,
 )
@@ -662,6 +663,33 @@ class Collection:
             if queries is not None:
                 raise ValueError("Cannot specify both 'queries' and 'vectors'.")
             queries = vectors
+
+        # Single dense IVF query with just document IDs and scores. The
+        # binding falls back for inputs that require NumPy conversion.
+        if (
+            type(queries) is Query
+            and isinstance(queries.param, IVFQueryParam)
+            and queries.id is None
+            and queries.fts is None
+            and type(queries.field_name) is str
+            and queries.field_name.strip()
+            and queries.has_vector()
+            and not include_vector
+            and not filter
+            and reranker is None
+            and type(output_fields) is list
+            and not output_fields
+            and self._obj is not None
+        ):
+            hits = self._obj._QueryFloatHits(
+                self._schema._get_object(),
+                queries.field_name,
+                queries.vector,
+                queries.param,
+                topk,
+            )
+            if hits is not None:
+                return Doc._from_hits(hits)
 
         ctx = QueryContext(
             topk=topk,
