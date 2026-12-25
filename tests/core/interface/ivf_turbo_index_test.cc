@@ -215,12 +215,16 @@ TEST_P(IVFTurboIndexTest, AddTrainSearchFetchAndReopenWithDefaultQuantizer) {
 }
 
 TEST_P(IVFTurboIndexTest, MergeDecodesSourceVectorsBeforeRebuilding) {
-  auto source =
-      IndexFactory::CreateAndInitIndex(*param(std::get<0>(GetParam())));
+  // Builder-backed indexes collect and merge document rows in either mode.
+  auto source_param = param(std::get<0>(GetParam()));
+  source_param->use_id_map = true;
+  auto source = IndexFactory::CreateAndInitIndex(*source_param);
   ASSERT_NE(nullptr, source);
   ASSERT_EQ(0, source->open(path_, {StorageOptions::StorageType::kMMAP, true}));
   populate(source.get());
-  auto target = IndexFactory::CreateAndInitIndex(*param(QuantizerType::kNone));
+  auto target_param = param(QuantizerType::kNone);
+  target_param->use_id_map = true;
+  auto target = IndexFactory::CreateAndInitIndex(*target_param);
   ASSERT_NE(nullptr, target);
   ASSERT_EQ(0, target->open(path_ + ".merged",
                             {StorageOptions::StorageType::kMMAP, true}));
@@ -327,6 +331,95 @@ void CheckLegacyFp32File(bool half_postings) {
             std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
   ASSERT_EQ(0, index->close());
   test_util::RemoveTestFiles(path);
+}
+
+TEST(IVFTurboCompatibility, RejectsLiveUniformRowsWithoutReformer) {
+  constexpr uint32_t dim = 64, count = 16;
+  const auto mmap = StorageOptions::StorageType::kMMAP;
+  const std::string raw_path = "ivf_uniform_raw.index";
+  const std::string live_path = "ivf_uniform_live.index";
+  const std::string empty_path = "ivf_uniform_empty.index";
+  const std::string other_path = "ivf_uniform_other.index";
+  auto cleanup = [&] {
+    for (const auto &path : {raw_path, live_path, empty_path, other_path})
+      test_util::RemoveTestFiles(path);
+  };
+  cleanup();
+  AILEGO_DEFER(cleanup);
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous_capacity = pool.capacity();
+  AILEGO_DEFER([&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+  ASSERT_EQ(0, pool.init(256UL * 1024 * 1024));
+
+  const auto raw_param = FlatIndexParamBuilder()
+                             .with_dimension(dim)
+                             .with_data_type(DataType::DT_FP32)
+                             .build();
+  const auto uniform_param =
+      IVFIndexParamBuilder()
+          .with_dimension(dim)
+          .with_data_type(DataType::DT_FP32)
+          .with_n_list(1)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kUniformUint8))
+          .build();
+  auto raw = IndexFactory::CreateAndInitIndex(*raw_param);
+  auto writer = IndexFactory::CreateAndInitIndex(*uniform_param);
+  auto empty = IndexFactory::CreateAndInitIndex(*uniform_param);
+  ASSERT_NE(nullptr, raw);
+  ASSERT_NE(nullptr, writer);
+  ASSERT_NE(nullptr, empty);
+  ASSERT_EQ(0, raw->open(raw_path, {mmap, true}));
+  std::array<float, dim> row{};
+  for (uint32_t i = 0; i < count; ++i) {
+    row[i] = static_cast<float>(i + 1);
+    ASSERT_EQ(0, raw->add({DenseVector{row.data()}}, i));
+  }
+  ASSERT_EQ(0, raw->add({NullVector{}}, count + 1));
+  ASSERT_EQ(0, writer->open(live_path, {mmap, true}));
+  ASSERT_EQ(0, writer->merge({raw}, {}));
+  const auto query = IVFQueryParamBuilder().with_topk(1).with_nprobe(1).build();
+  const VectorData vector{DenseVector{row.data()}};
+  SearchResult result;
+  ASSERT_EQ(0, writer->search(vector, query, &result));
+  ASSERT_EQ(1U, result.doc_list_.size());
+  const auto best_key = result.doc_list_.front().key();
+
+  // A second file was trained on a different range. Opening it must not
+  // borrow the current reader's scale and bias or retire that reader.
+  auto other = IndexFactory::CreateAndInitIndex(*uniform_param);
+  ASSERT_NE(nullptr, other);
+  ASSERT_EQ(0, other->open(other_path, {mmap, true}));
+  std::array<float, dim> outlier;
+  outlier.fill(10000.0f);
+  ASSERT_EQ(0, raw->add({DenseVector{outlier.data()}}, count + 2));
+  ASSERT_EQ(0, other->merge({raw}, {}));
+  ASSERT_EQ(0, other->close());
+  EXPECT_EQ(core::IndexError_Mismatch,
+            writer->open(other_path, {mmap, false, true}));
+  EXPECT_EQ(count, writer->get_vector_count());
+  ASSERT_EQ(0, writer->search(vector, query, &result));
+  ASSERT_EQ(1U, result.doc_list_.size());
+  EXPECT_EQ(best_key, result.doc_list_.front().key());
+  ASSERT_EQ(0, writer->close());
+  ASSERT_EQ(0, raw->close());
+
+  ASSERT_EQ(0, empty->open(empty_path, {mmap, true}));
+  ASSERT_EQ(0, empty->add({NullVector{}}, 2));
+  ASSERT_EQ(0, empty->train());
+  ASSERT_EQ(0, empty->close());
+  for (auto storage : {mmap, StorageOptions::StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    auto reader = IndexFactory::CreateAndInitIndex(*uniform_param);
+    ASSERT_NE(nullptr, reader);
+    ASSERT_EQ(0, reader->open(empty_path, {storage, false, true}));
+    EXPECT_EQ(core::IndexError_Mismatch,
+              reader->open(live_path, {storage, false, true}));
+    EXPECT_EQ(3U, reader->get_slot_count());
+    EXPECT_EQ(0U, reader->get_vector_count());
+    ASSERT_EQ(0, reader->search(vector, query, &result));
+    EXPECT_TRUE(result.doc_list_.empty());
+    EXPECT_EQ(0, reader->close());
+  }
 }
 
 TEST(IVFTurboCompatibility, ReopensLegacyFp32File) {
@@ -502,7 +595,13 @@ TEST(IVFTurboCompatibility, ReopensLegacyInt8AndMergesWithTurbo) {
   filter.set(
       [removed_key = removed_key](uint64_t key) { return key == removed_key; });
   ASSERT_EQ(0, target->merge({legacy, turbo}, filter));
-  EXPECT_EQ(count * 2 - 1, target->get_doc_count());
+  // The second source reserves its leading count empty slots during merge.
+  EXPECT_EQ(count * 3 - 1, target->get_slot_count());
+  EXPECT_EQ(count * 2 - 1, target->get_vector_count());
+  VectorDataBuffer hole;
+  EXPECT_NE(0, target->fetch(count - 1, &hole));
+  EXPECT_NE(0, target->fetch(count * 2 - 2, &hole));
+  EXPECT_EQ(0, target->fetch(count * 2 - 1, &hole));
   SearchResult merged_result;
   ASSERT_EQ(
       0, target->search(
@@ -808,8 +907,8 @@ INSTANTIATE_TEST_SUITE_P(
 
 void CheckTrainedIVF(core::IVFBuilder &builder, const std::string &path,
                      const std::string &key, const float *row,
-                     const core::IndexQueryMeta &query_meta,
-                     uint64_t expected, bool nested = false) {
+                     const core::IndexQueryMeta &query_meta, uint64_t expected,
+                     bool nested = false) {
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   ASSERT_NE(nullptr, dumper);
   ASSERT_EQ(0, dumper->create(path));
@@ -1461,9 +1560,8 @@ TEST(IVFTraining, KmeansMultiThreadFallbackAcrossPageBoundaryInputs) {
       test_util::RemoveTestFiles(path);
       auto index = IndexFactory::CreateAndInitIndex(*param);
       ASSERT_NE(nullptr, index);
-      ASSERT_EQ(0,
-                index->open(path, {StorageOptions::StorageType::kBufferPool,
-                                   true}));
+      ASSERT_EQ(0, index->open(
+                       path, {StorageOptions::StorageType::kBufferPool, true}));
       std::vector<float> row(dim, 0.0f);
       for (uint32_t i = 0; i < kCount; ++i) {
         row[0] = static_cast<float>(i + 1);
@@ -2022,6 +2120,7 @@ TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {
       ASSERT_EQ(core::IndexError_NoMemory,
                 fault.run([&] { return index->train(); }));
       EXPECT_EQ(kPqCount, index->get_doc_count());
+      EXPECT_EQ(kPqCount, index->get_vector_count());
       EXPECT_EQ(core::IndexError_NoReady, index->flush());
 
       // An empty mmap HNSW target inspects source metadata before merging.
@@ -2050,9 +2149,11 @@ TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {
       EXPECT_EQ(core::IndexError_NoMemory, index->train());
       EXPECT_FALSE(index->is_trained());
       EXPECT_EQ(kPqCount, index->get_doc_count());
+      EXPECT_EQ(kPqCount, index->get_vector_count());
     }
     ASSERT_EQ(0, index->train());
     ASSERT_EQ(kPqCount, index->get_doc_count());
+    EXPECT_EQ(kPqCount, index->get_vector_count());
     ASSERT_EQ(0, index->close());
     EXPECT_EQ(baseline, pool.external_used());
     {

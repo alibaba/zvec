@@ -20,14 +20,11 @@
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/ailego/utility/time_helper.h>
-#include "algorithm/flat/flat_utility.h"
-#include "algorithm/hnsw_rabitq/hnsw_rabitq_params.h"
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
 #if RABITQ_SUPPORTED
 #include "algorithm/hnsw_rabitq/hnsw_rabitq_streamer.h"
 #include "algorithm/hnsw_rabitq/rabitq_converter.h"
 #endif
-#include "algorithm/hnsw/hnsw_params.h"
 #include "zvec/ailego/logger/logger.h"
 #include "zvec/core/framework/index_dumper.h"
 #include "zvec/core/framework/index_factory.h"
@@ -37,6 +34,7 @@
 #include "zvec/core/framework/index_streamer.h"
 #include "index_meta_helper.h"
 #include "meta_segment_common.h"
+#include "streamer_insert.h"
 #include "vecs_index_holder.h"
 
 #ifdef __clang__
@@ -338,7 +336,6 @@ int dump_taglist(IndexDumper::Pointer dumper, size_t num_vecs,
 
 int do_build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
                                 uint32_t thread_count) {
-  int ret;
   ailego::ThreadPool pool(thread_count, false);
   thread_count = static_cast<uint32_t>(pool.count());
   std::atomic<size_t> finished{0};
@@ -362,29 +359,11 @@ int do_build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
   uint32_t keep_docs = sparse_holder->count() - sparse_holder->start_cursor();
 
 
-  std::function<int(uint64_t, const uint32_t, const uint32_t *, const void *,
-                    const IndexQueryMeta &, IndexContext::Pointer &)>
-      add_to_streamer_sparse = [&](uint64_t pkey, const uint32_t sparse_count,
-                                   const uint32_t *sparse_indices,
-                                   const void *sparse_query,
-                                   const IndexQueryMeta &query_meta,
-                                   IndexContext::Pointer &context) -> int {
-    return streamer->add_impl(pkey, sparse_count, sparse_indices, sparse_query,
-                              query_meta, context);
-  };
-  if (g_disable_id_map) {
-    add_to_streamer_sparse = [&](uint64_t pkey, const uint32_t sparse_count,
-                                 const uint32_t *sparse_indices,
-                                 const void *sparse_query,
-                                 const IndexQueryMeta &query_meta,
-                                 IndexContext::Pointer &context) -> int {
-      return streamer->add_with_id_impl(static_cast<uint32_t>(pkey),
-                                        sparse_count, sparse_indices,
-                                        sparse_query, query_meta, context);
-    };
-  }
+  auto add_to_streamer_sparse =
+      MakeStreamerInsert(*streamer, !g_disable_id_map);
 
   auto do_build = [&](size_t idx) {
+    int ret;
     AILEGO_DEFER([&]() {
       std::lock_guard<std::mutex> latch(mutex);
       cond.notify_one();
@@ -411,7 +390,7 @@ int do_build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
         if (ret != 0) {
           LOG_ERROR("Failed to convert sparse vector for %s",
                     IndexError::What(ret));
-          errcode = ret;
+          if (!error.exchange(true)) errcode = ret;
           return;
         }
         ret = add_to_streamer_sparse(key, sparse_holder->get_sparse_count(id),
@@ -455,20 +434,12 @@ int do_build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
     std::unique_lock<std::mutex> lk(mutex);
     cond.wait_until(
         lk, std::chrono::system_clock::now() + std::chrono::seconds(15));
-    if (error.load(std::memory_order_acquire)) {
-      LOG_ERROR("Failed to build index while waiting finish");
-      return errcode;
-    }
+    if (error.load(std::memory_order_acquire)) break;
     LOG_INFO("Built cnt %zu, finished percent %.3f%%", finished.load(),
              finished.load() * 100.0f / sparse_holder->count());
   }
-  if (error.load(std::memory_order_acquire)) {
-    LOG_ERROR("Failed to build index while waiting finish");
-    return errcode;
-  }
   pool.wait_finish();
-
-  return 0;
+  return errcode;
 }
 
 int build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
@@ -518,9 +489,7 @@ int build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
   auto meta = streamer->meta();
 
   LOG_DEBUG("thread count: %zu, retrieval_mode: sparse", thread_count);
-  do_build_sparse_by_streamer(streamer, thread_count);
-
-  return 0;
+  return do_build_sparse_by_streamer(streamer, thread_count);
 }
 
 int do_build_by_streamer(
@@ -563,21 +532,7 @@ int do_build_by_streamer(
   const size_t keep_docs = holder->count();
   const size_t end_cursor = holder->end_cursor();
 
-  std::function<int(uint64_t, const void *, const IndexQueryMeta &,
-                    IndexContext::Pointer &)>
-      add_to_streamer = [&](uint64_t pkey, const void *query,
-                            const IndexQueryMeta &query_meta,
-                            IndexContext::Pointer &context) -> int {
-    return streamer->add_impl(pkey, query, query_meta, context);
-  };
-  if (g_disable_id_map) {
-    add_to_streamer = [&](uint64_t pkey, const void *query,
-                          const IndexQueryMeta &query_meta,
-                          IndexStreamer::Context::Pointer &context) -> int {
-      return streamer->add_with_id_impl(static_cast<uint32_t>(pkey), query,
-                                        query_meta, context);
-    };
-  }
+  auto add_to_streamer = MakeStreamerInsert(*streamer, !g_disable_id_map);
 
   // Declare the pool after every object captured by worker tasks. Destruction
   // is reversed, so an early return joins active workers before their captured
@@ -1046,6 +1001,9 @@ int do_build_sparse(YAML::Node &config_root, YAML::Node &config_common) {
     return -1;
   }
 
+  if (config_common["DisableIdMap"])
+    SetStreamerIdMap(params, !g_disable_id_map);
+
   // INIT
   int ret =
       builder ? builder->init(meta, params) : streamer->init(meta, params);
@@ -1286,14 +1244,8 @@ int do_build(YAML::Node &config_root, YAML::Node &config_common) {
     LOG_ERROR("Failed to prepare params");
     return -1;
   }
-  std::vector<std::string> id_map_param_list = {
-      PARAM_HNSW_STREAMER_USE_ID_MAP,
-      PARAM_FLAT_USE_ID_MAP,
-      PARAM_HNSW_RABITQ_STREAMER_USE_ID_MAP,
-  };
-  for (auto &param : id_map_param_list) {
-    params.set(param, !g_disable_id_map);
-  }
+  if (config_common["DisableIdMap"])
+    SetStreamerIdMap(params, !g_disable_id_map);
   // Pass original dimension for Cosine support (before converter modifies it)
   params.set(PARAM_RABITQ_GENERAL_DIMENSION, input_meta.dimension());
 

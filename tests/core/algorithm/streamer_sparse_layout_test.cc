@@ -194,6 +194,21 @@ TEST(StreamerLayoutGrowth, SparseInstanceCreatesNativeLayoutAfterForeignOpen) {
   EXPECT_EQ(0, reopened.close());
 }
 
+TEST(StreamerLayoutGrowth, FailedSparseBackfillKeepsEmptySlot) {
+  CheckFailedHnswBackfill<HnswSparseStreamerEntity>(
+      [](auto &entity, const IndexStorage::Pointer &storage) {
+        entity.set_use_id_map(false);
+        int ret = InitSparseLayoutEntity(entity);
+        return ret ? ret : entity.open(storage, false);
+      },
+      [](auto &e, uint32_t id) {
+        return e.add_vector_with_id(0, id, {}, 0, true);
+      },
+      [](auto &e, uint32_t id) {
+        return e.add_vector_with_id(1, id, SparseLayoutVector(id), 128);
+      });
+}
+
 TEST(StreamerLayoutGrowth, SparseNeighborsDoNotConsumeReaderPadding) {
   auto storage = std::make_shared<LayoutTestStorage>();
   storage->physical_page = 65536;

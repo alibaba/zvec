@@ -88,10 +88,16 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
 
   diskann_id_t get_id(diskann_key_t key) const override;
   diskann_key_t get_key(diskann_id_t id) const override;
+  //! Physical addressable slots, including NULL gaps (compact + mapping).
+  size_t slot_count() const override {
+    return slot_count_;
+  }
+  int read_slot_id(size_t slot, diskann_id_t *id) const override;
   int read_key(diskann_id_t id, diskann_key_t *key) const override;
   int find_id(diskann_key_t key, diskann_id_t *id) const override;
 
  private:
+  int read_mapping_id(size_t rank, diskann_id_t *id) const;
   IndexStorage::Pointer storage_{};
 
   SegmentPointer meta_segment_{nullptr};
@@ -104,6 +110,7 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
 
   IndexMeta meta_;
   bool legacy_pq_layout_{false};
+  size_t slot_count_{0};
   bool uses_buffer_pool_{false};
 
   //! Shared so that clone() stays cheap for every search context.

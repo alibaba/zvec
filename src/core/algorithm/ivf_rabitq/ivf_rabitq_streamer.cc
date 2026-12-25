@@ -21,6 +21,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/interface/constants.h>
+#include "algorithm/ivf/ivf_params.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_helper.h"
@@ -215,6 +216,10 @@ IndexProvider::Pointer IvfRabitqStreamer::create_provider() const {
     return Provider::Pointer();
   }
   return Provider::Pointer(provider);
+}
+
+size_t IvfRabitqStreamer::vector_count() const {
+  return state_ == STATE_LOADED ? entity_->total_vector_count() : 0;
 }
 
 const void *IvfRabitqStreamer::get_vector(uint64_t /*key*/) const {
@@ -549,13 +554,11 @@ int IvfRabitqStreamer::search_bf_by_p_keys_impl(
 
     std::map<uint32_t, std::vector<uint32_t>> cluster_ids;
     for (uint64_t key : p_keys[q]) {
-      if (filter.is_valid() && filter(key)) {
-        continue;
-      }
-      const uint32_t id = entity_->key_to_id(key);
-      if (id == std::numeric_limits<uint32_t>::max()) {
-        continue;
-      }
+      if (key == std::numeric_limits<uint64_t>::max()) continue;
+      uint32_t id;
+      ret = entity_->key_to_id(key, &id);
+      if (ret != 0) return ret;
+      if (id == UINT32_MAX || (filter.is_valid() && filter(key))) continue;
       const uint32_t cluster_id = entity_->get_cluster_id(id);
       if (cluster_id == std::numeric_limits<uint32_t>::max()) {
         continue;

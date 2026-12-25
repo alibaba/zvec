@@ -13,17 +13,14 @@
 // limitations under the License.
 
 #include <memory>
-#include <mutex>
 #include <string>
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/interface/index.h>
 #if DISKANN_SUPPORTED
 #include "algorithm/diskann/diskann_params.h"
-#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
-#include "holder_builder.h"
 #include "staged_index_publish.h"
 #endif
 
@@ -106,6 +103,7 @@ int DiskAnnIndex::create_and_init_streamer(const BaseIndexParam &param) {
   param_.max_degree = std::min(100, param_.max_degree);
   param_.list_size = std::min(100, param_.list_size);
   param_.pq_chunk_num = std::min(1024, param_.pq_chunk_num);
+  proxima_index_params_.set(core::PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, true);
   proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_MAX_DEGREE,
                             param_.max_degree);
   proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_LIST_SIZE,
@@ -224,7 +222,11 @@ int DiskAnnIndex::open(const std::string &file_path,
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     if (!streamer_) return core::IndexError_Runtime;
-    ret = streamer_->open(storage);
+    ret = open_empty_builder(storage);
+    if (ret == core::IndexError_NoExist) {
+      ret = streamer_->open(storage);
+      if (ret == 0) empty_builder_.reset();
+    }
     if (ret != 0) {
       LOG_ERROR("Failed to open streamer, path: %s", next_path.c_str());
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
@@ -245,8 +247,7 @@ int DiskAnnIndex::open(const std::string &file_path,
   build_stage_ = BuildStage::kCollecting;
   holder_.reset();
   buffered_input_ = std::move(input);
-  release_build_input();
-  doc_cache_ = DocCache(DocCache::allocator_type{budget_doc_cache});
+  reset_doc_cache(budget_doc_cache);
   commit_open_session(std::move(next_session));
   is_open_ = true;
   return 0;
@@ -255,50 +256,11 @@ int DiskAnnIndex::open(const std::string &file_path,
 }
 
 int DiskAnnIndex::generate_holder() {
-  if (buffered_input_) {
-    const int prepared = buffered_input_->prepare();
-    if (prepared != 0) return prepared;
-    core::IndexHolder::Pointer input = buffered_input_;
-    if (converter_) {
-      const int ret =
-          core::IndexConverter::TrainAndTransform(converter_, input);
-      const int read_status = buffered_input_->status();
-      if (read_status != 0) return read_status;
-      if (ret != 0) return ret;
-      input = converter_->result();
-      if (!input) return core::IndexError_Runtime;
-    }
-    holder_ = std::move(input);
-    return 0;
-  }
-  return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                              converter_, &holder_,
-                              doc_cache_.get_allocator().enabled());
+  return BatchIndex::generate_holder();
 }
 
-int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) try {
-  if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
-  if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
-    LOG_ERROR("this diskann index is trained or has a pending build");
-    return core::IndexError_Runtime;
-  }
-  if (!std::holds_alternative<DenseVector>(vector.vector)) {
-    LOG_ERROR("Invalid vector data");
-    return core::IndexError_Runtime;
-  }
-  const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  if (!dense_vector.data) return core::IndexError_InvalidArgument;
-  if (buffered_input_) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return buffered_input_->add(doc_id, dense_vector.data);
-  }
-  const size_t vec_bytes =
-      input_vector_meta_.dimension() * input_vector_meta_.unit_size();
-  std::lock_guard<std::mutex> lock(mutex_);
-  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, dense_vector.data,
-                       vec_bytes);
-} catch (const std::bad_alloc &) {
-  return core::IndexError_NoMemory;
+int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) {
+  return BatchIndex::add(vector, doc_id);
 }
 
 bool DiskAnnIndex::allow_deferred_dump_reads() const {
@@ -314,6 +276,8 @@ int DiskAnnIndex::train() try {
     if (ret != 0) return ret;
     ret = generate_holder();
     if (ret != 0) return ret;
+    if (holder_->count() == 0 && holder_->slot_count() != 0)
+      return persist_empty_builder(holder_->slot_count());
     ret = builder_->train(holder_);
     const int read_status = buffered_input_ ? buffered_input_->status() : 0;
     if (read_status != 0) return read_status;
@@ -368,7 +332,9 @@ int DiskAnnIndex::dump_and_open() {
     // The new index is now published on disk. Advance to kDumped and release
     // the build state and build input ownership chain before opening the
     // published output so buffer-pool cache admission sees the freed budget.
-    dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
+    dumped_counts_ =
+        DumpedCounts{static_cast<uint32_t>(builder_->slot_count()),
+                     static_cast<uint32_t>(builder_->stats().dumped_count())};
     build_stage_ = BuildStage::kDumped;
     builder_.reset();
     converter_.reset();
@@ -394,34 +360,17 @@ int DiskAnnIndex::dump_and_open() {
     if (ret != 0) return ret;
   }
   is_trained_ = true;
-  dumped_doc_count_.reset();
+  dumped_counts_.reset();
   return 0;
 }
 
 int DiskAnnIndex::_dense_fetch(const uint32_t doc_id,
                                VectorDataBuffer *vector_data_buffer) try {
-  if (is_trained_) {
-    return Index::_dense_fetch(doc_id, vector_data_buffer);
-  } else {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (build_stage_ == BuildStage::kDumped) {
-      return core::IndexError_NoReady;
-    }
-    if (buffered_input_) {
-      DenseVectorBuffer result;
-      const int ret = buffered_input_->fetch(doc_id, &result.data);
-      if (ret == 0) vector_data_buffer->vector_buffer = std::move(result);
-      return ret;
-    }
-    if (doc_id >= doc_cache_.size()) return core::IndexError_OutOfRange;
-    if (doc_cache_[doc_id].first == kInvalidKey)
-      return core::IndexError_NoExist;
-    DenseVectorBuffer dense_vector_buffer;
-    const auto &cached = doc_cache_[doc_id].second;
-    dense_vector_buffer.data.assign(cached.data(), cached.size());
-    vector_data_buffer->vector_buffer = std::move(dense_vector_buffer);
-    return 0;
-  }
+  if (!is_trained_) return fetch_build_input(doc_id, vector_data_buffer);
+  core::IndexStorage::MemoryBlock block;
+  int ret = streamer_->get_vector_by_key(doc_id, block);
+  if (ret != 0) return ret;
+  return _decode_dense_vector(block.data(), vector_data_buffer);
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -442,6 +391,7 @@ int DiskAnnIndex::_prepare_for_search(
     return core::IndexError_Unsupported;
   }
 
+  if (empty_builder_) return 0;
   context->set_topk(diskann_search_param->topk);
   context->set_fetch_vector(diskann_search_param->fetch_vector);
   if (diskann_search_param->filter) {
@@ -489,6 +439,7 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
   if (ret != 0) return ret;
   committed = true;
   previous_builder.reset();
+  if (empty_builder_) return 0;
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
   // The merge reads its supplied sources. Retain accepted direct input

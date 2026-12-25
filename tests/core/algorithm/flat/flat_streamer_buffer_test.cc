@@ -669,7 +669,9 @@ TEST_F(FlatStreamerTest, CrossPageOverwriteAndDumpBudgetAtomicity) {
   auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
   ASSERT_EQ(0, storage->init({}));
   ASSERT_EQ(0, storage->open(path, true));
-  ASSERT_EQ(0, streamer->init(wide_meta, {}));
+  Params positional;
+  positional.set(PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(wide_meta, positional));
   ASSERT_EQ(0, streamer->open(storage));
   auto ctx = streamer->create_context();
 
@@ -734,14 +736,11 @@ TEST_F(FlatStreamerTest, MMapOpenAndDisabledIdMapBudgetPolicy) {
   const auto restore =
       ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(prev_cap)); });
 
-  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
-  const std::array<uint64_t, 3> keys = {42u, 16392u, 7u};
   std::array<std::array<float, dim>, 3> rows;
   for (size_t i = 0; i < rows.size(); ++i)
     rows[i].fill(static_cast<float>(i + 1));
 
-  // 1) Disabled ID map: unique non-sequential appends, duplicate rejection,
-  // reopen, and exported FlatSearcher lookup.
+  // Write document rows with the ID map disabled and export for search.
   const std::string stream_path = dir_ + "no-id-map";
   const std::string dump_path = dir_ + "no-id-map.dumped";
   Params no_id_map;
@@ -754,16 +753,14 @@ TEST_F(FlatStreamerTest, MMapOpenAndDisabledIdMapBudgetPolicy) {
     ASSERT_EQ(0, str->init(*index_meta_ptr_, no_id_map));
     ASSERT_EQ(0, str->open(stg));
     auto ctx = str->create_context();
-    for (size_t i = 0; i < keys.size(); ++i) {
-      ASSERT_EQ(0, str->add_impl(keys[i], rows[i].data(), qmeta, ctx));
-    }
-    EXPECT_EQ(IndexError_Duplicate,
-              str->add_impl(16392u, rows[0].data(), qmeta, ctx));
+    const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+    for (uint32_t id = 0; id < rows.size(); ++id)
+      ASSERT_EQ(0, str->add_with_id_impl(id, rows[id].data(), qmeta, ctx));
+    ASSERT_EQ(0, str->flush(0));
     auto dumper = IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(dump_path));
     ASSERT_EQ(0, str->dump(dumper));
     ASSERT_EQ(0, dumper->close());
-    ctx.reset();
     ASSERT_EQ(0, str->close());
     ASSERT_EQ(0, stg->close());
   }
@@ -783,7 +780,7 @@ TEST_F(FlatStreamerTest, MMapOpenAndDisabledIdMapBudgetPolicy) {
       auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
       auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
       ASSERT_EQ(0, searcher->init({}));
-      ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+      ASSERT_EQ(0, streamer->init(*index_meta_ptr_, no_id_map));
       if (bp) {
         EXPECT_EQ(IndexError_NoMemory, searcher->load(exported, nullptr));
         EXPECT_EQ(IndexError_NoMemory, streamer->open(stream));
@@ -791,9 +788,9 @@ TEST_F(FlatStreamerTest, MMapOpenAndDisabledIdMapBudgetPolicy) {
         ASSERT_EQ(0, searcher->load(exported, nullptr));
         ASSERT_EQ(0, streamer->open(stream));
         IndexStorage::MemoryBlock vec;
-        ASSERT_EQ(0, searcher->get_vector(16392u, vec));
+        ASSERT_EQ(0, searcher->get_vector(1, vec));
         EXPECT_EQ(0, std::memcmp(rows[1].data(), vec.data(), sizeof(rows[1])));
-        ASSERT_EQ(0, streamer->create_provider()->get_vector(16392u, vec));
+        ASSERT_EQ(0, streamer->create_provider()->get_vector(1, vec));
         EXPECT_EQ(0, std::memcmp(rows[1].data(), vec.data(), sizeof(rows[1])));
         ASSERT_EQ(0, searcher->unload());
         ASSERT_EQ(0, streamer->close());
@@ -811,10 +808,8 @@ TEST_F(FlatStreamerTest, ColumnDumpBudgetSearchOomAndNoIdMapGroupBy) {
   const auto restore =
       ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(prev_cap)); });
 
-  // 1) Disabled ID map group_by scans physical slots instead of treating
-  // primary keys as physical positions (both with and without fetch_vector).
+  // 1) Group-by keeps document IDs and optionally returns their values.
   {
-    const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
     const std::string path = dir_ + "nomap-groupby";
     Params no_id_map;
     no_id_map.set(PARAM_FLAT_USE_ID_MAP, false);
@@ -822,15 +817,16 @@ TEST_F(FlatStreamerTest, ColumnDumpBudgetSearchOomAndNoIdMapGroupBy) {
     auto str = IndexFactory::CreateStreamer("FlatStreamer");
     ASSERT_EQ(0, stg->init({}));
     ASSERT_EQ(0, stg->open(path, true));
+    const std::array<uint32_t, 4> keys = {0, 2, 3, 5};
+    const std::array<float, 4> vals = {1.0f, 3.0f, 5.0f, 7.0f};
     ASSERT_EQ(0, str->init(*index_meta_ptr_, no_id_map));
     ASSERT_EQ(0, str->open(stg));
     auto ctx = str->create_context();
-
-    const std::array<uint64_t, 4> keys = {100u, 200u, 1u, 0u};
-    const std::array<float, 4> vals = {1.0f, 3.0f, 5.0f, 7.0f};
+    const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
     for (size_t i = 0; i < keys.size(); ++i) {
-      std::vector<float> v(dim, vals[i]);
-      ASSERT_EQ(0, str->add_impl(keys[i], v.data(), qmeta, ctx));
+      std::array<float, dim> row;
+      row.fill(vals[i]);
+      ASSERT_EQ(0, str->add_with_id_impl(keys[i], row.data(), qmeta, ctx));
     }
     const std::vector<float> query(dim, 0.0f);
     for (const bool fetch_vec : {false, true}) {

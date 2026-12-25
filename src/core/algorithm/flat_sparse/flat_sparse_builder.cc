@@ -50,6 +50,8 @@ int FlatSparseBuilder::cleanup() {
   stats_.set_trained_costtime(0UL);
   stats_.set_built_costtime(0UL);
   stats_.set_dumped_costtime(0UL);
+  holder_.reset();
+  slot_count_ = 0;
   state_ = BUILD_STATE_INIT;
 
   LOG_INFO("End FlatSparseBuilder::cleanup");
@@ -107,6 +109,9 @@ int FlatSparseBuilder::build(IndexThreads::Pointer,
     return IndexError_Mismatch;
   }
 
+  const size_t slots = SparseUtility::SlotCount(*holder);
+  if (slots != size_t(-1) && slots > UINT32_MAX) return IndexError_Overflow;
+  slot_count_ = slots == size_t(-1) ? 0 : slots;
   holder_ = std::move(holder);
 
   stats_.set_built_count(holder_->count());
@@ -150,19 +155,13 @@ int FlatSparseBuilder::dump(const IndexDumper::Pointer &dumper) {
 
 int FlatSparseBuilder::do_dump(const IndexDumper::Pointer &dumper,
                                uint32_t *dump_count) {
-  // bf meta
-  int ret = dump_meta(dumper.get());
-  if (ret != 0) {
-    LOG_ERROR("Failed to dump meta");
-    return ret;
-  }
-
+  FlatSparseMeta meta;
   std::vector<uint64_t> keys;
-  ret = dump_vector_and_offset(dumper.get(), &keys);
-  if (ret != 0) {
-    LOG_ERROR("Failed to dump offset data");
-    return ret;
-  }
+  int ret = dump_vector_and_offset(dumper.get(), &keys, &meta, dump_count);
+  if (ret != 0) return ret;
+  meta.doc_cnt = keys.size();
+  ret = dump_meta(dumper.get(), meta);
+  if (ret != 0) return ret;
 
   ret = dump_keys(keys, dumper.get());
   if (ret != 0) {
@@ -176,16 +175,13 @@ int FlatSparseBuilder::do_dump(const IndexDumper::Pointer &dumper,
     return ret;
   }
 
-  *dump_count = keys.size();
-
+  slot_count_ = keys.size();
   return 0;
 }
 
-int FlatSparseBuilder::dump_meta(IndexDumper *dumper) {
-  FlatSparseMeta meta;
+int FlatSparseBuilder::dump_meta(IndexDumper *dumper, FlatSparseMeta meta) {
   meta.create_time = ailego::Realtime::Seconds();
   meta.update_time = ailego::Realtime::Seconds();
-  meta.doc_cnt = holder_->count();
 
   if (dumper->write(&meta, sizeof(meta)) != sizeof(meta)) {
     LOG_ERROR("Failed to write meta");
@@ -205,30 +201,29 @@ int FlatSparseBuilder::dump_meta(IndexDumper *dumper) {
 }
 
 int FlatSparseBuilder::dump_vector_and_offset(IndexDumper *dumper,
-                                              std::vector<uint64_t> *keys) {
-  // iterate the holder
-  auto iter = holder_->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Failed to create iterator");
-    return IndexError_Runtime;
-  }
-
-  uint64_t written_length{0U};
-
+                                              std::vector<uint64_t> *keys,
+                                              FlatSparseMeta *meta,
+                                              uint32_t *dump_count) {
+  uint64_t written_length = 0;
+  *dump_count = 0;
   std::vector<std::pair<uint64_t, uint32_t>> offset_lens;
-  while (iter->is_valid()) {
-    keys->push_back(iter->key());
-
-    uint32_t length;
-    if (write_vector_data(iter->sparse_count(), iter->sparse_indices(),
-                          iter->sparse_data(), dumper, &length) != 0) {
-      return IndexError_WriteData;
-    }
-
-    offset_lens.push_back({written_length, length});
-    written_length += length;
-    iter->next();
-  }
+  int ret = SparseUtility::VisitSlots(
+      *holder_,
+      [&](uint64_t key, uint32_t nnz, const uint32_t *indices,
+          const void *values) -> int {
+        uint32_t length = 0;
+        if (key != kInvalidKey) {
+          int status = write_vector_data(nnz, indices, values, dumper, &length);
+          if (status != 0) return status;
+          ++*dump_count;
+          meta->total_sparse_count += nnz;
+        }
+        keys->push_back(key);
+        offset_lens.emplace_back(written_length, length);
+        written_length += length;
+        return 0;
+      });
+  if (ret != 0) return ret;
 
   if (dumper->append(PARAM_FLAT_SPARSE_DUMP_DATA_SEG_ID, written_length, 0,
                      0) != 0) {

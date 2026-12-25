@@ -85,6 +85,15 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
     return IndexProvider::Iterator::Pointer(iterator.release());
   }
 
+  IndexProvider::Iterator::Pointer create_slot_iterator() override {
+    auto iter =
+        std::make_unique<Iterator>(meta_, measure_, entity_, indexer_, true);
+    return iter->ready() ? std::move(iter) : nullptr;
+  }
+  size_t slot_count() const override {
+    return entity_->slot_count();
+  }
+
   bool ready() const {
     return measure_ && entity_ && indexer_ && result_buffer_owner_;
   }
@@ -171,9 +180,13 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
    public:
     Iterator(const IndexMeta &meta, const IndexMetric::Pointer &measure,
              const DiskAnnEntity::Pointer &entity,
-             const DiskAnnIndexer::Pointer &indexer)
-        : meta_(meta), measure_(measure), entity_(entity), indexer_(indexer) {
-      advance(0U);
+             const DiskAnnIndexer::Pointer &indexer, bool include_empty = false)
+        : meta_(meta),
+          measure_(measure),
+          entity_(entity),
+          indexer_(indexer),
+          include_empty_(include_empty) {
+      advance(0);
     }
 
     bool ready() const {
@@ -181,18 +194,15 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
     }
 
     const void *data() const override {
-      if (!is_valid() || !ready()) {
-        return nullptr;
-      }
+      if (!is_valid() || !ready() || local_id_ == kInvalidId) return nullptr;
       if (!data_loaded_) {
-        // Context setup owns aligned I/O scratch space and platform resources;
-        // iterators that are only inspected should not pay that cost.
+        // Allocate fetch workspace only when a real vector is requested.
         if (!context_) {
           context_ = DiskAnnContext::create_fetch_context(meta_, measure_,
                                                           entity_, &status_);
           if (!context_) return nullptr;
         }
-        status_ = indexer_->get_vector(cur_id_, context_, vector_buffer_);
+        status_ = indexer_->get_vector(local_id_, context_, vector_buffer_);
         if (status_ != 0) return nullptr;
         data_loaded_ = true;
       }
@@ -200,13 +210,12 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
     }
 
     bool is_valid() const override {
-      return status_ == 0 && cur_id_ < entity_->doc_cnt();
+      return status_ == 0 && cur_id_ < (include_empty_ ? entity_->slot_count()
+                                                       : entity_->doc_cnt());
     }
-
     int status() const override {
       return status_;
     }
-
     uint64_t key() const override {
       return current_key_;
     }
@@ -221,15 +230,16 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
    private:
     friend class DiskAnnProviderTestPeer;
 
-    // Read each key once. A failed read terminates the iterator with a sticky
-    // error, while a successfully read deletion marker skips just that row.
     void advance(diskann_id_t start_id) {
-      const auto total = static_cast<diskann_id_t>(entity_->doc_cnt());
+      cur_id_ = start_id;
       current_key_ = kInvalidKey;
-      for (cur_id_ = start_id; cur_id_ < total; ++cur_id_) {
-        status_ = entity_->read_key(cur_id_, &current_key_);
-        if (status_ != 0 || current_key_ != kInvalidKey) return;
+      if (!is_valid()) return;
+      local_id_ = cur_id_;
+      if (include_empty_) {
+        status_ = entity_->read_slot_id(cur_id_, &local_id_);
+        if (status_ != 0 || local_id_ == kInvalidId) return;
       }
+      status_ = entity_->read_key(local_id_, &current_key_);
     }
 
     IndexMeta meta_;
@@ -241,7 +251,9 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
     mutable bool data_loaded_{false};
     mutable int status_{0};
     diskann_id_t cur_id_{0};
+    diskann_id_t local_id_{kInvalidId};
     diskann_key_t current_key_{kInvalidKey};
+    bool include_empty_{false};
   };
 
   IndexMeta meta_;

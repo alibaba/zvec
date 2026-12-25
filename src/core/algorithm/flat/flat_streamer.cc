@@ -16,6 +16,7 @@
 #include <array>
 #include <limits>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/streamer_key_mode.h"
 #include "flat_streamer_context.h"
 #include "flat_streamer_dumper.h"
 #include "flat_streamer_provider.h"
@@ -45,7 +46,8 @@ template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::init(const IndexMeta &imeta,
                                    const ailego::Params &params) {
   meta_ = imeta;
-  meta_.set_streamer("FlatStreamer", 0U, params);
+  use_id_map_ = SetStreamerKeyMode(&meta_, "FlatStreamer", 0U, params,
+                                   PARAM_FLAT_USE_ID_MAP);
 
   // With a turbo quantizer the distances are computed by the quantizer's
   // SIMD kernels; the metric cannot describe the quantized layout
@@ -108,7 +110,6 @@ int FlatStreamer<BATCH_SIZE>::init(const IndexMeta &imeta,
 
   read_block_size_ = FLAT_DEFAULT_READ_BLOCK_SIZE;
   params.get(PARAM_FLAT_READ_BLOCK_SIZE, &read_block_size_);
-  params.get(PARAM_FLAT_USE_ID_MAP, &use_key_info_map_);
   params.get(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, &use_contiguous_memory_);
 
   use_external_vector_ = false;
@@ -123,7 +124,6 @@ int FlatStreamer<BATCH_SIZE>::init(const IndexMeta &imeta,
         (quantizer_ && meta_.quantizer_name() != "Fp32Quantizer")) {
       return IndexError_Unsupported;
     }
-    use_key_info_map_ = true;
   }
 
   state_ = STATE_INITED;
@@ -199,7 +199,8 @@ int FlatStreamer<BATCH_SIZE>::open(IndexStorage::Pointer stg) {
   entity_->set_segment_size(kDefaultSegmentSize);
   entity_->enable_filter_same_key(true);
   entity_->set_linear_list_count(1);
-  entity_->set_use_key_info_map(use_key_info_map_);
+  // External source IDs remain compact even when writes use explicit IDs.
+  entity_->set_use_key_info_map(use_id_map_ || use_external_vector_);
   entity_->set_use_external_vector(use_external_vector_);
   entity_->set_quantizer(quantizer_);
   *entity_->mutable_meta() = meta_;
@@ -297,59 +298,25 @@ template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::add_impl(uint64_t pkey, const void *query,
                                        const IndexQueryMeta &qmeta,
                                        Context::UPointer &context) {
-  if (!query || qmeta.dimension() != meta_.dimension() ||
-      qmeta.data_type() != meta_.data_type() ||
-      qmeta.element_size() != meta_.element_size()) {
-    LOG_ERROR(
-        "Failed to add for invalid arguments, query=%p, qmeta(type=%u "
-        "dim=%u size=%u) vs meta(type=%u dim=%u size=%u)",
-        query, qmeta.data_type(), qmeta.dimension(), qmeta.element_size(),
-        meta_.data_type(), meta_.dimension(), meta_.element_size());
-    (*stats_.mutable_discarded_count())++;
+  if (!use_id_map_) return IndexError_Unsupported;
+  if (pkey == kInvalidKey || (use_external_vector_ && pkey >= kInvalidNodeId))
     return IndexError_InvalidArgument;
-  }
-
-  auto *ctx = dynamic_cast<FlatStreamerContext<BATCH_SIZE> *>(context.get());
-  if (!ctx) {
-    LOG_ERROR("Failed to cast FlatStreamerContext");
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Cast;
-  }
-  if (use_external_vector_) {
-    if (pkey >= kInvalidNodeId) return IndexError_InvalidArgument;
-    return add_with_id_impl(static_cast<uint32_t>(pkey), query, qmeta, context);
-  }
-  READ_LOCK_GUARD_DEFER(dump_mutex_, dump_lock);
-
-  if (!dump_lock.try_lock()) {
-    LOG_ERROR("Cannot add vector while dumping index");
-    (*stats_.mutable_discarded_count())++;
-    return IndexError_Unsupported;
-  }
-
-  // IndexQueryMeta iv_qmeta;
-  // int ret = entity_.convert(query, qmeta, &query, &iv_qmeta);
-  // if (ret != 0) {
-  //   LOG_ERROR("Failed to convert record for %s",
-  //             IndexError::What(ret));
-  //   (*stats_.mutable_discarded_count())++;
-  //   return ret;
-  // }
-
-  int ret = entity_->add(pkey, query, qmeta.element_size());
-  if (ret != 0) {
-    LOG_ERROR("Failed to add record for %s", IndexError::What(ret));
-    (*stats_.mutable_discarded_count())++;
-    return ret;
-  }
-
-  return 0;
+  return write_vector(pkey, query, qmeta, context);
 }
 
 template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::add_with_id_impl(uint32_t id, const void *query,
                                                const IndexQueryMeta &qmeta,
                                                Context::Pointer &context) {
+  if (use_id_map_) return IndexError_Unsupported;
+  if (id == kInvalidNodeId) return IndexError_InvalidArgument;
+  return write_vector(id, query, qmeta, context);
+}
+
+template <size_t BATCH_SIZE>
+int FlatStreamer<BATCH_SIZE>::write_vector(uint64_t key, const void *query,
+                                           const IndexQueryMeta &qmeta,
+                                           Context::Pointer &context) {
   if (!query || qmeta.dimension() != meta_.dimension() ||
       qmeta.data_type() != meta_.data_type() ||
       qmeta.element_size() != meta_.element_size()) {
@@ -371,8 +338,8 @@ int FlatStreamer<BATCH_SIZE>::add_with_id_impl(uint32_t id, const void *query,
   if (use_external_vector_) {
     if (state_ != STATE_OPENED || !ctx->vector_source())
       return IndexError_NoReady;
-    if (id == kInvalidNodeId) return IndexError_InvalidArgument;
-    if (!ctx->vector_source()->get_vector(id)) return IndexError_NoExist;
+    if (!ctx->vector_source()->get_vector(static_cast<uint32_t>(key)))
+      return IndexError_NoExist;
   }
   READ_LOCK_GUARD_DEFER(dump_mutex_, dump_lock);
 
@@ -382,7 +349,10 @@ int FlatStreamer<BATCH_SIZE>::add_with_id_impl(uint32_t id, const void *query,
     return IndexError_Unsupported;
   }
 
-  int ret = entity_->add_vector_with_id(id, query, qmeta.element_size());
+  int ret = use_id_map_ && !use_external_vector_
+                ? entity_->add(key, query, qmeta.element_size())
+                : entity_->add_vector_with_id(static_cast<uint32_t>(key), query,
+                                              qmeta.element_size());
   if (ret != 0) {
     LOG_ERROR("Failed to add record for %s", IndexError::What(ret));
     (*stats_.mutable_discarded_count())++;
@@ -431,8 +401,7 @@ int FlatStreamer<BATCH_SIZE>::search_bf_impl(const void *query,
     // discard candidates (and heap ordering) from the previous query.
     heap->clear();
     uint32_t scan_count = 0;
-    const bool track_positions =
-        !use_key_info_map_ && bf_context->fetch_vector();
+    const bool track_positions = !use_id_map_ && bf_context->fetch_vector();
     int ret = entity_->search(query, bf_context->filter(), &scan_count, heap,
                               bf_context->mutable_stats(q),
                               bf_context->search_scratch(), BATCH_SIZE,
@@ -832,22 +801,21 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
   for (size_t q = 0; q < count; ++q) {
     bf_context->group_topk_heaps().clear();
     for (node_id_t idx = 0; idx < p_keys[q].size(); ++idx) {
-      uint64_t key = p_keys[q][idx];
-      if (!bf_context->filter().is_valid() || !bf_context->filter()(key)) {
-        dist_t dist = 0;
-        IndexStorage::MemoryBlock block;
-        const int status = entity_->get_vector_by_key(key, block);
-        if (status == IndexError_NoExist) continue;
-        if (status != 0) return status;
-        entity_->row_major_distance(query, block.data(), 1, &dist);
+      const uint64_t key = p_keys[q][idx];
+      IndexStorage::MemoryBlock block;
+      const int status = entity_->get_vector_by_key(key, block);
+      if (status == IndexError_NoExist) continue;
+      if (status != 0) return status;
+      if (bf_context->filter().is_valid() && bf_context->filter()(key))
+        continue;
 
-        std::string group_id = group_by(key);
-        auto &topk_heap = bf_context->group_topk_heaps()[group_id];
-        if (topk_heap.empty()) {
-          topk_heap.limit_on_demand(bf_context->group_topk());
-        }
-        topk_heap.emplace(key, kInvalidNodeId, dist);
+      dist_t dist = 0;
+      entity_->row_major_distance(query, block.data(), 1, &dist);
+      auto &topk_heap = bf_context->group_topk_heaps()[group_by(key)];
+      if (topk_heap.empty()) {
+        topk_heap.limit_on_demand(bf_context->group_topk());
       }
+      topk_heap.emplace(key, kInvalidNodeId, dist);
     }
     const int ret = bf_context->topk_to_group_result(q);
     bf_context->group_topk_heaps().clear();
@@ -866,6 +834,19 @@ template int FlatStreamer<16>::search_by_p_keys_fast(
 template int FlatStreamer<32>::search_by_p_keys_fast(
     const void *, const std::vector<uint64_t> &, int64_t *, float *, size_t,
     const IndexQueryMeta &, Context::UPointer &) const;
+
+
+template <size_t BATCH_SIZE>
+int FlatStreamer<BATCH_SIZE>::reserve_slots(uint32_t count,
+                                            bool require_growth) {
+  if (state_ != STATE_OPENED) return IndexError_NoReady;
+  if (use_external_vector_) return IndexError_Unsupported;
+  READ_LOCK_GUARD_DEFER(dump_mutex_, dump_lock);
+  if (!dump_lock.try_lock()) return IndexError_Unsupported;
+  if (count == 0) return require_growth ? IndexError_InvalidArgument : 0;
+  return entity_->add_vector_with_id(count - 1, nullptr, meta_.element_size(),
+                                     require_growth);
+}
 
 INDEX_FACTORY_REGISTER_STREAMER_ALIAS(LinearStreamer, FlatStreamer<32>);
 INDEX_FACTORY_REGISTER_STREAMER_ALIAS(FlatStreamer, FlatStreamer<32>);

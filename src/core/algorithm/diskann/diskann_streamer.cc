@@ -481,6 +481,28 @@ const void *DiskAnnStreamer::get_vector_by_id(uint32_t /*id*/) const {
   return nullptr;
 }
 
+int DiskAnnStreamer::get_vector_by_key(uint64_t key,
+                                       IndexStorage::MemoryBlock &block) const {
+  if (state_ != STATE_LOADED) {
+    LOG_ERROR("Open DiskAnnStreamer before fetching vectors");
+    return IndexError_NoReady;
+  }
+  // Dense document IDs retain their direct-access path. Nullable fields may
+  // have nonconsecutive keys after a builder compacts its physical vectors.
+  if (key < entity_.doc_cnt() && entity_.slot_count() == entity_.doc_cnt()) {
+    const auto id = static_cast<diskann_id_t>(key);
+    diskann_key_t stored_key;
+    const int ret = entity_.read_key(id, &stored_key);
+    if (ret != 0) return ret;
+    if (stored_key == key) return get_vector_by_id(id, block);
+  }
+  diskann_id_t id;
+  const int ret = diskann_indexer_->find_id(key, &id);
+  if (ret != 0) return ret;
+  if (id == kInvalidId) return IndexError_NoExist;
+  return get_vector_by_id(id, block);
+}
+
 int DiskAnnStreamer::get_vector_by_id(const uint32_t id,
                                       IndexStorage::MemoryBlock &block) const
     try {

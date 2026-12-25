@@ -42,7 +42,6 @@ struct FlatSearchScratch {
   std::vector<const void *> vector_ptrs{};
   std::vector<const void *> extra_values{};
   std::vector<uint64_t> vector_keys{};
-  std::vector<node_id_t> vector_positions{};
   std::vector<float> distances{};
   std::vector<uint8_t> query_buffer{};
   std::vector<uint8_t> key_presence{};
@@ -108,8 +107,7 @@ class FlatStreamerEntity {
   //! Search in a block with filter
   int search_block(const void *query, const BlockLocation &bl,
                    const BlockHeader *hd, float norm_val,
-                   const IndexFilter &filter, const DeletionMap *deletion_map,
-                   IndexDocumentHeap *heap,
+                   const IndexFilter &filter, IndexDocumentHeap *heap,
                    IndexContext::Stats *context_stats) const;
 
   //! Flat Search with filter
@@ -121,6 +119,15 @@ class FlatStreamerEntity {
   size_t vector_count() const {
     return published_count_.load(std::memory_order_acquire);
   }
+
+  size_t slot_count() const {
+    return vector_count();
+  }
+  size_t live_count() const;
+  uint32_t slot_position(uint32_t segment, uint32_t block, uint32_t slot) const;
+  const void *get_vector_by_position(uint32_t id) const;
+  int get_vector_by_position(uint32_t id,
+                             IndexStorage::MemoryBlock &block) const;
 
   bool uses_buffer_pool() const {
     return storage_ && storage_->vec_buffer_pool();
@@ -169,7 +176,8 @@ class FlatStreamerEntity {
                                    IndexStorage::MemoryBlock &block) const;
 
   //! Create a new iterator
-  IndexProvider::Iterator::Pointer creater_iterator() const;
+  IndexProvider::Iterator::Pointer creater_iterator(
+      bool include_empty = false) const;
 
   //! Create a new iterator, propagating allocation failures directly.
   IndexProvider::Iterator::Pointer create_iterator_or_throw() const;
@@ -243,10 +251,6 @@ class FlatStreamerEntity {
 
   //! Set params
   void enable_filter_same_key(bool enabled) {
-    if (enabled != filter_same_key_) {
-      non_positional_key_counts_.clear();
-      non_positional_keys_ready_ = false;
-    }
     filter_same_key_ = enabled;
   }
 
@@ -261,19 +265,14 @@ class FlatStreamerEntity {
     return out ? get_key_by_position(id, out) : IndexError_InvalidArgument;
   }
 
-  //! Read keys from one physical block for a logical scan. Deleted rows,
-  //! holes, and rows superseded by another binding yield kInvalidKey.
+  //! Read keys from one physical block for a logical scan. Holes
+  //! and rows superseded by another binding yield kInvalidKey.
   int get_live_keys_in_block(uint64_t first, size_t count, uint64_t *keys,
                              const IndexFilter *filter = nullptr) const;
 
-  //! Fetch the deletion map for a specific physical block.
-  int get_block_deletion_map_value(uint32_t segment_id, uint32_t block_index,
-                                   DeletionMap *deleted) const;
-
-  //! Check whether (segment_id, block_index, slot) is the authoritative live
-  //! binding for `key` (not superseded by a positional or later write).
-  int is_authoritative_slot(uint32_t segment_id, uint32_t block_index,
-                            uint32_t slot, uint64_t key, bool *live) const;
+  //! A mapped key may have been rebound to a later row.
+  bool is_authoritative_slot(uint32_t segment_id, uint32_t block_index,
+                             uint32_t slot, uint64_t key) const;
 
   inline void row_major_distance(const void *query, const void *feature,
                                  size_t fnum, float *out) const {
@@ -298,7 +297,8 @@ class FlatStreamerEntity {
   }
 
   virtual int add_vector_with_id(const uint32_t id, const void *query,
-                                 const uint32_t element_size);
+                                 const uint32_t element_size,
+                                 bool require_new = false);
 
  protected:
   const IndexMetric::MatrixDistance &distance() const {
@@ -322,11 +322,10 @@ class FlatStreamerEntity {
     return batch_query_preprocess_;
   }
 
-  int get_vector_by_position(uint32_t id,
-                             IndexStorage::MemoryBlock &block) const;
+  int read_vector_by_position(uint32_t id,
+                              IndexStorage::MemoryBlock &block) const;
 
   int get_key_by_position(uint32_t id, uint64_t *key) const;
-  int get_deletion_map_by_position(uint32_t id, DeletionMap &deleted) const;
 
   void copy_key_positions(
       std::unordered_map<uint64_t, uint32_t> &positions) const;
@@ -587,6 +586,9 @@ class FlatStreamerEntity {
     uint32_t block_index() const {
       return block_index_;
     }
+    bool observed_key_changed() const {
+      return buffered_ && key_observed_ && !key_slot_is_current();
+    }
     uint32_t slot() const {
       return block_vector_index_;
     }
@@ -677,13 +679,11 @@ class FlatStreamerEntity {
 
   //! Load keys to keys map
   int load_segment_keys_to_map(BlockLocation block);
-  int ensure_non_positional_keys_loaded();
-  int check_live_key_and_prepare(uint64_t key, bool prepare_non_positional,
-                                 bool *found, size_t *prepared_slot);
+  int rebuild_live_count();
+  IndexProvider::Iterator::Pointer create_logical_iterator_or_throw(
+      bool include_empty) const;
   bool should_replace_key_binding(uint64_t key, const VectorLocation &existing,
                                   const VectorLocation &candidate) const;
-  int is_superseded_non_positional_row(uint64_t pos, uint64_t key,
-                                       bool *superseded) const;
 
   bool locate_position(uint64_t id, VectorLocation *location,
                        size_t *key_offset = nullptr,
@@ -752,192 +752,6 @@ class FlatStreamerEntity {
   using KeyMap =
       std::unordered_map<uint64_t, VectorLocation, std::hash<uint64_t>,
                          std::equal_to<uint64_t>, KeyMapAllocator>;
-  class NonPositionalKeyTable {
-   public:
-    struct Entry {
-      uint64_t key{kInvalidKey};
-      uint64_t count{0};
-    };
-    static constexpr size_t kNoSlot = std::numeric_limits<size_t>::max();
-
-    explicit NonPositionalKeyTable(bool budgeted = false) noexcept
-        : entries_(ailego::ConditionalBudgetedAllocator<Entry>(budgeted)),
-          budgeted_(budgeted) {}
-
-    void set_budgeted(bool budgeted) noexcept {
-      budgeted_ = budgeted;
-      clear();
-    }
-
-    bool empty() const noexcept {
-      return size_ == 0;
-    }
-
-    void clear() noexcept {
-      ailego::ConditionalBudgetedVector<Entry>(
-          ailego::ConditionalBudgetedAllocator<Entry>(budgeted_))
-          .swap(entries_);
-      size_ = 0;
-      used_ = 0;
-    }
-
-    bool contains(uint64_t key) const noexcept {
-      if (size_ == 0 || key == kInvalidKey) return false;
-      const size_t mask = entries_.size() - 1;
-      size_t idx = hash_key(key) & mask;
-      while (true) {
-        const Entry &e = entries_[idx];
-        if (e.count == 0) return false;
-        if (e.key == key) return true;
-        idx = (idx + 1) & mask;
-      }
-    }
-
-    void find_or_prepare_insert(uint64_t key, bool prepare_slot, bool *found,
-                                size_t *slot_out) {
-      *found = false;
-      *slot_out = kNoSlot;
-      if (key == kInvalidKey) return;
-      size_t first_free = kNoSlot;
-      if (!entries_.empty()) {
-        const size_t mask = entries_.size() - 1;
-        size_t idx = hash_key(key) & mask;
-        while (true) {
-          const Entry &e = entries_[idx];
-          if (e.count == 0) {
-            if (first_free == kNoSlot) first_free = idx;
-            break;
-          }
-          if (e.key == key) {
-            *found = true;
-            return;
-          }
-          if (e.key == kInvalidKey && first_free == kNoSlot) {
-            first_free = idx;
-          }
-          idx = (idx + 1) & mask;
-        }
-      }
-      if (!prepare_slot) return;
-      const bool needs_new_used =
-          entries_.empty() || entries_[first_free].count == 0;
-      if (entries_.empty() ||
-          (needs_new_used && (used_ + 1) * 10 > entries_.size() * 7)) {
-        const size_t next_cap = entries_.empty()
-                                    ? size_t{16}
-                                    : ((size_ + 1) * 10 <= entries_.size() * 4
-                                           ? entries_.size()
-                                           : entries_.size() * 2);
-        rehash(next_cap);
-        first_free = find_insert_slot(key);
-      }
-      *slot_out = first_free;
-    }
-
-    void commit_prepared(size_t slot, uint64_t key) noexcept {
-      ailego_assert(slot < entries_.size());
-      Entry &e = entries_[slot];
-      if (e.count == 0) {
-        ++used_;
-      }
-      e.key = key;
-      e.count = 1;
-      ++size_;
-    }
-
-    void increment(uint64_t key) {
-      if (key == kInvalidKey) return;
-      size_t slot = kNoSlot;
-      if (!entries_.empty()) {
-        const size_t mask = entries_.size() - 1;
-        size_t idx = hash_key(key) & mask;
-        while (true) {
-          Entry &e = entries_[idx];
-          if (e.count == 0) {
-            slot = idx;
-            break;
-          }
-          if (e.key == key) {
-            ++e.count;
-            return;
-          }
-          idx = (idx + 1) & mask;
-        }
-      }
-      if (entries_.empty() || (used_ + 1) * 10 > entries_.size() * 7) {
-        rehash(entries_.empty() ? size_t{16} : entries_.size() * 2);
-        slot = find_insert_slot(key);
-      }
-      if (entries_[slot].count == 0) {
-        ++used_;
-      }
-      entries_[slot] = Entry{key, 1};
-      ++size_;
-    }
-
-    void decrement(uint64_t key) noexcept {
-      if (size_ == 0 || key == kInvalidKey) return;
-      const size_t mask = entries_.size() - 1;
-      size_t idx = hash_key(key) & mask;
-      while (true) {
-        Entry &e = entries_[idx];
-        if (e.count == 0) return;
-        if (e.key == key) {
-          if (e.count > 1) {
-            --e.count;
-          } else {
-            e.key = kInvalidKey;
-            e.count = 1;  // tombstone
-            --size_;
-          }
-          return;
-        }
-        idx = (idx + 1) & mask;
-      }
-    }
-
-   private:
-    static uint64_t hash_key(uint64_t x) noexcept {
-      x ^= x >> 30;
-      x *= 0xbf58476d1ce4e5b9ULL;
-      x ^= x >> 27;
-      x *= 0x94d049bb133111ebULL;
-      x ^= x >> 31;
-      return x;
-    }
-
-    size_t find_insert_slot(uint64_t key) const noexcept {
-      const size_t mask = entries_.size() - 1;
-      size_t idx = hash_key(key) & mask;
-      while (entries_[idx].count != 0 && entries_[idx].key != kInvalidKey) {
-        idx = (idx + 1) & mask;
-      }
-      return idx;
-    }
-
-    void rehash(size_t next_cap) {
-      ailego::ConditionalBudgetedVector<Entry> next(
-          next_cap, Entry{},
-          ailego::ConditionalBudgetedAllocator<Entry>(budgeted_));
-      const size_t mask = next_cap - 1;
-      for (const Entry &e : entries_) {
-        if (e.count != 0 && e.key != kInvalidKey) {
-          size_t idx = hash_key(e.key) & mask;
-          while (next[idx].count != 0) {
-            idx = (idx + 1) & mask;
-          }
-          next[idx] = e;
-        }
-      }
-      entries_.swap(next);
-      used_ = size_;
-    }
-
-    ailego::ConditionalBudgetedVector<Entry> entries_{};
-    size_t size_{0};
-    size_t used_{0};
-    bool budgeted_{false};
-  };
   std::unique_ptr<KeyMap> make_key_map() const {
     return std::make_unique<KeyMap>(0, std::hash<uint64_t>{},
                                     std::equal_to<uint64_t>{},
@@ -1014,14 +828,13 @@ class FlatStreamerEntity {
   // ID-map entities so read-only / iterator entities never allocate buckets and
   // reopened writable entities already have buckets reserved before first add.
   std::optional<KeyMap> scratch_key_map_{};
-  // Writer-only non-positional key count table (serialized by mutex_) used
-  // when ID map is disabled so positional writes / read-only reopens allocate
-  // zero map memory while primary-key appends stay single-probe O(1).
-  NonPositionalKeyTable non_positional_key_counts_{};
-  bool non_positional_keys_ready_{false};
   ailego::ConditionalBudgetedVector<uint64_t> id_key_vector_{
       ailego::ConditionalBudgetedAllocator<uint64_t>(false)};
   std::atomic<size_t> published_count_{0};
+  // Positional mode counts live rows without a key map.
+  std::atomic<size_t> live_vector_count_{0};
+  // Logical iterators refer to the owner's directory until close.
+  std::shared_ptr<const uint8_t> iterator_lifetime_{};
   bool filter_same_key_{false};
   // Linear metadata only needs rewriting after creation or vector writes.
   bool meta_dirty_{false};
@@ -1041,8 +854,8 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
   int close() override;
 
   int add(uint64_t key, const void *vec, size_t size) override;
-  int add_vector_with_id(uint32_t id, const void *query,
-                         uint32_t element_size) override;
+  int add_vector_with_id(uint32_t id, const void *query, uint32_t element_size,
+                         bool require_new = false) override;
 
   int search(const void *query, const IndexFilter &filter, uint32_t *scan_count,
              IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
@@ -1075,14 +888,8 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
     std::shared_ptr<char> vector_memory{};
     size_t vector_stride{0};
     size_t vector_count{0};
-    size_t deleted_count{0};
-    std::vector<bool> deleted_rows{};
     std::unordered_map<uint64_t, uint32_t> key_to_position{};
     std::vector<uint64_t> position_to_key{};
-
-    bool is_deleted(size_t position) const {
-      return position < deleted_rows.size() && deleted_rows[position];
-    }
   };
 
   // Same lifetime model as HNSW/Vamana contiguous entity clones: a search

@@ -18,7 +18,6 @@
 #include <list>
 #include <mutex>
 #include <new>
-#include <numeric>
 #include <string>
 #include <vector>
 #include <zvec/core/framework/index_searcher.h>
@@ -47,6 +46,14 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
   Iterator::Pointer create_iterator() override {
     return Iterator::Pointer(new (std::nothrow) SortedIterator(
         entity_, read_mutex_, element_size()));
+  }
+
+  Iterator::Pointer create_slot_iterator() override {
+    return std::make_unique<SortedIterator>(entity_, read_mutex_,
+                                            element_size(), true);
+  }
+  size_t slot_count() const override {
+    return entity_->slot_count();
   }
 
   //! Retrieve count of vectors
@@ -171,21 +178,13 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
    public:
     SortedIterator(const IVFEntity::Pointer &entity,
                    const std::shared_ptr<std::mutex> &read_mutex,
-                   size_t element_size)
+                   size_t element_size, bool include_empty = false)
         : entity_(entity),
           read_mutex_(read_mutex),
-          element_size_(element_size) {
+          element_size_(element_size),
+          include_empty_(include_empty) {
       std::lock_guard<std::mutex> lock(*read_mutex_);
-      count_ = entity_->vector_count();
-      use_mapping_ = entity_->has_key_order_mapping();
-      if (!use_mapping_) {
-        // Fallback: compute sorting if mapping segment is unavailable
-        fallback_.resize(count_);
-        std::iota(fallback_.begin(), fallback_.end(), size_t(0));
-        std::sort(fallback_.begin(), fallback_.end(), [&](size_t a, size_t b) {
-          return entity_->get_key(a) < entity_->get_key(b);
-        });
-      }
+      count_ = entity_->slot_count();
     }
 
     //! Retrieve pointer of data
@@ -196,7 +195,7 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     const void *data() const override {
       std::lock_guard<std::mutex> lock(*read_mutex_);
       size_t local_id = current_local_id();
-      if (local_id >= count_) {
+      if (local_id >= entity_->vector_count()) {
         return nullptr;
       }
       if (!vector_loaded_) {
@@ -213,8 +212,13 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     //! Test if the iterator is valid
     bool is_valid() const override {
       std::lock_guard<std::mutex> lock(*read_mutex_);
-      return status_ == 0 && pos_ < count_ &&
-             (!use_mapping_ || ensure_mapping_chunk());
+      while (status_ == 0 && pos_ < count_) {
+        const auto id = current_local_id();
+        if (status_ != 0) return false;
+        if (include_empty_ || id != UINT32_MAX) return true;
+        ++pos_;
+      }
+      return false;
     }
 
     int status() const override {
@@ -226,7 +230,7 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     uint64_t key() const override {
       std::lock_guard<std::mutex> lock(*read_mutex_);
       size_t local_id = current_local_id();
-      if (local_id >= count_) {
+      if (local_id >= entity_->vector_count()) {
         return kInvalidKey;
       }
       const uint64_t result = entity_->get_key(local_id);
@@ -272,7 +276,11 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
         return false;
       }
       if (std::any_of(mapping_chunk_.begin(), mapping_chunk_.end(),
-                      [this](uint32_t id) { return id >= count_; })) {
+                      [this](uint32_t id) {
+                        return id >= entity_->vector_count() &&
+                               !(id == UINT32_MAX &&
+                                 count_ > entity_->vector_count());
+                      })) {
         mapping_chunk_.clear();
         status_ = IndexError_InvalidFormat;
         return false;
@@ -281,14 +289,8 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     }
 
     size_t current_local_id() const {
-      if (status_ != 0 || pos_ >= count_) {
-        return count_;
-      }
-      if (!use_mapping_) {
-        return fallback_[pos_];
-      }
       if (!ensure_mapping_chunk()) {
-        return count_;
+        return UINT32_MAX;
       }
       return static_cast<size_t>(mapping_chunk_[pos_ - mapping_chunk_begin_]);
     }
@@ -300,13 +302,12 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     size_t element_size_;
     mutable std::string vector_;
     mutable bool vector_loaded_{false};
-    bool use_mapping_{false};
     mutable int status_{0};
     mutable std::vector<uint32_t> mapping_chunk_;
     mutable size_t mapping_chunk_begin_{0};
-    std::vector<size_t> fallback_;  // used only if mapping_ unavailable
     size_t count_{0};
-    size_t pos_{0};
+    mutable size_t pos_{0};
+    bool include_empty_{false};
   };
 
  private:

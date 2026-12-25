@@ -23,6 +23,7 @@
 #include "turbo/quantizer/common/pq_training.h"
 #include "turbo/quantizer/quantizer.h"
 #include "utility/budgeted_input_policy.h"
+#include "utility/document_slot_mapping.h"
 #include "utility/pq_scratch.h"
 #include "ivf_dumper.h"
 
@@ -117,6 +118,13 @@ class LabelFilteredIndexHolder : public IndexHolder {
   const IVFBuilder::RandomAccessIndexHolder::Pointer holder_{};
   const std::vector<uint32_t> *elems_{};
 };
+
+size_t IVFBuilder::slot_count() const {
+  if (source_holder_)
+    return BuilderSlotCount(
+        *source_holder_, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS));
+  return holder_ ? holder_->slot_count() : 0;
+}
 
 IVFBuilder::IVFBuilder() = default;
 
@@ -513,6 +521,9 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   }
 
+  const size_t slot_count = BuilderSlotCount(
+      *holder, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS));
+  if (slot_count > UINT32_MAX) return IndexError_Overflow;
   holder_.reset();
   source_reader_.reset();
   source_holder_.reset();
@@ -623,6 +634,9 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   }
 
   labels_.resize(centroid_index_->centroids_count());
+  converted_holder->set_slot_count(slot_count);
+  if (source_holder_) source_holder_->set_slot_count(slot_count);
+  if (holder_) holder_->set_slot_count(slot_count);
   int ret = this->build_label_index(threads.get(), converted_holder);
   ivf_check_with_msg(ret, "Failed to build index for %s",
                      IndexError::What(ret));
@@ -668,8 +682,10 @@ int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   ailego::Params params;
   params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, scan_ratio);
   meta_.set_searcher("IVFSearcher", 0, std::move(params));
-  // Keep live options for nested IVF training and retries. Only the copy
-  // published with the index should lose build-local workspace settings.
+  meta_.mutable_attributes()->set(
+      kExternalVectorKeys,
+      !params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS));
+  // Preserve live training options for retries and nested training.
   IndexMeta saved_meta = meta_;
   saved_meta.set_builder("IVFBuilder", 0, params_);
   saved_meta = StripTrainingWorkspace(std::move(saved_meta));
@@ -1098,7 +1114,8 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
     }
   }
 
-  ret = ivf_dumper->dump_inverted_vector_finished();
+  ret = ivf_dumper->dump_inverted_vector_finished(
+      slot_count(), params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS));
   ivf_check_error_code(ret);
 
   ret = ivf_dumper->dump_quantizer_params(quantizers_);

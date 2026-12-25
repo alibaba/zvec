@@ -26,6 +26,7 @@
 #include <rabitqlib/utils/space.hpp>
 #include <zvec/ailego/logger/logger.h>
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
+#include "utility/document_slot_mapping.h"
 #include "zvec/core/framework/index_error.h"
 #include "ivf_rabitq_params.h"
 
@@ -231,37 +232,32 @@ int IvfRabitqEntity::get_vector_by_key(
   return IndexError_Unsupported;
 }
 
-uint32_t IvfRabitqEntity::key_to_id(uint64_t key) const {
-  if (!keys_ || !mapping_) {
-    return std::numeric_limits<uint32_t>::max();
+int IvfRabitqEntity::key_to_id(uint64_t key, uint32_t *id) const {
+  *id = UINT32_MAX;
+  if (key == UINT64_MAX) return 0;
+  if (slot_count() > total_vector_count()) {
+    return key < slot_count() ? read_mapping(key, id) : 0;
   }
+  if (!keys_ || !mapping_) return IndexError_InvalidFormat;
 
-  uint32_t start = 0U;
-  uint32_t end = header_.total_vector_count;
-  IndexStorage::MemoryBlock data;
+  size_t start = 0;
+  size_t end = total_vector_count();
   while (start < end) {
-    uint32_t idx = start + (end - start) / 2U;
-    if (mapping_->read(idx * sizeof(uint32_t), data, sizeof(uint32_t)) !=
-        sizeof(uint32_t)) {
-      LOG_ERROR("Failed to read mapping segment, idx=%zu", (size_t)idx);
-      return std::numeric_limits<uint32_t>::max();
-    }
-    uint32_t local_id = *reinterpret_cast<const uint32_t *>(data.data());
-    if (local_id >= header_.total_vector_count) {
-      LOG_ERROR("Invalid mapping local_id=%zu, vector_count=%zu",
-                (size_t)local_id, (size_t)header_.total_vector_count);
-      return std::numeric_limits<uint32_t>::max();
-    }
+    size_t rank = start + (end - start) / 2;
+    uint32_t local_id;
+    const int ret = read_mapping(rank, &local_id);
+    if (ret != 0) return ret;
     uint64_t local_key = keys_[local_id];
     if (local_key < key) {
-      start = idx + 1U;
+      start = rank + 1;
     } else if (local_key > key) {
-      end = idx;
+      end = rank;
     } else {
-      return local_id;
+      *id = local_id;
+      return 0;
     }
   }
-  return std::numeric_limits<uint32_t>::max();
+  return 0;
 }
 
 uint32_t IvfRabitqEntity::get_cluster_id(uint32_t id) const {
@@ -341,6 +337,15 @@ int IvfRabitqEntity::validate_cluster_metas() const {
   return 0;
 }
 
+int IvfRabitqEntity::read_mapping(size_t rank, uint32_t *id) const {
+  if (!mapping_ ||
+      mapping_->fetch(rank * sizeof(*id), id, sizeof(*id)) != sizeof(*id)) {
+    return IndexError_ReadData;
+  }
+  if (*id == UINT32_MAX && slot_count() > total_vector_count()) return 0;
+  return *id < total_vector_count() ? 0 : IndexError_InvalidFormat;
+}
+
 int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage) {
   mapping_.reset();
 
@@ -359,10 +364,16 @@ int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage) {
     LOG_ERROR("Failed to get segment %s", IVF_RABITQ_MAPPING_SEG_ID.c_str());
     return IndexError_InvalidFormat;
   }
-  if (mapping_->data_size() != mapping_size) {
+  if (mapping_->data_size() < mapping_size ||
+      mapping_->data_size() % sizeof(uint32_t) != 0 ||
+      slot_count() > UINT32_MAX) {
     LOG_ERROR("Invalid mapping segment size=%zu, expected=%zu",
               mapping_->data_size(), mapping_size);
     return IndexError_InvalidFormat;
+  }
+  if (slot_count() > total_vector_count()) {
+    return ValidateDocumentSlotMapping(*mapping_, total_vector_count(), keys_,
+                                       nullptr);
   }
   return 0;
 }

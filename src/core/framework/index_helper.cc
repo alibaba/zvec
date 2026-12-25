@@ -74,7 +74,7 @@ int IndexHelper::DeserializeFromStorage(IndexStorage *storage,
                                         IndexMeta *out) {
   auto segment = storage->get(key);
   if (!segment) {
-    return IndexError_NoExist;
+    return storage->has(key) ? IndexError_ReadData : IndexError_NoExist;
   }
 
   uint32_t crc = segment->data_crc();
@@ -228,7 +228,9 @@ class TwoPassIndexHolder : public IndexHolder,
         dimension_(front_->dimension()),
         element_size_(front_->element_size()),
         count_(front_->count()),
-        budget_workspace_(ShouldBudgetWorkspace(front_.get())) {}
+        budget_workspace_(ShouldBudgetWorkspace(front_.get())) {
+    set_slot_count(front_->slot_count());
+  }
 
   bool budget_workspace() const override {
     return budget_workspace_;

@@ -20,6 +20,7 @@
 #include <core/quantizer/quantizer_params.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include "metric/metric_params.h"
+#include "utility/document_slot_mapping.h"
 #include "ivf_utility.h"
 namespace zvec {
 namespace core {
@@ -883,10 +884,17 @@ int IVFEntity::load(const IndexStorage::Pointer &container) {
     return IndexError_InvalidFormat;
   }
 
-  expect_size = header_.total_vector_count * sizeof(uint32_t);
-  mapping_ = load_segment(IVF_MAPPING_SEG_ID, expect_size);
-  if (!mapping_) {
+  mapping_ = container->get(IVF_MAPPING_SEG_ID);
+  if (!mapping_ || mapping_->data_size() < vector_count() * sizeof(uint32_t) ||
+      mapping_->data_size() % sizeof(uint32_t) != 0 ||
+      slot_count() > UINT32_MAX) {
     return IndexError_InvalidFormat;
+  }
+
+  if (slot_count() > vector_count()) {
+    ret = ValidateDocumentSlotMapping(*mapping_, vector_count(), nullptr,
+                                      keys_.get());
+    ivf_check_error_code(ret);
   }
 
   norm_value_sqrt_ =
@@ -1308,14 +1316,14 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
   uint64_t cached_block = std::numeric_limits<uint64_t>::max();
   for (uint64_t key : keys) {
     if (key == kInvalidKey) continue;
-    if (filter.is_valid() && filter(key)) {
-      ++(*stats->mutable_filtered_count());
-      continue;
-    }
     uint32_t id;
     int ret = key_to_id(key, &id);
     ivf_check_error_code(ret);
     if (id >= vector_count()) continue;
+    if (filter.is_valid() && filter(key)) {
+      ++(*stats->mutable_filtered_count());
+      continue;
+    }
     InvertedVecLocation loc(0, false);
     if (offsets_->fetch(id * sizeof(loc), &loc, sizeof(loc)) != sizeof(loc)) {
       return offsets_->read_error();
@@ -1388,7 +1396,7 @@ int IVFEntity::search_by_p_keys(const void *query,
                                 IndexDocumentHeap *heap,
                                 IndexContext::Stats *context_stats) const {
   if (quantizer_) {
-    // Packed PQ codes must be scored as blocks, not read as individual rows.
+    // Packed PQ codes must be scored as blocks.
     return search_by_keys(p_keys, filter, heap, context_stats);
   }
   if (distance_quantizer_ && !query_distance_.valid()) {
@@ -1398,14 +1406,14 @@ int IVFEntity::search_by_p_keys(const void *query,
     if (key == kInvalidKey) {
       continue;
     }
-    if (filter.is_valid() && filter(key)) {
-      ++(*context_stats->mutable_filtered_count());
-      continue;
-    }
     uint32_t id;
     int ret = key_to_id(key, &id);
     ivf_check_error_code(ret);
     if (id == std::numeric_limits<uint32_t>::max()) {
+      continue;
+    }
+    if (filter.is_valid() && filter(key)) {
+      ++(*context_stats->mutable_filtered_count());
       continue;
     }
     float norm_value;
@@ -1539,35 +1547,43 @@ uint32_t IVFEntity::key_to_id(uint64_t key) const {
   return id;
 }
 
+int IVFEntity::read_mapping(size_t rank, uint32_t *id) const {
+  if (mapping_->fetch(rank * sizeof(*id), id, sizeof(*id)) != sizeof(*id))
+    return mapping_->read_error();
+  if (*id == UINT32_MAX && slot_count() > vector_count()) return 0;
+  return *id < vector_count() ? 0 : IndexError_InvalidFormat;
+}
+
+size_t IVFEntity::get_key_order_mapping(size_t rank, uint32_t *out,
+                                        size_t count) const {
+  const size_t slots = slot_count();
+  if (!out || count == 0 || rank >= slots) return 0;
+  count = std::min(count, slots - rank);
+  const size_t bytes = count * sizeof(*out);
+  return mapping_->fetch(rank * sizeof(*out), out, bytes) == bytes ? count : 0;
+}
+
 int IVFEntity::key_to_id(uint64_t key, uint32_t *id) const {
-  *id = std::numeric_limits<uint32_t>::max();
-  //! Do binary search
-  uint32_t start = 0UL;
-  uint32_t end = vector_count();
-  IndexStorage::MemoryBlock data;
-  uint32_t idx = 0u;
+  *id = UINT32_MAX;
+  if (key == kInvalidKey) return 0;
+  if (slot_count() > vector_count()) {
+    return key < slot_count() ? read_mapping(key, id) : 0;
+  }
+  size_t start = 0;
+  size_t end = vector_count();
   while (start < end) {
-    idx = start + (end - start) / 2;
-    if (ailego_unlikely(mapping_->read(idx * sizeof(uint32_t), data,
-                                       sizeof(uint32_t)) != sizeof(uint32_t))) {
-      LOG_ERROR("Failed to read mapping segment, idx=%u", idx);
-      return mapping_->read_error();
-    }
-    IndexStorage::MemoryBlock key_block;
-    uint32_t local_id = *reinterpret_cast<const uint32_t *>(data.data());
-    if (local_id >= vector_count()) {
-      return IndexError_InvalidFormat;
-    }
-    if (ailego_unlikely(keys_->read(local_id * sizeof(uint64_t), key_block,
-                                    sizeof(uint64_t)) != sizeof(uint64_t))) {
-      LOG_ERROR("Read key from segment failed");
+    size_t mid = start + (end - start) / 2;
+    uint32_t local_id;
+    int ret = read_mapping(mid, &local_id);
+    if (ret != 0) return ret;
+    uint64_t mid_key;
+    if (keys_->fetch(local_id * sizeof(mid_key), &mid_key, sizeof(mid_key)) !=
+        sizeof(mid_key))
       return keys_->read_error();
-    }
-    const auto mkey = *static_cast<const uint64_t *>(key_block.data());
-    if (mkey < key) {
-      start = idx + 1;
-    } else if (mkey > key) {
-      end = idx;
+    if (mid_key < key) {
+      start = mid + 1;
+    } else if (mid_key > key) {
+      end = mid;
     } else {
       *id = local_id;
       return 0;

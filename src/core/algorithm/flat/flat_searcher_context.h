@@ -1249,63 +1249,40 @@ template <size_t BATCH_SIZE>
 int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
     const void *query, const std::vector<std::vector<uint64_t>> &p_keys,
     const IndexQueryMeta &qmeta, uint32_t count) {
-  if (this->group_by_search()) {
-    auto provider = owner_->create_flat_provider();
-    if (!provider) return IndexError_NoReady;
+  auto provider = owner_->create_flat_provider();
+  if (!provider) return IndexError_NoReady;
 
-    std::function<std::string(uint64_t)> group_by = [&](uint64_t key) {
-      return this->group_by()(key);
-    };
+  const bool grouped = this->group_by_search();
+  for (size_t q = 0; q < count; ++q) {
+    if (grouped) this->group_topk_heaps().clear();
+    for (uint64_t key : p_keys[q]) {
+      // Resolve candidates before invoking user callbacks.
+      node_id_t id = kInvalidNodeId;
+      const int lookup_ret = owner_->lookup_id(key, &id);
+      if (lookup_ret == IndexError_NoExist) continue;
+      if (lookup_ret != 0) return lookup_ret;
+      if (this->filter()(key)) continue;
 
-    for (size_t q = 0; q < count; ++q) {
-      this->group_topk_heaps().clear();
-      for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
-        uint64_t pk = p_keys[q][idx];
-        if (!this->filter().is_valid() || !this->filter()(pk)) {
-          node_id_t id = kInvalidNodeId;
-          const int lookup_ret = owner_->lookup_id(pk, &id);
-          if (lookup_ret == IndexError_NoExist) continue;
-          if (lookup_ret != 0) return lookup_ret;
-          dist_t dist = 0;
-          const int ret = score_vector(*provider, id, query, &dist);
-          if (ret != 0) return ret;
-
-          std::string group_id = group_by(pk);
-          auto &topk_heap = this->group_topk_heaps()[group_id];
-          if (topk_heap.empty()) {
-            topk_heap.limit_on_demand(this->group_topk());
-          }
-          topk_heap.emplace(id, id, dist, pk);
-        }
+      dist_t dist = 0;
+      const int ret = score_vector(*provider, id, query, &dist);
+      if (ret != 0) return ret;
+      if (grouped) {
+        auto &heap = this->group_topk_heaps()[this->group_by()(key)];
+        if (heap.empty()) heap.limit_on_demand(this->group_topk());
+        heap.emplace(id, id, dist, key);
+      } else {
+        results_[q].emplace(key, dist, id);
       }
+    }
+    if (grouped) {
       const int ret =
           this->topk_to_group_result(group_results_[q], provider.get());
       this->group_topk_heaps().clear();
       if (ret != 0) return ret;
-      query = static_cast<const char *>(query) + qmeta.element_size();
+    } else {
+      results_[q].sort();
     }
-  } else {
-    auto provider = owner_->create_flat_provider();
-    if (!provider) return IndexError_NoReady;
-    for (size_t q = 0; q < count; ++q) {
-      for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
-        uint64_t pk = p_keys[q][idx];
-        if (!this->filter().is_valid() || !this->filter()(pk)) {
-          node_id_t id = kInvalidNodeId;
-          const int lookup_ret = owner_->lookup_id(pk, &id);
-          if (lookup_ret == IndexError_NoExist) continue;
-          if (lookup_ret != 0) return lookup_ret;
-          dist_t dist = 0;
-          const int ret = score_vector(*provider, id, query, &dist);
-          if (ret != 0) return ret;
-          results_[q].emplace(pk, dist, id);
-        }
-      }
-      query = static_cast<const char *>(query) + qmeta.element_size();
-    }
-    for (auto &heap : results_) {
-      heap.sort();
-    }
+    query = static_cast<const char *>(query) + qmeta.element_size();
   }
   return 0;
 }

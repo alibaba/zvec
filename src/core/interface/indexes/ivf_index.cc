@@ -25,10 +25,8 @@
 #include "algorithm/ivf/ivf_index_provider.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
-#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
-#include "holder_builder.h"
 #include "staged_index_publish.h"
 
 namespace zvec::core_interface {
@@ -84,6 +82,7 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
   param_.nlist = std::max(1, std::min(1024, param_.nlist));
   param_.niters = std::max(1, std::min(1024, param_.niters));
 
+  proxima_index_params_.set(core::PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
   proxima_index_params_.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT,
                             param_.nlist);
   ailego::Params cluster_params;
@@ -136,20 +135,12 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
   IVFIndex loaded;
   loaded.streamer_vector_meta_ = input_vector_meta_;
   if (persisted.quantizer_name().empty()) {
-    if (proxima_index_meta_.quantizer_name().empty()) {
-      // A legacy builder can supply a trained converter and reformer.
+    if (proxima_index_meta_.quantizer_name().empty() && storage == storage_) {
+      // Only the builder's own dump can reuse its trained parameters.
       loaded.proxima_index_meta_ = proxima_index_meta_;
       loaded.streamer_vector_meta_ = streamer_vector_meta_;
       loaded.converter_ = converter_;
       loaded.reformer_ = reformer_;
-      // Loading a candidate must leave the current decoder unchanged.
-      if (is_open_ && reformer_ && storage != storage_) {
-        loaded.reformer_ =
-            core::IndexFactory::CreateReformer(reformer_->name());
-        if (!loaded.reformer_) return core::IndexError_NoExist;
-        ret = loaded.reformer_->init(proxima_index_meta_.reformer_params());
-        if (ret != 0) return ret;
-      }
     } else {
       loaded.proxima_index_meta_.set_meta(param_.data_type, param_.dimension);
       ret = loaded.parse_metric_name(param_);
@@ -181,16 +172,27 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
   if (ret != 0) return ret;
   ret = streamer->open(storage);
   if (ret != 0) return ret;
+  const auto &quantizer =
+      std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
   if (loaded.reformer_) {
     ret = loaded.reformer_->load(storage);
     if (ret != 0) return ret;
+  } else if (!quantizer &&
+             (loaded.converter_ ||
+              persisted.data_type() != input_vector_meta_.data_type() ||
+              persisted.dimension() != input_vector_meta_.dimension())) {
+    // A legacy converter can store encoded rows without a persisted decoder.
+    // Only a verified empty index can be opened with that layout.
+    uint32_t slots;
+    ret = read_empty_slot_count(streamer->create_provider(), &slots);
+    if (ret != 0) return ret;
+    loaded.untrained_streamer_is_empty_ = true;
   }
   // Keep buffered PQ contexts with the reader so close can release the
   // codebook even when query threads outlive the index.
-  const auto &quantizer =
-      std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
   reset_query_contexts(quantizer && quantizer->memory_policy() ==
                                         ailego::AllocationBudget::kWorkspace);
+  untrained_streamer_is_empty_ = loaded.untrained_streamer_is_empty_;
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
   streamer_vector_meta_ = loaded.streamer_vector_meta_;
@@ -248,7 +250,11 @@ int IVFIndex::open(const std::string &file_path,
                 core::IndexError::What(ret));
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
-    ret = load_streamer(storage);
+    ret = open_empty_builder(storage);
+    if (ret == core::IndexError_NoExist) {
+      ret = load_streamer(storage);
+      if (ret == 0) empty_builder_.reset();
+    }
     if (ret != 0) return ret;
     is_trained_ = true;
   } else {
@@ -277,58 +283,18 @@ int IVFIndex::open(const std::string &file_path,
       streamer_vector_meta_ = fresh.streamer_vector_meta_;
     }
     build_stage_ = BuildStage::kCollecting;
+    untrained_streamer_is_empty_ = false;
+    empty_builder_.reset();
     is_trained_ = false;
   }
   storage_ = std::move(storage);
   buffered_input_ = std::move(input);
-  release_build_input();
-  doc_cache_ = DocCache(DocCache::allocator_type{budget_doc_cache});
+  reset_doc_cache(budget_doc_cache);
   file_path_ = std::move(next_path);
   is_read_only_ = storage_options.read_only;
   commit_open_session(std::move(next_session));
   is_open_ = true;
   return 0;
-} catch (const std::bad_alloc &) {
-  return core::IndexError_NoMemory;
-}
-
-int IVFIndex::generate_holder() {
-  if (!buffered_input_) {
-    return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                                converter_, &holder_,
-                                doc_cache_.get_allocator().enabled());
-  }
-  int ret = buffered_input_->prepare();
-  if (ret != 0) return ret;
-  core::IndexHolder::Pointer input = buffered_input_;
-  if (converter_) {
-    ret = core::IndexConverter::TrainAndTransform(converter_, input);
-    if (const int status = buffered_input_->status(); status != 0)
-      return status;
-    if (ret != 0) return ret;
-    input = converter_->result();
-    if (!input) return core::IndexError_Runtime;
-  }
-  holder_ = std::move(input);
-  return 0;
-}
-
-int IVFIndex::add(const VectorData &vector, uint32_t doc_id) try {
-  if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
-  if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
-    LOG_ERROR("this IVF index is trained or has a pending build");
-    return core::IndexError_Runtime;
-  }
-  if (!std::holds_alternative<DenseVector>(vector.vector)) {
-    LOG_ERROR("Invalid vector data");
-    return core::IndexError_Runtime;
-  }
-  const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  if (!dense_vector.data) return core::IndexError_InvalidArgument;
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (buffered_input_) return buffered_input_->add(doc_id, dense_vector.data);
-  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, dense_vector.data,
-                       input_vector_meta_.element_size());
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -352,6 +318,8 @@ int IVFIndex::train() try {
     if (ret != 0) {
       return ret;
     }
+    if (holder_->count() == 0 && holder_->slot_count() != 0)
+      return persist_empty_builder(holder_->slot_count());
     ret = builder_->train(holder_);
     if (const int status = buffered_input_ ? buffered_input_->status() : 0;
         status != 0) {
@@ -431,7 +399,9 @@ int IVFIndex::dump_and_open() {
     // The new index is now published on disk. Advance to kDumped and release
     // the build state and build input ownership chain before opening the
     // published output so buffer-pool cache admission sees the freed budget.
-    dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
+    dumped_counts_ =
+        DumpedCounts{static_cast<uint32_t>(builder_->slot_count()),
+                     static_cast<uint32_t>(builder_->stats().dumped_count())};
     build_stage_ = BuildStage::kDumped;
     builder_.reset();
     streamer_.reset();
@@ -458,69 +428,44 @@ int IVFIndex::dump_and_open() {
   ret = load_streamer(storage_);
   if (ret != 0) return ret;
   is_trained_ = true;
-  dumped_doc_count_.reset();
+  dumped_counts_.reset();
   return 0;
 }
 
 int IVFIndex::_dense_fetch(const uint32_t doc_id,
                            VectorDataBuffer *vector_data_buffer) try {
-  if (is_trained_) {
-    const auto &streamer = static_cast<const core::IVFStreamer &>(*streamer_);
-    const size_t input_size = input_vector_meta_.element_size();
-    // Legacy postings can be narrower than the input even without a Turbo
-    // quantizer. The provider knows whether original vectors were stored.
-    if (streamer.quantizer() ||
-        (!reformer_ && streamer.posting_meta().element_size() != input_size)) {
-      auto provider = streamer.create_provider();
-      if (!provider) return core::IndexError_NoReady;
-      core::IndexStorage::MemoryBlock vector;
-      int ret = provider->get_vector(doc_id, vector);
-      if (ret != 0) return ret;
-      DenseVectorBuffer buffer;
-      const auto *bytes = static_cast<const char *>(vector.data());
-      if (provider->element_size() == input_size) {
-        buffer.data.assign(bytes, input_size);
-      } else if (provider->data_type() == IndexMeta::DT_FP16 &&
-                 input_vector_meta_.data_type() == IndexMeta::DT_FP32 &&
-                 provider->dimension() == input_vector_meta_.dimension()) {
-        buffer.data.resize(input_size);
-        for (size_t i = 0; i < input_vector_meta_.dimension(); ++i) {
-          uint16_t half;
-          std::memcpy(&half, bytes + i * sizeof(half), sizeof(half));
-          const float value = ailego::FloatHelper::ToFP32(half);
-          std::memcpy(&buffer.data[i * sizeof(value)], &value, sizeof(value));
-        }
-      } else {
-        return core::IndexError_Mismatch;
+  if (!is_trained_) return fetch_build_input(doc_id, vector_data_buffer);
+  const auto &streamer = static_cast<const core::IVFStreamer &>(*streamer_);
+  const size_t input_size = input_vector_meta_.element_size();
+  // Legacy postings may have a narrower layout than the original input.
+  if (streamer.quantizer() ||
+      (!reformer_ && streamer.posting_meta().element_size() != input_size)) {
+    auto provider = streamer.create_provider();
+    if (!provider) return core::IndexError_NoReady;
+    core::IndexStorage::MemoryBlock vector;
+    int ret = provider->get_vector(doc_id, vector);
+    if (ret != 0) return ret;
+    DenseVectorBuffer buffer;
+    const auto *bytes = static_cast<const char *>(vector.data());
+    if (provider->element_size() == input_size) {
+      buffer.data.assign(bytes, input_size);
+    } else if (provider->data_type() == IndexMeta::DT_FP16 &&
+               input_vector_meta_.data_type() == IndexMeta::DT_FP32 &&
+               provider->dimension() == input_vector_meta_.dimension()) {
+      buffer.data.resize(input_size);
+      for (size_t i = 0; i < input_vector_meta_.dimension(); ++i) {
+        uint16_t half;
+        std::memcpy(&half, bytes + i * sizeof(half), sizeof(half));
+        const float value = ailego::FloatHelper::ToFP32(half);
+        std::memcpy(&buffer.data[i * sizeof(value)], &value, sizeof(value));
       }
-      vector_data_buffer->vector_buffer = std::move(buffer);
-      return 0;
+    } else {
+      return core::IndexError_Mismatch;
     }
-    return Index::_dense_fetch(doc_id, vector_data_buffer);
-  } else {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (build_stage_ == BuildStage::kDumped) {
-      return core::IndexError_NoReady;
-    }
-    if (buffered_input_) {
-      DenseVectorBuffer result;
-      const int ret = buffered_input_->fetch(doc_id, &result.data);
-      if (ret == 0) vector_data_buffer->vector_buffer = std::move(result);
-      return ret;
-    }
-    // A failed merge has no cached input; sparse doc IDs also leave holes.
-    if (doc_id >= doc_cache_.size()) {
-      return core::IndexError_OutOfRange;
-    }
-    if (doc_cache_[doc_id].first == kInvalidKey) {
-      return core::IndexError_NoExist;
-    }
-    DenseVectorBuffer dense_vector_buffer;
-    const auto &cached = doc_cache_[doc_id].second;
-    dense_vector_buffer.data.assign(cached.data(), cached.size());
-    vector_data_buffer->vector_buffer = std::move(dense_vector_buffer);
+    vector_data_buffer->vector_buffer = std::move(buffer);
     return 0;
   }
+  return Index::_dense_fetch(doc_id, vector_data_buffer);
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -578,6 +523,14 @@ int IVFIndex::_prepare_for_search(
     return core::IndexError_Unsupported;
   }
 
+  if (empty_builder_) return 0;
+  auto *ivf_context = dynamic_cast<core::IVFSearcherContext *>(context.get());
+  auto *ivf_streamer = static_cast<core::IVFStreamer *>(streamer_.get());
+  // Bind the current entity before applying the query options.
+  if (!ivf_context || !ivf_streamer->owns_context(*ivf_context)) {
+    context = streamer_->create_context();
+    if (!context) return core::IndexError_NoReady;
+  }
   context->reset_threshold();
   context->set_topk(ivf_search_param->topk);
   context->set_fetch_vector(ivf_search_param->fetch_vector);
@@ -638,6 +591,7 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   }
   committed = true;
   previous_builder.reset();
+  if (empty_builder_) return 0;
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
   if (buffered_input_) buffered_input_->reset_status();

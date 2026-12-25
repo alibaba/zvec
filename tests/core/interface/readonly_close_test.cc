@@ -515,6 +515,8 @@ TEST_P(ReadOnlyOfflineMutationTest,
   EXPECT_EQ(128U, writer->get_doc_count());
   ASSERT_EQ(0, writer->close());
   const auto closed = snapshot();
+  EXPECT_EQ(0U, writer->get_slot_count());
+  EXPECT_EQ(0U, writer->get_vector_count());
   reject_adds(writer);
   EXPECT_EQ(0, writer->train());
   writer.reset();

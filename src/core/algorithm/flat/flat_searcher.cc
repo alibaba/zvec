@@ -193,9 +193,30 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     if (!keys_block.data()) return IndexError_ReadData;
   }
 
+  const bool use_pool_budget = cntr->vec_buffer_pool() != nullptr;
+  ailego::ConditionalBudgetedVector<uint32_t> slot_positions{
+      ailego::ConditionalBudgetedAllocator<uint32_t>{use_pool_budget}};
+  if (auto slots = cntr->get(FLAT_SEGMENT_SLOTS_SEG_ID)) {
+    if (keys_count >= UINT32_MAX ||
+        slots->data_size() != (keys_count + 1) * sizeof(uint32_t))
+      return IndexError_InvalidFormat;
+    slot_positions.resize(keys_count + 1);
+    if (slots->fetch(0, slot_positions.data(), slots->data_size()) !=
+        slots->data_size()) {
+      const int ret = slots->read_error();
+      return ret != 0 ? ret : IndexError_ReadData;
+    }
+    if (slot_positions.back() <= keys_count ||
+        std::adjacent_find(slot_positions.begin(), slot_positions.end(),
+                           std::greater_equal<uint32_t>()) !=
+            slot_positions.end())
+      return IndexError_InvalidFormat;
+  } else if (cntr->has(FLAT_SEGMENT_SLOTS_SEG_ID)) {
+    return IndexError_ReadData;
+  }
+
   bool no_id_map = false;
   params_.get(PARAM_FLAT_INTERNAL_NO_ID_MAP, &no_id_map);
-  const bool use_pool_budget = cntr->vec_buffer_pool() != nullptr;
   std::shared_ptr<KeyIdMap> key_id_mapping;
   if (!no_id_map && keys_count) {
     key_id_mapping = std::allocate_shared<KeyIdMap>(
@@ -216,7 +237,8 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
       } else {
         const size_t bytes = count * sizeof(key_t);
         if (keys_segment->fetch(offset, key_chunk.data(), bytes) != bytes) {
-          return keys_segment->read_error();
+          const int ret = keys_segment->read_error();
+          return ret != 0 ? ret : IndexError_ReadData;
         }
         chunk = reinterpret_cast<const char *>(key_chunk.data());
       }
@@ -239,6 +261,7 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   keys_segment_ = std::move(keys_segment);
   keys_block_ = std::move(keys_block);
   key_id_mapping_ = std::move(key_id_mapping);
+  slot_positions_ = std::move(slot_positions);
   container_ = std::move(cntr);
   magic_ = IndexContext::GenerateMagic();
   stats_.set_loaded_count(keys_count);
@@ -273,6 +296,7 @@ template <size_t BATCH_SIZE>
 int FlatSearcher<BATCH_SIZE>::lookup_id(key_t key, node_id_t *out) const {
   if (!out) return IndexError_InvalidArgument;
   *out = kInvalidNodeId;
+  if (key == kInvalidKey) return IndexError_NoExist;
   if (key_id_mapping_) {
     const auto it = key_id_mapping_->find(key);
     if (it == key_id_mapping_->end()) return IndexError_NoExist;

@@ -25,6 +25,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <ailego/utility/math_helper.h>
@@ -220,6 +221,7 @@ TEST_F(FlatStreamerTest, MipsDistanceCallbacksSurviveOpen) {
       IndexMeta meta(type, kDimension);
       meta.set_metric("MipsSquaredEuclidean", 0, Params());
       Params params;
+      params.set(PARAM_FLAT_USE_ID_MAP, false);
       params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, contiguous);
       auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
       ASSERT_TRUE(streamer);
@@ -357,6 +359,7 @@ TEST_F(FlatStreamerTest, CandidateSearchKeepsMetricBatchAndReusesScratch) {
                                std::to_string(type) + "_" +
                                std::to_string(dimension);
       Params params;
+      params.set(PARAM_FLAT_USE_ID_MAP, false);
       params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, true);
       auto storage = IndexFactory::CreateStorage("MMapFileStorage");
       ASSERT_TRUE(storage);
@@ -544,6 +547,46 @@ TEST_F(FlatStreamerTest, KeyLookupPreservesStatusAfterReopen) {
   }
 }
 
+TEST_F(FlatStreamerTest, LogicalIteratorsReportClosedStreamer) {
+  for (bool mapped : {false, true}) {
+    SCOPED_TRACE(mapped);
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(
+                     dir_ + "iterator-close-" + std::to_string(mapped), true));
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, mapped);
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    ASSERT_EQ(0, streamer->reserve_slots(3));
+    auto context = streamer->create_context();
+    const IndexQueryMeta meta(IndexMeta::DT_FP32, dim);
+    NumericalVector<float> value(dim, 1.0f);
+    ASSERT_EQ(
+        0, mapped ? streamer->add_impl(42, value.data(), meta, context)
+                  : streamer->add_with_id_impl(2, value.data(), meta, context));
+    auto provider = streamer->create_provider();
+    ASSERT_EQ(1U, provider->count());
+    ASSERT_EQ(mapped ? 4U : 3U, provider->slot_count());
+    auto values = provider->create_iterator();
+    auto slots = provider->create_slot_iterator();
+    ASSERT_TRUE(values);
+    ASSERT_TRUE(slots);
+    ASSERT_TRUE(values->is_valid());
+    ASSERT_TRUE(slots->is_valid());
+    ASSERT_EQ(0, streamer->close());
+    EXPECT_FALSE(values->is_valid());
+    EXPECT_FALSE(slots->is_valid());
+    EXPECT_EQ(IndexError_NoReady, values->status());
+    EXPECT_EQ(IndexError_NoReady, slots->status());
+    EXPECT_EQ(nullptr, values->data());
+    values->next();
+    slots->next();
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
 TEST_F(FlatStreamerTest, ContiguousBuildDistinguishesKeyReadErrorsFromHoles) {
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_NE(nullptr, storage);
@@ -579,9 +622,13 @@ TEST_F(FlatStreamerTest, ContiguousBuildDistinguishesKeyReadErrorsFromHoles) {
   for (size_t bytes : {size_t{0}, sizeof(uint64_t) - 1}) {
     SCOPED_TRACE(bytes);
     ASSERT_EQ(key_offset + bytes, segment->resize(key_offset + bytes));
+    IndexStorage::MemoryBlock block;
     std::array<float, dim> feature{};
     ASSERT_EQ(sizeof(feature),
               segment->fetch(0, feature.data(), sizeof(feature)));
+    EXPECT_EQ(IndexError_ReadData, entity.get_vector_by_position(2, block));
+    EXPECT_EQ(IndexError_ReadData,
+              entity.FlatStreamerEntity::get_vector_by_key(2, block));
     EXPECT_NE(0, entity.get_key(0, &key));
     EXPECT_EQ(IndexError_ReadData, entity.build_contiguous_memory());
     EXPECT_FALSE(entity.is_contiguous());
@@ -942,6 +989,67 @@ TEST_F(FlatStreamerTest, TestAddAndSearch) {
     ASSERT_EQ(0, streamer->search_impl(vec.data(), qmeta, ctx));
     auto &knn_result = ctx->result();
     ASSERT_EQ(std::min(i + 1, topk), knn_result.size());
+  }
+}
+
+TEST_F(FlatStreamerTest, DumpPreservesPhysicalSlotsAndExternalKeys) {
+  constexpr uint64_t first_key = uint64_t{1} << 40;
+  for (auto order : {IndexMeta::MO_ROW, IndexMeta::MO_COLUMN}) {
+    for (uint32_t count : {0u, 1u, 33u}) {
+      const auto path =
+          dir_ + std::to_string(order) + "_" + std::to_string(count);
+      index_meta_ptr_->set_major_order(order);
+      auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+      ASSERT_EQ(0, storage->open(path, true));
+      auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+      Params params;
+      params.set(PARAM_FLAT_USE_ID_MAP, true);
+      ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+      ASSERT_EQ(0, streamer->open(storage));
+      ASSERT_EQ(0, streamer->reserve_slots(2));
+      auto context = streamer->create_context();
+      IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+      for (uint32_t i = 0; i < count; ++i) {
+        NumericalVector<float> vec(dim, static_cast<float>(i + 1));
+        ASSERT_EQ(
+            0, streamer->add_impl(first_key + i, vec.data(), qmeta, context));
+      }
+      const uint32_t total = count + 7;
+      ASSERT_EQ(0, streamer->reserve_slots(total));
+      auto dumper = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_EQ(0, dumper->create(path + "_dump"));
+      ASSERT_EQ(0, streamer->dump(dumper));
+      ASSERT_EQ(0, dumper->close());
+      auto input = IndexFactory::CreateStorage("FileReadStorage");
+      ASSERT_EQ(0, input->open(path + "_dump", false));
+      auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+      ASSERT_EQ(0, searcher->init({}));
+      ASSERT_EQ(0, searcher->load(input, {}));
+      auto provider = searcher->create_provider();
+      ASSERT_NE(nullptr, provider);
+      EXPECT_EQ(count, provider->count());
+      EXPECT_EQ(total, provider->slot_count());
+      auto slots = provider->create_slot_iterator();
+      auto values = provider->create_iterator();
+      for (uint32_t slot = 0; slot < total; ++slot) {
+        ASSERT_TRUE(slots->is_valid());
+        if (slot >= 2 && slot < count + 2) {
+          ASSERT_TRUE(values->is_valid());
+          EXPECT_EQ(first_key + slot - 2, values->key());
+          EXPECT_EQ(values->key(), slots->key());
+          ASSERT_NE(nullptr, slots->data());
+          EXPECT_FLOAT_EQ(slot - 1, *static_cast<const float *>(slots->data()));
+          values->next();
+        } else {
+          EXPECT_EQ(UINT64_MAX, slots->key());
+          EXPECT_EQ(nullptr, slots->data());
+        }
+        slots->next();
+      }
+      EXPECT_FALSE(values->is_valid());
+      EXPECT_FALSE(slots->is_valid());
+      EXPECT_EQ(0, slots->status());
+    }
   }
 }
 
@@ -1534,18 +1642,129 @@ TEST_F(FlatStreamerTest, TestConcurrentAddAndSearch) {
   ASSERT_EQ(2999, max);
 }
 
+TEST_F(FlatStreamerTest, UnmappedWritesFillAndReplaceSlots) {
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "duplicate", true));
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  ASSERT_EQ(0, streamer->reserve_slots(2));
+  auto ctx = streamer->create_context();
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dim);
+  NumericalVector<float> vec(dim, 1.0f);
+  std::atomic<int> ready{0};
+  auto insert = [&](IndexContext::Pointer &writer) {
+    ++ready;
+    while (ready.load() != 2) std::this_thread::yield();
+    return streamer->add_with_id_impl(1, vec.data(), meta, writer);
+  };
+  auto peer = streamer->create_context();
+  auto concurrent =
+      std::async(std::launch::async, [&] { return insert(peer); });
+  const int first = insert(ctx);
+  const int second = concurrent.get();
+  ASSERT_EQ(0, first);
+  ASSERT_EQ(0, second);
+  vec[0] = 9.0f;
+  EXPECT_EQ(IndexError_Unsupported,
+            streamer->add_impl(1, vec.data(), meta, ctx));
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, streamer->get_vector_by_id(1, block));
+  EXPECT_FLOAT_EQ(1.0f, static_cast<const float *>(block.data())[0]);
+  block.reset();
+  ASSERT_EQ(0, streamer->add_with_id_impl(1, vec.data(), meta, ctx));
+  ASSERT_EQ(0, streamer->get_vector_by_id(1, block));
+  EXPECT_FLOAT_EQ(9.0f, static_cast<const float *>(block.data())[0]);
+}
+
+TEST_F(FlatStreamerTest, DumpRejectsMissingOrTruncatedFinalBlock) {
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "short-block", true));
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  NumericalVector<float> vec(dim, 1.0f);
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dim);
+  auto ctx = streamer->create_context();
+  ASSERT_EQ(0, streamer->add_with_id_impl(1, vec.data(), meta, ctx));
+  auto segment =
+      storage->get(StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, 1));
+  ASSERT_TRUE(segment);
+  const size_t size = segment->data_size();
+  ASSERT_GT(size, 0U);
+  const size_t header_offset = size - sizeof(BlockHeader);
+  BlockHeader header;
+  ASSERT_EQ(sizeof(header),
+            segment->fetch(header_offset, &header, sizeof(header)));
+  const BlockHeader original = header;
+  header.vector_count = UINT16_MAX;
+  ASSERT_EQ(sizeof(header),
+            segment->write(header_offset, &header, sizeof(header)));
+  auto iter = streamer->create_provider()->create_slot_iterator();
+  ASSERT_FALSE(iter->is_valid());
+  EXPECT_EQ(IndexError_InvalidFormat, iter->status());
+  ASSERT_EQ(sizeof(original),
+            segment->write(header_offset, &original, sizeof(original)));
+
+  for (size_t length : {size + 1, size - 1, size_t{0}}) {
+    ASSERT_EQ(length, segment->resize(length));
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(dir_ + "dump" + std::to_string(length)));
+    EXPECT_EQ(length >= size ? 0 : IndexError_ReadData, streamer->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+  }
+}
+
+TEST_F(FlatStreamerTest, ReservationPropagatesBlockReadFailure) {
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "reserve-error.index", true));
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  ASSERT_EQ(0, streamer->reserve_slots(1));
+  auto segment =
+      storage->get(StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, 1));
+  ASSERT_TRUE(segment);
+  const size_t size = segment->data_size();
+  ASSERT_GT(size, 0U);
+  ASSERT_EQ(size - 1, segment->resize(size - 1));
+  for (auto slots : {2U, 3U}) {
+    EXPECT_EQ(IndexError_ReadData, streamer->reserve_slots(slots));
+    EXPECT_EQ(1U, streamer->create_provider()->slot_count());
+  }
+  ASSERT_EQ(size, segment->resize(size));
+  EXPECT_EQ(0, streamer->reserve_slots(3));
+  EXPECT_EQ(3U, streamer->create_provider()->slot_count());
+  EXPECT_EQ(0, streamer->close());
+  EXPECT_EQ(0, storage->close());
+}
+
 TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
   ::zvec::ailego::PoolPayloadBudget::get_instance().init(64 * 1024UL * 1024UL);
-  for (const char *storage_name : {"MMapFileStorage", "BufferStorage"}) {
+  for (const auto &[storage_name, use_id_map] :
+       {std::make_pair("MMapFileStorage", false),
+        std::make_pair("MMapFileStorage", true),
+        std::make_pair("BufferStorage", false),
+        std::make_pair("BufferStorage", true)}) {
     SCOPED_TRACE(storage_name);
+    SCOPED_TRACE(use_id_map);
     auto storage = IndexFactory::CreateStorage(storage_name);
     ASSERT_NE(nullptr, storage);
     ASSERT_EQ(0, storage->init(Params()));
-    ASSERT_EQ(0, storage->open(dir_ + storage_name, true));
+    ASSERT_EQ(0, storage->open(dir_ + storage_name + std::to_string(use_id_map),
+                               true));
 
     IndexStreamer::Stats stats;
     FlatStreamerEntity entity(stats);
     *entity.mutable_meta() = *index_meta_ptr_;
+    entity.set_use_key_info_map(use_id_map);
     entity.set_block_vector_count(32);
     entity.set_linear_list_count(1);
     // Force repeated cache reallocations with a small dataset.
@@ -1566,12 +1785,14 @@ TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
         unsigned rounds = 0;
         do {
           const uint32_t newest = published.load();
+          if (entity.vector_count() < newest + 1) return false;
           // Read an old segment and a newly published one during growth.
           for (uint32_t key : {0U, newest}) {
             IndexStorage::MemoryBlock block;
-            if (entity.get_vector_by_key(key, block) != 0 || !block.data()) {
-              return false;
-            }
+            const int ret = rounds % 2 == 0
+                                ? entity.get_vector_by_key(key, block)
+                                : entity.get_vector_by_position(key, block);
+            if (ret != 0 || !block.data()) return false;
             const auto *data = static_cast<const float *>(block.data());
             for (size_t d = 0; d < dim; ++d) {
               if (data[d] != static_cast<float>(key)) return false;
@@ -1595,6 +1816,9 @@ TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
     done.store(true);
     for (auto &reader : readers) EXPECT_TRUE(reader.get());
     ASSERT_EQ(count - 1, published.load());
+    // A reservation can reach the entity after its boundary slot was filled.
+    ASSERT_EQ(0, entity.add_vector_with_id(123, nullptr, dim * sizeof(float)));
+    EXPECT_EQ(count, entity.slot_count());
     ASSERT_TRUE(
         storage->has(StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, 8)));
 
@@ -1984,6 +2208,8 @@ TEST_F(FlatStreamerTest, TestAddAndSearchWithID) {
   ASSERT_NE(streamer, nullptr);
 
   Params params;
+
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
   Params stg_params;
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_EQ(0, storage->init(stg_params));
@@ -2065,6 +2291,8 @@ TEST_F(FlatStreamerTest, TestAddAndSearchWithID2) {
   ASSERT_NE(write_streamer, nullptr);
 
   Params write_params;
+
+  write_params.set(PARAM_FLAT_USE_ID_MAP, false);
   Params write_stg_params;
   auto write_storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_EQ(0, write_storage->init(write_stg_params));
@@ -2266,6 +2494,7 @@ TEST_F(FlatStreamerTest, TurboCandidateDirectOutputMatchesOrdinarySearch) {
         IndexMeta meta = quantizer->meta();
         meta.set_quantizer(name, 0, Params());
         Params params;
+        params.set(PARAM_FLAT_USE_ID_MAP, false);
         params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, true);
         auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
         ASSERT_NE(nullptr, streamer);

@@ -177,6 +177,18 @@ class DiskAnnEntity {
 
   //! Get primary key of the node id
   virtual diskann_key_t get_key(diskann_id_t id) const = 0;
+  //! Physical addressable slots; equals the real count when no NULL-gap
+  //! mapping.
+  virtual size_t slot_count() const {
+    return doc_cnt();
+  }
+  virtual int read_slot_id(size_t slot, diskann_id_t *id) const {
+    if (!id) return IndexError_InvalidArgument;
+    *id = kInvalidId;
+    if (slot >= slot_count()) return IndexError_OutOfRange;
+    *id = static_cast<diskann_id_t>(slot);
+    return 0;
+  }
 
   virtual int read_key(diskann_id_t id, diskann_key_t *key) const {
     if (!key || id >= doc_cnt()) return IndexError_InvalidArgument;
