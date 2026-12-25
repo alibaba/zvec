@@ -227,7 +227,6 @@ class ZVEC_AILEGO_API BlockEvictionQueue {
 
   // Foreground one-page reclaim should not pay for protected aging. Larger
   // reclaim batches inspect the protected queue at most once.
-  static constexpr size_t kEvictQueueCapacity = 512 * 200;
   static constexpr size_t kProtectedAgingMinBatch = 8;
   static constexpr size_t kProtectedDominanceRatio = 3;
   std::vector<ProcessQueue> evict_queues_;
