@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "vector_column_indexer.h"
 #include <zvec/ailego/pattern/expected.hpp>
+#include <zvec/core/framework/index_error.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/db/status.h>
 #include "engine_helper.hpp"
@@ -59,6 +60,7 @@ Status VectorColumnIndexer::create_proxima_index(
     return Status::InternalError("Failed to open index");
   }
 
+  read_options_ = read_options;
   return Status::OK();
 }
 
@@ -158,7 +160,12 @@ Result<vector_column_params::VectorDataBuffer> VectorColumnIndexer::fetch(
 
   auto vector_data_buffer = core_interface::VectorDataBuffer();
 
-  if (0 != index->fetch(doc_id, &vector_data_buffer)) {
+  const int ret = index->fetch(doc_id, &vector_data_buffer);
+  if (ret == core::IndexError_NoMemory) {
+    return tl::make_unexpected(
+        Status(StatusCode::RESOURCE_EXHAUSTED, "Vector fetch exceeds budget"));
+  }
+  if (ret != 0) {
     return tl::make_unexpected(
         Status::InternalError("Failed to fetch vector from index"));
   }
@@ -188,15 +195,34 @@ Result<IndexResults::Ptr> VectorColumnIndexer::search(
     LOG_ERROR("bf_pks size > 1 is not supported");
     return tl::make_unexpected(
         Status::InvalidArgument("bf_pks size > 1 is not supported"));
-  } else if (query_params.bf_pks.size() == 1) {
-    auto &bf_pks = query_params.bf_pks[0];
-    engine_query_param->bf_pks =
-        std::make_shared<std::vector<uint64_t>>(std::move(bf_pks));
-  } else {
-    engine_query_param->bf_pks = nullptr;
   }
-  if (0 != index->search(engine_vector_data.value(),
-                         std::move(engine_query_param), &search_result)) {
+  ailego::MemoryReservation batch_memory;
+  try {
+    auto keys = query_params.candidate_keys;
+    if (!keys && !query_params.bf_pks.empty()) {
+      const auto &ids = query_params.bf_pks.front();
+      keys = std::make_shared<QueryKeys>(ids.size(), budget_query_keys());
+      keys->ids.assign(ids.begin(), ids.end());
+    }
+    if (keys) {
+      // Core charges its batch copy only for buffer-backed storage.
+      if (keys->budgeted && read_options_.use_mmap) {
+        batch_memory.add_array(keys->ids.size(), sizeof(uint64_t));
+      }
+      engine_query_param->bf_pks =
+          std::shared_ptr<std::vector<uint64_t>>(keys, &keys->ids);
+    }
+  } catch (const std::bad_alloc &) {
+    return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                      "Vector candidate keys exceed budget"));
+  }
+  const int ret = index->search(engine_vector_data.value(),
+                                std::move(engine_query_param), &search_result);
+  if (ret == core::IndexError_NoMemory) {
+    return tl::make_unexpected(
+        Status(StatusCode::RESOURCE_EXHAUSTED, "Vector search exceeds budget"));
+  }
+  if (ret != 0) {
     return tl::make_unexpected(
         Status::InternalError("Failed to search vector"));
   }

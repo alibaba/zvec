@@ -306,6 +306,18 @@ TEST_P(ForwardFilterCollectionTest,
   }
 }
 
+TEST_P(ForwardFilterCollectionTest, ForwardInVectorAndFtsRecall) {
+  ASSERT_NO_FATAL_FAILURE(create(10000));
+  // No inverted index on bitmap. Both recall paths build a forward mask.
+  auto request = query("bitmap IN (58, 59, 59, 60, 61, 62)");
+  const std::set<std::string> expected{"pk_58", "pk_59", "pk_62"};
+  EXPECT_EQ(keys(collection_->query(request)), expected);
+  request.target_.field_name_ = "text";
+  request.target_.clause_ = FtsClause{"common", ""};
+  request.target_.query_params_.reset();
+  EXPECT_EQ(keys(collection_->query(request)), expected);
+}
+
 TEST_P(ForwardFilterCollectionTest, OptimizerBackendSelection) {
   ASSERT_NO_FATAL_FAILURE(create(10000));
   ASSERT_TRUE(collection_->optimize().ok());
@@ -1810,6 +1822,72 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
   }
 };
 
+TEST_P(ParquetReadBudgetTest, ForwardInLookupRefusalAndRetry) {
+  CollectionSchema schema("in_budget");
+  schema.add_field(std::make_shared<FieldSchema>("row", DataType::INT32));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  std::vector<Doc> docs(3);
+  for (int i = 0; i < 3; ++i) {
+    docs[i].set_pk("p" + std::to_string(i));
+    docs[i].set<int32_t>("row", i);
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  SearchQuery q;
+  q.topk_ = 3;
+  q.include_vector_ = false;
+  q.output_fields_ = std::vector<std::string>{"row"};
+  q.filter_ = "row IN (1";
+  for (int i = 2; i <= 1024; ++i) q.filter_ += "," + std::to_string(i);
+  q.filter_ += ")";
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  auto resume =
+      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+  {
+    // Enough for the literal array but not its hash table during Bind.
+    Pressure pressure(24u << 10);
+    ASSERT_TRUE(pressure.active());
+    auto result = collection_->query(q);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_NE(result.error().message().find("IN lookup"), std::string::npos);
+  }
+  auto result = collection_->query(q);
+  ASSERT_TRUE(result) << result.error().message();
+  EXPECT_EQ(keys(result), (std::set<std::string>{"p1", "p2"}));
+}
+
+TEST_P(ParquetReadBudgetTest, StringNotInExcludesNullAndRetriesAfterRefusal) {
+  CollectionSchema schema("not_in_budget");
+  schema.add_field(
+      std::make_shared<FieldSchema>("tag", DataType::STRING, true));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  std::vector<Doc> docs(3);
+  for (int i = 0; i < 3; ++i) docs[i].set_pk("p" + std::to_string(i));
+  docs[0].set_null("tag");
+  docs[1].set<std::string>("tag", "tag1");
+  docs[2].set<std::string>("tag", "other");
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+
+  SearchQuery q;
+  q.topk_ = 3;
+  q.include_vector_ = false;
+  q.output_fields_ = std::vector<std::string>{"tag"};
+  q.filter_ = "tag NOT IN ('tag1'";
+  for (int i = 2; i <= 1024; ++i) {
+    q.filter_ += ",'tag" + std::to_string(i) + "'";
+  }
+  q.filter_ += ")";
+  {
+    Pressure pressure(48u << 10);
+    ASSERT_TRUE(pressure.active());
+    auto result = collection_->query(q);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  }
+  EXPECT_EQ(keys(collection_->query(q)), (std::set<std::string>{"p2"}));
+}
+
 TEST_P(ParquetReadBudgetTest, FailedReadsCannotChangeFilterOrGroup) {
   ASSERT_NO_FATAL_FAILURE(create_large_labels());
   auto q = query("label >= 'a' AND label < 'm'");
@@ -2123,10 +2201,11 @@ TEST_P(ParquetReadBudgetTest,
   };
 
   for (size_t kib : {2048u, 2080u, 2112u, 2144u}) {
+    // A forward scan can decode the next 1 MiB block while the first block
+    // and its filtered output are still charged to the query pool.
     q.filter_ = "id >= 10 AND id < 20";
-    ASSERT_NO_FATAL_FAILURE(check_query(kib));
-    // This fixture can convert range predicates to forward scans. IN keeps
-    // the same rows on the inverted index path through fetch_blocks_result.
+    ASSERT_NO_FATAL_FAILURE(check_query(kib + 1024));
+    // Keep the tight budget for the inverted fetch_blocks_result path.
     q.filter_ = "id IN (10,11,12,13,14,15,16,17,18,19)";
     ASSERT_NO_FATAL_FAILURE(check_query(kib));
     EXPECT_GT(probe_->fetch_shared_block_scans.load(), 0);

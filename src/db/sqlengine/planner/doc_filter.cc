@@ -82,6 +82,9 @@ Status DocFilter::compute_filter() {
     InvertSearch search(segment_.get());
     auto invert_res = search.exec_invert_cond_tree(invert_cond_.get());
     if (!invert_res) {
+      if (invert_res.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+        return invert_res.error();
+      }
       return Status::InternalError("Execute invert search failed: ",
                                    invert_res.error().message());
     }
@@ -90,7 +93,8 @@ Status DocFilter::compute_filter() {
   }
 
   if (forward_plan_) {
-    auto forward_result = arrow::acero::DeclarationToTable(*forward_plan_);
+    auto forward_result = arrow::acero::DeclarationToTable(
+        *forward_plan_, true, segment_->query_memory_pool());
     if (!forward_result.ok()) {
       if (forward_result.status().IsOutOfMemory()) {
         return Status(StatusCode::RESOURCE_EXHAUSTED,
@@ -138,8 +142,13 @@ Status DocFilter::compute_filter() {
       LOG_DEBUG("Forward filter locked fetch: segment[%d] rows[%zu]",
                 segment_->id(), static_cast<size_t>(forward_rows_));
     }
-    auto bind_res = forward_filter_expr_->Bind(*schema);
+    arrow::compute::ExecContext context(segment_->query_memory_pool());
+    auto bind_res = forward_filter_expr_->Bind(*schema, &context);
     if (!bind_res.ok()) {
+      if (bind_res.status().IsOutOfMemory()) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      bind_res.status().message());
+      }
       return Status::InternalError("Bind forward filter expression failed: ",
                                    bind_res.status().ToString());
     }
@@ -218,11 +227,10 @@ std::optional<bool> DocFilter::get_forward_bit(uint64_t id) const {
   return false;
 }
 
-std::optional<std::vector<uint64_t>> DocFilter::get_bf_by_keys_and_update(
-    float ratio) {
+std::shared_ptr<QueryKeys> DocFilter::get_bf_by_keys_and_update(float ratio) {
   // TODO: support forward
   if (!invert_result_) {
-    return std::nullopt;
+    return nullptr;
   }
   // Insert/flush() rewrite the block behind doc_count(), so read it locked.
   size_t doc_count = segment_->doc_count_snapshot();
@@ -231,22 +239,37 @@ std::optional<std::vector<uint64_t>> DocFilter::get_bf_by_keys_and_update(
   // decide to use brute force by keys or not
   if (size_t match_count = invert_result_->count();
       match_count <= bf_by_keys_threshold) {
-    std::vector<uint32_t> ids;
-    invert_result_->extract_ids(&ids);
+    std::shared_ptr<QueryKeys> keys;
+    try {
+      keys = std::make_shared<QueryKeys>(match_count,
+                                         segment_->uses_buffer_storage());
+      auto &ids = keys->ids;
+      // Widen directly into the sole owned candidate list, without a
+      // temporary uint32 list that duplicates all matching document IDs.
+      auto iter = invert_result_->create_iterator();
+      for (; iter->valid(); iter->next()) {
+        if (ids.size() == match_count) return nullptr;
+        ids.push_back(iter->doc_id());
+      }
+      if (ids.size() != match_count) return nullptr;
+    } catch (const std::bad_alloc &) {
+      // Key enumeration is optional. Leave the original filter intact.
+      return nullptr;
+    }
     invert_filter_.reset();
     invert_result_.reset();
     LOG_INFO(
         "Use brute force by keys, doc_count[%zu] invert_result_count[%zu] "
         "ratio[%.4f]",
         doc_count, match_count, ratio);
-    return std::vector<uint64_t>(ids.begin(), ids.end());
+    return keys;
   } else {
     LOG_DEBUG(
         "Not use brute force by keys, doc_count[%zu] invert_result_count[%zu] "
         "ratio[%.4f]",
         doc_count, match_count, ratio);
   }
-  return std::nullopt;
+  return nullptr;
 }
 
 std::optional<bool> DocFilter::is_matched_by_forward_filter(uint64_t id) const {
@@ -277,8 +300,12 @@ std::optional<bool> DocFilter::is_matched_by_forward_filter(uint64_t id) const {
     record_read_error(arrow::Status::ExecutionError("Missing forward row"));
     return false;
   }
+  std::optional<arrow::compute::ExecContext> context;
+  if (segment_->uses_buffer_storage()) {
+    context.emplace(segment_->query_memory_pool());
+  }
   auto maybe_result = arrow::compute::ExecuteScalarExpression(
-      *forward_filter_expr_, *exec_batch);
+      *forward_filter_expr_, *exec_batch, context ? &*context : nullptr);
   if (!maybe_result.ok()) {
     LOG_ERROR("Execute scalar expression failed, id[%zu] err[%s]", (size_t)id,
               maybe_result.status().ToString().c_str());

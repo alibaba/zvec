@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -35,12 +36,13 @@ uint64_t Bits(T value) {
   return key;
 }
 
-// Open addressing on 64-bit keys, sized once for at most `max_keys`, plus
-// a bitmap over the key range when it is small (typical integer IN lists),
-// which answers contains() with one load and no branch.
-class KeyIndex {
+// Open addressing on numeric keys or borrowed strings. Small numeric ranges
+// (typical integer IN lists) can also use a bitmap for one-load lookups.
+template <typename Key, template <typename> class Allocator,
+          typename StringHash = void>
+class BasicKeyIndex {
  public:
-  explicit KeyIndex(size_t max_keys) {
+  explicit BasicKeyIndex(size_t max_keys) {
     // Sparse tables keep most misses to one probe.
     const unsigned factor = max_keys <= 1024 ? 4 : 2;
     if (max_keys > std::numeric_limits<int32_t>::max() ||
@@ -58,26 +60,53 @@ class KeyIndex {
     shift_ = 64 - bits;
     slots_.resize(capacity);
   }
-  void insert(uint64_t key) {
+  bool try_insert(Key key) {
     dense_.clear();
-    for (size_t i = home(key), probes = 0; probes < kMaxProbes;
+    const auto hash = hash_key(key);
+    for (size_t i = home(hash), probes = 0; probes < kMaxProbes;
          i = (i + 1) & (slots_.size() - 1), ++probes) {
       Slot &slot = slots_[i];
-      if (!slot.occupied) {
-        slot = Slot{key, true};
+      if (!slot.hash) {
+        slot = Slot{hash, key};
         ++size_;
-        low_ = std::min(low_, key);
-        high_ = std::max(high_, key);
-        return;
+        if constexpr (std::is_same_v<Key, uint64_t>) {
+          low_ = std::min(low_, key);
+          high_ = std::max(high_, key);
+        }
+        return true;
       }
-      if (slot.key == key) return;
+      if (slot.hash == hash && equal(slot.key, key)) return true;
     }
+    return false;
+  }
+  void insert(Key key) {
     // Cardinality budgets do not bound collision chains. Compile converts this
     // to CapacityError so the caller can fall back for the entire predicate.
-    throw std::length_error("set hash probe budget exceeded");
+    if (!try_insert(key))
+      throw std::length_error("set hash probe budget exceeded");
   }
   // Builds the bitmap when the key range is small; call after inserting.
   void finish() {
+    if constexpr (std::is_same_v<Key, uint64_t>) {
+      build_bitmap();
+    } else {
+      // Reject most string misses with a single bit test before probing.
+      // A positive bit still requires an exact comparison.
+      dense_.assign(slots_.size() / 2, 0);
+      for (const Slot &slot : slots_) {
+        if (slot.hash) dense_[word(slot.hash)] |= mask(slot.hash);
+      }
+    }
+  }
+
+ private:
+  size_t word(uint64_t hash) const {
+    return (hash >> 6) & (dense_.size() - 1);
+  }
+  static uint64_t mask(uint64_t hash) {
+    return uint64_t{1} << (hash & 63);
+  }
+  void build_bitmap() {
     dense_.clear();
     if (size_ == 0) return;
     const uint64_t range = high_ - low_;
@@ -87,20 +116,29 @@ class KeyIndex {
     // One more bit, always clear, absorbs keys outside the range.
     dense_.assign(static_cast<size_t>((range + 1) / 64 + 1), 0);
     for (const Slot &slot : slots_) {
-      if (!slot.occupied) continue;
+      if (!slot.hash) continue;
       const uint64_t bit = slot.key - low_;
       dense_[bit >> 6] |= uint64_t{1} << (bit & 63);
     }
   }
-  bool contains(uint64_t key) const {
-    if (!dense_.empty()) {
-      const uint64_t bit = std::min(key - low_, range_ + 1);
-      return (dense_[bit >> 6] >> (bit & 63)) & 1;
+
+ public:
+  bool contains(Key key) const {
+    if constexpr (std::is_same_v<Key, uint64_t>) {
+      if (!dense_.empty()) {
+        const uint64_t bit = std::min(key - low_, range_ + 1);
+        return (dense_[bit >> 6] >> (bit & 63)) & 1;
+      }
     }
-    for (size_t i = home(key), probes = 0; probes < kMaxProbes;
+    const auto hash = hash_key(key);
+    if constexpr (!std::is_same_v<Key, uint64_t>) {
+      if (!dense_.empty() && !(dense_[word(hash)] & mask(hash))) return false;
+    }
+    for (size_t i = home(hash), probes = 0; probes < kMaxProbes;
          i = (i + 1) & (slots_.size() - 1), ++probes) {
       const Slot &slot = slots_[i];
-      if (!slot.occupied || slot.key == key) return slot.occupied;
+      if (!slot.hash) return false;
+      if (slot.hash == hash && equal(slot.key, key)) return true;
     }
     // Every inserted key is within this probe bound of its home bucket, even
     // when the contiguous cluster of occupied buckets is longer.
@@ -110,18 +148,47 @@ class KeyIndex {
  private:
   static constexpr size_t kMaxProbes = 64;
   struct Slot {
-    uint64_t key = 0;
-    bool occupied = false;
+    uint64_t hash = 0;
+    Key key{};
   };
-  size_t home(uint64_t key) const {
-    return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> shift_);
+  static bool equal(Key a, Key b) {
+    if constexpr (std::is_same_v<Key, std::string_view>) {
+      if (a.size() != b.size()) return false;
+      // Two overlapping fixed-size comparisons cover the entire short key.
+      // Stay within the view even for a slice ending at the buffer boundary.
+      if (a.size() >= 8 && a.size() <= 16) {
+        const size_t tail = a.size() - 8;
+        return std::memcmp(a.data(), b.data(), 8) == 0 &&
+               std::memcmp(a.data() + tail, b.data() + tail, 8) == 0;
+      }
+    }
+    return a == b;
   }
-  std::vector<Slot> slots_;
+
+  // A nonzero hash marks an occupied slot and avoids comparing string
+  // contents on unrelated probes. Always compare keys on a hash match.
+  static uint64_t hash_key(Key key) {
+    if constexpr (std::is_same_v<Key, uint64_t>) {
+      return (key * 0x9E3779B97F4A7C15ull) | 1;
+    } else {
+      return StringHash{}(key) | (uint64_t{1} << 63);
+    }
+  }
+  size_t home(uint64_t hash) const {
+    if constexpr (std::is_same_v<Key, uint64_t>) {
+      return static_cast<size_t>(hash >> shift_);
+    } else {
+      return hash & (slots_.size() - 1);
+    }
+  }
+  std::vector<Slot, Allocator<Slot>> slots_;
   int shift_;
   int32_t size_ = 0;
   uint64_t low_ = std::numeric_limits<uint64_t>::max(), high_ = 0, range_ = 0;
-  std::vector<uint64_t> dense_;
+  std::vector<uint64_t, Allocator<uint64_t>> dense_;
 };
+
+using KeyIndex = BasicKeyIndex<uint64_t, std::allocator>;
 
 class StringIndex {
  public:

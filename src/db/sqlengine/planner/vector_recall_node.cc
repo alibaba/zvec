@@ -18,6 +18,7 @@
 #include <string>
 #include <arrow/array/builder_binary.h>
 #include <arrow/result.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/core/framework/index_meta.h>
@@ -133,7 +134,7 @@ std::string decode_group_id_from_forward(const FieldSchema *schema,
 
 Result<IndexResults::Ptr> VectorRecallNode::Recall(
     const Segment::Ptr &segment, const QueryInfo::Ptr &query_info,
-    const DocFilter::Ptr &doc_filter) {
+    const DocFilter::Ptr &doc_filter) try {
   auto filter_status = doc_filter->compute_filter();
   if (!filter_status.ok()) {
     return tl::make_unexpected(filter_status);
@@ -159,11 +160,8 @@ Result<IndexResults::Ptr> VectorRecallNode::Recall(
   query_params.data_type = vector_cond->vector_schema()->data_type();
   query_params.dimension = vector_cond->dimension();
   query_params.query_params = vector_cond->query_params();
-  auto brute_force_keys = doc_filter->get_bf_by_keys_and_update(
+  query_params.candidate_keys = doc_filter->get_bf_by_keys_and_update(
       GlobalConfig::Instance().brute_force_by_keys_ratio());
-  if (brute_force_keys) {
-    query_params.bf_pks.emplace_back(std::move(brute_force_keys.value()));
-  }
   // set filter after brute force check
   query_params.filter = doc_filter->empty() ? nullptr : doc_filter.get();
   if (const auto &group_by = query_info->group_by(); group_by) {
@@ -219,6 +217,9 @@ Result<IndexResults::Ptr> VectorRecallNode::Recall(
     return tl::make_unexpected(vector_ret.error());
   }
   return vector_ret;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, "Recall allocation failed"));
 }
 
 Result<IndexResults::Ptr> VectorRecallNode::prepare() {
@@ -228,12 +229,23 @@ Result<IndexResults::Ptr> VectorRecallNode::prepare() {
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 VectorRecallNode::State::collect_batch() {
   // collect a batch
+  const size_t capacity =
+      std::min<size_t>(self_->batch_size_, vector_result_->count());
+  ailego::MemoryReservation indices_memory;
   std::vector<int> indices;
-  indices.reserve(self_->batch_size_);
-  arrow::FloatBuilder builder;
-  arrow::StringBuilder group_id_builder;
-  for (int i = 0; iter_->valid() && i < self_->batch_size_;
-       i++, iter_->next()) {
+  try {
+    if (self_->segment_->uses_buffer_storage()) {
+      ailego::ReserveVectorCapacity(indices, indices_memory, capacity);
+    } else {
+      indices.reserve(capacity);
+    }
+  } catch (const std::bad_alloc &) {
+    return arrow::Status::OutOfMemory("Recall row batch exceeds budget");
+  }
+  auto *pool = self_->segment_->query_memory_pool();
+  arrow::FloatBuilder builder(pool);
+  arrow::StringBuilder group_id_builder(pool);
+  for (size_t i = 0; iter_->valid() && i < capacity; i++, iter_->next()) {
     indices.push_back(iter_->doc_id());
     ARROW_RETURN_NOT_OK(builder.Append(iter_->score()));
     if (self_->query_info_->group_by()) {
@@ -243,29 +255,20 @@ VectorRecallNode::State::collect_batch() {
   ARROW_ASSIGN_OR_RAISE(
       auto record_batch,
       self_->segment_->fetch_record_batch(self_->fetched_columns_, indices));
-  auto score_array = builder.Finish();
-  if (!score_array.ok()) {
-    return arrow::Status::ExecutionError("finish builder failed:",
-                                         score_array.status().ToString());
-  }
-  ARROW_ASSIGN_OR_RAISE(
-      record_batch,
-      record_batch->AddColumn(record_batch->num_columns(), FIELD_SCORE,
-                              score_array.MoveValueUnsafe()));
+  ARROW_ASSIGN_OR_RAISE(auto score_array, builder.Finish());
+  ARROW_ASSIGN_OR_RAISE(record_batch, record_batch->AddColumn(
+                                          record_batch->num_columns(),
+                                          FIELD_SCORE, std::move(score_array)));
 
   ARROW_RETURN_NOT_OK(FetchVectorOp::append_vector_columns(
       *self_->segment_, *self_->query_info_, indices, &record_batch));
 
   if (self_->query_info_->group_by()) {
-    auto group_id_array = group_id_builder.Finish();
-    if (!group_id_array.ok()) {
-      return arrow::Status::ExecutionError("finish group id builder failed:",
-                                           group_id_array.status().ToString());
-    }
+    ARROW_ASSIGN_OR_RAISE(auto group_id_array, group_id_builder.Finish());
     ARROW_ASSIGN_OR_RAISE(
         record_batch,
         record_batch->AddColumn(record_batch->num_columns(), FIELD_GROUP_ID,
-                                group_id_array.MoveValueUnsafe()));
+                                std::move(group_id_array)));
   }
 
   LOG_DEBUG("Record batch: %s", record_batch->ToString().c_str());

@@ -22,6 +22,7 @@
 #include <zvec/core/interface/index_param.h>
 #include <zvec/db/query_params.h>
 #include <zvec/db/type.h>
+#include "db/index/column/common/query_keys.h"
 #include "db/index/common/index_filter.h"
 
 namespace zvec {
@@ -67,6 +68,8 @@ struct ReadOptions {
   bool use_mmap{true};
   bool create_new{false};
   bool read_only{false};
+  // Writable vector blocks use mmap even in a buffered segment.
+  bool buffered_segment{false};
 };
 
 using MergeOptions = core_interface::MergeOptions;
@@ -103,6 +106,7 @@ struct QueryParams {
   std::shared_ptr<RefinerParam> refiner_param{nullptr};
 
   ailego::Params extra_params{};
+  std::shared_ptr<QueryKeys> candidate_keys{};
 };
 }  // namespace vector_column_params
 }  // namespace zvec

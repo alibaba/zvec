@@ -24,7 +24,7 @@ namespace zvec::sqlengine {
 arrow::Status OpRegister::register_ops() {
   // Acero's registry is unsynchronized. Register before query workers can
   // look up factories, including DocFilter's DeclarationToTable path.
-  ARROW_RETURN_NOT_OK(PlanInfo::register_completion_factory());
+  ARROW_RETURN_NOT_OK(PlanInfo::register_factories());
   ARROW_RETURN_NOT_OK(CheckNotFilteredOp::register_op());
   ARROW_RETURN_NOT_OK(FetchVectorOp::register_op());
   ARROW_RETURN_NOT_OK(ContainOp::register_op());

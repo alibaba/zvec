@@ -1120,8 +1120,35 @@ TEST_P(SegmentTest, CombinedVectorColumnIndexerQueryWithPks) {
   query_params.fetch_vector = false;
   query_params.query_params =
       std::make_shared<zvec::QueryParams>(IndexType::HNSW);
-  query_params.bf_pks = bf_pks;
+  // A single ID needs one block-local slot and one streamer batch slot.
+  // Writable blocks use mmap in both modes, so test the segment's policy.
+  query_params.bf_pks = {{999}};
+  for (size_t slots : {0u, 1u, 2u}) {
+    SCOPED_TRACE(slots);
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    auto &queue = ailego::BlockEvictionQueue::get_instance();
+    queue.reclaim_for_allocation(pool.capacity());
+    const auto available = pool.available();
+    ASSERT_GE(available, slots * sizeof(uint64_t));
+    const auto pressure = available - slots * sizeof(uint64_t);
+    ASSERT_TRUE(pool.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    auto limited = combined_indexer->search(query, query_params);
+    if (options_.enable_mmap_ || slots == 2) {
+      ASSERT_TRUE(limited) << limited.error().message();
+      ASSERT_EQ((*limited)->count(), 1u);
+      EXPECT_EQ((*limited)->create_iterator()->doc_id(), 999u);
+    } else {
+      ASSERT_FALSE(limited);
+      EXPECT_EQ(limited.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+      EXPECT_EQ(limited.error().message(),
+                slots == 0 ? "Block candidate keys exceed budget"
+                           : "Vector candidate keys exceed budget");
+    }
+  }
 
+  query_params.bf_pks = bf_pks;
   auto results = combined_indexer->search(query, query_params);
   ASSERT_TRUE(results.has_value());
 

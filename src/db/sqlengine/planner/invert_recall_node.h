@@ -60,6 +60,7 @@ class InvertRecallNode : public std::enable_shared_from_this<InvertRecallNode> {
   struct State {
     InvertedSearchResult::Ptr invert_result_;
     IndexResults::IteratorUPtr iter_;
+    size_t remaining{0};
   };
 
   Segment::Ptr segment_;

@@ -34,6 +34,7 @@
 #include "db/sqlengine/planner/ops/check_not_filtered_op.h"
 #include "db/sqlengine/planner/ops/contain_op.h"
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
+#include "db/sqlengine/planner/ops/in_op.h"
 #include "db/sqlengine/planner/plan_info.h"
 #include "db/sqlengine/planner/segment_node.h"
 #include "db/sqlengine/planner/topk_merge_node.h"
@@ -44,6 +45,10 @@ namespace zvec::sqlengine {
 
 namespace cp = ::arrow::compute;
 namespace ac = ::arrow::acero;
+
+static const char *FilterFactory(const Segment &segment) {
+  return segment.uses_buffer_storage() ? PlanInfo::kBufferedFilter : "filter";
+}
 
 static Status RecallSchemaError(const arrow::Status &status) {
   if (status.IsOutOfMemory()) {
@@ -79,9 +84,9 @@ auto convert_node_to_value(const QueryNode::Ptr &node) {
 
 template <typename ArrowType>
 arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_array(
-    const std::vector<QueryNode::Ptr> &input) {
+    const std::vector<QueryNode::Ptr> &input, arrow::MemoryPool *pool) {
   using CType = typename ArrowType::c_type;
-  typename arrow::TypeTraits<ArrowType>::BuilderType builder;
+  typename arrow::TypeTraits<ArrowType>::BuilderType builder(pool);
   ARROW_RETURN_NOT_OK(builder.Reserve(input.size()));
 
   for (auto &s : input) {
@@ -94,8 +99,8 @@ arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_array(
 }
 
 arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_string_array(
-    const std::vector<QueryNode::Ptr> &input) {
-  arrow::StringBuilder builder;
+    const std::vector<QueryNode::Ptr> &input, arrow::MemoryPool *pool) {
+  arrow::StringBuilder builder(pool);
   ARROW_RETURN_NOT_OK(builder.Reserve(input.size()));
 
   for (auto &s : input) {
@@ -108,8 +113,8 @@ arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_string_array(
 }
 
 arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_bool_array(
-    const std::vector<QueryNode::Ptr> &input) {
-  arrow::BooleanBuilder builder;
+    const std::vector<QueryNode::Ptr> &input, arrow::MemoryPool *pool) {
+  arrow::BooleanBuilder builder(pool);
   ARROW_RETURN_NOT_OK(builder.Reserve(input.size()));
 
   for (auto &s : input) {
@@ -123,25 +128,26 @@ arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_bool_array(
 }
 
 arrow::Result<std::shared_ptr<arrow::Array>> create_array_from_list_node(
-    DataType data_type, const QueryListNode *list_node) {
+    DataType data_type, const QueryListNode *list_node,
+    arrow::MemoryPool *pool) {
   auto const &value_expr_list = list_node->value_expr_list();
   switch (data_type) {
     case DataType::INT32:
-      return to_arrow_array<arrow::Int32Type>(value_expr_list);
+      return to_arrow_array<arrow::Int32Type>(value_expr_list, pool);
     case DataType::UINT32:
-      return to_arrow_array<arrow::UInt32Type>(value_expr_list);
+      return to_arrow_array<arrow::UInt32Type>(value_expr_list, pool);
     case DataType::INT64:
-      return to_arrow_array<arrow::Int64Type>(value_expr_list);
+      return to_arrow_array<arrow::Int64Type>(value_expr_list, pool);
     case DataType::UINT64:
-      return to_arrow_array<arrow::UInt64Type>(value_expr_list);
+      return to_arrow_array<arrow::UInt64Type>(value_expr_list, pool);
     case DataType::FLOAT:
-      return to_arrow_array<arrow::FloatType>(value_expr_list);
+      return to_arrow_array<arrow::FloatType>(value_expr_list, pool);
     case DataType::DOUBLE:
-      return to_arrow_array<arrow::DoubleType>(value_expr_list);
+      return to_arrow_array<arrow::DoubleType>(value_expr_list, pool);
     case DataType::STRING:
-      return to_arrow_string_array(value_expr_list);
+      return to_arrow_string_array(value_expr_list, pool);
     case DataType::BOOL:
-      return to_arrow_bool_array(value_expr_list);
+      return to_arrow_bool_array(value_expr_list, pool);
     default:
       LOG_ERROR("Unsupported data type for list node. %d", (int)data_type);
       return arrow::Status::Invalid("Unsupported data type for list node.");
@@ -149,7 +155,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> create_array_from_list_node(
 }
 
 Result<cp::Expression> QueryPlanner::create_filter_node(
-    const QueryNode *query_node) {
+    const QueryNode *query_node, const Segment &segment) {
   const QueryNode *left = query_node->left_node();
   const QueryNode *right = query_node->right_node();
 
@@ -192,15 +198,21 @@ Result<cp::Expression> QueryPlanner::create_filter_node(
       op == QueryNodeOp::Q_CONTAIN_ANY) {
     const QueryListNode *list_node = dynamic_cast<const QueryListNode *>(right);
     auto array_res = create_array_from_list_node(
-        FieldSchema::get_element_data_type(data_type), list_node);
+        FieldSchema::get_element_data_type(data_type), list_node,
+        segment.query_memory_pool());
     if (!array_res.ok()) {
+      if (array_res.status().IsOutOfMemory()) {
+        return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                          array_res.status().message()));
+      }
       return tl::make_unexpected(Status::InvalidArgument(
           "create array failed", array_res.status().ToString()));
     }
     if (op == QueryNodeOp::Q_IN) {
       // Keep NULL inputs inconclusive so NOT IN cannot select them.
       auto in_filter = cp::call(
-          "is_in", {std::move(left_exp)},
+          segment.uses_buffer_storage() ? kBufferedIn : "is_in",
+          {std::move(left_exp)},
           std::make_shared<cp::SetLookupOptions>(
               array_res.MoveValueUnsafe(), cp::SetLookupOptions::INCONCLUSIVE));
       if (list_node->exclude()) {
@@ -313,19 +325,20 @@ Result<cp::Expression> QueryPlanner::create_filter_node(
   return tl::make_unexpected(Status::InvalidArgument("unexpected op", op));
 }
 
-Result<cp::Expression> QueryPlanner::parse_filter(const QueryNode *query_node) {
+Result<cp::Expression> QueryPlanner::parse_filter(const QueryNode *query_node,
+                                                  const Segment &segment) {
   if (!query_node) {
     return cp::literal(true);
   }
   if (query_node->type() == QueryNode::QueryNodeType::REL_EXPR) {
-    return create_filter_node(query_node);
+    return create_filter_node(query_node, segment);
   }
   if (query_node->type() == QueryNode::QueryNodeType::LOGIC_EXPR) {
-    auto left = parse_filter(query_node->left_node());
+    auto left = parse_filter(query_node->left_node(), segment);
     if (!left) {
       return left;
     }
-    auto right = parse_filter(query_node->right_node());
+    auto right = parse_filter(query_node->right_node(), segment);
     if (!right) {
       return right;
     }
@@ -515,7 +528,8 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
         forward_filter =
             std::make_unique<cp::Expression>(*parsed_base_forward_filter);
       } else {
-        auto filter = parse_filter(segment_query_info->filter_cond().get());
+        auto filter =
+            parse_filter(segment_query_info->filter_cond().get(), *segment);
         if (!filter) {
           LOG_ERROR("Parse filter failed: %s", filter.error().c_str());
           return tl::make_unexpected(filter.error());
@@ -616,7 +630,8 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
                                   "]: ", projected_schema.error().message()));
       }
       segment_plans[idx] = std::make_shared<PlanInfo>(
-          std::move(projected), std::move(projected_schema.value()));
+          std::move(projected), std::move(projected_schema.value()),
+          segments[idx]->query_memory_pool());
     }
     schema_status = validate_segment_schemas(segment_plans);
   }
@@ -653,7 +668,8 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     node = ac::Declaration{
         "fetch", {std::move(node)}, ac::FetchNodeOptions{0, topn}};
   }
-  return std::make_shared<PlanInfo>(std::move(node), recall_node->schema());
+  return std::make_shared<PlanInfo>(std::move(node), recall_node->schema(),
+                                    segments.front()->query_memory_pool());
 }
 
 Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
@@ -694,13 +710,13 @@ Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
         cp::call(kCheckNotFiltered, {cp::field_ref(LOCAL_ROW_ID)},
                  std::make_shared<CheckNotFilteredOp::Options>(seg_filter));
     node =
-        ac::Declaration{"filter",
+        ac::Declaration{FilterFactory(*seg),
                         {std::move(node)},
                         ac::FilterNodeOptions(std::move(check_not_filtered))};
   }
 
   if (forward_filter) {
-    node = ac::Declaration{"filter",
+    node = ac::Declaration{FilterFactory(*seg),
                            {std::move(node)},
                            ac::FilterNodeOptions(std::move(*forward_filter))};
   }
@@ -717,7 +733,8 @@ Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
   node = ac::Declaration{"fetch",
                          {std::move(node)},
                          ac::FetchNodeOptions{0, query_info->query_topn()}};
-  return std::make_shared<PlanInfo>(std::move(node), std::move(schema));
+  return std::make_shared<PlanInfo>(std::move(node), std::move(schema),
+                                    seg->query_memory_pool());
 }
 
 Result<DocFilter::Ptr> QueryPlanner::build_doc_filter(
@@ -763,8 +780,7 @@ Result<PlanInfo::Ptr> QueryPlanner::vector_scan(
   int topn = query_info->query_topn();
   int batch_size = get_batch_size(*query_info, false);
   auto recall_node = std::make_shared<VectorRecallNode>(
-      std::move(seg), std::move(query_info), std::move(doc_filter.value()),
-      batch_size);
+      seg, std::move(query_info), std::move(doc_filter.value()), batch_size);
   if (!recall_node->schema()) {
     return tl::make_unexpected(RecallSchemaError(recall_node->schema_status()));
   }
@@ -778,7 +794,8 @@ Result<PlanInfo::Ptr> QueryPlanner::vector_scan(
     node = ac::Declaration{
         "fetch", {std::move(node)}, ac::FetchNodeOptions{0, topn}};
   }
-  return std::make_shared<PlanInfo>(std::move(node), recall_node->schema());
+  return std::make_shared<PlanInfo>(std::move(node), recall_node->schema(),
+                                    seg->query_memory_pool());
 }
 
 Result<PlanInfo::Ptr> QueryPlanner::invert_scan(
@@ -799,7 +816,7 @@ Result<PlanInfo::Ptr> QueryPlanner::invert_scan(
                                       arrow::compute::Ordering::Implicit()};
   ac::Declaration node{"source", source_node_options};
   if (forward_filter) {
-    node = ac::Declaration{"filter",
+    node = ac::Declaration{FilterFactory(*seg),
                            {std::move(node)},
                            ac::FilterNodeOptions(std::move(*forward_filter))};
   }
@@ -816,7 +833,8 @@ Result<PlanInfo::Ptr> QueryPlanner::invert_scan(
 
   node = ac::Declaration{
       "fetch", {std::move(node)}, ac::FetchNodeOptions{0, topn}};
-  return std::make_shared<PlanInfo>(std::move(node), std::move(schema));
+  return std::make_shared<PlanInfo>(std::move(node), std::move(schema),
+                                    seg->query_memory_pool());
 }
 
 Result<PlanInfo::Ptr> QueryPlanner::fts_scan(
@@ -832,8 +850,7 @@ Result<PlanInfo::Ptr> QueryPlanner::fts_scan(
   auto topn = query_info->query_topn();
   int batch_size = get_batch_size(*query_info, false);
   auto recall_node = std::make_shared<FtsRecallNode>(
-      std::move(seg), std::move(query_info), std::move(doc_filter.value()),
-      batch_size);
+      seg, std::move(query_info), std::move(doc_filter.value()), batch_size);
   if (!recall_node->schema()) {
     return tl::make_unexpected(RecallSchemaError(recall_node->schema_status()));
   }
@@ -845,7 +862,8 @@ Result<PlanInfo::Ptr> QueryPlanner::fts_scan(
 
   node = ac::Declaration{
       "fetch", {std::move(node)}, ac::FetchNodeOptions{0, topn}};
-  return std::make_shared<PlanInfo>(std::move(node), recall_node->schema());
+  return std::make_shared<PlanInfo>(std::move(node), recall_node->schema(),
+                                    seg->query_memory_pool());
 }
 
 int QueryPlanner::get_batch_size(const QueryInfo &info, bool has_later_filter) {
