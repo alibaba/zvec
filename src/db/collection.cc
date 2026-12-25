@@ -241,6 +241,18 @@ class CollectionImpl : public Collection {
   static void retire_writing_segment(
       const Segment::Ptr &old_writing_segment) noexcept;
 
+  // Let one writer wait for write_mtx_ without competing with repeated
+  // single-key deletes. Release the admission mutex as soon as the write
+  // lock is acquired, so the next waiter can line up during the mutation.
+  // Every exclusive write_mtx_ acquirer under shared schema_handle_mtx_ must
+  // use this. Otherwise overlapping single-key deletes can keep write_mtx_
+  // shared indefinitely on reader-preferring rwlocks such as glibc's.
+  // Callers holding schema_handle_mtx_ exclusively already exclude them.
+  std::unique_lock<std::shared_mutex> acquire_write_lock() {
+    std::lock_guard admission(writer_admission_mtx_);
+    return std::unique_lock(write_mtx_);
+  }
+
   Result<WriteResults> write_impl(std::vector<Doc> &docs, WriteMode mode);
 
   // Columns for Segment::scan: system columns (+ LOCAL_ROW_ID when vectors
@@ -366,14 +378,19 @@ class CollectionImpl : public Collection {
   int active_iterators_{0};
   // Signalled when the count reaches zero; close_internal waits on it.
   std::condition_variable_any iterator_cv_;
+  std::mutex writer_admission_mtx_;
   mutable std::shared_mutex write_mtx_;
+  // Single-key deletes share write_mtx_ with queries. Serialize them here
+  // and exclude them from operations requiring stable deletion state.
+  mutable std::shared_mutex single_delete_mtx_;
   // Serializes maintenance operations (optimize, schema DDL, close and
   // destroy) without holding schema_handle_mtx_, so a maintenance
   // operation waiting for a running optimize never becomes a pending
   // exclusive acquirer of the schema lock (which would block new readers).
   // Iterator creators share this lock; schema_handle_mtx_ guards snapshots.
-  // Lock order: maintenance -> schema -> write -> SegmentManager; never
-  // acquire maintenance_mtx_ after any of the others.
+  // Lock order: maintenance -> schema -> writer admission (when used)
+  // -> write -> single delete (when used) -> SegmentManager.
+  // Never acquire maintenance_mtx_ after any of the others.
   mutable std::shared_mutex maintenance_mtx_;
 
   // Includes time waiting for maintenance and unwinding after cancellation.
@@ -597,7 +614,7 @@ Status CollectionImpl::sync_wal() {
     segment = writing_segment_;
   }
   if (has_pending_switch) {
-    std::lock_guard write_lock(write_mtx_);
+    auto write_lock = acquire_write_lock();
     auto s = publish_pending_segment_switch();
     CHECK_RETURN_STATUS(s);
     segment = writing_segment_;
@@ -636,6 +653,8 @@ Result<CollectionStats> CollectionImpl::stats() const {
   // of which Insert mutates under the exclusive write_mtx_.
   std::shared_lock<std::shared_mutex> write_lock(write_mtx_);
 
+  // Both passes must use the same set of live documents.
+  std::shared_lock delete_lock(single_delete_mtx_);
   auto segments = get_all_segments_unsafe();
 
   CollectionStats stats;
@@ -1725,8 +1744,7 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
     CHECK_RETURN_STATUS_EXPECTED(s);
   }
 
-  // TODO: The granularity of the write_lock is too coarse.
-  std::lock_guard write_lock(write_mtx_);
+  auto write_lock = acquire_write_lock();
 
   {
     auto s = publish_pending_segment_switch();
@@ -1923,8 +1941,21 @@ Result<WriteResults> CollectionImpl::delete_(
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
-  // TODO: The granularity of the write_lock is too coarse.
-  std::lock_guard write_lock(write_mtx_);
+  if (pks.size() == 1) {
+    // A tombstone changes neither the segment list nor the document arrays.
+    // Exclude other writers, but let queries acquire their segment list.
+    std::unique_lock admission(writer_admission_mtx_);
+    std::shared_lock write_lock(write_mtx_);
+    if (!has_pending_segment_switch()) {
+      std::unique_lock delete_lock(single_delete_mtx_);
+      admission.unlock();
+      return WriteResults{writing_segment_->Delete(pks.front())};
+    }
+    // Retry publication under the exclusive lock below. Never upgrade a
+    // shared lock in place.
+  }
+
+  auto write_lock = acquire_write_lock();
   {
     auto s = publish_pending_segment_switch();
     CHECK_RETURN_STATUS_EXPECTED(s);
@@ -1958,6 +1989,7 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
   // this; delete needs the stronger guarantee.
   auto ret = [&]() {
     std::shared_lock<std::shared_mutex> write_lock(write_mtx_);
+    std::shared_lock delete_lock(single_delete_mtx_);
     return sql_engine_->execute(schema_, std::move(query),
                                 get_all_segments_unsafe());
   }();
@@ -1966,7 +1998,7 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
   }
 
   // TODO: The granularity of the write_lock is too coarse.
-  std::lock_guard write_lock(write_mtx_);
+  auto write_lock = acquire_write_lock();
   {
     auto s = publish_pending_segment_switch();
     CHECK_RETURN_STATUS(s);
