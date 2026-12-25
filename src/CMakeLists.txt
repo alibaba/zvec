@@ -1,6 +1,14 @@
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 include(${PROJECT_ROOT_DIR}/cmake/option.cmake)
 
+# Let GCC inline default-visible functions within each PIC translation unit.
+# Interposed definitions must preserve the original semantics and side effects.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    add_compile_options(
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,RelWithDebInfo>>:-fno-semantic-interposition>"
+    )
+endif()
+
 # Add repository
 cc_directory(ailego)
 cc_directory(turbo)
