@@ -28,6 +28,7 @@ from zvec import (
     HnswIndexParam,
     HnswQueryParam,
     InvertIndexParam,
+    MetricType,
     Query,
     VectorSchema,
 )
@@ -390,6 +391,60 @@ class TestGroupByEmptyCollection:
             topk_per_group=GB_TOPK_PER_GROUP,
         )
         assert results == []
+
+
+@pytest.mark.parametrize("dtype", [DataType.DOUBLE, DataType.FLOAT])
+def test_group_by_floating_point_keys_keep_distinct_values(
+    tmp_path_factory, collection_option, dtype
+):
+    """Distinct float/double values must form distinct groups.
+
+    The group key used to be ``std::to_string`` ("%f"), which keeps six
+    decimals, so values such as 1e-7 and 4e-7 collapsed into "0.000000".
+    """
+    values = [1e-7, 4e-7, 19.9900001, 19.99005, 0.5]
+    if dtype == DataType.FLOAT:
+        values = [float(np.float32(v)) for v in values]
+    schema = zvec.CollectionSchema(
+        name="group_by_float_keys",
+        fields=[FieldSchema("price", dtype)],
+        vectors=[
+            VectorSchema(
+                "dense",
+                DataType.VECTOR_FP32,
+                dimension=2,
+                index_param=FlatIndexParam(metric_type=MetricType.L2),
+            )
+        ],
+    )
+    path = tmp_path_factory.mktemp("zvec_group_by_float") / "coll"
+    coll = zvec.create_and_open(path=str(path), schema=schema, option=collection_option)
+    try:
+        coll.insert(
+            [
+                Doc(id=str(i), fields={"price": v}, vectors={"dense": [i, 0.0]})
+                for i, v in enumerate(values)
+            ]
+        )
+
+        results = coll.group_by_query(
+            Query(field_name="dense", vector=[0.0, 0.0]),
+            group_by_field_name="price",
+            group_count=len(values),
+            topk_per_group=len(values),
+        )
+
+        assert [[doc.id for doc in group.docs] for group in results] == [
+            [str(i)] for i in range(len(values))
+        ]
+        if dtype == DataType.DOUBLE:
+            assert [float(group.group_by_value) for group in results] == values
+        else:
+            assert [
+                float(np.float32(float(group.group_by_value))) for group in results
+            ] == values
+    finally:
+        coll.destroy()
 
 
 def test_group_by_public_api_exports():
