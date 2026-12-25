@@ -1,0 +1,14 @@
+# Keep these rules in sync with the inline config in .github/workflows/gitleaks.yml.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "aliyun-access-key-secret"
+description = "Alibaba Cloud AccessKey Secret in an assignment"
+regex = '''(?i)\b(?:alibaba_cloud_access_key_secret|aliyun_access_key_secret|access[_-]?key[_-]?secret)["']?[ \t]*[:=][ \t]*["']?([a-z0-9]{30})\b'''
+secretGroup = 1
+
+[[rules]]
+id = "bailian-api-key"
+description = "Bailian workspace, subscription, or legacy-style API key"
+regex = '''\bsk-(?:(?:ws|sp)-[A-Za-z0-9._-]{16,}|[A-Za-z0-9]{20,})'''
