@@ -1084,6 +1084,39 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   return 0;
 }
 
+#if defined(AILEGO_ARM64_NEON) && !defined(__AARCH64EB__)
+// Sift through FullLevels complete levels below the root and at most two
+// more levels. Near the leaves both the stopping point and the presence
+// of children are unpredictable, so use conditional selects there.
+template <size_t FullLevels>
+static inline void replace_pq_root(IVFPqHit *hits, size_t n, IVFPqHit value) {
+  size_t hole = 0;
+  for (size_t level = 0; level < FullLevels; ++level) {
+    const size_t left = 2 * hole + 1;
+    const float a = hits[left].score(), b = hits[left + 1].score();
+    if (!(value.score() < std::max(a, b))) {
+      hits[hole] = value;
+      return;
+    }
+    const size_t child = left + (a < b);
+    hits[hole] = hits[child];
+    hole = child;
+  }
+  // Clamp both loads. A missing right child compares equal to the left
+  // one. With no child, or after stopping, the hole stays put.
+  for (size_t i = 0; i < 2; ++i) {
+    const size_t left = 2 * hole + 1;
+    const float a = hits[std::min(left, n - 1)].score();
+    const float b = hits[std::min(left + 1, n - 1)].score();
+    const size_t child = left < n ? left + (a < b) : hole;
+    const size_t next = value.score() < std::max(a, b) ? child : hole;
+    hits[hole] = hits[next];
+    hole = next;
+  }
+  hits[hole] = value;
+}
+#endif
+
 void IVFPqHeap::push_block(const uint64_t *keys, const float *scores,
                            size_t count) {
   size_t i = 0;
@@ -1133,23 +1166,18 @@ void IVFPqHeap::push_block(const uint64_t *keys, const float *scores,
       while (mask) {
         const size_t j = i + ailego_ctz64(mask) / 4;
         if (scores[j] < hits[0].score() && keys[j] != kInvalidKey) {
-          // Comparing the two child scores before indexing the winner
-          // avoids a dependent reload of the score at each heap level.
           const IVFPqHit value(keys[j], scores[j]);
-          size_t hole = 0;
-          while (2 * hole + 2 < n) {
-            const size_t left = 2 * hole + 1;
-            const float a = hits[left].score(), b = hits[left + 1].score();
-            const size_t child = left + (a < b);
-            if (!(value.score() < std::max(a, b))) break;
-            hits[hole] = hits[child];
-            hole = child;
+          // A heap with L full levels below the root needs 2^(L+1)-1
+          // slots. Specialize in pairs of levels for common search sizes.
+          if (n >= 31 && n < 127) {
+            replace_pq_root<4>(hits, n, value);
+          } else if (n >= 7 && n < 31) {
+            replace_pq_root<2>(hits, n, value);
+          } else if (n >= 127 && n < 511) {
+            replace_pq_root<6>(hits, n, value);
+          } else {
+            emplace(keys[j], scores[j]);
           }
-          if (2 * hole + 2 == n && value < hits[n - 1]) {
-            hits[hole] = hits[n - 1];
-            hole = n - 1;
-          }
-          hits[hole] = value;
         }
         mask &= mask - 1;
       }
@@ -1185,6 +1213,39 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   auto &distances = scatter_distances_;
   const size_t batch_size = kBatchBlocks;
   const size_t block_size = header_.block_size;
+
+  // Packed lists consist of complete, padded blocks. On stable mappings
+  // the entire list is directly addressable, including the last block.
+  // Keep small batches so the distance buffer stays hot in L1.
+  if (packed_batch) {
+    const auto *codes = inverted_->base_data();
+    const auto *key_data = keys_->base_data();
+    if (codes && key_data &&
+        reinterpret_cast<uintptr_t>(key_data) % alignof(uint64_t) == 0) {
+      const size_t count = list_meta->vector_count;
+      const size_t start = list_meta->id_offset;
+      const size_t offset = list_meta->offset;
+      const size_t blocks = list_meta->block_count;
+      const size_t key_count = keys_->data_size() / sizeof(uint64_t);
+      const size_t bytes = inverted_->data_size();
+      if (start > key_count || count > key_count - start || offset > bytes ||
+          blocks > (bytes - offset) / block_size ||
+          blocks != (count + block_vecs - 1) / block_vecs)
+        return IndexError_InvalidFormat;
+      const auto *ids = reinterpret_cast<const uint64_t *>(key_data) + start;
+      for (size_t i = 0; i < blocks; i += batch_size) {
+        const size_t items =
+            std::min(batch_size * block_vecs, count - i * block_vecs);
+        packed_quantizer_->calc_distance_packed_block(
+            codes + offset + i * block_size, items, packed_query_.data(),
+            distances.data());
+        pq_heap->push_block(ids + i * block_vecs, distances.data(), items);
+      }
+      *(context_stats->mutable_dist_calced_count()) += count;
+      *scan_count = count;
+      return 0;
+    }
+  }
   const size_t element_size = meta_.element_size();
   const auto distance = [this, query](const void *features, size_t count,
                                       float *out) {
