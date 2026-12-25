@@ -68,7 +68,13 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     if (size < 0 || alignment <= 0 || (alignment & (alignment - 1)) || !out) {
       return arrow::Status::Invalid("Invalid Parquet buffer request");
     }
-    if (!size) return arrow::default_memory_pool()->Allocate(0, alignment, out);
+    if (!size) {
+      // Cached empty buffers can outlive Arrow's default pool at shutdown.
+      // Like Arrow, return a non-null aligned sentinel without a backing.
+      alignas(arrow::kDefaultBufferAlignment) static uint8_t empty = 0;
+      *out = &empty;
+      return arrow::Status::OK();
+    }
     alignment = std::max<int64_t>(alignment, arrow::kDefaultBufferAlignment);
     const uint64_t overhead = sizeof(Allocation) + uint64_t(alignment) - 1;
     constexpr auto limit = std::numeric_limits<size_t>::max();
@@ -159,10 +165,8 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     return arrow::Status::OK();
   }
 
-  void Free(uint8_t *ptr, int64_t size, int64_t alignment) override {
-    if (!ptr) return;
-    if (!size) {
-      arrow::default_memory_pool()->Free(ptr, 0, alignment);
+  void Free(uint8_t *ptr, int64_t size, int64_t /*alignment*/) override {
+    if (!ptr || !size) {
       return;
     }
     const auto allocation = *header(ptr);

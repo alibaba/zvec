@@ -57,8 +57,7 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
               arrow::Status::OutOfMemory(fts_ret.error().message()));
         }
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("prepare fts failed:",
-                                          fts_ret.error().c_str()));
+            ToArrowError(fts_ret.error()));
       }
       state.fts_result_ = fts_ret.value();
       state.iter_ = state.fts_result_->create_iterator();
@@ -137,6 +136,7 @@ Result<IndexResults::Ptr> FtsRecallNode::Recall(
 
   fts::FtsQueryParams params;
   params.topk = query_info->query_topn();
+  params.budget_checked = true;
   // Brute-force path: get_bf_by_keys_and_update also clears invert_filter_
   // when it returns ids, so the filter set below won't double-check them.
   if (auto bf_keys = doc_filter->get_bf_by_keys_and_update(
@@ -146,6 +146,7 @@ Result<IndexResults::Ptr> FtsRecallNode::Recall(
   // Push down remaining filters (delete / forward) so filtered docs are
   // skipped during scoring and we still return up to topk results.
   params.filter = doc_filter->empty() ? nullptr : doc_filter;
+  params.bitmap_filter = doc_filter->bitmap_only();
 
   auto results =
       segment->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);

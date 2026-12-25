@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -23,12 +24,65 @@
 #include <sstream>
 #include <vector>
 #include "db/common/utils.h"
+#include "db/index/column/fts_column/fts_format.h"
 #include "db/index/common/type_helper.h"
 
 namespace zvec {
 
 using SegmentID = uint32_t;
 using BlockID = uint32_t;
+
+// Persisted reference to one immutable multi-field FTS generation. Absence on
+// a block means legacy RocksDB. The digest binds the exact container metadata,
+// which in turn binds field incarnations, statistics and section checksums.
+struct FtsBaseDescriptor {
+  uint32_t format_version{fts::format::kContainerVersion};
+  uint32_t minimum_reader_version{fts::format::kContainerVersion};
+  uint64_t required_features{0};
+  std::array<uint8_t, 16> base_id{};
+  uint64_t generation{0};
+  uint64_t row_count{0};
+  std::array<uint8_t, 32> metadata_digest{};
+
+  bool operator==(const FtsBaseDescriptor &other) const {
+    return format_version == other.format_version &&
+           minimum_reader_version == other.minimum_reader_version &&
+           required_features == other.required_features &&
+           base_id == other.base_id && generation == other.generation &&
+           row_count == other.row_count &&
+           metadata_digest == other.metadata_digest;
+  }
+};
+
+struct FtsRunDescriptor {
+  std::array<uint8_t, 16> id{};
+  std::array<uint8_t, 32> metadata_digest{};
+  uint64_t generation{0};
+  uint64_t file_size{0};
+  uint32_t parent_begin{0};
+  uint32_t rows{0};
+
+  bool operator==(const FtsRunDescriptor &other) const {
+    return id == other.id && metadata_digest == other.metadata_digest &&
+           generation == other.generation && file_size == other.file_size &&
+           parent_begin == other.parent_begin && rows == other.rows;
+  }
+};
+
+struct FtsWritingDescriptor {
+  static constexpr size_t kMaxRuns = 16;
+  uint64_t wal_epoch{0};
+  uint32_t row_frontier{0};
+  std::array<uint8_t, 32> schema_identity{};
+  std::array<uint8_t, 16> writer_id{};
+  std::vector<FtsRunDescriptor> runs;
+
+  bool operator==(const FtsWritingDescriptor &other) const {
+    return wal_epoch == other.wal_epoch && row_frontier == other.row_frontier &&
+           schema_identity == other.schema_identity &&
+           writer_id == other.writer_id && runs == other.runs;
+  }
+};
 
 class BlockMeta {
  public:
@@ -120,7 +174,9 @@ class BlockMeta {
     return id_ == other.id_ && type_ == other.type_ &&
            min_doc_id_ == other.min_doc_id_ &&
            max_doc_id_ == other.max_doc_id_ && columns_ == other.columns_ &&
-           doc_count_ == other.doc_count_;
+           doc_count_ == other.doc_count_ && fts_base_ == other.fts_base_ &&
+           fts_writing_ == other.fts_writing_ &&
+           managed_scalar_directory_ == other.managed_scalar_directory_;
   }
 
   std::string to_string() const {
@@ -173,6 +229,10 @@ class BlockMeta {
   uint64_t max_doc_id_{0};
   uint32_t doc_count_{0};
   std::vector<std::string> columns_{};
+  std::optional<FtsBaseDescriptor> fts_base_;
+  std::optional<FtsWritingDescriptor> fts_writing_;
+  // Absent in legacy manifests, whose scalar DB is the directory itself.
+  bool managed_scalar_directory_{false};
 };
 
 class SegmentMeta {
@@ -183,6 +243,15 @@ class SegmentMeta {
   SegmentMeta() = default;
 
   explicit SegmentMeta(SegmentID id) : id_(id) {}
+
+  const FtsWritingDescriptor *writing_fts_checkpoint() const {
+    for (const auto &block : persisted_blocks_) {
+      if (block.fts_writing_) {
+        return &*block.fts_writing_;
+      }
+    }
+    return nullptr;
+  }
 
   void set_id(SegmentID id) {
     id_ = id;

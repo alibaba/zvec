@@ -390,6 +390,13 @@ Status RocksdbContext::close() {
     LOG_DEBUG("Closed RocksDB[%s]", db_path_.c_str());
     return Status::OK();
   } else {
+    if (s.IsAborted()) {
+      // RocksDB documents Aborted() (e.g. unreleased snapshots) as the only
+      // retryable Close() status; retain db_ so callers can retry close().
+      // Other failures may already tear down internal handles, so let `db`
+      // drop here to avoid crashing on subsequent flush or close attempts.
+      db_ = std::move(db);
+    }
     LOG_ERROR("Failed to close RocksDB[%s], code[%d], reason[%s]",
               db_path_.c_str(), s.code(), s.ToString().c_str());
     return Status::InternalError();
@@ -398,6 +405,11 @@ Status RocksdbContext::close() {
 
 
 Status RocksdbContext::flush_unlocked() {
+  if (db_ == nullptr) {
+    LOG_ERROR("RocksDB[%s] is not opened", db_path_.c_str());
+    return Status::InternalError();
+  }
+
   if (read_only_) {
     LOG_ERROR("Cannot flush RocksDB[%s] in read-only mode", db_path_.c_str());
     return Status::PermissionDenied();

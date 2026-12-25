@@ -18,13 +18,22 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
+#include "db/common/durable_file.h"
 #include "db/index/common/meta.h"
 
 namespace zvec {
+
+namespace fts {
+class FtsRetirementQueue;
+class FtsFileOwner;
+class FtsReadBudget;
+class FtsWriteBudget;
+}  // namespace fts
 
 class Version {
  public:
@@ -36,9 +45,54 @@ class Version {
 
   static Status Save(const std::string &path, const Version &version);
 
+  // Independent candidate metadata for preparation before durable commit.
+  // SegmentMeta pointers must not alias the currently published version.
+  Version clone() const;
+
+  void swap(Version &other) noexcept {
+    manifest_owner_.swap(other.manifest_owner_);
+    delete_owner_.swap(other.delete_owner_);
+    std::swap(requires_commit_record_, other.requires_commit_record_);
+    std::swap(writing_protocol_, other.writing_protocol_);
+    std::swap(bootstrap_baseline_, other.bootstrap_baseline_);
+    std::swap(use_fts_runs_, other.use_fts_runs_);
+    schema_.swap(other.schema_);
+    std::swap(prefer_sealed_fts_, other.prefer_sealed_fts_);
+    std::swap(enable_mmap_, other.enable_mmap_);
+    persisted_segment_metas_map_.swap(other.persisted_segment_metas_map_);
+    writing_segment_meta_.swap(other.writing_segment_meta_);
+    std::swap(id_map_path_suffix_, other.id_map_path_suffix_);
+    std::swap(delete_snapshot_path_suffix_, other.delete_snapshot_path_suffix_);
+    std::swap(next_segment_id_, other.next_segment_id_);
+  }
+
+  void release_pins() noexcept {
+    manifest_owner_.reset();
+    delete_owner_.reset();
+  }
+
+  bool requires_commit_record() const {
+    return requires_commit_record_;
+  }
+
+  bool writing_protocol() const {
+    return writing_protocol_;
+  }
+
+  bool use_fts_runs() const {
+    return use_fts_runs_;
+  }
+
+  void set_use_fts_runs(bool value) {
+    use_fts_runs_ = value;
+  }
+
   // Scoped to the calling thread so a test cannot fail unrelated flushes.
   // Runs after the staged manifest file is created and before publication.
   inline static thread_local void (*before_save_for_test)() = nullptr;
+  // Optional stage-level durable-file hook on the calling thread for testing
+  // post-rename sync errors and commit/cancel races.
+  inline static thread_local DurableFile::Hook save_hook_for_test = {};
 
  public:
   void set_schema(const CollectionSchema &schema) {
@@ -47,6 +101,14 @@ class Version {
 
   const CollectionSchema &schema() const {
     return *schema_;
+  }
+
+  void set_prefer_sealed_fts(bool value) {
+    prefer_sealed_fts_ = value;
+  }
+
+  bool prefer_sealed_fts() const {
+    return prefer_sealed_fts_;
   }
 
   void set_enable_mmap(bool enable_mmap) {
@@ -170,7 +232,18 @@ class Version {
   std::string to_string_formatted(int indent_level = 0) const;
 
  private:
+  friend class VersionManager;
+  static Status Decode(std::string_view bytes, Version *version);
+  // Metadata snapshots pin the numbered manifest and deletion snapshot.
+  // Native index/query owners pin their data files independently.
+  std::shared_ptr<fts::FtsFileOwner> manifest_owner_;
+  std::shared_ptr<fts::FtsFileOwner> delete_owner_;
+  bool requires_commit_record_{false};
+  bool writing_protocol_{false};
+  bool bootstrap_baseline_{false};
+  bool use_fts_runs_{false};
   CollectionSchema::Ptr schema_;
+  bool prefer_sealed_fts_{false};
   bool enable_mmap_{false};
 
   std::unordered_map<SegmentID, SegmentMeta::Ptr> persisted_segment_metas_map_;
@@ -203,9 +276,6 @@ class VersionManager {
   // overwrite the current version
   Status apply(const Version &version);
 
-  // Publish only after the candidate manifest has been saved.
-  Status commit(Version candidate);
-
   Status reset_writing_segment_meta(SegmentMeta::Ptr meta);
 
   Status add_persisted_segment_meta(SegmentMeta::Ptr meta);
@@ -217,13 +287,73 @@ class VersionManager {
   Status commit_checkpoint(const SegmentMeta::Ptr &writing_meta,
                            std::optional<uint32_t> delete_snapshot_suffix);
 
+  // Publish a source checkpoint without changing the legacy wire format.
+  // Once explicit authority is active, this uses the same commit protocol.
+  Status checkpoint(const Version &candidate,
+                    const DurableFile::Hook &hook = {});
+
+  // Atomically commit a fully prepared candidate. All new files/readers and
+  // the successor writing segment must already be ready. Unlike apply/flush,
+  // this leaves current metadata unchanged until the durable commit succeeds.
+  Status commit(const Version &candidate, const DurableFile::Hook &hook = {});
+
+  // Caller holds the exclusive collection file lock and has successfully
+  // validated the committed stores and WAL. Never call during active
+  // preparation or from a read-only open. Unknown names and symlinks are left
+  // untouched.
+  Status reclaim_unreferenced_files();
+
+  // A rename whose directory sync failed may already be authoritative.
+  // Callers must retain all files and refuse dependent writes until reopen.
+  bool requires_recovery() const;
+  void mark_requires_recovery();
+  bool enable_mmap() const {
+    std::lock_guard lock(mtx_);
+    return current_version_.enable_mmap();
+  }
+  bool prefer_sealed_fts() const {
+    std::lock_guard lock(mtx_);
+    return current_version_.prefer_sealed_fts();
+  }
+
+  bool uses_commit_record() const {
+    std::lock_guard lock(mtx_);
+    return explicit_authority_ || current_version_.bootstrap_baseline_;
+  }
+
+  const std::shared_ptr<fts::FtsRetirementQueue> &fts_retirement() const {
+    return fts_retirement_;
+  }
+  const std::shared_ptr<fts::FtsReadBudget> &fts_read_budget() const {
+    return fts_read_budget_;
+  }
+  const std::shared_ptr<fts::FtsWriteBudget> &fts_write_budget() const {
+    return fts_write_budget_;
+  }
+  // The writer is selected on create/open and can change during DDL or
+  // migration to a new writing segment.
+  void select_fts_runs(bool enabled) {
+    std::lock_guard lock(mtx_);
+    use_fts_runs_ = enabled;
+  }
+  bool use_fts_runs() const {
+    std::lock_guard lock(mtx_);
+    return use_fts_runs_;
+  }
+
   void set_id_map_path_suffix(uint32_t suffix) {
     std::lock_guard lock(mtx_);
+    if (requires_recovery_) {
+      return;
+    }
     current_version_.set_id_map_path_suffix(suffix);
   }
 
   void set_delete_snapshot_path_suffix(uint32_t suffix) {
     std::lock_guard lock(mtx_);
+    if (requires_recovery_) {
+      return;
+    }
     current_version_.set_delete_snapshot_path_suffix(suffix);
   }
 
@@ -234,22 +364,39 @@ class VersionManager {
 
   void set_next_segment_id(SegmentID id) {
     std::lock_guard lock(mtx_);
+    if (requires_recovery_) {
+      return;
+    }
     current_version_.set_next_segment_id(id);
   }
 
   void set_enable_mmap(bool enable_mmap) {
     std::lock_guard lock(mtx_);
+    if (requires_recovery_) {
+      return;
+    }
     current_version_.set_enable_mmap(enable_mmap);
   }
 
  private:
-  Status save_locked(const Version &version);
-
+  Status checkpoint_locked(const Version &candidate,
+                           const DurableFile::Hook &hook);
+  Status commit_locked(const Version &candidate, const DurableFile::Hook &hook);
+  Result<uint32_t> reserve_version_id();
+  void pin_publication(Version *version, uint32_t manifest_id);
+  void publish_version(Version *prepared, uint32_t manifest_id) noexcept;
   const std::string path_;
   Version current_version_;
   mutable std::mutex mtx_;
 
   uint64_t version_id_ = 0;
+  std::optional<uint32_t> committed_id_;
+  bool explicit_authority_{false};
+  bool requires_recovery_{false};
+  std::shared_ptr<fts::FtsRetirementQueue> fts_retirement_;
+  std::shared_ptr<fts::FtsReadBudget> fts_read_budget_;
+  std::shared_ptr<fts::FtsWriteBudget> fts_write_budget_;
+  bool use_fts_runs_{false};
 };
 
 }  // namespace zvec

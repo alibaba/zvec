@@ -28,7 +28,15 @@ namespace zvec {
 // No callback may start another publication to the same destination.
 class DurableFile {
  public:
-  enum class Stage { kWrite, kFileSync, kClose, kRename, kDirectorySync };
+  enum class Stage {
+    kWrite,
+    kFileSync,
+    kClose,
+    kRename,
+    kDirectorySync,
+    kOpenReader
+  };
+  enum class DirectorySync { kBestEffort, kRequired };
   using Hook = std::function<Status(Stage, const std::string &)>;
   struct Outcome {
     Status status;
@@ -40,16 +48,23 @@ class DurableFile {
   // Writes destination + ".pending", syncs, atomically replaces destination,
   // then syncs its directory. A stale private .pending is safe to overwrite.
   static Outcome Replace(const std::string &destination,
-                         std::string_view contents, const Hook &hook = {});
+                         std::string_view contents, const Hook &hook = {},
+                         DirectorySync policy = DirectorySync::kBestEffort);
 
   // Write in a private workspace and publish only if the name is still free.
   static Outcome CreateNew(const std::string &destination,
                            std::string_view contents, const Hook &hook = {});
 
- private:
-  friend class DurableFileTest;
-
-  static Status Sync(ailego::File &file, const std::string &path);
+  // Publish a closed file produced by an external dumper in private staging.
+  static Outcome PublishNew(const std::string &prepared,
+                            const std::string &destination,
+                            const Hook &hook = {});
+  // Publish an already-open writer produced in private staging, syncing and
+  // closing the original file descriptor before renaming.
+  static Outcome PublishNew(ailego::File writer, const std::string &prepared,
+                            const std::string &destination,
+                            const Hook &hook = {});
+  static Status SyncPath(const std::string &path);
 
   // Sync the directory entry before a manifest can reference the file.
   // An unsupported directory flush is distinct from a failed write.
@@ -59,6 +74,11 @@ class DurableFile {
   // source cleanup and chooses the file and directory sync boundary.
   static Status InstallNew(const std::string &prepared,
                            const std::string &destination);
+
+ private:
+  friend class DurableFileTest;
+
+  static Status Sync(ailego::File &file, const std::string &path);
 
   // Sync and close the original writer. Replacements must be siblings.
   // New files can come from a private workspace on the same filesystem.

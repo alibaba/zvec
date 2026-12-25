@@ -26,8 +26,11 @@ using PackFunc = void (*)(const uint32_t *, uint8_t, uint8_t *);
 using UnpackFunc = void (*)(const uint8_t *, uint8_t, uint32_t *);
 using PrefixSumFunc = void (*)(const uint32_t *, uint32_t, uint32_t,
                                uint32_t *);
+using PrefixSumGap1Func = void (*)(const uint32_t *, uint32_t, uint32_t *);
 using FindFirstGeFunc = size_t (*)(const uint32_t *, uint32_t, uint32_t,
                                    size_t);
+using Bm25ScoreBatchFunc = float (*)(float, const uint32_t *, const uint32_t *,
+                                     size_t, float, float, float, float *);
 
 /// Dispatch table populated once at startup via CPU feature detection.
 struct DispatchTable {
@@ -35,7 +38,9 @@ struct DispatchTable {
   PackFunc pack_uint32_128;
   UnpackFunc unpack_uint32_128;
   PrefixSumFunc prefix_sum_128;
+  PrefixSumGap1Func prefix_sum_gap1_128;
   FindFirstGeFunc find_first_ge;
+  Bm25ScoreBatchFunc bm25_score_batch;
 };
 
 /// Get the global dispatch table (initialized on first call).

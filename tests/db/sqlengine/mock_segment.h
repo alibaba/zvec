@@ -379,7 +379,7 @@ class MockSegment : public Segment {
     return std::make_shared<arrow::TableBatchReader>(table.ValueOrDie());
   }
 
-  const IndexFilter::Ptr get_filter() override {
+  const IndexFilter::Ptr get_filter(bool /*stable_rows*/ = false) override {
     return std::make_shared<MockIndexFilter>();
   }
 
@@ -466,8 +466,14 @@ class MockSegment : public Segment {
       const std::string &column, SegmentMeta::Ptr *new_segmnet_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
+      fts::FtsFileOwner::Pointer *candidate = nullptr,
       UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
+  }
+
+  Result<std::vector<fts::FtsFileOwner::Pointer>> prepare_index_retirement(
+      const SegmentMeta &) override {
+    return std::vector<fts::FtsFileOwner::Pointer>{};
   }
 
   Status reload_vector_index(
@@ -492,6 +498,7 @@ class MockSegment : public Segment {
                              const IndexParams::Ptr &index_params,
                              SegmentMeta::Ptr *new_segment_meta,
                              InvertedIndexer::Ptr *new_scalar_indexer,
+                             fts::FtsFileOwner::Pointer *candidate = nullptr,
                              UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
@@ -499,6 +506,7 @@ class MockSegment : public Segment {
   Status drop_scalar_index(const std::vector<std::string> &columns,
                            SegmentMeta::Ptr *new_segment_meta,
                            InvertedIndexer::Ptr *new_scalar_indexer,
+                           fts::FtsFileOwner::Pointer *candidate = nullptr,
                            UnpublishedArtifactGuard * = nullptr) override {
     return Status::OK();
   }
@@ -509,6 +517,34 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
+  Result<PreparedColumnCopy> prepare_column_change(
+      SegmentID, const std::function<Status(Segment *)> &) override {
+    return tl::make_unexpected(Status::NotSupported("Mock segment DDL"));
+  }
+
+  Status checkpoint_for_fts(const DurableFile::Hook & = {}) override {
+    return Status::NotSupported("Mock segment checkpoint");
+  }
+
+  Result<PreparedFtsSeal> prepare_fts_seal(const DurableFile::Hook &) override {
+    return tl::make_unexpected(Status::NotSupported("Mock FTS seal"));
+  }
+
+  void publish_fts_seal(PreparedFtsSeal) override {}
+
+  Result<fts::FtsFieldSource::Ptr> open_fts_source(
+      const std::string &,
+      const std::shared_ptr<fts::FtsSpoolWorkspace> &) const override {
+    return tl::make_unexpected(Status::NotSupported("Mock FTS source"));
+  }
+
+  Result<PreparedFtsSeal> prepare_fts_rewrite(
+      const DurableFile::Hook &, const std::atomic<bool> *) override {
+    return tl::make_unexpected(Status::NotSupported("Mock FTS rewrite"));
+  }
+
+  void publish_fts_index(CollectionSchema::Ptr, PreparedFtsSeal) override {}
+
   Status reload_fts_index(const CollectionSchema &schema,
                           const SegmentMeta::Ptr &segment_meta,
                           const FtsIndexer::Ptr &new_fts_indexer) override {
@@ -517,6 +553,7 @@ class MockSegment : public Segment {
 
   Status create_fts_index(const std::string &column,
                           const IndexParams::Ptr &index_params,
+                          bool use_run_writer,
                           SegmentMeta::Ptr *new_segment_meta,
                           FtsIndexer::Ptr *output_fts_indexer,
                           UnpublishedArtifactGuard * = nullptr) override {
@@ -530,15 +567,16 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  Status insert(Doc &doc) override {
+  Status insert(Doc &doc, PublicationLock * = nullptr) override {
     return Status::OK();
   }
 
-  Status upsert(Doc &doc) override {
+  Status upsert(Doc &doc, PublicationLock * = nullptr) override {
     return Status::OK();
   }
 
-  Status update(Doc &doc, uint64_t previous_id) override {
+  Status update(Doc &doc, uint64_t previous_id = INVALID_DOC_ID,
+                PublicationLock * = nullptr) override {
     return Status::OK();
   }
 
