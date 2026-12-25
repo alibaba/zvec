@@ -35,6 +35,10 @@ class SQLEngine {
       const GroupByVectorQuery &group_by_query,
       const std::vector<Segment::Ptr> &segments) = 0;
 
+  virtual Result<std::vector<uint64_t>> execute_doc_ids(
+      CollectionSchema::Ptr collection, SearchQuery query,
+      const std::vector<Segment::Ptr> &segments) = 0;
+
  public:
   static SQLEngine::Ptr create(zvec::Profiler::Ptr profiler);
 };

@@ -881,7 +881,7 @@ void SegmentImpl::doc_id_range(uint64_t *min_id, uint64_t *max_id) const {
 
 uint64_t SegmentImpl::doc_count_snapshot() const {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-  return segment_meta_->doc_count();
+  return doc_ids_.size();
 }
 
 uint64_t SegmentImpl::doc_count(const IndexFilter::Ptr filter) {
@@ -4358,6 +4358,7 @@ class SealedDeletionFilter final : public IndexFilter {
   }
 
   bool is_filtered(uint64_t id) const override {
+    if (!delete_store_ || delete_store_->empty()) return false;
     const auto location = doc_ids_->locate(id);
     // An unknown row is not filtered, as with the segment's own filter.
     if (!location) return false;

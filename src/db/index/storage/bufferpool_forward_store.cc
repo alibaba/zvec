@@ -18,7 +18,6 @@
 #include <limits>
 #include <type_traits>
 #include <variant>
-#include <arrow/acero/exec_plan.h>
 #include <arrow/compute/api.h>
 #include <arrow/filesystem/api.h>
 #include <arrow/ipc/reader.h>
@@ -30,6 +29,7 @@
 #include <parquet/arrow/reader.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/doc.h>
+#include "db/index/common/doc_field_converter.h"
 #include "db/index/storage/store_helper.h"
 #include "lazy_record_batch_reader.h"
 #include "parquet_buffer_pool.h"
@@ -468,16 +468,10 @@ bool ReadListDocField(const arrow::ListArray &array, int64_t row,
   return DispatchDirectScalarType(child.type_id(), [&](auto traits) {
     using Traits = decltype(traits);
     const auto &values = static_cast<const typename Traits::Array &>(child);
-    std::vector<typename Traits::Value> owned;
-    owned.reserve(length);
-    for (int64_t i = offset; i < offset + length; ++i) {
-      if constexpr (Traits::kIsBytes) {
-        owned.emplace_back(values.GetView(i));
-      } else {
-        owned.emplace_back(values.Value(i));
-      }
-    }
-    doc.set(name, std::move(owned));
+    doc.set(
+        name,
+        ExtractTypedArraySlice<typename Traits::Array, typename Traits::Value>(
+            &values, offset, length));
   });
 }
 

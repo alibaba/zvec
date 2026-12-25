@@ -22,11 +22,11 @@
 #include <gtest/gtest.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/index/column/common/index_results.h"
+#include "db/index/column/inverted_column/inverted_column_indexer.h"
 #include "db/index/column/vector_column/vector_column_indexer.h"
+#include "db/index/column/vector_column/vector_column_params.h"
+#include "db/index/common/index_filter.h"
 #include "db/index/segment/segment.h"
-#include "index/column/inverted_column/inverted_column_indexer.h"
-#include "index/column/vector_column/vector_column_params.h"
-#include "index/common/index_filter.h"
 namespace zvec {
 
 

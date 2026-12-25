@@ -66,11 +66,7 @@ class ForwardColumn final {
   };
 
   using Span = ArrowChunkSpan;
-
-  struct Location {
-    int chunk_index;  // Index into spans() and arrays(); empty chunks skipped.
-    int64_t offset;   // Row within that chunk, before Arrow's array offset.
-  };
+  using Location = ArrowChunkLocation;
 
   const std::shared_ptr<arrow::Field> &field() const {
     return field_;
@@ -122,6 +118,19 @@ class ForwardColumn final {
   // Whether all chunk buffers (including children) support typed CPU loads.
   bool supports_typed_cpu_reads() const {
     return supports_typed_cpu_reads_;
+  }
+
+  // Returns true iff both physical columns have identical non-empty chunk
+  // boundaries, allowing a single locate() result to be shared across them.
+  bool same_chunk_layout(const ForwardColumn &other) const {
+    if (layout_ == Layout::kRowId || other.layout_ == Layout::kRowId) {
+      return false;
+    }
+    if (!chunks_ || !other.chunks_) {
+      return chunks_ == other.chunks_;
+    }
+    return chunks_.get() == other.chunks_.get() ||
+           chunks_->ends == other.chunks_->ends;
   }
 
   std::optional<Location> locate(uint64_t row) const;

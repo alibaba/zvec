@@ -14,7 +14,6 @@
 
 #include "mmap_forward_store.h"
 #include <memory>
-#include <arrow/acero/options.h>
 #include <arrow/compute/api.h>
 #include <arrow/datum.h>
 #include <arrow/filesystem/localfs.h>

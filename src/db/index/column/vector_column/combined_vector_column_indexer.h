@@ -39,6 +39,9 @@ class CombinedVectorColumnIndexer {
       const vector_column_params::VectorData &vector_data,
       const vector_column_params::QueryParams &query_params);
 
+  virtual Status validate_query_params(
+      const vector_column_params::QueryParams &query_params) const;
+
   // Dense top-k search without group-by, brute-force keys or vector fetching.
   // Uses the same block/refiner handling; output buffers hold topk elements.
   Status search_internal_ids(
