@@ -16,12 +16,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
-#include <vector>
 // Rooted at src/ so this header stays includable from the PQ quantizer headers,
 // which are themselves included from outside the turbo include root.
 #include <turbo/preprocessor/preprocessor.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 
 namespace zvec {
 namespace turbo {
@@ -36,15 +37,36 @@ class OpqRotator : public Preprocessor {
   //! Matrix is initialized with a random orthogonal matrix (seeded), so
   //! apply() is valid even before the first fit().
   static Pointer create(int dim, uint64_t seed = 42);
+  static int create_for_training(
+      int dim, Pointer *out, uint64_t seed = 42,
+      ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap);
 
   //! Restore a saved matrix without generating a random one first.
   //! Returns nullptr if the serialized rotator is invalid.
   static Pointer from_serialized(const void *data, size_t len);
+  static int from_serialized(
+      const void *data, size_t len, Pointer *out,
+      ailego::AllocationBudget budget = ailego::AllocationBudget::kHeap);
+
+  Pointer clone(ailego::AllocationBudget budget) const {
+    Pointer copy(new OpqRotator(budget));
+    copy->dim_ = dim_;
+    copy->matrix_.assign(matrix_.begin(), matrix_.end());
+    copy->kernels_ = kernels_;
+    return copy;
+  }
+
+  bool budget_memory() const {
+    return matrix_.get_allocator().enabled();
+  }
 
   //! \p x      original-space training matrix, num x dim, packed.
   //! \p x_hat  codebook reconstruction of the same vectors in the ROTATED
   //!           space, num x dim, packed.
   int fit(const float *x, const float *x_hat, size_t num);
+  using ReadPairs = std::function<int(size_t, size_t, float *, float *)>;
+  // Read samples in bounded tiles for the resident cross-covariance solver.
+  int fit_rows(size_t num, const ReadPairs &read);
 
   // -- Preprocessor interface ------------------------------------------------
 
@@ -66,6 +88,8 @@ class OpqRotator : public Preprocessor {
   void train(const void *data, void *ctx, size_t num, size_t stride) override;
 
   int serialize(std::string *out) const override;
+  size_t serialized_size() const;
+  int serialize_to(const SerializationSink &sink) const;
   int deserialize(const void *data, size_t len) override;
 
   RotateType rotate_type() const {
@@ -73,13 +97,19 @@ class OpqRotator : public Preprocessor {
   }
 
  private:
-  OpqRotator() = default;
+  friend class OpqRotatorTestAccess;
+
+  explicit OpqRotator(ailego::AllocationBudget budget)
+      : matrix_(ailego::ConditionalBudgetedAllocator<float>(budget)) {}
+
+  int fit_rows_impl(size_t num, const ReadPairs &read,
+                    const std::function<void(size_t)> &on_writeback_block);
 
   int dim_{0};
 
   //! Rotation matrix R, row-major dim x dim: apply() = R * in,
   //! apply_inverse() = R^T * in.
-  std::vector<float> matrix_;
+  ailego::ConditionalBudgetedVector<float> matrix_;
 
   RotatorKernels kernels_{};
 };

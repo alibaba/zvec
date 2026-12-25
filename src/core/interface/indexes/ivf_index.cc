@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstring>
 #include <memory>
 #include <new>
 #include <string>
 #include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/ivf/ivf_index_provider.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
 #include "utility/ordinal_access_holder.h"
@@ -114,11 +117,12 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
     LOG_ERROR("Failed to init builder");
     return core::IndexError_Runtime;
   }
-  if (ailego_unlikely(streamer_->init(real_meta, proxima_index_params_,
-                                      ivf_quantizer_) != 0)) {
+  if (ailego_unlikely(streamer_->init(real_meta, proxima_index_params_) != 0)) {
     LOG_ERROR("Failed to init streamer");
     return core::IndexError_Runtime;
   }
+  // Only the builder owns the training model. Readers load the published one.
+  ivf_quantizer_.reset();
   return 0;
 }
 
@@ -132,7 +136,7 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
   IVFIndex loaded;
   loaded.streamer_vector_meta_ = input_vector_meta_;
   if (persisted.quantizer_name().empty()) {
-    if (!ivf_quantizer_) {
+    if (proxima_index_meta_.quantizer_name().empty()) {
       // A legacy builder can supply a trained converter and reformer.
       loaded.proxima_index_meta_ = proxima_index_meta_;
       loaded.streamer_vector_meta_ = streamer_vector_meta_;
@@ -181,8 +185,12 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
     ret = loaded.reformer_->load(storage);
     if (ret != 0) return ret;
   }
-  ivf_quantizer_ =
+  // Keep buffered PQ contexts with the reader so close can release the
+  // codebook even when query threads outlive the index.
+  const auto &quantizer =
       std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
+  reset_query_contexts(quantizer && quantizer->memory_policy() ==
+                                        ailego::AllocationBudget::kWorkspace);
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
   streamer_vector_meta_ = loaded.streamer_vector_meta_;
@@ -238,7 +246,7 @@ int IVFIndex::open(const std::string &file_path,
     if (ret != 0) {
       LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path.c_str(),
                 core::IndexError::What(ret));
-      return core::IndexError_Runtime;
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     ret = load_streamer(storage);
     if (ret != 0) return ret;
@@ -258,6 +266,7 @@ int IVFIndex::open(const std::string &file_path,
       IVFIndex fresh;
       ret = fresh.init(param_);
       if (ret != 0) return ret;
+      reset_query_contexts(false);
       builder_ = std::move(fresh.builder_);
       streamer_ = std::move(fresh.streamer_);
       converter_ = std::move(fresh.converter_);
@@ -266,7 +275,6 @@ int IVFIndex::open(const std::string &file_path,
       proxima_index_meta_ = std::move(fresh.proxima_index_meta_);
       proxima_index_params_ = std::move(fresh.proxima_index_params_);
       streamer_vector_meta_ = fresh.streamer_vector_meta_;
-      ivf_quantizer_ = std::move(fresh.ivf_quantizer_);
     }
     build_stage_ = BuildStage::kCollecting;
     is_trained_ = false;
@@ -379,9 +387,15 @@ int IVFIndex::reset_builder() {
   if (!next_builder) {
     return core::IndexError_NoExist;
   }
-  int ret =
-      next_builder->init(converter_ ? converter_->meta() : proxima_index_meta_,
-                         proxima_index_params_, ivf_quantizer_);
+  const auto &meta = converter_ ? converter_->meta() : proxima_index_meta_;
+  turbo::Quantizer::Pointer quantizer;
+  if (!meta.quantizer_name().empty()) {
+    quantizer = core::IndexFactory::CreateQuantizer(meta.quantizer_name());
+    if (!quantizer) return core::IndexError_NoExist;
+    int ret = quantizer->configure(meta, meta.quantizer_params());
+    if (ret != 0) return ret;
+  }
+  int ret = next_builder->init(meta, proxima_index_params_, quantizer);
   if (ret != 0) {
     return ret;
   }
@@ -420,6 +434,7 @@ int IVFIndex::dump_and_open() {
     dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
     builder_.reset();
+    streamer_.reset();
     converter_.reset();
     holder_.reset();
     buffered_input_.reset();
@@ -438,7 +453,7 @@ int IVFIndex::dump_and_open() {
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
               core::IndexError::What(ret));
-    return core::IndexError_Runtime;
+    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
   ret = load_streamer(storage_);
   if (ret != 0) return ret;
@@ -450,14 +465,34 @@ int IVFIndex::dump_and_open() {
 int IVFIndex::_dense_fetch(const uint32_t doc_id,
                            VectorDataBuffer *vector_data_buffer) try {
   if (is_trained_) {
-    if (ivf_quantizer_) {
-      auto provider = streamer_->create_provider();
+    const auto &streamer = static_cast<const core::IVFStreamer &>(*streamer_);
+    const size_t input_size = input_vector_meta_.element_size();
+    // Legacy postings can be narrower than the input even without a Turbo
+    // quantizer. The provider knows whether original vectors were stored.
+    if (streamer.quantizer() ||
+        (!reformer_ && streamer.posting_meta().element_size() != input_size)) {
+      auto provider = streamer.create_provider();
       if (!provider) return core::IndexError_NoReady;
-      const void *vector = provider->get_vector(doc_id);
-      if (!vector) return core::IndexError_NoExist;
+      core::IndexStorage::MemoryBlock vector;
+      int ret = provider->get_vector(doc_id, vector);
+      if (ret != 0) return ret;
       DenseVectorBuffer buffer;
-      buffer.data.assign(static_cast<const char *>(vector),
-                         input_vector_meta_.element_size());
+      const auto *bytes = static_cast<const char *>(vector.data());
+      if (provider->element_size() == input_size) {
+        buffer.data.assign(bytes, input_size);
+      } else if (provider->data_type() == IndexMeta::DT_FP16 &&
+                 input_vector_meta_.data_type() == IndexMeta::DT_FP32 &&
+                 provider->dimension() == input_vector_meta_.dimension()) {
+        buffer.data.resize(input_size);
+        for (size_t i = 0; i < input_vector_meta_.dimension(); ++i) {
+          uint16_t half;
+          std::memcpy(&half, bytes + i * sizeof(half), sizeof(half));
+          const float value = ailego::FloatHelper::ToFP32(half);
+          std::memcpy(&buffer.data[i * sizeof(value)], &value, sizeof(value));
+        }
+      } else {
+        return core::IndexError_Mismatch;
+      }
       vector_data_buffer->vector_buffer = std::move(buffer);
       return 0;
     }
@@ -494,19 +529,35 @@ int IVFIndex::_collect_dense_result(
     const VectorData &query, const core::IndexQueryMeta &query_meta,
     const BaseIndexQueryParam::Pointer &search_param, SearchResult *result,
     core::IndexContext::Pointer &context) {
-  int ret = Index::_collect_dense_result(query, query_meta, search_param,
-                                         result, context);
-  if (ret != 0 || !ivf_quantizer_ || !context->fetch_vector()) return ret;
-  auto provider = streamer_->create_provider();
-  if (!provider) return core::IndexError_NoReady;
-  result->reverted_vector_list_.clear();
-  result->reverted_vector_list_.reserve(result->doc_list_.size());
-  for (const auto &doc : result->doc_list_) {
-    const void *vector = provider->get_vector(doc.key());
-    if (!vector) return core::IndexError_ReadData;
-    result->reverted_vector_list_.emplace_back(
-        static_cast<const char *>(vector), input_vector_meta_.element_size());
+  // Legacy indexes may have a quantizer descriptor but no Turbo codes.
+  const auto &streamer = static_cast<const core::IVFStreamer &>(*streamer_);
+  const bool fetch_vector = context->fetch_vector();
+  if (!streamer.quantizer() || !fetch_vector) {
+    const int ret = Index::_collect_dense_result(query, query_meta,
+                                                 search_param, result, context);
+    if (ret == 0 && !fetch_vector) {
+      result->reverted_vector_list_.clear();
+    }
+    return ret;
   }
+  // Only publish a result after every fetched posting has been decoded.
+  SearchResult pending;
+  int ret = Index::_collect_dense_result(query, query_meta, search_param,
+                                         &pending, context);
+  if (ret != 0) return ret;
+  const auto &entity =
+      static_cast<const core::IVFSearcherContext &>(*context).entity();
+  const size_t bytes = input_vector_meta_.element_size();
+  pending.reverted_vector_list_.reserve(pending.doc_list_.size());
+  for (const auto &doc : pending.doc_list_) {
+    auto &vector = pending.reverted_vector_list_.emplace_back();
+    ret = core::IVFIndexProvider::CopyVector(entity, doc.vector(), bytes,
+                                             &vector);
+    if (ret != 0) return ret;
+    if (vector.size() < bytes) return core::IndexError_InvalidFormat;
+    vector.resize(bytes);
+  }
+  *result = std::move(pending);
   return 0;
 }
 

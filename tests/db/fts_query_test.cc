@@ -121,6 +121,48 @@ TEST_F(FtsQueryTest, BasicFtsQuery) {
   ASSERT_LE(results.size(), 3u);
 }
 
+TEST_F(FtsQueryTest, ReadOnlyReopenPreservesPhraseMatches) {
+  auto schema = CreateFtsSchema();
+  schema->get_field("title")->set_index_params(FtsIndexParams{});
+  CollectionOptions options;
+  auto created = Collection::CreateAndOpen(kTestPath, *schema, options);
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  auto col = std::move(created.value());
+  std::vector<Doc> docs{MakeDoc(0, "hello world", "world hello"),
+                        MakeDoc(1, "world hello", "hello world"),
+                        MakeDoc(2, "hello world", "hello world")};
+  auto inserted = col->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_EQ(inserted->size(), docs.size());
+  for (const auto &status : inserted.value()) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+  ASSERT_TRUE(col->flush().ok());
+  auto deleted = col->delete_({"pk_2"});
+  ASSERT_TRUE(deleted.has_value()) << deleted.error().message();
+  ASSERT_EQ(deleted->size(), 1u);
+  ASSERT_TRUE(deleted->front().ok());
+  ASSERT_TRUE(col->close().ok());
+
+  options.read_only_ = true;
+  auto reopened = Collection::Open(kTestPath, options);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  auto check_phrase = [&](const std::string &field, const std::string &pk) {
+    SearchQuery query;
+    query.target_.field_name_ = field;
+    query.topk_ = 10;
+    FtsClause clause;
+    clause.query_string_ = R"("hello world")";
+    query.target_.clause_ = clause;
+    auto hits = reopened.value()->query(query);
+    ASSERT_TRUE(hits.has_value()) << hits.error().message();
+    ASSERT_EQ(hits->size(), 1u);
+    EXPECT_EQ(hits->front()->pk(), pk);
+  };
+  check_phrase("title", "pk_0");
+  check_phrase("content", "pk_1");
+}
+
 TEST_F(FtsQueryTest, NGramTokenizerEndToEnd) {
   auto schema = CreateNGramFtsSchema();
   CollectionOptions options;

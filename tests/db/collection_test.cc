@@ -1951,6 +1951,55 @@ TEST_F(CollectionTest, Feature_Update_Empty) {
   }
 }
 
+TEST_F(CollectionTest, ParquetReaderRefusalDuringFlushKeepsPendingRows) {
+  options_ = CollectionOptions{false, false, DEFAULT_MAX_BUFFER_SIZE};
+  ASSERT_NO_FATAL_FAILURE(create(make_schema("reader_budget")));
+  std::vector<Doc> docs{make_doc("first", 42)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  for (int i = 0; i < 4; ++i) {
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  }
+  ASSERT_GT(pool.available(), 4096u);
+  const auto pressure = pool.available() - 4096;
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto flush = collection_->flush();
+  pool.release_external(pressure);
+  ASSERT_EQ(flush.code(), StatusCode::RESOURCE_EXHAUSTED) << flush.message();
+  ASSERT_NO_FATAL_FAILURE(expect_value("first", 42));
+  std::vector<Doc> more{make_doc("next", 7)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(more), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  expect_value("next", 7);
+  expect_value("first", 42);
+}
+
+TEST_F(CollectionTest, ParquetReaderRefusalDoesNotLookLikeAMissingKey) {
+  options_ = CollectionOptions{false, false, DEFAULT_MAX_BUFFER_SIZE};
+  ASSERT_NO_FATAL_FAILURE(create(make_schema("reader_budget")));
+  std::vector<Doc> docs{make_doc("first", 42), make_doc("second", 7)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 2));
+  ASSERT_TRUE(collection_->flush().ok());
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  // Free previous tests' idle cache entries before fixing the headroom.
+  for (int i = 0; i < 4; ++i) {
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  }
+  ASSERT_GT(pool.available(), 1024u);
+  const auto pressure = pool.available() - 1024;
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto single = collection_->fetch({"first"});
+  auto batch = collection_->fetch({"second", "first"}, std::nullopt, false);
+  pool.release_external(pressure);
+  ASSERT_FALSE(single.has_value());
+  EXPECT_EQ(single.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  ASSERT_FALSE(batch.has_value());
+  EXPECT_EQ(batch.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  expect_value("first", 42);
+  expect_value("second", 7);
+}
+
 TEST_F(CollectionTest, Feature_FetchAndDelete_InvalidIdsRemainMissing) {
   ASSERT_NO_FATAL_FAILURE(create(make_schema()));
   // These are invalid for a new document, but lookup must retain its existing
@@ -4635,7 +4684,7 @@ TEST_F(CollectionTest, WritableRecoveryRemovesUnpublishedVectorIndexes) {
   ASSERT_EQ(published.size(), 2u);
 
   // Unlink failed after the build, leaving both outputs beside live blocks.
-  const std::vector<fs::path> orphans{sealed / "vec.index.123.proxima",
+  const std::vector<fs::path> orphans{sealed / "vec.index.4294967295.proxima",
                                       sealed / "vec.qindex.124.proxima"};
   const std::vector<fs::path> keep{sealed / "vec.index.0123.proxima",
                                    sealed / "vec.index.4294967296.proxima",
@@ -4689,6 +4738,10 @@ TEST_F(CollectionTest, WritableRecoveryRemovesUnpublishedVectorIndexes) {
     ASSERT_NE(fetched->at(doc.pk()), nullptr);
     EXPECT_EQ(*fetched->at(doc.pk()), doc);
   }
+  // Reclaim the last block ID for DDL on this open, without a second reopen.
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  auto added = collection_->add_column(extra, "");
+  ASSERT_TRUE(added.ok()) << added.message();
   std::vector<Doc> next{TestHelper::CreateDoc(kRows, schema)};
   ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(next), 1));
   ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
