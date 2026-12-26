@@ -81,7 +81,12 @@ bool InvertCondOptimizer::ratio_rule(Segment *segment,
     ratio = (range_size * 1.0) / total_size;
   }
 
-  if (ratio < invert_to_forward_scan_ratio) {
+  // Keep a lone zero-estimate predicate inverted even at threshold zero.
+  // Only the actual postings can prove emptiness. A child estimate says
+  // nothing about a compound predicate, and missing stats also report zero.
+  if (ratio < invert_to_forward_scan_ratio ||
+      (range_size == 0 && !invert_cond->parent() &&
+       invert_column_reader->has_range_statistics())) {
     return false;
   }
 

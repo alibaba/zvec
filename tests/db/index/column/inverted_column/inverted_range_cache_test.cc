@@ -247,6 +247,53 @@ class InvertedRangeCacheTest : public testing::Test {
 
 namespace {
 
+TEST_F(InvertedRangeCacheTest, ExactIntegerBoundsSurviveReopen) {
+  using Match = InvertedColumnIndexer::RangeMatch;
+  create();
+  const auto data = values(false);
+  const auto classify = [&](CompareOp op, int32_t bound) {
+    return column_->classify_range(Raw(bound), op, data.size());
+  };
+  EXPECT_EQ(classify(CompareOp::GE, -4000), Match::Unknown);
+  ASSERT_TRUE(column_->seal().ok());
+  const auto check = [&]() {
+    // Input is shuffled and spans both sides of the signed encoding boundary.
+    EXPECT_EQ(classify(CompareOp::LT, -4000), Match::None);
+    EXPECT_EQ(classify(CompareOp::LE, -4001), Match::None);
+    EXPECT_EQ(classify(CompareOp::GT, 3999), Match::None);
+    EXPECT_EQ(classify(CompareOp::GE, 4000), Match::None);
+    EXPECT_EQ(classify(CompareOp::LT, 4000), Match::All);
+    EXPECT_EQ(classify(CompareOp::LE, 3999), Match::All);
+    EXPECT_EQ(classify(CompareOp::GT, -4001), Match::All);
+    EXPECT_EQ(classify(CompareOp::GE, -4000), Match::All);
+    EXPECT_EQ(classify(CompareOp::GT, -4000), Match::Unknown);
+    EXPECT_EQ(classify(CompareOp::LT, 3999), Match::Unknown);
+    EXPECT_EQ(classify(CompareOp::GE, 3999), Match::Unknown);
+    EXPECT_EQ(classify(CompareOp::LE, -4000), Match::Unknown);
+    EXPECT_EQ(classify(CompareOp::EQ, 0), Match::Unknown);
+    EXPECT_EQ(
+        column_->classify_range(Raw(4000), CompareOp::LT, data.size() + 1),
+        Match::Unknown);
+  };
+  check();
+  reopen();
+  check();
+}
+
+
+TEST_F(InvertedRangeCacheTest, MatchingEveryKeyDoesNotIncludeNullRows) {
+  using Match = InvertedColumnIndexer::RangeMatch;
+  create();
+  const auto data = values(true);
+  ASSERT_TRUE(column_->seal().ok());
+  ASSERT_NE(cached_range(column_), nullptr);
+  EXPECT_EQ(column_->classify_range(Raw(4000), CompareOp::LT, data.size()),
+            Match::Unknown);
+  EXPECT_EQ(column_->classify_range(Raw(4000), CompareOp::GE, data.size()),
+            Match::None);
+}
+
+
 TEST_F(InvertedRangeCacheTest,
        PersistsSixteenthsAndLoadsThemWhenReopenedReadOnly) {
   create();
@@ -348,6 +395,8 @@ TEST_F(InvertedRangeCacheTest, LegacySealUsesRangeScansOnReadOnlyOpen) {
   reopen();
   EXPECT_TRUE(column_->is_sealed());
   EXPECT_EQ(cached_range(column_), nullptr);
+  EXPECT_EQ(column_->classify_range(Raw(4000), CompareOp::GE, data.size()),
+            InvertedColumnIndexer::RangeMatch::Unknown);
   verify(data, {-4001, -1, 0, 1, 4001}, Raw);
   std::string marker;
   ASSERT_TRUE(

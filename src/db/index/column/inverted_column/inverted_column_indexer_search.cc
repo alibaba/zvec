@@ -1289,6 +1289,56 @@ InvertedSearchResult::Ptr InvertedColumnIndexer::search_non_null() const {
 }
 
 
+InvertedColumnIndexer::RangeMatch InvertedColumnIndexer::classify_range(
+    const std::string &value, CompareOp op, uint64_t rows) const {
+  const auto *cache = range_cache();
+  if (!cache || cache->buckets.empty() ||
+      uint64_t(max_id_.load()) + 1 != rows) {
+    return RangeMatch::Unknown;
+  }
+  const auto type = field_.data_type();
+  if (type != DataType::INT32 && type != DataType::INT64 &&
+      type != DataType::UINT32 && type != DataType::UINT64) {
+    return RangeMatch::Unknown;
+  }
+
+  // Bucket endpoints are actual ordered keys. The CDF used by evaluate_ratio
+  // is an estimate and cannot prove that a predicate is constant.
+  const auto &first = cache->buckets.front().begin;
+  const auto &last = cache->buckets.back().end;
+  if (value.size() != field_.element_data_size() ||
+      first.size() != value.size() || last.size() != value.size()) {
+    return RangeMatch::Unknown;
+  }
+  const auto term = encode(value);
+  // A NULL never satisfies an inequality. Only the non-NULL rows contribute
+  // to total_cardinality, even if all the indexed keys pass.
+  const auto all =
+      cache->total_cardinality == rows ? RangeMatch::All : RangeMatch::Unknown;
+  switch (op) {
+    case CompareOp::LT:
+      if (first >= term) return RangeMatch::None;
+      if (last < term) return all;
+      break;
+    case CompareOp::LE:
+      if (first > term) return RangeMatch::None;
+      if (last <= term) return all;
+      break;
+    case CompareOp::GT:
+      if (last <= term) return RangeMatch::None;
+      if (first > term) return all;
+      break;
+    case CompareOp::GE:
+      if (last < term) return RangeMatch::None;
+      if (first >= term) return all;
+      break;
+    default:
+      break;
+  }
+  return RangeMatch::Unknown;
+}
+
+
 Status InvertedColumnIndexer::evaluate_ratio(const std::string &value,
                                              CompareOp op, uint64_t *total_size,
                                              uint64_t *range_size) const {
@@ -1297,7 +1347,7 @@ Status InvertedColumnIndexer::evaluate_ratio(const std::string &value,
     return Status::PermissionDenied();
   }
 
-  if (is_sealed() && doc_range_stat_) {
+  if (has_range_statistics()) {
     std::string encoded_value = encode(value);
     doc_range_stat_->evaluate_ratio(encoded_value, op, total_size, range_size);
   } else {
@@ -1317,7 +1367,7 @@ inline Status InvertedColumnIndexer::estimate_range_ratio(
     return Status::PermissionDenied();
   }
 
-  if (is_sealed() && doc_range_stat_) {
+  if (has_range_statistics()) {
     doc_range_stat_->evaluate_ratio(term, op, total_count, matching_count);
   } else {
     *matching_count = 0;

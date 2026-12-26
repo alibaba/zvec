@@ -141,7 +141,7 @@ class ForwardFilterCollectionTest : public testing::TestWithParam<bool> {
     ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
     FileHelper::RemoveDirectory(path_);
   }
-  void create(int segment_size = 1000) {
+  void create_empty(int segment_size) {
     CollectionSchema schema("forward_collection");
     schema.set_max_doc_count_per_segment(segment_size);
     schema.add_field(std::make_shared<FieldSchema>(
@@ -166,6 +166,9 @@ class ForwardFilterCollectionTest : public testing::TestWithParam<bool> {
         path_, schema, CollectionOptions{false, GetParam()});
     ASSERT_TRUE(created.has_value()) << created.error().message();
     collection_ = created.value();
+  }
+  void create(int segment_size = 1000) {
+    ASSERT_NO_FATAL_FAILURE(create_empty(segment_size));
     std::vector<Doc> docs;
     const int count = segment_size == 1000 ? 2096 : 96;
     for (int i = 0; i < count; ++i) {
@@ -304,6 +307,53 @@ TEST_P(ForwardFilterCollectionTest,
       EXPECT_NE(item->pk(), "pk_61");
     }
   }
+}
+
+TEST_P(ForwardFilterCollectionTest, SealedVectorRangeAtZeroThreshold) {
+  // Three segments with enough distinct values to build range buckets.
+  ASSERT_NO_FATAL_FAILURE(create_empty(2048));
+  for (int base = 0; base < 6144; base += 512) {
+    std::vector<Doc> docs;
+    for (int i = base; i < base + 512; ++i) docs.push_back(doc(i));
+    auto inserted = collection_->insert(docs);
+    ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+    for (const auto &status : inserted.value()) ASSERT_TRUE(status.ok());
+  }
+  ASSERT_TRUE(collection_->optimize().ok());
+  auto removed = collection_->delete_({"pk_59"});
+  ASSERT_TRUE(removed.has_value());
+  ASSERT_EQ(removed->size(), 1u);
+  ASSERT_TRUE(removed->front().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  // Retain live tombstones even when no candidate needs a range check.
+  const auto baseline = keys(collection_->query(query("")));
+  ASSERT_EQ(baseline.size(), 8u);
+  ASSERT_EQ(baseline.count("pk_59"), 0u);
+  for (const auto *predicate : {"value >= 0", "value <= 6143"}) {
+    SCOPED_TRACE(predicate);
+    reset_probe();
+    EXPECT_EQ(keys(collection_->query(query(predicate))), baseline);
+    EXPECT_EQ(probe_->prepared(), 0);
+  }
+  for (const auto *predicate : {"value < 0", "value > 6143"}) {
+    SCOPED_TRACE(predicate);
+    reset_probe();
+    EXPECT_TRUE(keys(collection_->query(query(predicate))).empty());
+    EXPECT_EQ(probe_->prepared(), 0);
+  }
+  // Only the middle segment needs a candidate check. The first matches
+  // entirely and the last is empty.
+  reset_probe();
+  EXPECT_EQ(keys(collection_->query(query("value < 3000"))), baseline);
+  EXPECT_EQ(probe_->prepared(), 1);
+  // A zero estimate for an inclusive endpoint must still return the last key.
+  reset_probe();
+  EXPECT_EQ(keys(collection_->query(query("value >= 6143"))),
+            (std::set<std::string>{"pk_6143"}));
+  EXPECT_EQ(probe_->prepared(), 0);
+  EXPECT_EQ(keys(collection_->query(query("value <= 6143 AND value = 58"))),
+            (std::set<std::string>{"pk_58"}));
 }
 
 TEST_P(ForwardFilterCollectionTest, OptimizerBackendSelection) {

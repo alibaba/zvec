@@ -125,6 +125,18 @@ class InvertedColumnIndexer {
   virtual InvertedSearchResult::Ptr search_non_null() const;
 
 
+  bool has_range_statistics() const {
+    return is_sealed() && doc_range_stat_;
+  }
+
+
+  // Exact bounds of a sealed scalar range. Unknown includes partial matches
+  // and indexes without a complete range cache.
+  enum class RangeMatch { Unknown, None, All };
+  RangeMatch classify_range(const std::string &value, CompareOp op,
+                            uint64_t rows) const;
+
+
   /*!
    * \brief Evaluate the ratio of matching documents compared to total documents
    * \param value The value to compare against (e.g., "5", "10")
