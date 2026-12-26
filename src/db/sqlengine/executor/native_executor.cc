@@ -222,8 +222,6 @@ Result<IndexResults::Ptr> NativeExecutor::recall_vector(
     if (brute_force_keys) {
       query_params.bf_pks.emplace_back(std::move(brute_force_keys.value()));
     }
-    // Set filter after brute force check so unfiltered fast paths stay nullptr.
-    query_params.filter = doc_filter->empty() ? nullptr : doc_filter.get();
   } else {
     // Re-check deletion state at execution time so a concurrent first delete
     // arriving after planning is still observed.
@@ -233,7 +231,6 @@ Result<IndexResults::Ptr> NativeExecutor::recall_vector(
       if (prep.ok() && prep->deletion_filter) {
         live_deletion = std::move(prep->deletion_filter);
       }
-      query_params.filter = live_deletion.get();
     }
   }
 
@@ -263,20 +260,33 @@ Result<IndexResults::Ptr> NativeExecutor::recall_vector(
         vector_cond->vector_sparse_values().data()};
   }
 
-  auto result = vector_indexer->search(vector_data, query_params);
-  if (doc_filter) {
-    auto cb_err = doc_filter->callback_error();
-    if (!cb_err.ok()) {
-      return tl::make_unexpected(cb_err);
+  auto search = [&](const IndexFilter *filter) -> Result<IndexResults::Ptr> {
+    query_params.filter = filter;
+    auto result = vector_indexer->search(vector_data, query_params);
+    if (doc_filter) {
+      auto cb_err = doc_filter->callback_error();
+      if (!cb_err.ok()) {
+        return tl::make_unexpected(cb_err);
+      }
     }
-  }
-  if (group_key_reader) {
-    auto gk_err = group_key_reader->error();
-    if (!gk_err.ok()) {
-      return tl::make_unexpected(gk_err);
+    if (group_key_reader) {
+      auto gk_err = group_key_reader->error();
+      if (!gk_err.ok()) {
+        return tl::make_unexpected(gk_err);
+      }
     }
+    return result;
+  };
+  if (!doc_filter) return search(live_deletion.get());
+
+  // Only remaining predicates need callbacks after extracting brute-force keys.
+  // Retry once with the live filter if this range gained a deletion.
+  const DocFilter::VectorFilter filter(*doc_filter);
+  {
+    auto result = search(filter.get());
+    if (!result || !filter.needs_retry()) return result;
   }
-  return result;
+  return search(doc_filter.get());
 }
 
 Result<IndexResults::Ptr> NativeExecutor::recall_fts(

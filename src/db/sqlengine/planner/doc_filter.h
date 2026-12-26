@@ -84,6 +84,20 @@ class DocFilter : public IndexFilter {
 
   bool empty() const;
 
+  // A synchronous vector search can omit deletion checks on a clean sealed
+  // segment. Keep the original filter intact for retries and other callers.
+  class VectorFilter final : public IndexFilter {
+   public:
+    explicit VectorFilter(const DocFilter &filter);
+    const IndexFilter *get() const;
+    bool is_filtered(uint64_t id) const override;
+    bool needs_retry() const;
+
+   private:
+    const DocFilter &filter_;
+    const bool skip_deletion_;
+  };
+
   // Returns the first storage/evaluation error recorded inside is_filtered()
   // callbacks during search, or Status::OK() if none occurred.
   Status callback_error() const {
@@ -115,6 +129,8 @@ class DocFilter : public IndexFilter {
   Status evaluate_precomputed_via_arrow();
   void refresh_live_deletion();
   void record_callback_error(const Status &status) const;
+  bool has_predicate() const;
+  bool is_filtered_impl(uint64_t id, bool check_deletion) const;
   bool is_deleted(uint64_t id) const;
   bool is_statically_excluded(uint64_t id) const;
   bool is_excluded_by_invert(uint64_t id) const;
@@ -154,7 +170,7 @@ class DocFilter : public IndexFilter {
   std::unique_ptr<row_interpreter::CompiledPredicate> interpreted_predicate_;
   // Sealed IPC replacement for delete_filter_: same results without a
   // per-candidate segment lock. Null keeps delete_filter_.
-  IndexFilter::Ptr sealed_deletion_;
+  Segment::DeletionFilter::Ptr sealed_deletion_;
 
   mutable std::atomic<bool> has_callback_error_{false};
   mutable std::mutex callback_error_mtx_;

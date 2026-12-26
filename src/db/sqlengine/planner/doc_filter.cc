@@ -197,7 +197,8 @@ bool DocFilter::is_deleted(uint64_t id) const {
   if (!delete_filter_) {
     return false;
   }
-  const auto &active_del = sealed_deletion_ ? sealed_deletion_ : delete_filter_;
+  const auto *active_del =
+      sealed_deletion_ ? sealed_deletion_.get() : delete_filter_.get();
   return active_del->is_filtered(id);
 }
 
@@ -644,13 +645,32 @@ Status DocFilter::compute_filter(float bf_ratio) {
   return Status::OK();
 }
 
+bool DocFilter::has_predicate() const {
+  return all_filtered_ || invert_filter_ || invert_roaring_ ||
+         has_static_mask_ ||
+         (forward_filter_expr_ && !forward_satisfied_in_bf_);
+}
+
 bool DocFilter::empty() const {
-  if (all_filtered_) return false;
-  if (delete_filter_ || invert_filter_ || invert_roaring_ || has_static_mask_) {
-    return false;
-  }
-  if (forward_filter_expr_ && !forward_satisfied_in_bf_) return false;
-  return true;
+  return !delete_filter_ && !has_predicate();
+}
+
+DocFilter::VectorFilter::VectorFilter(const DocFilter &filter)
+    : filter_(filter),
+      skip_deletion_(filter.sealed_deletion_ &&
+                     filter.sealed_deletion_->range_is_clean()) {}
+
+const IndexFilter *DocFilter::VectorFilter::get() const {
+  if (!skip_deletion_) return filter_.empty() ? nullptr : &filter_;
+  return filter_.has_predicate() ? this : nullptr;
+}
+
+bool DocFilter::VectorFilter::is_filtered(uint64_t id) const {
+  return filter_.is_filtered_impl(id, !skip_deletion_);
+}
+
+bool DocFilter::VectorFilter::needs_retry() const {
+  return skip_deletion_ && !filter_.sealed_deletion_->range_is_clean();
 }
 
 bool DocFilter::is_statically_excluded(uint64_t id) const {
@@ -672,6 +692,10 @@ bool DocFilter::is_statically_excluded(uint64_t id) const {
 }
 
 bool DocFilter::is_filtered(uint64_t id) const {
+  return is_filtered_impl(id, true);
+}
+
+bool DocFilter::is_filtered_impl(uint64_t id, bool check_deletion) const {
   if (has_callback_error_.load(std::memory_order_acquire)) {
     return true;
   }
@@ -684,7 +708,7 @@ bool DocFilter::is_filtered(uint64_t id) const {
   }
 
   // 2. Live deletion check (never frozen into static_mask_).
-  if (is_deleted(id)) {
+  if (check_deletion && is_deleted(id)) {
     return true;
   }
 

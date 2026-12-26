@@ -50,6 +50,14 @@ class Segment {
  public:
   using Ptr = std::shared_ptr<Segment>;
 
+  // A sealed segment has immutable global ID bounds, but shares the live
+  // delete bitmap with writers. A clean range must be rechecked after recall.
+  class DeletionFilter : public IndexFilter {
+   public:
+    using Ptr = std::shared_ptr<DeletionFilter>;
+    virtual bool range_is_clean() const = 0;
+  };
+
   // How one query reads forward columns. A null view selects locked
   // Segment::fetch. Schema and row count are captured together with it.
   struct ForwardReadState {
@@ -59,7 +67,7 @@ class Segment {
     // Persisted IPC only. Same results as get_filter() without a
     // per-candidate segment lock. The delete bitmap is still read live.
     // Null selects get_filter().
-    IndexFilter::Ptr deletion_filter;
+    DeletionFilter::Ptr deletion_filter;
   };
 
   // Captures how a query reads `columns` per candidate. Persisted IPC segments

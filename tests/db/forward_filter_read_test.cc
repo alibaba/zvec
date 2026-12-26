@@ -35,6 +35,7 @@
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/group_key_reader.h"
+#include "db/sqlengine/executor/native_executor.h"
 #include "db/sqlengine/executor/scalar_scan.h"
 #include "db/sqlengine/planner/doc_filter.h"
 #include "db/sqlengine/planner/op_register.h"
@@ -2174,6 +2175,115 @@ TEST_P(ForwardFilterReadTest, SealedDeletionMatchesSegmentFilter) {
   }
 }
 
+TEST_P(ForwardFilterReadTest, OnlyCleanSealedRangesSkipDeletionChecks) {
+  ASSERT_NO_FATAL_FAILURE(create(24));
+  // This segment covers [10000, 10023]. An adjacent tombstone keeps the
+  // collection-wide filter live throughout the test.
+  deletes_->mark_deleted(9999);
+  auto info = std::make_shared<sqlengine::QueryInfo>();
+  auto check = [&](bool sealed) {
+    sqlengine::DocFilter all(segment_, info, nullptr,
+                             sqlengine::ForwardFilterMode::kNone);
+    ASSERT_TRUE(all.compute_filter().ok());
+    const sqlengine::DocFilter::VectorFilter plain(all);
+    EXPECT_EQ(plain.get() == nullptr, sealed && GetParam());
+    EXPECT_FALSE(plain.needs_retry());
+
+    auto even = filter({"i32"}, cp::call("greater", {cp::field_ref("i32"),
+                                                     cp::literal(int32_t{0})}));
+    ASSERT_TRUE(even->compute_filter().ok());
+    const sqlengine::DocFilter::VectorFilter filtered(*even);
+    ASSERT_NE(filtered.get(), nullptr);
+    EXPECT_TRUE(filtered.get()->is_filtered(1));
+    EXPECT_FALSE(filtered.get()->is_filtered(2));
+    if (!sealed) return;
+
+    deletes_->mark_deleted(10024);
+    EXPECT_FALSE(plain.needs_retry());
+    EXPECT_FALSE(filtered.needs_retry());
+    deletes_->mark_deleted(10023);
+    EXPECT_EQ(plain.needs_retry(), GetParam());
+    EXPECT_EQ(filtered.needs_retry(), GetParam());
+    // The live filter remains usable, including on the fallback path.
+    EXPECT_TRUE(all.is_filtered(23));
+    const sqlengine::DocFilter::VectorFilter dirty(all);
+    ASSERT_NE(dirty.get(), nullptr);
+    EXPECT_TRUE(dirty.get()->is_filtered(23));
+    EXPECT_FALSE(dirty.needs_retry());
+  };
+  ASSERT_NO_FATAL_FAILURE(check(false));
+  ASSERT_NO_FATAL_FAILURE(reopen_persisted());
+  ASSERT_NO_FATAL_FAILURE(check(true));
+}
+
+TEST_P(IpcForwardFilterReadTest, VectorRecallRetriesOnlyOnLocalFirstDelete) {
+  // Inject a deletion after selecting the leading candidate. Use the real
+  // sealed segment for filtering and a stub only for vector index lookup.
+  class Index final : public MockVectorIndexer {
+   public:
+    Result<IndexResults::Ptr> search(
+        const vector_column_params::VectorData &,
+        const vector_column_params::QueryParams &params) override {
+      ++calls;
+      const bool deleted = params.filter && params.filter->is_filtered(0);
+      if (calls == 1) {
+        EXPECT_EQ(params.filter, nullptr);
+        on_first_search();
+      } else {
+        EXPECT_TRUE(deleted);
+      }
+      return std::make_shared<MockIndexResult>(
+          std::vector<idx_t>{deleted ? 1u : 0u}, std::vector<float>{0.f});
+    }
+    int calls{0};
+    std::function<void()> on_first_search;
+  };
+  class Lookup final : public MockSegment {
+   public:
+    explicit Lookup(Segment::Ptr segment) : inner(std::move(segment)) {}
+
+    const IndexFilter::Ptr get_filter() override {
+      return inner->get_filter();
+    }
+    uint64_t doc_count_snapshot() const override {
+      return inner->doc_count_snapshot();
+    }
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &columns, bool with_deletion) override {
+      return inner->prepare_forward_read(columns, with_deletion);
+    }
+    CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
+        const std::string &) const override {
+      return index;
+    }
+    Segment::Ptr inner;
+    std::shared_ptr<Index> index = std::make_shared<Index>();
+  };
+
+  ASSERT_NO_FATAL_FAILURE(create(24));
+  ASSERT_NO_FATAL_FAILURE(reopen_persisted());
+  deletes_->mark_deleted(9999);
+  FieldSchema vec("vec", DataType::VECTOR_FP32, 1, false,
+                  std::make_shared<FlatIndexParams>(MetricType::L2));
+  auto info = std::make_shared<sqlengine::QueryInfo>();
+  const std::string term(sizeof(float), '\0');
+  info->set_vector_cond_info(
+      std::make_shared<sqlengine::QueryInfo::QueryVectorCondInfo>(
+          &vec, term, core::IndexMeta::DataType::DT_FP32, 1, "", "", nullptr));
+  info->set_query_topn(1);
+  for (bool local : {false, true}) {
+    auto lookup = std::make_shared<Lookup>(segment_);
+    lookup->index->on_first_search = [&] {
+      deletes_->mark_deleted(local ? 10000 : 9998);
+    };
+    auto result = sqlengine::NativeExecutor::execute(*schema_, {lookup}, info);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    EXPECT_EQ(lookup->index->calls, local ? 2 : 1);
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_EQ(result->front()->pk(), local ? "pk_1" : "pk_0");
+  }
+}
+
 TEST_P(ForwardFilterReadTest, BindFailureAndUnfilteredDeletionRemainUnchanged) {
   create(24);
   ASSERT_TRUE(segment_->Delete(uint64_t{10007}).ok());
@@ -2538,8 +2648,11 @@ TEST_P(IpcForwardFilterReadTest,
 
 TEST_P(IpcForwardFilterReadTest,
        EmptyDeleteSealedIpcSkipsDeletionLookupAndObservesLiveDelete) {
-  class CountingFilter : public IndexFilter {
+  class CountingFilter : public Segment::DeletionFilter {
    public:
+    bool range_is_clean() const override {
+      return false;
+    }
     bool is_filtered(uint64_t id) const override {
       calls.fetch_add(1, std::memory_order_relaxed);
       return id == 0;

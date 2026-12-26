@@ -683,7 +683,7 @@ class SegmentImpl : public Segment,
     // Persisted IPC projections own their views. On a read-only segment
     // with a writing block, only batch fetch uses the state.
     bool owning_views{false};
-    arrow::Result<IndexFilter::Ptr> deletion_filter{IndexFilter::Ptr{}};
+    arrow::Result<DeletionFilter::Ptr> deletion_filter{DeletionFilter::Ptr{}};
     std::unordered_map<std::string, Column> columns;
     // Read-only batch fetch can locate all selected columns with one layout.
     std::vector<std::vector<uint64_t>> fetch_offsets;
@@ -4505,11 +4505,21 @@ namespace {
 // candidate takes neither the segment lock nor a segment reference. The
 // delete bitmap is still consulted live, so deletes made during the query
 // remain visible exactly as with the segment's own filter.
-class PersistedDeletionFilter final : public IndexFilter {
+class PersistedDeletionFilter final : public Segment::DeletionFilter {
  public:
   PersistedDeletionFilter(ForwardColumn::Ptr doc_ids,
-                          std::shared_ptr<const DeleteStore> delete_store)
-      : doc_ids_(std::move(doc_ids)), delete_store_(std::move(delete_store)) {}
+                       std::shared_ptr<const DeleteStore> delete_store,
+                       const SegmentMeta &meta)
+      : doc_ids_(std::move(doc_ids)),
+        delete_store_(std::move(delete_store)),
+        min_id_(meta.min_doc_id()),
+        max_id_(meta.max_doc_id()) {}
+
+  bool range_is_clean() const override {
+    // Compaction can leave holes. Only a zero count proves the segment clean.
+    return min_id_ <= max_id_ &&
+           delete_store_->range_count(min_id_, max_id_) == 0;
+  }
 
   // Requires a fixed-width uint64 column with one raw span per chunk.
   static bool Supports(const ForwardColumn &doc_ids) {
@@ -4617,6 +4627,8 @@ class PersistedDeletionFilter final : public IndexFilter {
 
   const ForwardColumn::Ptr doc_ids_;
   const std::shared_ptr<const DeleteStore> delete_store_;
+  const uint64_t min_id_;
+  const uint64_t max_id_;
 };
 
 }  // namespace
@@ -4660,7 +4672,7 @@ arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
     fields.push_back(column->field());
     selected.push_back(std::move(column));
   }
-  IndexFilter::Ptr deletion_filter;
+  DeletionFilter::Ptr deletion_filter;
   if (with_deletion) {
     ARROW_ASSIGN_OR_RAISE(deletion_filter, state->deletion_filter);
   }
@@ -5848,8 +5860,8 @@ SegmentImpl::build_persisted_read_state() const {
       if (!ids.ok()) {
         next->deletion_filter = ids.status();
       } else if (PersistedDeletionFilter::Supports(**ids)) {
-        next->deletion_filter =
-            std::make_shared<PersistedDeletionFilter>(*ids, delete_store_);
+        next->deletion_filter = std::make_shared<PersistedDeletionFilter>(
+            *ids, delete_store_, *segment_meta_);
       }
     }
   }
