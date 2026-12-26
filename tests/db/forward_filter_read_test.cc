@@ -2257,7 +2257,7 @@ TEST_P(IpcForwardFilterReadTest, VectorRecallRetriesOnlyOnLocalFirstDelete) {
       return index;
     }
     Segment::Ptr inner;
-    std::shared_ptr<Index> index = std::make_shared<Index>();
+    CombinedVectorColumnIndexer::Ptr index;
   };
 
   ASSERT_NO_FATAL_FAILURE(create(24));
@@ -2272,13 +2272,15 @@ TEST_P(IpcForwardFilterReadTest, VectorRecallRetriesOnlyOnLocalFirstDelete) {
           &vec, term, core::IndexMeta::DataType::DT_FP32, 1, "", "", nullptr));
   info->set_query_topn(1);
   for (bool local : {false, true}) {
-    auto lookup = std::make_shared<Lookup>(segment_);
-    lookup->index->on_first_search = [&] {
+    auto index = std::make_shared<Index>();
+    index->on_first_search = [&] {
       deletes_->mark_deleted(local ? 10000 : 9998);
     };
+    auto lookup = std::make_shared<Lookup>(segment_);
+    lookup->index = index;
     auto result = sqlengine::NativeExecutor::execute(*schema_, {lookup}, info);
     ASSERT_TRUE(result.has_value()) << result.error().message();
-    EXPECT_EQ(lookup->index->calls, local ? 2 : 1);
+    EXPECT_EQ(index->calls, local ? 2 : 1);
     ASSERT_EQ(result->size(), 1u);
     EXPECT_EQ(result->front()->pk(), local ? "pk_1" : "pk_0");
   }
