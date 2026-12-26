@@ -149,7 +149,6 @@ Status ConcurrentRoaringBitmap64::deserialize(const std::string &file_path) {
     LOG_ERROR("%s", msg.c_str());
     return Status::InternalError(msg);
   }
-  is_32bit_ = header.is_32bit == 1 ? true : false;
 
   // Read from file to buffer
   size_t bitmap_size = file.size() - sizeof(BitmapMetaHeader);
@@ -168,7 +167,7 @@ Status ConcurrentRoaringBitmap64::deserialize(const std::string &file_path) {
 
   // Deserialize from buffer
   try {
-    if (is_32bit_) {
+    if (header.is_32bit) {
       bitmap32_ = std::make_unique<roaring::Roaring>(
           roaring::Roaring::readSafe(bitmap_buffer.data(), bitmap_size));
     } else {
@@ -181,6 +180,8 @@ Status ConcurrentRoaringBitmap64::deserialize(const std::string &file_path) {
     return Status::InternalError(msg);
   }
 
+  is_32bit_ = header.is_32bit;
+  build_lookup();
   LOG_DEBUG(
       "%s: deserialized bitmap from file[%s], checksum[%u], timestamp[%zu]",
       identifier_.c_str(), file_path.c_str(), header.checksum,
@@ -188,5 +189,36 @@ Status ConcurrentRoaringBitmap64::deserialize(const std::string &file_path) {
   return Status::OK();
 }
 
+
+// Called on the first add or after deserialization, under the bitmap lock.
+// Populate the latest window privately. Readers see either a fully initialized
+// table or the locked Roaring fallback, including on allocation failure.
+void ConcurrentRoaringBitmap64::build_lookup() {
+  if (!can_publish_lookup_) {
+    disable_lookup();
+    return;
+  }
+  if (is_32bit_ ? bitmap32_->isEmpty() : bitmap64_->isEmpty()) return;
+  can_publish_lookup_ = false;
+  const auto maximum = is_32bit_ ? bitmap32_->maximum() : bitmap64_->maximum();
+  if (maximum >= AtomicBitmapLookup::kLimit) return;
+  lookup_.reset(new (std::nothrow) AtomicBitmapLookup(maximum));
+  if (!lookup_) return;
+  const auto first = lookup_->first();
+  if (is_32bit_) {
+    auto it = bitmap32_->begin();
+    it.equalorlarger(static_cast<uint32_t>(first));
+    for (auto end = bitmap32_->end(); it != end; ++it) {
+      if (!lookup_->add(*it)) return;
+    }
+  } else {
+    auto it = bitmap64_->begin();
+    if (!it.move(first)) return;
+    for (auto end = bitmap64_->end(); it != end; ++it) {
+      if (!lookup_->add(*it)) return;
+    }
+  }
+  active_lookup_.store(lookup_.get(), std::memory_order_release);
+}
 
 }  // namespace zvec

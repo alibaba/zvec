@@ -24,6 +24,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/status.h>
+#include "atomic_bitmap_lookup.h"
 #include "durable_file.h"
 
 
@@ -170,6 +171,9 @@ class ConcurrentRoaringBitmap64 {
         bitmap64_ = std::make_unique<roaring::Roaring64Map>(*other.bitmap64_);
         bitmap32_.reset();
       }
+      // Iterator and compaction clones need only a snapshot of Roaring.
+      // Rebuilding pages here would extend the source lock hold time.
+      disable_lookup();
     }
     return *this;
   }
@@ -202,6 +206,9 @@ class ConcurrentRoaringBitmap64 {
 
  public:
   bool contains(size_t pos) const {
+    if (auto *lookup = active_lookup_.load(std::memory_order_acquire)) {
+      if (auto hit = lookup->contains(pos)) return *hit;
+    }
     std::shared_lock<std::shared_mutex> lock(mutex_);
     if (is_32bit_) {
       // A 32-bit bitmap cannot hold an id above UINT32_MAX; truncating the cast
@@ -285,15 +292,21 @@ class ConcurrentRoaringBitmap64 {
       upgrade_from_32_to_64();
     }
     if (is_32bit_) {
-      return bitmap32_->add(static_cast<uint32_t>(pos));
+      bitmap32_->add(static_cast<uint32_t>(pos));
     } else {
-      return bitmap64_->add(static_cast<uint64_t>(pos));
+      bitmap64_->add(static_cast<uint64_t>(pos));
+    }
+    if (auto *lookup = active_lookup_.load(std::memory_order_relaxed)) {
+      if (!lookup->add(pos)) disable_lookup();
+    } else if (can_publish_lookup_) {
+      build_lookup();
     }
   }
 
 
   void clear() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    disable_lookup();
     bitmap32_.reset();
     bitmap64_.reset();
     if (is_32bit_) {
@@ -307,6 +320,7 @@ class ConcurrentRoaringBitmap64 {
   //! Remove all values in the closed interval [min, max]
   void remove_range_closed(uint64_t min, uint64_t max) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    disable_lookup();
     if (!is_32bit_) {
       return bitmap64_->removeRangeClosed(min, max);
     }
@@ -357,6 +371,18 @@ class ConcurrentRoaringBitmap64 {
   }
 
 
+  // Writers publish at most one table, under mutex_. Never reclaim its
+  // pages while readers may still be using them. Destructive operations
+  // permanently revert to the authoritative, locked bitmap.
+  void build_lookup();
+  void disable_lookup() {
+    can_publish_lookup_ = false;
+    active_lookup_.store(nullptr, std::memory_order_release);
+  }
+
+  bool can_publish_lookup_{true};
+  std::unique_ptr<AtomicBitmapLookup> lookup_;
+  std::atomic<AtomicBitmapLookup *> active_lookup_{nullptr};
   std::string name_;
   bool is_32bit_;
   std::string identifier_;
