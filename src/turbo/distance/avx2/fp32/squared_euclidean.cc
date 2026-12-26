@@ -28,18 +28,38 @@ inline float horizontal_sum(__m256 value) {
   const __m128 high = _mm256_extractf128_ps(value, 1);
   const __m128 low = _mm256_castps256_ps128(value);
   __m128 sum = _mm_add_ps(low, high);
-  sum = _mm_hadd_ps(sum, sum);
-  sum = _mm_hadd_ps(sum, sum);
+  sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+  sum = _mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 0x55));
   return _mm_cvtss_f32(sum);
 }
 
 float squared_euclidean(const float *a, const float *b, size_t dim) {
-  __m256 accumulator = _mm256_setzero_ps();
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  __m256 acc2 = _mm256_setzero_ps();
+  __m256 acc3 = _mm256_setzero_ps();
   size_t i = 0;
+  for (; i + 32 <= dim; i += 32) {
+    const __m256 d0 =
+        _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
+    const __m256 d1 =
+        _mm256_sub_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8));
+    const __m256 d2 =
+        _mm256_sub_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16));
+    const __m256 d3 =
+        _mm256_sub_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24));
+    acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+    acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+    acc2 = _mm256_fmadd_ps(d2, d2, acc2);
+    acc3 = _mm256_fmadd_ps(d3, d3, acc3);
+  }
+
+  __m256 accumulator =
+      _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
   for (; i + 8 <= dim; i += 8) {
     const __m256 diff =
         _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
-    accumulator = _mm256_add_ps(accumulator, _mm256_mul_ps(diff, diff));
+    accumulator = _mm256_fmadd_ps(diff, diff, accumulator);
   }
 
   float sum = horizontal_sum(accumulator);
