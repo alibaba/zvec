@@ -1035,6 +1035,7 @@ int DiskAnnIndexer::get_vector(diskann_id_t id, IndexContext::Pointer &context,
     LOG_ERROR("get_vector: invalid DiskAnn context");
     return IndexError_InvalidArgument;
   }
+  AILEGO_DEFER(ctx, &DiskAnnContext::release_buffered_sectors);
 
   auto &stats = ctx->query_stats();
 

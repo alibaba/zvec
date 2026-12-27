@@ -1238,6 +1238,52 @@ TEST_P(DiskAnnReadBudgetTest, ExactSearchFallsBackToSingleNode) {
   }
 }
 
+TEST_P(DiskAnnReadBudgetTest, FetchReleasesWorkspaceBeforeSearch) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  constexpr size_t dimension = 2048;
+  const auto path = (directory_ / "wide.index").string();
+  const auto param = parameters(false, dimension);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const StorageOptions options{GetParam(), false, true};
+  const VectorData input{DenseVector{rows.data() + 4 * dimension}};
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = 1;
+  query->list_size = 48;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, index->open(path, options));
+  constexpr size_t room = 56UL << 10;
+  const size_t fixed = pool.metadata_used() + pool.external_used();
+  ASSERT_GT(pool.capacity(), fixed + room);
+  ailego::MemoryReservation pressure;
+  pressure.add(pool.capacity() - fixed - room);
+  const size_t base = pool.external_used();
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, index->fetch(4, &fetched));
+  const auto expected = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+  // The private reader can survive the call, the three sectors cannot.
+  const auto idle = pool.external_used();
+  EXPECT_LT(idle, base + core::DiskAnnUtil::kSectorSize);
+  {
+    const auto restore =
+        ailego::ScopeGuard::Make([] { max_sector_bytes = SIZE_MAX; });
+    max_sector_bytes = 0;
+    EXPECT_EQ(core::IndexError_NoMemory, index->fetch(5, &fetched));
+  }
+  EXPECT_EQ(idle, pool.external_used());
+  EXPECT_EQ(expected, std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+  ASSERT_EQ(0, index->fetch(4, &fetched));
+  EXPECT_EQ(idle, pool.external_used());
+  SearchResult result;
+  ASSERT_EQ(0, index->search(input, query, &result));
+  ASSERT_EQ(1u, result.doc_list_.size());
+  EXPECT_EQ(4u, result.doc_list_[0].key());
+  ASSERT_EQ(0, index->close());
+  EXPECT_EQ(expected, std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+}
+
 TEST_P(DiskAnnReadBudgetTest, IdleSearchContextReturnsGraphSectors) {
   if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
   struct TestIndex : DiskAnnIndex {
