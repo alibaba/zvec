@@ -1114,8 +1114,18 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
     // The iterator reads its first row lazily. Leave half the available
     // budget for input pages, row buffers and centroid search.
     auto &pool = ailego::MemoryLimitPool::get_instance();
-    const size_t limit = pool.capacity() ? pool.available() / 2 : SIZE_MAX;
+    const size_t available = pool.capacity() ? pool.available() : SIZE_MAX;
+    size_t limit = available / 2;
     window_size = std::min<size_t>(window_size, 4096);
+    if (const auto charge = centroid_index_->label_task_bytes(kBatchSize)) {
+      // Bound batches between joins when the workers' combined scan buffers
+      // would exceed the budget. Always allow one task to make progress.
+      const size_t budget = std::min(kLabelMemoryBudget, limit / 2);
+      const size_t tasks = std::max<size_t>(1, budget / charge);
+      if (tasks < threads->count())
+        window_size = std::min(window_size, tasks * kBatchSize);
+      limit = std::min(limit, available - std::min(available, charge));
+    }
     // Fall back to synchronous assignment if even one copy is too large.
     while (window_size > 0) {
       const size_t bytes = window_size * elem_size;

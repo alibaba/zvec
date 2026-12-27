@@ -498,6 +498,52 @@ TEST(IVFCentroidIndexBudget, SmallFlatPackageUsesAvailableHeadroom) {
   EXPECT_EQ(baseline, pool.external_used());
 }
 
+TEST(IVFCentroidIndexBudget, PagedFlatScansFitBelowPackageSize) {
+  if (!StagedPath::supported()) GTEST_SKIP();
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  IndexMeta meta(IndexMeta::DT_FP32, 2048);
+  meta.set_major_order(IndexMeta::MO_ROW);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  IndexCluster::CentroidList centroids;
+  std::vector<float> row(meta.dimension());
+  for (size_t i = 0; i < 512; ++i) {
+    row[0] = static_cast<float>(i);
+    centroids.emplace_back(row.data(), meta.element_size());
+  }
+  IVFCentroidIndex index;
+  ASSERT_EQ(0, index.init(meta, {}));
+  ASSERT_EQ(0, index.build(centroids, true,
+                           IVFUtility::GenerateRandomPath("ivf-paged-scan")));
+  ASSERT_EQ(nullptr, index.data());
+
+  // Apply pressure only after building the package. Neither the batch nor
+  // its scalar fallback can afford a contiguous 4 MiB feature read.
+  constexpr size_t kRoom = 2UL << 20;
+  ASSERT_GT(pool.available(), kRoom);
+  MemoryReservation pressure;
+  pressure.add(pool.available() - kRoom);
+  const auto timeouts = pool.stats().capacity_wait_timeouts;
+  std::vector<float> queries(3 * meta.dimension());
+  queries[meta.dimension()] = 32;
+  queries[2 * meta.dimension()] = 511;
+  uint32_t labels[3]{};
+  ASSERT_EQ(0, index.search_nearest_centroids(queries.data(),
+                                              meta.element_size(), 3, labels));
+  EXPECT_EQ(0u, labels[0]);
+  EXPECT_EQ(32u, labels[1]);
+  EXPECT_EQ(511u, labels[2]);
+  IndexSearcher::Context::Pointer context;
+  uint32_t label = 0;
+  ASSERT_EQ(0, index.search_nearest_centroid(row.data(), meta.element_size(),
+                                             context, &label));
+  EXPECT_EQ(511u, label);
+  EXPECT_EQ(timeouts, pool.stats().capacity_wait_timeouts);
+}
+
 TEST_F(IVFBuilderTest, PagedCentroidPackageSurvivesRepeatedDumps) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
@@ -854,6 +900,41 @@ TEST_F(IVFBuilderTest, LabelQueueIsBoundedForHighDimensionalVectors) {
     EXPECT_EQ(kVectorCount, builder.stats().dumped_count());
     ASSERT_EQ(0, dumper->close());
   }
+}
+
+TEST_F(IVFBuilderTest, PagedCentroidScansBoundConcurrentLabelBatches) {
+  if (!StagedPath::supported()) GTEST_SKIP();
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  dimension_ = 8192;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "48");
+  params_.set(CLUSTER_BUDGET_WORKSPACE, true);
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, "ivf-label-scans");
+  prepare_index_holder(100, 96);
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(threads_, holder_));
+  ASSERT_EQ(nullptr, builder.centroid_index()->data());
+
+  // One 32-row kernel batch needs a 1 MiB window plus cold-read scratch.
+  // Defer execution so every task submitted before the join could overlap.
+  struct Workers : DeferredLabelThreads {
+    size_t count() const override {
+      return 12;
+    }
+  };
+  auto workers = std::make_shared<Workers>();
+  ASSERT_EQ(0, builder.build(workers, holder_));
+  ASSERT_FALSE(workers->groups.empty());
+  const auto &group = workers->groups.front();
+  EXPECT_GT(group->max_pending, 0u);
+  EXPECT_LE(group->max_pending, 2u);
+  EXPECT_GT(group->submitted, group->max_pending);
+  EXPECT_EQ(holder_->count(), builder.stats().built_count());
 }
 
 // An optional ordinal reader deliberately returns one reused, unaligned

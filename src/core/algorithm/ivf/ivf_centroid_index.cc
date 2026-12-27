@@ -27,6 +27,10 @@
 namespace zvec {
 namespace core {
 
+constexpr size_t kTopOneBytes = sizeof(turbo::BatchTopK) +
+                                sizeof(IndexDocumentHeap) +
+                                sizeof(IndexDocument);
+
 /*! Fake Trainer to supply centroids in bundle
  */
 class FakeClusterTrainer : public IndexTrainer {
@@ -352,9 +356,6 @@ int IVFCentroidIndex::search_nearest_centroids(const void *queries, size_t len,
   // Bound the extra per-query Flat top-1 heaps and optional preprocessing
   // buffer. Release both context and charge before retrying scalar assignment.
   ailego::MemoryReservation workspace;
-  constexpr size_t kTopOneBytes = sizeof(turbo::BatchTopK) +
-                                  sizeof(IndexDocumentHeap) +
-                                  sizeof(IndexDocument);
   if (len > SIZE_MAX - kTopOneBytes || count > SIZE_MAX / (kTopOneBytes + len))
     return IndexError_Overflow;
   IndexSearcher::Context::Pointer context;
@@ -811,6 +812,35 @@ int IVFCentroidIndex::read_dump(size_t offset, void *out, size_t bytes) {
   return dump_file_.read(offset, out, bytes) == bytes ? 0 : IndexError_ReadData;
 }
 
+uint32_t IVFCentroidIndex::label_scan_bytes() const {
+  if (!dump_path_ || searcher_class_ != meta_.searcher_name()) return 0;
+  // Flat rounds reads up to full kernel batches. Choose a multiple here so
+  // concurrent scans can budget the actual read size, even for wide rows.
+  const uint64_t batch =
+      uint64_t{meta_.element_size()} *
+      meta_.searcher_params().get_as_uint32(PARAM_FLAT_BATCH_SIZE);
+  if (!batch || batch > UINT32_MAX) return 0;
+  constexpr uint32_t kTargetBytes = 256u << 10;
+  return static_cast<uint32_t>(std::max(batch, kTargetBytes / batch * batch));
+}
+
+size_t IVFCentroidIndex::label_task_bytes(size_t count) const {
+  const size_t scan = label_scan_bytes();
+  if (!scan) return 0;
+  // A cold, unaligned read can hold both the Flat window and an aligned
+  // page range while the batch's top-1 workspace is live.
+  const size_t page = ailego::kVectorPageSize;
+  if (scan > SIZE_MAX - page) return SIZE_MAX;
+  const auto window = ailego::MemoryLimitPool::workspace_buffer_charge(scan);
+  const auto scratch =
+      ailego::MemoryLimitPool::workspace_buffer_charge(scan + page);
+  const size_t row = meta_.element_size() + kTopOneBytes;
+  if (window > SIZE_MAX - scratch ||
+      count > (SIZE_MAX - window - scratch) / row)
+    return SIZE_MAX;
+  return window + scratch + count * row;
+}
+
 int IVFCentroidIndex::load(const IndexStorage::Pointer &container,
                            const ailego::Params params) {
   if (!container) {
@@ -865,6 +895,11 @@ int IVFCentroidIndex::load(const IndexStorage::Pointer &container,
   // Centroid search only ranks nearest rows and does not use primary-key
   // lookup or group_by.
   searcher_params.set(PARAM_FLAT_INTERNAL_NO_ID_MAP, true);
+  if (const auto scan = label_scan_bytes()) {
+    uint32_t bytes = scan;
+    searcher_params.get(PARAM_FLAT_READ_BLOCK_SIZE, &bytes);
+    searcher_params.set(PARAM_FLAT_READ_BLOCK_SIZE, std::min(bytes, scan));
+  }
   // Legacy centroid builders can preserve the input quantizer descriptor
   // without quantizing the stored records. Keep their metric path: injecting
   // a distance quantizer would make Flat require Turbo query metadata.

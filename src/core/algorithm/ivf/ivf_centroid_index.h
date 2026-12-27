@@ -83,6 +83,9 @@ class IVFCentroidIndex {
   int search_nearest_centroids(const void *queries, size_t len, uint32_t count,
                                uint32_t *centroids);
 
+  //! Estimated peak workspace per paged Flat assignment task.
+  size_t label_task_bytes(size_t count) const;
+
   //! Transform Data and Search the nearest point, called while adding record
   uint32_t transform_and_search_nearest_centroid(
       const void *record, const IndexQueryMeta &rmeta,
@@ -230,6 +233,8 @@ class IVFCentroidIndex {
     size_t element_size_{0};
     IndexMeta::DataType data_type_{IndexMeta::DataType::DT_UNDEFINED};
   };
+
+  uint32_t label_scan_bytes() const;
 
   int build_index(const IndexCluster::CentroidList &centroid_list,
                   bool budgeted, const std::string &prefix);
