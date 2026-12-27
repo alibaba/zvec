@@ -28,8 +28,8 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
  public:
   using Pointer = std::shared_ptr<DiskAnnBuilderEntity>;
 
-  DiskAnnBuilderEntity() = default;
-  ~DiskAnnBuilderEntity() override = default;
+  DiskAnnBuilderEntity();
+  ~DiskAnnBuilderEntity() override;
 
  public:
   void clear();
@@ -40,20 +40,30 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
       diskann_id_t id) const override;
 
   int set_neighbors(diskann_id_t id,
-                    const std::vector<diskann_id_t> &neighbor_ids) override;
+                    const DiskAnnBuildIds &neighbor_ids) override;
 
   int add_neighbor(diskann_id_t id, diskann_id_t neighbor_id) override;
 
   diskann_id_t get_id(diskann_key_t key) const override;
   diskann_key_t get_key(diskann_id_t id) const override;
+  int read_key(diskann_id_t id, diskann_key_t *key) const override;
   const void *get_vector(diskann_id_t id) const override;
+  int read_vector(diskann_id_t id,
+                  IndexStorage::MemoryBlock &block) const override;
+  int read_vectors(const diskann_id_t *ids, IndexStorage::MemoryBlock *blocks,
+                   size_t count) const override;
+  bool prefer_vector_batch() const override {
+    return buffered_build();
+  }
+  int read_neighbors(diskann_id_t id,
+                     DiskAnnBuildIds *neighbors) const override;
 
  public:
   int init(const IndexMeta &meta, uint32_t max_degree, uint32_t list_size,
            double memory_limit, uint32_t build_threads);
 
   int dump(IndexHolder::Pointer holder, IndexMeta &meta,
-           const IndexDumper::Pointer &dumper);
+           const IndexDumper::Pointer &dumper, bool use_staged_vectors = false);
 
   int64_t dump_segment(const IndexDumper::Pointer &dumper,
                        const std::string &segment_id, const void *data,
@@ -69,11 +79,36 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   // release_vectors(), even after the holder or iterator is destroyed.
   // The owner may be mmap storage, a holder, or an owned snapshot; the
   // shared_ptr retains its deleter without exposing its type here.
-  int reserve_space(uint32_t docs, std::shared_ptr<const void> lifetime);
+  // Buffered builds own staged bytes and do not require a stable source.
+  int reserve_space(uint32_t docs, std::shared_ptr<const void> lifetime = {});
 
-  // Graph construction is the only consumer of these vectors. PQ encoding
-  // and dump read the retained source holder instead.
+  // Use private temporary BufferStorage files for build vectors and the
+  // mutable graph. The default in-memory build remains unchanged.
+  int enable_buffered_build(const std::string &scratch_prefix);
+  bool buffered_build() const override {
+    return buffered_state_ != nullptr;
+  }
+
+  // PQ codes are generated sequentially. Buffered builds retain them on disk
+  // until clear(), so a failed or repeated dump can read the same bytes again.
+  int prepare_codes(size_t bytes);
+  int append_codes(const void *data, size_t bytes);
+  void finish_in_memory_codes() {
+    ailego_assert(!buffered_state_);
+    code_bytes_written_ = block_compressed_data_.size();
+  }
+
+  // After PQ encoding, only mutable merge dumps still need the staged rows.
   void release_vectors();
+
+  // After staging, vector bytes are immutable throughout graph construction.
+  int prepare_vectors_for_graph();
+  int read_staged_vectors(size_t first, size_t count, size_t row_bytes,
+                          uint8_t *output) const;
+
+  ailego::ConditionalBudgetedString &pq_quantizer_meta_buffer() {
+    return pq_quantizer_meta_buffer_;
+  }
 
   // Call only after final pruning has joined all graph workers. Packs the
   // existing chunks in place and makes the adjacency read-only.
@@ -83,9 +118,6 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
     return neighbor_pool_.memory_size();
   }
 
-  ailego::ConditionalBudgetedString &pq_quantizer_meta_buffer() {
-    return pq_quantizer_meta_buffer_;
-  }
 
   std::vector<uint8_t> &block_compressed_data() {
     return block_compressed_data_;
@@ -100,6 +132,13 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   uint32_t num_threads_{0};
   uint32_t max_build_degree_{0};
   std::atomic<uint32_t> max_observed_degree_{0};
+  uint32_t neighbor_size_{0};
+  uint32_t reserved_docs_{0};
+
+  struct BufferedBuildState;
+  std::unique_ptr<BufferedBuildState> buffered_state_;
+  size_t code_bytes_{0};
+  size_t code_bytes_written_{0};
 
   std::string mem_index_file_{""};
   std::string index_path_prefix_{""};
@@ -109,8 +148,7 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   std::string keys_buffer_{};
   DiskAnnNeighborPool neighbor_pool_{};
   bool neighbors_compacted_{false};
-  uint32_t reserved_docs_{0};
-  std::vector<diskann_id_t> entrypoints_{};
+  DiskAnnBuildIds entrypoints_{};
 
   IndexMeta meta_;
 

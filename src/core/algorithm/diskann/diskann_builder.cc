@@ -126,7 +126,10 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
     return ret;
   }
 
-  raw_meta_.set_builder("DiskAnnBuilder", DiskAnnEntity::kRevision, params);
+  auto persisted = params;
+  persisted.erase(PARAM_DISKANN_BUILDER_BUFFERED_BUILD);
+  persisted.erase(PARAM_DISKANN_BUILDER_BUILD_STORAGE_PATH);
+  raw_meta_.set_builder("DiskAnnBuilder", DiskAnnEntity::kRevision, persisted);
 
   ret = entity_.init(meta, max_degree_, list_size_, memory_limit_,
                      build_thread_count_);
@@ -134,8 +137,24 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
     return ret;
   }
 
-  algo_ =
-      DiskAnnAlgorithm::UPointer(new DiskAnnAlgorithm(entity_, max_degree_));
+  bool buffered_build = false;
+  if (params.has(PARAM_DISKANN_BUILDER_BUFFERED_BUILD)) {
+    if (!params.get<bool>(PARAM_DISKANN_BUILDER_BUFFERED_BUILD,
+                          &buffered_build)) {
+      return IndexError_InvalidArgument;
+    }
+  }
+  if (buffered_build) {
+    if (!list_size_ || !max_degree_) return IndexError_InvalidArgument;
+    std::string scratch_prefix;
+    if (!params.get(PARAM_DISKANN_BUILDER_BUILD_STORAGE_PATH,
+                    &scratch_prefix) ||
+        scratch_prefix.empty()) {
+      return IndexError_InvalidArgument;
+    }
+    ret = entity_.enable_buffered_build(scratch_prefix);
+    if (ret != 0) return ret;
+  }
 
   state_ = BUILD_STATE_INITED;
 
@@ -150,6 +169,12 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params,
   }
   data_quantizer_ = quantizer;
   return 0;
+}
+
+bool DiskAnnBuilder::retain_merge_graph_input() {
+  if (!buffered_build()) return false;
+  retain_merge_graph_input_ = true;
+  return true;
 }
 
 int DiskAnnBuilder::cleanup() {
@@ -169,6 +194,7 @@ int DiskAnnBuilder::cleanup() {
   memory_limit_set_ = false;
   max_pq_chunk_num_ = kDefaultPqChunkNum;
   pq_chunk_num_ = kDefaultPqChunkNum;
+  retain_merge_graph_input_ = false;
   build_thread_count_ = 0;
   max_train_sample_count_ = kDefaultMaxTrainSampleCount;
   train_sample_ratio_ = kDefaultTrainSampleRatio;
@@ -176,7 +202,6 @@ int DiskAnnBuilder::cleanup() {
   codebook_prefix_.clear();
   index_path_prefix_ = "./diskann";
   errcode_ = 0;
-  error_ = false;
   state_ = BUILD_STATE_INIT;
   return 0;
 }
@@ -190,6 +215,22 @@ int DiskAnnBuilder::calculate_entry_point() {
     return IndexError_InvalidArgument;
   }
 
+  // NumericalVectorMean accumulates both input types in double precision.
+  ailego::MemoryReservation centroid_memory;
+  if (entity_.buffered_build()) {
+    centroid_memory.add_array(dimension,
+                              build_meta_.unit_size() + sizeof(double));
+  }
+  // A staged row remains pinned until its consumer has finished. In-memory
+  // vectors have a stable address and need no per-row handle.
+  const bool buffered = entity_.buffered_build();
+  IndexStorage::MemoryBlock row;
+  int read_status = 0;
+  const auto get_vector = [&](diskann_id_t id) -> const void * {
+    if (!buffered) return entity_.get_vector(id);
+    read_status = entity_.read_vector(id, row);
+    return row.data();
+  };
   std::vector<float> centroid_fp32;
   std::vector<ailego::Float16> centroid_fp16;
 
@@ -198,7 +239,9 @@ int DiskAnnBuilder::calculate_entry_point() {
       centroid_fp32.resize(dimension);
       NumericalVectorMean<float> accumulator(dimension);
       for (size_t id = 0; id < entity_.doc_cnt(); id++) {
-        accumulator.plus(entity_.get_vector(id), dimension * sizeof(float));
+        const auto *data = get_vector(id);
+        if (read_status != 0) return read_status;
+        accumulator.plus(data, dimension * sizeof(float));
       }
       accumulator.mean(centroid_fp32.data(), dimension * sizeof(float));
       break;
@@ -207,8 +250,9 @@ int DiskAnnBuilder::calculate_entry_point() {
       centroid_fp16.resize(dimension);
       NumericalVectorMean<ailego::Float16> accumulator(dimension);
       for (size_t id = 0; id < entity_.doc_cnt(); id++) {
-        accumulator.plus(entity_.get_vector(id),
-                         dimension * sizeof(ailego::Float16));
+        const auto *data = get_vector(id);
+        if (read_status != 0) return read_status;
+        accumulator.plus(data, dimension * sizeof(ailego::Float16));
       }
       accumulator.mean(centroid_fp16.data(),
                        dimension * sizeof(ailego::Float16));
@@ -218,6 +262,8 @@ int DiskAnnBuilder::calculate_entry_point() {
       return IndexError_Unsupported;
   }
 
+  centroid_memory.retain_at_most(dimension * build_meta_.unit_size());
+
   // compute all to one distance
   diskann_id_t medoid_id = kInvalidId;
   float min_dist = std::numeric_limits<float>::max();
@@ -225,8 +271,9 @@ int DiskAnnBuilder::calculate_entry_point() {
   switch (build_meta_.data_type()) {
     case IndexMeta::DataType::DT_FP32:
       for (size_t id = 0; id < entity_.doc_cnt(); id++) {
-        const float *data_ptr =
-            reinterpret_cast<const float *>(entity_.get_vector(id));
+        const auto *data = get_vector(id);
+        if (read_status != 0) return read_status;
+        const float *data_ptr = reinterpret_cast<const float *>(data);
 
         float dist = 0.0f;
         turbo::SquaredEuclideanDistanceMatrix<float, 1, 1>::Compute(
@@ -240,8 +287,10 @@ int DiskAnnBuilder::calculate_entry_point() {
       break;
     case IndexMeta::DataType::DT_FP16:
       for (size_t id = 0; id < entity_.doc_cnt(); id++) {
+        const auto *data = get_vector(id);
+        if (read_status != 0) return read_status;
         const ailego::Float16 *data_ptr =
-            reinterpret_cast<const ailego::Float16 *>(entity_.get_vector(id));
+            reinterpret_cast<const ailego::Float16 *>(data);
 
         float dist = 0.0f;
         turbo::SquaredEuclideanDistanceMatrix<ailego::Float16, 1, 1>::Compute(
@@ -263,10 +312,12 @@ int DiskAnnBuilder::calculate_entry_point() {
   // the ordinary entry-point selection and query path unchanged.
   if (medoid_id == kInvalidId) {
     double best = std::numeric_limits<double>::infinity();
-    auto select = [&](const auto &centroid) {
+    auto select = [&](const auto &centroid) -> int {
       using Value = typename std::decay_t<decltype(centroid)>::value_type;
       for (size_t id = 0; id < entity_.doc_cnt(); ++id) {
-        const auto *vector = static_cast<const Value *>(entity_.get_vector(id));
+        const auto *data = get_vector(id);
+        if (read_status != 0) return read_status;
+        const auto *vector = static_cast<const Value *>(data);
         double distance = 0;
         for (size_t d = 0; d < dimension; ++d) {
           const double delta =
@@ -278,12 +329,12 @@ int DiskAnnBuilder::calculate_entry_point() {
           medoid_id = id;
         }
       }
+      return 0;
     };
-    if (build_meta_.data_type() == IndexMeta::DataType::DT_FP16) {
-      select(centroid_fp16);
-    } else {
-      select(centroid_fp32);
-    }
+    const int ret = build_meta_.data_type() == IndexMeta::DataType::DT_FP16
+                        ? select(centroid_fp16)
+                        : select(centroid_fp32);
+    if (ret != 0) return ret;
     if (medoid_id == kInvalidId) {
       LOG_ERROR("Cannot choose a finite DiskAnn entry point");
       return IndexError_InvalidArgument;
@@ -349,6 +400,7 @@ int DiskAnnBuilder::build_internal(IndexThreads::Pointer threads) {
   }
 
   std::atomic<uint64_t> finished{0};
+  AILEGO_DEFER([&] { task_group->wait_finish(); });
   for (size_t i = 0; i < threads->count(); ++i) {
     task_group->submit(ailego::Closure ::New(this, &DiskAnnBuilder::do_build, i,
                                              threads->count(), &finished));
@@ -356,11 +408,10 @@ int DiskAnnBuilder::build_internal(IndexThreads::Pointer threads) {
 
   {
     std::unique_lock<std::mutex> lk(mutex_);
-    while (finished.load() < entity_.doc_cnt()) {
+    while (finished.load() < entity_.doc_cnt() && errcode_.load() == 0) {
       cond_.wait_until(lk, std::chrono::system_clock::now() +
                                std::chrono::seconds(check_interval_secs_));
-      if (error_.load(std::memory_order_acquire)) {
-        LOG_ERROR("Failed to build index while waiting finish");
+      if (errcode_.load() != 0) {
         break;
       }
       LOG_INFO("Built cnt %zu, finished percent %.3f%%",
@@ -369,13 +420,14 @@ int DiskAnnBuilder::build_internal(IndexThreads::Pointer threads) {
     }
   }
 
-  // A failed row allocation must not leave workers accessing the entity
-  // after build returns. Joining also publishes the winning worker's error.
+  // Workers still reference finished and entity_ after another worker fails.
+  // Join outside mutex_: each worker locks it before notifying cond_.
   task_group->wait_finish();
-  if (error_.load(std::memory_order_acquire)) {
+  if (const int ret = errcode_.load(); ret != 0) {
     LOG_ERROR("Failed to build index while waiting finish");
-    return errcode_;
+    return ret;
   }
+
   return 0;
 }
 
@@ -387,6 +439,7 @@ int DiskAnnBuilder::prune_internal(IndexThreads::Pointer threads) {
   }
 
   std::atomic<uint64_t> finished{0};
+  AILEGO_DEFER([&] { task_group->wait_finish(); });
   for (size_t i = 0; i < threads->count(); ++i) {
     task_group->submit(ailego::Closure ::New(this, &DiskAnnBuilder::do_prune, i,
                                              threads->count(), &finished));
@@ -394,11 +447,10 @@ int DiskAnnBuilder::prune_internal(IndexThreads::Pointer threads) {
 
   {
     std::unique_lock<std::mutex> lk(mutex_);
-    while (finished.load() < entity_.doc_cnt()) {
+    while (finished.load() < entity_.doc_cnt() && errcode_.load() == 0) {
       cond_.wait_until(lk, std::chrono::system_clock::now() +
                                std::chrono::seconds(check_interval_secs_));
-      if (error_.load(std::memory_order_acquire)) {
-        LOG_ERROR("Failed to prune index while waiting finish");
+      if (errcode_.load() != 0) {
         break;
       }
       LOG_INFO("Prune cnt %zu, finished percent %.3f%%",
@@ -408,10 +460,11 @@ int DiskAnnBuilder::prune_internal(IndexThreads::Pointer threads) {
   }
 
   task_group->wait_finish();
-  if (error_.load(std::memory_order_acquire)) {
+  if (const int ret = errcode_.load(); ret != 0) {
     LOG_ERROR("Failed to prune index while waiting finish");
-    return errcode_;
+    return ret;
   }
+
   return 0;
 }
 
@@ -437,9 +490,10 @@ int DiskAnnBuilder::train_quantized_data(IndexThreads::Pointer threads) {
   // training holder. The quantizer copies only its selected training rows.
   IndexHolder::Pointer training_holder = std::make_shared<PrefixIndexHolder>(
       holder_, max_train_sample_count_, build_meta_);
-  const auto budget = ShouldBudgetWorkspace(holder_.get())
-                          ? ailego::AllocationBudget::kWorkspace
-                          : ailego::AllocationBudget::kHeap;
+  const auto budget =
+      (entity_.buffered_build() || ShouldBudgetWorkspace(holder_.get()))
+          ? ailego::AllocationBudget::kWorkspace
+          : ailego::AllocationBudget::kHeap;
   quantizer_->set_memory_policy(budget);
   int ret = quantizer_->configure(build_meta_, qp);
   if (ret == 0)
@@ -491,48 +545,86 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
     return IndexError_NoReady;
   }
 
-  size_t num_vecs = holder_->count();
-  auto &codes = entity_.block_compressed_data();
-  codes.resize(num_vecs * pq_chunk_num_);
+  const bool buffered = entity_.buffered_build();
+  const size_t num_vecs = buffered ? entity_.doc_cnt() : holder_->count();
+  if (pq_chunk_num_ == 0 ||
+      num_vecs > std::numeric_limits<size_t>::max() / pq_chunk_num_) {
+    return IndexError_InvalidArgument;
+  }
+  int ret = entity_.prepare_codes(num_vecs * pq_chunk_num_);
+  if (ret != 0) return ret;
 
   IndexHolder::Iterator::Pointer iter;
-  if (const int iter_ret = CreateHolderIterator(holder_.get(), &iter);
-      iter_ret != 0) {
-    LOG_ERROR("Create iterator for holder failed, ret=%d", iter_ret);
-    return iter_ret;
+  if (!buffered) {
+    ret = CreateHolderIterator(holder_.get(), &iter);
+    if (ret != 0) return ret;
   }
 
   const size_t elem_size = build_meta_.element_size();
+  if (!elem_size || elem_size > raw_meta_.element_size())
+    return IndexError_InvalidArgument;
   const size_t thread_count =
       threads ? std::max<size_t>(1, threads->count()) : 1;
   constexpr size_t kEncodeMemoryBudget = 4u * 1024u * 1024u;
-  const size_t batch_size =
+  size_t batch_size =
       std::min(num_vecs, std::max<size_t>(1, kEncodeMemoryBudget / elem_size));
-  std::vector<uint8_t> block(batch_size * elem_size);
+  ailego::ConditionalBudgetedVector<uint8_t> block(entity_.build_allocator());
+  if (buffered) {
+    // Share one admitted allocation between input rows and encoded output.
+    if (elem_size > SIZE_MAX - pq_chunk_num_) return IndexError_InvalidArgument;
+    const size_t stride = elem_size + pq_chunk_num_;
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    size_t available = pool.capacity();
+    available -= std::min(available, pool.external_used());
+    available -= std::min(available, pool.metadata_used());
+    const size_t budget = std::min(kEncodeMemoryBudget, available / 2);
+    batch_size = std::min(num_vecs, std::max<size_t>(1, budget / stride));
+    for (;;) {
+      try {
+        block.resize(batch_size * stride);
+        break;
+      } catch (const std::bad_alloc &) {
+        if (batch_size <= 1) return IndexError_NoMemory;
+        batch_size /= 2;
+      }
+    }
+  } else {
+    block.resize(batch_size * elem_size);
+  }
+  auto *input = block.data();
 
   size_t id = 0;
   while (id < num_vecs) {
-    size_t cur = 0;
-    for (; cur < batch_size && id + cur < num_vecs && iter->is_valid();
-         iter->next(), ++cur) {
-      // The quantizer widens FP16 input internally — pass raw data directly.
-      const uint64_t key = iter->key();
-      const void *data = iter->data();
-      if (int status = iter->status(); status != 0) return status;
-      if (!data) return IndexError_ReadData;
-      if (key != entity_.get_key(id + cur)) return IndexError_Mismatch;
-      std::memcpy(block.data() + cur * elem_size, data, elem_size);
-    }
-    if (cur == 0) {
-      break;
+    size_t cur = std::min(batch_size, num_vecs - id);
+    if (buffered) {
+      ret = entity_.read_staged_vectors(id, cur, elem_size, input);
+      if (ret != 0) return ret;
+    } else {
+      size_t copied = 0;
+      for (; copied < cur && iter->is_valid(); iter->next(), ++copied) {
+        // The quantizer widens FP16 input internally.
+        const uint64_t key = iter->key();
+        const void *data = iter->data();
+        if (iter->status() != 0) return iter->status();
+        if (!data || !iter->is_valid()) return IndexError_ReadData;
+        if (key != entity_.get_key(id + copied)) return IndexError_Mismatch;
+        std::memcpy(input + copied * elem_size, data, elem_size);
+      }
+      cur = copied;
+      if (!cur) break;
     }
 
+    auto *codes = buffered ? input + batch_size * elem_size
+                           : entity_.block_compressed_data().data() +
+                                 id * pq_chunk_num_;
     if (thread_count > 1) {
       auto task_group = threads->make_group();
       if (!task_group) {
         LOG_ERROR("Failed to create task group");
         return IndexError_Runtime;
       }
+      std::atomic<bool> no_memory{false};
+      AILEGO_DEFER([&] { task_group->wait_finish(); });
       size_t stripe = DiskAnnUtil::div_round_up(cur, thread_count);
       for (size_t t = 0; t < thread_count; ++t) {
         uint64_t begin = t * stripe;
@@ -540,26 +632,38 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
         if (begin >= end) {
           break;
         }
-        task_group->submit(
-            ailego::Closure::New(this, &DiskAnnBuilder::encode_pq_batch,
-                                 static_cast<const uint8_t *>(block.data()),
-                                 static_cast<uint64_t>(id), begin, end));
+        task_group->submit(ailego::Closure::New([&, begin, end] {
+          try {
+            encode_pq_batch(input, codes, begin, end);
+          } catch (const std::bad_alloc &) {
+            no_memory.store(true, std::memory_order_relaxed);
+          }
+        }));
       }
       task_group->wait_finish();
+      if (no_memory.load(std::memory_order_relaxed)) return IndexError_NoMemory;
     } else {
-      encode_pq_batch(block.data(), id, 0, cur);
+      encode_pq_batch(input, codes, 0, cur);
+    }
+
+    if (buffered) {
+      ret = entity_.append_codes(codes, cur * pq_chunk_num_);
+      if (ret != 0) return ret;
     }
 
     id += cur;
   }
 
-  const bool has_more = id == num_vecs && iter->is_valid();
-  if (int status = iter->status(); status != 0) return status;
+  const bool has_more = iter && id == num_vecs && iter->is_valid();
+  if (iter) {
+    if (const int status = iter->status(); status != 0) return status;
+  }
   if (id != num_vecs || has_more) {
     LOG_ERROR("PQ generate: iterated %zu vectors, expected %zu", id, num_vecs);
     return IndexError_Runtime;
   }
 
+  if (!buffered) entity_.finish_in_memory_codes();
   size_t pq_time = timer.milli_seconds();
   LOG_INFO("Generate Quantized Data Done, time: %zu ms", pq_time);
 
@@ -567,19 +671,17 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
 }
 
 void DiskAnnBuilder::encode_pq_batch(const uint8_t *block_data,
-                                     uint64_t block_start_id, uint64_t begin,
+                                     uint8_t *block_codes, uint64_t begin,
                                      uint64_t end) {
   const size_t elem_size = build_meta_.element_size();
-  auto &codes = entity_.block_compressed_data();
   for (uint64_t i = begin; i < end; ++i) {
-    quantizer_->quantize_data(
-        block_data + i * elem_size,
-        codes.data() + (block_start_id + i) * pq_chunk_num_);
+    quantizer_->quantize_data(block_data + i * elem_size,
+                              block_codes + i * pq_chunk_num_);
   }
 }
 
 void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
-                              std::atomic<uint64_t> *finished) {
+                              std::atomic<uint64_t> *finished) try {
   AILEGO_DEFER([&]() {
     std::lock_guard<std::mutex> latch(mutex_);
     cond_.notify_one();
@@ -591,9 +693,8 @@ void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
       data_quantizer_);
 
   if (ailego_unlikely(ctx == nullptr)) {
-    if (!error_.exchange(true)) {
+    if (record_error(IndexError_NoMemory)) {
       LOG_ERROR("Failed to create context");
-      errcode_ = IndexError_NoMemory;
     }
     return;
   }
@@ -602,16 +703,15 @@ void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
   int ret = ctx->init(DiskAnnContext::kBuilderContext, max_degree_,
                       pq_chunk_num_, build_meta_.element_size());
   if (ailego_unlikely(ret != 0)) {
-    if (!error_.exchange(true)) {
+    if (record_error(ret)) {
       LOG_ERROR("Failed to initialize build context");
-      errcode_ = ret;
     }
     return;
   }
   ctx->set_list_size(list_size_);
 
   for (uint64_t id = idx; id < entity_.doc_cnt(); id += step_size) {
-    if (error_.load(std::memory_order_acquire)) return;
+    if (errcode_.load() != 0) return;
     // The medoid is the initial graph seed. Its edges are supplied by the
     // other nodes' inter_insert calls. Adding the seed concurrently can
     // replace those edges with an empty list computed before they arrived.
@@ -619,22 +719,24 @@ void DiskAnnBuilder::do_build(uint64_t idx, size_t step_size,
       (*finished)++;
       continue;
     }
-    ctx->reset_query(entity_.get_vector(id));
     ret = algo_->add_node(id, ctx);
     if (ailego_unlikely(ret != 0)) {
-      if (!error_.exchange(true)) {
+      if (record_error(ret)) {
         LOG_ERROR("DiskAnn graph add node failed");
-        errcode_ = ret;
       }
       return;
     }
     ctx->clear();
     (*finished)++;
   }
+} catch (const std::bad_alloc &) {
+  std::lock_guard<std::mutex> latch(mutex_);
+  record_error(IndexError_NoMemory);
+  cond_.notify_one();
 }
 
 void DiskAnnBuilder::do_prune(uint64_t idx, size_t step_size,
-                              std::atomic<uint64_t> *finished) {
+                              std::atomic<uint64_t> *finished) try {
   AILEGO_DEFER([&]() {
     std::lock_guard<std::mutex> latch(mutex_);
     cond_.notify_one();
@@ -646,39 +748,42 @@ void DiskAnnBuilder::do_prune(uint64_t idx, size_t step_size,
       data_quantizer_);
 
   if (ailego_unlikely(ctx == nullptr)) {
-    if (!error_.exchange(true)) {
+    if (record_error(IndexError_NoMemory)) {
       LOG_ERROR("Failed to create context");
-      errcode_ = IndexError_NoMemory;
     }
     return;
   }
 
   DiskAnnContext::Pointer auto_ptr(ctx);
-  int ret = ctx->init(DiskAnnContext::kBuilderContext, max_degree_,
-                      pq_chunk_num_, build_meta_.element_size());
+  // Final pruning compares pairs of stored vectors without a query vector.
+  const auto type = entity_.buffered_build() ? DiskAnnContext::kPruneContext
+                                             : DiskAnnContext::kBuilderContext;
+  int ret =
+      ctx->init(type, max_degree_, pq_chunk_num_, build_meta_.element_size());
   if (ailego_unlikely(ret != 0)) {
-    if (!error_.exchange(true)) {
+    if (record_error(ret)) {
       LOG_ERROR("Failed to initialize prune context");
-      errcode_ = ret;
     }
     return;
   }
   ctx->set_list_size(list_size_);
 
   for (uint64_t id = idx; id < entity_.doc_cnt(); id += step_size) {
-    if (error_.load(std::memory_order_acquire)) return;
-    ctx->reset_query(entity_.get_vector(id));
+    if (errcode_.load() != 0) return;
     ret = algo_->prune_node(id, ctx);
     if (ailego_unlikely(ret != 0)) {
-      if (!error_.exchange(true)) {
-        LOG_ERROR("DiskAnn graph add node failed");
-        errcode_ = ret;
+      if (record_error(ret)) {
+        LOG_ERROR("DiskAnn graph prune node failed");
       }
       return;
     }
     ctx->clear();
     (*finished)++;
   }
+} catch (const std::bad_alloc &) {
+  std::lock_guard<std::mutex> latch(mutex_);
+  record_error(IndexError_NoMemory);
+  cond_.notify_one();
 }
 
 int DiskAnnBuilder::train(const IndexTrainer::Pointer & /*trainer*/) {
@@ -730,7 +835,7 @@ int DiskAnnBuilder::train(IndexThreads::Pointer threads,
     }
   }
 
-  ret = train_quantized_data(threads);
+  ret = train_quantized_data(std::move(threads));
   if (ailego_unlikely(ret != 0)) {
     return ret;
   }
@@ -763,7 +868,7 @@ int DiskAnnBuilder::do_norm(const void *data_ptr, std::string *norm_data) {
 }
 
 int DiskAnnBuilder::build(IndexThreads::Pointer threads,
-                          IndexHolder::Pointer holder) {
+                          IndexHolder::Pointer holder) try {
   if (state_ != BUILD_STATE_TRAINED) {
     LOG_ERROR("Train the builder before DiskAnnBuilder::build");
     return IndexError_NoReady;
@@ -797,31 +902,33 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   }
 
   // The graph may need an owned snapshot of temporary iterator buffers.
-  // Keep holder_ as the original source for PQ encoding and deferred dump
-  // reads.
+  // Keep holder_ for deferred dump reads and in-memory PQ encoding.
   IndexHolder::Pointer graph_holder = holder;
   std::shared_ptr<const void> lifetime;
-  auto *stable = dynamic_cast<StableVectorHolder *>(holder.get());
-  int ret = stable ? stable->retain_stable_data(&lifetime)
-                   : IndexError_NotImplemented;
-  if (ret == 0) {
-    if (!lifetime) return IndexError_Runtime;
-    LOG_INFO(
-        "Using stable source vectors for graph: count=%zu, saved_bytes=%zu",
-        holder->count(), holder->count() * raw_meta_.element_size());
-  } else if (ret == IndexError_NotImplemented) {
-    OwnedVectorHolder::Pointer owned;
-    ret = OwnedVectorHolder::CopyFrom(holder, &owned, /*budget_policy=*/false);
-    if (ret != 0) return ret;
-    ret = owned->retain_stable_data(&lifetime);
-    if (ret != 0) return ret;
-    graph_holder = std::move(owned);
-    LOG_INFO("Copied source vectors into owned graph holder: count=%zu",
-             graph_holder->count());
-  } else {
-    return ret;
+  int ret = 0;
+  if (!entity_.buffered_build()) {
+    auto *stable = dynamic_cast<StableVectorHolder *>(holder.get());
+    ret = stable ? stable->retain_stable_data(&lifetime)
+                 : IndexError_NotImplemented;
+    if (ret == 0) {
+      if (!lifetime) return IndexError_Runtime;
+      LOG_INFO(
+          "Using stable source vectors for graph: count=%zu, saved_bytes=%zu",
+          holder->count(), holder->count() * raw_meta_.element_size());
+    } else if (ret == IndexError_NotImplemented) {
+      OwnedVectorHolder::Pointer owned;
+      ret = OwnedVectorHolder::CopyFrom(holder, &owned,
+                                        /*budget_policy=*/false);
+      if (ret != 0) return ret;
+      ret = owned->retain_stable_data(&lifetime);
+      if (ret != 0) return ret;
+      graph_holder = std::move(owned);
+      LOG_INFO("Copied source vectors into owned graph holder: count=%zu",
+               graph_holder->count());
+    } else {
+      return ret;
+    }
   }
-  if (!lifetime) return IndexError_Runtime;
   IndexHolder::Iterator::Pointer iter;
   if (const int iter_ret = CreateHolderIterator(graph_holder.get(), &iter);
       iter_ret != 0) {
@@ -830,7 +937,7 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   }
   ret = entity_.reserve_space(holder->count(), std::move(lifetime));
   if (ret != 0) return ret;
-  error_ = false;
+  errcode_ = 0;
   while (iter->is_valid()) {
     if (iter->status() != 0) return iter->status();
     if (entity_.doc_cnt() >= holder->count()) return IndexError_Mismatch;
@@ -838,6 +945,7 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     if (iter->status() != 0) return iter->status();
     const void *data = iter->data();
     if (iter->status() != 0) return iter->status();
+    if (!data || !iter->is_valid()) return IndexError_ReadData;
     ret = entity_.add_vector(key, data);
     if (ret != 0) return ret;
     iter->next();
@@ -845,6 +953,8 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   if (iter->status() != 0) return iter->status();
   if (entity_.doc_cnt() != holder->count()) return IndexError_Mismatch;
   iter.reset();
+  ret = entity_.prepare_vectors_for_graph();
+  if (ret != 0) return ret;
   graph_holder.reset();
   LOG_INFO("Finished saving vector");
 
@@ -855,6 +965,9 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   }
 
   LOG_INFO("Start to build vamana graph");
+  algo_ = std::make_unique<DiskAnnAlgorithm>(entity_, max_degree_,
+                                             threads->count());
+  AILEGO_DEFER([&] { algo_.reset(); });
   ret = build_internal(threads);
   if (ret != 0) {
     return ret;
@@ -867,18 +980,25 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   }
 
   ret = entity_.compact_neighbors();
-  if (ret != 0) {
-    return ret;
-  }
+  if (ret != 0) return ret;
 
-  // All graph workers have joined. Subsequent stages consume holder_, so
-  // release the vector copy or borrowed view before allocating PQ buffers.
-  entity_.release_vectors();
+  // Buffered PQ must encode the exact snapshot used to build the graph.
+  algo_.reset();
+  if (!entity_.buffered_build()) entity_.release_vectors();
   LOG_INFO("Start to generate quantized data");
-  ret = generate_quantized_data(threads);
+  {
+    AILEGO_DEFER([&] {
+      if (entity_.buffered_build() && !retain_merge_graph_input_)
+        entity_.release_vectors();
+    });
+    ret = generate_quantized_data(threads);
+  }
   if (ailego_unlikely(ret != 0)) {
     return ret;
   }
+
+  // Dump and publication retries use the serialized codebook in entity_.
+  if (entity_.buffered_build()) quantizer_.reset();
 
   state_ = BUILD_STATE_BUILT;
 
@@ -888,6 +1008,8 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   LOG_INFO("End DiskAnnBuilder::build");
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
@@ -907,7 +1029,7 @@ int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
 
-  ret = entity_.dump(holder_, raw_meta_, dumper);
+  ret = entity_.dump(holder_, raw_meta_, dumper, retain_merge_graph_input_);
   if (ret != 0) {
     LOG_ERROR("Index dump failed, ret: %d", ret);
     return ret;

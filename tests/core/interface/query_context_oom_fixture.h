@@ -31,10 +31,13 @@ struct AllocationProbe {
 
 thread_local AllocationProbe *probe = nullptr;
 thread_local size_t refused_allocation_size = 0;
+thread_local bool refuse_next_allocation = false;
 }  // namespace
 
 void *operator new(std::size_t size) {
-  if (refused_allocation_size && size == refused_allocation_size) {
+  if (refuse_next_allocation ||
+      (refused_allocation_size && size == refused_allocation_size)) {
+    refuse_next_allocation = false;
     refused_allocation_size = 0;
     throw std::bad_alloc();
   }
