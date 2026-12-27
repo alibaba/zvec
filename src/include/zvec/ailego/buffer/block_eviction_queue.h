@@ -476,6 +476,19 @@ class ZVEC_AILEGO_API MemoryLimitPool {
     return !process_rss_.pressure() &&
            mandatory_waiters_.load(std::memory_order_relaxed) == 0;
   }
+  // Largest new cache payload that could fit even after reclaiming all
+  // evictable bytes. Actual admission still checks pins and RSS pressure.
+  size_t cache_payload_limit() const {
+    const size_t limit = high_watermark();
+    const size_t room = limit - std::min(limit, fixed_used());
+    return room - std::min(room, sizeof(CacheBuffer));
+  }
+  size_t cache_allocation_shortfall(size_t bytes) const {
+    const size_t limit = high_watermark();
+    const size_t room = limit - std::min(limit, used());
+    const size_t payload = room - std::min(room, sizeof(CacheBuffer));
+    return bytes - std::min(bytes, payload);
+  }
   void request_cache_reclaim(size_t bytes);
 
   void release_metadata(const size_t buffer_size);
