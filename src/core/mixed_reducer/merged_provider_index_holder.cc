@@ -1948,8 +1948,7 @@ int MergedProviderIndexHolder::create_ordinal_reader(
     return status();
   }
   for (const auto &source : sources_) {
-    if (source.require_snapshot ||
-        (source.need_revert && !source.allow_ordinal_decode)) {
+    if (source.need_revert && !source.allow_ordinal_decode) {
       return IndexError_NotImplemented;
     }
   }
@@ -1982,7 +1981,7 @@ int MergedProviderIndexHolder::retain_stable_data(
   if (!lifetime || !initialized_) return IndexError_InvalidArgument;
   if (status() != 0) return status();
   for (const auto &source : sources_) {
-    if (source.require_snapshot || source.need_revert) {
+    if (source.need_revert) {
       return IndexError_NotImplemented;
     }
   }

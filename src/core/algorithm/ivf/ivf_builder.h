@@ -197,7 +197,8 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
           new RandomAccessIndexHolder::Iterator(this));
     }
 
-    int enable_buffered_storage(const std::string &prefix, size_t count);
+    int prepare_snapshot(const std::string &prefix, size_t count,
+                         size_t dump_workspace);
 
     // A trained converter can retain its last input even after build fails.
     // Drop the backing without invalidating the holder's metadata.
@@ -281,8 +282,8 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
       }
     }
 
-    int flush() {
-      return storage_ ? storage_->flush() : 0;
+    int seal() {
+      return storage_ ? storage_->seal() : 0;
     }
 
     int read_element(size_t id, ailego::BudgetedMappedBuffer *buffer,

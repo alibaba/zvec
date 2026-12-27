@@ -138,16 +138,24 @@ class LabelFilteredIndexHolder : public IndexHolder,
   ReadId read_;
 };
 
-int IVFBuilder::RandomAccessIndexHolder::enable_buffered_storage(
-    const std::string &prefix, size_t count) {
+int IVFBuilder::RandomAccessIndexHolder::prepare_snapshot(
+    const std::string &prefix, size_t count, size_t dump_workspace) {
   const size_t bytes = element_size();
   if (bytes == 0 || lifetime_ || this->count() != 0)
     return IndexError_InvalidArgument;
   if (bytes > SIZE_MAX - sizeof(uint64_t) ||
       count > SIZE_MAX / (bytes + sizeof(uint64_t)))
     return IndexError_Overflow;
-  const int ret = TemporaryBufferStorage::CreateWithDefault(
-      prefix, "ivf-input", count * (bytes + sizeof(uint64_t)), &storage_);
+  // The copied rows and keys survive both label assignment and dump.
+  const size_t payload = count * (bytes + sizeof(uint64_t));
+  const size_t table =
+      ailego::BudgetedAllocator<IVFBuildRecords::Record>::charge_bytes(count);
+  if (table > SIZE_MAX / 2) return IndexError_Overflow;
+  if (IVFBuildRecords::keep_resident(payload, payload, 2 * table,
+                                     dump_workspace))
+    return reserve(count, true);
+  const int ret = TemporaryBufferStorage::CreateWithDefault(prefix, "ivf-input",
+                                                            payload, &storage_);
   if (ret == 0) capacity_ = count;
   return ret;
 }
@@ -622,6 +630,13 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   });
   const auto &path = build_path(budget_workspace_);
 
+  const size_t lists = centroid_index_->centroids_count();
+  const size_t dump_workspace =
+      budget_workspace_
+          ? IVFDumper::estimate_dump_workspace(
+                holder->count(), lists, block_vector_count_, quantized_meta_)
+          : 0;
+
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
   // iterator pointers may be transient, so merely retaining them is unsafe.
   int ordinal_ret = IndexError_NotImplemented;
@@ -671,7 +686,11 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       return IndexError_NoMemory;
     }
     if (!borrows_source && paged) {
-      ret = holder_->enable_buffered_storage(path, holder->count());
+      const size_t offsets =
+          ailego::BudgetedAllocator<size_t>::charge_bytes(lists + 1);
+      if (offsets > SIZE_MAX - dump_workspace) return IndexError_Overflow;
+      ret = holder_->prepare_snapshot(path, holder->count(),
+                                      dump_workspace + offsets);
       if (ret != 0) return ret;
     } else {
       ret = holder_->reserve(holder->count(), budget_workspace_);
@@ -705,7 +724,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       return iter->status();
     }
     if (holder_->count() != holder->count()) return IndexError_Mismatch;
-    ret = holder_->flush();
+    ret = holder_->seal();
     if (ret != 0) return ret;
     if (borrows_source) {
       stable_source_holder_ = holder;
@@ -727,12 +746,9 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     return IndexError_Mismatch;
   if (budget_workspace_) {
     const size_t rows = converted_holder->count();
-    const size_t lists = centroid_index_->centroids_count();
     label_offsets_.assign(lists + 1, 0);
     const int status = label_records_.init(
-        rows, path, IVFBuildRecords::Order::kLabels,
-        IVFDumper::estimate_dump_workspace(rows, lists, block_vector_count_,
-                                           quantized_meta_));
+        rows, path, IVFBuildRecords::Order::kLabels, dump_workspace);
     if (status != 0) return status;
   } else {
     labels_.resize(centroid_index_->centroids_count());

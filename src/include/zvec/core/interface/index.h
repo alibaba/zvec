@@ -131,17 +131,6 @@ class ZVEC_CORE_API Index {
                    StorageOptions storage_options);
   int close();
   int flush();
-  // After a successful flush, the exclusive writer can permanently seal this
-  // open session. Deferred merge readers may then borrow its immutable rows.
-  // Build input may still be pending even when the output storage is clean.
-  bool can_seal_read_only() const noexcept {
-    return is_provider_ready() && !is_dirty();
-  }
-  bool seal_read_only() noexcept {
-    if (!can_seal_read_only()) return false;
-    is_read_only_ = true;
-    return true;
-  }
   // virtual int serialize(const std::string &file_path);
   // virtual int deserialize(const std::string &file_path);
 

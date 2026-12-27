@@ -179,7 +179,6 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // Decode with the quantizer (preferred) or the legacy reformer.
     bool need_revert{false};
     bool allow_ordinal_decode{false};
-    bool require_snapshot{false};
     bool wide_ordinals{false};
     // True when at least one retained source key exceeds UINT32_MAX, requiring
     // 64-bit entries if this source uses a per-row key table in OrdinalMap.

@@ -1990,7 +1990,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         session_reducer
             ? session_reducer->feed_streamer_with_reformer_session(
                   index->streamer_, index->reformer_, index->turbo_quantizer_,
-                  {index->open_session_, index->is_read_only_})
+                  index->open_session_)
             : reducer->feed_streamer_with_reformer(
                   index->streamer_, index->reformer_, index->turbo_quantizer_);
     if (feed_ret != 0) {

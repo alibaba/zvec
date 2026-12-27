@@ -558,64 +558,76 @@ TEST_F(SharedBuildInputTest,
 }
 #endif
 
-TEST_F(SharedBuildInputTest, SealRequiresCleanOpenWriter) {
+TEST_F(SharedBuildInputTest, IvfMergeFitsSmallBudgetForInt8AndInt4Flat) {
   using namespace core_interface;
-  for (auto storage : {StorageOptions::StorageType::kMMAP,
-                       StorageOptions::StorageType::kBufferPool}) {
-    const auto path = directory_ / (std::to_string(static_cast<int>(storage)) +
-                                    ".flat");
-    auto source = build_flat_source(path, 16, 1, 1.f, storage, false, true);
-    const auto row = make_row(16, 1, 1.f);
-    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, 1));
-    ASSERT_TRUE(source->is_dirty());
-    EXPECT_FALSE(source->seal_read_only());
-    ASSERT_EQ(0, source->flush());
-    ASSERT_TRUE(source->seal_read_only());
-    ASSERT_EQ(0, source->close());
-    EXPECT_FALSE(source->seal_read_only());
-  }
-}
-
-TEST_F(SharedBuildInputTest, PendingIvfInputCannotBeSealed) {
-  using namespace core_interface;
-  const auto options = IVFIndexParamBuilder()
-                           .with_data_type(DataType::DT_FP32)
-                           .with_metric_type(MetricType::kL2sq)
-                           .with_dimension(16)
-                           .with_n_list(1)
-                           .build();
-  for (auto type : {StorageOptions::StorageType::kMMAP,
-                    StorageOptions::StorageType::kBufferPool}) {
-    const auto path = directory_ / (std::to_string(static_cast<int>(type)) +
-                                    ".ivf");
-    auto index = IndexFactory::CreateAndInitIndex(*options);
-    ASSERT_NE(nullptr, index);
-    const auto file = ailego::FileHelper::PathToUtf8(path);
-    ASSERT_EQ(0, index->open(file, {type, true}));
-    for (uint32_t i = 0; i < 32; ++i) {
-      const auto row = make_row(16, i, 1.f);
-      ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t dim = 16, count = 32;
+  auto query = IVFQueryParamBuilder().with_nprobe(2).with_topk(1).build();
+  for (auto type : {QuantizerType::kInt8, QuantizerType::kInt4}) {
+    const auto name = std::to_string(static_cast<int>(type));
+    SCOPED_TRACE(name);
+    auto quantizer = std::make_shared<QuantizerParam>(type, false);
+    auto param = IVFIndexParamBuilder()
+                     .with_data_type(DataType::DT_FP32)
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_dimension(dim)
+                     .with_n_list(2)
+                     .with_n_iters(2)
+                     .with_quantizer_param(quantizer)
+                     .build();
+    const auto dst =
+        ailego::FileHelper::PathToUtf8(directory_ / (name + ".ivf"));
+    for (bool overwrite : {false, true}) {
+      SCOPED_TRACE(overwrite);
+      const float base = overwrite ? 5.f : 1.f;
+      auto source = build_flat_source(
+          directory_ / (name + (overwrite ? "-new.flat" : ".flat")), dim, count,
+          base, mmap, false, true, quantizer);
+      auto target = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(dst, {bp, true}));
+      {
+        auto &pool = ailego::MemoryLimitPool::get_instance();
+        auto &queue = ailego::BlockEvictionQueue::get_instance();
+        for (int i = 0; i < 16; ++i)
+          queue.reclaim_for_allocation(pool.capacity());
+        ailego::MemoryReservation filler;
+        reserve_all_except(&filler, 768UL << 10);
+        ASSERT_EQ(0, target->merge({source}, {}));
+      }
+      ASSERT_EQ(0, source->close());
+      ASSERT_EQ(0, target->close());
+      auto reader = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, reader);
+      ASSERT_EQ(0, reader->open(dst, {bp, false, true}));
+      ASSERT_EQ(count, reader->get_doc_count());
+      for (uint32_t id : {0u, count / 2, count - 1}) {
+        const auto row = make_row(dim, id, base);
+        SearchResult result;
+        ASSERT_EQ(0, reader->search(VectorData{DenseVector{row.data()}}, query,
+                                    &result));
+        ASSERT_EQ(1u, result.doc_list_.size());
+        EXPECT_EQ(id, result.doc_list_.front().key());
+      }
+      ASSERT_EQ(0, reader->close());
     }
-    EXPECT_FALSE(index->seal_read_only());
-    ASSERT_EQ(0, index->train());
-    EXPECT_EQ(32u, index->get_doc_count());
-    ASSERT_EQ(0, index->close());
   }
 }
 
-TEST_F(SharedBuildInputTest, IvfMergeBorrowsSealedFlatWithoutReopen) {
+TEST_F(SharedBuildInputTest, IvfMergeBorrowsOpenFlatForTransformedMetrics) {
   using namespace core_interface;
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;
   constexpr auto bp = StorageOptions::StorageType::kBufferPool;
   for (auto metric : {MetricType::kCosine, MetricType::kInnerProduct}) {
-    for (auto type : {QuantizerType::kNone, QuantizerType::kFP16}) {
+    for (auto type : {QuantizerType::kNone, QuantizerType::kFP16,
+                      QuantizerType::kInt8, QuantizerType::kInt4}) {
       const auto name = std::to_string(static_cast<int>(metric)) + "-" +
                         std::to_string(static_cast<int>(type));
       SCOPED_TRACE(name);
       auto source = build_flat_source(directory_ / (name + ".flat"), 16, 32,
                                       1.f, mmap, false, true,
                                       std::make_shared<QuantizerParam>(type));
-      ASSERT_TRUE(source->seal_read_only());
       auto param = IVFIndexParamBuilder()
                        .with_dimension(16)
                        .with_data_type(DataType::DT_FP32)
@@ -629,7 +641,6 @@ TEST_F(SharedBuildInputTest, IvfMergeBorrowsSealedFlatWithoutReopen) {
                 target->open(ailego::FileHelper::PathToUtf8(dst), {bp, true}));
       ASSERT_EQ(core::IndexError_CreateFile, target->merge({source}, {}));
       ASSERT_TRUE(fs::remove(dst));
-      // A retained snapshot would still publish successfully after close.
       ASSERT_EQ(0, source->close());
       EXPECT_EQ(core::IndexError_NoReady, target->train());
       EXPECT_EQ(0, target->close());
@@ -637,7 +648,7 @@ TEST_F(SharedBuildInputTest, IvfMergeBorrowsSealedFlatWithoutReopen) {
   }
 }
 
-TEST_F(SharedBuildInputTest, IvfMergeRetryKeepsWritableRows) {
+TEST_F(SharedBuildInputTest, IvfMergeRetriesWithUnchangedSources) {
   using namespace core_interface;
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;
   constexpr auto bp = StorageOptions::StorageType::kBufferPool;
@@ -668,12 +679,8 @@ TEST_F(SharedBuildInputTest, IvfMergeRetryKeepsWritableRows) {
     ASSERT_TRUE(fs::create_directory(dst));
     ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst), {bp, true}));
     ASSERT_EQ(core::IndexError_CreateFile, target->merge(sources, {}));
+    ASSERT_EQ(core::IndexError_CreateFile, target->train());
     ASSERT_TRUE(fs::remove(dst));
-
-    // Replacing one row changes neither the key layout nor the source count.
-    const auto changed = make_row(dim, 0, 100.f);
-    ASSERT_EQ(0, writable->add(VectorData{DenseVector{changed.data()}}, 0));
-    ASSERT_EQ(0, writable->flush());
     ASSERT_EQ(0, target->train());
     VectorDataBuffer fetched;
     ASSERT_EQ(0, target->fetch(0, &fetched));
@@ -695,10 +702,11 @@ TEST_F(SharedBuildInputTest, IvfMergeRetryKeepsWritableRows) {
   }
 }
 
-TEST_F(SharedBuildInputTest, WritableDecodedRowsSurviveCloseAndDumpRetries) {
+TEST_F(SharedBuildInputTest, IvfMergeRejectsAppendedDecodedSourceInMixedInput) {
   using namespace core_interface;
   constexpr auto bp = StorageOptions::StorageType::kBufferPool;
   constexpr uint32_t dim = 16, count = 32;
+  auto first = build_flat_source(directory_ / "first.flat", dim, 1, 50.f, bp);
   auto source = build_flat_source(
       directory_ / "writable.flat", dim, count, 1.f, bp, false, true,
       std::make_shared<QuantizerParam>(QuantizerType::kFP16));
@@ -712,17 +720,16 @@ TEST_F(SharedBuildInputTest, WritableDecodedRowsSurviveCloseAndDumpRetries) {
   const auto dst = directory_ / "retry.ivf";
   ASSERT_TRUE(fs::create_directory(dst));
   ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst), {bp, true}));
-  ASSERT_EQ(core::IndexError_CreateFile, target->merge({source}, {}));
-  // A decoded snapshot must need neither the old session nor a fresh read.
-  const auto changed = make_row(dim, 0, 100.f);
-  ASSERT_EQ(0, source->add(VectorData{DenseVector{changed.data()}}, 0));
-  ASSERT_EQ(0, source->close());
-  source.reset();
-  ASSERT_EQ(core::IndexError_CreateFile, target->train());
+  ASSERT_EQ(core::IndexError_CreateFile, target->merge({first, source}, {}));
   ASSERT_TRUE(fs::remove(dst));
-  ASSERT_EQ(0, target->train());
+  const auto extra = make_row(dim, count, 1.f);
+  ASSERT_EQ(0, source->add(VectorData{DenseVector{extra.data()}}, count));
+  ASSERT_EQ(0, source->flush());
+  EXPECT_EQ(core::IndexError_Mismatch, target->train());
+  EXPECT_FALSE(target->is_trained());
   ASSERT_EQ(0, target->close());
-  verify_reopened(*param, dst, bp, dim, count, 1.f);
+  ASSERT_EQ(0, source->close());
+  ASSERT_EQ(0, first->close());
 }
 
 TEST_F(SharedBuildInputTest, DeferredMergeDumpRejectsClosedAndMutatedSource) {

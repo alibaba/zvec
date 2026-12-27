@@ -201,7 +201,15 @@ TEST_F(IVFBuilderTest, BufferedAssignmentAndDumpRetryAfterBudgetPressure) {
     filler.add(pool.available());
     EXPECT_EQ(IndexError_NoMemory, builder.build(threads_, holder_));
   }
-  ASSERT_EQ(0, builder.build(threads_, holder_));
+  {
+    // A sequential holder needs a copy. Its rows and keys fit here, but
+    // setting up a writable temporary file would exhaust the budget.
+    constexpr size_t kRoom = 768UL << 10;
+    ASSERT_GT(pool.available(), kRoom);
+    MemoryReservation filler;
+    filler.add(pool.available() - kRoom);
+    ASSERT_EQ(0, builder.build(threads_, holder_));
+  }
   holder_.reset();
 
   auto dumper = IndexFactory::CreateDumper("FileDumper");
@@ -221,12 +229,49 @@ TEST_F(IVFBuilderTest, BufferedAssignmentAndDumpRetryAfterBudgetPressure) {
   ASSERT_EQ(0, dumper->close());
 }
 
+TEST_F(IVFBuilderTest, WideSnapshotLeavesRoomForPostingBlock) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  dimension_ = 8192;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "2");
+  params_.set(CLUSTER_BUDGET_WORKSPACE, true);
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, "ivf-wide-snapshot");
+  prepare_index_holder(100, 32);
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(threads, holder_));
+
+  // The rows and a full posting block each need 1 MiB. They cannot both
+  // stay resident with the keys, labels and metadata under this limit.
+  constexpr size_t kRoom = 2UL << 20;
+  ASSERT_GT(pool.available(), kRoom);
+  MemoryReservation filler;
+  filler.add(pool.available() - kRoom);
+  ASSERT_EQ(0, builder.build(threads, holder_));
+  holder_.reset();
+  const auto path = IVFUtility::GenerateRandomPath("ivf-wide-dump");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, builder.dump(dumper));
+  EXPECT_EQ(32u, builder.stats().dumped_count());
+  ASSERT_EQ(0, dumper->close());
+}
+
 TEST_F(IVFBuilderTest, PagedOriginalVectorsMatchPostingKeys) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
   ASSERT_EQ(0, pool.init(32UL << 20));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   constexpr size_t count = 257;
+  // Keep the snapshot larger than the fixed cost of its temporary file.
+  dimension_ = 4096;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
   constexpr uint64_t base = uint64_t{1} << 32;
   params_.set(CLUSTER_BUDGET_WORKSPACE, true);
   params_.set(CLUSTER_TRAINING_STORAGE_PATH, "ivf-paged-originals");

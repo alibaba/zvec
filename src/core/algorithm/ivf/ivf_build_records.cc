@@ -10,20 +10,17 @@ namespace {
 
 constexpr size_t kRunSize = 64 * 1024 / sizeof(IVFBuildRecords::Record);
 
-bool keep_resident(size_t count, size_t file_bytes, size_t tables,
-                   size_t dump_workspace) {
-  const auto bytes =
-      ailego::BudgetedAllocator<IVFBuildRecords::Record>::charge_bytes(count);
+}  // namespace
+
+bool IVFBuildRecords::keep_resident(size_t bytes, size_t file_bytes,
+                                    size_t pending_bytes,
+                                    size_t dump_workspace) {
   if (bytes > TemporaryBufferStorage::EstimatedOverheadBytes(file_bytes))
     return false;
 
-  // Even one writable file needs a page table and striped locks. Its
-  // estimated cold-start allowance, however, is not a mandatory charge.
-  const auto writer =
-      ailego::VecBufferPool::metadata_bytes_for_page_count(1, true, true);
   const auto &pool = ailego::MemoryLimitPool::get_instance();
   size_t room = pool.capacity();
-  if (bytes <= writer / tables || !room) return true;
+  if (!room) return true;
 
   // Count reclaimable pages and cache entries as potential headroom. Actual
   // allocations still go through pool admission, including pin and RSS checks.
@@ -31,11 +28,15 @@ bool keep_resident(size_t count, size_t file_bytes, size_t tables,
   const auto fixed = external - std::min(external, pool.evictable_cache_used());
   room -= std::min(room, pool.metadata_used());
   room -= std::min(room, fixed);
+  // If even the writer's fixed metadata cannot fit, try the resident path.
+  // Otherwise the writer can retire before dump, unlike a resident copy.
+  const auto writer =
+      ailego::VecBufferPool::metadata_bytes_for_page_count(1, true, true);
+  if (room <= writer) return true;
   room -= std::min(room, dump_workspace);
-  return bytes <= room / tables;
+  room -= std::min(room, pending_bytes);
+  return bytes <= room;
 }
-
-}  // namespace
 
 int IVFBuildRecords::init(size_t count, const std::string &prefix, Order order,
                           size_t dump_workspace) {
@@ -46,10 +47,11 @@ int IVFBuildRecords::init(size_t count, const std::string &prefix, Order order,
 
   // Labels must leave room for keys during dump. When keys are created,
   // the resident labels or their sealed reader are already charged.
-  const size_t tables = order == Order::kLabels ? 2 : 1;
+  const size_t bytes = ailego::BudgetedAllocator<Record>::charge_bytes(count);
+  const size_t pending = order == Order::kLabels ? bytes : 0;
   const size_t file_bytes = 2 * count * sizeof(Record);
   if (prefix.empty() || count == 0 ||
-      keep_resident(count, file_bytes, tables, dump_workspace)) {
+      keep_resident(bytes, file_bytes, pending, dump_workspace)) {
     memory_.resize(count);
   } else {
     const int ret = TemporaryBufferStorage::CreateWithDefault(

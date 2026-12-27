@@ -25,6 +25,10 @@ class IVFBuildRecords {
 
   enum class Order { kLabels, kKeys };
 
+  // Include tables that will coexist with this allocation during dump.
+  static bool keep_resident(size_t bytes, size_t file_bytes,
+                            size_t pending_bytes, size_t dump_workspace);
+
   int init(size_t count, const std::string &prefix, Order order,
            size_t dump_workspace);
   int write(size_t index, const Record *records, size_t count);
