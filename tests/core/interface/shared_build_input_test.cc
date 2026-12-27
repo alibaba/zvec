@@ -284,6 +284,59 @@ TEST_F(SharedBuildInputTest, IvfMergeFitsSmallBudgetAcrossSortRunBoundary) {
   }
 }
 
+TEST_F(SharedBuildInputTest, IvfMergeFitsBothSidesOfRecordSpillBoundary) {
+  using namespace core_interface;
+  using Record = core::IVFBuildRecords::Record;
+  using Allocator = ailego::BudgetedAllocator<Record>;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr uint32_t dim = 4;
+  // These scratch files fit in one page-table segment. Find the last row
+  // count that the per-table estimate would keep resident on this platform.
+  const size_t overhead =
+      core::TemporaryBufferStorage::EstimatedOverheadBytes(1);
+  const uint32_t last =
+      (overhead - Allocator::charge_bytes(0)) / sizeof(Record);
+  const size_t room = 2 * overhead - (96UL << 10);
+  ASSERT_GT(2 * Allocator::charge_bytes(last), room);
+  // Leave 40 KiB beyond the two tables to exercise the handoff from
+  // reading the last source page to writing the key batch.
+  const uint32_t near_limit = (room - (40UL << 10)) / (2 * sizeof(Record));
+  auto param = IVFIndexParamBuilder()
+                   .with_data_type(DataType::DT_FP32)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_dimension(dim)
+                   .with_n_list(1)
+                   .with_n_iters(1)
+                   .build();
+  for (auto mode : {bp, mmap}) {
+    for (uint32_t rows : {near_limit, last, last + 1}) {
+      const auto name = std::to_string(rows) + (mode == bp ? "-bp" : "-mmap");
+      SCOPED_TRACE(name);
+      const auto dst = directory_ / (name + ".ivf");
+      auto src = build_flat_source(directory_ / (name + ".flat"), dim, rows,
+                                   10.f, mode);
+      auto target = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0,
+                target->open(ailego::FileHelper::PathToUtf8(dst), {bp, true}));
+      {
+        // Keep cached source pages from inflating the effective budget.
+        auto &pool = ailego::MemoryLimitPool::get_instance();
+        auto &queue = ailego::BlockEvictionQueue::get_instance();
+        for (int i = 0; i < 16; ++i)
+          queue.reclaim_for_allocation(pool.capacity());
+        ailego::MemoryReservation filler;
+        reserve_all_except(&filler, room);
+        ASSERT_EQ(0, target->merge({src}, {}));
+      }
+      ASSERT_EQ(0, src->close());
+      ASSERT_EQ(0, target->close());
+      verify_reopened(*param, dst, bp, dim, rows, 10.f);
+    }
+  }
+}
+
 TEST_F(SharedBuildInputTest, IvfMergeUsesTargetBudgetAndCanRetry) {
   using namespace core_interface;
   constexpr auto bp = StorageOptions::StorageType::kBufferPool;

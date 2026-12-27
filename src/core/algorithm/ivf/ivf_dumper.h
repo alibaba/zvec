@@ -215,6 +215,9 @@ class IVFDumper {
 
   // Builders know the number of rows. Standalone dumpers can still append
   // blocks without declaring the final size.
+  static size_t estimate_dump_workspace(size_t rows, size_t lists,
+                                        size_t block_rows,
+                                        const IndexMeta &meta);
   int reserve_keys(size_t count, const std::string &prefix);
   void prepare_overwrite(size_t rows, size_t quantizer_count);
 
@@ -286,6 +289,9 @@ class IVFDumper {
   static constexpr size_t kDefaultBlockCount = 32u;
   static constexpr size_t kKeyBatch = 1024;
   static constexpr size_t kOffsetBatch = 4096;
+
+  static size_t estimate_key_workspace(size_t rows, size_t block_rows,
+                                       const IndexMeta &meta);
 
   struct KeyBatch {
     ailego::BudgetedVector<IVFBuildRecords::Record> records;

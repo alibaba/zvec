@@ -23,12 +23,16 @@ class IVFBuildRecords {
     }
   };
 
-  int init(size_t count, const std::string &prefix);
+  enum class Order { kLabels, kKeys };
+
+  int init(size_t count, const std::string &prefix, Order order,
+           size_t dump_workspace);
   int write(size_t index, const Record *records, size_t count);
   int read(size_t index, Record *records, size_t count) const;
   int sort();
 
  private:
+  Order order_{Order::kKeys};
   size_t count_{0};
   size_t base_{0};
   ailego::BudgetedVector<Record> memory_;

@@ -726,9 +726,14 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       (source_holder_ ? source_holder_->count() : holder_->count()))
     return IndexError_Mismatch;
   if (budget_workspace_) {
-    const int status = label_records_.init(converted_holder->count(), path);
+    const size_t rows = converted_holder->count();
+    const size_t lists = centroid_index_->centroids_count();
+    label_offsets_.assign(lists + 1, 0);
+    const int status = label_records_.init(
+        rows, path, IVFBuildRecords::Order::kLabels,
+        IVFDumper::estimate_dump_workspace(rows, lists, block_vector_count_,
+                                           quantized_meta_));
     if (status != 0) return status;
-    label_offsets_.assign(centroid_index_->centroids_count() + 1, 0);
   } else {
     labels_.resize(centroid_index_->centroids_count());
   }
@@ -1221,12 +1226,13 @@ int IVFBuilder::read_vector(size_t id, uint64_t *key, const void **data,
 
 int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
                            const std::string *output_path) try {
-  AILEGO_DEFER([&]() {
+  auto release_read_buffers = [&]() {
     read_buffer_.clear();
     if (source_reader_) {
       source_reader_->reset();
     }
-  });
+  };
+  AILEGO_DEFER([&]() { release_read_buffers(); });
   if (!source_reader_ && source_holder_) {
     auto *ordinal_holder =
         dynamic_cast<OrdinalAccessHolder *>(source_holder_.get());
@@ -1409,6 +1415,9 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
 
   if (ivf_dumper->dumped_count() != stats_.built_count())
     return IndexError_Mismatch;
+  // The posting block owns its rows now. Unpin the last input page before
+  // allocating the key batch. A second pass can reuse the ordinal mapping.
+  if (!path.empty()) release_read_buffers();
   ret = ivf_dumper->dump_inverted_vector_finished();
   ivf_check_error_code(ret);
 

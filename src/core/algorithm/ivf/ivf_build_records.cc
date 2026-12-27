@@ -10,26 +10,53 @@ namespace {
 
 constexpr size_t kRunSize = 64 * 1024 / sizeof(IVFBuildRecords::Record);
 
+bool keep_resident(size_t count, size_t file_bytes, size_t tables,
+                   size_t dump_workspace) {
+  const auto bytes =
+      ailego::BudgetedAllocator<IVFBuildRecords::Record>::charge_bytes(count);
+  if (bytes > TemporaryBufferStorage::EstimatedOverheadBytes(file_bytes))
+    return false;
+
+  // Even one writable file needs a page table and striped locks. Its
+  // estimated cold-start allowance, however, is not a mandatory charge.
+  const auto writer =
+      ailego::VecBufferPool::metadata_bytes_for_page_count(1, true, true);
+  const auto &pool = ailego::MemoryLimitPool::get_instance();
+  size_t room = pool.capacity();
+  if (bytes <= writer / tables || !room) return true;
+
+  // Count reclaimable pages and cache entries as potential headroom. Actual
+  // allocations still go through pool admission, including pin and RSS checks.
+  const auto external = pool.external_used();
+  const auto fixed = external - std::min(external, pool.evictable_cache_used());
+  room -= std::min(room, pool.metadata_used());
+  room -= std::min(room, fixed);
+  room -= std::min(room, dump_workspace);
+  return bytes <= room / tables;
+}
+
 }  // namespace
 
-int IVFBuildRecords::init(size_t count, const std::string &prefix) {
+int IVFBuildRecords::init(size_t count, const std::string &prefix, Order order,
+                          size_t dump_workspace) {
   if (file_ || !memory_.empty()) return IndexError_NoReady;
   if (count > std::numeric_limits<uint32_t>::max() ||
       count > std::numeric_limits<size_t>::max() / sizeof(Record) / 2)
     return IndexError_Overflow;
 
-  // Existing targets require resident records. For new targets the label and
-  // key tables coexist during dump, each with its own page table if spilled.
+  // Labels must leave room for keys during dump. When keys are created,
+  // the resident labels or their sealed reader are already charged.
+  const size_t tables = order == Order::kLabels ? 2 : 1;
   const size_t file_bytes = 2 * count * sizeof(Record);
-  const auto resident = ailego::BudgetedAllocator<Record>::charge_bytes(count);
   if (prefix.empty() || count == 0 ||
-      resident <= TemporaryBufferStorage::EstimatedOverheadBytes(file_bytes)) {
+      keep_resident(count, file_bytes, tables, dump_workspace)) {
     memory_.resize(count);
   } else {
     const int ret = TemporaryBufferStorage::CreateWithDefault(
         prefix, "ivf-records", file_bytes, &file_);
     if (ret != 0) return ret;
   }
+  order_ = order;
   count_ = count;
   return 0;
 }
@@ -117,7 +144,10 @@ int IVFBuildRecords::sort() {
     // Read directly from the final run, even when it ends in the second half.
     base_ = output;
   }
-  return file_->flush();
+  // Labels are read-only through quantizer training and every dump retry.
+  // Retire their writer before the key table needs its own workspace.
+  workspace.clear();
+  return order_ == Order::kLabels ? file_->seal() : file_->flush();
 }
 
 }  // namespace zvec::core

@@ -447,11 +447,14 @@ TEST(IVFBufferedBuildTest, SpillsRecordsLargerThanTheBudget) {
   for (uint32_t count : {(1U << 18) + 3, (1U << 19) + 3}) {
     ASSERT_GT(count * sizeof(Record), pool.capacity());
     core::IVFBuildRecords records;
-    ASSERT_EQ(0, records.init(count, "./ivf-spill"));
+    ASSERT_EQ(0, records.init(count, "./ivf-spill",
+                              core::IVFBuildRecords::Order::kLabels, 0));
     std::vector<Record> rows(count);
     for (uint32_t i = 0; i < count; ++i) rows[count - 1 - i] = {i / 2, i};
     ASSERT_EQ(0, records.write(0, rows.data(), count));
+    const size_t writable = pool.metadata_used();
     ASSERT_EQ(0, records.sort());
+    EXPECT_LT(pool.metadata_used(), writable);
     ASSERT_EQ(0, records.read(0, rows.data(), count));
     for (uint32_t i = 0; i < count; ++i) {
       ASSERT_EQ(i / 2, rows[i].key);

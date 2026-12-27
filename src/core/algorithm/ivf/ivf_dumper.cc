@@ -18,8 +18,46 @@
 namespace zvec {
 namespace core {
 
+size_t IVFDumper::estimate_key_workspace(size_t rows, size_t block_rows,
+                                         const IndexMeta &meta) {
+  // The key and mapping columns are emitted separately. The wider keys
+  // share a batch with the records being read.
+  const auto batch = std::min(rows, kKeyBatch);
+  using Record = IVFBuildRecords::Record;
+  const size_t batch_bytes =
+      ailego::BudgetedAllocator<Record>::charge_bytes(batch) +
+      ailego::BudgetedAllocator<uint64_t>::charge_bytes(batch);
+  // Allow for one encoded row or a full block if transposition is possible.
+  // Input buffers are released before the key batch is allocated.
+  const bool transpose =
+      rows >= block_rows && meta.major_order() != IndexMeta::MO_ROW;
+  const auto scratch =
+      transpose ? IVFUtility::AlignedSize(block_rows, meta.element_size())
+                : meta.element_size();
+  const auto page_bytes =
+      ailego::MemoryLimitPool::workspace_buffer_charge(ailego::kVectorPageSize);
+  const auto read_bytes =
+      page_bytes + ailego::BudgetedAllocator<uint8_t>::charge_bytes(scratch);
+  return std::max(batch_bytes, read_bytes);
+}
+
+size_t IVFDumper::estimate_dump_workspace(size_t rows, size_t lists,
+                                          size_t block_rows,
+                                          const IndexMeta &meta) {
+  // The posting block and list metadata stay live through dump_key_column.
+  const auto block =
+      IVFUtility::AlignedSize(std::min(rows, block_rows), meta.element_size());
+  return ailego::BudgetedAllocator<InvertedListMeta>::charge_bytes(lists) +
+         ailego::BudgetedAllocator<uint8_t>::charge_bytes(block) +
+         ailego::BudgetedAllocator<uint64_t>::charge_bytes(block_rows) +
+         estimate_key_workspace(rows, block_rows, meta);
+}
+
 int IVFDumper::reserve_keys(size_t count, const std::string &prefix) {
-  if (key_records_) return key_records_->init(count, prefix);
+  if (key_records_)
+    return key_records_->init(
+        count, prefix, IVFBuildRecords::Order::kKeys,
+        estimate_key_workspace(count, block_vector_count_, meta_));
   keys_.reserve(count);
   return 0;
 }
