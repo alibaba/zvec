@@ -114,14 +114,14 @@ class DiskAnnReadReservation {
     swap(replacement_charge);
   }
 
-  template <typename T>
+  template <bool WaitForReclaim = true, typename T>
   void reserve(std::vector<T> &value, size_t count) {
     if (count <= value.capacity()) return;
     constexpr auto max_count = (std::numeric_limits<size_t>::max)() / sizeof(T);
     if (count > max_count) throw std::bad_alloc();
     DiskAnnReadReservation replacement_charge(workspace_);
     std::vector<T> replacement;
-    replacement_charge.allocate(count * sizeof(T), [&] {
+    replacement_charge.allocate<WaitForReclaim>(count * sizeof(T), [&] {
       replacement.reserve(count);
       return replacement.capacity() * sizeof(T);
     });

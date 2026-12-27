@@ -1715,8 +1715,7 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
     plan->pool = pool_;
     plan->owner = this;
 #if defined(__linux__) && !defined(__ANDROID__)
-    plan->native.ring_reads = DiskAnnReadVector<AlignedRead>(
-        DiskAnnReadAllocator(true));
+    plan->native.ring_memory = DiskAnnReadReservation(/*workspace=*/true);
 #endif
     plan->pages.reserve(occurrences);
     plan->pieces.reserve(occurrences);
@@ -1927,6 +1926,9 @@ int LinuxAlignedFileReader::submit(PendingBatch &batch,
   if (ctx->type == ailego::IOBackendType::kIoUring) {
     if (n_ops > ailego::kIoUringMaxBatch) return read_synchronously();
     try {
+      // A graph plan can hold cache claims. Copy retry descriptors only
+      // when immediately affordable, otherwise pread can use read_reqs.
+      batch.ring_memory.reserve<false>(batch.ring_reads, n_ops);
       batch.ring_reads.assign(read_reqs.begin(), read_reqs.end());
     } catch (const std::bad_alloc &) {
       return read_synchronously();
