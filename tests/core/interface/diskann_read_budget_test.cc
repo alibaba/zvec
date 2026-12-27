@@ -1010,6 +1010,58 @@ TEST_P(DiskAnnReadBudgetTest, GraphEvaluatesFilterOncePerExpandedNode) {
   ASSERT_EQ(0, index->close());
 }
 
+TEST_P(DiskAnnReadBudgetTest, SameThreadSwitchReleasesIdleReaderContexts) {
+  if (GetParam() != StorageType::kMMAP) GTEST_SKIP();
+  const auto param = parameters(false);
+  const auto path = (directory_ / "queries.index").string();
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+
+  auto &rss = ailego::MemoryLimitPool::get_instance();
+  using Budget = ailego::QueueResidentSampleTestPeer;
+  const bool background_running = Budget::pause_background(rss);
+  const auto restore_budget = ailego::ScopeGuard::Make([&] {
+    EXPECT_TRUE(rss.configure_process_rss_limit(0));
+    if (background_running) Budget::resume_background(rss);
+  });
+  ASSERT_TRUE(rss.configure_process_rss_limit(kHighRss));
+  std::array<Index::Pointer, 12> readers;
+  for (size_t i = 0; i < readers.size(); ++i) {
+    const auto copy = (directory_ / (std::to_string(i) + ".index")).string();
+    ASSERT_TRUE(std::filesystem::copy_file(path, copy));
+    readers[i] = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, readers[i]);
+    ASSERT_EQ(0, readers[i]->open(copy, {GetParam(), false, true}));
+  }
+
+  // Keep every reader open but leave room for only a few query workspaces.
+  ASSERT_TRUE(Budget::configure_headroom(rss, 128UL << 10));
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = 2;
+  query->list_size = 48;
+  const VectorData input{DenseVector{rows.data() + kDimension}};
+  for (bool ids_only : {false, true}) {
+    SCOPED_TRACE(ids_only);
+    for (size_t i = 0; i < readers.size(); ++i) {
+      SCOPED_TRACE(i);
+      if (ids_only) {
+        std::array<int64_t, 2> ids{-1, -1};
+        std::array<float, 2> scores{};
+        ASSERT_EQ(0, readers[i]->search_internal_ids(input, query, ids.data(),
+                                                     scores.data()));
+        EXPECT_EQ(1, ids.front());
+      } else {
+        SearchResult result;
+        ASSERT_EQ(0, readers[i]->search(input, query, &result));
+        ASSERT_EQ(2u, result.doc_list_.size());
+        EXPECT_EQ(1u, result.doc_list_.front().key());
+      }
+      Budget::refresh_rss(rss);
+    }
+  }
+  for (auto &reader : readers) ASSERT_EQ(0, reader->close());
+}
+
 TEST_P(DiskAnnReadBudgetTest, SameThreadSwitchRssRefusalAndRetry) {
   const auto param = parameters(false);
   const auto first_path = (directory_ / "first.index").string();

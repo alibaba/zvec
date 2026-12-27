@@ -269,9 +269,15 @@ void Index::reset_query_contexts(bool enabled) {
 }
 
 struct Index::ThreadQueryContexts {
-  // Only track cleanup here. Each reader owns its idle contexts, so close()
-  // can release them even if the worker never runs another query.
+  // Only IVF keeps an idle context per reader. DiskANN workspaces must
+  // yield their RSS reservations before another reader allocates its own.
+  std::weak_ptr<QueryContextRegistry> latest;
   std::vector<std::weak_ptr<QueryContextRegistry>> owners;
+
+  void release(const std::shared_ptr<QueryContextRegistry> &registry) {
+    std::lock_guard<std::mutex> lock(registry->mutex);
+    registry->idle.erase(std::this_thread::get_id());
+  }
 
   void track(const std::shared_ptr<QueryContextRegistry> &registry) {
     // A registry can survive a close/reopen with an empty idle map.
@@ -286,11 +292,9 @@ struct Index::ThreadQueryContexts {
   }
 
   ~ThreadQueryContexts() {
+    if (auto owner = latest.lock()) release(owner);
     for (auto &weak : owners) {
-      if (auto owner = weak.lock()) {
-        std::lock_guard<std::mutex> lock(owner->mutex);
-        owner->idle.erase(std::this_thread::get_id());
-      }
+      if (auto owner = weak.lock()) release(owner);
     }
   }
 };
@@ -307,6 +311,15 @@ Index::QueryContext::QueryContext(Index &index) : index_(index) {
     status_ = *context_ ? 0 : core::IndexError_Runtime;
     return;
   }
+  auto &cache = Index::thread_query_contexts();
+  if (auto previous = cache.latest.lock(); previous && previous != registry) {
+    cache.release(previous);
+  }
+  if (index_.param_.index_type == IndexType::kIVF) {
+    cache.latest.reset();
+  } else {
+    cache.latest = registry;
+  }
   {
     std::lock_guard<std::mutex> lock(registry->mutex);
     auto slot = registry->idle.find(std::this_thread::get_id());
@@ -322,13 +335,17 @@ Index::QueryContext::QueryContext(Index &index) : index_(index) {
 Index::QueryContext::~QueryContext() {
   const auto &registry = index_.query_contexts_;
   if (!reusable_ || !owned_ || !registry) return;
+  auto &cache = Index::thread_query_contexts();
+  const bool ivf = index_.param_.index_type == IndexType::kIVF;
+  // A nested query may have switched readers while this one was active.
+  if (!ivf && cache.latest.lock() != registry) return;
   try {
     std::lock_guard<std::mutex> lock(registry->mutex);
     auto &idle = registry->idle;
     const auto tid = std::this_thread::get_id();
     auto slot = idle.find(tid);
     if (slot == idle.end()) {
-      Index::thread_query_contexts().track(registry);
+      if (ivf) cache.track(registry);
       idle.emplace(tid, std::move(owned_));
     } else if (!slot->second) {
       slot->second = std::move(owned_);
