@@ -207,15 +207,20 @@ DiskAnnContext::Pointer DiskAnnContext::create_fetch_context(
   return nullptr;
 }
 
-int DiskAnnContext::ensure_sector_buffer(size_t sectors) try {
+int DiskAnnContext::ensure_sector_buffer(size_t sectors, bool optional) try {
   if (sectors == 0 || sectors > DiskAnnUtil::kMaxSectorReadNum)
     return IndexError_InvalidArgument;
   const size_t bytes = sectors * DiskAnnUtil::kSectorSize;
   if (bytes > sector_buffer_.size()) {
     // The previous batch is drained. Don't charge both beams during growth.
-    if (entity_->uses_buffer_pool()) sector_buffer_ = {};
-    ResizeDiskAnnReadBuffer(sector_buffer_, bytes, DiskAnnUtil::kSectorSize,
-                            entity_->uses_buffer_pool());
+    release_buffered_sectors();
+    if (optional && DiskAnnReadBudget(entity_->uses_buffer_pool()) ==
+                        ailego::AllocationBudget::kWorkspace) {
+      sector_buffer_.resize_optional(bytes, DiskAnnUtil::kSectorSize);
+    } else {
+      ResizeDiskAnnReadBuffer(sector_buffer_, bytes, DiskAnnUtil::kSectorSize,
+                              entity_->uses_buffer_pool());
+    }
   }
   return 0;
 } catch (const std::bad_alloc &) {

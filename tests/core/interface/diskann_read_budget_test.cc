@@ -37,10 +37,14 @@
 
 namespace {
 thread_local size_t refused_aligned_size = 0;
+thread_local size_t max_sector_bytes = SIZE_MAX;
 }  // namespace
 
 void *operator new(size_t size, std::align_val_t alignment) {
   if (refused_aligned_size && size == refused_aligned_size)
+    throw std::bad_alloc();
+  if (static_cast<size_t>(alignment) == zvec::core::DiskAnnUtil::kSectorSize &&
+      size > max_sector_bytes)
     throw std::bad_alloc();
   void *memory =
       ailego_aligned_malloc(size ? size : 1, static_cast<size_t>(alignment));
@@ -893,6 +897,122 @@ void OpenWithoutPageTable(const Index::Pointer &index,
 
 constexpr std::string_view kMedoidReadLog =
     "Loading centroid data from medoid vector data";
+
+TEST_P(DiskAnnReadBudgetTest, SmallerGraphReadsPreserveTheSearchFrontier) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  const auto path = (directory_ / "frontier.index").string();
+  const auto param = parameters(false, 32, 4);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317, 1024));
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+  const VectorData input{DenseVector{rows.data()}};
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = 5;
+  query->filter = std::make_shared<IndexFilter>();
+  std::vector<uint64_t> visits;
+  query->filter->set([&](uint64_t id) {
+    visits.push_back(id);
+    return id % 4 == 1;
+  });
+  SearchResult expected;
+  ASSERT_EQ(0, index->search(input, query, &expected));
+  ASSERT_EQ(query->topk, expected.doc_list_.size());
+  ASSERT_GT(visits.size(), 32u);
+  const auto expected_visits = visits;
+  ASSERT_EQ(0, index->close());
+
+  // Start with a fresh context. Even without any cache pages the remaining
+  // workspace can hold at most half of a 32-node frontier.
+  ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  constexpr size_t room = 16 * core::DiskAnnUtil::kSectorSize;
+  ASSERT_GT(pool.available(), room);
+  ailego::MemoryReservation pressure;
+  pressure.add(pool.available() - room);
+  const auto waits = pool.stats().capacity_waits;
+  visits.clear();
+  SearchResult actual;
+  ASSERT_EQ(0, index->search(input, query, &actual));
+  ASSERT_EQ(query->topk, actual.doc_list_.size());
+  EXPECT_EQ(expected_visits, visits);
+
+  // A refusal can still occur after estimating the available workspace.
+  // Require one node, then allow exactly one and retry the same frontier.
+  const auto restore =
+      ailego::ScopeGuard::Make([] { max_sector_bytes = SIZE_MAX; });
+  max_sector_bytes = 0;
+  SearchResult failed;
+  EXPECT_EQ(core::IndexError_NoMemory, index->search(input, query, &failed));
+  EXPECT_TRUE(failed.doc_list_.empty());
+  max_sector_bytes = core::DiskAnnUtil::kSectorSize;
+  visits.clear();
+  std::array<int64_t, 5> ids;
+  std::array<float, 5> scores;
+  ASSERT_EQ(
+      0, index->search_internal_ids(input, query, ids.data(), scores.data()));
+  EXPECT_EQ(expected_visits, visits);
+  EXPECT_EQ(waits, pool.stats().capacity_waits);
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const auto &doc = expected.doc_list_[i];
+    EXPECT_EQ(doc.key(), actual.doc_list_[i].key());
+    EXPECT_EQ(doc.score(), actual.doc_list_[i].score());
+    EXPECT_EQ(static_cast<int64_t>(doc.key()), ids[i]);
+    EXPECT_EQ(doc.score(), scores[i]);
+  }
+  ASSERT_EQ(0, index->close());
+}
+
+TEST_P(DiskAnnReadBudgetTest, IdleSearchContextReturnsGraphSectors) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  struct TestIndex : DiskAnnIndex {
+    using Index::init;
+    void check_idle_context() {
+      QueryContext idle(*this);
+      ASSERT_EQ(0, idle.status());
+      auto *ctx = dynamic_cast<core::DiskAnnContext *>(idle.get().get());
+      ASSERT_NE(nullptr, ctx);
+      EXPECT_EQ(0u, ctx->sector_buffer_size());
+      idle.keep_on_success(0);
+    }
+  };
+  const auto path = (directory_ / "idle_sectors.index").string();
+  const auto param = parameters(false, 32, 4);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317, 1024));
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, pool.init(384UL << 10));
+  auto index = std::make_shared<TestIndex>();
+  ASSERT_EQ(0, index->init(*param));
+  ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+  const size_t base = pool.external_used();
+  const VectorData input{DenseVector{rows.data()}};
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = 5;
+  const auto search = [&](std::array<uint64_t, 5> &ids) {
+    SearchResult result;
+    ASSERT_EQ(0, index->search(input, query, &result));
+    ASSERT_EQ(ids.size(), result.doc_list_.size());
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = result.doc_list_[i].key();
+  };
+  std::array<uint64_t, 5> expected;
+  ASSERT_NO_FATAL_FAILURE(search(expected));
+  // A smaller batch on the second thread could mask retained sectors.
+  const size_t idle = pool.external_used();
+  ASSERT_GT(idle, base);
+  ASSERT_NO_FATAL_FAILURE(index->check_idle_context());
+  std::thread other([&] {
+    std::array<uint64_t, 5> actual;
+    ASSERT_NO_FATAL_FAILURE(search(actual));
+    EXPECT_EQ(expected, actual);
+    index->check_idle_context();
+  });
+  other.join();
+  EXPECT_EQ(idle, pool.external_used());
+  ASSERT_EQ(0, index->close());
+  EXPECT_EQ(0u, pool.external_used());
+}
 
 TEST_P(DiskAnnReadBudgetTest, BufferedContextsStayWithTheirQueryThread) {
   if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();

@@ -221,7 +221,11 @@ class DiskAnnContext : public IndexContext,
     return coord_buffer_;
   }
 
-  int ensure_sector_buffer(size_t sectors);
+  int ensure_sector_buffer(size_t sectors, bool optional = false);
+
+  void release_buffered_sectors() {
+    if (entity_->uses_buffer_pool()) sector_buffer_ = {};
+  }
 
   inline void *sector_buffer() {
     return sector_buffer_.data();
