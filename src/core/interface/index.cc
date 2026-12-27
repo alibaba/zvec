@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -22,6 +23,7 @@
 #include <ailego/pattern/defer.h>
 #include <magic_enum/magic_enum.hpp>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
@@ -259,9 +261,82 @@ core::IndexContext::Pointer &Index::acquire_context() {
 
 // An idle context belongs to its index and thread. Active contexts
 // are owned by individual calls, including calls made from a query callback.
-struct Index::QueryContextRegistry {
+struct Index::QueryContextRegistry : ailego::EvictableBlockOwner {
+  using Queue = ailego::BlockEvictionQueue;
+  using Idle = std::map<std::thread::id, core::IndexContext::Pointer>;
   std::mutex mutex;
-  std::map<std::thread::id, core::IndexContext::Pointer> idle;
+  // Detach the entire cache without allocating inside an eviction callback.
+  std::unique_ptr<Idle> idle;
+  std::atomic<bool> registered{false};
+  std::atomic<size_t> membership{0};
+
+  ~QueryContextRegistry() override {
+    stop();
+  }
+
+  void stop() {
+    // Wait for eviction callbacks before closing the reader. Queue callbacks
+    // take mutex, so registration and retirement must run outside it.
+    if (!registered.exchange(false)) return;
+    Queue::get_instance().set_invalid(this);
+    membership.store(0);
+    clear();
+  }
+
+  void clear() {
+    std::unique_ptr<Idle> discarded;
+    std::lock_guard<std::mutex> lock(mutex);
+    discarded.swap(idle);
+  }
+
+  void keep(const Index &index, core::IndexContext::Pointer &owned) {
+    if (!registered.load() && index.is_diskann() && index.storage_ &&
+        index.storage_->vec_buffer_pool() &&
+        ailego::MemoryLimitPool::get_instance().capacity()) {
+      // set_valid is idempotent if two workers return for the first time.
+      Queue::get_instance().set_valid(this);
+      registered.store(true);
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!idle) idle = std::make_unique<Idle>();
+    auto &slot = (*idle)[std::this_thread::get_id()];
+    if (slot) return;
+    // One entry per index survives hot checkouts. A checked-out slot is
+    // empty, and its context belongs exclusively to the active query.
+    if (registered.load() && !membership.load()) {
+      auto &queue = Queue::get_instance();
+      const size_t version = queue.next_version();
+      membership.store(version);
+      if (!queue.add_single_block({version, version, this},
+                                  Queue::kProbationPriority)) {
+        membership.store(0);
+        return;
+      }
+    }
+    slot = std::move(owned);
+  }
+
+  bool is_dead_block(size_t key, size_t version) override {
+    return key != version || version != membership.load();
+  }
+
+  bool evict_block(size_t key) override {
+    std::unique_ptr<Idle> discarded;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (membership.load() != key) return false;
+      membership.store(0);
+      discarded.swap(idle);
+    }
+    return discarded &&
+           std::any_of(discarded->begin(), discarded->end(),
+                       [](const auto &entry) { return bool(entry.second); });
+  }
+
+  void eviction_requeue_failed(size_t key, size_t) override {
+    // Never strand idle workspace if the queue cannot keep its entry.
+    evict_block(key);
+  }
 };
 
 void Index::reset_query_contexts(bool enabled) {
@@ -274,7 +349,7 @@ struct Index::ThreadQueryContexts {
 
   void release(const std::shared_ptr<QueryContextRegistry> &registry) {
     std::lock_guard<std::mutex> lock(registry->mutex);
-    registry->idle.erase(std::this_thread::get_id());
+    if (registry->idle) registry->idle->erase(std::this_thread::get_id());
   }
 
   ~ThreadQueryContexts() {
@@ -301,8 +376,10 @@ Index::QueryContext::QueryContext(Index &index) : index_(index) {
   cache.latest = registry;
   {
     std::lock_guard<std::mutex> lock(registry->mutex);
-    auto slot = registry->idle.find(std::this_thread::get_id());
-    if (slot != registry->idle.end()) owned_ = std::move(slot->second);
+    if (registry->idle) {
+      auto slot = registry->idle->find(std::this_thread::get_id());
+      if (slot != registry->idle->end()) owned_ = std::move(slot->second);
+    }
   }
   try {
     status_ = owned_ ? 0 : index_.streamer_->create_context_with_status(owned_);
@@ -317,9 +394,7 @@ Index::QueryContext::~QueryContext() {
       Index::thread_query_contexts().latest.lock() != registry)
     return;
   try {
-    std::lock_guard<std::mutex> lock(registry->mutex);
-    auto &slot = registry->idle[std::this_thread::get_id()];
-    if (!slot) slot = std::move(owned_);
+    registry->keep(index_, owned_);
   } catch (const std::bad_alloc &) {
     // Reuse is optional. The result has already succeeded.
   }
@@ -902,7 +977,9 @@ int Index::flush_if_reopening_same_file(const std::string &file_path) {
   return flush();
 }
 
-Index::~Index() = default;
+Index::~Index() {
+  if (query_contexts_) query_contexts_->stop();
+}
 
 int Index::allocate_open_session(
     std::shared_ptr<std::atomic<bool>> *out) noexcept {
@@ -961,6 +1038,7 @@ int Index::close() {
   }
   // Invalidate any deferred merge borrow before tearing down streamer/storage.
   end_open_session();
+  if (query_contexts_) query_contexts_->stop();
   if (streamer_) {
     if (const int ret = streamer_->cleanup(); ailego_unlikely(ret != 0)) {
       LOG_ERROR("Failed to cleanup streamer");
@@ -975,10 +1053,7 @@ int Index::close() {
     context_list[context_index_].reset();
     context_index_ = std::numeric_limits<size_t>::max();
   }
-  if (query_contexts_) {
-    std::lock_guard<std::mutex> lock(query_contexts_->mutex);
-    query_contexts_->idle.clear();
-  }
+  if (query_contexts_) query_contexts_->clear();
   if (storage_) {
     if (const int ret = storage_->close(); ailego_unlikely(ret != 0)) {
       LOG_ERROR("Failed to close storage");
