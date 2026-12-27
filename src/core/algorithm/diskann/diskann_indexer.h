@@ -112,6 +112,9 @@ class DiskAnnIndexer {
   void reset_cache_storage();
   int cached_beam_search_impl(DiskAnnContext *ctx);
   AlignedRead node_read(diskann_id_t id, uint8_t *sector_buffer) const;
+  int reserve_read_batch(DiskAnnContext *ctx, size_t &count,
+                         size_t &batch_limit) const;
+  int exact_search(DiskAnnContext *ctx, const std::vector<diskann_key_t> *keys);
 
   DiskAnnEntity::Pointer entity_{};
   IndexStorage::Pointer storage_{};
