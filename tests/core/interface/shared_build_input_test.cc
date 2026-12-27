@@ -615,6 +615,72 @@ TEST_F(SharedBuildInputTest, IvfMergeFitsSmallBudgetForInt8AndInt4Flat) {
   }
 }
 
+TEST_F(SharedBuildInputTest, IvfMergePreservesDecodedFlatHoles) {
+  using namespace core_interface;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t dim = 16, count = 32, first_hole = 5;
+  for (auto type :
+       {QuantizerType::kInt8, QuantizerType::kInt4, QuantizerType::kFP16}) {
+    auto quantizer = std::make_shared<QuantizerParam>(type, false);
+    auto param = IVFIndexParamBuilder()
+                     .with_data_type(DataType::DT_FP32)
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_dimension(dim)
+                     .with_n_list(2)
+                     .with_n_iters(2)
+                     .with_quantizer_param(quantizer)
+                     .build();
+    for (uint32_t holes : {1u, 2u}) {
+      const auto name =
+          std::to_string(static_cast<int>(type)) + "-" + std::to_string(holes);
+      SCOPED_TRACE(name);
+      // Segment skips null vectors but keeps using the original document IDs.
+      auto source =
+          build_flat_source(directory_ / (name + ".flat"), dim, first_hole, 1.f,
+                            bp, false, true, quantizer);
+      for (uint32_t id = first_hole + holes; id < count; ++id) {
+        const auto row = make_row(dim, id, 1.f);
+        ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+      }
+      ASSERT_EQ(0, source->flush());
+      for (size_t room : {768UL << 10, 24UL << 20}) {
+        SCOPED_TRACE(room);
+        const auto dst = ailego::FileHelper::PathToUtf8(
+            directory_ / (name + "-" + std::to_string(room) + ".ivf"));
+        auto target = IndexFactory::CreateAndInitIndex(*param);
+        ASSERT_NE(nullptr, target);
+        ASSERT_EQ(0, target->open(dst, {bp, true}));
+        {
+          ailego::MemoryReservation filler;
+          reserve_all_except(&filler, room);
+          ASSERT_EQ(0, target->merge({source}, {}));
+        }
+        ASSERT_EQ(0, target->close());
+        ASSERT_EQ(0, target->open(dst, {bp, false, true}));
+        ASSERT_EQ(count, target->get_doc_count());
+        for (uint32_t id = 0; id < count; ++id) {
+          SCOPED_TRACE(id);
+          VectorDataBuffer actual;
+          ASSERT_EQ(0, target->fetch(id, &actual));
+          const auto &bytes =
+              std::get<DenseVectorBuffer>(actual.vector_buffer).data;
+          ASSERT_EQ(dim * sizeof(float), bytes.size());
+          std::array<float, dim> values;
+          std::memcpy(values.data(), bytes.data(), bytes.size());
+          const auto expected = id >= first_hole && id < first_hole + holes
+                                    ? std::vector<float>(dim, 0.f)
+                                    : make_row(dim, id, 1.f);
+          // Allow for requantization. Adjacent rows differ by 0.5.
+          for (uint32_t d = 0; d < dim; ++d)
+            EXPECT_NEAR(expected[d], values[d], 0.01f);
+        }
+        ASSERT_EQ(0, target->close());
+      }
+      ASSERT_EQ(0, source->close());
+    }
+  }
+}
+
 TEST_F(SharedBuildInputTest, IvfMergeBorrowsOpenFlatForTransformedMetrics) {
   using namespace core_interface;
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;

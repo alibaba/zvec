@@ -983,9 +983,10 @@ TEST(MergedProviderIndexHolderTest, BufferedIvfDecodesFilteredFlatRowsOnDemand) 
   auto source = std::make_shared<TestStreamer>(
       [](size_t) {
         return MakeProvider<IndexMeta::DT_FP16, ailego::Float16>(
-            {{4, 2.0F}, {9, 3.0F}, {22, 7.0F}});
+            {{4, 2.0F}, {9, 3.0F}, {UINT64_MAX, 0.0F}, {22, 7.0F}});
       },
-      std::make_shared<ProviderLifetimeStats>(), kDimension, IndexMeta::DT_FP16);
+      std::make_shared<ProviderLifetimeStats>(), kDimension,
+      IndexMeta::DT_FP16);
   source->set_name("FlatStreamer");
   auto quantizer = std::make_shared<Quantizer>();
   IndexMeta meta(IndexMeta::DT_FP32, kDimension);
@@ -1004,7 +1005,8 @@ TEST(MergedProviderIndexHolderTest, BufferedIvfDecodesFilteredFlatRowsOnDemand) 
                    IndexQueryMeta(IndexMeta::DT_FP32, kDimension)));
   ASSERT_EQ(0, reducer.feed_streamer_with_reformer(source, nullptr, quantizer));
   IndexFilter filter;
-  filter.set([](uint64_t key) { return key == 9; });
+  // A filtered Flat hole never needs a lookup and must not disable borrowing.
+  filter.set([](uint64_t key) { return key == 9 || key == UINT64_MAX; });
   ASSERT_EQ(0, reducer.reduce(filter));
   auto *merged =
       dynamic_cast<MergedProviderIndexHolder *>(builder->holder.get());

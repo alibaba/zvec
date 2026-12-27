@@ -2187,6 +2187,11 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         prev_kept = keep_item;
       }
       if (keep_item) {
+        // Flat holes have a physical row but no lookup key. Keep their
+        // positions by decoding the input through the sequential iterator.
+        if (source.allow_ordinal_decode && key == UINT64_MAX) {
+          source.allow_ordinal_decode = false;
+        }
         if (key > std::numeric_limits<uint32_t>::max()) {
           source.has_wide_keys = true;
         }
