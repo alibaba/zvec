@@ -2550,15 +2550,11 @@ bool MemoryLimitPool::try_charge_metadata_without_reclaim(size_t bytes) {
 bool MemoryLimitPool::try_charge_locked(size_t bytes,
                                         std::atomic<size_t> *counter,
                                         Backing backing) {
-  if (!bytes) return true;
-  if (!try_reserve_allocation(bytes, backing)) {
-    // Discard only idle backing; never call an eviction owner under its lock.
-    trim_free_buffers(bytes);
-    if (!try_reserve_allocation(bytes, backing)) return false;
-  }
-  counter->fetch_add(bytes, std::memory_order_relaxed);
-  bg_cv_.notify_one();
-  return true;
+  // Use the same pressure-gated wakeup as mandatory allocations. Only trim
+  // idle backing here: never wait or call an eviction owner under its lock.
+  if (try_charge_fixed_once(bytes, counter, backing, 0, nullptr)) return true;
+  trim_free_buffers(bytes);
+  return try_charge_fixed_once(bytes, counter, backing, 0, nullptr);
 }
 
 MemoryLimitPool::PendingAllocation::PendingAllocation(MemoryLimitPool &pool,

@@ -65,6 +65,28 @@ TEST_F(SharedMemoryBudgetTest, FailedAllocationRollsBackPendingAdmission) {
   EXPECT_EQ(0u, pool_.external_used());
 }
 
+TEST_F(SharedMemoryBudgetTest, OptionalScratchNotifiesOnlyUnderPressure) {
+  constexpr size_t bytes = 4096;
+  const auto initial = pool_.stats();
+  {
+    BudgetedAlignedBuffer scratch;
+    scratch.resize_optional(bytes, bytes);
+    EXPECT_EQ(initial.bg_charge_notifications,
+              pool_.stats().bg_charge_notifications);
+  }
+  const size_t remaining = pool_.capacity() - pool_.used() - bytes;
+  ASSERT_TRUE(pool_.try_charge_external(remaining));
+  auto release = ScopeGuard::Make([&] { pool_.release_external(remaining); });
+  const auto before = pool_.stats();
+  BudgetedAlignedBuffer scratch;
+  scratch.resize_optional(bytes, bytes);
+  EXPECT_GT(pool_.stats().bg_charge_notifications,
+            before.bg_charge_notifications);
+  BudgetedAlignedBuffer denied;
+  EXPECT_THROW(denied.resize_optional(bytes, bytes), std::bad_alloc);
+  EXPECT_EQ(before.capacity_waits, pool_.stats().capacity_waits);
+}
+
 TEST_F(SharedMemoryBudgetTest, AllocatorRefusalPreservesLiveVector) {
   BudgetedVector<uint64_t> values(16, 73);
   const auto *old = values.data();
