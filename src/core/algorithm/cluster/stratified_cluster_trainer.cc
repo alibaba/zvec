@@ -262,7 +262,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
     auto sample = std::make_shared<ClusterSample>();
     int ret = sample->collect(
         std::move(holder), train_sample_count,
-        cluster_params_.front().get_as_string(CLUSTER_TRAINING_STORAGE_PATH));
+        cluster_params_.front().get_as_string(CLUSTER_TRAINING_STORAGE_PATH),
+        cluster_params_.front().get_as_string(CLUSTER_DEFAULT_STORAGE_PATH));
     if (ret != 0) return ret;
     holder = std::move(sample);
     train_sample_count = 0;

@@ -2566,6 +2566,11 @@ Result<VectorColumnIndexer::Ptr> SegmentImpl::merge_vector_indexer(
   }
   s = vector_indexer->flush();
   CHECK_RETURN_STATUS_EXPECTED(s);
+  if (field.index_params()->type() == IndexType::FLAT &&
+      !vector_indexer->seal_read_only()) {
+    return tl::make_unexpected(
+        Status::InternalError("Failed to seal merged Flat index"));
+  }
 
   keep_output = true;
   return vector_indexer;
@@ -2866,6 +2871,9 @@ Status SegmentImpl::drop_vector_index(
   CHECK_RETURN_STATUS(s);
   s = new_vector_indexer->flush();
   CHECK_RETURN_STATUS(s);
+  if (!new_vector_indexer->seal_read_only()) {
+    return Status::InternalError("Failed to seal rebuilt Flat index");
+  }
 
   new_segment_meta->remove_vector_persisted_block(column);
 
@@ -6447,6 +6455,9 @@ Status SegmentImpl::finish_memory_components(
     vector_targets.reserve(memory_vector_indexers_.size());
   }
   for (auto &[column_name, indexer] : memory_vector_indexers_) {
+    if (!indexer->can_seal_read_only()) {
+      return Status::InternalError("Cannot seal vector index ", column_name);
+    }
     auto block_id = memory_vector_block_ids_.at(column_name);
     next_meta.add_persisted_block(BlockMeta{block_id,
                                             BlockType::VECTOR_INDEX,
@@ -6481,6 +6492,9 @@ Status SegmentImpl::finish_memory_components(
     quant_targets.reserve(quant_memory_vector_indexers_.size());
   }
   for (auto &[column_name, indexer] : quant_memory_vector_indexers_) {
+    if (!indexer->can_seal_read_only()) {
+      return Status::InternalError("Cannot seal vector index ", column_name);
+    }
     auto block_id = quant_memory_vector_block_ids_.at(column_name);
     next_meta.add_persisted_block(BlockMeta{block_id,
                                             BlockType::VECTOR_INDEX_QUANTIZE,
@@ -6511,6 +6525,12 @@ Status SegmentImpl::finish_memory_components(
   static_assert(noexcept(vector_indexers_.swap(*staged_vector_indexers)));
   static_assert(
       noexcept(quant_vector_indexers_.swap(*staged_quant_vector_indexers)));
+  // Both sets passed the seal check under the same exclusive lock. Seal
+  // only after staging succeeds so a retry never sees a partially sealed set.
+  for (const auto &entry : memory_vector_indexers_)
+    entry.second->seal_read_only();
+  for (const auto &entry : quant_memory_vector_indexers_)
+    entry.second->seal_read_only();
   persist_stores_.push_back(std::move(persist_store));
   segment_meta_->swap_block_meta(next_meta);
   persist_block_state_.swap(next_block_state);

@@ -207,56 +207,14 @@ int PqFastQuantizer::train(IndexHolder::Pointer holder, int thread_count) {
 // ---------------------------------------------------------------------------
 
 void PqFastQuantizer::quantize_data(const void *input, void *output) const {
-  uint8_t *code = reinterpret_cast<uint8_t *>(output);
+  PqRowEncoder encoder(*this);
+  encoder(input, output);
+}
+
+void PqFastQuantizer::encode_row(const void *vec, float vec_norm,
+                                 void *output) const {
+  auto *code = static_cast<uint8_t *>(output);
   const uint32_t elem_size = element_size();
-
-  // For Cosine: normalize FIRST (codebook is trained in normalized space);
-  // the original norm is stored after the PQ code for dequantize().
-  PqModel::Vector<uint8_t> norm_vec_storage(model_.allocator<uint8_t>());
-  float vec_norm = 0.0f;
-  const void *vec = input;
-
-  if (meta_.metric_name() == "Cosine") {
-    norm_vec_storage.resize(original_dim_ * elem_size);
-    std::memcpy(norm_vec_storage.data(), input, original_dim_ * elem_size);
-    switch (input_data_type_) {
-      case DataType::kFp16:
-        normalize_single(
-            reinterpret_cast<ailego::Float16 *>(norm_vec_storage.data()),
-            &vec_norm);
-        break;
-      case DataType::kFp32:
-        normalize_single(reinterpret_cast<float *>(norm_vec_storage.data()),
-                         &vec_norm);
-        break;
-      default:
-        break;
-    }
-    vec = norm_vec_storage.data();
-  }
-
-  // Zero-mean centering: subtract centroid before encoding.
-  PqModel::Vector<uint8_t> centered_vec_storage(model_.allocator<uint8_t>());
-  if (use_zero_mean_) {
-    centered_vec_storage.resize(original_dim_ * elem_size);
-    std::memcpy(centered_vec_storage.data(), vec, original_dim_ * elem_size);
-    switch (input_data_type_) {
-      case DataType::kFp16:
-        subtract_center(
-            reinterpret_cast<ailego::Float16 *>(centered_vec_storage.data()));
-        break;
-      case DataType::kFp32:
-        subtract_center(reinterpret_cast<float *>(centered_vec_storage.data()));
-        break;
-      default:
-        break;
-    }
-    vec = centered_vec_storage.data();
-  }
-
-  // OPQ: rotate last, mirroring train().
-  PqModel::Vector<float> rotated_vec_storage(model_.allocator<float>());
-  vec = model_.opq.apply(vec, &rotated_vec_storage);
 
   // Zero the packed code buffer first: nibble packing ORs codes in, and an
   // odd num_chunk leaves the last byte's high nibble as the (zero) pad.

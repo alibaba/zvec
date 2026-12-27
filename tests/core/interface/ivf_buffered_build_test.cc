@@ -1,0 +1,232 @@
+// Copyright 2025-present the zvec project
+// SPDX-License-Identifier: Apache-2.0
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <gtest/gtest.h>
+#include <zvec/ailego/utility/file_helper.h>
+#include <zvec/core/interface/index_factory.h>
+#include <zvec/core/interface/index_param_builders.h>
+#include "ailego/pattern/scope_guard.h"
+#include "algorithm/ivf/ivf_builder.h"
+#include "algorithm/ivf/ivf_params.h"
+#include "algorithm/ivf/ivf_streamer.h"
+#include "interface/indexes/buffered_input.h"
+#include "utility/utility_params.h"
+#include "../../ailego/buffer/pool_payload_budget.h"
+
+namespace zvec::core_interface {
+namespace {
+
+TEST(IVFBufferedBuildTest, LabelWindowLeavesRoomForBufferedInput) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr size_t count = 2048;
+  constexpr size_t dim = 128;
+  core::IndexMeta meta;
+  meta.set_meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto input = std::make_shared<BufferedInput>(
+      core::IndexQueryMeta(core::IndexMeta::DT_FP32, dim), "./ivf-window");
+  std::vector<float> row(dim);
+  for (uint32_t i = 0; i < count; ++i) {
+    row[0] = static_cast<float>(i);
+    ASSERT_EQ(0, input->add(i, row.data()));
+  }
+  ASSERT_EQ(0, input->prepare());
+  ailego::Params params;
+  params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
+  params.set(core::PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
+  core::IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(meta, params));
+  auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+  ASSERT_EQ(0, builder.train(threads, input));
+
+  // A full copy window would fit after the label tables, but would leave
+  // no room for the iterator to read even the first row.
+  auto &queue = ailego::BlockEvictionQueue::get_instance();
+  for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(pool.capacity());
+  const size_t room =
+      ailego::BudgetedAllocator<core::IVFBuildRecords::Record>::charge_bytes(
+          count) +
+      ailego::BudgetedAllocator<size_t>::charge_bytes(5) +
+      ailego::MemoryLimitPool::workspace_buffer_charge(count *
+                                                       input->element_size());
+  ASSERT_GT(pool.available(), room);
+  ailego::MemoryReservation pressure;
+  pressure.add(pool.available() - room);
+  const int ret = builder.build(threads, input);
+  EXPECT_EQ(0, input->status());
+  ASSERT_EQ(0, ret);
+  EXPECT_EQ(count, builder.stats().built_count());
+}
+
+TEST(IVFBufferedBuildTest, FlushWhilePublishedReaderAwaitsRetry) {
+  class ReopenProbe : public IVFIndex {
+   public:
+    using Index::init;
+    int set_header_offset(int64_t offset) {
+      ailego::Params params;
+      params.set(core::BUFFER_READ_STORAGE_HEADER_OFFSET, offset);
+      return storage_->init(params);
+    }
+  };
+
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(8UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto file = std::string("ivf-reopen-") + std::to_string(stamp);
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+    EXPECT_FALSE(ec);
+  });
+  auto param = IVFIndexParamBuilder()
+                   .with_dimension(8)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_n_list(2)
+                   .with_n_iters(2)
+                   .build();
+  auto probe = std::make_shared<ReopenProbe>();
+  ASSERT_EQ(0, probe->init(*param));
+  Index::Pointer index = probe;
+  ASSERT_EQ(
+      0, index->open(file, {StorageOptions::StorageType::kBufferPool, true}));
+  for (uint32_t i = 0; i < 32; ++i) {
+    float row[8] = {static_cast<float>(i), 1, 2, 3, 4, 5, 6, 7};
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row}}, i));
+  }
+
+  // Fail the reader open after publication, independently of pool size.
+  ASSERT_EQ(0, probe->set_header_offset(1LL << 30));
+  ASSERT_NE(0, index->train());
+  ASSERT_TRUE(std::filesystem::exists(file));
+  ASSERT_FALSE(index->is_trained());
+  ASSERT_EQ(32u, index->get_doc_count());
+  EXPECT_EQ(core::IndexError_NoReady, index->flush());
+  ASSERT_EQ(0, probe->set_header_offset(0));
+  {
+    ailego::MemoryReservation filler;
+    filler.add(pool.available());
+    EXPECT_EQ(core::IndexError_NoMemory, index->train());
+    EXPECT_FALSE(index->is_trained());
+    EXPECT_EQ(32u, index->get_doc_count());
+  }
+  ASSERT_EQ(0, index->train());
+  EXPECT_EQ(32u, index->get_doc_count());
+  EXPECT_EQ(0, index->flush());
+  EXPECT_EQ(0, index->close());
+
+  auto reader = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, reader);
+  const StorageOptions options{StorageOptions::StorageType::kBufferPool, false,
+                               true};
+  {
+    ailego::MemoryReservation filler;
+    filler.add(pool.available());
+    EXPECT_EQ(core::IndexError_NoMemory, reader->open(file, options));
+  }
+  ASSERT_EQ(0, reader->open(file, options));
+  EXPECT_EQ(32u, reader->get_doc_count());
+  EXPECT_EQ(0, reader->close());
+}
+
+TEST(IVFBufferedBuildTest, ExternalLabelSortPreservesOriginalVectorOrder) {
+  using Storage = StorageOptions::StorageType;
+  static constexpr uint32_t kDim = 8;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  const size_t metadata =
+      ailego::PoolPayloadBudget::storage_metadata_bytes(4096);
+  ASSERT_EQ(0, pool.init(4 * metadata + 128 * 1024));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  // Cross both one and two merge passes, including an incomplete last run.
+  for (bool packed : {false, true}) {
+    SCOPED_TRACE(packed);
+    const uint32_t rows = packed ? 8195 : 4099;
+    auto builder =
+        IVFIndexParamBuilder()
+            .with_dimension(kDim)
+            .with_metric_type(packed ? MetricType::kCosine : MetricType::kL2sq)
+            .with_data_type(DataType::DT_FP32)
+            .with_n_list(8)
+            .with_n_iters(2);
+    if (packed) {
+      // Packed PQ4 retains the original FP32 vectors for refinement.
+      PqQuantizerParam pq(2, 4);
+      pq.fast_scan = true;
+      builder.with_quantizer_param(pq);
+    }
+    auto param = builder.build();
+    const auto stamp =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path =
+        std::string("ivf-external-labels-") + std::to_string(stamp);
+    const auto directory = std::filesystem::path(path);
+    ASSERT_TRUE(std::filesystem::create_directory(directory));
+    auto cleanup = ailego::ScopeGuard::Make([&] {
+      std::error_code ec;
+      std::filesystem::remove_all(directory, ec);
+      EXPECT_FALSE(ec);
+    });
+    const auto file = ailego::FileHelper::PathToUtf8(directory / "index");
+    auto writer = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, writer);
+    ASSERT_EQ(0, writer->open(file, {Storage::kBufferPool, true}));
+    auto fill = [](uint32_t i, float *row) {
+      row[0] = static_cast<float>(i + 1) / 16384.0f;
+      for (uint32_t d = 1; d < kDim; ++d)
+        row[d] = static_cast<float>((i * 17 + d * 31) % 1009) / 1024.0f;
+    };
+    float row[kDim];
+    for (uint32_t i = 0; i < rows; ++i) {
+      fill(i, row);
+      ASSERT_EQ(0, writer->add(VectorData{DenseVector{row}}, 2 * (rows - i)));
+    }
+    ASSERT_EQ(0, writer->train());
+    EXPECT_EQ(rows, writer->get_doc_count());
+    ASSERT_EQ(0, writer->close());
+    writer.reset();
+    for (auto mode : {Storage::kMMAP, Storage::kBufferPool}) {
+      auto reader = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, reader);
+      ASSERT_EQ(0, reader->open(file, {mode, false, true}));
+      if (packed) {
+        const auto streamer = std::static_pointer_cast<core::IVFStreamer>(
+            reader->index_searcher());
+        ASSERT_TRUE(streamer->quantizer());
+        EXPECT_EQ(mode == Storage::kBufferPool
+                      ? ailego::AllocationBudget::kWorkspace
+                      : ailego::AllocationBudget::kHeap,
+                  streamer->quantizer()->memory_policy());
+      }
+      for (uint32_t i = 0; i < rows; ++i) {
+        VectorDataBuffer result;
+        ASSERT_EQ(0, reader->fetch(2 * (rows - i), &result));
+        const auto &bytes =
+            std::get<DenseVectorBuffer>(result.vector_buffer).data;
+        fill(i, row);
+        ASSERT_EQ(sizeof(row), bytes.size());
+        ASSERT_EQ(0, std::memcmp(row, bytes.data(), sizeof(row))) << i;
+      }
+      ASSERT_EQ(0, reader->close());
+    }
+    ASSERT_TRUE(std::filesystem::remove(directory / "index"));
+    EXPECT_TRUE(std::filesystem::is_empty(directory));
+    EXPECT_EQ(0u, pool.used());
+  }
+}
+
+}  // namespace
+}  // namespace zvec::core_interface

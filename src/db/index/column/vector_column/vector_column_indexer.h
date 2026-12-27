@@ -57,6 +57,14 @@ class VectorColumnIndexer {
 
   Status flush();
 
+  bool can_seal_read_only() const noexcept {
+    return index && index->can_seal_read_only();
+  }
+
+  bool seal_read_only() noexcept {
+    return index && index->seal_read_only();
+  }
+
   // Close will call Flush()
   Status close();
 

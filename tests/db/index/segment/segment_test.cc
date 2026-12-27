@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <unordered_map>
 #include <ailego/pattern/scope_guard.h>
 #include <arrow/array/array_binary.h>
 #include <arrow/io/file.h>
@@ -213,6 +214,54 @@ TEST_P(SegmentTest, InsertScalarTypes) {
   ASSERT_TRUE(segment != nullptr);
 }
 
+TEST_P(SegmentTest, RebuiltFlatIsSealedBeforeNextIvfBuild) {
+  const std::string column = "dense_fp32";
+  CollectionSchema schema(col_name_);
+  schema.add_field(std::make_shared<FieldSchema>(
+      column, DataType::VECTOR_FP32, 16, false,
+      std::make_shared<FlatIndexParams>(MetricType::IP)));
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, schema, 0, 0, id_map_, delete_store_, version_manager_,
+      options_, 0, 64);
+  ASSERT_NE(nullptr, segment);
+  ASSERT_TRUE(segment->flush().ok());
+
+  auto create_ivf = [&](MetricType metric, QuantizeType quantize) {
+    auto params =
+        std::make_shared<IVFIndexParams>(metric, 4, 2, false, quantize);
+    SegmentMeta::Ptr meta;
+    std::unordered_map<std::string, VectorColumnIndexer::Ptr> raw, quantized;
+    auto status = segment->create_vector_index(column, params, 1, &meta, &raw,
+                                               &quantized);
+    ASSERT_TRUE(status.ok()) << status.message();
+    schema.get_vector_field(column)->set_index_params(params);
+    ASSERT_TRUE(
+        segment->reload_vector_index(schema, meta, raw, quantized).ok());
+  };
+
+  // Changing the metric for a quantized index forces a new raw Flat block.
+  ASSERT_NO_FATAL_FAILURE(create_ivf(MetricType::L2, QuantizeType::FP16));
+  for (bool drop : {false, true}) {
+    SCOPED_TRACE(drop ? "drop_index" : "need_flat_rebuild");
+    if (drop) {
+      SegmentMeta::Ptr meta;
+      std::unordered_map<std::string, VectorColumnIndexer::Ptr> raw;
+      ASSERT_TRUE(segment->drop_vector_index(column, &meta, &raw).ok());
+      schema.get_vector_field(column)->set_index_params(
+          DefaultVectorIndexParams);
+      ASSERT_TRUE(segment->reload_vector_index(schema, meta, raw).ok());
+    }
+    auto blocks = segment->get_vector_indexer(column);
+    ASSERT_EQ(1u, blocks.size());
+    ASSERT_EQ(IndexType::FLAT,
+              blocks.front()->field_schema().index_params()->type());
+    EXPECT_EQ(core::IndexError_Runtime,
+              blocks.front()->debug_get_index()->flush());
+    ASSERT_NO_FATAL_FAILURE(
+        create_ivf(MetricType::IP, QuantizeType::UNDEFINED));
+  }
+}
+
 TEST_P(SegmentTest, InsertVectorTypes) {
   auto tmp_schema = test::TestHelper::CreateSchemaWithVectorIndex(
       false, col_name_,
@@ -226,6 +275,18 @@ TEST_P(SegmentTest, InsertVectorTypes) {
         col_path_, *tmp_schema, 0, 0, id_map_, delete_store_, version_manager_,
         options_, 0, doc_count);
     ASSERT_TRUE(segment != nullptr);
+    ASSERT_TRUE(segment->flush().ok());
+    auto doc = test::TestHelper::CreateDoc(0, *tmp_schema);
+    const auto row = doc.get<std::vector<float>>("dense_fp32").value();
+    const core_interface::VectorData input{
+        core_interface::DenseVector{row.data()}};
+    for (const auto &blocks :
+         {segment->get_vector_indexer("dense_fp32"),
+          segment->get_quant_vector_indexer("dense_fp32")}) {
+      ASSERT_FALSE(blocks.empty());
+      EXPECT_EQ(core::IndexError_Runtime,
+                blocks.front()->debug_get_index()->add(input, 0));
+    }
   }
 
   // Open

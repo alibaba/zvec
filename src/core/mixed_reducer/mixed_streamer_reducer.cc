@@ -200,13 +200,13 @@ int MixedStreamerReducer::feed_streamer_with_reformer(
     IndexStreamer::Pointer streamer, const IndexReformer::Pointer reformer,
     const std::shared_ptr<zvec::turbo::Quantizer> &quantizer) {
   return feed_streamer_with_reformer_session(std::move(streamer), reformer,
-                                             quantizer, nullptr);
+                                             quantizer, {});
 }
 
 int MixedStreamerReducer::feed_streamer_with_reformer_session(
     IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
     const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
-    const std::shared_ptr<const std::atomic<bool>> &session_active) {
+    const SourceSession &session) {
   if (!(state_ == STATE_STREAMER_SET || state_ == STATE_FEED)) {
     LOG_ERROR("Set target streamer or feed before feed");
     return IndexError_Uninitialized;
@@ -266,7 +266,7 @@ int MixedStreamerReducer::feed_streamer_with_reformer_session(
   streamers_.push_back(streamer);
   source_streamers_reformers_.push_back(reformer);
   source_streamers_quantizers_.push_back(quantizer);
-  source_streamers_sessions_.push_back(session_active);
+  source_streamers_sessions_.push_back(session);
 
   state_ = STATE_FEED;
   return 0;
@@ -771,12 +771,26 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
   std::vector<MergedProviderIndexHolder::Source> sources;
   sources.reserve(streamers_.size());
 
+  // One ordinal reader covers every source. Enabling deferred decoding for a
+  // read-only source would also re-read any writable siblings on dump retry.
+  const bool buffered_ivf = prefer_ordinal_input && budget_build_input &&
+                            target_builder_->name() == "IVFBuilder";
+  const bool immutable =
+      buffered_ivf && std::all_of(source_streamers_sessions_.begin(),
+                                  source_streamers_sessions_.end(),
+                                  [](const auto &s) { return s.read_only; });
+  const auto &metric = target_streamer_->meta().metric_name();
+  const bool snapshot_transform =
+      buffered_ivf && !immutable &&
+      (metric == "InnerProduct" || metric == "Cosine");
+
   for (size_t i = 0; i < streamers_.size(); ++i) {
     MergedProviderIndexHolder::Source source;
     source.owner = streamers_[i];
     source.reformer = source_streamers_reformers_[i];
     source.quantizer = source_streamers_quantizers_[i];
-    source.session_active = source_streamers_sessions_[i];
+    const auto &session = source_streamers_sessions_[i];
+    source.session_active = session.active;
     const auto &meta = streamers_[i]->meta();
     source.provider_meta = IndexQueryMeta{
         meta.meta_type(),
@@ -793,6 +807,13 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
             ? source.quantizer->type() != turbo::QuantizeType::kFp32 ||
                   meta.extra_meta_size() != 0
             : source.reformer != nullptr;
+    // Transformed centroids must be paired with the rows used for assignment.
+    source.require_snapshot = snapshot_transform;
+    source.allow_ordinal_decode =
+        source.need_revert && immutable &&
+        source.owner->name() == "FlatStreamer" && source.quantizer &&
+        (source.quantizer->type() == turbo::QuantizeType::kFp32 ||
+         source.quantizer->type() == turbo::QuantizeType::kFp16);
     sources.emplace_back(std::move(source));
   }
 

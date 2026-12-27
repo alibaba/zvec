@@ -23,6 +23,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/common/pq_training_samples.h>
+#include <turbo/quantizer/fp16_quantizer/fp16_quantizer.h>
 #include <turbo/quantizer/fp32_quantizer/fp32_quantizer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/internal/platform.h>
@@ -278,6 +279,7 @@ class BlockReadProvider final : public IndexProvider {
 
 class TestStreamer final : public IndexStreamer {
  public:
+  using IndexStreamer::set_name;
   using ProviderFactory =
       std::function<IndexProvider::Pointer(size_t create_count)>;
 
@@ -964,6 +966,75 @@ TEST(MergedProviderIndexHolderTest, PlainTurboFp32KeepsOrdinalReads) {
   EXPECT_EQ(1u, key);
   ASSERT_NE(nullptr, data);
   EXPECT_FLOAT_EQ(1.0F, static_cast<const float *>(data)[0]);
+}
+
+TEST(MergedProviderIndexHolderTest, BufferedIvfDecodesFilteredFlatRowsOnDemand) {
+  class Quantizer : public turbo::Fp16Quantizer {
+   public:
+    int dequantize(const void *in, const IndexQueryMeta &meta,
+                   std::string *out) const override {
+      if (error) return error;
+      return Fp16Quantizer::dequantize(in, meta, out);
+    }
+    int error{0};
+  };
+  RestoreTestBudget restore;
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
+  auto source = std::make_shared<TestStreamer>(
+      [](size_t) {
+        return MakeProvider<IndexMeta::DT_FP16, ailego::Float16>(
+            {{4, 2.0F}, {9, 3.0F}, {22, 7.0F}});
+      },
+      std::make_shared<ProviderLifetimeStats>(), kDimension, IndexMeta::DT_FP16);
+  source->set_name("FlatStreamer");
+  auto quantizer = std::make_shared<Quantizer>();
+  IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ASSERT_EQ(0, quantizer->init(meta, {}));
+  auto builder = std::make_shared<RetainingTestBuilder>("IVFBuilder");
+  ailego::ThreadPool pool(1, false);
+  MixedStreamerReducer reducer;
+  ailego::Params params;
+  params.set(PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS, 1);
+  params.set(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT, true);
+  ASSERT_EQ(0, reducer.init(params));
+  reducer.set_thread_pool(&pool);
+  ASSERT_EQ(0, reducer.set_target_streamer_wiht_info(
+                   builder, source, nullptr, nullptr,
+                   IndexQueryMeta(IndexMeta::DT_FP32, kDimension)));
+  ASSERT_EQ(0, reducer.feed_streamer_with_reformer_session(
+                   source, nullptr, quantizer, {nullptr, /*read_only=*/true}));
+  IndexFilter filter;
+  filter.set([](uint64_t key) { return key == 9; });
+  ASSERT_EQ(0, reducer.reduce(filter));
+  auto *merged =
+      dynamic_cast<MergedProviderIndexHolder *>(builder->holder.get());
+  ASSERT_NE(nullptr, merged);
+  ASSERT_EQ(2u, merged->count());
+  OrdinalAccessHolder::Reader::Pointer first, second;
+  ASSERT_EQ(0, merged->create_ordinal_reader(&first));
+  ASSERT_EQ(0, merged->create_ordinal_reader(&second));
+  uint64_t key = 42;
+  const void *a = nullptr;
+  const void *b = nullptr;
+  ASSERT_EQ(0, first->read(1, &key, &a));
+  EXPECT_EQ(1u, key);
+  ASSERT_EQ(0, second->read(0, &key, &b));
+  EXPECT_EQ(0u, key);
+  EXPECT_FLOAT_EQ(7.0F, static_cast<const float *>(a)[0]);
+  EXPECT_FLOAT_EQ(2.0F, static_cast<const float *>(b)[0]);
+  first->reset();
+  quantizer->error = IndexError_NoMemory;
+  EXPECT_EQ(IndexError_NoMemory, first->read(0, &key, &a));
+  EXPECT_EQ(nullptr, a);
+  EXPECT_EQ(0, merged->status());
+  quantizer->error = 0;
+  ASSERT_EQ(0, first->read(1, &key, &a));
+  EXPECT_FLOAT_EQ(7.5F, static_cast<const float *>(a)[1]);
+  quantizer->error = IndexError_ReadData;
+  EXPECT_EQ(IndexError_ReadData, first->read(0, &key, &a));
+  EXPECT_EQ(nullptr, a);
+  EXPECT_EQ(IndexError_ReadData, merged->status());
 }
 
 TEST(MergedProviderIndexHolderTest, QuantizerDecodeFailuresPropagate) {
