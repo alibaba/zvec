@@ -1043,6 +1043,64 @@ TEST_P(DiskAnnReadBudgetTest, GraphReadsLeaveRoomForCandidateVectors) {
   ASSERT_EQ(0, index->close());
 }
 
+TEST_P(DiskAnnReadBudgetTest, GraphReadsLeaveRoomForResultHeapGrowth) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  constexpr uint32_t dimension = 768;
+  constexpr size_t count = 300;
+  const auto path = (directory_ / "graph_heap.index").string();
+  const auto param = parameters(false, dimension);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const VectorData input{DenseVector{rows.data()}};
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = count;
+  query->fetch_vector = true;
+  ASSERT_EQ(0, index->open(path, {GetParam(), false, true}));
+  SearchResult expected;
+  ASSERT_EQ(0, index->search(input, query, &expected));
+  ASSERT_EQ(count, expected.doc_list_.size());
+  ASSERT_EQ(0, index->close());
+
+  // Leave enough room for 300 results and small reads. At a heap growth
+  // boundary the old and new entries must coexist before reading the graph.
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  for (bool fetch : {false, true}) {
+    SCOPED_TRACE(fetch);
+    ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+    query->fetch_vector = fetch;
+    const size_t room =
+        (96UL << 10) + (fetch ? count * dimension * sizeof(float) : 0);
+    ASSERT_GT(pool.available(), room);
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.available() - room);
+    const auto waits = pool.stats().capacity_waits;
+    if (fetch) {
+      SearchResult actual;
+      ASSERT_EQ(0, index->search(input, query, &actual));
+      ASSERT_EQ(count, actual.doc_list_.size());
+      for (size_t i = 0; i < count; ++i) {
+        const auto &doc = expected.doc_list_[i];
+        EXPECT_EQ(doc.key(), actual.doc_list_[i].key());
+        EXPECT_EQ(doc.score(), actual.doc_list_[i].score());
+        EXPECT_EQ(doc.vector_string(), actual.doc_list_[i].vector_string());
+      }
+    } else {
+      std::array<int64_t, count> ids;
+      std::array<float, count> scores;
+      ASSERT_EQ(0, index->search_internal_ids(input, query, ids.data(),
+                                              scores.data()));
+      for (size_t i = 0; i < count; ++i) {
+        EXPECT_EQ(static_cast<int64_t>(expected.doc_list_[i].key()), ids[i]);
+        EXPECT_EQ(expected.doc_list_[i].score(), scores[i]);
+      }
+    }
+    EXPECT_EQ(waits, pool.stats().capacity_waits);
+    ASSERT_EQ(0, index->close());
+  }
+}
+
 TEST_P(DiskAnnReadBudgetTest, IdleSearchContextReturnsGraphSectors) {
   if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
   struct TestIndex : DiskAnnIndex {

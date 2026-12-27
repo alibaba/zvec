@@ -131,11 +131,59 @@ void DiskAnnContext::prepare_vector_candidates() {
   }
 }
 
+void DiskAnnContext::prepare_result_capacity(size_t eligible,
+                                             size_t beam_bytes) {
+  if (!eligible || topk_heap_.full()) return;
+  const size_t limit = topk_heap_.limit();
+  const size_t size = topk_heap_.size();
+  const size_t target = size + std::min(eligible, limit - size);
+  auto &entries = topk_heap_.mutable_container();
+  const bool vectors = use_vector_candidates();
+  if (target <= entries.capacity() &&
+      (!vectors || target <= candidate_vectors_.size()))
+    return;
+
+  // A reallocation needs the whole new array while the old one is live.
+  // Grow geometrically only with spare room for another beam, which also
+  // bounds this hop's vector data. Each allocation still needs admission.
+  size_t room = ailego::MemoryLimitPool::get_instance().prefetch_available();
+  const auto growth = [&](const auto &array) {
+    if (target <= array.capacity()) return target;
+    const size_t capacity =
+        std::max(target, std::min(limit, 2 * array.capacity()));
+    room -= std::min(room, array.get_allocator().charge_bytes(capacity));
+    return capacity;
+  };
+  const size_t entry_count = growth(entries);
+  const size_t slot_count = vectors ? growth(candidate_vectors_) : 0;
+  const auto prepare = [&](size_t heap_count, size_t vector_count) {
+    entries.reserve(heap_count);
+    if (vectors) {
+      candidate_vectors_.reserve(vector_count);
+      ensure_vector_slots(target);
+    }
+  };
+  if (room >= beam_bytes) {
+    try {
+      prepare(entry_count, slot_count);
+      return;
+    } catch (const std::bad_alloc &) {
+      // Another query may have consumed the estimated headroom.
+    }
+  }
+
+  // The previous reads have drained. Give even the last sector back before
+  // attempting the minimum growth, then size reads from the remaining room.
+  release_buffered_sectors();
+  prepare(target, target);
+}
+
 void DiskAnnContext::ensure_vector_slots(size_t count) {
   while (candidate_vectors_.size() < count) {
-    auto &candidate =
-        candidate_vectors_.emplace_back(entity_->uses_buffer_pool());
+    // Only publish a complete slot, so a refused allocation can be retried.
+    VectorCandidate candidate(entity_->uses_buffer_pool());
     candidate.memory.resize(candidate.bytes, element_size_);
+    candidate_vectors_.push_back(std::move(candidate));
   }
 }
 

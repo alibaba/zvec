@@ -1540,20 +1540,10 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
       }
     }
 
-    // Every eligible node fills a free heap slot. Replacements reuse their
-    // slots, so charge just this hop's growth before sizing the graph reads.
-    if (buffer_backed_ && ctx->use_vector_candidates() && eligible &&
-        !topk_heap.full()) {
-      const size_t growth =
-          std::min(eligible, topk_heap.limit() - topk_heap.size());
-      // Reuse the drained buffer when there is room for another full beam.
-      // Otherwise let the new slots take priority over optional sectors.
-      if (ctx->sector_buffer_size() > node_bytes &&
-          ailego::MemoryLimitPool::get_instance().prefetch_available() <
-              effective_beam_width * node_bytes)
-        ctx->release_buffered_sectors();
-      ctx->ensure_vector_slots(topk_heap.size() + growth);
-    }
+    // Heap entries are required even for ID-only queries. Replacements
+    // reuse existing entries and vector slots.
+    if (buffer_backed_ && !ctx->group_by_search())
+      ctx->prepare_result_capacity(eligible, effective_beam_width * node_bytes);
 
     // Select candidates and evaluate filters once per hop. Only split the
     // physical reads, even when expanding a node changes the candidate queue.

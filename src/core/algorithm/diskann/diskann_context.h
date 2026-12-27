@@ -370,6 +370,7 @@ class DiskAnnContext : public IndexContext,
   }
 
   void topk_to_result(uint32_t idx);
+  void prepare_result_capacity(size_t eligible, size_t beam_bytes);
   void ensure_vector_slots(size_t count);
   void emplace_vector_candidate(diskann_id_t id, float score, const void *src);
   void release_candidates() {
