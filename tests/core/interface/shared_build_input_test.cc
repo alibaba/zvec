@@ -235,6 +235,55 @@ TEST_F(SharedBuildInputTest, FailedMergePreservesDirectInputAndRetriesCleanly) {
   verify_reopened(*ivf_param, dst, bp, kDim, kCount, 10.0F);
 }
 
+TEST_F(SharedBuildInputTest, IvfMergeFitsSmallBudgetAcrossSortRunBoundary) {
+  using namespace core_interface;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr uint32_t dim = 4;
+  auto param = IVFIndexParamBuilder()
+                   .with_data_type(DataType::DT_FP32)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_dimension(dim)
+                   .with_n_list(1)
+                   .with_n_iters(1)
+                   .build();
+  auto query = IVFQueryParamBuilder().with_nprobe(1).with_topk(1).build();
+  for (auto mode : {bp, mmap}) {
+    for (uint32_t rows : {4095u, 4096u, 4097u}) {
+      const auto name = std::to_string(rows) + (mode == bp ? "-bp" : "-mmap");
+      SCOPED_TRACE(name);
+      const auto dst = directory_ / (name + ".ivf");
+      for (bool overwrite : {false, true}) {
+        SCOPED_TRACE(overwrite);
+        const float base = overwrite ? 50.f : 10.f;
+        auto src = build_flat_source(
+            directory_ / (name + (overwrite ? "-new.flat" : ".flat")), dim,
+            rows, base, mode);
+        auto target = IndexFactory::CreateAndInitIndex(*param);
+        ASSERT_EQ(
+            0, target->open(ailego::FileHelper::PathToUtf8(dst), {bp, true}));
+        {
+          // Both record tables fit alongside the dump workspace, even when
+          // the input is one row larger than a 64 KiB sort run.
+          ailego::MemoryReservation filler;
+          reserve_all_except(&filler, 768UL << 10);
+          ASSERT_EQ(0, target->merge({src}, {}));
+        }
+        ASSERT_EQ(0, src->close());
+        const auto row = make_row(dim, 0, base);
+        SearchResult result;
+        ASSERT_EQ(0, target->search(VectorData{DenseVector{row.data()}}, query,
+                                    &result));
+        ASSERT_EQ(1u, result.doc_list_.size());
+        EXPECT_EQ(0u, result.doc_list_.front().key());
+        EXPECT_FLOAT_EQ(0.f, result.doc_list_.front().score());
+        ASSERT_EQ(0, target->close());
+        verify_reopened(*param, dst, bp, dim, rows, base);
+      }
+    }
+  }
+}
+
 TEST_F(SharedBuildInputTest, IvfMergeUsesTargetBudgetAndCanRetry) {
   using namespace core_interface;
   constexpr auto bp = StorageOptions::StorageType::kBufferPool;

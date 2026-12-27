@@ -434,7 +434,33 @@ TEST(IVFBufferedBuildTest, PostingScanReadsKeysAcrossPagesUnderPressure) {
   ASSERT_EQ(0, reader->close());
 }
 
-TEST(IVFBufferedBuildTest, ExternalLabelSortPreservesOriginalVectorOrder) {
+TEST(IVFBufferedBuildTest, SpillsRecordsLargerThanTheBudget) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(4UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  // Exercise both merge destinations with a partial final run. Neither
+  // table could fit in the pool even if all cached pages were reclaimed.
+  using Record = core::IVFBuildRecords::Record;
+  for (uint32_t count : {(1U << 18) + 3, (1U << 19) + 3}) {
+    ASSERT_GT(count * sizeof(Record), pool.capacity());
+    core::IVFBuildRecords records;
+    ASSERT_EQ(0, records.init(count, "./ivf-spill"));
+    std::vector<Record> rows(count);
+    for (uint32_t i = 0; i < count; ++i) rows[count - 1 - i] = {i / 2, i};
+    ASSERT_EQ(0, records.write(0, rows.data(), count));
+    ASSERT_EQ(0, records.sort());
+    ASSERT_EQ(0, records.read(0, rows.data(), count));
+    for (uint32_t i = 0; i < count; ++i) {
+      ASSERT_EQ(i / 2, rows[i].key);
+      ASSERT_EQ(i, rows[i].id);
+    }
+  }
+}
+
+TEST(IVFBufferedBuildTest, LabelSortPreservesOriginalVectorOrder) {
   using Storage = StorageOptions::StorageType;
   static constexpr uint32_t kDim = 8;
   auto &pool = ailego::PoolPayloadBudget::get_instance();
@@ -445,7 +471,7 @@ TEST(IVFBufferedBuildTest, ExternalLabelSortPreservesOriginalVectorOrder) {
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
 
-  // Cross both one and two merge passes, including an incomplete last run.
+  // These resident tables still cross the external sort run boundary.
   for (bool packed : {false, true}) {
     SCOPED_TRACE(packed);
     const uint32_t rows = packed ? 8195 : 4099;

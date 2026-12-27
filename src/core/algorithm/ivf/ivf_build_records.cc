@@ -18,13 +18,16 @@ int IVFBuildRecords::init(size_t count, const std::string &prefix) {
       count > std::numeric_limits<size_t>::max() / sizeof(Record) / 2)
     return IndexError_Overflow;
 
-  // Existing targets require an entirely resident build before overwrite.
-  // Small inputs also avoid a writable page table per temporary file.
-  if (prefix.empty() || count <= kRunSize) {
+  // Existing targets require resident records. For new targets the label and
+  // key tables coexist during dump, each with its own page table if spilled.
+  const size_t file_bytes = 2 * count * sizeof(Record);
+  const auto resident = ailego::BudgetedAllocator<Record>::charge_bytes(count);
+  if (prefix.empty() || count == 0 ||
+      resident <= TemporaryBufferStorage::EstimatedOverheadBytes(file_bytes)) {
     memory_.resize(count);
   } else {
     const int ret = TemporaryBufferStorage::CreateWithDefault(
-        prefix, "ivf-records", 2 * count * sizeof(Record), &file_);
+        prefix, "ivf-records", file_bytes, &file_);
     if (ret != 0) return ret;
   }
   count_ = count;
