@@ -45,7 +45,11 @@ class DistCalculator {
       : entity_(entity),
         query_(nullptr),
         dim_(meta.dimension()),
-        compare_cnt_(0) {
+        compare_cnt_(0),
+        quant_dp_list_(
+            DiskAnnReadAllocator(entity && entity->uses_buffer_pool())),
+        quant_query_scratch_(quant_dp_list_.get_allocator()),
+        quant_code_scratch_(quant_dp_list_.get_allocator()) {
     bind_distance(meta, measure, data_quantizer);
   }
 

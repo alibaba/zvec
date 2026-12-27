@@ -74,7 +74,7 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
     return storage_;
   }
 
-  bool uses_buffer_pool() const noexcept {
+  bool uses_buffer_pool() const noexcept override {
     return uses_buffer_pool_;
   }
 

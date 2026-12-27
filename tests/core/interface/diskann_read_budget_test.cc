@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
@@ -25,6 +27,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
+#include "../../../src/core/algorithm/diskann/diskann_builder_entity.h"
 #include "../../../src/core/algorithm/diskann/diskann_context.h"
 #include "../../../src/core/algorithm/diskann/diskann_entity.h"
 #include "../../../src/core/algorithm/diskann/diskann_file_reader.h"
@@ -283,7 +286,7 @@ TEST_P(DiskAnnReadBudgetTest, NewStorageReinitializesQuantizedBuilder) {
   }
 }
 
-TEST_P(DiskAnnReadBudgetTest, PqModelAdmissionUsesProcessHeadroom) {
+TEST_P(DiskAnnReadBudgetTest, PqModelAdmissionFollowsSearchStorage) {
   core::IndexMeta meta(core::IndexMeta::DT_FP32, kDimension);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params());
   ailego::Params params;
@@ -316,14 +319,150 @@ TEST_P(DiskAnnReadBudgetTest, PqModelAdmissionUsesProcessHeadroom) {
   const size_t before = Budget::available(pool);
   ASSERT_EQ(0, load());
   ASSERT_TRUE(pq);
-  EXPECT_EQ(buffered ? ailego::AllocationBudget::kProcess
+  EXPECT_EQ(buffered ? ailego::AllocationBudget::kWorkspace
                      : ailego::AllocationBudget::kHeap,
             pq->memory_policy());
-  if (buffered) EXPECT_LT(Budget::available(pool), before);
+  if (buffered) {
+    EXPECT_LT(Budget::available(pool), before);
+    EXPECT_GE(pool.external_used(), 256 * kDimension * sizeof(float));
+  } else {
+    EXPECT_EQ(0u, pool.external_used());
+  }
+  pq.reset();
   EXPECT_EQ(0u, pool.external_used());
+  if (buffered) {
+    ASSERT_TRUE(pool.configure_process_rss_limit(0));
+    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(0));
+    ASSERT_TRUE(Budget::configure_headroom(pool, 4096));
+    EXPECT_EQ(core::IndexError_NoMemory, load());
+    ASSERT_TRUE(Budget::configure_headroom(pool, 1UL << 20));
+    ASSERT_EQ(0, load());
+    EXPECT_EQ(ailego::AllocationBudget::kProcess, pq->memory_policy());
+  }
 }
 
-TEST_P(DiskAnnReadBudgetTest, SearchAndFetchWith4095ByteCache) {
+TEST_P(DiskAnnReadBudgetTest, BuilderQueryBuffersFollowBuildStorage) {
+  const bool buffered = GetParam() == StorageType::kBufferPool;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, 17);
+  auto measure = core::IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, measure);
+  auto entity = std::make_shared<core::DiskAnnBuilderEntity>();
+  ASSERT_EQ(0, entity->init(meta, 8, 16, 0, 1));
+  if (buffered) {
+    ASSERT_EQ(0,
+              entity->enable_buffered_build((directory_ / "build").string()));
+  }
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const size_t before = pool.external_used();
+  const size_t stride = core::DiskAnnUtil::round_up(meta.element_size(), 32);
+  {
+    core::DiskAnnContext ctx(meta, measure, entity);
+    ASSERT_EQ(0, ctx.init(core::DiskAnnContext::kBuilderContext, 8, 4,
+                          meta.element_size()));
+    EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(ctx.query()) % 32);
+    EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(ctx.query_rotated()) % 32);
+    EXPECT_NE(ctx.query(), ctx.query_rotated());
+    EXPECT_EQ(before + (buffered ? 2 * stride : 0), pool.external_used());
+  }
+  EXPECT_EQ(before, pool.external_used());
+}
+
+TEST_P(DiskAnnReadBudgetTest, SectorGrowthOnlyNeedsTheNewBatch) {
+  struct Entity : core::DiskAnnSearcherEntity {
+    bool uses_buffer_pool() const noexcept override { return buffered; }
+    bool buffered{false};
+  };
+  auto entity = std::make_shared<Entity>();
+  entity->buffered = GetParam() == StorageType::kBufferPool;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, 16);
+  auto measure = core::IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, measure);
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  constexpr size_t bytes = 32 * core::DiskAnnUtil::kSectorSize;
+  ASSERT_EQ(0, pool.init(bytes));
+  core::DiskAnnContext ctx(meta, measure, entity);
+  ASSERT_EQ(0, ctx.ensure_sector_buffer(31));
+  ASSERT_EQ(0, ctx.ensure_sector_buffer(32));
+  EXPECT_EQ(bytes, ctx.sector_buffer_size());
+  EXPECT_EQ(entity->buffered ? bytes : 0u, pool.external_used());
+}
+
+TEST_P(DiskAnnReadBudgetTest, GroupRankingFollowsSearchStorage) {
+  struct Entity : core::DiskAnnSearcherEntity {
+    bool uses_buffer_pool() const noexcept override {
+      return buffered;
+    }
+    int read_key(core::diskann_id_t id,
+                 core::diskann_key_t *key) const override {
+      *key = id;
+      return 0;
+    }
+    bool buffered{false};
+  };
+  auto entity = std::make_shared<Entity>();
+  entity->buffered = GetParam() == StorageType::kBufferPool;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, 16);
+  auto measure = core::IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, measure);
+  core::DiskAnnContext ctx(meta, measure, entity);
+  // Include the two preallocated top-k entries in both measurements.
+  ctx.set_group_params(2, 1);
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const size_t initial = budget.external_used();
+  const std::string long_id(64UL << 10, 'x');
+  {
+    const size_t held = budget.available() - 4096;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    auto release =
+        ailego::ScopeGuard::Make([&] { budget.release_external(held); });
+    if (entity->buffered) {
+      EXPECT_THROW(ctx.group_heap(long_id), std::bad_alloc);
+      EXPECT_TRUE(ctx.group_topk_heaps().empty());
+    } else {
+      EXPECT_NO_THROW(ctx.group_heap(long_id));
+    }
+  }
+  ctx.group_heap(long_id);
+  const size_t charged = budget.external_used();
+  if (entity->buffered) EXPECT_GE(charged, initial + long_id.size());
+  ctx.group_heap(long_id);
+  EXPECT_EQ(charged, budget.external_used());
+  ctx.set_group_params(2, 1);
+  EXPECT_EQ(initial, budget.external_used());
+  ctx.resize_results(1);
+  for (uint32_t i = 0; i < 3; ++i) {
+    ctx.group_heap(std::string(64, 'a' + i))
+        .emplace(i, core::VectorInfo(3.0f - i, core::kInvalidId));
+  }
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const size_t before = pool.external_used();
+  {
+    const size_t held = pool.available();
+    ASSERT_TRUE(pool.try_charge_external(held));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(held); });
+    // Looking up an existing long key must not allocate another copy.
+    EXPECT_NO_THROW(ctx.group_heap(std::string(64, 'b')));
+    if (entity->buffered) {
+      EXPECT_THROW(ctx.topk_to_result(0), std::bad_alloc);
+      EXPECT_TRUE(ctx.group_result().empty());
+    } else {
+      EXPECT_NO_THROW(ctx.topk_to_result(0));
+    }
+  }
+  ctx.topk_to_result(0);
+  EXPECT_EQ(before, pool.external_used());
+  const auto &groups = ctx.group_result();
+  ASSERT_EQ(2u, groups.size());
+  EXPECT_EQ(std::string(64, 'c'), groups[0].group_id());
+  EXPECT_EQ(std::string(64, 'b'), groups[1].group_id());
+  ASSERT_EQ(1u, groups[0].docs().size());
+  EXPECT_EQ(2u, groups[0].docs().front().key());
+}
+
+void OpenWithoutPageTable(const Index::Pointer &index, const std::string &path);
+
+TEST_P(DiskAnnReadBudgetTest, SearchAndFetchRespectWorkspaceBudget) {
   const auto path = (directory_ / "fp16.index").string();
   const auto param = parameters(true);
   std::vector<ailego::Float16> rows;
@@ -335,13 +474,38 @@ TEST_P(DiskAnnReadBudgetTest, SearchAndFetchWith4095ByteCache) {
 
   auto index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_NE(nullptr, index);
-  ASSERT_EQ(0, index->open(path, {GetParam(), false, true}));
+  const StorageOptions options{GetParam(), false, true};
+  if (GetParam() == StorageType::kBufferPool) {
+    // Reject the serialized model even with ample process headroom.
+    EXPECT_EQ(core::IndexError_NoMemory, index->open(path, options));
+    ASSERT_EQ(0u, pool.used());
+    ASSERT_EQ(0, pool.init(kPoolBytes));
+    ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+  } else {
+    ASSERT_EQ(0, index->open(path, options));
+  }
   auto query = std::make_shared<DiskAnnQueryParam>();
   query->topk = 1;
   query->list_size = 48;
   query->fetch_vector = true;
   const VectorData input{DenseVector{rows.data()}};
   SearchResult result;
+  if (GetParam() == StorageType::kBufferPool) {
+    // Leave less than one sector after admitting the model.
+    ASSERT_GT(pool.available(), 4095u);
+    const size_t held = pool.available() - 4095;
+    ASSERT_TRUE(pool.try_charge_external(held));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(held); });
+    for (bool linear : {false, true}) {
+      query->is_linear = linear;
+      EXPECT_EQ(core::IndexError_NoMemory,
+                index->search(input, query, &result));
+      EXPECT_TRUE(result.doc_list_.empty());
+    }
+    VectorDataBuffer fetched;
+    EXPECT_EQ(core::IndexError_NoMemory, index->fetch(7, &fetched));
+  }
   for (bool linear : {false, true}) {
     query->is_linear = linear;
     ASSERT_EQ(0, index->search(input, query, &result));
@@ -358,7 +522,7 @@ TEST_P(DiskAnnReadBudgetTest, SearchAndFetchWith4095ByteCache) {
     ASSERT_EQ(0, index->fetch(id, &fetched));
     EXPECT_EQ(expected, std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
     EXPECT_EQ(expected, result.doc_list_.front().vector_string());
-    EXPECT_EQ(0u, pool.stats().page_used);
+    if (GetParam() == StorageType::kMMAP) EXPECT_EQ(0u, pool.used());
   }
   query->is_linear = false;
   query->bf_pks = std::make_shared<std::vector<uint64_t>>(1, 7);
@@ -385,7 +549,13 @@ TEST(DiskAnnVisitBitmapBudgetTest, RejectsAndRetriesWith4095ByteCache) {
   core::IndexMeta meta(core::IndexMeta::DT_FP32, 16);
   auto measure = core::IndexFactory::CreateMetric("SquaredEuclidean");
   ASSERT_NE(nullptr, measure);
-  auto entity = std::make_shared<core::DiskAnnSearcherEntity>();
+  struct SearchEntity : core::DiskAnnSearcherEntity {
+    bool uses_buffer_pool() const noexcept override {
+      return buffered;
+    }
+    bool buffered{false};
+  };
+  auto entity = std::make_shared<SearchEntity>();
   // Only metadata is needed to create the context. The real visited bitmap
   // will cover 16 Mi IDs without building an index of that size.
   *entity->mutable_doc_cnt() = uint64_t{1} << 24;
@@ -418,6 +588,30 @@ TEST(DiskAnnVisitBitmapBudgetTest, RejectsAndRetriesWith4095ByteCache) {
   context.reset();
   Budget::refresh_rss(rss);
   EXPECT_EQ(kSufficient, Budget::available(rss));
+
+  // A bypass-only buffered reader must retain process admission.
+  entity->buffered = true;
+  ASSERT_TRUE(rss.configure_process_rss_limit(0));
+  ASSERT_EQ(0, payload.init(0));
+  ASSERT_TRUE(Budget::configure_headroom(rss, kInsufficient));
+  EXPECT_EQ(core::IndexError_NoMemory, create_context(context));
+  EXPECT_FALSE(context);
+  ASSERT_TRUE(Budget::configure_headroom(rss, kSufficient));
+  ASSERT_EQ(0, create_context(context));
+  EXPECT_LT(Budget::available(rss), size_t{1} << 20);
+  context.reset();
+
+  // The same bitmap must also fit the pool for a buffered query. Reject
+  // the generations array, refund the bits and retry with enough space.
+  ASSERT_TRUE(rss.configure_process_rss_limit(0));
+  ASSERT_EQ(0, payload.init(kInsufficient));
+  EXPECT_EQ(core::IndexError_NoMemory, create_context(context));
+  EXPECT_EQ(0u, payload.used());
+  ASSERT_EQ(0, payload.init(kSufficient));
+  ASSERT_EQ(0, create_context(context));
+  EXPECT_GE(rss.external_used(), (2UL << 20) + (256UL << 10));
+  context.reset();
+  EXPECT_EQ(0u, payload.used());
 }
 
 TEST_P(DiskAnnReadBudgetTest, GraphPqBypassFitsSmallRssBudget) {
@@ -447,10 +641,9 @@ TEST_P(DiskAnnReadBudgetTest, GraphPqBypassFitsSmallRssBudget) {
   }
 
   auto &payload = ailego::PoolPayloadBudget::get_instance();
-  ASSERT_EQ(0, payload.init(4095));
   auto index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_NE(nullptr, index);
-  ASSERT_EQ(0, index->open(path, {GetParam(), false, true}));
+  ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
   auto &rss = ailego::MemoryLimitPool::get_instance();
   using Budget = ailego::QueueResidentSampleTestPeer;
   const bool background_running = Budget::pause_background(rss);
@@ -591,8 +784,8 @@ TEST_P(DiskAnnReadBudgetTest, PrimaryKeySearchUsesCallerOutputBuffers) {
   std::vector<float> scores(topk, -42.0f);
   // Refuse only an aligned DiskAnnReadVector<int64_t> of length topk.
   // The key lookup and its result should fit without a second ID buffer.
-  refused_aligned_size = ids.size() * sizeof(int64_t) +
-                         sizeof(ailego::ProcessRssBudget::MaterializationStamp);
+  refused_aligned_size =
+      ailego::BudgetedAllocator<int64_t>::charge_bytes(ids.size());
   const auto restore =
       ailego::ScopeGuard::Make([] { refused_aligned_size = 0; });
   const VectorData input{DenseVector{rows.data() + 7 * kDimension}};
@@ -621,8 +814,8 @@ TEST_P(DiskAnnReadBudgetTest, PrimaryKeySearchGrowsHeapWithMatches) {
   const VectorData input{DenseVector{rows.data() + 7 * kDimension}};
   SearchResult result;
   using HeapEntry = std::pair<core::diskann_id_t, core::VectorInfo>;
-  refused_aligned_size = query->topk * sizeof(HeapEntry) +
-                         sizeof(ailego::ProcessRssBudget::MaterializationStamp);
+  refused_aligned_size =
+      ailego::BudgetedAllocator<HeapEntry>::charge_bytes(query->topk);
   const auto restore =
       ailego::ScopeGuard::Make([] { refused_aligned_size = 0; });
   ASSERT_EQ(0, index->search(input, query, &result));
@@ -683,8 +876,118 @@ int WithStartupFault(std::string_view format_prefix,
   return run();
 }
 
+void OpenWithoutPageTable(const Index::Pointer &index,
+                          const std::string &path) {
+  // Force storage to bypass the cache, then return capacity for PQ loading.
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  ASSERT_GT(pool.available(), 4095u);
+  ailego::MemoryReservation pressure;
+  pressure.add(pool.available() - 4095);
+  const StorageOptions options{StorageType::kBufferPool, false, true};
+  const int status = WithStartupFault(
+      "DiskAnnStreamer::load Begin", [&] { pressure.retain_at_most(0); },
+      [&] { return index->open(path, options); });
+  ASSERT_EQ(0, status);
+  EXPECT_EQ(0u, pool.metadata_used());
+}
+
 constexpr std::string_view kMedoidReadLog =
     "Loading centroid data from medoid vector data";
+
+TEST_P(DiskAnnReadBudgetTest, BufferedContextsStayWithTheirQueryThread) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  const auto path = (directory_ / "idle.index").string();
+  const auto param = parameters(false, 1, 1);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const size_t base = pool.external_used();
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = 5;
+  query->list_size = 32;
+  const auto search = [&] {
+    SearchResult result;
+    ASSERT_EQ(0, index->search(VectorData{DenseVector{rows.data()}}, query,
+                               &result));
+    ASSERT_EQ(5u, result.doc_list_.size());
+  };
+  ASSERT_NO_FATAL_FAILURE(search());
+  const size_t warm = pool.external_used();
+  ASSERT_GT(warm, base);
+
+  // A second thread owns a separate context. Its exit must not take the
+  // calling thread's idle workspace with it.
+  std::thread other([&] {
+    ASSERT_NO_FATAL_FAILURE(search());
+    EXPECT_GT(pool.external_used(), warm);
+  });
+  other.join();
+  EXPECT_EQ(warm, pool.external_used());
+
+  // While the caller is inside a filter, a concurrent query needs its own
+  // context. Neither query may overwrite the other's results.
+  auto outer = std::make_shared<DiskAnnQueryParam>(*query);
+  outer->filter = std::make_shared<IndexFilter>();
+  bool nested = false;
+  outer->filter->set([&](uint64_t) {
+    if (!std::exchange(nested, true)) std::thread(search).join();
+    return false;
+  });
+  SearchResult result;
+  ASSERT_EQ(0, index->search(VectorData{DenseVector{rows.data()}}, outer,
+                             &result));
+  EXPECT_TRUE(nested);
+  ASSERT_EQ(5u, result.doc_list_.size());
+
+  EXPECT_EQ(warm, pool.external_used());
+  ASSERT_EQ(0, index->close());
+  EXPECT_EQ(0u, pool.external_used());
+}
+
+TEST_P(DiskAnnReadBudgetTest, PageTableYieldsOnlyOnLoadFailure) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  const auto path = (directory_ / "bypass.index").string();
+  const auto param = parameters(false, 1, 1);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  // The second budget fits the model but not a default query. Loading
+  // must preserve the page table without guessing the next query's size.
+  for (size_t room : {4095u, 96u << 10}) {
+    SCOPED_TRACE(room);
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, index);
+    ailego::MemoryReservation pressure;
+    int calls = 0;
+    const int status = WithStartupFault(
+        "DiskAnnStreamer::load Begin", [&] {
+          if (++calls == 1) {
+            EXPECT_GT(pool.metadata_used(), 0u);
+            ASSERT_GT(pool.available(), room);
+            pressure.add(pool.available() - room);
+          } else {
+            pressure.retain_at_most(0);
+          }
+        },
+        [&] { return index->open(path, {GetParam(), false, true}); });
+    ASSERT_EQ(0, status);
+    pressure.retain_at_most(0);
+    EXPECT_EQ(room == 4095 ? 2 : 1, calls);
+    EXPECT_EQ(room == 4095, pool.metadata_used() == 0);
+    SearchResult result;
+    auto query = std::make_shared<DiskAnnQueryParam>();
+    query->topk = 1;
+    ASSERT_EQ(0, index->search(VectorData{DenseVector{rows.data()}}, query,
+                               &result));
+    ASSERT_EQ(1u, result.doc_list_.size());
+    EXPECT_EQ(0u, result.doc_list_.front().key());
+    ASSERT_EQ(0, index->close());
+    EXPECT_EQ(0u, pool.used());
+  }
+}
 
 TEST_P(DiskAnnReadBudgetTest, OverwriteRetiresUnsampledBuildInputMetadata) {
   if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
@@ -954,7 +1257,6 @@ TEST_P(DiskAnnReadBudgetTest, GraphEvaluatesFilterOncePerExpandedNode) {
   const auto param = parameters(false);
   std::vector<float> rows;
   ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
-  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(4095));
   ASSERT_TRUE(
       ailego::MemoryLimitPool::get_instance().configure_process_rss_limit(
           kHighRss));
@@ -1145,6 +1447,75 @@ TEST_P(DiskAnnReadBudgetTest, ProviderReportsKeyReadFailure) {
   provider.reset();
   ASSERT_EQ(0, index->close());
 }
+
+TEST_P(DiskAnnReadBudgetTest, RefinedInternalIdsMatchSearch) {
+  const auto param = parameters(false);
+  const auto path = (directory_ / "coarse.index").string();
+  const auto flat_path = (directory_ / "flat.index").string();
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_data_type(DataType::DT_FP32)
+                        .with_dimension(kDimension)
+                        .build();
+  ASSERT_NO_FATAL_FAILURE(build_index(flat_path, *flat_param, &rows, 317));
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  auto flat = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_EQ(0, index->open(path, {GetParam(), false, true}));
+  ASSERT_EQ(0, flat->open(flat_path, {StorageType::kMMAP, false, true}));
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = 8;
+  query->list_size = 48;
+  query->refiner_param = std::make_shared<RefinerParam>();
+  query->refiner_param->reference_index = flat;
+  query->refiner_param->scale_factor_ = 2.0f;
+  // Approximate search can miss the input row. Compare both concurrent
+  // entry points against a serial search on the same graph for each query.
+  std::array<std::array<SearchResult, 8>, 2> baseline;
+  auto input = [&](size_t worker, size_t n) {
+    const size_t id = worker * 64 + n;
+    return VectorData{DenseVector{rows.data() + id * kDimension}};
+  };
+  for (size_t worker = 0; worker < baseline.size(); ++worker) {
+    for (size_t n = 0; n < baseline[worker].size(); ++n) {
+      auto &result = baseline[worker][n];
+      ASSERT_EQ(0, index->search(input(worker, n), query, &result));
+      ASSERT_EQ(query->topk, result.doc_list_.size());
+    }
+  }
+  // Both refine entry points acquire a TLS context on the same Flat index.
+  // Use independent output buffers and keep both readers open and trained.
+  std::promise<void> start;
+  auto ready = start.get_future().share();
+  auto check = [&](size_t worker) {
+    ready.wait();
+    for (size_t n = 0; n < baseline[worker].size(); ++n) {
+      const auto vector = input(worker, n);
+      const auto &expected = baseline[worker][n].doc_list_;
+      SearchResult docs;
+      std::array<int64_t, 8> actual;
+      std::array<float, 8> distances;
+      ASSERT_EQ(0, index->search(vector, query, &docs));
+      ASSERT_EQ(actual.size(), docs.doc_list_.size());
+      ASSERT_EQ(0, index->search_internal_ids(vector, query, actual.data(),
+                                              distances.data()));
+      for (size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_EQ(expected[i].key(), docs.doc_list_[i].key());
+        EXPECT_FLOAT_EQ(expected[i].score(), docs.doc_list_[i].score());
+        EXPECT_EQ(expected[i].key(), static_cast<uint64_t>(actual[i]));
+        EXPECT_FLOAT_EQ(expected[i].score(), distances[i]);
+      }
+    }
+  };
+  std::thread first(check, 0), second(check, 1);
+  start.set_value();
+  first.join();
+  second.join();
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, flat->close());
+}
+
 TEST_P(DiskAnnReadBudgetTest, NestedInternalIdsStayIsolated) {
   const auto param = parameters(false);
   const auto first_path = (directory_ / "outer.index").string();

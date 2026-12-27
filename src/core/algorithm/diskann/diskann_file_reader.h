@@ -145,7 +145,7 @@ struct AlignedRead {
 struct PendingBatch {
   std::shared_ptr<BufferReadBatch> buffer;
 #if defined(__linux__) && !defined(__ANDROID__)
-  DiskAnnReadVector<AlignedRead> ring_reads;
+  DiskAnnReadVector<AlignedRead> ring_reads{DiskAnnReadAllocator(false)};
   ailego::OptionalBudgetedVector<struct iocb> cbs;
   ailego::OptionalBudgetedVector<struct iocb *> cb_ptrs;
   ailego::OptionalBudgetedVector<struct io_event> events;

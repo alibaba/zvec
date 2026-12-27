@@ -71,8 +71,8 @@ class DiskAnnIndexer {
   VectorInfo make_candidate_info(const DiskAnnContext *ctx, float score,
                                  const void *src) const {
     if (!ctx->fetch_vector()) return VectorInfo(score, kInvalidId);
-    return VectorInfo(score, std::string(static_cast<const char *>(src),
-                                         meta_.element_size()));
+    return VectorInfo(score, static_cast<const char *>(src),
+                      meta_.element_size(), buffer_backed_);
   }
 
   void emplace_candidate(DiskAnnContext *ctx, TopkHeap &heap, diskann_id_t id,
@@ -133,13 +133,14 @@ class DiskAnnIndexer {
   uint32_t max_node_size_{0};
   bool node_record_reads_{false};
 #if defined(__APPLE__)
-  DiskAnnReadVector<float> cosine_inverse_norms_;
+  DiskAnnReadVector<float> cosine_inverse_norms_{DiskAnnReadAllocator(false)};
 #endif
   uint64_t quant_code_size_{0};
   uint64_t disk_bytes_per_point_{0};
   uint64_t index_segment_offset_{0};
   uint64_t sector_num_per_node_{0};
 
+  ailego::BudgetedAlignedBuffer centroid_workspace_;
   void *centroid_data_{nullptr};
   size_t centroid_stride_{0};
 

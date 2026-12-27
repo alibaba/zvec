@@ -691,6 +691,8 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
 
  private:
   enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
+  int open_stream(const core::IndexStorage::Pointer &storage,
+                  const std::string &path);
   int reset_builder();
   int dump_and_open();
   BuildStage build_stage_{BuildStage::kCollecting};

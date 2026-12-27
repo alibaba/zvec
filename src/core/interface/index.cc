@@ -26,6 +26,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
+#include "algorithm/diskann/diskann_read_memory.h"
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "utility/ordinal_access_holder.h"
@@ -1174,13 +1175,28 @@ int Index::search(const VectorData &vector_data,
       // Refine replaces the coarse scores; only candidate membership and order
       // cross this boundary, not document/vector materialization or
       // normalization.
+      const bool buffered =
+          is_diskann() && storage_ && storage_->vec_buffer_pool();
+      core::DiskAnnReadReservation key_memory(buffered);
       std::vector<std::vector<uint64_t>> keys(1);
       ret = _execute_dense_search(query, query_meta, search_param, context,
-                                  &keys[0]);
+                                  buffered ? nullptr : &keys[0]);
       if (ret != 0) {
         LOG_ERROR("Failed to search");
         if (context) context->reset();
         return normalize_read_status(ret);
+      }
+      if (buffered) {
+        const auto &docs = context->result();
+        try {
+          key_memory.reserve(keys[0], docs.size());
+        } catch (const std::bad_alloc &) {
+          LOG_ERROR("Cannot allocate buffered DiskANN refine keys (count=%zu)",
+                    docs.size());
+          context->reset();
+          return core::IndexError_NoMemory;
+        }
+        for (const auto &doc : docs) keys[0].push_back(doc.key());
       }
       result = &pending;
       ret = reference_index->_refine_dense_candidates(vector_data, search_param,

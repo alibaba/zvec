@@ -253,9 +253,9 @@ static void close_windows_io_handles(IOContext ctx) {
 }
 #endif
 
-static int setup_io_ctx(IOContext &ctx, bool report_failure) {
+static int setup_io_ctx(IOContext &ctx, bool report_failure, bool buffered) {
   const auto selected = ailego::IOBackend::Instance().available();
-  DiskAnnReadReservation memory;
+  DiskAnnReadReservation memory(buffered);
   try {
     ctx = memory.create<IoBackend>();
   } catch (const std::bad_alloc &) {
@@ -315,17 +315,18 @@ static int setup_io_ctx(IOContext &ctx, bool report_failure) {
 }
 
 int setup_io_ctx(IOContext &ctx) {
-  return setup_io_ctx(ctx, /*report_failure=*/true);
+  return setup_io_ctx(ctx, /*report_failure=*/true, /*buffered=*/false);
 }
 
 static int prepare_bypass_read_context(IOContext &ctx) {
   if (ctx) return 0;
 #if !defined(_WIN32) && !defined(_WIN64)
   // The caller already owns the read buffers. POSIX pread needs no context.
-  const int status = setup_io_ctx(ctx, /*report_failure=*/false);
+  const int status =
+      setup_io_ctx(ctx, /*report_failure=*/false, /*buffered=*/true);
   return status == IndexError_NoMemory ? 0 : status;
 #else
-  return setup_io_ctx(ctx);
+  return setup_io_ctx(ctx, /*report_failure=*/true, /*buffered=*/true);
 #endif
 }
 
@@ -1246,14 +1247,15 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     }
 #endif
 
-    // Reserve required read workspace against RSS before acquiring cache pins.
-    DiskAnnReadReservation split_memory;
+    // A caller may already have a page pinned. Do not wait for that page
+    // to be reclaimed to pay for the read plan.
+    DiskAnnReadReservation split_memory(/*workspace=*/true);
     std::vector<UniquePage> unique_pages;
     std::vector<PageOccurrence> occurrences;
     constexpr size_t kSplitBytes = sizeof(UniquePage) + sizeof(PageOccurrence);
     if (total_pages > (std::numeric_limits<size_t>::max)() / kSplitBytes)
       return IndexError_NoMemory;
-    split_memory.allocate(total_pages * kSplitBytes, [&] {
+    split_memory.allocate<false>(total_pages * kSplitBytes, [&] {
       unique_pages.reserve(total_pages);
       occurrences.reserve(total_pages);
       return unique_pages.capacity() * sizeof(UniquePage) +
@@ -1298,7 +1300,7 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
       }
     }
 
-    DiskAnnReadReservation lookup_memory;
+    DiskAnnReadReservation lookup_memory(/*workspace=*/true);
     std::vector<ailego::block_id_t> admitted_ids;
     std::vector<size_t> admitted_indices;
     std::vector<char *> admitted_pages;
@@ -1312,7 +1314,7 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     // Distinct slices of one page can become separate bypass requests.
     const size_t lookup_bytes =
         page_count * kLookupBytes + unique_slices * sizeof(AlignedRead);
-    lookup_memory.allocate(lookup_bytes, [&] {
+    lookup_memory.allocate<false>(lookup_bytes, [&] {
       admitted_ids.reserve(page_count);
       admitted_indices.reserve(page_count);
       admitted_pages.resize(page_count);
@@ -1453,11 +1455,12 @@ int BufferPoolAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
     }
     return 0;
   } catch (const std::bad_alloc &) {
-#if defined(__APPLE__)
-    // The request ranges were checked before the first workspace allocation.
-    // Immutable files can use synchronous pread directly into caller buffers.
-    if (!pool_->writable()) return bypass();
-#endif
+    // Ranges were validated before allocating the plan. Immutable files
+    // can still read directly into the caller's admitted buffers.
+    if (!pool_->writable()) {
+      const int status = prepare_bypass_read_context(ctx);
+      return status == 0 ? bypass() : status;
+    }
     return IndexError_NoMemory;
   }
 }
@@ -1711,6 +1714,10 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
         ailego::OptionalBudgetedAllocator<BufferReadBatch>{});
     plan->pool = pool_;
     plan->owner = this;
+#if defined(__linux__) && !defined(__ANDROID__)
+    plan->native.ring_reads = DiskAnnReadVector<AlignedRead>(
+        DiskAnnReadAllocator(true));
+#endif
     plan->pages.reserve(occurrences);
     plan->pieces.reserve(occurrences);
     plan->order.reserve(occurrences);
@@ -1786,7 +1793,8 @@ int BufferPoolAlignedFileReader::submit(PendingBatch &batch,
     return synchronous();
   }
   if (!plan->reads.empty()) {
-    if (!ctx && setup_io_ctx(ctx, /*report_failure=*/false) != 0) {
+    if (!ctx &&
+        setup_io_ctx(ctx, /*report_failure=*/false, /*buffered=*/true) != 0) {
       plan.reset();
       return synchronous();
     }
@@ -2448,8 +2456,8 @@ int WindowsAlignedFileReader::read(std::vector<AlignedRead> &read_reqs,
   }
 
   const size_t batch_size = std::min<size_t>(read_reqs.size(), MAX_IO_DEPTH);
-  DiskAnnReadReservation completion_memory;
-  DiskAnnReadReservation request_memory;
+  DiskAnnReadReservation completion_memory(ctx && ctx->memory.workspace());
+  DiskAnnReadReservation request_memory(ctx && ctx->memory.workspace());
   std::vector<uint32_t> completed;
   std::vector<AlignedRead> requests;
   completion_memory.reserve(completed, batch_size);

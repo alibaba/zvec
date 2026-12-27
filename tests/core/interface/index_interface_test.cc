@@ -1190,8 +1190,8 @@ TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
 
 #if DISKANN_SUPPORTED
 TEST(IndexInterface, DiskAnnBufferPoolSearchAcrossBudgets) {
-  // DiskANN owns its read workspace separately from the page cache. Both
-  // dimensions must remain readable even when cache admission is impossible.
+  // Buffered queries share capacity with cached pages. MMAP provides the
+  // expected results for every budget that can hold the search workspace.
   for (const uint32_t kDimension : {1u, 64u}) {
     SCOPED_TRACE(kDimension);
     constexpr uint32_t kDocCount = 512;
@@ -1279,10 +1279,29 @@ TEST(IndexInterface, DiskAnnBufferPoolSearchAcrossBudgets) {
       ASSERT_EQ(0, index->close());
     }
 
-    // Cover both bypass-only thresholds, then actual cache pressure and a pool
-    // large enough for the entire index. Every mode reads the same built file.
-    for (size_t budget : {page_size - 1, metadata_bytes + page_size - 1,
-                          metadata_bytes + 4 * page_size, kFullBudget}) {
+    if (kDimension == 1) {
+      ASSERT_EQ(0, memory_pool.init(256UL << 10));
+      auto index = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, index);
+      const StorageOptions read_options{
+          StorageOptions::StorageType::kBufferPool, false, true};
+      ASSERT_EQ(0, index->open(index_name, read_options));
+      auto defaults = std::make_shared<DiskAnnQueryParam>();
+      defaults->topk = 5;
+      SearchResult result;
+      ASSERT_EQ(0, index->search(VectorData{DenseVector{values.data()}},
+                                 defaults, &result));
+      ASSERT_EQ(5u, result.doc_list_.size());
+      EXPECT_EQ(0u, result.doc_list_.front().key());
+      ASSERT_EQ(0, index->close());
+    }
+
+    // Exercise both load-time refusal and query-time refusal. With the
+    // page table paid for separately, compare every result with MMAP.
+    constexpr size_t kInsufficient = 4095;
+    const size_t tight_budget = (kDimension == 1 ? 96UL : 192UL) << 10;
+    for (size_t budget : {kInsufficient, tight_budget,
+                          metadata_bytes + tight_budget, kFullBudget}) {
       SCOPED_TRACE(budget);
       ASSERT_EQ(0u, memory_pool.used());
       ASSERT_EQ(0, memory_pool.init(budget));
@@ -1290,21 +1309,37 @@ TEST(IndexInterface, DiskAnnBufferPoolSearchAcrossBudgets) {
       ASSERT_NE(nullptr, index);
       const StorageOptions read_options{
           StorageOptions::StorageType::kBufferPool, false, true};
+      if (budget == kInsufficient) {
+        EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                  index->open(index_name, read_options));
+        EXPECT_EQ(0u, memory_pool.used());
+        continue;
+      }
       ASSERT_EQ(0, index->open(index_name, read_options));
-      const bool cache_enabled = budget >= metadata_bytes + page_size;
-      EXPECT_EQ(cache_enabled ? metadata_bytes : 0u,
-                memory_pool.metadata_used());
+      if (budget != tight_budget)
+        EXPECT_EQ(metadata_bytes, memory_pool.metadata_used());
+      if (budget == tight_budget && memory_pool.metadata_used() != 0) {
+        // Page-table sizes vary by platform. Only this tight budget may
+        // refuse the query after loading. If it fits, check all results.
+        SearchResult result;
+        const int status = index->search(VectorData{DenseVector{values.data()}},
+                                         query_param, &result);
+        if (status == zvec::core::IndexError_NoMemory) {
+          EXPECT_TRUE(result.doc_list_.empty());
+          EXPECT_LE(memory_pool.used(), budget);
+          ASSERT_EQ(0, index->close());
+          EXPECT_EQ(0u, memory_pool.used());
+          continue;
+        }
+        ASSERT_EQ(0, status);
+      }
       for (size_t repeat = 0; repeat < 2; ++repeat) {
         for (size_t i = 0; i < baseline.size(); ++i) {
           Result actual;
           ASSERT_NO_FATAL_FAILURE(query(index, i, &actual));
           EXPECT_EQ(baseline[i], actual);
-          if (cache_enabled) {
-            EXPECT_LE(memory_pool.stats().page_used, budget - metadata_bytes);
-          } else {
-            EXPECT_EQ(0u, memory_pool.metadata_used());
-            EXPECT_EQ(0u, memory_pool.stats().page_used);
-          }
+          EXPECT_LE(memory_pool.used(), budget);
+          EXPECT_GT(memory_pool.stats().external_used, 0u);
         }
       }
       ASSERT_EQ(0, index->close());

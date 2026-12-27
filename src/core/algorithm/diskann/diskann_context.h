@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <string_view>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_context.h>
 #include "utility/topk_result_builder.h"
@@ -318,8 +319,22 @@ class DiskAnnContext : public IndexContext,
     reset_group_by();
   }
 
-  inline std::map<std::string, TopkHeap> &group_topk_heaps() {
+  inline auto &group_topk_heaps() {
     return group_topk_heaps_;
+  }
+
+  TopkHeap &group_heap(std::string_view id) {
+    auto it = group_topk_heaps_.find(id);
+    if (it == group_topk_heaps_.end()) {
+      GroupKey key(id.data(), id.size(), group_topk_heaps_.get_allocator());
+      it = group_topk_heaps_
+               .try_emplace(std::move(key),
+                            TopkEntries(candidate_vectors_.get_allocator()))
+               .first;
+    }
+    auto &heap = it->second;
+    if (heap.empty()) heap.limit_on_demand(group_topk());
+    return heap;
   }
 
   //! Get group topk
@@ -343,7 +358,6 @@ class DiskAnnContext : public IndexContext,
     group_topk_ = group_topk;
 
     set_topk(group_topk_ * group_num_);
-
     group_topk_heaps_.clear();
   }
 
@@ -400,7 +414,8 @@ class DiskAnnContext : public IndexContext,
       return;
     }
     if (fetch_vector_) {
-      docs.emplace_back(key, score, id, info.vec_);
+      docs.emplace_back(key, score, id,
+                        std::string(info.vec_.data(), info.vec_.size()));
     } else {
       docs.emplace_back(key, score, id);
     }
@@ -425,6 +440,7 @@ class DiskAnnContext : public IndexContext,
   uint32_t list_size_{0};
 
   struct VectorCandidate {
+    explicit VectorCandidate(bool buffered = false) : memory(buffered) {}
     DiskAnnReadReservation memory;
     std::string bytes;
   };
@@ -434,7 +450,11 @@ class DiskAnnContext : public IndexContext,
 
   uint32_t group_topk_{0};
   uint32_t group_num_{0};
-  std::map<std::string, TopkHeap> group_topk_heaps_{};
+  using GroupKey = ailego::ConditionalBudgetedString;
+  using GroupAllocator =
+      ailego::ConditionalBudgetedAllocator<std::pair<const GroupKey, TopkHeap>>;
+  std::map<GroupKey, TopkHeap, std::less<>, GroupAllocator>
+      group_topk_heaps_;
 
   IOContext io_ctx_{};
   SearchStats query_stats_;

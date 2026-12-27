@@ -144,6 +144,26 @@ int DiskAnnIndex::create_and_init_streamer(const BaseIndexParam &param) {
   return 0;
 }
 
+// Retry once without the optional page table only if loading actually
+// exhausts memory. Query workspaces are charged when they are allocated.
+int DiskAnnIndex::open_stream(const core::IndexStorage::Pointer &storage,
+                              const std::string &path) {
+  if (!streamer_) return core::IndexError_Runtime;
+  int ret = streamer_->open(storage);
+  if (ret != core::IndexError_NoMemory || !storage->vec_buffer_pool() ||
+      !storage->vec_buffer_pool()->cache_enabled())
+    return ret;
+
+  streamer_->close();
+  storage->close();
+  ailego::Params params;
+  params.set(core::BUFFER_READ_STORAGE_FORCE_BYPASS, true);
+  ret = storage->init(params);
+  if (ret == 0) ret = storage->open(path, false);
+  if (ret == 0) ret = streamer_->open(storage);
+  return ret;
+}
+
 int DiskAnnIndex::open(const std::string &file_path,
                        StorageOptions storage_options) try {
   if (storage_options.read_only && storage_options.create_new) {
@@ -224,8 +244,7 @@ int DiskAnnIndex::open(const std::string &file_path,
                 core::IndexError::What(ret));
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
-    if (!streamer_) return core::IndexError_Runtime;
-    ret = streamer_->open(storage);
+    ret = open_stream(storage, next_path);
     if (ret != 0) {
       LOG_ERROR("Failed to open streamer, path: %s", next_path.c_str());
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
@@ -401,7 +420,7 @@ int DiskAnnIndex::dump_and_open() {
   int ret = storage_->open(file_path_, false);
   if (ret != 0) return ret;
   if (!streamer_) return core::IndexError_NoReady;
-  ret = streamer_->open(storage_);
+  ret = open_stream(storage_, file_path_);
   if (ret != 0) return ret;
   if (reformer_) {
     ret = reformer_->load(storage_);

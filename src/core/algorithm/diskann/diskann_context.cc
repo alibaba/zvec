@@ -28,7 +28,13 @@ DiskAnnContext::DiskAnnContext(const IndexMeta &meta,
                                const turbo::Quantizer::Pointer &data_quantizer)
     : IndexContext(measure),
       dc_(entity.get(), meta, measure, data_quantizer),
-      entity_{entity} {}
+      entity_{entity},
+      candidate_vectors_(
+          DiskAnnReadAllocator(entity && entity->uses_buffer_pool())),
+      topk_heap_(TopkEntries(candidate_vectors_.get_allocator())),
+      group_topk_heaps_(
+          DiskAnnReadAllocator(entity && entity->uses_buffer_pool(),
+                               ailego::AllocationBudget::kHeap)) {}
 
 DiskAnnContext::SearchResults::SearchResults(DiskAnnContext &context)
     : context_(context) {
@@ -83,10 +89,11 @@ void DiskAnnContext::release_result_scratch(bool discard_slots) {
   constexpr size_t kRetainedEntries = 256;
   auto &entries = topk_heap_.mutable_container();
   if (entries.capacity() > kRetainedEntries) {
-    std::decay_t<decltype(entries)>{}.swap(entries);
+    std::decay_t<decltype(entries)>(entries.get_allocator()).swap(entries);
   }
   if (discard_slots || candidate_vectors_.capacity() > kRetainedEntries) {
-    decltype(candidate_vectors_){}.swap(candidate_vectors_);
+    decltype(candidate_vectors_)(candidate_vectors_.get_allocator())
+        .swap(candidate_vectors_);
   }
   group_topk_heaps_.clear();
 }
@@ -130,10 +137,12 @@ void DiskAnnContext::emplace_vector_candidate(diskann_id_t id, float score,
   diskann_id_t slot =
       topk_heap_.full() ? topk_heap_.front().second.vector_slot_ : kInvalidId;
   if (slot == kInvalidId) {
-    if (candidate_vectors_.empty()) prepare_vector_candidates();
+    if (candidate_vectors_.empty() && !entity_->uses_buffer_pool())
+      prepare_vector_candidates();
     slot = candidate_slots_used_;
     if (slot == candidate_vectors_.size()) {
-      auto &candidate = candidate_vectors_.emplace_back();
+      auto &candidate =
+          candidate_vectors_.emplace_back(entity_->uses_buffer_pool());
       candidate.memory.resize(candidate.bytes, element_size_);
     }
     ++candidate_slots_used_;
@@ -170,6 +179,7 @@ void DiskAnnContext::topk_to_result(uint32_t idx) {
           auto payload = std::allocate_shared<std::string>(
               DiskAnnResultPayloads::Allocator<std::string>{},
               std::move(candidate.bytes));
+          candidate.memory.publish();
           batch.attach_vector(std::move(candidate.memory));
           result.emplace_back(key, entry.second.dist_, entry.first,
                               std::move(payload));
@@ -202,7 +212,10 @@ int DiskAnnContext::ensure_sector_buffer(size_t sectors) try {
     return IndexError_InvalidArgument;
   const size_t bytes = sectors * DiskAnnUtil::kSectorSize;
   if (bytes > sector_buffer_.size()) {
-    sector_buffer_.resize_process_rss(bytes, DiskAnnUtil::kSectorSize);
+    // The previous batch is drained. Don't charge both beams during growth.
+    if (entity_->uses_buffer_pool()) sector_buffer_ = {};
+    ResizeDiskAnnReadBuffer(sector_buffer_, bytes, DiskAnnUtil::kSectorSize,
+                            entity_->uses_buffer_pool());
   }
   return 0;
 } catch (const std::bad_alloc &) {
@@ -247,7 +260,8 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
         DiskAnnUtil::round_up(static_cast<size_t>(element_size_), 256);
     if (stride > (std::numeric_limits<size_t>::max)() / 3)
       return IndexError_InvalidLength;
-    query_workspace_.resize_process_rss(3 * stride, 256);
+    ResizeDiskAnnReadBuffer(query_workspace_, 3 * stride, 256,
+                            entity_->uses_buffer_pool());
     auto *buffer = static_cast<char *>(query_workspace_.data());
     query_ = buffer;
     query_rotated_ = buffer + stride;
@@ -294,9 +308,10 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
         return IndexError_InvalidArgument;
       }
 
-      search_visit_filter_.init(entity_->doc_cnt());
+      search_visit_filter_.init(entity_->doc_cnt(),
+                                candidate_vectors_.get_allocator());
 
-      if (setup_io_context) {
+      if (setup_io_context && !entity_->uses_buffer_pool()) {
         ret = setup_io_ctx(io_ctx_);
         if (ret != 0) {
           LOG_ERROR("setup io ctx error, ret=%d", ret);
@@ -311,7 +326,7 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
         return ret;
       }
 
-      if (setup_io_context) {
+      if (setup_io_context && !entity_->uses_buffer_pool()) {
         ret = setup_io_ctx(io_ctx_);
         if (ret != 0) {
           LOG_ERROR("setup fetch io ctx error, ret=%d", ret);

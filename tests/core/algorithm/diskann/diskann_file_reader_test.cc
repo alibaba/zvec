@@ -466,7 +466,7 @@ TEST(DiskAnnFileReaderTest,
 
   auto &memory_pool = ailego::PoolPayloadBudget::get_instance();
   ASSERT_EQ(
-      memory_pool.init(2 * native_page_size +
+      memory_pool.init(2 * native_page_size + 1024 +
                        ailego::VecBufferPool::metadata_bytes_for_page_count(2)),
       0);
   auto pool = std::make_shared<ailego::VecBufferPool>(original.path(), false);
@@ -483,8 +483,8 @@ TEST(DiskAnnFileReaderTest,
   ASSERT_NE(output, nullptr);
   const size_t offset = native_page_size - sector_size;
   std::vector<AlignedRead> requests{{offset, 2 * sector_size, output.get()}};
-  // The required read workspace can use RSS headroom even when the only
-  // cache page is pinned and the cold slice must bypass the cache.
+  // Leave 1 KiB for the read plan while the first page is pinned.
+  // The cold slice still has to bypass the cache.
   auto &rss = ailego::MemoryLimitPool::get_instance();
   const size_t previous_rss = rss.process_rss_limit();
   const auto restore_rss = ailego::ScopeGuard::Make(
