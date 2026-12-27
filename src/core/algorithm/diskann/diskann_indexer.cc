@@ -1452,9 +1452,63 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
 
   DiskAnnReadVector<diskann_id_t> unvisited(alloc);
   DiskAnnReadVector<float> distances(alloc);
+  const size_t node_bytes = sector_num_per_node * DiskAnnUtil::kSectorSize;
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const bool paged = buffer_backed_ && paged_quant_codes_ &&
+                     !ctx->group_by_search() && pool.capacity();
+  // Optional batch storage is only needed while expanding the graph.
+  bool single_code = false;
+  auto release_scoring = ailego::ScopeGuard::Make([&] {
+    if (paged) dc.release_paged_scoring(/*keep_small=*/true);
+  });
+  auto use_single_code = [&] {
+    ctx->release_buffered_sectors();
+    decltype(unvisited)(alloc).swap(unvisited);
+    decltype(distances)(alloc).swap(distances);
+    dc.release_paged_scoring();
+    dc.prepare_paged_scoring(1);
+    single_code = true;
+  };
+  auto prepare_scoring = [&] {
+    // No pins or graph requests are outstanding here. Admit the complete
+    // working set for one node only if the node itself can still be read.
+    const size_t degree = std::min<uint64_t>(max_degree_, doc_cnt_);
+    const size_t room = ctx->graph_read_capacity();
+    const size_t stride = sizeof(diskann_id_t) + sizeof(float) +
+                          sizeof(const void *) + quant_code_size_;
+    const size_t overhead = node_bytes + ailego::kVectorPageSize;
+    if (room < overhead || degree > (room - overhead) / stride) {
+      use_single_code();
+      return;
+    }
+    try {
+      unvisited.reserve(degree);
+      distances.reserve(degree);
+      dc.prepare_paged_scoring(degree);
+    } catch (const std::bad_alloc &) {
+      use_single_code();
+    }
+  };
 
-  auto expand_neighbors = [&](const diskann_id_t *neighbors, uint32_t count) {
+  auto expand_neighbors = [&](const diskann_id_t *neighbors,
+                              uint32_t count) -> int {
     cpu_timer.reset();
+    if (single_code) {
+      for (uint32_t i = 0; i < count; ++i) {
+        const diskann_id_t id = neighbors[i];
+        if (id >= doc_cnt_) return IndexError_InvalidFormat;
+        if (visit_filter.visited(id)) continue;
+        visit_filter.set_visited(id);
+        float distance;
+        const int status =
+            dc.quantized_dist(&id, 1, &distance, /*borrow_pages=*/false);
+        if (status != 0) return status;
+        ++stats.dist_num;
+        candidates.insert(Neighbor(id, distance));
+      }
+      stats.cpu_us += cpu_timer.micro_seconds();
+      return 0;
+    }
     const int status = dc.quantized_dist_unvisited(
         neighbors, count, visit_filter, unvisited, distances);
     if (status != 0) return status;
@@ -1477,26 +1531,20 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
                             *edges);
   };
 
-  const size_t node_bytes = sector_num_per_node * DiskAnnUtil::kSectorSize;
   size_t batch_limit = effective_beam_width;
   auto reserve_batch = [&](size_t &count) -> int {
-    if (buffer_backed_ && paged_quant_codes_) {
-      // Count the previous batch as reusable and allow cache pages to be
-      // reclaimed. Leave room for a PQ page while the graph is being scored.
-      auto &pool = ailego::MemoryLimitPool::get_instance();
-      const size_t capacity = pool.capacity();
-      if (capacity) {
-        const size_t held = ctx->sector_buffer_size();
-        const size_t external = pool.external_used();
-        const size_t fixed =
-            pool.metadata_used() + external - std::min(external, held);
-        const size_t room = capacity - std::min(capacity, fixed);
-        const size_t graph = room - std::min(room, ailego::kVectorPageSize);
-        batch_limit =
-            std::min(batch_limit, std::max<size_t>(1, graph / node_bytes));
-        if (held > batch_limit * node_bytes) ctx->release_buffered_sectors();
-        count = std::min(count, batch_limit);
+    if (buffer_backed_ && paged_quant_codes_ && pool.capacity()) {
+      size_t room = ctx->graph_read_capacity();
+      if (paged && !single_code && room < node_bytes) {
+        use_single_code();
+        room = ctx->graph_read_capacity();
       }
+      const size_t graph = room - std::min(room, ailego::kVectorPageSize);
+      batch_limit =
+          std::min(batch_limit, std::max<size_t>(1, graph / node_bytes));
+      if (ctx->sector_buffer_size() > batch_limit * node_bytes)
+        ctx->release_buffered_sectors();
+      count = std::min(count, batch_limit);
     }
     for (;;) {
       const bool optional = buffer_backed_ && count > 1;
@@ -1540,10 +1588,17 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
       }
     }
 
-    // Heap entries are required even for ID-only queries. Replacements
-    // reuse existing entries and vector slots.
-    if (buffer_backed_ && !ctx->group_by_search())
-      ctx->prepare_result_capacity(eligible, effective_beam_width * node_bytes);
+    // Only switch scoring modes between hops, before changing any visited
+    // bits. Give result growth priority over optional batch scratch.
+    if (buffer_backed_ && !ctx->group_by_search()) {
+      const size_t beam_bytes = effective_beam_width * node_bytes;
+      const bool batch = paged && !single_code && num_ios != 0;
+      if (!ctx->prepare_result_capacity(eligible, beam_bytes, batch)) {
+        use_single_code();
+        ctx->prepare_result_capacity(eligible, beam_bytes);
+      }
+      if (paged && num_ios == 0) prepare_scoring();
+    }
 
     // Select candidates and evaluate filters once per hop. Only split the
     // physical reads, even when expanding a node changes the candidate queue.

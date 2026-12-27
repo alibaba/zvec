@@ -222,6 +222,7 @@ class DiskAnnContext : public IndexContext,
   }
 
   int ensure_sector_buffer(size_t sectors, bool optional = false);
+  size_t graph_read_capacity() const;
 
   void release_buffered_sectors() {
     if (entity_->uses_buffer_pool()) sector_buffer_ = {};
@@ -370,7 +371,9 @@ class DiskAnnContext : public IndexContext,
   }
 
   void topk_to_result(uint32_t idx);
-  void prepare_result_capacity(size_t eligible, size_t beam_bytes);
+  // Return false if an optional scoring batch should yield before growing.
+  bool prepare_result_capacity(size_t eligible, size_t beam_bytes,
+                               bool can_release_batch = false);
   void ensure_vector_slots(size_t count);
   void emplace_vector_candidate(diskann_id_t id, float score, const void *src);
   void release_candidates() {

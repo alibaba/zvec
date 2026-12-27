@@ -131,9 +131,19 @@ void DiskAnnContext::prepare_vector_candidates() {
   }
 }
 
-void DiskAnnContext::prepare_result_capacity(size_t eligible,
-                                             size_t beam_bytes) {
-  if (!eligible || topk_heap_.full()) return;
+size_t DiskAnnContext::graph_read_capacity() const {
+  // Cache pages can be reclaimed and the previous drained sectors reused.
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t capacity = pool.capacity();
+  const size_t external = pool.external_used();
+  const size_t fixed = pool.metadata_used() + external -
+                       std::min(external, sector_buffer_size());
+  return capacity - std::min(capacity, fixed);
+}
+
+bool DiskAnnContext::prepare_result_capacity(size_t eligible, size_t beam_bytes,
+                                             bool can_release_batch) {
+  if (!eligible || topk_heap_.full()) return true;
   const size_t limit = topk_heap_.limit();
   const size_t size = topk_heap_.size();
   const size_t target = size + std::min(eligible, limit - size);
@@ -141,17 +151,24 @@ void DiskAnnContext::prepare_result_capacity(size_t eligible,
   const bool vectors = use_vector_candidates();
   if (target <= entries.capacity() &&
       (!vectors || target <= candidate_vectors_.size()))
-    return;
+    return true;
 
   // A reallocation needs the whole new array while the old one is live.
   // Grow geometrically only with spare room for another beam, which also
   // bounds this hop's vector data. Each allocation still needs admission.
-  size_t room = ailego::MemoryLimitPool::get_instance().prefetch_available();
+  size_t reclaimable = graph_read_capacity();
+  // Heap-only growth can reclaim cache pages in one allocation. Releasing
+  // the read buffer on every cache miss would force smaller reads each hop.
+  size_t room =
+      vectors ? ailego::MemoryLimitPool::get_instance().prefetch_available()
+              : reclaimable - std::min(reclaimable, sector_buffer_size());
   const auto growth = [&](const auto &array) {
     if (target <= array.capacity()) return target;
     const size_t capacity =
         std::max(target, std::min(limit, 2 * array.capacity()));
-    room -= std::min(room, array.get_allocator().charge_bytes(capacity));
+    const size_t bytes = array.get_allocator().charge_bytes(capacity);
+    room -= std::min(room, bytes);
+    reclaimable -= std::min(reclaimable, bytes);
     return capacity;
   };
   const size_t entry_count = growth(entries);
@@ -166,16 +183,19 @@ void DiskAnnContext::prepare_result_capacity(size_t eligible,
   if (room >= beam_bytes) {
     try {
       prepare(entry_count, slot_count);
-      return;
+      return true;
     } catch (const std::bad_alloc &) {
       // Another query may have consumed the estimated headroom.
+      reclaimable = 0;
     }
   }
 
   // The previous reads have drained. Give even the last sector back before
   // attempting the minimum growth, then size reads from the remaining room.
   release_buffered_sectors();
+  if (can_release_batch && reclaimable < beam_bytes) return false;
   prepare(target, target);
+  return true;
 }
 
 void DiskAnnContext::ensure_vector_slots(size_t count) {

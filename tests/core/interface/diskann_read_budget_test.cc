@@ -1101,6 +1101,72 @@ TEST_P(DiskAnnReadBudgetTest, GraphReadsLeaveRoomForResultHeapGrowth) {
   }
 }
 
+TEST_P(DiskAnnReadBudgetTest, ScoresPagedNeighborsWithoutFullCodeBatch) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  const auto path = (directory_ / "paged_neighbors.index").string();
+  const auto param = DiskAnnIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(256)
+                         .with_max_degree(96)
+                         .with_list_size(100)
+                         .with_pq_chunk_num(256)
+                         .build();
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const StorageOptions options{GetParam(), false, true};
+  const VectorData input{DenseVector{rows.data()}};
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = 5;
+  query->fetch_vector = false;
+  std::vector<uint64_t> visits;
+  query->filter = std::make_shared<IndexFilter>();
+  query->filter->set([&](uint64_t id) {
+    visits.push_back(id);
+    return false;
+  });
+  ASSERT_EQ(0, index->open(path, options));
+  SearchResult expected;
+  ASSERT_EQ(0, index->search(input, query, &expected));
+  ASSERT_EQ(query->topk, expected.doc_list_.size());
+  const auto expected_visits = visits;
+  ASSERT_EQ(0, index->close());
+
+  // Even the first, single-node read cannot guarantee a full set of PQ
+  // codes. The LUT takes 256 KiB and 96 neighbors need another 24 KiB.
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  for (bool cached : {false, true}) {
+    SCOPED_TRACE(cached);
+    if (cached) {
+      ASSERT_EQ(0, index->open(path, options));
+      ASSERT_GT(pool.metadata_used(), 0u);
+    } else {
+      ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+    }
+    constexpr size_t room = 288UL << 10;
+    const size_t fixed = pool.metadata_used() + pool.external_used();
+    ASSERT_GT(pool.capacity(), fixed + room);
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.capacity() - fixed - room);
+    const auto waits = pool.stats().capacity_waits;
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      visits.clear();
+      SearchResult actual;
+      ASSERT_EQ(0, index->search(input, query, &actual));
+      ASSERT_EQ(expected_visits, visits);
+      ASSERT_EQ(query->topk, actual.doc_list_.size());
+      for (size_t i = 0; i < query->topk; ++i) {
+        EXPECT_EQ(expected.doc_list_[i].key(), actual.doc_list_[i].key());
+        EXPECT_EQ(expected.doc_list_[i].score(), actual.doc_list_[i].score());
+      }
+    }
+    EXPECT_EQ(waits, pool.stats().capacity_waits);
+    ASSERT_EQ(0, index->close());
+  }
+}
+
 TEST_P(DiskAnnReadBudgetTest, IdleSearchContextReturnsGraphSectors) {
   if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
   struct TestIndex : DiskAnnIndex {
