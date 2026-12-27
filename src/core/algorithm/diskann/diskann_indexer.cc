@@ -1513,6 +1513,7 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
     frontier.clear();
 
     uint32_t num_seen = 0;
+    size_t eligible = 0;
     while (candidates.has_unexpanded_node() &&
            frontier.size() < effective_beam_width &&
            num_seen < effective_beam_width) {
@@ -1524,6 +1525,7 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
       // expanded history. The visited bitmap still prevents reinsertion.
       const auto neighbor = candidates.closest_unexpanded(!filtered);
       num_seen++;
+      if (!filtered) ++eligible;
 
       auto iter = neighbor_cache_.find(neighbor.id);
       if (iter != neighbor_cache_.end()) {
@@ -1536,6 +1538,21 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
         frontier_filtered[frontier.size()] = filtered;
         frontier.push_back(neighbor.id);
       }
+    }
+
+    // Every eligible node fills a free heap slot. Replacements reuse their
+    // slots, so charge just this hop's growth before sizing the graph reads.
+    if (buffer_backed_ && ctx->use_vector_candidates() && eligible &&
+        !topk_heap.full()) {
+      const size_t growth =
+          std::min(eligible, topk_heap.limit() - topk_heap.size());
+      // Reuse the drained buffer when there is room for another full beam.
+      // Otherwise let the new slots take priority over optional sectors.
+      if (ctx->sector_buffer_size() > node_bytes &&
+          ailego::MemoryLimitPool::get_instance().prefetch_available() <
+              effective_beam_width * node_bytes)
+        ctx->release_buffered_sectors();
+      ctx->ensure_vector_slots(topk_heap.size() + growth);
     }
 
     // Select candidates and evaluate filters once per hop. Only split the

@@ -131,6 +131,14 @@ void DiskAnnContext::prepare_vector_candidates() {
   }
 }
 
+void DiskAnnContext::ensure_vector_slots(size_t count) {
+  while (candidate_vectors_.size() < count) {
+    auto &candidate =
+        candidate_vectors_.emplace_back(entity_->uses_buffer_pool());
+    candidate.memory.resize(candidate.bytes, element_size_);
+  }
+}
+
 void DiskAnnContext::emplace_vector_candidate(diskann_id_t id, float score,
                                               const void *src) {
   if (topk_heap_.full() && !(score < topk_heap_.front().second.dist_)) return;
@@ -140,11 +148,7 @@ void DiskAnnContext::emplace_vector_candidate(diskann_id_t id, float score,
     if (candidate_vectors_.empty() && !entity_->uses_buffer_pool())
       prepare_vector_candidates();
     slot = candidate_slots_used_;
-    if (slot == candidate_vectors_.size()) {
-      auto &candidate =
-          candidate_vectors_.emplace_back(entity_->uses_buffer_pool());
-      candidate.memory.resize(candidate.bytes, element_size_);
-    }
+    if (slot == candidate_vectors_.size()) ensure_vector_slots(slot + 1);
     ++candidate_slots_used_;
   }
   std::memcpy(candidate_vectors_[slot].bytes.data(), src, element_size_);

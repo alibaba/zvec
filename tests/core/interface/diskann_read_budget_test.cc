@@ -964,6 +964,85 @@ TEST_P(DiskAnnReadBudgetTest, SmallerGraphReadsPreserveTheSearchFrontier) {
   ASSERT_EQ(0, index->close());
 }
 
+TEST_P(DiskAnnReadBudgetTest, GraphReadsLeaveRoomForCandidateVectors) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  constexpr uint32_t dimension = 768;
+  const auto path = (directory_ / "graph_vectors.index").string();
+  const auto param = parameters(false, dimension);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const StorageOptions options{GetParam(), false, true};
+  const VectorData input{DenseVector{rows.data()}};
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = 10;
+  query->fetch_vector = true;
+  ASSERT_EQ(0, index->open(path, options));
+  SearchResult expected;
+  ASSERT_EQ(0, index->search(input, query, &expected));
+  ASSERT_EQ(query->topk, expected.doc_list_.size());
+  ASSERT_EQ(0, index->close());
+
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  for (bool cached : {true, false}) {
+    SCOPED_TRACE(cached);
+    if (cached) {
+      ASSERT_EQ(0, index->open(path, options));
+      ASSERT_GT(pool.metadata_used(), 0u);
+    } else {
+      ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+    }
+    // The ten candidate vectors need 30 KiB alongside the graph and PQ.
+    constexpr size_t room = 80UL << 10;
+    const size_t fixed = pool.metadata_used() + pool.external_used();
+    ASSERT_GT(pool.capacity(), fixed + room);
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.capacity() - fixed - room);
+    SearchResult actual;
+    ASSERT_EQ(0, index->search(input, query, &actual));
+    ASSERT_EQ(0, index->close());
+    ASSERT_EQ(query->topk, actual.doc_list_.size());
+    for (size_t i = 0; i < actual.doc_list_.size(); ++i) {
+      const auto &doc = actual.doc_list_[i];
+      ASSERT_EQ(expected.doc_list_[i].key(), doc.key());
+      EXPECT_EQ(expected.doc_list_[i].score(), doc.score());
+      ASSERT_LT(doc.key(), kDocs);
+      ASSERT_EQ(dimension * sizeof(float), doc.vector_string().size());
+      EXPECT_EQ(0, std::memcmp(doc.vector_string().data(),
+                               rows.data() + doc.key() * dimension,
+                               dimension * sizeof(float)));
+    }
+  }
+
+  ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+  ailego::MemoryReservation pressure;
+  const size_t available = pool.available();
+  ASSERT_GT(available, 96UL << 10);
+  // An actual shortage must not publish a partial result or poison a retry.
+  pressure.add(available - (48UL << 10));
+  SearchResult failed;
+  EXPECT_EQ(core::IndexError_NoMemory, index->search(input, query, &failed));
+  EXPECT_TRUE(failed.doc_list_.empty());
+
+  // Grow the read buffer for several hops before any vector can enter the
+  // heap. Only ten matches need storage even with a much larger Top-K.
+  pressure.retain_at_most(available - (96UL << 10));
+  query->topk = 128;
+  size_t visits = 0;
+  query->filter = std::make_shared<IndexFilter>();
+  query->filter->set([&](uint64_t) {
+    ++visits;
+    return visits <= 64 || visits > 74;
+  });
+  SearchResult filtered;
+  const auto waits = pool.stats().capacity_waits;
+  ASSERT_EQ(0, index->search(input, query, &filtered));
+  EXPECT_EQ(10u, filtered.doc_list_.size());
+  EXPECT_EQ(waits, pool.stats().capacity_waits);
+  ASSERT_EQ(0, index->close());
+}
+
 TEST_P(DiskAnnReadBudgetTest, IdleSearchContextReturnsGraphSectors) {
   if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
   struct TestIndex : DiskAnnIndex {
