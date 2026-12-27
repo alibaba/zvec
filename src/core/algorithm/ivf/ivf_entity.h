@@ -61,8 +61,15 @@ class IVFEntity {
   }
 
   // The transformed batch must survive per-query resets during a fallback.
-  void reset_reformer_workspace() {
+  void release_idle_workspace() {
     reformer_.reset_workspace(uses_buffer_pool());
+    // ScatterBlock::reset() retains the spans and backend workspace.
+    scatter_data_ = {};
+    decltype(vector_)(vector_.get_allocator()).swap(vector_);
+    decltype(scatter_vector_)(scatter_vector_.get_allocator())
+        .swap(scatter_vector_);
+    decltype(scatter_distances_)(scatter_distances_.get_allocator())
+        .swap(scatter_distances_);
   }
 
   const turbo::DistanceImpl &query_distance() const {

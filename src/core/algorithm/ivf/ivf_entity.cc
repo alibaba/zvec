@@ -117,11 +117,11 @@ void prefetch_posting_block(const uint8_t *data, size_t size) {
 //! Calculate a row-major IVF block directly from its resident page spans.
 //! Only a vector split by a page boundary is copied into scratch.
 template <typename Distance>
-bool calculate_row_major_block(ScatterCursor *cursor, const Distance &distance,
-                               size_t vector_count, size_t element_size,
-                               size_t serialized_size, uint8_t *scratch,
-                               float *distances, bool calculate,
-                               bool packed = false) {
+bool calculate_row_major_block(
+    ScatterCursor *cursor, const Distance &distance, size_t vector_count,
+    size_t element_size, size_t serialized_size,
+    ailego::ConditionalBudgetedVector<uint8_t> &scratch, float *distances,
+    bool calculate, bool packed = false) {
   if (element_size == 0 ||
       vector_count > std::numeric_limits<size_t>::max() / element_size) {
     return false;
@@ -139,8 +139,9 @@ bool calculate_row_major_block(ScatterCursor *cursor, const Distance &distance,
       distance(cursor->data(), vector_count, distances);
       return cursor->skip(serialized_size);
     }
-    if (!scratch || !cursor->copy(scratch, serialized_size)) return false;
-    distance(scratch, vector_count, distances);
+    scratch.resize(serialized_size);
+    if (!cursor->copy(scratch.data(), serialized_size)) return false;
+    distance(scratch.data(), vector_count, distances);
     return true;
   }
   size_t processed = 0;
@@ -157,10 +158,9 @@ bool calculate_row_major_block(ScatterCursor *cursor, const Distance &distance,
       continue;
     }
 
-    if (!scratch || !cursor->copy(scratch, element_size)) {
-      return false;
-    }
-    distance(scratch, 1, distances + processed);
+    scratch.resize(element_size);
+    if (!cursor->copy(scratch.data(), element_size)) return false;
+    distance(scratch.data(), 1, distances + processed);
     ++processed;
   }
   return cursor->skip(serialized_size - vector_bytes);
@@ -1202,9 +1202,6 @@ int IVFEntity::scan_list(size_t inverted_list_id, const void *query,
     query_features_distance(query, features, count, out);
   };
   const bool row_major = meta_.major_order() == IndexMeta::MO_ROW;
-  if (row_major) {
-    scatter_vector_.resize(packed_quantizer_ ? block_size : element_size);
-  }
   float norm_val;
   const int ret = inverted_list_normalize_value(inverted_list_id, &norm_val);
   ivf_check_error_code(ret);
@@ -1271,8 +1268,8 @@ int IVFEntity::scan_list(size_t inverted_list_id, const void *query,
         if (row_major &&
             !calculate_row_major_block(&scatter_cursor, distance, vecs_count,
                                        element_size, serialized_size,
-                                       scatter_vector_.data(), distances.data(),
-                                       false, packed_quantizer_ != nullptr)) {
+                                       scatter_vector_, distances.data(), false,
+                                       packed_quantizer_ != nullptr)) {
           LOG_ERROR("Invalid scatter-read IVF block, off=%zu, size=%zu",
                     off + block_offset, serialized_size);
           return IndexError_ReadData;
@@ -1288,8 +1285,8 @@ int IVFEntity::scan_list(size_t inverted_list_id, const void *query,
         }
         if (!calculate_row_major_block(&scatter_cursor, distance, vecs_count,
                                        element_size, serialized_size,
-                                       scatter_vector_.data(), distances.data(),
-                                       true, packed_quantizer_ != nullptr)) {
+                                       scatter_vector_, distances.data(), true,
+                                       packed_quantizer_ != nullptr)) {
           LOG_ERROR("Invalid scatter-read IVF block, off=%zu, size=%zu",
                     off + block_offset, serialized_size);
           return IndexError_ReadData;
@@ -1352,7 +1349,6 @@ int IVFEntity::search_many(
       query_ptrs(pointers);
   query_ptrs.reserve(n);
   for (const auto *q : queries) query_ptrs.push_back(q->query_storage().data());
-  scatter_vector_.resize(element_size);
   const auto calculate = [&](const void *features, size_t m, float *out) {
     for (size_t i = 0; i < m; ++i) {
       rows[i] = static_cast<const char *>(features) + i * element_size;
@@ -1425,8 +1421,8 @@ int IVFEntity::search_many(
                                              vecs, distances.data());
       } else if (!calculate_row_major_block(
                      &cursor, calculate, vecs, element_size,
-                     std::min(block_size, size - offset),
-                     scatter_vector_.data(), distances.data(), true, false))
+                     std::min(block_size, size - offset), scatter_vector_,
+                     distances.data(), true, false))
         return IndexError_ReadData;
       for (size_t q = 0; q < n; ++q) {
         for (size_t k = 0; k < vecs; ++k) {

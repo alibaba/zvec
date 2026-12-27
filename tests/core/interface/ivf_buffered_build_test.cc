@@ -285,6 +285,96 @@ TEST(IVFBufferedBuildTest, CloseReleasesContextsWhileQueryWorkerIsIdle) {
   }
 }
 
+TEST(IVFBufferedBuildTest, IdleReadersReturnQueryWorkspaceBeforeWorkerExit) {
+  using Storage = StorageOptions::StorageType;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  for (bool packed : {false, true}) {
+    SCOPED_TRACE(packed);
+    // Four high-dimensional rows take the brute-force path. The PQ index
+    // exceeds the default threshold and also runs centroid selection.
+    const uint32_t dim = packed ? 8 : 8192;
+    const uint32_t rows = packed ? 1025 : 4;
+    auto builder = IVFIndexParamBuilder()
+                       .with_dimension(dim)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_n_list(1)
+                       .with_n_iters(1);
+    if (packed) {
+      PqQuantizerParam pq(2, 4, false);
+      pq.fast_scan = true;
+      builder.with_quantizer_param(pq);
+    }
+    auto param = builder.build();
+    const auto stamp =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto file = std::string("ivf-idle-readers-") + std::to_string(stamp);
+    auto cleanup = ailego::ScopeGuard::Make([&] {
+      std::error_code ec;
+      std::filesystem::remove(file, ec);
+      EXPECT_FALSE(ec);
+    });
+    auto writer = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, writer);
+    ASSERT_EQ(0, writer->open(file, {Storage::kMMAP, true}));
+    std::vector<float> row(dim);
+    const VectorData input{DenseVector{row.data()}};
+    for (uint32_t i = 0; i < rows; ++i) {
+      for (uint32_t d = 0; d < dim; ++d)
+        row[d] = static_cast<float>((i * (d + 1)) % 1031) / 1024;
+      ASSERT_EQ(0, writer->add(input, i));
+    }
+    ASSERT_EQ(0, writer->train());
+    auto query = IVFQueryParamBuilder().with_nprobe(1).with_topk(1).build();
+    SearchResult expected;
+    ASSERT_EQ(0, writer->search(input, query, &expected));
+    ASSERT_EQ(1u, expected.doc_list_.size());
+    ASSERT_EQ(0, writer->close());
+
+    std::vector<Index::Pointer> readers(24);
+    for (auto &reader : readers) {
+      reader = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, reader);
+      ASSERT_EQ(0, reader->open(file, {Storage::kBufferPool, false, true}));
+    }
+    auto reclaim_cache = [&] {
+      auto &queue = ailego::BlockEvictionQueue::get_instance();
+      for (int i = 0; i < 16; ++i)
+        queue.reclaim_for_allocation(pool.capacity());
+    };
+    reclaim_cache();
+    constexpr size_t room = 768UL << 10;
+    ASSERT_GT(pool.available(), room);
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.available() - room);
+    size_t idle_bytes = 0;
+    std::thread worker([&] {
+      for (int pass = 0; pass < 2; ++pass) {
+        for (const auto &reader : readers) {
+          SearchResult result;
+          ASSERT_EQ(0, reader->search(input, query, &result));
+          ASSERT_EQ(1u, result.doc_list_.size());
+          EXPECT_EQ(expected.doc_list_[0].key(), result.doc_list_[0].key());
+          EXPECT_FLOAT_EQ(expected.doc_list_[0].score(),
+                          result.doc_list_[0].score());
+        }
+      }
+      // Exclude evictable pages only after all searches have completed.
+      reclaim_cache();
+      idle_bytes = pool.external_used();
+    });
+    worker.join();
+    // Thread-local cleanup should have no charged query scratch left to free.
+    EXPECT_EQ(idle_bytes, pool.external_used());
+    for (auto &reader : readers) ASSERT_EQ(0, reader->close());
+  }
+}
+
 TEST(IVFBufferedBuildTest, PostingScanReadsKeysAcrossPagesUnderPressure) {
   using Storage = StorageOptions::StorageType;
   auto &pool = ailego::PoolPayloadBudget::get_instance();

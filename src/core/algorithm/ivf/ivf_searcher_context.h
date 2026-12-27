@@ -228,7 +228,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
     if (!budget) result_heap_.limit(topk_);
   }
 
-  // Keep the reader and single-query buffers across resets.
+  // Keep the reader, but return budgeted query buffers before going idle.
   void reset() override {
     entity_->reset_query();
     reset_filter();
@@ -240,7 +240,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
     query_scan_ratio_.reset();
     query_bruteforce_threshold_.reset();
     query_nprobe_.reset();
-    clear_results(/*release_slots=*/results_.size() > 1);
+    clear_results(/*release_slots=*/true);
   }
 
   //! Update context, the context may be shared by different searcher
@@ -334,7 +334,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   void clear_results(bool release_slots = false) {
     if (entity_->uses_buffer_pool()) {
-      if (release_slots) entity_->reset_reformer_workspace();
+      if (release_slots) entity_->release_idle_workspace();
       if (auto *flat = dynamic_cast<FlatQueryContext<IndexDocumentHeap> *>(
               centroid_searcher_ctx_.get())) {
         flat->reset_centroid_results();
