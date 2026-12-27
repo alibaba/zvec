@@ -4,10 +4,37 @@
 
 #include <limits>
 #include <memory>
+#include <zvec/core/framework/index_segment_storage.h>
 #include <zvec/core/framework/index_storage.h>
 
 namespace zvec {
 namespace core {
+
+class SegmentStorageAccess {
+  using Nested = IndexSegmentStorage::Segment;
+
+ public:
+  template <class Capability>
+  static bool HasBacking(const IndexStorage::Segment *segment) {
+    while (auto *nested = dynamic_cast<const Nested *>(segment))
+      segment = nested->parent_.get();
+    return dynamic_cast<const Capability *>(segment) != nullptr;
+  }
+
+  // Translate a range through every enclosing segment before using the leaf.
+  template <class Capability>
+  static Capability *ResolveRange(IndexStorage::Segment *segment,
+                                  size_t &offset, size_t bytes) {
+    while (auto *nested = dynamic_cast<Nested *>(segment)) {
+      if (offset > nested->data_size_ || bytes > nested->data_size_ - offset ||
+          offset > SIZE_MAX - nested->data_offset_)
+        return nullptr;
+      offset += nested->data_offset_;
+      segment = nested->parent_.get();
+    }
+    return dynamic_cast<Capability *>(segment);
+  }
+};
 
 // A registered byte range is either pinned whole or streamed through one
 // workspace. In the latter case each read may consume up to window_bytes.
@@ -25,6 +52,9 @@ class ChunkReadSegment : public IndexStorage::Segment {
   };
   using ReadChunks = ailego::BudgetedVector<ReadChunk>;
   virtual int set_read_chunks(const ReadChunks &chunks) = 0;
+  // Register optional, segment-relative scan windows without reading data.
+  virtual void hint_scan_windows(size_t offset, size_t bytes,
+                                 size_t window) = 0;
   // Keep room for concurrent caller scratch when selecting the read window.
   // unit_bytes is the smallest indivisible read, except for a short tail.
   virtual size_t workspace_charge(size_t bytes) const = 0;
@@ -47,7 +77,7 @@ class ChunkReadStorage : public IndexStorage {
     uint64_t backing_reuses{0}, backing_reuse_scans{0};
   };
 
-  ChunkReadStorage();
+  ChunkReadStorage() = default;
   ~ChunkReadStorage() override;
   int init(const ailego::Params &) override;
   int cleanup() override;
@@ -69,7 +99,6 @@ class ChunkReadStorage : public IndexStorage {
   struct State;
   class ReadSegment;
   std::shared_ptr<State> state_;
-  size_t chunk_bytes_{0};
   size_t cache_bytes_{std::numeric_limits<size_t>::max()};
   size_t max_read_bytes_{4UL << 20};
   size_t workspace_count_{8};
@@ -92,8 +121,6 @@ inline bool IsBufferPoolStorage(const IndexStorage::Pointer &storage) {
 
 // Factory name: ChunkReadStorage. Existing BufferReadStorage parameters for
 // container offsets and checksum validation also apply.
-inline constexpr const char *CHUNK_READ_STORAGE_CHUNK_BYTES =
-    "proxima.chunk_read_storage.chunk_bytes";
 inline constexpr const char *CHUNK_READ_STORAGE_CACHE_BYTES =
     "proxima.chunk_read_storage.cache_bytes";
 inline constexpr const char *CHUNK_READ_STORAGE_MAX_READ_BYTES =

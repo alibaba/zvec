@@ -16,7 +16,6 @@
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
-#include <zvec/core/framework/index_scan_windows.h>
 #include <zvec/core/framework/index_unpacker.h>
 #include "ailego/utility/memory_helper.h"
 #include "chunk_file_reader.h"
@@ -336,16 +335,14 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
   }
 
-  bool initialize(const std::string &file_path, size_t chunk, size_t cache,
-                  size_t max_read, size_t count, size_t wait, bool direct,
-                  bool adapt) {
+  bool initialize(const std::string &file_path, size_t cache, size_t max_read,
+                  size_t count, size_t wait, bool direct, bool adapt) {
     if (!reader.open(file_path, direct)) return false;
     const size_t file_size = reader.size();
-    chunk_bytes = chunk;
     cache_limit = cache;
     stream_bytes = AlignPage(max_read);
     wait_ms = wait;
-    const size_t page = ailego::MemoryHelper::PageSize();
+    const size_t page = chunk_bytes;
     if (adapt) {
       // A concurrent build can temporarily consume most of the pool. Size
       // descriptors by capacity and admit the backing at read time.
@@ -356,7 +353,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
                                    budget / (count * 16)}));
     }
     max_read_bytes = AlignPage(max_read);
-    chunks = file_size / chunk + (file_size % chunk != 0);
+    chunks = file_size / page + (file_size % page != 0);
     table_count = chunks / kEntries + (chunks % kEntries != 0);
     // The unpacker's SegmentMap and its names already use budgeted allocators.
     metadata_charge = sizeof(State) + file_path.size() +
@@ -994,7 +991,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   }
 
   ChunkFileReader reader;
-  size_t chunk_bytes{0}, max_read_bytes{0}, wait_ms{0};
+  const size_t chunk_bytes{ailego::MemoryHelper::PageSize()};
+  size_t max_read_bytes{0}, wait_ms{0};
   size_t stream_bytes{0};
   size_t index_offset{0}, metadata_charge{0}, cache_limit{0};
   size_t chunks{0}, table_count{0};
@@ -1025,8 +1023,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   std::atomic<uint64_t> backing_reuses{0}, backing_reuse_scans{0};
 };
 
-class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
-                                            public IndexScanWindows {
+class ChunkReadStorage::ReadSegment final : public ChunkReadSegment {
  public:
   ReadSegment(std::shared_ptr<State> state,
               const IndexUnpacker::SegmentMeta &meta)
@@ -1386,11 +1383,8 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment,
   bool scan_windows_{false};
 };
 
-ChunkReadStorage::ChunkReadStorage()
-    : chunk_bytes_(ailego::MemoryHelper::PageSize()) {}
 ChunkReadStorage::~ChunkReadStorage() = default;
 int ChunkReadStorage::init(const ailego::Params &params) {
-  params.get(CHUNK_READ_STORAGE_CHUNK_BYTES, &chunk_bytes_);
   params.get(CHUNK_READ_STORAGE_CACHE_BYTES, &cache_bytes_);
   params.get(CHUNK_READ_STORAGE_MAX_READ_BYTES, &max_read_bytes_);
   params.get(CHUNK_READ_STORAGE_WORKSPACE_COUNT, &workspace_count_);
@@ -1400,22 +1394,17 @@ int ChunkReadStorage::init(const ailego::Params &params) {
   params.get(BUFFER_READ_STORAGE_HEADER_OFFSET, &header_offset_);
   params.get(BUFFER_READ_STORAGE_FOOTER_OFFSET, &footer_offset_);
   params.get(BUFFER_READ_STORAGE_CHECKSUM_VALIDATION, &checksum_);
-  const size_t page = ailego::MemoryHelper::PageSize();
-  if (!chunk_bytes_) chunk_bytes_ = page;
-  if (chunk_bytes_ < page || chunk_bytes_ % page ||
-      (chunk_bytes_ & (chunk_bytes_ - 1)) || workspace_count_ == 0 ||
-      workspace_count_ > 1024 || max_read_bytes_ == 0 ||
-      max_read_bytes_ > (1UL << 30) || chunk_bytes_ > (64UL << 20) ||
-      wait_ms_ > 60000)
+  if (workspace_count_ == 0 || workspace_count_ > 1024 ||
+      max_read_bytes_ == 0 || max_read_bytes_ > (1UL << 30) || wait_ms_ > 60000)
     return IndexError_InvalidArgument;
   return 0;
 }
 int ChunkReadStorage::open(const std::string &path, bool) {
   try {
     auto candidate = std::make_shared<State>();
-    if (!candidate->initialize(
-            path, chunk_bytes_, cache_bytes_, max_read_bytes_, workspace_count_,
-            wait_ms_, direct_io_, adaptive_))
+    if (!candidate->initialize(path, cache_bytes_, max_read_bytes_,
+                               workspace_count_, wait_ms_, direct_io_,
+                               adaptive_))
       return IndexError_OpenFile;
     const size_t file_size = candidate->reader.size();
     size_t end = 0;

@@ -16,7 +16,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_format.h>
-#include <zvec/core/framework/index_scan_windows.h>
+#include <zvec/core/framework/index_segment_storage.h>
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -51,7 +51,6 @@ class ChunkReadLeaseReuseTest : public testing::Test {
     ASSERT_EQ(0, dumper->close());
     storage = std::make_shared<ChunkReadStorage>();
     ailego::Params params;
-    params.set(CHUNK_READ_STORAGE_CHUNK_BYTES, page);
     params.set(CHUNK_READ_STORAGE_MAX_READ_BYTES, 4 * page);
     params.set(CHUNK_READ_STORAGE_WORKSPACE_COUNT, size_t{2});
     params.set(CHUNK_READ_STORAGE_DIRECT_IO, false);
@@ -647,11 +646,38 @@ TEST_F(ChunkReadLeaseReuseTest, SynchronousReplacementAcrossTableAndLayout) {
   check(block, 0, 32);
 }
 
+TEST_F(ChunkReadLeaseReuseTest, NestedScanHintsTranslateEachSegmentOffset) {
+  using Segment = IndexSegmentStorage::Segment;
+  const size_t window = 3 * page;
+  auto parent = std::make_shared<Segment>(segment, 17, 6 * page, 0, 0);
+  Segment child(parent, 31, 4 * page, 0, 0);
+  EXPECT_TRUE(SegmentStorageAccess::HasBacking<ChunkReadSegment>(&child));
+  size_t offset = 0;
+  EXPECT_EQ(nullptr, SegmentStorageAccess::ResolveRange<ChunkReadSegment>(
+                         &child, offset, 5 * page));
+  Segment overflow(parent, SIZE_MAX - 8, 4 * page, 0, 0);
+  offset = 16;
+  EXPECT_EQ(nullptr, SegmentStorageAccess::ResolveRange<ChunkReadSegment>(
+                         &overflow, offset, window));
+  offset = 16;
+  auto *scan = SegmentStorageAccess::ResolveRange<ChunkReadSegment>(
+      &child, offset, window);
+  ASSERT_NE(nullptr, scan);
+  EXPECT_EQ(64u, offset);
+  scan->hint_scan_windows(offset, window, window);
+  EXPECT_EQ(0u, storage->stats().io_bytes);
+  IndexStorage::MemoryBlock data;
+  ASSERT_EQ(window, child.read(16, data, window));
+  check(data, 64, window);
+  EXPECT_EQ(1u, storage->stats().fills);
+  EXPECT_EQ(0u, storage->stats().copied_bytes);
+}
+
 TEST_F(ChunkReadLeaseReuseTest, ScanWindowsShareFullAndTailReadsAcrossClones) {
   constexpr size_t offset = 64;
   const size_t window = 3 * page;
   const size_t tail = page + 97;
-  auto *scan = dynamic_cast<IndexScanWindows *>(segment.get());
+  auto *scan = dynamic_cast<ChunkReadSegment *>(segment.get());
   ASSERT_NE(nullptr, scan);
   scan->hint_scan_windows(offset, window + tail, window);
   EXPECT_EQ(0u, storage->stats().io_bytes);
@@ -673,7 +699,7 @@ TEST_F(ChunkReadLeaseReuseTest, ScanWindowsShareFullAndTailReadsAcrossClones) {
 
 TEST_F(ChunkReadLeaseReuseTest, EvictedScanWindowUsesPagesUntilBudgetRecovers) {
   const size_t window = 3 * page;
-  auto *scan = dynamic_cast<IndexScanWindows *>(segment.get());
+  auto *scan = dynamic_cast<ChunkReadSegment *>(segment.get());
   ASSERT_NE(nullptr, scan);
   scan->hint_scan_windows(0, window, window);
   IndexStorage::MemoryBlock block;

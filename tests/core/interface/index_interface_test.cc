@@ -1001,11 +1001,17 @@ TEST(IndexInterface, IvfBufferPoolDefersWarmupUntilReads) {
                    .with_n_iters(4)
                    .build();
   auto verify_lazy_reads = [&](const Index::Pointer &index) {
-    const size_t open_page_bytes = memory_pool.stats().page_used;
+    // Count both page and chunk caches, excluding execution workspace.
+    const auto cached_bytes = [&]() {
+      return memory_pool.stats().page_used +
+             zvec::ailego::MemoryLimitPool::get_instance()
+                 .evictable_cache_used();
+    };
+    const size_t open_cache_bytes = cached_bytes();
     ASSERT_GT(memory_pool.metadata_used(), 0u);
     // Opening may read headers and centroids, but not all posting-list pages.
     // The pool fits the entire index, so eviction cannot hide eager warmup.
-    ASSERT_LT(open_page_bytes, kVectorBytes / 2);
+    ASSERT_LT(open_cache_bytes, kVectorBytes / 2);
 
     for (uint32_t id : {0U, 127U, 511U, 895U, 1023U}) {
       VectorDataBuffer fetched;
@@ -1017,7 +1023,7 @@ TEST(IndexInterface, IvfBufferPoolDefersWarmupUntilReads) {
         ASSERT_FLOAT_EQ(static_cast<float>(id), values[dim]);
       }
     }
-    EXPECT_GT(memory_pool.stats().page_used, open_page_bytes);
+    EXPECT_GT(cached_bytes(), open_cache_bytes);
 
     std::vector<float> vector(kDimension, 511.0f);
     VectorData query{DenseVector{vector.data()}};
@@ -1149,6 +1155,21 @@ TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
   for (bool ok : concurrent_ok) {
     ASSERT_TRUE(ok);
   }
+
+  // A small segment cannot produce topk hits even when the collection can.
+  // The requested heap alone would exceed this reader's entire budget.
+  auto large = IVFQueryParamBuilder().with_topk(16384).with_nprobe(16).build();
+  std::vector<float> values(kDimension, 7.0f);
+  VectorData query{DenseVector{values.data()}};
+  SearchResult hits;
+  ASSERT_EQ(0, read_index->search(query, large, &hits));
+  ASSERT_EQ(kDocCount, hits.doc_list_.size());
+  EXPECT_EQ(7u, hits.doc_list_.front().key());
+
+  // Explicit key searches may score a repeated key more than once.
+  large->bf_pks = std::make_shared<std::vector<uint64_t>>(kDocCount + 1, 7);
+  ASSERT_EQ(0, read_index->search(query, large, &hits));
+  EXPECT_EQ(kDocCount + 1, hits.doc_list_.size());
 
   auto &memory_pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
   ASSERT_GT(memory_pool.metadata_used(), 0u);

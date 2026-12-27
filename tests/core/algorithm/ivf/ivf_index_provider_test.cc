@@ -15,6 +15,7 @@
 #include "ivf_index_provider.h"
 #include <algorithm>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <memory>
 #include <string>
@@ -224,7 +225,9 @@ TEST(IVFIndexProviderTest, ScanPreservesSegmentReadErrorsAfterBind) {
 TEST(IVFIndexProviderTest, ResultFetchDiscardsPartialHitsAndCanRetry) {
   MappingProvider fixture;
   ASSERT_EQ(0, fixture.load_status);
-  IndexSearcher::Context::Pointer centroid;
+  IndexSearcher::Context::Pointer nested;
+  IndexSearcher::Context::Pointer centroid =
+      std::make_unique<IVFSearcherContext>(fixture.entity, nested);
   IVFSearcherContext context(fixture.entity, centroid);
   context.set_topk(2);
   context.set_fetch_vector(true);
@@ -389,6 +392,29 @@ TEST(IVFIndexProviderTest, InvalidMappingIdsHaveStickyFormatError) {
     ASSERT_NE(fresh, nullptr);
     EXPECT_TRUE(fresh->is_valid());
     EXPECT_EQ(fresh->status(), 0);
+  }
+}
+
+TEST(IVFIndexProviderTest, ExitingReadersLeaveOtherResultsIntact) {
+  MappingProvider first(true), second;
+  ASSERT_EQ(0, first.load_status);
+  ASSERT_EQ(0, second.load_status);
+  const auto *a = static_cast<const float *>(first.provider->get_vector(1));
+  const auto *b = static_cast<const float *>(second.provider->get_vector(2));
+  ASSERT_NE(nullptr, a);
+  ASSERT_NE(nullptr, b);
+  for (size_t key = 3; key < 11; ++key) {
+    // Repeated thread exits must only return the departing reader's slot.
+    auto reader = std::async(std::launch::async, [&] {
+      const auto *row =
+          static_cast<const float *>(first.provider->get_vector(key));
+      ASSERT_NE(nullptr, row);
+      ASSERT_NE(nullptr, second.provider->get_vector(1));
+      EXPECT_FLOAT_EQ(static_cast<float>(key), row[0]);
+    });
+    reader.get();
+    EXPECT_FLOAT_EQ(1.0f, a[0]);
+    EXPECT_FLOAT_EQ(2.0f, b[0]);
   }
 }
 

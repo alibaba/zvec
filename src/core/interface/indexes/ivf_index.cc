@@ -26,6 +26,7 @@
 #include "algorithm/ivf/ivf_index_provider.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
+#include "utility/chunk_read_storage.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
@@ -186,12 +187,14 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
     ret = loaded.reformer_->load(storage);
     if (ret != 0) return ret;
   }
-  // Keep buffered PQ contexts with the reader so close can release the
-  // codebook even when query threads outlive the index.
+  // Idle contexts retain cloned posting segments and any PQ codebook.
+  // Keep them with the reader so close() can release them across threads.
   const auto &quantizer =
       std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
-  reset_query_contexts(quantizer && quantizer->memory_policy() ==
-                                        ailego::AllocationBudget::kWorkspace);
+  const bool budgeted_quantizer =
+      quantizer &&
+      quantizer->memory_policy() == ailego::AllocationBudget::kWorkspace;
+  reset_query_contexts(core::IsChunkReadStorage(storage) || budgeted_quantizer);
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
   streamer_vector_meta_ = loaded.streamer_vector_meta_;
@@ -215,12 +218,23 @@ int IVFIndex::open(const std::string &file_path,
     case StorageOptions::StorageType::kMMAP:
       name = "MMapFileReadStorage";
       break;
-    case StorageOptions::StorageType::kBufferPool:
-      // Populate the bounded page cache on demand after dump/reopen.
-      name = "BufferReadStorage";
-      storage_params.set(core::BUFFER_READ_STORAGE_WARMUP_MODE,
-                         core::BUFFER_READ_STORAGE_WARMUP_NONE);
+    case StorageOptions::StorageType::kBufferPool: {
+      if (!ailego::MemoryLimitPool::get_instance().capacity()) {
+        // Without a configured pool keep the existing bypass-only reader.
+        name = "BufferReadStorage";
+        storage_params.set(core::BUFFER_READ_STORAGE_WARMUP_MODE,
+                           core::BUFFER_READ_STORAGE_WARMUP_NONE);
+        break;
+      }
+      name = "ChunkReadStorage";
+      // Train/dump and reopen share this reader for immutable IVF postings.
+      // Size its cache and execution slots at open against the shared budget.
+      storage_params.set(core::CHUNK_READ_STORAGE_ADAPTIVE, true);
+      storage_params.set(core::CHUNK_READ_STORAGE_MAX_READ_BYTES,
+                         size_t{1UL << 20});
+      storage_params.set(core::CHUNK_READ_STORAGE_WORKSPACE_COUNT, size_t{64});
       break;
+    }
     default:
       return core::IndexError_Unsupported;
   }
@@ -347,7 +361,7 @@ int IVFIndex::train() try {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (buffered_input_) buffered_input_->reset_status();
   if (build_stage_ == BuildStage::kCollecting) {
-    if (!builder_ || (storage_ && storage_->name() == "BufferReadStorage")) {
+    if (!builder_ || core::IsBufferPoolStorage(storage_)) {
       const int ret = reset_builder();
       if (ret != 0) return ret;
     }
@@ -399,7 +413,7 @@ int IVFIndex::reset_builder() {
     if (ret != 0) return ret;
   }
   ailego::Params params = proxima_index_params_;
-  if (storage_ && storage_->name() == "BufferReadStorage" &&
+  if (core::IsBufferPoolStorage(storage_) &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0) {
     params.set(core::CLUSTER_BUDGET_WORKSPACE, true);
     // Training scratch dies before publication. A paged build can still
@@ -557,22 +571,30 @@ int IVFIndex::_collect_dense_result(
     }
     return ret;
   }
-  // Only publish a result after every fetched posting has been decoded.
+  // Keep the charged hit payload local until every vector has been decoded.
   SearchResult pending;
   int ret = Index::_collect_dense_result(query, query_meta, search_param,
                                          &pending, context);
   if (ret != 0) return ret;
+  // topk_to_result already fetched each posting or original feature.
   const auto &entity =
       static_cast<const core::IVFSearcherContext &>(*context).entity();
   const size_t bytes = input_vector_meta_.element_size();
+  const bool original =
+      entity->has_orignal_feature() && entity->result_row_size() == bytes;
+  ailego::BudgetedStringWorkspace vector;
   pending.reverted_vector_list_.reserve(pending.doc_list_.size());
   for (const auto &doc : pending.doc_list_) {
-    auto &vector = pending.reverted_vector_list_.emplace_back();
-    ret = core::IVFIndexProvider::CopyVector(entity, doc.vector(), bytes,
-                                             &vector);
-    if (ret != 0) return ret;
-    if (vector.size() < bytes) return core::IndexError_InvalidFormat;
-    vector.resize(bytes);
+    const auto *data = static_cast<const char *>(doc.vector());
+    if (original) {
+      if (!data) return core::IndexError_ReadData;
+    } else {
+      ret = core::IVFIndexProvider::CopyVector(entity, data, bytes, &vector);
+      if (ret != 0) return ret;
+      if (vector.value.size() < bytes) return core::IndexError_InvalidFormat;
+      data = vector.value.data();
+    }
+    pending.reverted_vector_list_.emplace_back(data, bytes);
   }
   *result = std::move(pending);
   return 0;

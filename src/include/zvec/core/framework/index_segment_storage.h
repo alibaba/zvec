@@ -143,6 +143,8 @@ class IndexSegmentStorage : public IndexStorage {
     }
 
    private:
+    friend class SegmentStorageAccess;
+
     size_t data_offset_{0u};
     size_t data_size_{0u};
     size_t padding_size_{0u};
