@@ -968,6 +968,42 @@ TEST(MergedProviderIndexHolderTest, PlainTurboFp32KeepsOrdinalReads) {
   EXPECT_FLOAT_EQ(1.0F, static_cast<const float *>(data)[0]);
 }
 
+TEST(MergedProviderIndexHolderTest, OnlyRetainedFlatHolesPreventOrdinalReads) {
+  auto owner = std::make_shared<TestStreamer>(
+      [](size_t) {
+        return MakeProvider({{0, 1.f}, {UINT64_MAX, 0.f}, {2, 3.f}});
+      },
+      std::make_shared<ProviderLifetimeStats>());
+  owner->set_name("FlatStreamer");
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, kDimension);
+  {
+    MergedProviderIndexHolder holder(meta, {MakeSource(owner)});
+    ASSERT_EQ(0, holder.init({}));
+    OrdinalAccessHolder::Reader::Pointer reader;
+    EXPECT_EQ(IndexError_NotImplemented, holder.create_ordinal_reader(&reader));
+    EXPECT_EQ(0, holder.status());
+    EXPECT_EQ(
+        (std::vector<std::pair<uint64_t, float>>{{0, 1.f}, {1, 0.f}, {2, 3.f}}),
+        ReadAll(&holder));
+  }
+  for (bool flat : {true, false}) {
+    // Other providers can use UINT64_MAX as an ordinary lookup key.
+    if (!flat) owner->set_name("TestStreamer");
+    IndexFilter filter;
+    if (flat) filter.set([](uint64_t key) { return key == UINT64_MAX; });
+    MergedProviderIndexHolder holder(meta, {MakeSource(owner)});
+    ASSERT_EQ(0, holder.init(filter));
+    OrdinalAccessHolder::Reader::Pointer reader;
+    ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+    uint64_t key = 0;
+    const void *data = nullptr;
+    ASSERT_EQ(0, reader->read(1, &key, &data));
+    EXPECT_EQ(1u, key);
+    ASSERT_NE(nullptr, data);
+    EXPECT_FLOAT_EQ(flat ? 3.f : 0.f, static_cast<const float *>(data)[0]);
+  }
+}
+
 TEST(MergedProviderIndexHolderTest, BufferedIvfDecodesFilteredFlatRowsOnDemand) {
   class Quantizer : public turbo::Fp16Quantizer {
    public:

@@ -1956,6 +1956,7 @@ int MergedProviderIndexHolder::create_ordinal_reader(
     set_status(IndexError_Canceled);
     return status();
   }
+  if (has_retained_flat_hole_) return IndexError_NotImplemented;
   std::shared_ptr<const OrdinalMap> map;
   int ret = acquire_ordinal_map(&map);
   if (ret != 0) {
@@ -2187,10 +2188,10 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         prev_kept = keep_item;
       }
       if (keep_item) {
-        // Flat holes have a physical row but no lookup key. Keep their
-        // positions by decoding the input through the sequential iterator.
-        if (source.allow_ordinal_decode && key == UINT64_MAX) {
-          source.allow_ordinal_decode = false;
+        // Flat holes have a physical row but no lookup key, even when
+        // the source needs no decoding. Sequential reads keep their IDs.
+        if (key == UINT64_MAX && source.owner->name() == "FlatStreamer") {
+          has_retained_flat_hole_ = true;
         }
         if (key > std::numeric_limits<uint32_t>::max()) {
           source.has_wide_keys = true;

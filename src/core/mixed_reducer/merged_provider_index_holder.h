@@ -247,6 +247,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   size_t count_{0};
   size_t filtered_count_{0};
   bool has_filter_{false};
+  bool has_retained_flat_hole_{false};
   bool initialized_{false};
   bool prefer_ordinal_reads_{false};
   bool budget_memory_{true};
