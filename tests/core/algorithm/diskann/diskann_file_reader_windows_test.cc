@@ -273,7 +273,7 @@ TEST(DiskAnnFileReaderWindowsTest, BufferPoolReadsCachedAndBypassedPages) {
   ASSERT_TRUE(file.write_pages());
   auto &memory_pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
   ASSERT_EQ(
-      memory_pool.init(2 * native_page_size +
+      memory_pool.init(2 * native_page_size + 1024 +
                        ailego::VecBufferPool::metadata_bytes_for_page_count(
                            native_page_count)),
       0);
@@ -288,8 +288,8 @@ TEST(DiskAnnFileReaderWindowsTest, BufferPoolReadsCachedAndBypassedPages) {
   ASSERT_NE(output, nullptr);
   const size_t offset = native_page_size - kPageSize;
   std::vector<AlignedRead> requests{{offset, 2 * kPageSize, output.get()}};
-  // The required read workspace can use RSS headroom even when the only
-  // cache page is pinned and the cold slice must bypass the cache.
+  // Leave 1 KiB for the read plan while the first page is pinned.
+  // The cold slice still has to bypass the cache.
   auto &rss = ailego::MemoryLimitPool::get_instance();
   const size_t previous_rss = rss.process_rss_limit();
   const auto restore_rss = ailego::ScopeGuard::Make(

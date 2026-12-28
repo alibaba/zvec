@@ -417,12 +417,17 @@ TEST_P(DiskAnnReadBudgetTest, SectorGrowthOnlyNeedsTheNewBatch) {
   ASSERT_NE(nullptr, measure);
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   constexpr size_t bytes = 32 * core::DiskAnnUtil::kSectorSize;
-  ASSERT_EQ(0, pool.init(bytes));
   core::DiskAnnContext ctx(meta, measure, entity);
+  // MSVC allocates a sentinel even for the context's empty group map.
+  // Leave exactly one batch available after constructing the context.
+  ASSERT_GT(pool.available(), bytes);
+  ailego::MemoryReservation pressure;
+  pressure.add(pool.available() - bytes);
+  const size_t before = pool.external_used();
   ASSERT_EQ(0, ctx.ensure_sector_buffer(31));
   ASSERT_EQ(0, ctx.ensure_sector_buffer(32));
   EXPECT_EQ(bytes, ctx.sector_buffer_size());
-  EXPECT_EQ(entity->buffered ? bytes : 0u, pool.external_used());
+  EXPECT_EQ(entity->buffered ? bytes : 0u, pool.external_used() - before);
 }
 
 TEST_P(DiskAnnReadBudgetTest, ResultGrowthKeepsSectorsAcrossBudgetModes) {
