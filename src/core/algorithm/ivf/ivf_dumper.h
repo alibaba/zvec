@@ -219,6 +219,10 @@ class IVFDumper {
                                         const IndexMeta &meta);
   int reserve_keys(size_t count, const std::string &prefix);
   void prepare_overwrite(size_t rows, size_t quantizer_count);
+  int release_key_window(bool *released) {
+    *released = false;
+    return key_records_ ? key_records_->release_write_window(released) : 0;
+  }
 
   //! Dump a vector in row major order
   int dump_inverted_vector(uint32_t inverted_list_id, uint64_t key,

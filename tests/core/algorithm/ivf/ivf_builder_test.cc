@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -30,8 +31,9 @@
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "algorithm/cluster/cluster_params.h"
-#include "ivf_dumper.h"
 #include "utility/budgeted_input_policy.h"
+#include "utility/file_dumper_control.h"
+#include "ivf_dumper.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec::core;
@@ -938,6 +940,9 @@ class OrdinalTestHolder : public IndexHolder, public OrdinalAccessHolder {
     explicit OrdinalReader(OrdinalTestHolder *owner) : owner_(owner) {}
     int read(size_t id, uint64_t *key, const void **data) override {
       ++owner_->reads;
+      if (owner_->before_read) {
+        if (int ret = owner_->before_read(id)) return ret;
+      }
       if (owner_->read_error) return owner_->read_error;
       if (id >= owner_->vectors_.size()) return IndexError_OutOfRange;
       if (owner_->null_data) {
@@ -983,6 +988,7 @@ class OrdinalTestHolder : public IndexHolder, public OrdinalAccessHolder {
   }
   size_t reader_creations{0}, iterations{0}, reads{0}, resets{0},
       extra_count{0};
+  std::function<int(size_t)> before_read;
   int create_error{0}, read_error{0};
   bool null_reader{false}, null_data{false}, aligned_data{false};
 
@@ -1463,6 +1469,71 @@ TEST_F(IVFBuilderTest, DumpRetryReusesSpilledLabelsWithRecreatedReader) {
   }
   EXPECT_EQ(2u, source->reader_creations);
   EXPECT_EQ(source->count(), builder.stats().dumped_count());
+}
+
+TEST_F(IVFBuilderTest, DumpReturnsOptionalWindowsAndRetriesOnlyTheFailedRow) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto path = IVFUtility::GenerateRandomPath("ivf-yield");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  prepare_index_holder(100, IVFBuildRecords::kRunSize + 3);
+  auto source = std::make_shared<OrdinalTestHolder>(holder_);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, path);
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(threads_, holder_));
+  ASSERT_EQ(0, builder.build(threads_, source));
+
+  // At row 288 the pending keys contain a full 4 KiB block and a 32-row
+  // tail. Only the smaller input request fits after returning the windows.
+  constexpr size_t fault = 288;
+  for (bool fits : {false, true}) {
+    MemoryReservation pressure;
+    size_t attempts = 0;
+    source->before_read = [&](size_t id) -> int {
+      if (id != fault) return 0;
+      if (++attempts == 1) pressure.add(pool.available());
+      BudgetedMappedBuffer row;
+      if (!row.try_resize((fits ? 32UL : 128UL) << 10))
+        return IndexError_NoMemory;
+      pressure.retain_at_most(0);
+      return 0;
+    };
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path));
+    const size_t reads = source->reads;
+    const int result = builder.dump(dumper);
+    pressure.retain_at_most(0);
+    source->before_read = {};
+    EXPECT_EQ(2u, attempts);
+    EXPECT_EQ(reads + (fits ? source->count() + 1 : fault + 2), source->reads);
+    ASSERT_EQ(fits ? 0 : IndexError_NoMemory, result);
+    if (fits) {
+      ASSERT_EQ(0, dumper->close());
+    } else {
+      dynamic_cast<AbortableFileDumper &>(*dumper).abort();
+    }
+  }
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  auto streamer = IndexFactory::CreateStreamer("IVFStreamer");
+  ASSERT_EQ(0, streamer->init(index_meta_, Params()));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto provider = streamer->create_provider();
+  ASSERT_TRUE(provider);
+  ASSERT_EQ(source->count(), provider->count());
+  for (auto it = holder_->create_iterator(); it->is_valid(); it->next()) {
+    const void *row = provider->get_vector(it->key());
+    ASSERT_NE(nullptr, row);
+    ASSERT_EQ(0, std::memcmp(row, it->data(), holder_->element_size()));
+  }
+  provider.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
 }
 
 TEST_F(IVFBuilderTest, OrdinalSourceIsReadAtDumpAndRetainedForRepeatedDumps) {

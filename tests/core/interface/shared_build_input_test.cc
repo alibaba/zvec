@@ -722,45 +722,55 @@ TEST_F(SharedBuildInputTest, IvfKeyWindowLeavesRoomForLaterDecodedSource) {
                    .build();
   auto first =
       build_flat_source(directory_ / "first.flat", dim, count, 10.f, mmap);
-  auto second = build_flat_source(
-      directory_ / "half.flat", dim, 1, 100.f, mmap, false, false,
-      std::make_shared<QuantizerParam>(QuantizerType::kFP16));
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  auto &queue = ailego::BlockEvictionQueue::get_instance();
-  for (size_t room : {66272, 66273, 66530, 66531}) {
-    SCOPED_TRACE(room);
-    const auto dst = directory_ / (std::to_string(room) + ".ivf");
-    ASSERT_TRUE(fs::create_directory(dst));
-    const auto path = ailego::FileHelper::PathToUtf8(dst);
-    auto target = IndexFactory::CreateAndInitIndex(*param);
-    ASSERT_TRUE(target);
-    ASSERT_EQ(0, target->open(path, {bp, true}));
-    // In posting order 4,096 FP32 rows precede the first decoded
-    // row. Retry publication with room around the optional write window.
-    ASSERT_EQ(core::IndexError_CreateFile, target->merge({first, second}, {}));
-    ASSERT_TRUE(fs::remove(dst));
-    {
-      for (int i = 0; i < 16; ++i)
-        queue.reclaim_for_allocation(pool.capacity());
-      ailego::MemoryReservation filler;
-      reserve_all_except(&filler, room);
-      const auto before = pool.stats().capacity_wait_timeouts;
-      ASSERT_EQ(0, target->train());
-      EXPECT_EQ(before, pool.stats().capacity_wait_timeouts);
+  auto check = [&](StorageOptions::StorageType type,
+                   const std::vector<size_t> &rooms) {
+    SCOPED_TRACE(static_cast<int>(type));
+    auto second = build_flat_source(
+        directory_ / (type == bp ? "buffer.flat" : "half.flat"), dim, 1, 100.f,
+        type, false, false,
+        std::make_shared<QuantizerParam>(QuantizerType::kFP16));
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    auto &queue = ailego::BlockEvictionQueue::get_instance();
+    for (size_t room : rooms) {
+      SCOPED_TRACE(room);
+      const auto dst = directory_ / (std::to_string(room) + ".ivf");
+      ASSERT_TRUE(fs::create_directory(dst));
+      const auto path = ailego::FileHelper::PathToUtf8(dst);
+      auto target = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_TRUE(target);
+      ASSERT_EQ(0, target->open(path, {bp, true}));
+      // In posting order 4,096 FP32 rows precede the first decoded
+      // row. Retry publication with room around the optional write window.
+      ASSERT_EQ(core::IndexError_CreateFile,
+                target->merge({first, second}, {}));
+      ASSERT_TRUE(fs::remove(dst));
+      {
+        for (int i = 0; i < 16; ++i)
+          queue.reclaim_for_allocation(pool.capacity());
+        ailego::MemoryReservation filler;
+        reserve_all_except(&filler, room);
+        const auto before = pool.stats().capacity_wait_timeouts;
+        ASSERT_EQ(0, target->train());
+        EXPECT_EQ(before, pool.stats().capacity_wait_timeouts);
+      }
+      ASSERT_EQ(count + 1, target->get_doc_count());
+      VectorDataBuffer expected, actual;
+      ASSERT_EQ(0, target->fetch(count, &expected));
+      ASSERT_EQ(0, target->close());
+      ASSERT_EQ(0, target->open(path, {bp, false, true}));
+      ASSERT_EQ(count + 1, target->get_doc_count());
+      ASSERT_EQ(0, target->fetch(count, &actual));
+      EXPECT_EQ(std::get<DenseVectorBuffer>(expected.vector_buffer).data,
+                std::get<DenseVectorBuffer>(actual.vector_buffer).data);
+      ASSERT_EQ(0, target->close());
     }
-    ASSERT_EQ(count + 1, target->get_doc_count());
-    VectorDataBuffer expected, actual;
-    ASSERT_EQ(0, target->fetch(count, &expected));
-    ASSERT_EQ(0, target->close());
-    ASSERT_EQ(0, target->open(path, {bp, false, true}));
-    ASSERT_EQ(count + 1, target->get_doc_count());
-    ASSERT_EQ(0, target->fetch(count, &actual));
-    EXPECT_EQ(std::get<DenseVectorBuffer>(expected.vector_buffer).data,
-              std::get<DenseVectorBuffer>(actual.vector_buffer).data);
-    ASSERT_EQ(0, target->close());
-  }
+    ASSERT_EQ(0, second->close());
+  };
+  check(mmap, {66272, 66273, 66530, 66531});
+  // The first lookup in the second provider needs a cold page even though
+  // every posting block that preceded it was read from mapped memory.
+  check(bp, {68000, 80000, 83000});
   ASSERT_EQ(0, first->close());
-  ASSERT_EQ(0, second->close());
 }
 
 TEST_F(SharedBuildInputTest, IvfMergeRetriesWithUnchangedSources) {

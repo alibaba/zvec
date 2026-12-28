@@ -13,6 +13,24 @@
 #endif
 
 namespace zvec::core {
+namespace {
+
+// Leave two pages free for input reads, including a later provider switch.
+// Only optional growth consults this estimate. The pool still admits the
+// actual mapping while the previous one is live.
+bool TryGrowWindow(ailego::BudgetedMappedBuffer &window, size_t bytes) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  if (pool.capacity()) {
+    const size_t room = pool.available();
+    const size_t growth = pool.workspace_buffer_charge(bytes) -
+                          pool.workspace_buffer_charge(window.size());
+    if (growth > room || room - growth < 2 * pool.page_buffer_size())
+      return false;
+  }
+  return window.try_resize(bytes);
+}
+
+}  // namespace
 
 int IVFBuildRecords::init(size_t count, const std::string &prefix) try {
   if (file_ || !memory_.empty()) return IndexError_NoReady;
@@ -139,8 +157,8 @@ int IVFBuildRecords::write(size_t index, const Record *records, size_t count) {
     if (int ret = begin_write()) return ret;
     // Small posting blocks arrive after the input reader has acquired its
     // mandatory workspace. Coalesce them without waiting for pool reclaim.
-    if (count < kRunSize)
-      (void)write_window_.try_resize(kRunSize * sizeof(Record));
+    if (!minimal_windows_ && count < kRunSize)
+      (void)TryGrowWindow(write_window_, kRunSize * sizeof(Record));
   }
   auto &window = write_window_.data() ? write_window_ : minimum_;
   const size_t capacity = window.size() / sizeof(Record);
@@ -168,6 +186,33 @@ int IVFBuildRecords::write(size_t index, const Record *records, size_t count) {
   }
   if (appended_ == count_) write_window_.clear();
   return 0;
+}
+
+int IVFBuildRecords::release_write_window(bool *released) {
+  minimal_windows_ = true;
+  *released = false;
+  if (!write_window_.data()) return 0;
+
+  // The table is still being appended. Only its final write can pad a tail.
+  const auto *rows = reinterpret_cast<const Record *>(write_window_.data());
+  const size_t tail = pending_ % block_;
+  const size_t full = pending_ - tail;
+  if (full) {
+    if (int ret = write_file(appended_ - pending_, rows, full)) return ret;
+  }
+  if (tail) std::memcpy(minimum_.data(), rows + full, tail * sizeof(Record));
+  pending_ = tail;
+  write_window_.clear();
+  *released = true;
+  return 0;
+}
+
+bool IVFBuildRecords::release_read_ahead(ReadWindow &window) const {
+  window.read_ahead = false;
+  if (window.buffer.size() <= block_ * sizeof(Record)) return false;
+  window.buffer.clear();
+  window.begin = window.end = 0;
+  return true;
 }
 
 int IVFBuildRecords::read(size_t index, Record *records, size_t count,
@@ -201,10 +246,12 @@ int IVFBuildRecords::read_batch(size_t index, size_t *count,
     // caller has consumed it and acquired the input row and source page.
     // Key column batches already request more than a block up front.
     const bool first_refill = w.begin == 0 && w.end == block_;
-    if ((!w.buffer.data() && *count > block_) || (first_refill && *count > 1)) {
+    if (!minimal_windows_ && w.read_ahead &&
+        ((!w.buffer.data() && *count > block_) ||
+         (first_refill && *count > 1))) {
       // Try once per scan. A failed resize keeps the current block intact.
       for (size_t n = kRunSize / 4; n > block_; n /= 2)
-        if (w.buffer.try_resize(n * sizeof(Record))) break;
+        if (TryGrowWindow(w.buffer, n * sizeof(Record))) break;
     }
     if (!w.buffer.data() && w.buffer.resize(block_ * sizeof(Record)) != 0)
       return IndexError_NoMemory;
@@ -230,10 +277,13 @@ int IVFBuildRecords::sort() {
 
   if (appended_ != count_) return IndexError_Mismatch;
 
-  // Shrink optional read-ahead before asking for the minimum workspace.
+  // Larger merge tiles can also displace source pages. Stop shrinking at
+  // the direct I/O minimum or when three buffered tiles fit in one page.
   auto workspace = std::move(minimum_);
   size_t tile = kRunSize;
-  while (tile > block_ && !workspace.try_resize(3 * tile * sizeof(Record)))
+  const size_t page = ailego::MemoryLimitPool::page_buffer_size();
+  while (tile > block_ && 3 * tile * sizeof(Record) > page &&
+         !TryGrowWindow(workspace, 3 * tile * sizeof(Record)))
     tile /= 2;
   if (workspace.resize(3 * tile * sizeof(Record)) != 0)
     return IndexError_NoMemory;

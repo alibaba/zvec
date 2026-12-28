@@ -1368,9 +1368,11 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
   // A second pass over the same posting order avoids retaining a second
   // full ordinal array just to write the original vectors.
   const size_t lists = centroid_index_->centroids_count();
+  bool reduced_windows = false;
   auto visit_rows = [&](auto consume, bool original_only = false) -> int {
     // Adjacent lists can share a physical block. Keep it for the entire pass.
     IVFBuildRecords::ReadWindow window;
+    window.read_ahead = !reduced_windows;
     std::array<IVFBuildRecords::Record, 128> batch;
     for (size_t i = 0; i < lists; ++i) {
       const size_t count = label_count(i);
@@ -1392,6 +1394,16 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
         uint64_t key = 0;
         const void *data = nullptr;
         int status = read_vector(id, &key, &data, original_only);
+        if (status == IndexError_NoMemory && !reduced_windows) {
+          // No output for this row yet. Retry the same ordinal only after
+          // returning actual workspace, and stay small through both passes.
+          bool released = false;
+          if (int err = ivf_dumper->release_key_window(&released)) return err;
+          if (!label_records_.release_read_ahead(window) && !released)
+            return status;
+          reduced_windows = true;
+          status = read_vector(id, &key, &data, original_only);
+        }
         if (status != 0) return status;
         status = consume(i, key, data);
         if (status != 0) return status;

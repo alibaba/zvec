@@ -42,7 +42,12 @@ class IVFBuildRecords {
     ailego::BudgetedMappedBuffer buffer;
     size_t begin{0};
     size_t end{0};
+    bool read_ahead{true};
   };
+
+  // Drop only optional storage. A partial direct block remains pending.
+  int release_write_window(bool *released);
+  bool release_read_ahead(ReadWindow &window) const;
 
   // Spilled records are appended in ordinal order before sorting.
   int write(size_t index, const Record *records, size_t count);
@@ -67,6 +72,7 @@ class IVFBuildRecords {
   size_t block_{1};  // In records. One means buffered I/O.
   size_t appended_{0};
   size_t pending_{0};
+  bool minimal_windows_{false};
   ailego::BudgetedMappedBuffer minimum_;
   ailego::BudgetedMappedBuffer write_window_;
   ailego::BudgetedVector<Record> memory_;
