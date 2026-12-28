@@ -372,6 +372,7 @@ class DiskAnnContext : public IndexContext,
   // Return false if an optional scoring batch should yield before growing.
   bool prepare_result_capacity(size_t eligible, size_t beam_bytes,
                                bool can_release_batch = false);
+  template <bool WaitForReclaim = true>
   void ensure_vector_slots(size_t count);
   void emplace_vector_candidate(diskann_id_t id, float score, const void *src);
   void release_candidates() {

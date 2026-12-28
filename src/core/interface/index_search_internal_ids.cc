@@ -253,7 +253,7 @@ int Index::_search_refine_internal_ids(
         if (is_diskann() && output_scores && reference->reformer_ &&
             keys.size() >= topk) {
           // A reformer can fail after the fast path has produced its scores.
-          const auto alloc = core::DiskAnnReadAllocator(buffered);
+          const auto alloc = core::DiskAnnOptionalAllocator(buffered);
           core::DiskAnnReadVector<int64_t> ids(alloc);
           core::DiskAnnReadVector<float> scores(alloc);
           try {

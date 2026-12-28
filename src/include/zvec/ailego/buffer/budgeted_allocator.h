@@ -201,7 +201,14 @@ class ConditionalBudgetedAllocator : public BudgetedAllocator<T> {
 
   template <typename U>
   bool operator==(const ConditionalBudgetedAllocator<U> &other) const noexcept {
-    return budget_ == other.budget();
+    // Both workspace policies can free each other's allocations. Only
+    // admission differs, so a vector can adopt storage with either policy.
+    const auto workspace = [](AllocationBudget budget) {
+      return budget == AllocationBudget::kWorkspace ||
+             budget == AllocationBudget::kOptionalWorkspace;
+    };
+    return budget_ == other.budget() ||
+           (workspace(budget_) && workspace(other.budget()));
   }
   template <typename U>
   bool operator!=(const ConditionalBudgetedAllocator<U> &other) const noexcept {

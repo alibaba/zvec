@@ -351,6 +351,39 @@ TEST_P(DiskAnnReadBudgetTest, PqModelAdmissionFollowsSearchStorage) {
   }
 }
 
+TEST_P(DiskAnnReadBudgetTest, OptionalGrowthKeepsRequiredAllocatorAndEntries) {
+  const bool buffered = GetParam() == StorageType::kBufferPool;
+  const auto alloc = core::DiskAnnReadAllocator(buffered);
+  core::DiskAnnReadVector<core::DiskAnnReadReservation> entries(alloc);
+  entries.emplace_back(buffered);
+  std::string bytes;
+  entries.front().resize(bytes, 4096);
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  core::ReserveOptionalDiskAnnResults(entries, 32);
+  ASSERT_GE(entries.capacity(), 32u);
+  ASSERT_EQ(1u, entries.size());
+  EXPECT_EQ(alloc.budget(), entries.get_allocator().budget());
+  if (!buffered) return;
+  const auto waits = pool.stats().capacity_waits;
+  const auto before = pool.external_used();
+  const auto *data = entries.data();
+  {
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.available());
+    EXPECT_THROW(core::ReserveOptionalDiskAnnResults(entries, 1024),
+                 std::bad_alloc);
+    EXPECT_EQ(data, entries.data());
+    EXPECT_EQ(alloc.budget(), entries.get_allocator().budget());
+    EXPECT_THROW(entries.front().resize<false>(bytes, 8192), std::bad_alloc);
+    EXPECT_EQ(4096u, bytes.size());
+    EXPECT_EQ(waits, pool.stats().capacity_waits);
+  }
+  EXPECT_EQ(before, pool.external_used());
+  entries.reserve(64);
+  EXPECT_EQ(ailego::AllocationBudget::kWorkspace,
+            entries.get_allocator().budget());
+}
+
 TEST_P(DiskAnnReadBudgetTest, SectorGrowthOnlyNeedsTheNewBatch) {
   struct Entity : core::DiskAnnSearcherEntity {
     bool uses_buffer_pool() const noexcept override { return buffered; }

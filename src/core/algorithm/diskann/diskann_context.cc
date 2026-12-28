@@ -183,16 +183,13 @@ bool DiskAnnContext::prepare_result_capacity(size_t eligible, size_t beam_bytes,
   };
   const size_t entry_count = growth(entries);
   const size_t slot_count = vectors ? growth(candidate_vectors_) : 0;
-  const auto prepare = [&](size_t heap_count, size_t vector_count) {
-    entries.reserve(heap_count);
-    if (vectors) {
-      candidate_vectors_.reserve(vector_count);
-      ensure_vector_slots(target);
-    }
-  };
   if (room >= beam_bytes) {
     try {
-      prepare(entry_count, slot_count);
+      ReserveOptionalDiskAnnResults(entries, entry_count);
+      if (vectors) {
+        ReserveOptionalDiskAnnResults(candidate_vectors_, slot_count);
+        ensure_vector_slots<false>(target);
+      }
       return true;
     } catch (const std::bad_alloc &) {
       // Another query may have consumed the estimated headroom.
@@ -204,15 +201,20 @@ bool DiskAnnContext::prepare_result_capacity(size_t eligible, size_t beam_bytes,
   // attempting the minimum growth, then size reads from the remaining room.
   release_buffered_sectors();
   if (can_release_batch && reclaimable < beam_bytes) return false;
-  prepare(target, target);
+  entries.reserve(target);
+  if (vectors) {
+    candidate_vectors_.reserve(target);
+    ensure_vector_slots(target);
+  }
   return true;
 }
 
+template <bool WaitForReclaim>
 void DiskAnnContext::ensure_vector_slots(size_t count) {
   while (candidate_vectors_.size() < count) {
     // Only publish a complete slot, so a refused allocation can be retried.
     VectorCandidate candidate(entity_->uses_buffer_pool());
-    candidate.memory.resize(candidate.bytes, element_size_);
+    candidate.memory.resize<WaitForReclaim>(candidate.bytes, element_size_);
     candidate_vectors_.push_back(std::move(candidate));
   }
 }

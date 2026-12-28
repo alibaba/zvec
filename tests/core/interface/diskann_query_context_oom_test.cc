@@ -200,6 +200,39 @@ TEST_P(QueryContextOomTest, DiskAnnCandidateArraysRespectPoolAndRetry) {
   ASSERT_EQ(0, refine());
   ASSERT_EQ(1u, result.doc_list_.size());
   const auto key = result.doc_list_.front().key();
+  if (GetParam()) {
+    // FP16 normalization needs temporary output arrays on the fast path.
+    // After charging the coarse keys, only the ordinary refiner can fit.
+    const auto fp16_path = (directory_ / "flat_fp16.index").string();
+    auto fp16_param =
+        ci::FlatIndexParamBuilder()
+            .with_metric_type(ci::MetricType::kL2sq)
+            .with_data_type(ci::DataType::DT_FP32)
+            .with_dimension(1)
+            .with_quantizer_param(ci::QuantizerParam(ci::QuantizerType::kFP16))
+            .build();
+    // Row-major FP16 selects Turbo and has no reformer.
+    fp16_param->major_order = core::IndexMeta::MO_COLUMN;
+    std::vector<float> fp16_rows;
+    ASSERT_NO_FATAL_FAILURE(
+        build_diskann_file(fp16_path, *fp16_param, fp16_rows));
+    auto fp16 = ci::IndexFactory::CreateAndInitIndex(*fp16_param);
+    ASSERT_NE(nullptr, fp16);
+    ASSERT_EQ(0, fp16->open(fp16_path, {Storage::kMMAP, false, true}));
+    query->refiner_param->reference_index = fp16;
+    float score = -1;
+    id = -1;
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const auto waits = pool.stats().capacity_waits;
+    ASSERT_EQ(0, limited(sizeof(uint64_t), [&] {
+                return index.search_internal_ids(input, query, &id, &score);
+              }));
+    EXPECT_EQ(waits, pool.stats().capacity_waits);
+    EXPECT_EQ(key, id);
+    EXPECT_EQ(result.doc_list_.front().score(), score);
+    query->refiner_param->reference_index = flat;
+    ASSERT_EQ(0, fp16->close());
+  }
   // Only one candidate survives the filter, even with a large coarse topk.
   query->filter = std::make_shared<ci::IndexFilter>();
   query->filter->set([key](uint64_t candidate) { return candidate != key; });

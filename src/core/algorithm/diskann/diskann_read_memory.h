@@ -88,6 +88,7 @@ class DiskAnnReadReservation {
     return value;
   }
 
+  template <bool WaitForReclaim = true>
   void resize(std::string &value, size_t size) {
     if (size <= value.capacity()) {
       value.resize(size);
@@ -102,7 +103,7 @@ class DiskAnnReadReservation {
       throw std::bad_alloc();
     DiskAnnReadReservation replacement_charge(workspace_);
     std::string replacement;
-    replacement_charge.allocate(size + kAllocationSlack, [&] {
+    replacement_charge.allocate<WaitForReclaim>(size + kAllocationSlack, [&] {
       replacement = std::string(size, '\0');
       return replacement.capacity() + 1;
     });
@@ -174,8 +175,34 @@ inline auto DiskAnnReadAllocator(
       DiskAnnReadBudget(buffered, fallback));
 }
 
+inline auto DiskAnnOptionalAllocator(bool buffered) {
+  using Budget = ailego::AllocationBudget;
+  return ailego::ConditionalBudgetedAllocator<uint8_t>(
+      DiskAnnReadBudget(buffered) == Budget::kWorkspace
+          ? Budget::kOptionalWorkspace
+          : Budget::kProcess);
+}
+
 template <typename T>
 using DiskAnnReadVector = ailego::ConditionalBudgetedVector<T>;
+
+// Allocate before touching live candidates. Adopt the empty allocation
+// with the original allocator before moving any entries or swapping.
+template <typename T>
+void ReserveOptionalDiskAnnResults(DiskAnnReadVector<T> &values, size_t count) {
+  if (count <= values.capacity()) return;
+  const auto alloc = values.get_allocator();
+  if (alloc.budget() != ailego::AllocationBudget::kWorkspace) {
+    values.reserve(count);
+    return;
+  }
+  DiskAnnReadVector<T> storage(DiskAnnOptionalAllocator(true));
+  storage.reserve(count);
+  DiskAnnReadVector<T> next(std::move(storage), alloc);
+  if (next.capacity() < count) throw std::bad_alloc();
+  for (auto &entry : values) next.emplace_back(std::move_if_noexcept(entry));
+  values.swap(next);
+}
 
 // Scratch contents are disposable between scoring calls. Only optional
 // batch growth may fail without waiting for workspace reclamation.
@@ -183,8 +210,7 @@ template <typename T>
 void ReserveOptionalDiskAnnScratch(DiskAnnReadVector<T> &scratch,
                                    size_t count) {
   if (count <= scratch.capacity()) return;
-  DiskAnnReadVector<T> batch{ailego::ConditionalBudgetedAllocator<T>(
-      ailego::AllocationBudget::kOptionalWorkspace)};
+  DiskAnnReadVector<T> batch(DiskAnnOptionalAllocator(true));
   batch.reserve(count);
   batch.swap(scratch);
 }
