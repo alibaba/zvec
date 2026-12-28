@@ -177,4 +177,16 @@ inline auto DiskAnnReadAllocator(
 template <typename T>
 using DiskAnnReadVector = ailego::ConditionalBudgetedVector<T>;
 
+// Scratch contents are disposable between scoring calls. Only optional
+// batch growth may fail without waiting for workspace reclamation.
+template <typename T>
+void ReserveOptionalDiskAnnScratch(DiskAnnReadVector<T> &scratch,
+                                   size_t count) {
+  if (count <= scratch.capacity()) return;
+  DiskAnnReadVector<T> batch{ailego::ConditionalBudgetedAllocator<T>(
+      ailego::AllocationBudget::kOptionalWorkspace)};
+  batch.reserve(count);
+  batch.swap(scratch);
+}
+
 }  // namespace zvec::core

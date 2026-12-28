@@ -293,6 +293,11 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   size_t process_rss_limit() const {
     return process_rss_.limit();
   }
+  // Estimated room for new backing, independent of page-pool occupancy.
+  size_t process_rss_available() {
+    process_rss_.refresh();
+    return process_rss_.available();
+  }
   size_t process_rss() const {
     return process_rss_.rss();
   }

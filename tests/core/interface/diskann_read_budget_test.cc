@@ -37,9 +37,16 @@
 namespace {
 thread_local size_t refused_aligned_size = 0;
 thread_local size_t max_sector_bytes = SIZE_MAX;
+thread_local bool refuse_next_sector = false;
 }  // namespace
 
 void *operator new(size_t size, std::align_val_t alignment) {
+  if (refuse_next_sector &&
+      static_cast<size_t>(alignment) == zvec::core::DiskAnnUtil::kSectorSize &&
+      size == zvec::core::DiskAnnUtil::kSectorSize) {
+    refuse_next_sector = false;
+    throw std::bad_alloc();
+  }
   if (refused_aligned_size && size == refused_aligned_size)
     throw std::bad_alloc();
   if (static_cast<size_t>(alignment) == zvec::core::DiskAnnUtil::kSectorSize &&
@@ -1168,6 +1175,74 @@ TEST_P(DiskAnnReadBudgetTest, ScoresPagedNeighborsWithoutFullCodeBatch) {
       }
     }
     EXPECT_EQ(waits, pool.stats().capacity_waits);
+    ASSERT_EQ(0, index->close());
+  }
+}
+
+TEST_P(DiskAnnReadBudgetTest, PagedScoringYieldsToGraphReadsUnderRssPressure) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  const auto path = (directory_ / "paged_rss.index").string();
+  const auto param = DiskAnnIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(256)
+                         .with_max_degree(96)
+                         .with_list_size(100)
+                         .with_pq_chunk_num(256)
+                         .build();
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const VectorData input{DenseVector{rows.data()}};
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = 5;
+  query->fetch_vector = false;
+  std::vector<uint64_t> visits;
+  bool inject_refusal = false;
+  query->filter = std::make_shared<IndexFilter>();
+  query->filter->set([&](uint64_t id) {
+    if (inject_refusal && visits.empty()) refuse_next_sector = true;
+    visits.push_back(id);
+    return false;
+  });
+  ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+  SearchResult expected;
+  ASSERT_EQ(0, index->search(input, query, &expected));
+  ASSERT_EQ(query->topk, expected.doc_list_.size());
+  const auto expected_visits = visits;
+  ASSERT_EQ(0, index->close());
+
+  auto &rss = ailego::MemoryLimitPool::get_instance();
+  using Budget = ailego::QueueResidentSampleTestPeer;
+  const bool running = Budget::pause_background(rss);
+  const auto restore = ailego::ScopeGuard::Make([&] {
+    EXPECT_TRUE(rss.configure_process_rss_limit(0));
+    if (running) Budget::resume_background(rss);
+  });
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  // At 1 MiB the batch fits. Simulate a competing allocation taking the
+  // first sector after the estimate, before the medoid can be read.
+  for (size_t kib : {288, 302, 304, 1024}) {
+    SCOPED_TRACE(kib);
+    ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+    ASSERT_GT(pool.available(), 8UL << 20);
+    ASSERT_TRUE(Budget::configure_headroom(rss, kib << 10));
+    const auto waits = pool.stats().capacity_waits;
+    visits.clear();
+    SearchResult actual;
+    inject_refusal = kib == 1024;
+    auto reset = ailego::ScopeGuard::Make([] { refuse_next_sector = false; });
+    ASSERT_EQ(0, index->search(input, query, &actual));
+    EXPECT_FALSE(refuse_next_sector);
+    EXPECT_EQ(waits, pool.stats().capacity_waits);
+    EXPECT_EQ(expected_visits, visits);
+    ASSERT_EQ(expected.doc_list_.size(), actual.doc_list_.size());
+    for (size_t i = 0; i < actual.doc_list_.size(); ++i) {
+      EXPECT_EQ(expected.doc_list_[i].key(), actual.doc_list_[i].key());
+      EXPECT_EQ(expected.doc_list_[i].score(), actual.doc_list_[i].score());
+    }
+    ASSERT_TRUE(rss.configure_process_rss_limit(0));
     ASSERT_EQ(0, index->close());
   }
 }

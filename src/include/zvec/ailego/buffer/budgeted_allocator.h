@@ -141,7 +141,13 @@ class BudgetedAllocator {
 
 // kProcess admits non-evictable read buffers against the process limit only.
 // kWorkspace also consumes capacity in the shared page pool.
-enum class AllocationBudget : uint8_t { kHeap, kWorkspace, kProcess };
+// kOptionalWorkspace charges the same bytes without waiting for eviction.
+enum class AllocationBudget : uint8_t {
+  kHeap,
+  kWorkspace,
+  kProcess,
+  kOptionalWorkspace
+};
 template <typename T>
 class ConditionalBudgetedAllocator : public BudgetedAllocator<T> {
  public:
@@ -176,6 +182,9 @@ class ConditionalBudgetedAllocator : public BudgetedAllocator<T> {
 
   T *allocate(size_t n) {
     if (budget_ == AllocationBudget::kProcess) return this->allocate_process(n);
+    if (budget_ == AllocationBudget::kOptionalWorkspace)
+      return this->allocate_with_policy(
+          n, MemoryLimitPool::PendingAllocation::Kind::kLockedExternal);
     if (!enabled()) {
       return this->allocate_unbudgeted(n);
     }

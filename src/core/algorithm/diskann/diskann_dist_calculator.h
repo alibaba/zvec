@@ -166,11 +166,17 @@ class DistCalculator {
 
   // The medoid may have borrowed a resident page. Prepare the copy path too,
   // before graph reads can consume the remaining workspace.
-  void prepare_paged_scoring(size_t count) {
-    quant_dp_list_.reserve(count);
+  void prepare_paged_scoring(size_t count, bool optional = false) {
     if (quant_code_size_ &&
         count > quant_code_scratch_.max_size() / quant_code_size_)
       throw std::bad_alloc();
+    if (optional) {
+      ReserveOptionalDiskAnnScratch(quant_dp_list_, count);
+      ReserveOptionalDiskAnnScratch(quant_code_scratch_,
+                                    count * quant_code_size_);
+      return;
+    }
+    quant_dp_list_.reserve(count);
     quant_code_scratch_.reserve(count * quant_code_size_);
   }
 
@@ -189,10 +195,10 @@ class DistCalculator {
         quant_code_scratch_.capacity() <= DiskAnnUtil::kSectorSize &&
         quant_dp_list_.capacity() <= DiskAnnUtil::kSectorSize / sizeof(void *))
       return;
-    decltype(quant_code_scratch_)(quant_code_scratch_.get_allocator())
-        .swap(quant_code_scratch_);
-    decltype(quant_dp_list_)(quant_dp_list_.get_allocator())
-        .swap(quant_dp_list_);
+    // Restore the original budget for required single-code allocations.
+    const auto alloc = quant_query_scratch_.get_allocator();
+    decltype(quant_code_scratch_)(alloc).swap(quant_code_scratch_);
+    decltype(quant_dp_list_)(alloc).swap(quant_dp_list_);
     resident_pq_batch_.clear();
   }
 

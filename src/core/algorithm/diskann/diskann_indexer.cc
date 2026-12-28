@@ -879,12 +879,13 @@ int DiskAnnIndexer::cache_bfs_levels(uint64_t num_nodes_to_cache,
 }
 
 int DiskAnnIndexer::reserve_read_batch(DiskAnnContext *ctx, size_t &count,
-                                       size_t &batch_limit) const {
+                                       size_t &batch_limit,
+                                       bool optional_single) const {
   for (;;) {
-    const bool optional = buffer_backed_ && count > 1;
+    const bool optional = buffer_backed_ && (count > 1 || optional_single);
     const int ret =
         ctx->ensure_sector_buffer(count * sector_num_per_node_, optional);
-    if (!optional || ret != IndexError_NoMemory) return ret;
+    if (!optional || count == 1 || ret != IndexError_NoMemory) return ret;
     // Only one node is mandatory. Remember a refusal for this query.
     count /= 2;
     batch_limit = count;
@@ -1312,9 +1313,9 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
       return;
     }
     try {
-      unvisited.reserve(degree);
-      distances.reserve(degree);
-      dc.prepare_paged_scoring(degree);
+      ReserveOptionalDiskAnnScratch(unvisited, degree);
+      ReserveOptionalDiskAnnScratch(distances, degree);
+      dc.prepare_paged_scoring(degree, /*optional=*/true);
     } catch (const std::bad_alloc &) {
       use_single_code();
     }
@@ -1376,6 +1377,13 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
         ctx->release_buffered_sectors();
       count = std::min(count, batch_limit);
     }
+    // Even a single node need not wait while optional PQ scratch is live.
+    // Admission can change after the estimate and before the actual read.
+    const bool optional_single = paged && !single_code;
+    const int ret =
+        reserve_read_batch(ctx, count, batch_limit, optional_single);
+    if (!optional_single || ret != IndexError_NoMemory) return ret;
+    use_single_code();
     return reserve_read_batch(ctx, count, batch_limit);
   };
 
@@ -1606,8 +1614,8 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
       sector_buffer_idx = 0;
 
       uint32_t num_seen = 0;
-      while (candidates.has_unexpanded_node() &&
-             frontier.size() < kBeamWidth && num_seen < kBeamWidth) {
+      while (candidates.has_unexpanded_node() && frontier.size() < kBeamWidth &&
+             num_seen < kBeamWidth) {
         auto neighbor = candidates.closest_unexpanded();
         num_seen++;
 

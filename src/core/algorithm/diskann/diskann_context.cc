@@ -144,7 +144,11 @@ size_t DiskAnnContext::graph_read_capacity() const {
   const size_t external = pool.external_used();
   const size_t fixed = pool.metadata_used() + external -
                        std::min(external, sector_buffer_size());
-  return capacity - std::min(capacity, fixed);
+  const size_t room = capacity - std::min(capacity, fixed);
+  if (!pool.process_rss_limit()) return room;
+  // Existing sectors are already charged to RSS and can be reused in place.
+  const size_t held = std::min(room, sector_buffer_size());
+  return held + std::min(room - held, pool.process_rss_available());
 }
 
 bool DiskAnnContext::prepare_result_capacity(size_t eligible, size_t beam_bytes,
