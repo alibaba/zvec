@@ -7,6 +7,7 @@
 #include <thread>
 #include <gtest/gtest.h>
 #include <zvec/ailego/utility/file_helper.h>
+#include <zvec/core/framework/index_document.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include "ailego/pattern/scope_guard.h"
@@ -814,7 +815,12 @@ TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
   row[0] = 0;
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(2UL << 20));
+  // The heap and results coexist. Keep 73 KiB for the first reader
+  // regardless of the standard library's IndexDocument size.
+  constexpr uint32_t single_reader_topk = 3950;
+  constexpr size_t result_bytes =
+      2 * single_reader_topk * sizeof(core::IndexDocument);
+  ASSERT_EQ(0, pool.init(result_bytes + (73UL << 10)));
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   auto reclaim = [&] {
@@ -830,7 +836,7 @@ TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
     }
   };
   std::vector<std::shared_ptr<Reader>> readers;
-  for (uint32_t k : {3950u, 3800u}) {
+  for (uint32_t k : {single_reader_topk, 3800u}) {
     auto reader = std::make_shared<Reader>();
     ASSERT_EQ(0, reader->init(*params));
     ASSERT_EQ(0, reader->open(file, {Storage::kBufferPool, false, true}));

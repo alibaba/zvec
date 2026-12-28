@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/utility/file_helper.h>
+#include <zvec/core/framework/index_document.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/config.h>
 #include <zvec/db/doc.h>
@@ -225,14 +226,17 @@ TEST_F(IVFCollectionTest, SelectiveQueryPreservesSubsequentSearchBudget) {
   // available budget. Do not reclaim between queries.
   auto &queue = ailego::BlockEvictionQueue::get_instance();
   for (int i = 0; i < 64; ++i) queue.reclaim_for_allocation(pool.capacity());
-  constexpr size_t headroom = 2016UL << 10;
+  // Leave 116 KiB beyond the overlapping heap and result allocations.
+  constexpr uint32_t large_topk = 3800;
+  constexpr size_t headroom =
+      2 * large_topk * sizeof(core::IndexDocument) + (116UL << 10);
   ASSERT_GT(pool.available(), headroom);
   ailego::MemoryReservation pressure;
   pressure.add(pool.available() - headroom);
   auto search = [&](bool selective) {
     SearchQuery query;
     if (selective) query.filter_ = "category = 128";
-    query.topk_ = selective ? rows / stride : 3800;
+    query.topk_ = selective ? rows / stride : large_topk;
     query.target_.field_name_ = "embedding";
     query.target_.query_params_ = std::make_shared<IVFQueryParams>(1);
     query.target_.set_vector(std::string(dim * sizeof(float), '\0'));
