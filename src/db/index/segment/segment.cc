@@ -688,7 +688,8 @@ class SegmentImpl::CombinedRecordBatchReader : public arrow::RecordBatchReader {
   CombinedRecordBatchReader(
       std::vector<std::shared_ptr<arrow::RecordBatchReader>> readers,
       const std::vector<std::string> &columns,
-      const std::shared_ptr<arrow::Schema> &target_schema);
+      const std::shared_ptr<arrow::Schema> &target_schema,
+      arrow::MemoryPool *pool);
 
   ~CombinedRecordBatchReader() override;
 
@@ -699,6 +700,7 @@ class SegmentImpl::CombinedRecordBatchReader : public arrow::RecordBatchReader {
  private:
   std::vector<std::shared_ptr<arrow::RecordBatchReader>> readers_;
   std::shared_ptr<arrow::Schema> projected_schema_;
+  arrow::MemoryPool *pool_;
   bool emit_segment_row_id_ = false;
   size_t current_reader_index_;
   uint64_t next_segment_row_id_to_emit_;
@@ -4706,8 +4708,10 @@ RecordBatchReaderPtr SegmentImpl::scan(
     merged_readers.push_back(std::move(merging_reader));
   }
 
-  return std::make_shared<CombinedRecordBatchReader>(std::move(merged_readers),
-                                                     columns, target_schema);
+  return std::make_shared<CombinedRecordBatchReader>(
+      std::move(merged_readers), columns, target_schema,
+      options_.enable_mmap_ ? arrow::default_memory_pool()
+                            : detail::parquet_memory_pool());
 }
 
 
@@ -4718,8 +4722,10 @@ RecordBatchReaderPtr SegmentImpl::scan(
 SegmentImpl::CombinedRecordBatchReader::CombinedRecordBatchReader(
     std::vector<std::shared_ptr<arrow::RecordBatchReader>> readers,
     const std::vector<std::string> &columns,
-    const std::shared_ptr<arrow::Schema> &target_schema)
+    const std::shared_ptr<arrow::Schema> &target_schema,
+    arrow::MemoryPool *pool)
     : readers_(std::move(readers)),
+      pool_(pool),
       current_reader_index_(0),
       next_segment_row_id_to_emit_(0) {
   auto schema = !readers_.empty() ? readers_[0]->schema() : target_schema;
@@ -4764,8 +4770,8 @@ arrow::Status SegmentImpl::CombinedRecordBatchReader::ReadNext(
       constexpr int64_t kRowIdBytes = sizeof(uint64_t);
       if (num_rows > std::numeric_limits<int64_t>::max() / kRowIdBytes)
         return arrow::Status::CapacityError("Row ID array is too large");
-      ARROW_ASSIGN_OR_RAISE(auto values,
-                            arrow::AllocateBuffer(num_rows * kRowIdBytes));
+      ARROW_ASSIGN_OR_RAISE(
+          auto values, arrow::AllocateBuffer(num_rows * kRowIdBytes, pool_));
       auto *ids = reinterpret_cast<uint64_t *>(values->mutable_data());
       if (num_rows)
         std::iota(ids, ids + num_rows, next_segment_row_id_to_emit_);

@@ -1897,15 +1897,148 @@ TEST_P(ParquetReadBudgetTest, IteratorPreservesMemoryError) {
   ASSERT_TRUE(collection_->flush().ok());
   auto iterator = collection_->create_iterator();
   ASSERT_TRUE(iterator.has_value()) << iterator.error().message();
-  Pressure pressure(1024);
-  ASSERT_TRUE(pressure.active());
-  auto row = (*iterator)->next();
-  ASSERT_FALSE(row.has_value());
-  EXPECT_EQ(row.error().code(), StatusCode::RESOURCE_EXHAUSTED)
-      << row.error().message();
-  auto again = (*iterator)->next();
-  ASSERT_FALSE(again.has_value());
-  EXPECT_EQ(again.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  {
+    Pressure pressure(1024);
+    ASSERT_TRUE(pressure.active());
+    for (int i = 0; i < 2; ++i) {
+      auto row = (*iterator)->next();
+      ASSERT_FALSE(row.has_value());
+      EXPECT_EQ(row.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+          << row.error().message();
+    }
+  }
+  auto retried = (*iterator)->next();
+  ASSERT_TRUE(retried) << retried.error().message();
+  ASSERT_TRUE(*retried);
+  EXPECT_EQ((*retried)->pk(), "first");
+  auto end = (*iterator)->next();
+  ASSERT_TRUE(end);
+  EXPECT_EQ(*end, nullptr);
+}
+
+TEST_P(ForwardFilterCollectionTest, IteratorBudgetSurvivesCloseWithVectors) {
+  ASSERT_NO_FATAL_FAILURE(create(2000));
+  auto iterator = collection_->create_iterator();
+  ASSERT_TRUE(iterator) << iterator.error().message();
+  auto first = (*iterator)->next();
+  ASSERT_TRUE(first) << first.error().message();
+  ASSERT_TRUE(*first);
+  (*iterator)->close();
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto held = pool.external_used();
+  auto vec = (*first)->get<std::vector<float>>("vec");
+  ASSERT_TRUE(vec);
+  EXPECT_EQ((*first)->pk(), "pk_0");
+  EXPECT_EQ(*vec, (std::vector<float>{0, 1, 2, 3}));
+  first->reset();
+  if (GetParam()) {
+    EXPECT_EQ(held, pool.external_used());
+  } else {
+    EXPECT_LT(pool.external_used(), held);
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, IteratorResumesAfterFilteredBatch) {
+  CollectionSchema schema("iterator_retry");
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  for (int block = 0; block < 2; ++block) {
+    std::vector<Doc> docs(3);
+    for (int i = 0; i < 3; ++i) {
+      docs[i].set_pk("k" + std::to_string(block * 3 + i));
+      docs[i].set<std::string>("payload", std::string(16u << 10, 'a' + i));
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  auto removed = collection_->delete_({"k1", "k3"});
+  ASSERT_TRUE(removed);
+  for (const auto &status : *removed) ASSERT_TRUE(status.ok());
+  auto iterator = collection_->create_iterator();
+  ASSERT_TRUE(iterator) << iterator.error().message();
+  auto check = [&](const std::string &pk) {
+    auto value = (*iterator)->next();
+    ASSERT_TRUE(value) << value.error().message();
+    ASSERT_TRUE(*value);
+    EXPECT_EQ((*value)->pk(), pk);
+  };
+  ASSERT_NO_FATAL_FAILURE(check("k0"));
+  ASSERT_NO_FATAL_FAILURE(check("k2"));
+  {
+    Pressure pressure(512);
+    ASSERT_TRUE(pressure.active());
+    auto refused = (*iterator)->next();
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  }
+  // Restart from the original deletion snapshot and skip the two live rows
+  // already emitted, even if the live collection changes before the retry.
+  auto later = collection_->delete_({"k4"});
+  ASSERT_TRUE(later && later->front().ok());
+  ASSERT_NO_FATAL_FAILURE(check("k4"));
+  ASSERT_NO_FATAL_FAILURE(check("k5"));
+  auto end = (*iterator)->next();
+  ASSERT_TRUE(end);
+  EXPECT_EQ(*end, nullptr);
+}
+
+TEST_P(ParquetReadBudgetTest, IteratorShrinksWindowAndTransfersRows) {
+  CollectionSchema schema("iterator_window");
+  schema.add_field(
+      std::make_shared<FieldSchema>("value", DataType::INT32, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  std::vector<Doc> docs(1024);
+  for (int i = 0; i < 1024; ++i) {
+    docs[i].set_pk("k" + std::to_string(i));
+    docs[i].set<int32_t>("value", i);
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  auto iterator = collection_->create_iterator();
+  ASSERT_TRUE(iterator) << iterator.error().message();
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  Doc::Ptr retained;
+  {
+    // The source fits, but materializing all 1024 documents together cannot.
+    Pressure pressure(144u << 10);
+    ASSERT_TRUE(pressure.active());
+    for (int i = 0; i < 1024; ++i) {
+      auto row = (*iterator)->next();
+      ASSERT_TRUE(row) << i << ": " << row.error().message();
+      ASSERT_TRUE(*row);
+      EXPECT_EQ((*row)->get<int32_t>("value"), i);
+      if (i == 0) {
+        retained = std::move(*row);
+      } else if (i == 1) {
+        const auto held = pool.external_used();
+        row->reset();
+        EXPECT_LT(pool.external_used(), held);
+      }
+    }
+    auto end = (*iterator)->next();
+    ASSERT_TRUE(end);
+    EXPECT_EQ(*end, nullptr);
+  }
+  (*iterator)->close();
+  EXPECT_EQ(retained->pk(), "k0");
+  const auto held = pool.external_used();
+  retained.reset();
+  EXPECT_LT(pool.external_used(), held);
+}
+
+TEST_P(ParquetReadBudgetTest, IteratorSnapshotRefusalLeavesNoActiveSlot) {
+  ASSERT_NO_FATAL_FAILURE(create_one_row());
+  {
+    Pressure pressure(1);
+    ASSERT_TRUE(pressure.active());
+    auto refused = collection_->create_iterator();
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, refused.error().code());
+  }
+  auto iterator = collection_->create_iterator();
+  ASSERT_TRUE(iterator) << iterator.error().message();
+  (*iterator)->close();
+  ASSERT_TRUE(collection_->close().ok());
 }
 
 

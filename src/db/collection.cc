@@ -3178,6 +3178,7 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
   auto impl = std::make_unique<DocIterator::Impl>();
+  impl->buffered = !options_.enable_mmap_;
   impl->schema = schema_;
   impl->include_vector = options.include_vector_;
 
@@ -3188,6 +3189,18 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
     return tl::make_unexpected(columns.error());
   }
   impl->iterator_columns = std::move(columns.value());
+  if (impl->buffered) {
+    auto &memory = impl->snapshot_memory;
+    memory.add(sizeof(DocIterator::Impl));
+    memory.add_array(impl->iterator_columns.capacity(), sizeof(std::string));
+    memory.add_array(impl->iterator_columns.size(),
+                     sizeof(std::pair<const FieldSchema *, int>));
+    for (const auto &name : impl->iterator_columns) memory.add(name.size());
+    // Reserve for segment list growth before sealing a writing segment.
+    const auto count =
+        static_cast<size_t>(segment_manager_->segment_count()) + 1;
+    memory.add_array(count, 2 * sizeof(Segment::Ptr));
+  }
 
   {
     std::lock_guard<std::shared_mutex> write_lock(write_mtx_);
@@ -3213,7 +3226,7 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
 }
 
 Result<DocIterator::Ptr> CollectionImpl::create_iterator(
-    const IteratorOptions &options) {
+    const IteratorOptions &options) try {
   // Iterators and maintenance operations are mutually exclusive (see the
   // contract in collection.h); fail fast instead of blocking here.
   std::shared_lock maintenance_lock(maintenance_mtx_, std::try_to_lock);
@@ -3236,8 +3249,12 @@ Result<DocIterator::Ptr> CollectionImpl::create_iterator(
   // would never drain.
   impl->release_slot = [this] { decrement_active_iterators(); };
   ++active_iterators_;
-
+  // If make_shared fails, ~Impl releases the slot under schema_handle_mtx_.
+  schema_lock.unlock();
   return std::make_shared<DocIterator>(std::move(impl));
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient iterator snapshot budget"));
 }
 
 void CollectionImpl::decrement_active_iterators() {
