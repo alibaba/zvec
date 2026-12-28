@@ -25,9 +25,6 @@
 namespace zvec {
 namespace core {
 
-class ChunkReadSegment;
-struct RangeScan;
-
 /*! IVF Entity
  */
 class IVFEntity {
@@ -55,21 +52,8 @@ class IVFEntity {
   //! Drop the query LUT or packed encoding before the context goes idle.
   void reset_query() {
     query_distance_ = {};
-    distance_memory_ = {};
     packed_query_ = {};
     query_encoding_ = {};
-  }
-
-  // The transformed batch must survive per-query resets during a fallback.
-  void release_idle_workspace() {
-    reformer_.reset_workspace(uses_buffer_pool());
-    // ScatterBlock::reset() retains the spans and backend workspace.
-    scatter_data_ = {};
-    decltype(vector_)(vector_.get_allocator()).swap(vector_);
-    decltype(scatter_vector_)(scatter_vector_.get_allocator())
-        .swap(scatter_vector_);
-    decltype(scatter_distances_)(scatter_distances_.get_allocator())
-        .swap(scatter_distances_);
   }
 
   const turbo::DistanceImpl &query_distance() const {
@@ -100,11 +84,6 @@ class IVFEntity {
   const turbo::Quantizer::Pointer &quantizer() const {
     return quantizer_;
   }
-
-  //! Search selected lists in centroid order with bounded read-ahead.
-  int search_lists(const IndexDocumentList &centroids, size_t max_scan_count,
-                   const void *query, const IndexFilter &filter,
-                   IndexDocumentHeap *heap, IndexContext::Stats *stats) const;
 
   //! search in inverted list with filter
   int search(size_t inverted_list_id, const void *query,
@@ -181,14 +160,13 @@ class IVFEntity {
 
   //! True when the backing storage uses the shared BufferPool.
   bool uses_buffer_pool() const noexcept {
-    return budget_read_buffers_;
+    return container_ && container_->vec_buffer_pool() != nullptr;
   }
 
   //! Retrieve a block of vectors
   const void *read_block(size_t inverted_list_id, size_t local_block_id,
                          size_t *vecs_count,
                          IndexStorage::MemoryBlock &data) const {
-    if (chunk_reader_) data.reset();
     IndexStorage::MemoryBlock meta_block;
     auto iv_meta = this->inverted_list_meta(inverted_list_id, meta_block);
     if (!iv_meta || local_block_id >= iv_meta->block_count) {
@@ -203,7 +181,6 @@ class IVFEntity {
     ailego_assert_with(*vecs_count <= header_.block_vector_count,
                        "invalid vecs");
     const size_t off = iv_meta->offset + local_block_id * header_.block_size;
-    meta_block.reset();
     const size_t size = packed_quantizer_ ? header_.block_size
                                           : *vecs_count * meta_.element_size();
     if (inverted_->read(off, data, size) != size) {
@@ -242,11 +219,16 @@ class IVFEntity {
   }
 
   //! Retrieve the key by local id
-  uint64_t get_key(size_t id, int *status = nullptr) const {
+  uint64_t get_key(size_t id) const {
     IndexStorage::MemoryBlock data;
-    const auto *key = get_keys(id, 1, data);
-    if (!key && status) *status = keys_->read_error();
-    return key ? *key : kInvalidKey;
+    const size_t offset = id * sizeof(uint64_t);
+    const size_t size = sizeof(uint64_t);
+    if (keys_->read(offset, data, size) != size) {
+      LOG_ERROR("Failed to read key, id=%zu", id);
+      return kInvalidKey;
+    }
+
+    return *static_cast<const uint64_t *>(data.data());
   }
 
   //! Test whether the sorted-rank to local-id mapping is available.
@@ -256,20 +238,14 @@ class IVFEntity {
 
   //! Fetch a range from the key-order mapping (sorted rank -> local_id).
   //! Explicit copying avoids retaining storage-owned transient pointers.
-  int read_key_order_mapping(size_t rank, uint32_t *out, size_t count) const {
-    if (!mapping_ || !out || rank >= vector_count() ||
-        count > vector_count() - rank)
-      return IndexError_OutOfRange;
+  size_t get_key_order_mapping(size_t rank, uint32_t *out, size_t count) const {
+    if (!mapping_ || !out || count == 0 || rank >= vector_count()) {
+      return 0;
+    }
+    count = std::min(count, vector_count() - rank);
     const size_t bytes = count * sizeof(uint32_t);
-    if (mapping_->fetch(rank * sizeof(uint32_t), out, bytes) != bytes)
-      return mapping_->read_error();
-    return 0;
-  }
-
-  // Packed postings can have a separate, full-precision feature segment.
-  size_t result_row_size() const {
-    return features_ && vector_count() ? features_->data_size() / vector_count()
-                                       : meta_.element_size();
+    return mapping_->fetch(rank * sizeof(uint32_t), out, bytes) /
+           sizeof(uint32_t);
   }
 
   //! Retrieve vector by local id
@@ -311,18 +287,30 @@ class IVFEntity {
   }
 
   //! Retrieve the value for each inverted list to multiply for normalizing
-  int inverted_list_normalize_value(size_t id, float *value) const {
-    if (quantizer_ || !integer_quantizer_params_) {
-      *value = quantizer_ ? 1.0f : norm_value_;
-      return 0;
+  float inverted_list_normalize_value(size_t inverted_list_id) const {
+    if (quantizer_) {
+      return 1.0f;
     }
-    InvertedIntegerQuantizerParams params;
-    if (integer_quantizer_params_->fetch(id * sizeof(params), &params,
-                                         sizeof(params)) != sizeof(params)) {
-      return integer_quantizer_params_->read_error();
+    if (norm_value_ != 0.0f) {
+      return norm_value_;
     }
-    *value = convert_to_normalize_value(params.scale);
-    return 0;
+
+    // ailego_assert_with(integer_quantizer_params_, "nullptr");
+    if (integer_quantizer_params_ != nullptr) {
+      IndexStorage::MemoryBlock data;
+      size_t size = sizeof(InvertedIntegerQuantizerParams);
+      size_t off = inverted_list_id * size;
+      if (integer_quantizer_params_->read(off, data, size) != size) {
+        LOG_ERROR("Failed to read data from segment, off=%zu", off);
+        return 1.0f;
+      }
+      auto scale =
+          static_cast<const InvertedIntegerQuantizerParams *>(data.data())
+              ->scale;
+      return this->convert_to_normalize_value(scale);
+    }
+
+    return 1.0f;
   }
 
   //! Check whether the feature segment exist
@@ -347,15 +335,10 @@ class IVFEntity {
     IVFReformerWrapper &operator=(const IVFReformerWrapper &wrapper) {
       reformer_ = wrapper.reformer_;
       type_ = wrapper.type_;
-      output_element_size_ = wrapper.output_element_size_;
+      buffer_.clear();
+      buffer_.shrink_to_fit();
       reciprocal_ = wrapper.reciprocal_;
       return *this;
-    }
-
-    void reset_workspace(bool budget) {
-      workspace_ = {};
-      scales_ = decltype(scales_)(
-          ailego::ConditionalBudgetedAllocator<float>(budget));
     }
 
     //! Initialize
@@ -414,24 +397,11 @@ class IVFEntity {
     };
 
     //! Members
-    void reserve_buffer(const IndexQueryMeta &meta, size_t count) {
-      if (!scales_.get_allocator().enabled() || type_ == kReformerTpNone)
-        return;
-      size_t stride =
-          std::max<size_t>(meta.element_size(), output_element_size_);
-      if (type_ == kReformerTpInnerProductInt8) stride = meta.dimension();
-      if (type_ == kReformerTpInnerProductInt4)
-        stride = (size_t{meta.dimension()} + 1) / 2;
-      if (stride && count > SIZE_MAX / stride) throw std::bad_alloc();
-      workspace_.reserve(count * stride);
-    }
-    size_t output_element_size_{0};
     Type type_{kReformerTpNone};
     IndexReformer::Pointer reformer_{};
-    ailego::BudgetedStringWorkspace workspace_;
-    float reciprocal_{0.0};  // for int8
-    ailego::ConditionalBudgetedVector<float> scales_{
-        ailego::ConditionalBudgetedAllocator<float>(false)};
+    std::string buffer_{};
+    float reciprocal_{0.0};        // for int8
+    std::vector<float> scales_{};  // for int8 IP
   };
 
  private:
@@ -444,21 +414,6 @@ class IVFEntity {
 
   int load_quantizer(const IndexStorage::Pointer &container);
 
-  void init_read_buffers();
-  int configure_posting_reads();
-  template <bool Filtered>
-  int scan_list(size_t inverted_list_id, const void *query,
-                const IndexFilter *filter, uint32_t *scan_count,
-                IndexDocumentHeap *heap, IndexContext::Stats *context_stats) const;
-
-  int read_list(const InvertedListMeta &list, RangeScan &scan) const;
-  size_t scan_batch_blocks(const RangeScan &scan) const;
-  const uint64_t *read_scan_keys(size_t id, size_t count,
-                                 IndexStorage::MemoryBlock &block,
-                                 ailego::BudgetedVector<uint64_t> &copy) const;
-  int read_batch(const InvertedListMeta &list, size_t block, size_t bytes,
-                 const RangeScan &scan,
-                 IndexStorage::Segment::ScatterBlock &batch) const;
   size_t posting_read_size(size_t offset, size_t blocks, size_t items) const;
 
   //! Unlike fetch, distance evaluation must not read retained original vectors.
@@ -503,26 +458,22 @@ class IVFEntity {
   turbo::Quantizer::Pointer distance_quantizer_{};
   // Each context owns its entity clone and therefore its query buffer/LUT.
   ailego::BudgetedStringBuffer query_encoding_;
-  ailego::MemoryReservation distance_memory_;
   turbo::DistanceImpl query_distance_{};
   turbo::PackedCodeQuantizer *packed_quantizer_{nullptr};
   // Non-owning view into query_encoding_; both belong to this context.
   std::string_view packed_query_{};
   IndexStorage::Pointer container_{};
   IndexStorage::Segment::Pointer inverted_{};
-  std::shared_ptr<ChunkReadSegment> chunk_reader_;
-  bool budget_read_buffers_{false};
   IndexStorage::Segment::Pointer inverted_meta_{};
   IndexStorage::Segment::Pointer keys_{};
   IndexStorage::Segment::Pointer offsets_{};
   IndexStorage::Segment::Pointer mapping_{};
   IndexStorage::Segment::Pointer features_{};
   IndexStorage::Segment::Pointer integer_quantizer_params_{};
-  mutable ailego::ConditionalBudgetedString
-      vector_{};  // Gathered column-major row
+  mutable std::string vector_{};  // temporary buffer for colomn major order
   //! Temporary buffer for one row-major vector split across storage pages.
-  mutable ailego::ConditionalBudgetedVector<uint8_t> scatter_vector_{};
-  mutable ailego::ConditionalBudgetedVector<float> scatter_distances_{};
+  mutable std::vector<uint8_t> scatter_vector_{};
+  mutable std::vector<float> scatter_distances_{};
   float norm_value_{0.0f};  // normalize the inverted vector to orignal score
   bool norm_value_sqrt_{false};  // does the norm value need to sqrt
   InvertedIndexHeader header_;

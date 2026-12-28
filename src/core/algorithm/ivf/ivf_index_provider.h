@@ -74,14 +74,14 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
   // provider destruction, or thread exit.
   const void *get_vector(uint64_t key) const override {
     try {
-      std::lock_guard<std::mutex> lock(*read_mutex_);
       auto &buffer = thread_result_buffer();
+      std::lock_guard<std::mutex> lock(*read_mutex_);
       IndexStorage::MemoryBlock data;
       if (entity_->get_vector_by_key(key, data) != 0) {
         return nullptr;
       }
       return CopyVector(entity_, data.data(), element_size(), &buffer) == 0
-                 ? buffer.value.data()
+                 ? buffer.data()
                  : nullptr;
     } catch (const std::bad_alloc &) {
       return nullptr;
@@ -91,16 +91,14 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
   //! Return independently owned bytes, including for decoded Turbo postings.
   int get_vector(uint64_t key, IndexStorage::MemoryBlock &block) const override
       try {
-    block.reset();
+    auto buffer = std::make_shared<std::string>();
     std::lock_guard<std::mutex> lock(*read_mutex_);
     IndexStorage::MemoryBlock data;
     int ret = entity_->get_vector_by_key(key, data);
     if (ret != 0) return ret;
-    auto buffer = std::make_shared<ailego::BudgetedStringWorkspace>();
     ret = CopyVector(entity_, data.data(), element_size(), buffer.get());
     if (ret != 0) return ret;
-    block =
-        IndexStorage::MemoryBlock::MakeSharedView(buffer->value.data(), buffer);
+    block = IndexStorage::MemoryBlock::MakeSharedView(buffer->data(), buffer);
     return 0;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
@@ -113,61 +111,35 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
 
  private:
   struct ThreadResultBuffer {
-    explicit ThreadResultBuffer(const std::shared_ptr<std::mutex> &mutex)
-        : owner(mutex) {}
-    std::shared_ptr<std::mutex> owner;
-    ailego::BudgetedStringWorkspace data;
-    bool in_use{false};
-  };
-  struct ThreadResultRef {
-    std::weak_ptr<ThreadResultBuffer> buffer;
-    ~ThreadResultRef() {
-      if (auto slot = buffer.lock()) {
-        std::lock_guard<std::mutex> lock(*slot->owner);
-        slot->data = {};
-        slot->in_use = false;
-      }
-    }
+    std::weak_ptr<std::mutex> owner;
+    std::string data;
   };
 
-  ailego::BudgetedStringWorkspace &thread_result_buffer() const {
-    // Only the provider owns the slots. Thread exit makes one reusable under
-    // the same lock as get_vector(), even if thread IDs are never reused.
-    static thread_local std::list<ThreadResultRef> buffers;
+  std::string &thread_result_buffer() const {
+    // Key by provider lifetime, not its address, and prune destroyed providers.
+    // A list keeps other providers' buffers stable when adding an entry.
+    static thread_local std::list<ThreadResultBuffer> buffers;
     for (auto it = buffers.begin(); it != buffers.end();) {
-      if (auto slot = it->buffer.lock()) {
-        if (slot->owner == read_mutex_) return slot->data;
-        ++it;
-      } else {
+      auto owner = it->owner.lock();
+      if (!owner) {
         it = buffers.erase(it);
+      } else if (owner == read_mutex_) {
+        return it->data;
+      } else {
+        ++it;
       }
     }
-    auto slot = std::find_if(thread_buffers_.begin(), thread_buffers_.end(),
-                             [](const auto &s) { return !s->in_use; });
-    if (slot == thread_buffers_.end()) {
-      slot = thread_buffers_.insert(
-          slot, std::make_shared<ThreadResultBuffer>(read_mutex_));
-    }
-    buffers.emplace_back().buffer = *slot;
-    (*slot)->in_use = true;
-    return (*slot)->data;
+    buffers.push_back({read_mutex_, {}});
+    return buffers.back().data;
   }
 
  public:
   // Convert an already fetched row to the provider's output layout.
   // Callers using column-major scratch must hold the read lock until copied.
   static int CopyVector(const IVFEntity::Pointer &entity, const void *data,
-                        size_t size,
-                        ailego::BudgetedStringWorkspace *workspace) {
+                        size_t size, std::string *buffer) {
     if (!data) return IndexError_ReadData;
-    const bool decode = entity->quantizer() && !entity->has_orignal_feature();
-    if (entity->uses_buffer_pool()) {
-      const size_t decoded =
-          decode ? entity->quantizer()->dim() * sizeof(float) : 0;
-      workspace->reserve(std::max(size, decoded));
-    }
-    auto *buffer = &workspace->value;
-    if (!decode) {
+    if (!entity->quantizer() || entity->has_orignal_feature()) {
       buffer->assign(static_cast<const char *>(data), size);
       return 0;
     }
@@ -181,15 +153,15 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     const size_t dim = entity->quantizer()->dim();
     if (entity->quantizer()->input_data_type() == turbo::DataType::kFp16 &&
         buffer->size() == dim * sizeof(float)) {
-      // Compact the FP32 reconstruction in place, before the next input.
+      // PQ reconstruction is FP32 even when its training input was FP16.
+      std::string half(dim * sizeof(ailego::Float16), '\0');
       for (size_t i = 0; i < dim; ++i) {
         float value;
         std::memcpy(&value, buffer->data() + i * sizeof(float), sizeof(value));
         ailego::Float16 encoded(value);
-        std::memcpy(buffer->data() + i * sizeof(encoded), &encoded,
-                    sizeof(encoded));
+        std::memcpy(&half[i * sizeof(encoded)], &encoded, sizeof(encoded));
       }
-      buffer->resize(dim * sizeof(ailego::Float16));
+      *buffer = std::move(half);
     }
     return 0;
   }
@@ -202,11 +174,7 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
                    size_t element_size)
         : entity_(entity),
           read_mutex_(read_mutex),
-          element_size_(element_size),
-          mapping_chunk_(ailego::ConditionalBudgetedAllocator<uint32_t>(
-              entity->uses_buffer_pool())),
-          fallback_(ailego::ConditionalBudgetedAllocator<size_t>(
-              entity->uses_buffer_pool())) {
+          element_size_(element_size) {
       std::lock_guard<std::mutex> lock(*read_mutex_);
       count_ = entity_->vector_count();
       use_mapping_ = entity_->has_key_order_mapping();
@@ -232,19 +200,14 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
         return nullptr;
       }
       if (!vector_loaded_) {
-        try {
-          IndexStorage::MemoryBlock data;
-          status_ = entity_->get_vector(local_id, data);
-          if (status_ == 0) {
-            status_ = CopyVector(entity_, data.data(), element_size_, &vector_);
-          }
-        } catch (const std::bad_alloc &) {
-          status_ = IndexError_NoMemory;
-        }
+        IndexStorage::MemoryBlock data;
+        status_ = entity_->get_vector(local_id, data);
+        if (status_ != 0) return nullptr;
+        status_ = CopyVector(entity_, data.data(), element_size_, &vector_);
         if (status_ != 0) return nullptr;
         vector_loaded_ = true;
       }
-      return vector_.value.data();
+      return vector_.data();
     }
 
     //! Test if the iterator is valid
@@ -266,8 +229,8 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
       if (local_id >= count_) {
         return kInvalidKey;
       }
-      const uint64_t result = entity_->get_key(local_id, &status_);
-      if (result == kInvalidKey && status_ == 0) {
+      const uint64_t result = entity_->get_key(local_id);
+      if (result == kInvalidKey) {
         status_ = IndexError_ReadData;
       }
       return result;
@@ -279,7 +242,7 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
       if (status_ == 0 && pos_ < count_) {
         ++pos_;
         vector_loaded_ = false;
-        vector_.value.clear();
+        vector_.clear();
       }
     }
 
@@ -301,10 +264,11 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
         status_ = IndexError_NoMemory;
         return false;
       }
-      status_ = entity_->read_key_order_mapping(
-          mapping_chunk_begin_, mapping_chunk_.data(), chunk_count);
-      if (status_ != 0) {
+      if (entity_->get_key_order_mapping(mapping_chunk_begin_,
+                                         mapping_chunk_.data(),
+                                         chunk_count) != chunk_count) {
         mapping_chunk_.clear();
+        status_ = IndexError_ReadData;
         return false;
       }
       if (std::any_of(mapping_chunk_.begin(), mapping_chunk_.end(),
@@ -334,21 +298,19 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     IVFEntity::Pointer entity_;
     std::shared_ptr<std::mutex> read_mutex_;
     size_t element_size_;
-    mutable ailego::BudgetedStringWorkspace vector_;
+    mutable std::string vector_;
     mutable bool vector_loaded_{false};
     bool use_mapping_{false};
     mutable int status_{0};
-    mutable ailego::ConditionalBudgetedVector<uint32_t> mapping_chunk_;
+    mutable std::vector<uint32_t> mapping_chunk_;
     mutable size_t mapping_chunk_begin_{0};
-    ailego::ConditionalBudgetedVector<size_t>
-        fallback_;  // used only if mapping_ unavailable
+    std::vector<size_t> fallback_;  // used only if mapping_ unavailable
     size_t count_{0};
     size_t pos_{0};
   };
 
  private:
   //! Members
-  mutable std::vector<std::shared_ptr<ThreadResultBuffer>> thread_buffers_;
   IndexMeta meta_;
   IVFEntity::Pointer entity_;
   std::string owner_class_;

@@ -70,8 +70,6 @@ class IVFCentroidIndex {
     return searcher_ ? searcher_->create_context() : nullptr;
   }
 
-  IndexSearcher::Context::Pointer create_buffered_context() const;
-
   //! Similarity search
   int search(const void *query, const IndexQueryMeta &qmeta, size_t count,
              IndexSearcher::Context::Pointer &ctx, bool budget = false);

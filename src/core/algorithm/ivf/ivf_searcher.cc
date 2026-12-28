@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_searcher.h"
-#include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_segment_storage.h>
 #include "ivf_centroid_index.h"
@@ -167,7 +166,7 @@ int IVFSearcher::search_bf_by_p_keys_impl(
 int IVFSearcher::search_bf(
     const void *query, const IndexQueryMeta &qmeta, uint32_t count,
     Context::Pointer &context,
-    const std::vector<std::vector<uint64_t>> *p_keys) const try {
+    const std::vector<std::vector<uint64_t>> *p_keys) const {
   if (searcher_state_ != STATE_LOADED) {
     return IndexError_Runtime;
   }
@@ -188,10 +187,6 @@ int IVFSearcher::search_bf(
     ivf_check_error_code(ret);
   }
 
-  bool completed = false;
-  AILEGO_DEFER([&]() {
-    if (!completed) ctx->clear_results(/*release_slots=*/true);
-  });
   ctx->reset_results(count);
   auto &entity = ctx->entity();
   auto &filter = ctx->filter();
@@ -204,18 +199,14 @@ int IVFSearcher::search_bf(
   if (count > 1 && !p_keys && !filter.is_valid()) {
     bool handled = false;
     ret = search_many(query, iv_qmeta, count, ctx, true, &handled);
-    if (ret != 0 || handled) {
-      completed = ret == 0;
-      return ret;
-    }
+    if (ret != 0 || handled) return ret;
   }
 
-  AILEGO_DEFER([&]() { entity->reset_query(); });
-  auto &heap = ctx->mutable_result_heap(p_keys);
   for (size_t q = 0; q < count; ++q) {
     ret = entity->bind_query(query, iv_qmeta);
     ivf_check_error_code(ret);
     auto &context_stats = ctx->mutable_stats(q);
+    auto &heap = ctx->mutable_result_heap();
     heap.clear();
     if (p_keys) {
       ret = entity->search_by_p_keys(query, (*p_keys)[q], filter, &heap,
@@ -239,10 +230,7 @@ int IVFSearcher::search_bf(
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
-  completed = true;
   return 0;
-} catch (const std::bad_alloc &) {
-  return IndexError_NoMemory;
 }
 
 int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
@@ -251,8 +239,7 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
 }
 
 int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
-                             uint32_t count, Context::Pointer &context) const
-    try {
+                             uint32_t count, Context::Pointer &context) const {
   if (searcher_state_ != STATE_LOADED) {
     return IndexError_Runtime;
   }
@@ -277,19 +264,12 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
     ivf_check_error_code(ret);
   }
 
-  bool completed = false;
-  AILEGO_DEFER([&]() {
-    if (!completed) ctx->clear_results(/*release_slots=*/true);
-  });
   ctx->reset_results(count);
   auto &entity = ctx->entity();
   auto &filter = ctx->filter();
 
-  int ret = ctx->prepare_centroids(*centroid_index_);
-  ivf_check_error_code(ret);
   auto &centroid_index_ctx = ctx->centroid_searcher_ctx();
-  ret = centroid_index_->search(query, qmeta, count, centroid_index_ctx,
-                                entity->uses_buffer_pool());
+  int ret = centroid_index_->search(query, qmeta, count, centroid_index_ctx);
   ivf_check_error_code(ret);
 
   //! Transform the querys for querying in inverted vector index later
@@ -300,13 +280,9 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
   if (count > 1 && !filter.is_valid()) {
     bool handled = false;
     ret = search_many(query, iv_qmeta, count, ctx, false, &handled);
-    if (ret != 0 || handled) {
-      completed = ret == 0;
-      return ret;
-    }
+    if (ret != 0 || handled) return ret;
   }
 
-  AILEGO_DEFER([&]() { entity->reset_query(); });
   for (size_t q = 0; q < count; ++q) {
     ret = entity->bind_query(query, iv_qmeta);
     ivf_check_error_code(ret);
@@ -314,9 +290,22 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
     auto &context_stats = ctx->mutable_stats(q);
     auto &heap = ctx->mutable_result_heap();
     heap.clear();
-    ret = entity->search_lists(centroids, ctx->max_scan_count(), query, filter,
-                               &heap, &context_stats);
-    ivf_check_error_code(ret);
+    size_t total_scan_count = 0;
+    for (size_t i = 0;
+         i < centroids.size() && total_scan_count < ctx->max_scan_count();
+         ++i) {
+      auto cid = centroids[i].key();
+      uint32_t scan_count = 0;
+      if (!filter.is_valid()) {
+        ret = entity->search(cid, query, &scan_count, &heap, &context_stats);
+      } else {
+        ret = entity->search(cid, query, filter, &scan_count, &heap,
+                             &context_stats);
+      }
+      ivf_check_with_msg(ret, "Failed to search in entity for %s",
+                         IndexError::What(ret));
+      total_scan_count += scan_count;
+    }
     heap.sort();  // sort the results
     if (!filter.is_valid()) {
       // mapping the local id to key if query without filter
@@ -329,10 +318,7 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
-  completed = true;
   return 0;
-} catch (const std::bad_alloc &) {
-  return IndexError_NoMemory;
 }
 
 int IVFSearcher::search_many(const void *query, const IndexQueryMeta &qmeta,
@@ -344,7 +330,6 @@ int IVFSearcher::search_many(const void *query, const IndexQueryMeta &qmeta,
       quantizer->type() != turbo::QuantizeType::kFp32) {
     return 0;
   }
-  AILEGO_DEFER([&]() { entity->reset_query(); });
   int ret = entity->bind_query(query, qmeta);
   ivf_check_error_code(ret);
   const bool column_major = entity->column_many_supported();
@@ -356,36 +341,26 @@ int IVFSearcher::search_many(const void *query, const IndexQueryMeta &qmeta,
   constexpr size_t kQueryBatch = 32;
   for (size_t base = 0; base < count; base += kQueryBatch) {
     const size_t n = std::min(kQueryBatch, count - base);
-    const bool budget = entity->uses_buffer_pool();
-    ailego::MemoryReservation batch_memory;
-    ailego::ConditionalBudgetedVector<turbo::DistanceImpl> queries{
-        ailego::ConditionalBudgetedAllocator<turbo::DistanceImpl>(budget)};
-    ailego::ConditionalBudgetedVector<IndexDocumentHeap> heaps{
-        ailego::ConditionalBudgetedAllocator<IndexDocumentHeap>(budget)};
+    std::vector<turbo::DistanceImpl> queries;
+    std::vector<IndexDocumentHeap> heaps;
     queries.reserve(n);
     heaps.reserve(n);
     for (size_t q = 0; q < n; ++q) {
       const void *data =
           static_cast<const char *>(query) + (base + q) * qmeta.element_size();
-      if (!column_major && base + q != 0) {
-        ret = entity->bind_query(data, qmeta);
-        ivf_check_error_code(ret);
-      }
-      // Each distance handle owns its query bytes until the batch finishes.
-      const auto copy_query = [&] {
-        queries.push_back(column_major ? entity->column_query(data, qmeta)
-                                       : entity->query_distance());
-      };
-      if (budget) {
-        const size_t bytes =
-            column_major ? qmeta.element_size()
-                         : entity->query_distance().query_storage().size();
-        batch_memory.add_for_allocation(bytes, copy_query);
+      if (column_major) {
+        queries.push_back(entity->column_query(data, qmeta));
       } else {
-        copy_query();
+        if (base + q != 0) {
+          ret = entity->bind_query(static_cast<const char *>(query) +
+                                       (base + q) * qmeta.element_size(),
+                                   qmeta);
+          ivf_check_error_code(ret);
+        }
+        queries.push_back(entity->query_distance());
       }
       auto &heap = heaps.emplace_back();
-      ctx->reserve_heap(heap, batch_memory);
+      heap.limit_on_demand(ctx->topk());
       heap.set_threshold(ctx->threshold());
     }
 
@@ -473,13 +448,10 @@ IndexSearcher::Context::Pointer IVFSearcher::create_context() const {
     return nullptr;
   }
 
-  Context::Pointer centroid_index_ctx;
-  if (!entity->uses_buffer_pool()) {
-    centroid_index_ctx = centroid_index_->create_context();
-    if (!centroid_index_ctx) {
-      LOG_ERROR("Failed to create centroid index context");
-      return nullptr;
-    }
+  auto centroid_index_ctx = centroid_index_->create_context();
+  if (!centroid_index_ctx) {
+    LOG_ERROR("Failed to create centroid index context");
+    return nullptr;
   }
 
   auto context =
