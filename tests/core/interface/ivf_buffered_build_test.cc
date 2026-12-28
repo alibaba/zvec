@@ -1,5 +1,6 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -783,6 +784,7 @@ TEST(IVFBufferedBuildTest, IdleReadersReturnQueryWorkspaceBeforeWorkerExit) {
 TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
   using Storage = StorageOptions::StorageType;
   constexpr uint32_t dim = 1024, rows = 16384;
+  constexpr size_t point_count = 32;
   const auto file =
       std::string("ivf-point-budget-") +
       std::to_string(
@@ -815,12 +817,7 @@ TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
   row[0] = 0;
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   const auto previous = pool.capacity();
-  // The heap and results coexist. Keep 73 KiB for the first reader
-  // regardless of the standard library's IndexDocument size.
-  constexpr uint32_t single_reader_topk = 3950;
-  constexpr size_t result_bytes =
-      2 * single_reader_topk * sizeof(core::IndexDocument);
-  ASSERT_EQ(0, pool.init(result_bytes + (73UL << 10)));
+  ASSERT_EQ(0, pool.init(4UL << 20));
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   auto reclaim = [&] {
@@ -836,12 +833,23 @@ TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
     }
   };
   std::vector<std::shared_ptr<Reader>> readers;
-  for (uint32_t k : {single_reader_topk, 3800u}) {
+  for (uint32_t k : {3950u, 3800u}) {
     auto reader = std::make_shared<Reader>();
     ASSERT_EQ(0, reader->init(*params));
     ASSERT_EQ(0, reader->open(file, {Storage::kBufferPool, false, true}));
     readers.push_back(reader);
     SCOPED_TRACE(readers.size());
+    // Reader metadata depends on the OS page size. Once it is charged,
+    // leave room for both the heap and results plus query scratch.
+    // Keep the same pressure across point reads and large-query retries.
+    reclaim();
+    constexpr size_t query_margin = 64UL << 10;
+    const size_t headroom = 2 * k * sizeof(core::IndexDocument) + query_margin;
+    const size_t available = pool.available();
+    ASSERT_GT(available, headroom);
+    ailego::MemoryReservation pressure;
+    pressure.add(available - headroom);
+
     auto large = [&] {
       auto q = IVFQueryParamBuilder().with_topk(k).with_nprobe(1).build();
       SearchResult result;
@@ -851,23 +859,33 @@ TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
     };
     ASSERT_NO_FATAL_FAILURE(large());
     reclaim();
+    // On large-page systems all 32 points may not fit in cache together.
+    // Allow two pages per vector and one for key and offset lookups.
+    const size_t batch =
+        std::max<size_t>(1, headroom / (3 * pool.page_buffer_size()));
     for (auto &r : readers) {
       const auto initial = r->stats().metadata_bytes;
       // Power-of-two strides used to create a new permanent table for
       // almost every other key. They must also remain cacheable.
-      for (int pass = 0; pass < 2; ++pass) {
-        const auto calls = r->stats().io_calls;
-        for (uint32_t id = 0; id < rows; id += rows / 32) {
-          auto keys = std::make_shared<std::vector<uint64_t>>(1, id);
-          auto point =
-              IVFQueryParamBuilder().with_topk(1).with_bf_pks(keys).build();
-          SearchResult result;
-          ASSERT_EQ(0, r->search(input, point, &result));
-          ASSERT_EQ(1u, result.doc_list_.size());
-          ASSERT_EQ(id, result.doc_list_[0].key());
+      for (size_t begin = 0; begin < point_count; begin += batch) {
+        const size_t end = std::min(begin + batch, point_count);
+        for (int pass = 0; pass < 2; ++pass) {
+          const auto calls = r->stats().io_calls;
+          for (size_t i = begin; i < end; ++i) {
+            const auto id = i * (rows / point_count);
+            auto keys = std::make_shared<std::vector<uint64_t>>(1, id);
+            auto point =
+                IVFQueryParamBuilder().with_topk(1).with_bf_pks(keys).build();
+            SearchResult result;
+            ASSERT_EQ(0, r->search(input, point, &result));
+            ASSERT_EQ(1u, result.doc_list_.size());
+            ASSERT_EQ(id, result.doc_list_[0].key());
+          }
+          if (pass && readers.size() == 1) {
+            EXPECT_EQ(calls, r->stats().io_calls);
+          }
+          EXPECT_EQ(initial, r->stats().metadata_bytes);
         }
-        if (pass && readers.size() == 1) EXPECT_EQ(calls, r->stats().io_calls);
-        EXPECT_EQ(initial, r->stats().metadata_bytes);
       }
     }
     ASSERT_NO_FATAL_FAILURE(large());
