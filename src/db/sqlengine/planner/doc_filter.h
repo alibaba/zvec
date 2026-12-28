@@ -86,11 +86,20 @@ class DocFilter : public IndexFilter {
 
   // A synchronous vector search can omit deletion checks on a clean sealed
   // segment. Keep the original filter intact for retries and other callers.
+  // Holds a reference to `filter`: use it only within one recall call, never
+  // beyond the lifetime of the DocFilter.
   class VectorFilter final : public IndexFilter {
    public:
     explicit VectorFilter(const DocFilter &filter);
+    // Filter to pass to the vector search:
+    // - the DocFilter itself when deletion must be checked (unchanged path);
+    // - this object when the range is clean but other predicates remain;
+    // - nullptr when no callback is needed.
     const IndexFilter *get() const;
     bool is_filtered(uint64_t id) const override;
+    // True when deletion checks were skipped and the range has since gained a
+    // deletion. The caller must discard the result and search again with the
+    // DocFilter.
     bool needs_retry() const;
 
    private:

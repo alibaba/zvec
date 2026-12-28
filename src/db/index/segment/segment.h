@@ -55,6 +55,9 @@ class Segment {
   class DeletionFilter : public IndexFilter {
    public:
     using Ptr = std::shared_ptr<DeletionFilter>;
+    // True when no deletion falls in the segment's global ID range. Only valid
+    // while that range cannot change, so only sealed read state may create a
+    // DeletionFilter.
     virtual bool range_is_clean() const = 0;
   };
 
