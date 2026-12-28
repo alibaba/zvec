@@ -47,11 +47,10 @@ void build_diskann_file(const std::string &path,
 TEST(DiskAnnBuilderOomTest, MmapPqCodesPreserveNoMemoryAndCanRetry) {
   core::DiskAnnBuilderEntity entity;
   constexpr size_t bytes = 4097;
-  refused_allocation_size = bytes;
-  const auto reset =
-      ailego::ScopeGuard::Make([] { refused_allocation_size = 0; });
+  // MSVC can overallocate large vectors for alignment.
+  refuse_next_allocation = true;
   const int status = entity.prepare_codes(bytes);
-  ASSERT_EQ(0u, refused_allocation_size);
+  ASSERT_FALSE(std::exchange(refuse_next_allocation, false));
   EXPECT_EQ(core::IndexError_NoMemory, status);
   EXPECT_EQ(0, entity.prepare_codes(bytes));
 }

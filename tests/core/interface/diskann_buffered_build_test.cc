@@ -509,6 +509,8 @@ TEST_F(DiskAnnBufferedBuildTest, PruneLogFailureDiscardsGraphButKeepsInput) {
                            {StorageOptions::StorageType::kBufferPool, true}));
   const auto values = BuildValues(kDocCount, dim);
   ASSERT_NO_FATAL_FAILURE(add_all(index, values, dim));
+  // Windows keeps the input file named until the retry releases it.
+  const auto input_scratch = scratch_directories();
   {
     auto fault = std::make_shared<FaultLogger>();
     auto previous = ailego::LoggerBroker::Register(fault);
@@ -529,9 +531,10 @@ TEST_F(DiskAnnBufferedBuildTest, PruneLogFailureDiscardsGraphButKeepsInput) {
   }
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_FALSE(inspected->builder());
-  EXPECT_TRUE(scratch_directories().empty());
+  EXPECT_EQ(input_scratch, scratch_directories());
   EXPECT_EQ(kDocCount, index->get_doc_count());
   ASSERT_EQ(0, index->train());
+  EXPECT_TRUE(scratch_directories().empty());
   ASSERT_NO_FATAL_FAILURE(fetch_all(index, values, dim, false));
   EXPECT_EQ(0, index->close());
 }
