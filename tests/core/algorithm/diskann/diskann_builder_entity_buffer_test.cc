@@ -201,7 +201,7 @@ TEST_F(DiskAnnBuilderEntityBufferTest, PqUsesStagedRowsWithoutAnotherPass) {
 }
 
 TEST_F(DiskAnnBuilderEntityBufferTest, SmallMultiTileMappingStaysResident) {
-  constexpr size_t count = 4097;
+  static constexpr size_t count = 4097;
   DiskAnnKeyMapping mapping;
   ASSERT_EQ(0, BuildDiskAnnKeyMapping(
                    count,
