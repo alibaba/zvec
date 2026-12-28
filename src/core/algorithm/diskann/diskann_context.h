@@ -461,8 +461,7 @@ class DiskAnnContext : public IndexContext,
   using GroupKey = ailego::ConditionalBudgetedString;
   using GroupAllocator =
       ailego::ConditionalBudgetedAllocator<std::pair<const GroupKey, TopkHeap>>;
-  std::map<GroupKey, TopkHeap, std::less<>, GroupAllocator>
-      group_topk_heaps_;
+  std::map<GroupKey, TopkHeap, std::less<>, GroupAllocator> group_topk_heaps_;
 
   IOContext io_ctx_{};
   SearchStats query_stats_;

@@ -14,8 +14,8 @@ namespace zvec::core {
 
 // Bypass-only storage still needs process admission when the pool is off.
 inline ailego::AllocationBudget DiskAnnReadBudget(
-    bool buffered, ailego::AllocationBudget fallback =
-                       ailego::AllocationBudget::kProcess) {
+    bool buffered,
+    ailego::AllocationBudget fallback = ailego::AllocationBudget::kProcess) {
   if (!buffered) return fallback;
   return ailego::MemoryLimitPool::get_instance().capacity()
              ? ailego::AllocationBudget::kWorkspace
@@ -168,8 +168,8 @@ class DiskAnnReadReservation {
 };
 
 inline auto DiskAnnReadAllocator(
-    bool buffered, ailego::AllocationBudget fallback =
-                       ailego::AllocationBudget::kProcess) {
+    bool buffered,
+    ailego::AllocationBudget fallback = ailego::AllocationBudget::kProcess) {
   return ailego::ConditionalBudgetedAllocator<uint8_t>(
       DiskAnnReadBudget(buffered, fallback));
 }

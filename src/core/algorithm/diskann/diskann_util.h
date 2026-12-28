@@ -414,7 +414,9 @@ class NeighborPriorityQueue {
       : size_(0), capacity_(0), cur_(0), data_(allocator) {}
 
   explicit NeighborPriorityQueue(size_t capacity)
-      : size_(0), capacity_(capacity), cur_(0),
+      : size_(0),
+        capacity_(capacity),
+        cur_(0),
         data_(capacity + 1, PruneCandidates::allocator_type(false)) {}
 
   void insert(const Neighbor &nbr) {
