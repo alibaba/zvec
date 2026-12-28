@@ -551,7 +551,9 @@ int IVFIndex::_collect_dense_result(
   pending.reverted_vector_list_.reserve(pending.doc_list_.size());
   for (const auto &doc : pending.doc_list_) {
     auto &vector = pending.reverted_vector_list_.emplace_back();
-    ret = core::IVFIndexProvider::CopyVector(entity, doc.vector(), bytes,
+    const auto id =
+        entity->uses_residual_pq() ? entity->key_to_id(doc.key()) : 0;
+    ret = core::IVFIndexProvider::CopyVector(entity, id, doc.vector(), bytes,
                                              &vector);
     if (ret != 0) return ret;
     if (vector.size() < bytes) return core::IndexError_InvalidFormat;

@@ -635,18 +635,22 @@ int IVFEntity::load_header(const IndexStorage::Pointer &container) {
 
   distance_quantizer_.reset();
   packed_quantizer_ = nullptr;
-  packed_query_ = {};
+  residual_centers_.reset();
+  reset_query();
+  const bool residual = container->has(IVF_PQ_RESIDUAL_CENTERS_SEG_ID);
   const auto &attributes = meta_.attributes();
   if (attributes.has(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE)) {
     uint32_t version = 0;
     if (!attributes.get(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE, &version) ||
-        version != kIVFTurboFormatVersion) {
+        version !=
+            (residual ? kIVFResidualPqFormatVersion : kIVFTurboFormatVersion)) {
       LOG_ERROR("Unsupported Turbo IVF posting format");
       return IndexError_InvalidFormat;
     }
     // A marked Turbo index must have its state segment, even for FP32.
     return load_quantizer(container);
   }
+  if (residual) return IndexError_InvalidFormat;
   // Earlier Turbo indexes have no version attribute but always contain this
   // segment. Legacy indexes may have a quantizer descriptor without Turbo
   // codes.
@@ -785,12 +789,54 @@ int IVFEntity::load_quantizer(const IndexStorage::Pointer &container) {
            uint64_t{header_.block_count} * header_.block_size)) {
     return IndexError_InvalidFormat;
   }
+  if (container->has(IVF_PQ_RESIDUAL_CENTERS_SEG_ID)) {
+    const size_t dim = raw_meta.dimension();
+    const size_t count = header_.inverted_list_count;
+    auto centers = container->get(IVF_PQ_RESIDUAL_CENTERS_SEG_ID);
+    if (!centers || !dim || !count || count > SIZE_MAX / sizeof(float) / dim ||
+        quantizer->type() != turbo::QuantizeType::kPQ ||
+        raw_meta.data_type() != IndexMeta::DT_FP32 ||
+        raw_meta.metric_name() != "SquaredEuclidean" ||
+        meta_.data_type() != IndexMeta::DT_INT4 ||
+        centers->data_size() != dim * count * sizeof(float)) {
+      return IndexError_InvalidFormat;
+    }
+    try {
+      auto values = std::make_shared<FloatBuffer>(
+          dim * count, ailego::ConditionalBudgetedAllocator<float>(
+                           quantizer->memory_policy()));
+      const auto bytes = centers->data_size();
+      if (centers->fetch(0, values->data(), bytes) != bytes)
+        return IndexError_ReadData;
+      residual_centers_ = std::move(values);
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
+  }
   quantizer_ = std::move(quantizer);
   packed_query_ = {};
   query_distance_ = turbo::DistanceImpl{};
   calculator_ = std::make_shared<IVFDistanceCalculator>(
       meta_, nullptr, header_.block_vector_count);
   return 0;
+}
+
+// For a posting encoded as x - c, score ||(q - c) - PQ(x - c)||^2.
+// Fill the bound LUT in place, once per list, including keyed searches.
+int IVFEntity::prepare_residual_list(size_t list) const try {
+  if (list >= inverted_list_count() || !residual_lut_)
+    return IndexError_InvalidArgument;
+  if (list == residual_list_) return 0;
+  residual_list_ = SIZE_MAX;
+  const size_t dim = quantizer_->dim();
+  const auto *center = residual_centers_->data() + list * dim;
+  auto *scratch = residual_query_.data() + dim;
+  for (size_t j = 0; j < dim; ++j) scratch[j] = residual_query_[j] - center[j];
+  quantizer_->quantize_query(scratch, residual_lut_->data());
+  residual_list_ = list;
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) try {
@@ -815,7 +861,18 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) try {
         bytes, '\0',
         ailego::ConditionalBudgetedAllocator<char>(
             quantizer_->memory_policy()));
-    quantizer_->quantize_query(query, lut->data());
+    if (residual_centers_) {
+      const size_t dim = quantizer_->dim();
+      if (qmeta.dimension() != dim || !query) return IndexError_InvalidArgument;
+      residual_query_ =
+          FloatBuffer(2 * dim, ailego::ConditionalBudgetedAllocator<float>(
+                                   quantizer_->memory_policy()));
+      std::memcpy(residual_query_.data(), query, dim * sizeof(float));
+      residual_lut_ = lut;
+      residual_list_ = SIZE_MAX;
+    } else {
+      quantizer_->quantize_query(query, lut->data());
+    }
     query_distance_ = quantizer_->distance_owned(std::move(lut), qmeta);
     return query_distance_.valid() ? 0 : IndexError_Unsupported;
   }
@@ -964,6 +1021,10 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   IndexStorage::MemoryBlock meta_block;
   auto list_meta = this->inverted_list_meta(inverted_list_id, meta_block);
   ivf_assert(list_meta, inverted_meta_->read_error());
+  if (residual_centers_ && list_meta->vector_count) {
+    const int rc = prepare_residual_list(inverted_list_id);
+    ivf_check_error_code(rc);
+  }
 
   IndexStorage::MemoryBlock data;
   const size_t block_vecs = header_.block_vector_count;
@@ -1205,6 +1266,10 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   IndexStorage::MemoryBlock meta_block;
   auto list_meta = inverted_list_meta(inverted_list_id, meta_block);
   ivf_assert(list_meta, inverted_meta_->read_error());
+  if (residual_centers_ && list_meta->vector_count) {
+    const int rc = prepare_residual_list(inverted_list_id);
+    ivf_check_error_code(rc);
+  }
 
   IndexStorage::MemoryBlock data;
   const size_t block_vecs = header_.block_vector_count;
@@ -1481,6 +1546,13 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
     int ret = key_to_id(key, &id);
     ivf_check_error_code(ret);
     if (id >= vector_count()) continue;
+    if (residual_centers_) {
+      size_t list;
+      ret = list_for_id(id, &list);
+      ivf_check_error_code(ret);
+      ret = prepare_residual_list(list);
+      ivf_check_error_code(ret);
+    }
     InvertedVecLocation loc(0, false);
     if (offsets_->fetch(id * sizeof(loc), &loc, sizeof(loc)) != sizeof(loc)) {
       return offsets_->read_error();
@@ -1599,8 +1671,20 @@ int IVFEntity::key_normalize_value(uint32_t id, float *value) const {
     *value = quantizer_ ? 1.0f : norm_value_;
     return 0;
   }
-  // Legacy per-centroid integer quantization uses a different posting scale
-  // for each list. Local IDs are contiguous within each inverted list.
+  size_t list_id;
+  int ret = list_for_id(id, &list_id);
+  ivf_check_error_code(ret);
+  InvertedIntegerQuantizerParams params;
+  if (integer_quantizer_params_->fetch(list_id * sizeof(params), &params,
+                                       sizeof(params)) != sizeof(params)) {
+    return IndexError_ReadData;
+  }
+  *value = convert_to_normalize_value(params.scale);
+  return 0;
+}
+
+// Local IDs are contiguous within each inverted list.
+int IVFEntity::list_for_id(uint32_t id, size_t *result) const {
   size_t begin = 0;
   size_t end = inverted_list_count();
   while (begin < end) {
@@ -1625,12 +1709,7 @@ int IVFEntity::key_normalize_value(uint32_t id, float *value) const {
     } else if (id - list->id_offset >= list->vector_count) {
       begin = mid + 1;
     } else {
-      InvertedIntegerQuantizerParams params;
-      if (integer_quantizer_params_->fetch(list_id * sizeof(params), &params,
-                                           sizeof(params)) != sizeof(params)) {
-        return IndexError_ReadData;
-      }
-      *value = convert_to_normalize_value(params.scale);
+      *result = list_id;
       return 0;
     }
   }
@@ -1648,8 +1727,21 @@ int IVFEntity::get_vector(size_t id, IndexStorage::MemoryBlock &block) const {
     return 0;
   }
 
-
   return read_posting_vector(id, block);
+}
+
+int IVFEntity::restore_residual(uint32_t id, std::string *decoded) const {
+  if (!residual_centers_ || id >= vector_count() || !decoded)
+    return IndexError_InvalidArgument;
+  size_t list;
+  int ret = list_for_id(id, &list);
+  ivf_check_error_code(ret);
+  const size_t dim = quantizer_->dim();
+  if (decoded->size() != dim * sizeof(float)) return IndexError_InvalidFormat;
+  const auto *center = residual_centers_->data() + list * dim;
+  auto *row = reinterpret_cast<float *>(decoded->data());
+  for (size_t j = 0; j < dim; ++j) row[j] += center[j];
+  return 0;
 }
 
 int IVFEntity::read_posting_vector(size_t id,
@@ -1741,12 +1833,13 @@ int IVFEntity::key_to_id(uint64_t key, uint32_t *id) const {
   return 0;
 }
 
-int IVFEntity::get_vector_by_key(uint64_t key,
-                                 IndexStorage::MemoryBlock &block) const {
+int IVFEntity::get_vector_by_key(uint64_t key, IndexStorage::MemoryBlock &block,
+                                 uint32_t *local_id) const {
   uint32_t id;
   int ret = key_to_id(key, &id);
   if (ret != 0) return ret;
   if (id == std::numeric_limits<uint32_t>::max()) return IndexError_NoExist;
+  if (local_id) *local_id = id;
   return get_vector(id, block);
 }
 
@@ -1799,9 +1892,9 @@ IVFEntity::Pointer IVFEntity::clone(const IVFEntity::Pointer &entity) const {
   entity->calculator_ = this->calculator_;
   entity->quantizer_ = this->quantizer_;
   entity->distance_quantizer_ = this->distance_quantizer_;
-  entity->query_distance_ = turbo::DistanceImpl{};
+  entity->residual_centers_ = residual_centers_;
+  entity->reset_query();
   entity->packed_quantizer_ = packed_quantizer_;
-  entity->packed_query_ = {};
   entity->header_ = this->header_;
   entity->container_ = this->container_;
 

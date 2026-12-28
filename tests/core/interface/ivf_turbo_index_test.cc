@@ -642,6 +642,25 @@ TEST_P(IVFPqTest, ScoresPersistenceCandidatesAndRefinement) {
   auto *packer = dynamic_cast<turbo::PackedCodeQuantizer *>(quantizer.get());
   for (const auto &doc : all.doc_list_) {
     ASSERT_LT(doc.key(), kPqCount);
+    if (std::get<0>(GetParam()) == 4 &&
+        std::get<2>(GetParam()) == MetricType::kL2sq) {
+      // The code alone describes a residual. Check the score against the
+      // reconstructed vector in the original space, including inverse OPQ.
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, index->fetch(doc.key(), &fetched));
+      const auto &bytes =
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+      ASSERT_EQ(kPqDimension * sizeof(float), bytes.size());
+      float distance = 0;
+      for (size_t j = 0; j < kPqDimension; ++j) {
+        float value;
+        std::memcpy(&value, bytes.data() + j * sizeof(float), sizeof(float));
+        const float delta = vectors_[7][j] - value;
+        distance += delta * delta;
+      }
+      EXPECT_NEAR(distance, doc.score(), 1e-4f * std::max(1.0f, distance));
+      continue;
+    }
     quantizer->quantize_data(vectors_[doc.key()].data(), code.data());
     float expected;
     if (packer) {

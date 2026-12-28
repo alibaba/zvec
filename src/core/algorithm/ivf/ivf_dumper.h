@@ -214,6 +214,10 @@ class IVFDumper {
   //! Dump the centroids index
   int dump_centroid_index(const void *data, size_t size);
 
+  int dump_residual_centers(const void *data, size_t size) {
+    return dump_segment(IVF_PQ_RESIDUAL_CENTERS_SEG_ID, data, size);
+  }
+
   //! Dump params for each inverted list quantizer
   int dump_quantizer_params(
       const std::vector<IndexConverter::Pointer> &quantizers);

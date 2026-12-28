@@ -87,6 +87,13 @@ class IVFEntity {
     query_distance_ = {};
     packed_query_ = {};
     query_encoding_ = {};
+    residual_lut_.reset();
+    residual_query_ = decltype(residual_query_){};
+    residual_list_ = SIZE_MAX;
+  }
+
+  bool uses_residual_pq() const {
+    return residual_centers_ != nullptr;
   }
 
   const turbo::DistanceImpl &query_distance() const {
@@ -286,7 +293,9 @@ class IVFEntity {
   int get_vector(size_t id, IndexStorage::MemoryBlock &block) const;
 
   //! Retrieve vector by primary key
-  int get_vector_by_key(uint64_t key, IndexStorage::MemoryBlock &block) const;
+  int get_vector_by_key(uint64_t key, IndexStorage::MemoryBlock &block,
+                        uint32_t *local_id = nullptr) const;
+  int restore_residual(uint32_t id, std::string *decoded) const;
 
   uint32_t key_to_id(uint64_t key) const;
 
@@ -456,6 +465,8 @@ class IVFEntity {
   //! Distinguish missing keys from storage read failures.
   int key_to_id(uint64_t key, uint32_t *id) const;
 
+  int list_for_id(uint32_t id, size_t *list_id) const;
+  int prepare_residual_list(size_t list) const;
   int key_normalize_value(uint32_t id, float *value) const;
 
   void query_features_distance(const void *query, const void *features,
@@ -493,6 +504,12 @@ class IVFEntity {
   // Each context owns its entity clone and therefore its query buffer/LUT.
   ailego::BudgetedStringBuffer query_encoding_;
   turbo::DistanceImpl query_distance_{};
+  // Clones share immutable list centers, but each query owns its mutable LUT.
+  using FloatBuffer = ailego::ConditionalBudgetedVector<float>;
+  std::shared_ptr<const FloatBuffer> residual_centers_;
+  std::shared_ptr<ailego::ConditionalBudgetedString> residual_lut_;
+  mutable FloatBuffer residual_query_;
+  mutable size_t residual_list_{SIZE_MAX};
   turbo::PackedCodeQuantizer *packed_quantizer_{nullptr};
   // Non-owning view into query_encoding_; both belong to this context.
   std::string_view packed_query_{};

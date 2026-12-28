@@ -173,6 +173,10 @@ const std::string IVF_TURBO_QUANTIZER_SEG_ID("ivf.turbo_quantizer");
 const std::string IVF_TURBO_FORMAT_VERSION_ATTRIBUTE(
     "ivf.turbo_format_version");
 constexpr uint32_t kIVFTurboFormatVersion = 1;
+// Version 2 stores PQ codes relative to each inverted list's FP32 center.
+// Older readers must reject these codes instead of scoring them as raw PQ.
+constexpr uint32_t kIVFResidualPqFormatVersion = 2;
+const std::string IVF_PQ_RESIDUAL_CENTERS_SEG_ID("ivf.pq_residual_centers");
 
 const std::string IVF_INVERTED_LIST_HEAD_SEG_ID("ivf.inverted_list_head");
 const std::string IVF_STORAGE_SEGMENT_ID("ivf.S");

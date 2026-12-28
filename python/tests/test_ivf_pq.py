@@ -454,3 +454,48 @@ def test_default_quantizer_configuration_is_valid(tmp_path):
     )
     coll = zvec.create_and_open(str(tmp_path / "index"), schema)
     coll.close()
+
+
+def test_ivf_pq4_recall_across_shifted_clusters(tmp_path):
+    # Each list has the same local geometry. Encoding the large offsets in
+    # every chunk leaves too few of PQ4's 16 entries for the local variation.
+    rng = np.random.default_rng(42)
+    local = rng.normal(size=(512, 16)).astype(np.float32)
+    data = np.vstack([local + offset for offset in (-150, -50, 50, 150)])
+    rng.shuffle(data)
+    param = index_param(
+        "ivf",
+        metric_type=zvec.MetricType.L2,
+        quantize_type=zvec.QuantizeType.PQ,
+        quantizer_param=zvec.QuantizerParam(num_chunk=4, num_bits=4, fast_scan=False),
+    )
+    schema = zvec.CollectionSchema(
+        "shifted",
+        vectors=[
+            zvec.VectorSchema("v", zvec.DataType.VECTOR_FP32, 16, index_param=param)
+        ],
+    )
+    path = str(tmp_path / "pq4")
+    coll = zvec.create_and_open(path, schema)
+    try:
+        for start in range(0, len(data), 512):
+            docs = [
+                zvec.Doc(id=str(i), vectors={"v": row.tolist()})
+                for i, row in enumerate(data[start : start + 512], start)
+            ]
+            assert all(status.ok() for status in coll.insert(docs))
+        coll.optimize()
+    finally:
+        coll.close()
+
+    coll = zvec.open(path)
+    try:
+        # Probe every list, with no exact reranking to mask PQ errors.
+        query = query_param("ivf", is_using_refiner=False)
+        hits = 0
+        for i in range(256):
+            q = zvec.Query("v", vector=data[i].tolist(), param=query)
+            hits += coll.query(q, topk=1, output_fields=[])[0].id == str(i)
+        assert hits >= 230
+    finally:
+        coll.close()

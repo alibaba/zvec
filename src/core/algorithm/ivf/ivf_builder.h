@@ -383,6 +383,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   std::vector<ailego::Params> cluster_params_{};
 
   std::vector<std::vector<uint32_t>> labels_{};
+  ailego::ConditionalBudgetedVector<float> residual_centers_;
   std::mutex mutex_{};
   IVFCentroidIndex::Pointer centroid_index_{};
   IVFCentroidIndex::Pointer searcher_centroid_index_{};

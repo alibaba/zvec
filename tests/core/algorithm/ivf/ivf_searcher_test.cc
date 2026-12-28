@@ -4666,9 +4666,45 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
     ASSERT_EQ(0, builder.dump(missing_state));
     ASSERT_EQ(0, missing_state->close());
 
-    for (const auto &row : vectors_) {
+    // Independently compute list means from the persisted key assignment.
+    // Use the original input order to reproduce the FP32 reduction.
+    if (std::string(std::get<0>(GetParam())) == "PqInt4Quantizer") {
+      auto storage = open_storage("MMapFileReadStorage");
+      ASSERT_NE(nullptr, storage);
+      IVFEntity entity;
+      ASSERT_EQ(0, entity.load(storage));
+      ASSERT_TRUE(entity.uses_residual_pq());
+      centers_.resize(kVectorCount);
+      for (size_t list = 0; list < entity.inverted_list_count(); ++list) {
+        IndexStorage::MemoryBlock block;
+        const auto *posting = entity.inverted_list_meta(list, block);
+        ASSERT_NE(nullptr, posting);
+        if (!posting->vector_count) continue;
+        std::vector<size_t> ids;
+        for (size_t j = 0; j < posting->vector_count; ++j) {
+          const auto key = entity.get_key(posting->id_offset + j);
+          const size_t id = (key - Key(0)) / (Key(1) - Key(0));
+          ASSERT_LT(id, kVectorCount);
+          ASSERT_EQ(Key(id), key);
+          ids.push_back(id);
+        }
+        std::sort(ids.begin(), ids.end());
+        std::vector<float> mean(kDimension);
+        for (auto i : ids) {
+          for (size_t j = 0; j < kDimension; ++j) mean[j] += vectors_[i][j];
+        }
+        for (auto &v : mean) v *= 1.0f / ids.size();
+        for (auto i : ids) centers_[i] = mean;
+      }
+    }
+    for (size_t i = 0; i < vectors_.size(); ++i) {
       codes_.emplace_back(quantizer_->quantized_datapoint_vector_length(),
                           '\0');
+      auto row = vectors_[i];
+      if (!centers_.empty()) {
+        ASSERT_EQ(kDimension, centers_[i].size());
+        for (size_t j = 0; j < kDimension; ++j) row[j] -= centers_[i][j];
+      }
       quantizer_->quantize_data(row.data(), codes_.back().data());
     }
   }
@@ -4706,9 +4742,13 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
       if (filtered && Key(i) % 2 == 0) {
         continue;
       }
+      std::vector<float> residual(query, query + kDimension);
+      if (!centers_.empty()) {
+        for (size_t j = 0; j < kDimension; ++j) residual[j] -= centers_[i][j];
+      }
       expected.emplace_back(Key(i),
                             quantizer_->calc_distance_dp_query_unquantized(
-                                codes_[i].data(), query));
+                                codes_[i].data(), residual.data()));
     }
     std::sort(expected.begin(), expected.end(),
               [](const auto &left, const auto &right) {
@@ -4788,6 +4828,10 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
       ASSERT_EQ(
           0, quantizer_->dequantize(codes_[i].data(), encoded_meta, &decoded));
       ASSERT_EQ(provider->element_size(), decoded.size());
+      if (!centers_.empty()) {
+        auto *row = reinterpret_cast<float *>(decoded.data());
+        for (size_t j = 0; j < kDimension; ++j) row[j] += centers_[i][j];
+      }
       EXPECT_EQ(0,
                 std::memcmp(decoded.data(), iterator->data(), decoded.size()));
       iterator->next();
@@ -4800,6 +4844,7 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
   std::vector<std::vector<float>> vectors_;
   std::vector<float> queries_;
   std::vector<std::string> codes_;
+  std::vector<std::vector<float>> centers_;
   std::string path_;
 };
 
