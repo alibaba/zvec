@@ -154,7 +154,7 @@ int DiskAnnIndexer::init(DiskAnnSearcherEntity &entity,
   sector_num_per_node_ =
       DiskAnnUtil::div_round_up(max_node_size_, DiskAnnUtil::kSectorSize);
   if (sector_num_per_node_ == 0 ||
-      beam_width_ > DiskAnnUtil::kMaxSectorReadNum / sector_num_per_node_) {
+      kBeamWidth > DiskAnnUtil::kMaxSectorReadNum / sector_num_per_node_) {
     LOG_ERROR("DiskAnn node size exceeds the search buffer capacity");
     return IndexError_InvalidArgument;
   }
@@ -931,17 +931,17 @@ int DiskAnnIndexer::exact_search(DiskAnnContext *ctx,
 
   void *data_buf = ctx->coord_buffer();
   const size_t node_bytes = sector_num_per_node_ * DiskAnnUtil::kSectorSize;
-  size_t batch_limit = beam_width_;
+  size_t batch_limit = kBeamWidth;
   ailego::ElapsedTime io_timer;
   ailego::ElapsedTime query_timer;
   ailego::ElapsedTime cpu_timer;
 
   // Cache hits do not consume a read slot, so only misses have a fixed bound.
-  std::array<diskann_id_t, beam_width_> frontier;
+  std::array<diskann_id_t, kBeamWidth> frontier;
   DiskAnnReadVector<diskann_id_t> cached{DiskAnnReadAllocator(buffer_backed_)};
   DiskAnnReadReservation request_memory(buffer_backed_);
   std::vector<AlignedRead> frontier_read_reqs;
-  request_memory.reserve(frontier_read_reqs, beam_width_);
+  request_memory.reserve(frontier_read_reqs, kBeamWidth);
 
   const size_t total = keys ? keys->size() : doc_cnt_;
   size_t next = 0;
@@ -976,7 +976,7 @@ int DiskAnnIndexer::exact_search(DiskAnnContext *ctx,
     // reads, so filters and key lookups never run twice after a refusal.
     if (buffer_backed_ && !ctx->group_by_search())
       ctx->prepare_result_capacity(frontier_size + cached.size(),
-                                   beam_width_ * node_bytes);
+                                   kBeamWidth * node_bytes);
     size_t begin = 0;
     do {
       size_t count = std::min(batch_limit, frontier_size - begin);
@@ -1073,19 +1073,19 @@ int DiskAnnIndexer::get_vector(diskann_id_t id, IndexContext::Pointer &context,
   ailego::ElapsedTime cpu_timer;
 
   std::vector<diskann_id_t> frontier;
-  if (!buffer_backed_) frontier.reserve(2 * beam_width_);
+  if (!buffer_backed_) frontier.reserve(2 * kBeamWidth);
 
   std::vector<std::pair<diskann_id_t, uint8_t *>> frontier_neighbors;
-  if (!buffer_backed_) frontier_neighbors.reserve(2 * beam_width_);
+  if (!buffer_backed_) frontier_neighbors.reserve(2 * kBeamWidth);
 
   DiskAnnReadReservation request_memory(buffer_backed_);
   std::vector<AlignedRead> frontier_read_reqs;
   request_memory.reserve(frontier_read_reqs,
-                         buffer_backed_ ? 1 : 2 * beam_width_);
+                         buffer_backed_ ? 1 : 2 * kBeamWidth);
 
   std::vector<std::tuple<diskann_id_t, uint32_t, diskann_id_t *>>
       cached_neighbors;
-  if (!buffer_backed_) cached_neighbors.reserve(2 * beam_width_);
+  if (!buffer_backed_) cached_neighbors.reserve(2 * kBeamWidth);
 
   auto iter = coord_cache_.find(id);
   if (iter != coord_cache_.end()) {
@@ -1552,7 +1552,7 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
   if (group_topk_heaps.size() < ctx->group_num()) {
     NeighborPriorityQueue candidates(
         DiskAnnReadAllocator(buffer_backed_, ailego::AllocationBudget::kHeap));
-    candidates.reserve(ctx->list_size());
+    candidates.reserve(std::min<size_t>(ctx->list_size(), doc_cnt_));
 
     for (uint32_t i = 0; i < topk_heap.size(); ++i) {
       diskann_id_t id = topk_heap[i].first;
@@ -1585,16 +1585,16 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
 
     const auto alloc = DiskAnnReadAllocator(buffer_backed_);
     DiskAnnReadVector<diskann_id_t> frontier(alloc);
-    frontier.reserve(2 * beam_width_);
+    frontier.reserve(2 * kBeamWidth);
     DiskAnnReadVector<std::pair<diskann_id_t, uint8_t *>> frontier_neighbors(
         alloc);
-    frontier_neighbors.reserve(2 * beam_width_);
+    frontier_neighbors.reserve(2 * kBeamWidth);
     DiskAnnReadReservation request_memory(buffer_backed_);
     std::vector<AlignedRead> frontier_read_reqs;
-    request_memory.reserve(frontier_read_reqs, 2 * beam_width_);
+    request_memory.reserve(frontier_read_reqs, 2 * kBeamWidth);
     DiskAnnReadVector<std::tuple<diskann_id_t, uint32_t, diskann_id_t *>>
         cached_neighbors(alloc);
-    cached_neighbors.reserve(2 * beam_width_);
+    cached_neighbors.reserve(2 * kBeamWidth);
 
     uint64_t sector_buffer_idx;
 
@@ -1607,7 +1607,7 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
 
       uint32_t num_seen = 0;
       while (candidates.has_unexpanded_node() &&
-             frontier.size() < beam_width_ && num_seen < beam_width_) {
+             frontier.size() < kBeamWidth && num_seen < kBeamWidth) {
         auto neighbor = candidates.closest_unexpanded();
         num_seen++;
 
