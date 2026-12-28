@@ -21,7 +21,6 @@
 #include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/stable_vector_holder.h"
-#include "utility/temporary_buffer_storage.h"
 #include "ivf_build_records.h"
 #include "ivf_centroid_index.h"
 
@@ -119,7 +118,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
       bool is_valid() const override {
         if (status_ != 0 || id_ >= holder_->count()) return false;
         if (!data_) {
-          status_ = holder_->read_element(id_, &buffer_, &data_);
+          status_ = holder_->read_row(id_, &buffer_, &key_, &data_, true);
         }
         return status_ == 0;
       }
@@ -129,9 +128,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
       }
 
       uint64_t key() const override {
-        uint64_t key = 0;
-        if (status_ == 0) status_ = holder_->read_key(id_, &key);
-        return key;
+        return is_valid() ? key_ : 0;
       }
 
       void next() override {
@@ -140,7 +137,8 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
       }
 
      private:
-      mutable ailego::BudgetedMappedBuffer buffer_;
+      mutable IVFBuildSnapshot::ReadWindow buffer_;
+      mutable uint64_t key_{0};
       mutable const void *data_{nullptr};
       mutable int status_{0};
       RandomAccessIndexHolder *holder_{nullptr};
@@ -198,8 +196,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
           new RandomAccessIndexHolder::Iterator(this));
     }
 
-    int prepare_snapshot(const std::string &prefix, size_t count,
-                         size_t dump_workspace);
+    int prepare_snapshot(const std::string &prefix, size_t count);
 
     // A trained converter can retain its last input even after build fails.
     // Drop the backing without invalidating the holder's metadata.
@@ -255,12 +252,8 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
       if (!vec) return IndexError_InvalidArgument;
       if (storage_) {
         if (stored_ >= capacity_) return IndexError_OutOfRange;
-        const size_t offset = stored_ * element_size();
-        int ret = storage_->write(offset, vec, element_size());
-        if (ret != 0) return ret;
-        ret =
-            storage_->write(capacity_ * element_size() + stored_ * sizeof(pkey),
-                            &pkey, sizeof(pkey));
+        if (int ret = storage_->append(&pkey, sizeof(pkey))) return ret;
+        int ret = storage_->append(vec, element_size());
         if (ret == 0) ++stored_;
         return ret;
       }
@@ -287,9 +280,16 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
       return storage_ ? storage_->seal() : 0;
     }
 
-    int read_element(size_t id, ailego::BudgetedMappedBuffer *buffer,
-                     const void **data) const;
-    int read_key(size_t id, uint64_t *key) const;
+    int read_row(size_t id, IVFBuildSnapshot::ReadWindow *window, uint64_t *out,
+                 const void **data, bool sequential = false) const;
+    int read_element(size_t id, IVFBuildSnapshot::ReadWindow *window,
+                     const void **data) const {
+      return read_row(id, window, nullptr, data);
+    }
+    int read_key(size_t id, IVFBuildSnapshot::ReadWindow *window,
+                 uint64_t *out) const {
+      return read_row(id, window, out, nullptr);
+    }
 
     // Direct access is only valid for resident and borrowed rows.
     const void *element(size_t id) const {
@@ -312,7 +312,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
     //! Members
     ailego::MemoryReservation copy_memory_;
-    TemporaryBufferStorage::Pointer storage_;
+    std::unique_ptr<IVFBuildSnapshot> storage_;
     size_t stored_{0};
     size_t capacity_{0};
     CompactIndexFeatures::Pointer features_{};
@@ -447,7 +447,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   // before deferred dump reads dereference borrowed pointers.
   IndexHolder::Pointer stable_source_holder_{};
   OrdinalAccessHolder::Reader::Pointer source_reader_{};
-  ailego::BudgetedMappedBuffer read_buffer_;
+  IVFBuildSnapshot::ReadWindow read_buffer_;
   IndexMeta converted_meta_{};
   IndexConverter::Pointer converter_{};
   IndexMeta quantized_meta_{};

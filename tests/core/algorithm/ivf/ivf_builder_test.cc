@@ -204,8 +204,7 @@ TEST_F(IVFBuilderTest, BufferedAssignmentAndDumpRetryAfterBudgetPressure) {
     EXPECT_EQ(IndexError_NoMemory, builder.build(threads_, holder_));
   }
   {
-    // A sequential holder needs a copy. Its rows and keys fit here, but
-    // setting up a writable temporary file would exhaust the budget.
+    // A sequential holder needs a copy. Small snapshots fit in one window.
     constexpr size_t kRoom = 768UL << 10;
     ASSERT_GT(pool.available(), kRoom);
     MemoryReservation filler;
@@ -241,22 +240,115 @@ TEST_F(IVFBuilderTest, OnlySpilledSnapshotsNeedAMappedInputRow) {
   // must follow the original row width, even on platforms with 4 KiB pages.
   IndexMeta input(IndexMeta::DT_FP32, kVectorPageSize / sizeof(float) + 1);
   IVFBuilder::RandomAccessIndexHolder resident(input), spilled(input);
-  ASSERT_EQ(0, resident.prepare_snapshot("ivf-resident", 1, 0));
+  ASSERT_EQ(0, resident.prepare_snapshot("ivf-resident", 1));
   EXPECT_FALSE(resident.has_buffered_storage());
-  ASSERT_EQ(0, spilled.prepare_snapshot("ivf-spilled", 1, pool.capacity()));
+  const size_t count = kIVFBuildWindowBytes / kVectorPageSize + 1;
+  ASSERT_EQ(0, spilled.prepare_snapshot("ivf-spilled", count));
   std::vector<float> row(input.dimension(), 1.0f);
-  ASSERT_EQ(0, spilled.emplace(0, row.data()));
+  for (size_t i = 0; i < count; ++i) {
+    row.back() = static_cast<float>(i);
+    ASSERT_EQ(0, spilled.emplace(i, row.data()));
+  }
   ASSERT_EQ(0, spilled.seal());
   ASSERT_TRUE(spilled.has_buffered_storage());
-  BudgetedMappedBuffer buffer;
+  IVFBuildSnapshot::ReadWindow window;
   const void *data = nullptr;
   ASSERT_EQ(0, resident.emplace(0, row.data()));
-  ASSERT_EQ(0, resident.read_element(0, &buffer, &data));
-  EXPECT_EQ(0u, buffer.size());
+  ASSERT_EQ(0, resident.read_element(0, &window, &data));
+  EXPECT_EQ(0u, window.buffer.size());
   EXPECT_EQ(0, std::memcmp(row.data(), data, input.element_size()));
-  ASSERT_EQ(0, spilled.read_element(0, &buffer, &data));
-  EXPECT_EQ(input.element_size(), buffer.size());
+  ASSERT_EQ(0, spilled.read_element(count - 1, &window, &data));
+  EXPECT_GE(window.buffer.size(), input.element_size());
   EXPECT_EQ(0, std::memcmp(row.data(), data, input.element_size()));
+}
+
+TEST_F(IVFBuilderTest, SnapshotWindowsPreserveUnalignedKeysAndRows) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const size_t metadata = pool.metadata_used();
+  const size_t used = pool.external_used();
+  {
+    IVFBuilder::RandomAccessIndexHolder small(IndexMeta(IndexMeta::DT_FP32, 2));
+    ASSERT_EQ(0, small.prepare_snapshot("ivf-small", 4096));
+    EXPECT_FALSE(small.has_buffered_storage());
+  }
+  // The 20-byte stride splits key 819 across 4 KiB blocks. The final row
+  // crosses the 64 KiB write boundary and ends in a partial block.
+  constexpr size_t count = 3277;
+  constexpr uint64_t base = 1ULL << 48;
+  IVFBuilder::RandomAccessIndexHolder rows(IndexMeta(IndexMeta::DT_FP32, 3));
+  ASSERT_EQ(0, rows.prepare_snapshot("ivf-rows", count));
+  ASSERT_TRUE(rows.has_buffered_storage());
+  for (size_t i = 0; i < count; ++i) {
+    const float row[] = {float(i), 1.f, -float(i)};
+    ASSERT_EQ(0, rows.emplace(base + i, row));
+  }
+  IVFBuildSnapshot::ReadWindow point;
+  uint64_t key = 0;
+  ASSERT_EQ(IndexError_NoReady, rows.read_key(0, &point, &key));
+  ASSERT_EQ(0, rows.seal());
+  EXPECT_EQ(metadata, pool.metadata_used());
+  EXPECT_EQ(used, pool.external_used());
+  auto scan = rows.create_iterator();
+  for (size_t i = 0; i < count; ++i, scan->next()) {
+    ASSERT_TRUE(scan->is_valid());
+    EXPECT_EQ(base + i, scan->key());
+    const auto *data = static_cast<const float *>(scan->data());
+    const size_t id = count - i - 1;
+    const void *other = nullptr;
+    ASSERT_EQ(0, rows.read_row(id, &point, &key, &other));
+    EXPECT_EQ(base + id, key);
+    EXPECT_EQ(-float(id), static_cast<const float *>(other)[2]);
+    EXPECT_EQ(float(i), data[0]);
+    EXPECT_EQ(-float(i), data[2]);
+  }
+  EXPECT_FALSE(scan->is_valid());
+  EXPECT_EQ(0, scan->status());
+  ASSERT_EQ(0, rows.read_key(819, &point, &key));
+  EXPECT_EQ(base + 819, key);
+  EXPECT_EQ(IndexError_OutOfRange, rows.read_key(count, &point, &key));
+
+  // The optional I/O window is not a maximum vector width.
+  IndexMeta wide(IndexMeta::DT_FP32, kIVFBuildWindowBytes / sizeof(float) + 1);
+  IVFBuilder::RandomAccessIndexHolder large(wide);
+  ASSERT_EQ(0, large.prepare_snapshot("ivf-large", 1));
+  std::vector<float> row(wide.dimension(), 1.f);
+  row.back() = 2.f;
+  ASSERT_EQ(0, large.emplace(base, row.data()));
+  ASSERT_EQ(0, large.seal());
+  auto iter = large.create_iterator();
+  ASSERT_TRUE(iter->is_valid());
+  EXPECT_EQ(base, iter->key());
+  EXPECT_EQ(0, std::memcmp(row.data(), iter->data(), wide.element_size()));
+}
+
+TEST_F(IVFBuilderTest, PagedOffsetsFitWithinKeyPublicationBudget) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto path = IVFUtility::GenerateRandomPath("ivf-offsets");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  auto sink = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, sink->create(path));
+  constexpr size_t count = IVFBuildRecords::kRunSize + 1;
+  IndexMeta meta(IndexMeta::DT_FP32, 4);
+  meta.set_major_order(IndexMeta::MO_ROW);
+  IVFDumper dump(meta, sink, 1, 32, nullptr, true, count);
+  // Enough for a key batch and an external merge but not 4096 offsets.
+  constexpr size_t room = 28UL << 10;
+  if (pool.workspace_buffer_charge(1) > room) GTEST_SKIP();
+  ASSERT_GT(pool.available(), room);
+  MemoryReservation filler;
+  filler.add(pool.available() - room);
+  ASSERT_EQ(0, dump.reserve_keys(count, path));
+  const float row[4] = {};
+  for (size_t i = 0; i < count; ++i)
+    ASSERT_EQ(0, dump.dump_inverted_vector(0, i, row));
+  ASSERT_EQ(0, dump.dump_inverted_vector_finished());
+  ASSERT_EQ(0, sink->close());
 }
 
 TEST_F(IVFBuilderTest, WideSnapshotLeavesRoomForPostingBlock) {
@@ -299,7 +391,7 @@ TEST_F(IVFBuilderTest, PagedOriginalVectorsMatchPostingKeys) {
   ASSERT_EQ(0, pool.init(32UL << 20));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   constexpr size_t count = 257;
-  // Keep the snapshot larger than the fixed cost of its temporary file.
+  // Exercise both reads of a spilled snapshot after releasing the input.
   dimension_ = 4096;
   index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
   constexpr uint64_t base = uint64_t{1} << 32;

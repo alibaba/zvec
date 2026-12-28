@@ -213,10 +213,6 @@ class IVFDumper {
             size_t inverted_list_count)
       : IVFDumper(meta, dumper, inverted_list_count, kDefaultBlockCount) {}
 
-  // Only a resident input snapshot needs to reserve future dump workspace.
-  static size_t estimate_dump_workspace(size_t rows, size_t lists,
-                                        size_t block_rows,
-                                        const IndexMeta &meta);
   int reserve_keys(size_t count, const std::string &prefix);
   void prepare_overwrite(size_t rows, size_t quantizer_count);
   int release_key_window(bool *released) {
@@ -317,6 +313,7 @@ class IVFDumper {
   ailego::ConditionalBudgetedVector<InvertedListMeta> inverted_lists_meta_;
   std::optional<IVFBuildRecords> key_records_;
   size_t key_count_{0};
+  size_t offset_batch_{kOffsetBatch};
   std::vector<uint64_t> keys_{};
   uint32_t cur_list_id_{0};
   uint32_t dumped_feature_count_{0};

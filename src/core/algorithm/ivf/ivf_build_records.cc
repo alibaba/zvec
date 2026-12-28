@@ -30,44 +30,31 @@ bool TryGrowWindow(ailego::BudgetedMappedBuffer &window, size_t bytes) {
   return window.try_resize(bytes);
 }
 
-}  // namespace
-
-int IVFBuildRecords::init(size_t count, const std::string &prefix) try {
-  if (file_ || !memory_.empty()) return IndexError_NoReady;
-  if (count > std::numeric_limits<uint32_t>::max() ||
-      count > std::numeric_limits<ssize_t>::max() / sizeof(Record) / 2)
-    return IndexError_Overflow;
-
-  // An empty prefix includes in-place overwrites, which must have all
-  // storage ready before truncation. A single run needs no external merge.
-  if (prefix.empty() || count <= kRunSize) {
-    memory_.resize(count);
-  } else {
-    auto file = std::make_unique<ailego::File>();
-    // TemporaryPath unlinks on scope exit on POSIX. Windows deletes on close.
-    // Keep the original handle through all merge passes and dump retries.
-    ailego::File::TemporaryPath path;
-    std::error_code error;
-    bool started = false;
-    auto create = [&](const std::filesystem::path &parent) {
-      return file->create_temporary(parent, path, error, &started);
-    };
-    if (!create(ailego::FileHelper::PathFromUtf8(prefix).parent_path())) {
+int CreateTemporaryFile(const std::string &prefix,
+                        std::unique_ptr<ailego::File> &out) try {
+  auto file = std::make_unique<ailego::File>();
+  // TemporaryPath unlinks on scope exit on POSIX. Windows deletes on close.
+  // Keep the original handle through all merge passes and dump retries.
+  ailego::File::TemporaryPath path;
+  std::error_code error;
+  bool started = false;
+  auto create = [&](const std::filesystem::path &parent) {
+    return file->create_temporary(parent, path, error, &started);
+  };
+  if (!create(ailego::FileHelper::PathFromUtf8(prefix).parent_path())) {
+    if (started) return IndexError_CreateFile;
+    if (error != std::errc::permission_denied &&
+        error != std::errc::operation_not_permitted &&
+        error != std::errc::read_only_file_system)
+      return IndexError_OpenFile;
+    const auto temp = std::filesystem::temp_directory_path(error);
+    if (error || !create(temp)) {
       if (started) return IndexError_CreateFile;
-      if (error != std::errc::permission_denied &&
-          error != std::errc::operation_not_permitted &&
-          error != std::errc::read_only_file_system)
-        return IndexError_OpenFile;
-      const auto temp = std::filesystem::temp_directory_path(error);
-      if (error || !create(temp)) {
-        if (started) return IndexError_CreateFile;
-        if (!create({}))
-          return started ? IndexError_CreateFile : IndexError_OpenFile;
-      }
+      if (!create({}))
+        return started ? IndexError_CreateFile : IndexError_OpenFile;
     }
-    file_ = std::move(file);
   }
-  count_ = count;
+  out = std::move(file);
   return 0;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
@@ -78,9 +65,10 @@ int IVFBuildRecords::init(size_t count, const std::string &prefix) try {
 // Choose the mode once, before the first record. The temporary file owns its
 // open file description exclusively. A successful F_SETFL alone does not
 // guarantee that the backing filesystem accepts aligned reads and writes.
-int IVFBuildRecords::begin_write() {
+int ProbeDirectIO(ailego::File &file, size_t extent, bool merge,
+                  ailego::BudgetedMappedBuffer &minimum, size_t &block) {
 #if defined(__linux__) && !defined(__ANDROID__) && defined(O_DIRECT)
-  const int fd = file_->native_handle();
+  const int fd = file.native_handle();
   size_t bytes = 4096;
 #if defined(STATX_DIOALIGN) && defined(AT_EMPTY_PATH)
   struct statx info {};
@@ -93,33 +81,153 @@ int IVFBuildRecords::begin_write() {
       return 0;
   }
 #endif
-  // The three smallest merge tiles double as the short-batch write buffer.
-  // Keep them charged until sort takes ownership, even on a tight budget.
-  if (bytes > kRunSize * sizeof(Record) || kRunSize * sizeof(Record) % bytes ||
-      bytes % sizeof(Record) ||
+  // Merge runs alternate between two halves and need three tiles at sort.
+  // A snapshot has a single extent and only needs one aligned block.
+  if (kIVFBuildWindowBytes % bytes || bytes % sizeof(IVFBuildRecords::Record) ||
       ailego::MemoryLimitPool::page_buffer_size() % bytes ||
-      count_ > std::numeric_limits<ssize_t>::max() / 2 / sizeof(Record) -
-                   bytes / sizeof(Record))
+      extent > std::numeric_limits<ssize_t>::max() / (merge ? 2 : 1) - bytes)
     return 0;
   ailego::BudgetedMappedBuffer probe;
-  if (!probe.try_resize(3 * bytes) ||
+  if (!(merge ? probe.try_resize(3 * bytes) : TryGrowWindow(probe, bytes)) ||
       reinterpret_cast<uintptr_t>(probe.data()) % bytes)
     return 0;
   const int flags = ::fcntl(fd, F_GETFL);
   if (flags < 0) return IndexError_OpenFile;
   if (::fcntl(fd, F_SETFL, flags | O_DIRECT) != 0) return 0;
   std::memset(probe.data(), 0, bytes);
-  const bool supported = file_->write(0, probe.data(), bytes) == bytes &&
-                         file_->read(0, probe.data(), bytes) == bytes;
-  if (!file_->truncate(0)) return IndexError_WriteData;
+  const bool supported = file.write(0, probe.data(), bytes) == bytes &&
+                         file.read(0, probe.data(), bytes) == bytes;
+  if (!file.truncate(0)) return IndexError_WriteData;
   if (!supported) {
     if (::fcntl(fd, F_SETFL, flags) != 0) return IndexError_OpenFile;
     return 0;
   }
-  block_ = bytes / sizeof(Record);
-  minimum_ = std::move(probe);
+  block = bytes;
+  minimum = std::move(probe);
+#else
+  (void)file;
+  (void)extent;
+  (void)merge;
+  (void)minimum;
+  (void)block;
 #endif
   return 0;
+}
+
+void GrowSnapshotWindow(ailego::BudgetedMappedBuffer &window, size_t minimum) {
+  minimum = std::max(minimum, ailego::MemoryLimitPool::page_buffer_size());
+  for (size_t bytes = kIVFBuildWindowBytes;
+       bytes >= minimum && bytes > window.size(); bytes /= 2) {
+    if (TryGrowWindow(window, bytes)) break;
+  }
+}
+
+}  // namespace
+
+int IVFBuildSnapshot::init(const std::string &prefix, size_t size) {
+  if (file_) return IndexError_NoReady;
+  if (size > std::numeric_limits<ssize_t>::max()) return IndexError_Overflow;
+  if (int ret = CreateTemporaryFile(prefix, file_)) return ret;
+  if (int ret = ProbeDirectIO(*file_, size, false, writer_, block_)) return ret;
+  size_ = size;
+  GrowSnapshotWindow(writer_, block_);
+  return 0;
+}
+
+int IVFBuildSnapshot::append(const void *data, size_t bytes) {
+  if (sealed_) return IndexError_NoReady;
+  if (bytes > size_ - written_ - pending_) return IndexError_OutOfRange;
+  if (!writer_.size()) {
+    if (file_->write(written_, data, bytes) != bytes)
+      return IndexError_WriteData;
+    written_ += bytes;
+    return 0;
+  }
+  auto *src = static_cast<const char *>(data);
+  while (bytes) {
+    const size_t n = std::min(bytes, writer_.size() - pending_);
+    std::memcpy(writer_.data() + pending_, src, n);
+    src += n;
+    bytes -= n;
+    pending_ += n;
+    if (pending_ == writer_.size()) {
+      if (file_->write(written_, writer_.data(), pending_) != pending_)
+        return IndexError_WriteData;
+      written_ += pending_;
+      pending_ = 0;
+    }
+  }
+  return 0;
+}
+
+int IVFBuildSnapshot::seal() {
+  if (written_ + pending_ != size_) return IndexError_Mismatch;
+  if (pending_) {
+    const size_t bytes = padded(pending_);
+    std::memset(writer_.data() + pending_, 0, bytes - pending_);
+    if (file_->write(written_, writer_.data(), bytes) != bytes)
+      return IndexError_WriteData;
+    written_ += pending_;
+    pending_ = 0;
+  }
+  writer_.clear();
+  sealed_ = true;
+  return 0;
+}
+
+int IVFBuildSnapshot::read(size_t offset, size_t bytes, ReadWindow &window,
+                           const char **out, bool sequential) const {
+  if (!sealed_) return IndexError_NoReady;
+  if (offset > size_ || bytes > size_ - offset) return IndexError_OutOfRange;
+  auto &buffer = window.buffer;
+  if (offset < window.begin || offset + bytes > window.end) {
+    // Centroid order can jump across the whole file. Fetch only the blocks
+    // intersecting this row unless the caller is scanning in input order.
+    const size_t start = offset - offset % block_;
+    const size_t need = padded(offset - start + bytes);
+    window.begin = window.end = 0;
+    if (sequential && !buffer.size()) GrowSnapshotWindow(buffer, need);
+    if (buffer.size() < need) {
+      buffer.clear();
+      if (buffer.resize(need)) return IndexError_NoMemory;
+    }
+    const size_t n =
+        sequential ? std::min(buffer.size(), padded(size_ - start)) : need;
+    if (file_->read(start, buffer.data(), n) != n) return IndexError_ReadData;
+    window.begin = start;
+    window.end = start + n;
+  }
+  *out = buffer.data() + (offset - window.begin);
+  return 0;
+}
+
+int IVFBuildRecords::init(size_t count, const std::string &prefix) try {
+  if (file_ || !memory_.empty()) return IndexError_NoReady;
+  if (count > std::numeric_limits<uint32_t>::max() ||
+      count > std::numeric_limits<ssize_t>::max() / sizeof(Record) / 2)
+    return IndexError_Overflow;
+
+  // An empty prefix includes in-place overwrites, which must have all
+  // storage ready before truncation. A single run needs no external merge.
+  if (prefix.empty() || count <= kRunSize) {
+    memory_.resize(count);
+  } else {
+    if (int ret = CreateTemporaryFile(prefix, file_)) return ret;
+  }
+  count_ = count;
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::exception &) {
+  return IndexError_Runtime;
+}
+
+int IVFBuildRecords::begin_write() {
+  size_t bytes = sizeof(Record);
+  int ret =
+      ProbeDirectIO(*file_, count_ * sizeof(Record), true, minimum_, bytes);
+  block_ = bytes / sizeof(Record);
+  return ret;
 }
 
 int IVFBuildRecords::write_file(size_t offset, const Record *records,

@@ -11,6 +11,38 @@
 
 namespace zvec::core {
 
+constexpr size_t kIVFBuildWindowBytes = 64UL << 10;
+
+// A private byte stream of [key, vector] rows. After seal, readers share
+// the file but never a cursor or an I/O buffer.
+class IVFBuildSnapshot {
+ public:
+  struct ReadWindow {
+    ailego::BudgetedMappedBuffer buffer;
+    size_t begin{0};
+    size_t end{0};
+  };
+
+  int init(const std::string &prefix, size_t size);
+  int append(const void *data, size_t bytes);
+  int seal();
+  int read(size_t offset, size_t bytes, ReadWindow &window, const char **out,
+           bool sequential) const;
+
+ private:
+  size_t padded(size_t bytes) const {
+    return (bytes + block_ - 1) / block_ * block_;
+  }
+
+  std::unique_ptr<ailego::File> file_;
+  ailego::BudgetedMappedBuffer writer_;
+  size_t block_{1};  // Bytes. One means buffered I/O.
+  size_t size_{0};
+  size_t written_{0};
+  size_t pending_{0};
+  bool sealed_{false};
+};
+
 // Both assignment and key lookup order rows by (key, ordinal). A build owns
 // one scratch file per ordering. The second half holds alternate merge runs.
 class IVFBuildRecords {
@@ -25,7 +57,7 @@ class IVFBuildRecords {
     }
   };
 
-  static constexpr size_t kRunSize = (64UL << 10) / sizeof(Record);
+  static constexpr size_t kRunSize = kIVFBuildWindowBytes / sizeof(Record);
 
   int init(size_t count, const std::string &prefix);
   bool spilled() const {
