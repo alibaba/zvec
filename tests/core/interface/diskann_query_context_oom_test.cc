@@ -125,29 +125,32 @@ class DiskAnnTestIndex : public ci::DiskAnnIndex {
     const int status = init(param);
     if (status != 0) return status;
     streamer_ = std::move(streamer);
-    return streamer_->init(proxima_index_meta_, proxima_index_params_);
+    return streamer_->init(
+        converter_ ? converter_->meta() : proxima_index_meta_,
+        proxima_index_params_);
+  }
+};
+
+struct PressureStreamer : core::DiskAnnStreamer {
+  ailego::MemoryReservation *pressure = nullptr;
+  size_t bytes_per_hit = 0;
+  int search_impl(const void *query, const core::IndexQueryMeta &meta,
+                  uint32_t count, Context::Pointer &context) const override {
+    const int ret = DiskAnnStreamer::search_impl(query, meta, count, context);
+    if (ret == 0 && pressure) {
+      // Leave room for the requested arrays only after search completes.
+      const size_t hits = context->result().size();
+      EXPECT_GT(hits, 0u);
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      pressure->add(pool.capacity() - pool.metadata_used() -
+                    pool.external_used() - hits * bytes_per_hit);
+    }
+    return ret;
   }
 };
 
 TEST_P(QueryContextOomTest, DiskAnnCandidateArraysRespectPoolAndRetry) {
   using Storage = ci::StorageOptions::StorageType;
-  struct PressureStreamer : core::DiskAnnStreamer {
-    ailego::MemoryReservation *pressure = nullptr;
-    size_t bytes_per_hit = 0;
-    int search_impl(const void *query, const core::IndexQueryMeta &meta,
-                    uint32_t count, Context::Pointer &context) const override {
-      const int ret = DiskAnnStreamer::search_impl(query, meta, count, context);
-      if (ret == 0 && pressure) {
-        // Leave room for the requested arrays only after search completes.
-        const size_t hits = context->result().size();
-        EXPECT_GT(hits, 0u);
-        auto &pool = ailego::MemoryLimitPool::get_instance();
-        pressure->add(pool.capacity() - pool.metadata_used() -
-                      pool.external_used() - hits * bytes_per_hit);
-      }
-      return ret;
-    }
-  };
   const auto path = (directory_ / "coarse.index").string();
   const auto flat_path = (directory_ / "flat.index").string();
   const auto param = diskann_parameters(1);
@@ -209,6 +212,7 @@ TEST_P(QueryContextOomTest, DiskAnnCandidateArraysRespectPoolAndRetry) {
             .with_metric_type(ci::MetricType::kL2sq)
             .with_data_type(ci::DataType::DT_FP32)
             .with_dimension(1)
+            .with_use_contiguous_memory(true)
             .with_quantizer_param(ci::QuantizerParam(ci::QuantizerType::kFP16))
             .build();
     // Row-major FP16 selects Turbo and has no reformer.
@@ -228,6 +232,23 @@ TEST_P(QueryContextOomTest, DiskAnnCandidateArraysRespectPoolAndRetry) {
                 return index.search_internal_ids(input, query, &id, &score);
               }));
     EXPECT_EQ(waits, pool.stats().capacity_waits);
+    EXPECT_EQ(key, id);
+    EXPECT_EQ(result.doc_list_.front().score(), score);
+    // This time both temporary outputs fit. The Flat refiner must charge
+    // normalization to the originating DiskANN pool as well.
+    const auto scratch =
+        core::DiskAnnReadVector<int64_t>::allocator_type::charge_bytes(1) +
+        core::DiskAnnReadVector<float>::allocator_type::charge_bytes(1);
+    query->refiner_param->scale_factor_ = 1;
+    id = -1;
+    score = -1;
+    EXPECT_EQ(core::IndexError_NoMemory,
+              limited(sizeof(uint64_t) + scratch, [&] {
+                return index.search_internal_ids(input, query, &id, &score);
+              }));
+    EXPECT_EQ(-1, id);
+    EXPECT_EQ(-1, score);
+    ASSERT_EQ(0, index.search_internal_ids(input, query, &id, &score));
     EXPECT_EQ(key, id);
     EXPECT_EQ(result.doc_list_.front().score(), score);
     query->refiner_param->reference_index = flat;
@@ -508,17 +529,11 @@ TEST_P(QueryContextOomTest, DiskAnnKeepsIdsWhenScoreNormalizationFails) {
           .with_list_size(32)
           .with_pq_chunk_num(1)
           .build();
-  auto index = ci::IndexFactory::CreateAndInitIndex(*param);
-  ASSERT_NE(nullptr, index);
-  ASSERT_EQ(0, index->open(path, {StorageType::kMMAP, true}));
-  for (uint32_t id = 0; id < 512; ++id) {
-    std::array<float, 8> values;
-    values.fill(static_cast<float>(id));
-    ASSERT_EQ(0,
-              index->add(ci::VectorData{ci::DenseVector{values.data()}}, id));
-  }
-  ASSERT_EQ(0, index->train());
-  ASSERT_EQ(0, index->close());
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_diskann_file(path, *param, rows));
+  auto streamer = std::make_shared<PressureStreamer>();
+  auto index = std::make_shared<DiskAnnTestIndex>();
+  ASSERT_EQ(0, index->initialize(*param, streamer));
   ASSERT_EQ(0, index->open(path, {GetParam() ? StorageType::kBufferPool
                                              : StorageType::kMMAP,
                                   false, true}));
@@ -540,6 +555,20 @@ TEST_P(QueryContextOomTest, DiskAnnKeepsIdsWhenScoreNormalizationFails) {
   scores.fill(-999.0F);
   const auto previous_ids = ids;
   const auto previous_scores = scores;
+
+  if (GetParam()) {
+    // Admit keys and scores, leaving no workspace for normalization.
+    ailego::MemoryReservation pressure;
+    streamer->pressure = &pressure;
+    streamer->bytes_per_hit = sizeof(uint64_t) + sizeof(float);
+    const int ret =
+        index->search_internal_ids(input, query, ids.data(), scores.data());
+    streamer->pressure = nullptr;
+    ASSERT_GT(pressure.bytes(), 0u);
+    EXPECT_EQ(core::IndexError_NoMemory, ret);
+    EXPECT_EQ(previous_ids, ids);
+    EXPECT_EQ(previous_scores, scores);
+  }
 
   // The reformer's normalization reserves one IndexDocument per match.
   refused_allocation_size = topk * sizeof(core::IndexDocument);

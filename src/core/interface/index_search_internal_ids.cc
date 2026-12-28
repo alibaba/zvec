@@ -129,7 +129,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
       ret = core::IndexError_Runtime;
     } else if (output_scores) {
       ret = _normalize_buffer_scores(vector_data, keys.data(), scores->data(),
-                                     count, is_diskann());
+                                     count, is_diskann(), buffered);
     }
     if (ret == 0) {
       for (size_t i = 0; i < count; ++i) {
@@ -247,8 +247,8 @@ int Index::_search_refine_internal_ids(
           fast_status = flat->search_by_p_keys_fast(
               query, keys, ids, scores, topk, query_meta, reference_context);
           if (fast_status != 0 || !scores) return fast_status;
-          return reference->_normalize_buffer_scores(vector_data, ids, scores,
-                                                     topk, is_diskann());
+          return reference->_normalize_buffer_scores(
+              vector_data, ids, scores, topk, is_diskann(), buffered);
         };
         if (is_diskann() && output_scores && reference->reformer_ &&
             keys.size() >= topk) {
@@ -299,7 +299,8 @@ int Index::_search_refine_internal_ids(
 template <typename Id>
 int Index::_normalize_buffer_scores(const VectorData &vector_data,
                                     const Id *output_ids, float *output_scores,
-                                    size_t count, bool process_rss) {
+                                    size_t count, bool process_rss,
+                                    bool buffered) {
   if (!output_scores || count == 0) return 0;
   if (metric_ && metric_->support_normalize()) {
     for (size_t i = 0; i < count; ++i) {
@@ -315,7 +316,7 @@ int Index::_normalize_buffer_scores(const VectorData &vector_data,
   if (!std::holds_alternative<DenseVector>(vector_data.vector)) {
     return core::IndexError_Runtime;
   }
-  core::DiskAnnReadReservation normalization_memory;
+  core::DiskAnnReadReservation normalization_memory(buffered);
   core::IndexDocumentList documents;
   if (process_rss)
     normalization_memory.reserve(documents, count);

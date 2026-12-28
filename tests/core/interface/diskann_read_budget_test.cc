@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -31,6 +32,7 @@
 #include "../../../src/core/algorithm/diskann/diskann_entity.h"
 #include "../../../src/core/algorithm/diskann/diskann_file_reader.h"
 #include "../../../src/core/algorithm/diskann/diskann_searcher_entity.h"
+#include "../../../src/core/algorithm/diskann/diskann_streamer.h"
 #include "../../../src/core/algorithm/diskann/diskann_util.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
@@ -112,6 +114,21 @@ struct QueueResidentSampleTestPeer {
   }
 };
 }  // namespace zvec::ailego
+
+#if defined(__linux__) && !defined(__ANDROID__)
+namespace zvec::core {
+class DiskAnnCacheTestPeer {
+ public:
+  static auto pool(DiskAnnStreamer &streamer) {
+    return streamer.diskann_indexer_->storage_->vec_buffer_pool();
+  }
+  static void set_reader(DiskAnnStreamer &streamer,
+                         std::shared_ptr<AlignedFileReader> reader) {
+    streamer.diskann_indexer_->reader_ = std::move(reader);
+  }
+};
+}  // namespace zvec::core
+#endif
 
 namespace zvec::core_interface {
 namespace {
@@ -1183,6 +1200,158 @@ TEST_P(DiskAnnReadBudgetTest, SmallerGraphReadsPreserveTheSearchFrontier) {
     EXPECT_EQ(doc.score(), actual.doc_list_[i].score());
     EXPECT_EQ(static_cast<int64_t>(doc.key()), ids[i]);
     EXPECT_EQ(doc.score(), scores[i]);
+  }
+  ASSERT_EQ(0, index->close());
+}
+
+#if defined(__linux__) && !defined(__ANDROID__)
+TEST_P(DiskAnnReadBudgetTest, MixedPageTiesFollowFrontierAcrossReadBatches) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  auto &aio = LibAioLoader::Instance();
+  if (!aio.load() || ailego::kVectorPageSize != core::DiskAnnUtil::kSectorSize)
+    GTEST_SKIP() << "Mixed page reads require libaio and page-sized sectors";
+  struct Reader : core::BufferPoolAlignedFileReader {
+    explicit Reader(std::shared_ptr<ailego::VecBufferPool> cache)
+        : BufferPoolAlignedFileReader(cache), pool(std::move(cache)) {}
+    std::shared_ptr<ailego::VecBufferPool> pool;
+    ailego::block_id_t hot = 0;
+    bool mixed = false;
+    size_t widest = 0;
+    int submit(core::PendingBatch &batch, std::vector<core::AlignedRead> &reads,
+               core::IOContext &ctx) override {
+      widest = std::max(widest, reads.size());
+      if (!hot && reads.size() > 1) {
+        // Warm the last node only, leaving the frontier head on disk.
+        hot = reads.back().offset / ailego::kVectorPageSize;
+        if (!pool->acquire_buffer(hot)) return core::IndexError_NoMemory;
+        pool->release_pages(&hot, 1);
+      }
+      return BufferPoolAlignedFileReader::submit(batch, reads, ctx);
+    }
+    int get_completed(core::PendingBatch &batch, core::IOContext &ctx,
+                      int minimum, std::vector<uint32_t> &done) override {
+      const bool first = ctx && ctx->aio_active && !batch.n_reaped;
+      const int n =
+          BufferPoolAlignedFileReader::get_completed(batch, ctx, minimum, done);
+      if (first && n > 0 && done.front() != 0) mixed = true;
+      return n;
+    }
+  };
+  // One node per sector. Every inner product with the zero query ties.
+  constexpr uint32_t kDim = 512;
+  const auto path = (directory_ / "mixed.index").string();
+  auto param = parameters(false, kDim);
+  param->metric_type = MetricType::kInnerProduct;
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  std::vector<float> zero(kDim);
+  const core::IndexQueryMeta meta(core::IndexMeta::DT_FP32, kDim);
+  const auto restore =
+      ailego::ScopeGuard::Make([] { max_sector_bytes = SIZE_MAX; });
+  std::vector<uint64_t> expected;
+  ailego::block_id_t hot = 0;
+  for (bool split : {false, true}) {
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, index);
+    ASSERT_EQ(0, index->open(path, {GetParam(), false, true}));
+    auto streamer = index->index_searcher();
+    auto &diskann = dynamic_cast<core::DiskAnnStreamer &>(*streamer);
+    auto pool = core::DiskAnnCacheTestPeer::pool(diskann);
+    ASSERT_TRUE(pool->cache_enabled());
+    auto reader = std::make_shared<Reader>(pool);
+    ASSERT_EQ(0, reader->open_from_pool(path));
+    core::DiskAnnCacheTestPeer::set_reader(diskann, reader);
+    auto ctx = streamer->create_context();
+    ASSERT_NE(nullptr, ctx);
+    auto &search = dynamic_cast<core::DiskAnnContext &>(*ctx);
+    auto &io = search.io_ctx();
+    ASSERT_EQ(nullptr, io);
+    io = new core::IoBackend;
+    io->type = ailego::IOBackendType::kLibAio;
+    const int ret =
+        aio.setup_budgeted(MAX_IO_DEPTH, io->aio_ctx, io->aio_memory);
+    if (ret == -EPERM || ret == -ENOSYS) GTEST_SKIP() << "io_setup disabled";
+    ASSERT_EQ(0, ret);
+    search.set_list_size(48);
+    search.set_topk(1);
+    search.set_fetch_vector(true);
+    std::vector<uint64_t> visits;
+    search.set_filter([&](uint64_t key) {
+      visits.push_back(key);
+      return visits.size() == 1;  // Exclude the medoid.
+    });
+    if (split) {
+      ASSERT_NE(nullptr, pool->acquire_buffer(hot));
+      pool->release_pages(&hot, 1);
+      max_sector_bytes = core::DiskAnnUtil::kSectorSize;
+    }
+    ASSERT_EQ(0, streamer->search_impl(zero.data(), meta, 1, ctx));
+    if (!split) {
+      ASSERT_TRUE(reader->mixed);
+      hot = reader->hot;
+      expected = visits;
+    } else {
+      EXPECT_EQ(1u, reader->widest);
+      EXPECT_EQ(expected, visits);
+    }
+    ASSERT_GT(visits.size(), 2u);
+    ASSERT_EQ(1u, ctx->result().size());
+    const auto &doc = ctx->result().front();
+    ASSERT_EQ(expected[1], doc.key());
+    EXPECT_EQ(0.0f, doc.score());
+    ASSERT_LT(doc.key(), kDocs);
+    ASSERT_EQ(kDim * sizeof(float), doc.vector_string().size());
+    EXPECT_EQ(0, std::memcmp(doc.vector_string().data(),
+                             rows.data() + doc.key() * kDim,
+                             doc.vector_string().size()));
+    ASSERT_EQ(0, index->close());
+  }
+}
+#endif
+
+TEST_P(DiskAnnReadBudgetTest, GroupExpansionRetriesWithOneSector) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  const auto path = (directory_ / "group.index").string();
+  const auto param = parameters(false);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+  auto streamer = index->index_searcher();
+  const core::IndexQueryMeta meta(core::IndexMeta::DT_FP32, kDimension);
+  const auto restore =
+      ailego::ScopeGuard::Make([] { max_sector_bytes = SIZE_MAX; });
+  std::vector<uint64_t> expected;
+  std::vector<std::pair<uint64_t, float>> expected_docs;
+  for (bool split : {false, true}) {
+    auto ctx = streamer->create_context();
+    ASSERT_NE(nullptr, ctx);
+    // A single group forces stage two to expand the original candidates.
+    ctx->set_group_params(2, 3);
+    std::vector<uint64_t> visits;
+    size_t before = 0;
+    ctx->set_group_by([&](uint64_t key) {
+      if (visits.empty()) before = two_sector_allocations;
+      visits.push_back(key);
+      return std::string("only");
+    });
+    if (split) max_sector_bytes = core::DiskAnnUtil::kSectorSize;
+    ASSERT_EQ(0, streamer->search_impl(rows.data(), meta, 1, ctx));
+    ASSERT_EQ(1u, ctx->group_result().size());
+    std::vector<std::pair<uint64_t, float>> docs;
+    for (const auto &doc : ctx->group_result().front().docs())
+      docs.emplace_back(doc.key(), doc.score());
+    ASSERT_EQ(3u, docs.size());
+    ASSERT_GT(visits.size(), 6u);
+    if (!split) {
+      expected = visits;
+      expected_docs = docs;
+    } else {
+      EXPECT_EQ(1u, two_sector_allocations - before);
+      EXPECT_EQ(expected, visits);
+      EXPECT_EQ(expected_docs, docs);
+    }
   }
   ASSERT_EQ(0, index->close());
 }

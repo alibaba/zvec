@@ -1486,6 +1486,10 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
       }
       cached_neighbors.clear();
 
+      // Cache hits can complete ahead of earlier misses. Expand each ready
+      // prefix in frontier order so splitting reads preserves tie-breaking.
+      std::array<bool, MAX_IO_DEPTH> ready{};
+      size_t next = 0;
       while (pending.n_reaped < pending.n_submitted) {
         completed.clear();
         io_timer.reset();
@@ -1497,7 +1501,9 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
           return map_read_error(n);
         }
 
-        for (uint32_t idx : completed) {
+        for (uint32_t idx : completed) ready[idx] = true;
+        while (next < count && ready[next]) {
+          const size_t idx = next++;
           const auto id = frontier[begin + idx];
           uint8_t *node_disk_buf = DiskAnnUtil::offset_to_node(
               node_per_sector_, max_node_size_, sectors + idx * node_bytes, id);
@@ -1580,11 +1586,8 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
 
     void *data_buf = reinterpret_cast<void *>(ctx->coord_buffer());
 
-
-    const uint64_t sector_num_per_node =
-        node_per_sector_ > 0 ? 1
-                             : DiskAnnUtil::div_round_up(
-                                   max_node_size_, DiskAnnUtil::kSectorSize);
+    const size_t node_bytes = sector_num_per_node_ * DiskAnnUtil::kSectorSize;
+    size_t batch_limit = kBeamWidth;
 
     // knn_search prepared this query's PQ table during the first stage.
 
@@ -1593,9 +1596,6 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
     const auto alloc = DiskAnnReadAllocator(buffer_backed_);
     DiskAnnReadVector<diskann_id_t> frontier(alloc);
     frontier.reserve(2 * kBeamWidth);
-    DiskAnnReadVector<std::pair<diskann_id_t, uint8_t *>> frontier_neighbors(
-        alloc);
-    frontier_neighbors.reserve(2 * kBeamWidth);
     DiskAnnReadReservation request_memory(buffer_backed_);
     std::vector<AlignedRead> frontier_read_reqs;
     request_memory.reserve(frontier_read_reqs, 2 * kBeamWidth);
@@ -1603,14 +1603,9 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
         cached_neighbors(alloc);
     cached_neighbors.reserve(2 * kBeamWidth);
 
-    uint64_t sector_buffer_idx;
-
     while (candidates.has_unexpanded_node() && num_ios < io_limit_) {
       frontier.clear();
-      frontier_neighbors.clear();
-      frontier_read_reqs.clear();
       cached_neighbors.clear();
-      sector_buffer_idx = 0;
 
       uint32_t num_seen = 0;
       while (candidates.has_unexpanded_node() && frontier.size() < kBeamWidth &&
@@ -1628,36 +1623,27 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
         }
       }
 
-      if (!frontier.empty()) {
-        const int reserve =
-            ctx->ensure_sector_buffer(frontier.size() * sector_num_per_node);
+      // Keep the selected frontier intact across smaller physical reads.
+      size_t begin = 0;
+      size_t end = 0;
+      auto read_batch = [&]() -> int {
+        begin = end;
+        size_t count = std::min(batch_limit, frontier.size() - begin);
+        const int reserve = reserve_read_batch(ctx, count, batch_limit);
         if (reserve != 0) return reserve;
-        auto *sector_buffer = static_cast<uint8_t *>(ctx->sector_buffer());
-        stats.hop_num++;
-
-        for (uint64_t i = 0; i < frontier.size(); i++) {
-          diskann_id_t cur_id = frontier[i];
-
-          std::pair<diskann_id_t, uint8_t *> frontier_neighbor;
-          frontier_neighbor.first = cur_id;
-          frontier_neighbor.second =
-              sector_buffer + sector_num_per_node * sector_buffer_idx *
-                                  DiskAnnUtil::kSectorSize;
-          frontier_neighbors.push_back(frontier_neighbor);
-
-          sector_buffer_idx++;
-
+        end = begin + count;
+        auto *sectors = static_cast<uint8_t *>(ctx->sector_buffer());
+        frontier_read_reqs.clear();
+        for (size_t i = 0; i < count; ++i) {
           frontier_read_reqs.push_back(
-              node_read(cur_id, frontier_neighbor.second));
-
-          stats.disk_page_reads++;
-          stats.io_num++;
-          num_ios++;
+              node_read(frontier[begin + i], sectors + i * node_bytes));
         }
+        stats.disk_page_reads += count;
+        stats.io_num += count;
+        num_ios += static_cast<uint32_t>(count);
 
         io_timer.reset();
-
-        int read_ret = reader_->read(frontier_read_reqs, io_ctx);
+        const int read_ret = reader_->read(frontier_read_reqs, io_ctx);
         stats.io_us += io_timer.micro_seconds();
         if (read_ret != 0) {
           LOG_ERROR("cached_beam_search_by_group: reader_->read failed, ret=%d",
@@ -1665,6 +1651,12 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
           ctx->set_error(true);
           return map_read_error(read_ret);
         }
+        return 0;
+      };
+      if (!frontier.empty()) {
+        const int status = read_batch();
+        if (status != 0) return status;
+        stats.hop_num++;
       }
 
       for (auto &cached_neighbor : cached_neighbors) {
@@ -1714,10 +1706,16 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
         }
       }
 
-      for (auto &frontier_neighbor : frontier_neighbors) {
+      for (size_t i = 0; i < frontier.size(); ++i) {
+        if (i == end) {
+          const int status = read_batch();
+          if (status != 0) return status;
+        }
+        const auto cur_id = frontier[i];
+        auto *sectors = static_cast<uint8_t *>(ctx->sector_buffer());
+        auto *sector = sectors + (i - begin) * node_bytes;
         uint8_t *node_disk_buf = DiskAnnUtil::offset_to_node(
-            node_per_sector_, max_node_size_, frontier_neighbor.second,
-            frontier_neighbor.first);
+            node_per_sector_, max_node_size_, sector, cur_id);
         uint32_t *node_buf = DiskAnnUtil::offset_to_node_neighbor(
             node_disk_buf, meta_.element_size());
         uint32_t neighbor_num = *node_buf;
@@ -1729,7 +1727,7 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
         float cur_expanded_dist = dc.dist(ctx->query(), data_buf);
 
         diskann_key_t key;
-        const int key_status = entity_->read_key(frontier_neighbor.first, &key);
+        const int key_status = entity_->read_key(cur_id, &key);
         if (key_status != 0) return key_status;
         if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
           std::string group_id = ctx->group_by()(key);
@@ -1737,8 +1735,7 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
           auto &group_topk_heap = ctx->group_heap(group_id);
 
           group_topk_heap.emplace(
-              frontier_neighbor.first,
-              make_candidate_info(ctx, cur_expanded_dist, data_buf));
+              cur_id, make_candidate_info(ctx, cur_expanded_dist, data_buf));
 
           if (group_topk_heaps.size() >= ctx->group_num()) {
             break;
