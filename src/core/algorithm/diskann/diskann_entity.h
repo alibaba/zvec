@@ -27,8 +27,8 @@ using diskann_id_t = uint32_t;
 using DiskAnnBuildIds = ailego::ConditionalBudgetedVector<diskann_id_t>;
 
 struct DiskAnnNeighborView {
-  const diskann_id_t *ids;
-  size_t count;
+  const diskann_id_t *ids = nullptr;
+  size_t count = 0;
 
   const diskann_id_t *begin() const {
     return ids;
