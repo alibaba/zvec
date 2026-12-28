@@ -833,6 +833,91 @@ TEST_F(ChunkReadLeaseReuseTest, OrdinaryScratchReusesOnlyReleasedBacking) {
   EXPECT_EQ(0u, storage->stats().workspace_waits);
 }
 
+TEST_F(ChunkReadLeaseReuseTest, ReclaimRestoresOpenBudgetAcrossReadSlots) {
+  auto reader = std::dynamic_pointer_cast<ChunkReadSegment>(segment);
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(0, reader->set_read_chunks({{0, page}}));
+  auto &queue = ailego::BlockEvictionQueue::get_instance();
+  // Account for this thread's persistent queue producers before measuring.
+  for (size_t i = 0; i < queue.kQueueCount; ++i)
+    ASSERT_TRUE(queue.add_single_block({}, static_cast<int>(i)));
+  auto reclaim = [&] {
+    for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(pool.capacity());
+    EXPECT_EQ(0u, storage->stats().cache_bytes);
+    EXPECT_EQ(0u, storage->stats().workspace_bytes);
+  };
+  reclaim();
+  const auto metadata = pool.metadata_used();
+  const auto external = pool.external_used();
+  auto check_idle = [&] {
+    reclaim();
+    EXPECT_EQ(metadata, pool.metadata_used());
+    EXPECT_EQ(external, pool.external_used());
+  };
+  {
+    RangeScan scan;
+    ASSERT_EQ(0, reader->open_range(0, page, page, page, scan));
+    ASSERT_NE(nullptr, scan.whole.data());
+    check(scan.whole, 0, page);
+  }
+  check_idle();
+
+  auto ordinary = storage->get("payload");
+  ASSERT_NE(nullptr, ordinary);
+  const size_t offset = 2 * page - ordinary->data_offset() % page - 32;
+  {
+    // Refuse backing after the temporary spans have been admitted.
+    const size_t pressure = pool.available() - page / 2;
+    ASSERT_TRUE(pool.try_charge_external(pressure));
+    auto refund =
+        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    IndexStorage::MemoryBlock refused;
+    EXPECT_EQ(0u, ordinary->read(offset, refused, 3 * page));
+    EXPECT_EQ(IndexError_NoMemory, ordinary->read_error());
+  }
+  check_idle();
+
+  for (size_t len : {size_t{32}, page, 3 * page}) {
+    SCOPED_TRACE(len);
+    {
+      // Occupy both preallocated slots and exercise the slotless fallback.
+      std::array<IndexStorage::MemoryBlock, 3> blocks;
+      for (size_t i = 0; i < blocks.size(); ++i)
+        ASSERT_EQ(len, ordinary->read(offset + i * page, blocks[i], len));
+      for (size_t i = 0; i < blocks.size(); ++i)
+        check(blocks[i], offset + i * page, len);
+    }
+    check_idle();
+  }
+}
+
+TEST_F(ChunkReadLeaseReuseTest, OrdinaryGrowthCanReclaimItsOldWorkspace) {
+  segment.reset();
+  ASSERT_EQ(0, storage->close());
+  ailego::Params params;
+  params.set(CHUNK_READ_STORAGE_WORKSPACE_COUNT, size_t{1});
+  params.set(CHUNK_READ_STORAGE_MAX_READ_BYTES, page);
+  ASSERT_EQ(0, storage->init(params));
+  ASSERT_EQ(0, storage->open(path, false));
+  segment = storage->get("payload");
+  ASSERT_NE(nullptr, segment);
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(2 * page, segment->read(0, block, 2 * page));
+  block.reset();
+  ASSERT_EQ(2 * page, storage->stats().workspace_bytes);
+
+  // A three-page allocation needs the two pages held by the idle view.
+  const size_t pressure = pool.available() - 2 * page;
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto refund =
+      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  ASSERT_EQ(3 * page, segment->read(page, block, 3 * page));
+  check(block, page, 3 * page);
+  block.reset();
+  EXPECT_EQ(0u, storage->stats().workspace_bytes);
+  EXPECT_EQ(0u, storage->stats().workspace_waits);
+}
+
 TEST_F(ChunkReadLeaseReuseTest, WarmHitReusesChargedDescriptorAtFullBudget) {
   IndexStorage::MemoryBlock block, other;
   ASSERT_EQ(64u, segment->read(32, block, 64));

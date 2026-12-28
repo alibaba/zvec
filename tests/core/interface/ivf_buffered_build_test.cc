@@ -849,6 +849,17 @@ TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
     ASSERT_GT(available, headroom);
     ailego::MemoryReservation pressure;
     pressure.add(available - headroom);
+    const auto metadata = pool.metadata_used();
+    const auto external = pool.external_used();
+    auto check_idle = [&] {
+      reclaim();
+      EXPECT_EQ(metadata, pool.metadata_used());
+      EXPECT_EQ(external, pool.external_used());
+      for (const auto &r : readers) {
+        EXPECT_EQ(0u, r->stats().cache_bytes);
+        EXPECT_EQ(0u, r->stats().workspace_bytes);
+      }
+    };
 
     auto large = [&] {
       auto q = IVFQueryParamBuilder().with_topk(k).with_nprobe(1).build();
@@ -858,7 +869,7 @@ TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
       for (uint32_t i = 0; i < k; ++i) ASSERT_EQ(i, result.doc_list_[i].key());
     };
     ASSERT_NO_FATAL_FAILURE(large());
-    reclaim();
+    check_idle();
     // On large-page systems all 32 points may not fit in cache together.
     // Allow two pages per vector and one for key and offset lookups.
     const size_t batch =
@@ -889,9 +900,29 @@ TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
       }
     }
     ASSERT_NO_FATAL_FAILURE(large());
-    reclaim();
-    for (const auto &r : readers) EXPECT_EQ(0u, r->stats().cache_bytes);
+    check_idle();
+    // Consecutive vectors also exercise unaligned, cross-page point reads.
+    // Each worker visits every reader and exits before the large retry.
+    std::vector<std::thread> workers;
+    for (size_t t = 0; t < 4; ++t) {
+      workers.emplace_back([&] {
+        auto keys = std::make_shared<std::vector<uint64_t>>();
+        for (uint64_t i = 0; i < 8; ++i) keys->push_back(i);
+        for (const auto &r : readers) {
+          auto point =
+              IVFQueryParamBuilder().with_topk(8).with_bf_pks(keys).build();
+          SearchResult result;
+          ASSERT_EQ(0, r->search(input, point, &result));
+          ASSERT_EQ(keys->size(), result.doc_list_.size());
+          for (size_t i = 0; i < keys->size(); ++i)
+            EXPECT_EQ(i, result.doc_list_[i].key());
+        }
+      });
+    }
+    for (auto &worker : workers) worker.join();
+    check_idle();
     ASSERT_NO_FATAL_FAILURE(large());
+    check_idle();
   }
 }
 
