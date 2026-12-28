@@ -443,6 +443,20 @@ IndexSearcher::Context::Pointer FlatSearcher<BATCH_SIZE>::create_context()
       new FlatSearcherContext<BATCH_SIZE>(this));
 }
 
+template <size_t BATCH_SIZE>
+IndexSearcher::Context::Pointer
+FlatSearcher<BATCH_SIZE>::create_buffered_centroid_context() const {
+  if (!container_) return nullptr;
+  using FlatContext = FlatSearcherContext<BATCH_SIZE>;
+  ailego::MemoryReservation memory;
+  std::unique_ptr<FlatContext> context;
+  memory.add_for_allocation(sizeof(FlatContext), [&] {
+    context = std::make_unique<FlatContext>(this);
+  });
+  context->set_centroid_memory(std::move(memory));
+  return context;
+}
+
 INDEX_FACTORY_REGISTER_SEARCHER_ALIAS(LinearSearcher, FlatSearcher<32>);
 INDEX_FACTORY_REGISTER_SEARCHER_ALIAS(FlatSearcher, FlatSearcher<32>);
 INDEX_FACTORY_REGISTER_SEARCHER_ALIAS(FlatSearcher16, FlatSearcher<16>);

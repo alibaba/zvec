@@ -280,9 +280,11 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
   auto &entity = ctx->entity();
   auto &filter = ctx->filter();
 
+  int ret = ctx->prepare_centroids(*centroid_index_);
+  ivf_check_error_code(ret);
   auto &centroid_index_ctx = ctx->centroid_searcher_ctx();
-  int ret = centroid_index_->search(query, qmeta, count, centroid_index_ctx,
-                                    entity->uses_buffer_pool());
+  ret = centroid_index_->search(query, qmeta, count, centroid_index_ctx,
+                                entity->uses_buffer_pool());
   ivf_check_error_code(ret);
 
   //! Transform the querys for querying in inverted vector index later
@@ -343,10 +345,13 @@ int IVFStreamer::create_context_with_status(Context::Pointer &context) const
     return IndexError_NoMemory;
   }
 
-  auto centroid_index_ctx = centroid_index_->create_context();
-  if (!centroid_index_ctx) {
-    LOG_ERROR("Failed to create centroid index context");
-    return IndexError_NoMemory;
+  Context::Pointer centroid_index_ctx;
+  if (!entity->uses_buffer_pool()) {
+    centroid_index_ctx = centroid_index_->create_context();
+    if (!centroid_index_ctx) {
+      LOG_ERROR("Failed to create centroid index context");
+      return IndexError_NoMemory;
+    }
   }
 
   std::unique_ptr<IVFSearcherContext> ctx(

@@ -73,9 +73,9 @@ class FlatQueryContext : public IndexContext {
 
   // Only the buffered IVF parent opts in. Its nprobe controls the size of
   // these heaps independently of the final result count.
-  void reset_centroid_results() {
+  void set_centroid_memory(ailego::MemoryReservation memory) {
     decltype(results_)().swap(results_);
-    centroid_memory_.emplace();
+    centroid_memory_.emplace(std::move(memory));
   }
 
   void clear_query_results() {

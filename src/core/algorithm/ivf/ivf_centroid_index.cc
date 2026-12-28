@@ -278,6 +278,14 @@ int IVFCentroidIndex::init(const IndexMeta &meta,
   return 0;
 }
 
+IndexSearcher::Context::Pointer IVFCentroidIndex::create_buffered_context()
+    const {
+  if (auto *flat = dynamic_cast<const FlatSearcherBase *>(searcher_.get())) {
+    return flat->create_buffered_centroid_context();
+  }
+  return create_context();
+}
+
 int IVFCentroidIndex::search(const void *query, const IndexQueryMeta &qmeta,
                              size_t count, IndexSearcher::Context::Pointer &ctx,
                              bool budget) try {

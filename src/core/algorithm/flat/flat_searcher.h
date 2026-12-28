@@ -22,6 +22,7 @@
 #include "utility/legacy_read_buffer.h"
 #include "flat_distance_matrix.h"
 #include "flat_index_format.h"
+#include "flat_utility.h"
 
 namespace zvec {
 namespace core {
@@ -34,7 +35,7 @@ class FlatSearcherProvider;
 /*! Flat Searcher
  */
 template <size_t BATCH_SIZE>
-class FlatSearcher : public IndexSearcher {
+class FlatSearcher : public FlatSearcherBase {
  public:
   //! Destructor
   ~FlatSearcher() override = default;
@@ -131,6 +132,7 @@ class FlatSearcher : public IndexSearcher {
 
   //! Create a searcher context
   IndexSearcher::Context::Pointer create_context() const override;
+  Context::Pointer create_buffered_centroid_context() const override;
 
   //! Create a searcher provider
   IndexProvider::Pointer create_provider() const override;

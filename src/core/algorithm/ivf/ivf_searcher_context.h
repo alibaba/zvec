@@ -17,7 +17,7 @@
 #include <limits>
 #include <optional>
 #include <zvec/ailego/container/heap.h>
-#include "algorithm/flat/flat_query_context.h"
+#include "ivf_centroid_index.h"
 #include "ivf_entity.h"
 #include "ivf_utility.h"
 
@@ -105,7 +105,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   void set_search_limits() {
     uint32_t nprobe = query_nprobe_.value_or(default_nprobe_);
-    size_t topk_val =
+    centroid_topk_ =
         std::max(static_cast<uint32_t>(
                      std::round(entity_->inverted_list_count() * scan_ratio())),
                  1u);
@@ -113,10 +113,11 @@ class IVFSearcherContext : public IndexSearcher::Context {
     if (nprobe > 0) {
       nprobe = std::min(nprobe,
                         static_cast<uint32_t>(entity_->inverted_list_count()));
-      topk_val = nprobe;
+      centroid_topk_ = nprobe;
     }
 
-    centroid_searcher_ctx_->set_topk(topk_val);
+    if (centroid_searcher_ctx_)
+      centroid_searcher_ctx_->set_topk(centroid_topk_);
 
     // When nprobe is explicitly set, lift max_scan_count to the total vector
     // count to ensure all selected clusters can be fully scanned.
@@ -245,14 +246,29 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   //! Update context, the context may be shared by different searcher
   int update_context(IVFEntity::Pointer &new_entity,
-                     IndexSearcher::Context::Pointer &centroid_ctx,
+                     const IVFCentroidIndex &centroids,
                      const ailego::Params &params, uint32_t magic_num) {
+    IndexSearcher::Context::Pointer centroid_ctx;
+    if (!new_entity->uses_buffer_pool()) {
+      centroid_ctx = centroids.create_context();
+      if (!centroid_ctx) return IndexError_Runtime;
+    }
     entity_ = new_entity;
     centroid_searcher_ctx_ = std::move(centroid_ctx);
     int ret = init(params);
     ivf_check_error_code(ret);
     magic_ = magic_num;
 
+    return 0;
+  }
+
+  // Called only for a list search, after binding the destination reader.
+  int prepare_centroids(const IVFCentroidIndex &centroids) {
+    if (!centroid_searcher_ctx_) {
+      centroid_searcher_ctx_ = centroids.create_buffered_context();
+      if (!centroid_searcher_ctx_) return IndexError_NoMemory;
+      centroid_searcher_ctx_->set_topk(centroid_topk_);
+    }
     return 0;
   }
 
@@ -335,14 +351,9 @@ class IVFSearcherContext : public IndexSearcher::Context {
   void clear_results(bool release_slots = false) {
     if (entity_->uses_buffer_pool()) {
       if (release_slots) entity_->release_idle_workspace();
-      if (auto *flat = dynamic_cast<FlatQueryContext<IndexDocumentHeap> *>(
-              centroid_searcher_ctx_.get())) {
-        flat->reset_centroid_results();
-      } else if (auto *nested = dynamic_cast<IVFSearcherContext *>(
-                     centroid_searcher_ctx_.get())) {
-        // Preserve the probe limit that the parent set before this search.
-        nested->clear_results(release_slots);
-      }
+      // The reader can outlive many queries. Release the entire child,
+      // including the inline Flat arrays and any nested centroid context.
+      centroid_searcher_ctx_.reset();
     }
     if (entity_->uses_buffer_pool() || results_.get_allocator().enabled()) {
       // Return batch allocations on failure, reset or a smaller request.
@@ -383,6 +394,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   bool fetch_vector_{false};
   uint32_t topk_{0};
+  uint32_t centroid_topk_{0};
   uint32_t magic_{0};
   float default_scan_ratio_{kDefaultScanRatio};
   uint32_t default_nprobe_{0};
