@@ -742,6 +742,18 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   if (converted_holder->count() !=
       (source_holder_ ? source_holder_->count() : holder_->count()))
     return IndexError_Mismatch;
+
+  // PQ trains on the original rows. Release its training scratch before
+  // allocating labels and count the live codebook in the spill decision.
+  const bool early_pq =
+      paged && turbo_quantizer_ &&
+      (turbo_quantizer_->type() == turbo::QuantizeType::kPQ ||
+       turbo_quantizer_->type() == turbo::QuantizeType::kPQFast);
+  if (early_pq) {
+    const int ret = this->prepare_quantizer(threads.get(), budget_workspace_);
+    ivf_check_error_code(ret);
+  }
+
   if (budget_workspace_) {
     const size_t rows = converted_holder->count();
     label_offsets_.assign(lists + 1, 0);
@@ -772,8 +784,10 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   }
 
-  ret = this->prepare_quantizer(threads.get(), budget_workspace_);
-  ivf_check_error_code(ret);
+  if (!early_pq) {
+    ret = this->prepare_quantizer(threads.get(), budget_workspace_);
+    ivf_check_error_code(ret);
+  }
 
   stats_.set_built_costtime(timer.milli_seconds());
 

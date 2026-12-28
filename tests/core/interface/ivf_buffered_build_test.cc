@@ -131,6 +131,73 @@ TEST(IVFBufferedBuildTest, ColdInputFitsAcrossRecordSpillBoundary) {
   }
 }
 
+TEST(IVFBufferedBuildTest, PqTrainingFitsAcrossRecordSpillBoundary) {
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = budget.capacity();
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous)); });
+  constexpr auto mode = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t count = 65536;
+  for (int bits : {4, 8}) {
+    SCOPED_TRACE(bits);
+    PqQuantizerParam pq(2, bits, false);
+    pq.fast_scan = false;
+    const auto param = IVFIndexParamBuilder()
+                           .with_quantizer_param(pq)
+                           .with_dimension(4)
+                           .with_data_type(DataType::DT_FP32)
+                           .with_metric_type(MetricType::kL2sq)
+                           .with_n_list(1)
+                           .with_n_iters(1)
+                           .build();
+    // With 16 KiB pages the two middle budgets admitted resident labels
+    // but left too little room for the PQ training matrix.
+    for (size_t kib : {9267, 9273, 9371, 9861}) {
+      SCOPED_TRACE(kib);
+      ASSERT_EQ(0, budget.init(kib << 10));
+      const auto path = core::IVFUtility::GenerateRandomPath("ivf-pq-budget");
+      auto cleanup = ailego::ScopeGuard::Make([&] {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        EXPECT_FALSE(ec);
+      });
+      auto writer = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_TRUE(writer);
+      ASSERT_EQ(0, writer->open(path, {mode, true}));
+      for (uint32_t i = 0; i < count; ++i) {
+        float row[4];
+        for (uint32_t j = 0; j < 4; ++j)
+          row[j] = static_cast<float>((i * 13 + j * 7) % 1009) * 0.0005f;
+        ASSERT_EQ(0, writer->add(VectorData{DenseVector{row}}, i));
+      }
+      const auto before = budget.stats().capacity_wait_timeouts;
+      ASSERT_EQ(0, writer->train());
+      EXPECT_EQ(before, budget.stats().capacity_wait_timeouts);
+      // Compare reconstructed rows because PQ is lossy.
+      std::vector<std::string> expected;
+      for (auto i : {0u, count / 2, count - 1}) {
+        VectorDataBuffer out;
+        ASSERT_EQ(0, writer->fetch(i, &out));
+        const auto &bytes = std::get<DenseVectorBuffer>(out.vector_buffer).data;
+        ASSERT_EQ(4 * sizeof(float), bytes.size());
+        expected.push_back(bytes);
+      }
+      ASSERT_EQ(0, writer->close());
+      auto reader = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_TRUE(reader);
+      ASSERT_EQ(0, reader->open(path, {mode, false}));
+      size_t pos = 0;
+      for (auto i : {0u, count / 2, count - 1}) {
+        VectorDataBuffer out;
+        ASSERT_EQ(0, reader->fetch(i, &out));
+        EXPECT_EQ(expected[pos++],
+                  std::get<DenseVectorBuffer>(out.vector_buffer).data);
+      }
+      ASSERT_EQ(0, reader->close());
+    }
+  }
+}
+
 TEST(IVFBufferedBuildTest, FlushWhilePublishedReaderAwaitsRetry) {
   class ReopenProbe : public IVFIndex {
    public:

@@ -1312,6 +1312,56 @@ TEST_F(IVFBuilderTest, HalfFloatOrdinalSourceIsBorrowedAndDumpCanRetry) {
   }
 }
 
+TEST_F(IVFBuilderTest, PqBuildRetriesAfterSecondPassFails) {
+  class Input : public OrdinalTestHolder {
+   public:
+    using OrdinalTestHolder::OrdinalTestHolder;
+    int create_sequential_iterator(
+        IndexHolder::Iterator::Pointer *out) override {
+      if (++passes == 2) return IndexError_NoMemory;
+      *out = create_iterator();
+      return 0;
+    }
+    size_t passes{0};
+  };
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  prepare_index_holder(100, 64);
+  Params pq_params;
+  pq_params.set("num_chunk", 2U);
+  pq_params.set("thread_count", 1U);
+  index_meta_.set_quantizer("PqInt4Quantizer", 0, pq_params);
+  params_.set(CLUSTER_BUDGET_WORKSPACE, true);
+  params_.set(CLUSTER_DEFAULT_STORAGE_PATH, "ivf-pq-retry");
+  for (bool paged : {true, false}) {
+    SCOPED_TRACE(paged);
+    auto source = std::make_shared<Input>(holder_);
+    source->aligned_data = true;
+    auto pq = IndexFactory::CreateQuantizer(index_meta_.quantizer_name());
+    ASSERT_TRUE(pq);
+    ASSERT_EQ(0, pq->configure(index_meta_, pq_params));
+    params_.set(PARAM_IVF_BUILDER_PAGED_BUILD, paged);
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_, pq));
+    ASSERT_EQ(0, builder.train(threads_, holder_));
+    // Only a paged build has published the PQ model when labels fail.
+    // For an overwrite, the second pass is still PQ training.
+    EXPECT_EQ(IndexError_NoMemory, builder.build(threads_, source));
+    EXPECT_EQ(paged ? AllocationBudget::kWorkspace : AllocationBudget::kHeap,
+              pq->memory_policy());
+    ASSERT_EQ(0, builder.build(threads_, source));
+    EXPECT_EQ(4u, source->passes);
+    auto dumper = IndexFactory::CreateDumper("MemoryDumper");
+    ASSERT_TRUE(dumper);
+    ASSERT_EQ(0, dumper->create("ivf-pq-retry"));
+    ASSERT_EQ(0, builder.dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    EXPECT_EQ(source->count(), builder.stats().dumped_count());
+  }
+}
+
 TEST_F(IVFBuilderTest, DumpRetryBudgetsTheRecreatedOrdinalReader) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
