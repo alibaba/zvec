@@ -197,14 +197,17 @@ int IVFBuildRecords::read_batch(size_t index, size_t *count,
   if (!direct_io() || index >= count_ || *count > count_ - index)
     return IndexError_OutOfRange;
   if (index < w.begin || index >= w.end) {
-    if (!w.buffer.data()) {
-      // Per-centroid iterators only need one block. Larger scans share a
-      // window across lists and can shrink to one block under pressure.
-      const size_t n = *count == 1 ? block_ : std::max(block_, kRunSize / 4);
-      if (!w.buffer.try_resize(n * sizeof(Record)) &&
-          w.buffer.resize(block_ * sizeof(Record)) != 0)
-        return IndexError_NoMemory;
+    // A label batch fits in one block. Read only that block until the
+    // caller has consumed it and acquired the input row and source page.
+    // Key column batches already request more than a block up front.
+    const bool first_refill = w.begin == 0 && w.end == block_;
+    if ((!w.buffer.data() && *count > block_) || (first_refill && *count > 1)) {
+      // Try once per scan. A failed resize keeps the current block intact.
+      for (size_t n = kRunSize / 4; n > block_; n /= 2)
+        if (w.buffer.try_resize(n * sizeof(Record))) break;
     }
+    if (!w.buffer.data() && w.buffer.resize(block_ * sizeof(Record)) != 0)
+      return IndexError_NoMemory;
     const size_t first = index - index % block_;
     const size_t n = std::min(count_ - first, w.buffer.size() / sizeof(Record));
     w.end = 0;

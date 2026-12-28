@@ -199,7 +199,8 @@ TEST(IVFBufferedBuildTest, PqTrainingFitsAcrossRecordSpillBoundary) {
   }
 }
 
-void CheckPqBuildBudget(uint32_t count, size_t room, bool retry_dump) {
+void CheckPqBuildBudget(uint32_t count, size_t room, bool retry_dump,
+                        uint32_t dim = 4, bool opq = true) {
   SCOPED_TRACE(room);
   auto &budget = ailego::PoolPayloadBudget::get_instance();
   const auto previous = budget.capacity();
@@ -211,12 +212,12 @@ void CheckPqBuildBudget(uint32_t count, size_t room, bool retry_dump) {
     EXPECT_FALSE(ec);
     EXPECT_EQ(0, budget.init(previous));
   });
-  PqQuantizerParam pq(2, 4, true);
+  PqQuantizerParam pq(2, 4, opq);
   pq.fast_scan = false;
   pq.opq_iter = pq.opq_pq_iter = 1;
   const auto param = IVFIndexParamBuilder()
                          .with_quantizer_param(pq)
-                         .with_dimension(4)
+                         .with_dimension(dim)
                          .with_data_type(DataType::DT_FP32)
                          .with_metric_type(MetricType::kCosine)
                          .with_n_list(1)
@@ -230,11 +231,11 @@ void CheckPqBuildBudget(uint32_t count, size_t room, bool retry_dump) {
     ASSERT_TRUE(std::filesystem::create_directory(path));
   }
   ASSERT_EQ(0, index->open(path, {mode, true}));
+  std::vector<float> row(dim);
   for (uint32_t i = 0; i < count; ++i) {
-    float row[4];
-    for (uint32_t j = 0; j < 4; ++j)
+    for (uint32_t j = 0; j < dim; ++j)
       row[j] = static_cast<float>((i * 13 + j * 7 + i * j) % 1009) * 0.0005f;
-    ASSERT_EQ(0, index->add(VectorData{DenseVector{row}}, i));
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
   }
   if (retry_dump) {
     ASSERT_EQ(core::IndexError_CreateFile, index->train());
@@ -243,7 +244,9 @@ void CheckPqBuildBudget(uint32_t count, size_t room, bool retry_dump) {
 
   auto &pool = ailego::MemoryLimitPool::get_instance();
   auto &queue = ailego::BlockEvictionQueue::get_instance();
-  for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(pool.capacity());
+  // Evict the input even for wide rows. A warm page can make optional
+  // read-ahead fail admission and mask the cold input's workspace needs.
+  for (int i = 0; i < 128; ++i) queue.reclaim_for_allocation(pool.capacity());
   {
     const size_t fixed = pool.metadata_used() + pool.external_used() -
                          pool.evictable_cache_used();
@@ -294,6 +297,14 @@ TEST(IVFBufferedBuildTest, KeyWindowLeavesRoomForTheFirstInputPage) {
   const size_t extra = page > (16UL << 10) ? 2 * (page - (16UL << 10)) : 0;
   for (size_t kib : {60, 65, 96, 100})
     CheckPqBuildBudget(65536, (kib << 10) + extra, /*retry_dump=*/true);
+}
+
+TEST(IVFBufferedBuildTest, LabelReadAheadLeavesRoomForColdInput) {
+  if (ailego::MemoryLimitPool::page_buffer_size() != 4096) GTEST_SKIP();
+  // The normalized row and input row each cost 8 KiB. A 16 KiB label
+  // window leaves no room for the first 4 KiB source page.
+  CheckPqBuildBudget(core::IVFBuildRecords::kRunSize + 1, 34UL << 10,
+                     /*retry_dump=*/true, /*dim=*/2048, /*opq=*/false);
 }
 
 TEST(IVFBufferedBuildTest, KeyColumnReusesDirectReadWindow) {
