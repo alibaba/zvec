@@ -16,6 +16,7 @@
 #pragma once
 
 
+#include <optional>
 #include <roaring/roaring.h>
 #include "db/common/constants.h"
 #include "db/index/column/common/index_results.h"
@@ -82,6 +83,15 @@ class InvertedSearchResult
     } else {
       return 0;
     }
+  }
+
+  // Returns the maximum row ID in this result, or std::nullopt when empty (or
+  // when a non-roaring implementation does not expose an O(1) upper bound).
+  virtual std::optional<uint64_t> max_id() const {
+    if (!bitmap_ || roaring_bitmap_is_empty(bitmap_)) {
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(roaring_bitmap_maximum(bitmap_));
   }
 
 

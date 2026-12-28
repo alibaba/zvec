@@ -37,6 +37,7 @@
 #include "db/index/common/version_manager.h"
 #include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/flat_bitset.h"
+#include "db/sqlengine/executor/forward_candidate_filter.h"
 #include "db/sqlengine/executor/group_key_reader.h"
 #include "db/sqlengine/executor/native_executor.h"
 #include "db/sqlengine/executor/scalar_scan.h"
@@ -367,7 +368,7 @@ TEST(PlanLifetimeTest, FlatBitsetBoundariesAndNonZeroSliceOffset) {
           raw_arr->Slice(slice_off, static_cast<int64_t>(total)));
 
       FlatBitset bs;
-      bs.append_arrow_boolean_array(*sliced);
+      append_arrow_boolean_array(*sliced, &bs);
       ASSERT_EQ(bs.size(), total);
       size_t expected_count = 0;
       for (size_t i = 0; i < total; ++i) {
@@ -5590,6 +5591,170 @@ TEST(PlanLifetimeTest,
     EXPECT_EQ(s.message(), "mock pool refused");
     const std::vector<size_t> expected{4, 2, 1};
     EXPECT_EQ(seg.seen_batch_sizes(), expected);
+  }
+}
+
+TEST(PlanLifetimeTest, DocFilterOutOfBitmapAndInvertedMaxId) {
+  // 1. Non-Roaring InvertedSearchResult that does not override max_id() must
+  // not trigger an iterator scan during validate_invert_max_id().
+  {
+    class NoScanInvertResult : public InvertedSearchResult {
+     public:
+      size_t count() const override {
+        return 10;
+      }
+      IteratorUPtr create_iterator() override {
+        ++iterator_calls;
+        return nullptr;
+      }
+      int iterator_calls{0};
+    };
+    NoScanInvertResult inv;
+    EXPECT_FALSE(inv.max_id().has_value());
+    EXPECT_TRUE(validate_invert_max_id(inv, 4).ok());
+    EXPECT_EQ(inv.iterator_calls, 0);
+
+    // Roaring InvertedSearchResult exposes exact O(1) max_id().
+    roaring_bitmap_t *rb = roaring_bitmap_create();
+    roaring_bitmap_add(rb, 1);
+    roaring_bitmap_add(rb, 5);
+    InvertedSearchResult roaring_inv(rb);
+    ASSERT_TRUE(roaring_inv.max_id().has_value());
+    EXPECT_EQ(*roaring_inv.max_id(), 5u);
+    EXPECT_TRUE(validate_invert_max_id(roaring_inv, 6).ok());
+    EXPECT_EQ(validate_invert_max_id(roaring_inv, 5).code(),
+              StatusCode::INTERNAL_ERROR);
+  }
+
+  // 2. Out-of-bitmap handling in DocFilter::is_filtered():
+  // - Hybrid (validated invert + forward static_mask_): row >=
+  // static_mask_.size()
+  //   is excluded cleanly with no callback error (concurrent insert parity).
+  // - Pure forward (no invert_cond): deleted out-of-bitmap row is excluded
+  //   cleanly, while live out-of-bitmap row records an INTERNAL_ERROR.
+  class SingleRowDelFilter : public IndexFilter {
+   public:
+    explicit SingleRowDelFilter(uint64_t deleted_row)
+        : deleted_row_(deleted_row) {}
+    bool is_filtered(uint64_t id) const override {
+      return id == deleted_row_;
+    }
+
+   private:
+    uint64_t deleted_row_;
+  };
+
+  class FixedScanSegment : public MockSegment {
+   public:
+    FixedScanSegment(int rows, InvertedColumnIndexer::Ptr inv,
+                     IndexFilter::Ptr del)
+        : rows_(rows), inv_(std::move(inv)), del_(std::move(del)) {}
+
+    uint64_t doc_count_snapshot() const override {
+      return static_cast<uint64_t>(rows_);
+    }
+
+    InvertedColumnIndexer::Ptr get_scalar_indexer(
+        const std::string &field_name) const override {
+      return field_name == "tag" ? inv_ : nullptr;
+    }
+
+    const IndexFilter::Ptr get_filter() override {
+      return del_;
+    }
+
+    RecordBatchReaderPtr scan(
+        const std::vector<std::string> &columns) const override {
+      arrow::FieldVector fields;
+      std::vector<std::shared_ptr<arrow::Array>> arrays;
+      for (const auto &col : columns) {
+        fields.push_back(arrow::field(col, arrow::int32()));
+        arrow::Int32Builder ib;
+        for (int i = 0; i < rows_; ++i) {
+          EXPECT_TRUE(ib.Append(i + 1).ok());
+        }
+        auto arr = ib.Finish().ValueOrDie();
+        arrays.push_back(std::move(arr));
+      }
+      auto schema = arrow::schema(std::move(fields));
+      auto batch = arrow::RecordBatch::Make(schema, rows_, std::move(arrays));
+      return arrow::RecordBatchReader::Make({std::move(batch)}, schema)
+          .ValueOrDie();
+    }
+
+   private:
+    int rows_;
+    InvertedColumnIndexer::Ptr inv_;
+    IndexFilter::Ptr del_;
+  };
+
+  class FixedRoaringIndexer : public InvertedColumnIndexer {
+   public:
+    explicit FixedRoaringIndexer(std::vector<uint32_t> hits)
+        : InvertedColumnIndexer(ctx_), hits_(std::move(hits)) {}
+
+    InvertedSearchResult::Ptr search(const std::string &,
+                                     CompareOp) const override {
+      roaring_bitmap_t *rb = roaring_bitmap_create();
+      for (uint32_t id : hits_) roaring_bitmap_add(rb, id);
+      return std::make_shared<InvertedSearchResult>(rb);
+    }
+
+   private:
+    RocksdbContext ctx_;
+    std::vector<uint32_t> hits_;
+  };
+
+  auto make_gt_zero_expr = []() {
+    return std::make_unique<arrow::compute::Expression>(arrow::compute::greater(
+        arrow::compute::field_ref("age"), arrow::compute::literal(0)));
+  };
+  static const FieldSchema age_schema("age", DataType::INT32, false);
+
+  // Hybrid invert + forward: row 4 (>= static_mask_.size() == 4) excluded with
+  // OK callback_error even without any deletion filter.
+  {
+    auto inv = std::make_shared<FixedRoaringIndexer>(
+        std::vector<uint32_t>{0, 1, 2, 3});
+    auto seg = std::make_shared<FixedScanSegment>(4, inv, nullptr);
+    auto qinfo = std::make_shared<QueryInfo>();
+    auto inv_cond = std::make_shared<QueryRelNode>();
+    inv_cond->set_op(QueryNodeOp::Q_EQ);
+    auto lhs = std::make_shared<QueryIDNode>("tag");
+    lhs->set_op(QueryNodeOp::Q_ID);
+    auto rhs = std::make_shared<QueryConstantNode>("1");
+    rhs->set_op(QueryNodeOp::Q_INT_VALUE);
+    inv_cond->set_left(lhs);
+    inv_cond->set_right(rhs);
+    qinfo->set_invert_cond(inv_cond);
+    qinfo->add_forward_filter_schema_ptr("age", &age_schema);
+
+    DocFilter df(seg, qinfo, make_gt_zero_expr(),
+                 ForwardFilterMode::kPrecomputed);
+    ASSERT_TRUE(df.compute_filter(-1.0f).ok());
+    EXPECT_FALSE(df.is_filtered(0));
+    EXPECT_TRUE(df.is_filtered(4));
+    EXPECT_TRUE(df.callback_error().ok()) << df.callback_error().message();
+  }
+
+  // Pure forward: deleted out-of-bitmap row 4 excluded cleanly; live
+  // out-of-bitmap row 5 records INTERNAL_ERROR.
+  {
+    auto del = std::make_shared<SingleRowDelFilter>(4);
+    auto seg = std::make_shared<FixedScanSegment>(4, nullptr, del);
+    auto qinfo = std::make_shared<QueryInfo>();
+    qinfo->add_forward_filter_schema_ptr("age", &age_schema);
+
+    DocFilter df(seg, qinfo, make_gt_zero_expr(),
+                 ForwardFilterMode::kPrecomputed);
+    ASSERT_TRUE(df.compute_filter(-1.0f).ok());
+    EXPECT_FALSE(df.is_filtered(0));
+    EXPECT_TRUE(df.is_filtered(4));
+    EXPECT_TRUE(df.callback_error().ok()) << df.callback_error().message();
+    EXPECT_TRUE(df.is_filtered(5));
+    EXPECT_EQ(df.callback_error().code(), StatusCode::INTERNAL_ERROR);
+    EXPECT_NE(df.callback_error().message().find("Row outside forward bitmap"),
+              std::string::npos);
   }
 }
 

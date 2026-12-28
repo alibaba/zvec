@@ -89,12 +89,23 @@ class DocFilter : public IndexFilter {
  private:
   friend class zvec::test::ForwardFilterReadTest;
 
+  void reset_state();
+  bool has_live_deletions();
+  void attach_invert_lookup();
+  std::optional<std::vector<uint32_t>> try_extract_bf_ids(uint64_t doc_count,
+                                                          float ratio);
+  Status filter_bf_candidates(const std::vector<uint32_t> &ids,
+                              bool with_deletion, size_t validated_doc_count,
+                              std::vector<uint64_t> *surviving);
   Status prepare_per_candidate_forward(bool with_deletion);
   Status prepare_precomputed_forward(bool with_deletion,
                                      size_t validated_doc_count);
   Status evaluate_precomputed_via_arrow();
   void refresh_live_deletion();
   void record_callback_error(const Status &status) const;
+  bool is_deleted(uint64_t id) const;
+  bool is_excluded_by_invert(uint64_t id) const;
+  bool handle_out_of_bitmap_row(uint64_t id) const;
   Result<bool> is_matched_by_forward_filter(uint64_t id) const;
 
  private:
@@ -115,6 +126,7 @@ class DocFilter : public IndexFilter {
   IndexFilter::Ptr invert_filter_{nullptr};
 
   bool has_static_mask_{false};
+  bool invert_bounded_by_static_mask_{false};
   FlatBitset static_mask_;
   bool all_filtered_{false};
   // Pre-extracted BF keys when bf_ratio was supplied to compute_filter().

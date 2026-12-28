@@ -28,6 +28,7 @@
 #include "db/common/constants.h"
 #include "db/index/common/doc_field_converter.h"
 #include "db/index/segment/forward_read_view.h"
+#include "db/sqlengine/common/arrow_status.h"
 #include "db/sqlengine/common/fetch_retry.h"
 
 namespace zvec::sqlengine {
@@ -625,12 +626,8 @@ Status fetch_and_materialize_scalars_batched(
         max_batch_rows = std::min(max_batch_rows, batch_limit);
         continue;
       }
-      if (table_res.status().IsOutOfMemory()) {
-        return Status(StatusCode::RESOURCE_EXHAUSTED,
-                      table_res.status().message());
-      }
-      return Status::InternalError("Cannot fetch winning scalar rows: ",
-                                   table_res.status().ToString());
+      return status_from_arrow(table_res.status(),
+                               "Cannot fetch winning scalar rows: ");
     }
     auto table = std::move(*table_res);
     if (!table) {
@@ -1018,12 +1015,8 @@ Status DocMaterializer::materialize_global_doc_ids(
 
     auto table_res = segment.fetch({GLOBAL_DOC_ID}, *req_rows);
     if (!table_res.ok()) {
-      if (table_res.status().IsOutOfMemory()) {
-        return Status(StatusCode::RESOURCE_EXHAUSTED,
-                      table_res.status().message());
-      }
-      return Status::InternalError("Cannot fetch GLOBAL_DOC_ID rows: ",
-                                   table_res.status().ToString());
+      return status_from_arrow(table_res.status(),
+                               "Cannot fetch GLOBAL_DOC_ID rows: ");
     }
     auto table = std::move(*table_res);
     if (!table) {

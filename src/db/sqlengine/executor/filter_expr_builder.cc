@@ -26,6 +26,7 @@
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/db/type.h>
 #include "db/common/constants.h"
+#include "db/sqlengine/common/arrow_status.h"
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/ops/contain_op.h"
 
@@ -312,12 +313,8 @@ Result<bool> FilterExprBuilder::EvalConstantBool(const cp::Expression &expr) {
   auto empty_schema = arrow::schema({});
   auto bind_res = expr.Bind(*empty_schema);
   if (!bind_res.ok()) {
-    if (bind_res.status().IsOutOfMemory()) {
-      return tl::make_unexpected(
-          Status(StatusCode::RESOURCE_EXHAUSTED, bind_res.status().message()));
-    }
-    return tl::make_unexpected(Status::InternalError(
-        "Bind constant forward filter failed: ", bind_res.status().ToString()));
+    return tl::make_unexpected(status_from_arrow(
+        bind_res.status(), "Bind constant forward filter failed: "));
   }
   auto bound = bind_res.MoveValueUnsafe();
   if (!bound.type() || bound.type()->id() != arrow::Type::BOOL) {
@@ -327,13 +324,8 @@ Result<bool> FilterExprBuilder::EvalConstantBool(const cp::Expression &expr) {
   cp::ExecBatch empty_batch(std::vector<arrow::Datum>{}, 1);
   auto eval_res = cp::ExecuteScalarExpression(bound, empty_batch);
   if (!eval_res.ok()) {
-    if (eval_res.status().IsOutOfMemory()) {
-      return tl::make_unexpected(
-          Status(StatusCode::RESOURCE_EXHAUSTED, eval_res.status().message()));
-    }
-    return tl::make_unexpected(
-        Status::InternalError("Execute constant forward filter failed: ",
-                              eval_res.status().ToString()));
+    return tl::make_unexpected(status_from_arrow(
+        eval_res.status(), "Execute constant forward filter failed: "));
   }
   const auto datum = eval_res.MoveValueUnsafe();
   if (datum.is_scalar()) {

@@ -14,7 +14,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <arrow/api.h>
@@ -43,6 +45,14 @@ class MockIndexResult : public InvertedSearchResult {
 
   size_t count() const override {
     return doc_ids_.size();
+  }
+
+  std::optional<uint64_t> max_id() const override {
+    if (doc_ids_.empty()) {
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(
+        *std::max_element(doc_ids_.begin(), doc_ids_.end()));
   }
 
   IteratorUPtr create_iterator() override {

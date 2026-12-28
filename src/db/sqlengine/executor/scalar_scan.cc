@@ -25,16 +25,13 @@
 #include <vector>
 #include <arrow/array/array_primitive.h>
 #include <arrow/compute/api.h>
-#include <arrow/scalar.h>
-#include <arrow/table.h>
-#include <arrow/util/byte_size.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
 #include "db/common/global_resource.h"
-#include "db/sqlengine/common/fetch_retry.h"
 #include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/filter_expr_builder.h"
 #include "db/sqlengine/executor/flat_bitset.h"
+#include "db/sqlengine/executor/forward_candidate_filter.h"
 #include "db/sqlengine/executor/segment_planner.h"
 #include "db/sqlengine/planner/doc_filter.h"
 #include "db/sqlengine/planner/invert_search.h"
@@ -42,104 +39,6 @@
 namespace zvec::sqlengine {
 namespace cp = ::arrow::compute;
 namespace {
-
-Status status_from_arrow(const arrow::Status &status, const char *prefix) {
-  if (status.IsOutOfMemory()) {
-    return Status(StatusCode::RESOURCE_EXHAUSTED, status.message());
-  }
-  return Status::InternalError(prefix, status.ToString());
-}
-
-// Extracts up to `max_take` non-deleted matching row offsets from a RecordBatch
-// evaluated by `bound_expr` (or all non-deleted rows if `bound_expr` is null).
-Status extract_batch_selected_offsets(const arrow::RecordBatch &batch,
-                                      uint64_t base_row,
-                                      const cp::Expression *bound_expr,
-                                      cp::ExecContext *exec_ctx,
-                                      const IndexFilter *live_del,
-                                      size_t max_take,
-                                      std::vector<uint32_t> *out_offsets) {
-  out_offsets->clear();
-  const int64_t num_rows = batch.num_rows();
-  if (num_rows <= 0 || max_take == 0) {
-    return Status::OK();
-  }
-
-  if (!bound_expr) {
-    const size_t cap = std::min(max_take, static_cast<size_t>(num_rows));
-    out_offsets->reserve(std::min<size_t>(cap, 4096));
-    if (!live_del) {
-      out_offsets->resize(cap);
-      for (size_t i = 0; i < cap; ++i) {
-        (*out_offsets)[i] = static_cast<uint32_t>(i);
-      }
-      return Status::OK();
-    }
-    for (int64_t i = 0; i < num_rows && out_offsets->size() < max_take; ++i) {
-      if (!live_del->is_filtered(base_row + static_cast<uint64_t>(i))) {
-        out_offsets->push_back(static_cast<uint32_t>(i));
-      }
-    }
-    return Status::OK();
-  }
-
-  cp::ExecBatch exec_batch(batch);
-  auto eval_res =
-      cp::ExecuteScalarExpression(*bound_expr, exec_batch, exec_ctx);
-  if (!eval_res.ok()) {
-    return status_from_arrow(eval_res.status(),
-                             "Execute forward filter expression failed: ");
-  }
-  arrow::Datum datum = eval_res.MoveValueUnsafe();
-  if (datum.is_scalar()) {
-    if (datum.type()->id() != arrow::Type::BOOL) {
-      return Status::InternalError("Forward filter expression is not boolean");
-    }
-    const auto &scalar = datum.scalar_as<arrow::BooleanScalar>();
-    if (!scalar.is_valid || !scalar.value) {
-      return Status::OK();
-    }
-    const size_t cap = std::min(max_take, static_cast<size_t>(num_rows));
-    out_offsets->reserve(std::min<size_t>(cap, 4096));
-    if (!live_del) {
-      out_offsets->resize(cap);
-      for (size_t i = 0; i < cap; ++i) {
-        (*out_offsets)[i] = static_cast<uint32_t>(i);
-      }
-    } else {
-      for (int64_t i = 0; i < num_rows && out_offsets->size() < max_take; ++i) {
-        if (!live_del->is_filtered(base_row + static_cast<uint64_t>(i))) {
-          out_offsets->push_back(static_cast<uint32_t>(i));
-        }
-      }
-    }
-    return Status::OK();
-  }
-
-  if (!datum.is_array() || datum.type()->id() != arrow::Type::BOOL) {
-    return Status::InternalError("Forward filter expression is not boolean");
-  }
-  auto bool_arr =
-      std::static_pointer_cast<arrow::BooleanArray>(datum.make_array());
-  if (bool_arr->length() != num_rows) {
-    return Status::InternalError("Forward filter result length mismatch");
-  }
-
-  for (int64_t pos = 0; pos < num_rows && out_offsets->size() < max_take;
-       pos += 64) {
-    const size_t n = static_cast<size_t>(std::min<int64_t>(64, num_rows - pos));
-    uint64_t word = bit_detail::load_arrow_bool_match_word(*bool_arr, pos, n);
-    while (word != 0 && out_offsets->size() < max_take) {
-      const uint32_t bit = bit_detail::ctz64(word);
-      const uint32_t local_row = static_cast<uint32_t>(pos) + bit;
-      if (!live_del || !live_del->is_filtered(base_row + local_row)) {
-        out_offsets->push_back(local_row);
-      }
-      word &= (word - 1);
-    }
-  }
-  return Status::OK();
-}
 
 // Appends materialized Docs for `rows` from `segment` into `out_docs`.
 Status materialize_rows_into_docs(const Segment &segment,
@@ -229,144 +128,6 @@ struct MatchedRowCollector {
   }
 };
 
-Status validate_invert_max_id(const InvertedSearchResult &inv,
-                              uint64_t num_rows) {
-  if (inv.count() == 0) {
-    return Status::OK();
-  }
-  uint64_t max_id = 0;
-  if (const auto *rb = inv.roaring_bitmap()) {
-    max_id = roaring_bitmap_maximum(rb);
-  } else {
-    auto iter = const_cast<InvertedSearchResult &>(inv).create_iterator();
-    for (; iter && iter->valid(); iter->next()) {
-      max_id = std::max<uint64_t>(max_id, iter->doc_id());
-    }
-  }
-  if (max_id >= num_rows ||
-      max_id > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-    return Status::InternalError("Inverted candidate row ID out of range: id=",
-                                 max_id, " num_rows=", num_rows);
-  }
-  return Status::OK();
-}
-
-// Segment-local Arrow expression binding state kept alive across outer
-// candidate batches for the same segment so predicates like residual IN do not
-// rebuild lookup tables on every batch, while remaining strictly private to
-// each worker thread.
-struct ArrowFilterBindState {
-  cp::ExecContext exec_ctx{arrow::default_memory_pool()};
-  std::optional<cp::Expression> bound;
-  std::shared_ptr<arrow::Schema> bound_schema;
-};
-
-// Evaluates a batch of candidate row IDs fetched from `segment` against
-// `forward_filter` using Arrow Compute (fallback for Writing/Parquet or
-// predicates outside row_interpreter). Backs off on Arrow CapacityError and
-// persists the 32 MiB byte-budget row cap across calls via
-// `byte_budget_row_cap` so wide filter columns stay memory-bounded.
-Status filter_candidate_ids_via_arrow(
-    const Segment &segment, const std::vector<std::string> &filter_cols,
-    const cp::Expression &forward_filter, const std::vector<int> &candidate_ids,
-    size_t max_take, size_t max_batch_rows, size_t *byte_budget_row_cap,
-    ArrowFilterBindState *bind_state, std::vector<int> *out_matched) {
-  if (candidate_ids.empty() || max_take == 0) {
-    return Status::OK();
-  }
-  constexpr size_t kTargetFilterBatchBytes = 32 * 1024 * 1024;
-  std::vector<int> sub_ids;
-  std::vector<uint32_t> local_offsets;
-
-  size_t max_rows_cap = max_batch_rows;
-  if (byte_budget_row_cap && *byte_budget_row_cap > 0) {
-    max_rows_cap = std::min(max_rows_cap, *byte_budget_row_cap);
-  }
-  size_t batch_limit = std::min(candidate_ids.size(), max_rows_cap);
-  size_t off = 0;
-  while (off < candidate_ids.size() && out_matched->size() < max_take) {
-    const size_t n = std::min(batch_limit, candidate_ids.size() - off);
-    const std::vector<int> *req_ids = &candidate_ids;
-    if (off != 0 || n != candidate_ids.size()) {
-      sub_ids.assign(
-          candidate_ids.begin() + static_cast<std::ptrdiff_t>(off),
-          candidate_ids.begin() + static_cast<std::ptrdiff_t>(off + n));
-      req_ids = &sub_ids;
-    }
-
-    auto table_res = segment.fetch(filter_cols, *req_ids);
-    if (!table_res.ok()) {
-      if (should_retry_multirow_fetch(table_res.status(), n)) {
-        batch_limit = std::max<size_t>(1, n / 2);
-        max_rows_cap = std::min(max_rows_cap, batch_limit);
-        if (byte_budget_row_cap) {
-          *byte_budget_row_cap = std::min(*byte_budget_row_cap, batch_limit);
-        }
-        continue;
-      }
-      return status_from_arrow(table_res.status(),
-                               "Fetch forward filter columns failed: ");
-    }
-    auto table = std::move(*table_res);
-    if (!table || table->num_rows() != static_cast<int64_t>(n)) {
-      return Status::InternalError("Fetch forward filter columns failed");
-    }
-    if (!bind_state->bound.has_value() || !bind_state->bound_schema ||
-        !bind_state->bound_schema->Equals(*table->schema(),
-                                          /*check_metadata=*/false)) {
-      auto bind_res = forward_filter.Bind(*table->schema());
-      if (!bind_res.ok()) {
-        return status_from_arrow(bind_res.status(),
-                                 "Bind forward filter failed: ");
-      }
-      auto bound_expr = bind_res.MoveValueUnsafe();
-      if (!bound_expr.type() || bound_expr.type()->id() != arrow::Type::BOOL) {
-        return Status::InternalError(
-            "Forward filter expression is not boolean");
-      }
-      bind_state->bound = std::move(bound_expr);
-      bind_state->bound_schema = table->schema();
-    }
-
-    arrow::TableBatchReader reader(*table);
-    std::shared_ptr<arrow::RecordBatch> batch;
-    size_t base = 0;
-    while (out_matched->size() < max_take) {
-      auto s = reader.ReadNext(&batch);
-      if (!s.ok()) {
-        return status_from_arrow(s, "Read filter table batch failed: ");
-      }
-      if (!batch) {
-        break;
-      }
-      const size_t need = max_take - out_matched->size();
-      auto st = extract_batch_selected_offsets(*batch, 0, &(*bind_state->bound),
-                                               &bind_state->exec_ctx, nullptr,
-                                               need, &local_offsets);
-      if (!st.ok()) return st;
-      for (uint32_t local_off : local_offsets) {
-        out_matched->push_back(candidate_ids[off + base + local_off]);
-      }
-      base += static_cast<size_t>(batch->num_rows());
-    }
-
-    const int64_t table_bytes = arrow::util::TotalBufferSize(*table);
-    table.reset();
-    off += n;
-    if (table_bytes > 0) {
-      const size_t bytes = static_cast<size_t>(table_bytes);
-      const size_t avg_row_bytes = std::max<size_t>(1, (bytes + n - 1) / n);
-      const size_t target_rows = std::clamp<size_t>(
-          kTargetFilterBatchBytes / avg_row_bytes, size_t{1}, max_rows_cap);
-      if (byte_budget_row_cap) {
-        *byte_budget_row_cap = target_rows;
-      }
-      batch_limit = std::min(candidate_ids.size(), target_rows);
-    }
-  }
-  return Status::OK();
-}
-
 // Runs InvertScan on a single segment, producing up to `remaining` matching
 // local row IDs (and either materializing into `out_docs`/`out_doc_ids` or
 // returning raw local row IDs via `out_local_rows` for deferred parallel
@@ -452,17 +213,13 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
     }
     if (prepared.ok() && prepared->view) {
       view_rows = prepared->num_rows;
-      auto bind_res = forward_filter->Bind(*prepared->schema);
-      if (!bind_res.ok()) {
-        return status_from_arrow(bind_res.status(),
-                                 "Bind forward filter failed: ");
+      auto bound_res =
+          bind_bool_filter_expr(*forward_filter, *prepared->schema);
+      if (!bound_res.has_value()) {
+        return bound_res.error();
       }
-      auto bound = bind_res.MoveValueUnsafe();
-      if (!bound.type() || bound.type()->id() != arrow::Type::BOOL) {
-        return Status::InternalError(
-            "Forward filter expression is not boolean");
-      }
-      auto compiled = DocFilter::TryCompileRowPredicate(bound, *prepared->view);
+      auto compiled =
+          DocFilter::TryCompileRowPredicate(bound_res.value(), *prepared->view);
       if (!compiled.ok()) {
         return status_from_arrow(compiled.status(),
                                  "Compile forward filter failed: ");
@@ -545,7 +302,7 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
         }
         const size_t evaluated = batch_ids.size();
         batch_matched.clear();
-        batch_status = filter_candidate_ids_via_arrow(
+        batch_status = filter_candidates_via_arrow_fetch(
             *segment, filter_cols, *forward_filter, batch_ids,
             collector.remaining(), kMaxInvertArrowBatch, &byte_budget_row_cap,
             &arrow_bind_state, &batch_matched);
@@ -656,15 +413,11 @@ Status run_single_pass_forward_scan(
 
   std::optional<cp::Expression> bound_expr;
   if (forward_filter) {
-    auto bind_res = forward_filter->Bind(*reader->schema());
-    if (!bind_res.ok()) {
-      return status_from_arrow(bind_res.status(),
-                               "Bind forward filter failed: ");
+    auto bound_res = bind_bool_filter_expr(*forward_filter, *reader->schema());
+    if (!bound_res.has_value()) {
+      return bound_res.error();
     }
-    bound_expr = bind_res.MoveValueUnsafe();
-    if (!bound_expr->type() || bound_expr->type()->id() != arrow::Type::BOOL) {
-      return Status::InternalError("Forward filter expression is not boolean");
-    }
+    bound_expr = std::move(bound_res.value());
   }
 
   cp::ExecContext exec_ctx(arrow::default_memory_pool());
@@ -840,17 +593,12 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
     constexpr uint64_t kRowInterpreterProbeRows = 8192;
     std::unique_ptr<row_interpreter::CompiledPredicate> pred;
     if (remaining <= 256) {
-      auto bind_res = forward_filter->Bind(*state.schema);
-      if (!bind_res.ok()) {
-        return status_from_arrow(bind_res.status(),
-                                 "Bind forward filter failed: ");
+      auto bound_res = bind_bool_filter_expr(*forward_filter, *state.schema);
+      if (!bound_res.has_value()) {
+        return bound_res.error();
       }
-      auto bound = bind_res.MoveValueUnsafe();
-      if (!bound.type() || bound.type()->id() != arrow::Type::BOOL) {
-        return Status::InternalError(
-            "Forward filter expression is not boolean");
-      }
-      auto compiled = DocFilter::TryCompileRowPredicate(bound, *state.view);
+      auto compiled =
+          DocFilter::TryCompileRowPredicate(bound_res.value(), *state.view);
       if (!compiled.ok()) {
         return status_from_arrow(compiled.status(),
                                  "Compile forward filter failed: ");
@@ -898,16 +646,12 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
       if (!reader || !reader->schema()) {
         return Status::InternalError("Scan forward filter columns failed");
       }
-      auto bind_res = forward_filter->Bind(*reader->schema());
-      if (!bind_res.ok()) {
-        return status_from_arrow(bind_res.status(),
-                                 "Bind forward filter failed: ");
+      auto bound_res =
+          bind_bool_filter_expr(*forward_filter, *reader->schema());
+      if (!bound_res.has_value()) {
+        return bound_res.error();
       }
-      auto bound = bind_res.MoveValueUnsafe();
-      if (!bound.type() || bound.type()->id() != arrow::Type::BOOL) {
-        return Status::InternalError(
-            "Forward filter expression is not boolean");
-      }
+      const auto &bound = bound_res.value();
 
       cp::ExecContext exec_ctx(arrow::default_memory_pool());
       std::shared_ptr<arrow::RecordBatch> batch;
