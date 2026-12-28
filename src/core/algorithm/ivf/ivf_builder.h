@@ -410,7 +410,8 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
                       bool budget_attempt);
   void clear_build_data();
   size_t label_count(size_t centroid) const;
-  int read_label(size_t centroid, size_t index, uint32_t *id) const;
+  int read_label(size_t centroid, size_t index, uint32_t *id,
+                 IVFBuildRecords::ReadWindow *window) const;
   IndexHolder::Pointer label_holder(size_t centroid) const;
 
  private:

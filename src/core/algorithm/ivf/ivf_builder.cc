@@ -36,7 +36,8 @@ namespace core {
 class LabelFilteredIndexHolder : public IndexHolder,
                                  public BudgetedInputPolicy {
  public:
-  using ReadId = std::function<int(size_t, uint32_t *)>;
+  using ReadId =
+      std::function<int(size_t, uint32_t *, IVFBuildRecords::ReadWindow *)>;
   /*! Index Holder Iterator
    */
   class Iterator : public IndexHolder::Iterator {
@@ -59,7 +60,7 @@ class LabelFilteredIndexHolder : public IndexHolder,
     bool is_valid() const override {
       if (status_ != 0 || index_ >= count_) return false;
       if (!data_) {
-        status_ = read_(index_, &id_);
+        status_ = read_(index_, &id_, &labels_);
         if (status_ == 0)
           status_ = holder_->read_element(id_, &buffer_, &data_);
       }
@@ -86,6 +87,7 @@ class LabelFilteredIndexHolder : public IndexHolder,
     size_t count_{0};
     ReadId read_;
     size_t index_{0};
+    mutable IVFBuildRecords::ReadWindow labels_;
     mutable ailego::BudgetedMappedBuffer buffer_;
     mutable int status_{0};
   };
@@ -1256,7 +1258,8 @@ size_t IVFBuilder::label_count(size_t centroid) const {
              : labels_[centroid].size();
 }
 
-int IVFBuilder::read_label(size_t centroid, size_t index, uint32_t *id) const {
+int IVFBuilder::read_label(size_t centroid, size_t index, uint32_t *id,
+                           IVFBuildRecords::ReadWindow *window) const {
   if (!id || centroid >= centroid_index_->centroids_count() ||
       index >= label_count(centroid))
     return IndexError_OutOfRange;
@@ -1265,7 +1268,8 @@ int IVFBuilder::read_label(size_t centroid, size_t index, uint32_t *id) const {
     return 0;
   }
   IVFBuildRecords::Record record;
-  int ret = label_records_.read(label_offsets_[centroid] + index, &record, 1);
+  int ret =
+      label_records_.read(label_offsets_[centroid] + index, &record, 1, window);
   if (ret != 0) return ret;
   if (record.key != centroid) return IndexError_InvalidFormat;
   *id = record.id;
@@ -1275,8 +1279,9 @@ int IVFBuilder::read_label(size_t centroid, size_t index, uint32_t *id) const {
 IndexHolder::Pointer IVFBuilder::label_holder(size_t centroid) const {
   return std::make_shared<LabelFilteredIndexHolder>(
       holder_, label_count(centroid),
-      [this, centroid](size_t index, uint32_t *id) {
-        return read_label(centroid, index, id);
+      [this, centroid](size_t index, uint32_t *id,
+                       IVFBuildRecords::ReadWindow *window) {
+        return read_label(centroid, index, id, window);
       });
 }
 
@@ -1364,6 +1369,8 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
   // full ordinal array just to write the original vectors.
   const size_t lists = centroid_index_->centroids_count();
   auto visit_rows = [&](auto consume, bool original_only = false) -> int {
+    // Adjacent lists can share a physical block. Keep it for the entire pass.
+    IVFBuildRecords::ReadWindow window;
     std::array<IVFBuildRecords::Record, 128> batch;
     for (size_t i = 0; i < lists; ++i) {
       const size_t count = label_count(i);
@@ -1374,7 +1381,7 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
           if (slot == 0) {
             const int status =
                 label_records_.read(label_offsets_[i] + j, batch.data(),
-                                    std::min(batch.size(), count - j));
+                                    std::min(batch.size(), count - j), &window);
             if (status != 0) return status;
           }
           if (batch[slot].key != i) return IndexError_InvalidFormat;

@@ -15,7 +15,6 @@
 
 #include <optional>
 #include <core/quantizer/quantizer_params.h>
-#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/core/framework/index_framework.h>
 #include "metric/metric_params.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
@@ -313,7 +312,6 @@ class IVFDumper {
   size_t block_vector_count_{kDefaultBlockCount};
   ailego::ConditionalBudgetedVector<InvertedListMeta> inverted_lists_meta_;
   std::optional<IVFBuildRecords> key_records_;
-  ailego::BudgetedMappedBuffer key_window_;
   size_t key_count_{0};
   std::vector<uint64_t> keys_{};
   uint32_t cur_list_id_{0};

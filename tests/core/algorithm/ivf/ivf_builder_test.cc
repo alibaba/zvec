@@ -1403,6 +1403,41 @@ TEST_F(IVFBuilderTest, PqBuildRetriesAfterSecondPassFails) {
   }
 }
 
+TEST_F(IVFBuilderTest, PerCentroidQuantizersReadSpilledLabelsInParallel) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  constexpr size_t count = 2 * IVFBuildRecords::kRunSize + 3;
+  index_meta_.set_metric("InnerProduct", 0, Params());
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, "ivf-quantized-labels");
+  params_.set(PARAM_IVF_BUILDER_QUANTIZE_BY_CENTROID, true);
+  auto threads = std::make_shared<SingleQueueIndexThreads>(4, false);
+  auto rows =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
+  for (uint32_t i = 0; i < count; ++i) {
+    NumericalVector<float> row(dimension_);
+    for (uint32_t j = 0; j < dimension_; ++j)
+      row[j] = (j == i % dimension_ ? 1.f : 0.f) + (i % 31) * 0.001f;
+    rows->emplace(i, row);
+  }
+  for (const char *name :
+       {"Int8QuantizerConverter", "Int4QuantizerConverter"}) {
+    SCOPED_TRACE(name);
+    params_.set(PARAM_IVF_BUILDER_QUANTIZER_CLASS, name);
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_));
+    ASSERT_EQ(0, builder.train(threads, rows));
+    ASSERT_EQ(0, builder.build(threads, rows));
+    auto dumper = IndexFactory::CreateDumper("MemoryDumper");
+    ASSERT_TRUE(dumper);
+    ASSERT_EQ(0, dumper->create("ivf-quantized-labels"));
+    ASSERT_EQ(0, builder.dump(dumper));
+    EXPECT_EQ(count, builder.stats().dumped_count());
+    ASSERT_EQ(0, dumper->close());
+  }
+}
+
 TEST_F(IVFBuilderTest, DumpRetryReusesSpilledLabelsWithRecreatedReader) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();

@@ -296,6 +296,14 @@ TEST(IVFBufferedBuildTest, KeyWindowLeavesRoomForTheFirstInputPage) {
     CheckPqBuildBudget(65536, (kib << 10) + extra, /*retry_dump=*/true);
 }
 
+TEST(IVFBufferedBuildTest, KeyColumnReusesDirectReadWindow) {
+  // The 4 KiB page case used to succeed at 36 KiB, then fail at 37-40 KiB
+  // when direct I/O admitted three tiles alongside a duplicate key batch.
+  if (ailego::MemoryLimitPool::page_buffer_size() != 4096) GTEST_SKIP();
+  for (size_t kib : {33, 36, 37, 40, 41})
+    CheckPqBuildBudget(65536, kib << 10, /*retry_dump=*/true);
+}
+
 TEST(IVFBufferedBuildTest, FlushWhilePublishedReaderAwaitsRetry) {
   class ReopenProbe : public IVFIndex {
    public:
@@ -403,15 +411,67 @@ TEST(IVFBufferedBuildTest, SpilledRecordsSupportConcurrentOrdinalReads) {
   std::vector<std::future<bool>> workers;
   for (uint32_t first = 0; first < 4; ++first) {
     workers.push_back(std::async(std::launch::async, [&, first] {
+      Records::ReadWindow window;
       for (uint32_t i = first; i < count; i += 4) {
         Records::Record row;
-        if (records.read(i, &row, 1) || row.id != i || row.key != i / 3)
+        if (records.read(i, &row, 1, &window) || row.id != i ||
+            row.key != i / 3)
           return false;
       }
       return true;
     }));
   }
   for (auto &worker : workers) EXPECT_TRUE(worker.get());
+}
+
+TEST(IVFBufferedBuildTest, SpilledWindowsPreserveRawAndSortedTails) {
+  using Records = core::IVFBuildRecords;
+  using Record = Records::Record;
+  constexpr size_t run = Records::kRunSize;
+  constexpr size_t count = 3 * run + 17;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = budget.capacity();
+  ASSERT_EQ(0, budget.init(1UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous)); });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  ailego::BudgetedMappedBuffer storage((count + 1) * sizeof(Record));
+  for (bool force_buffered : {false, true}) {
+    SCOPED_TRACE(force_buffered);
+    Records records;
+    ASSERT_EQ(0, records.init(count, "./ivf-alignment"));
+    auto *rows = reinterpret_cast<Record *>(storage.data());
+    for (size_t i = 0; i < count; ++i)
+      rows[i] = {(count - i - 1) / 7, static_cast<uint32_t>(count - i - 1)};
+    {
+      // Refusing the optional direct-I/O reservation must leave a usable file.
+      ailego::MemoryReservation filler;
+      if (force_buffered) filler.add(pool.available());
+      ASSERT_EQ(0, records.write(0, rows, run));
+    }
+    // The second full run has an aligned file offset and length but an
+    // unaligned user address. End with two writes sharing a physical block.
+    std::copy_backward(rows + run, rows + count, rows + count + 1);
+    ASSERT_EQ(0, records.write(run, rows + run + 1, run));
+    ASSERT_EQ(0, records.write(2 * run, rows + 2 * run + 1, 31));
+    ASSERT_EQ(0, records.write(2 * run + 31, rows + 2 * run + 32, run - 14));
+    for (bool sorted : {false, true}) {
+      if (sorted) ASSERT_EQ(0, records.sort());
+      Records::ReadWindow window;
+      // Emulate an ordered traversal across non-aligned centroid boundaries.
+      for (size_t i = 0; i < count;) {
+        const size_t n = std::min<size_t>(127, count - i);
+        ASSERT_EQ(0, records.read(i, rows + 1, n, &window));
+        if (force_buffered) EXPECT_EQ(0u, window.buffer.size());
+        for (size_t j = 0; j < n; ++j) {
+          const size_t id = sorted ? i + j : count - 1 - i - j;
+          ASSERT_EQ(id, rows[1 + j].id);
+          ASSERT_EQ(id / 7, rows[1 + j].key);
+        }
+        i += n;
+      }
+    }
+  }
 }
 
 TEST(IVFBufferedBuildTest, SpillsRecordsLargerThanTheBudget) {

@@ -75,25 +75,13 @@ int IVFDumper::append_keys(const uint64_t *keys, size_t count) {
     keys_.insert(keys_.end(), keys, keys + count);
     return 0;
   }
-  using Record = IVFBuildRecords::Record;
-  std::array<Record, kDefaultBlockCount> local;
-  // Wait for the first posting block so the input reader and encoder have
-  // their buffers. A short stack batch suffices if the window cannot fit.
-  if (!key_count_ && key_records_->spilled())
-    (void)key_window_.try_resize(IVFBuildRecords::kRunSize * sizeof(Record));
-  auto *window = reinterpret_cast<Record *>(key_window_.data());
-  const size_t capacity = window ? IVFBuildRecords::kRunSize : local.size();
+  std::array<IVFBuildRecords::Record, kDefaultBlockCount> records;
   while (count) {
-    const size_t pending = window ? key_count_ % capacity : 0;
-    const size_t n = std::min(count, capacity - pending);
-    Record *records = window ? window : local.data();
+    const size_t n = std::min(count, records.size());
     for (size_t i = 0; i < n; ++i)
-      records[pending + i] = {keys[i], static_cast<uint32_t>(key_count_ + i)};
-    if (!window || pending + n == capacity) {
-      const int ret =
-          key_records_->write(key_count_ - pending, records, pending + n);
-      if (ret != 0) return ret;
-    }
+      records[i] = {keys[i], static_cast<uint32_t>(key_count_ + i)};
+    const int ret = key_records_->write(key_count_, records.data(), n);
+    if (ret != 0) return ret;
     key_count_ += n;
     keys += n;
     count -= n;
@@ -103,22 +91,28 @@ int IVFDumper::append_keys(const uint64_t *keys, size_t count) {
 
 int IVFDumper::dump_key_column(bool mapping) {
   const size_t nmax = std::min(key_count_, kKeyBatch);
+  IVFBuildRecords::ReadWindow window;
   KeyBatch local;
   auto &[records, keys, ids] = overwrite_ ? overwrite_->batch : local;
-  records.resize(nmax);
+  if (!key_records_->direct_io()) records.resize(nmax);
   keys.resize(mapping ? 0 : nmax);
   ids.resize(mapping ? nmax : 0);
   const size_t stride = mapping ? sizeof(uint32_t) : sizeof(uint64_t);
   uint32_t crc = 0;
   for (size_t begin = 0; begin < key_count_;) {
-    const size_t n = std::min(kKeyBatch, key_count_ - begin);
-    int ret = key_records_->read(begin, records.data(), n);
+    // Consume aligned reads in place. A second full batch can crowd out
+    // the minimum merge workspace while emitting the unsorted key column.
+    size_t n = std::min(kKeyBatch, key_count_ - begin);
+    const auto *rows = records.data();
+    int ret = key_records_->direct_io()
+                  ? key_records_->read_batch(begin, &n, &rows, window)
+                  : key_records_->read(begin, records.data(), n);
     if (ret != 0) return ret;
     for (size_t i = 0; i < n; ++i) {
       if (mapping)
-        ids[i] = records[i].id;
+        ids[i] = rows[i].id;
       else
-        keys[i] = records[i].key;
+        keys[i] = rows[i].key;
     }
     const void *data = mapping ? static_cast<const void *>(ids.data())
                                : static_cast<const void *>(keys.data());
@@ -280,18 +274,6 @@ int IVFDumper::dump_inverted_vector_finished() {
 
   if (key_records_) {
     if (key_count_ != header_.total_vector_count) return IndexError_Mismatch;
-    if (key_window_.data()) {
-      const size_t tail = key_count_ % IVFBuildRecords::kRunSize;
-      if (tail) {
-        ret = key_records_->write(
-            key_count_ - tail,
-            reinterpret_cast<const IVFBuildRecords::Record *>(
-                key_window_.data()),
-            tail);
-        if (ret != 0) return ret;
-      }
-      key_window_.clear();
-    }
     ret = dump_key_column(false);
     ivf_check_error_code(ret);
     ret = key_records_->sort();
