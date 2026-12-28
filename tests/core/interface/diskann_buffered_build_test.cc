@@ -130,6 +130,12 @@ class InspectableBufferedDiskAnn : public DiskAnnIndex {
            value;
   }
 
+  bool has_build_storage_params() const {
+    const auto &params = proxima_index_params_;
+    return params.has(core::PARAM_DISKANN_BUILDER_BUFFERED_BUILD) ||
+           params.has(core::PARAM_DISKANN_BUILDER_BUILD_STORAGE_PATH);
+  }
+
   std::shared_ptr<core::DiskAnnBuilder> builder() const {
     return std::dynamic_pointer_cast<core::DiskAnnBuilder>(builder_);
   }
@@ -754,6 +760,7 @@ TEST_F(DiskAnnBufferedBuildTest, MutableMergeDumpRetryUsesBuiltVectors) {
     ASSERT_NO_FATAL_FAILURE(add_all(source, values, dimension));
 
     ASSERT_NE(0, target->merge({source}, {}, {2, nullptr}));
+    EXPECT_TRUE(inspected->buffered_build_requested());
     ASSERT_NE(inspected->builder(), nullptr);
     EXPECT_EQ(kDocCount, inspected->builder()->stats().built_count());
     check_pending_scratch(*inspected->builder(), true);
@@ -768,7 +775,11 @@ TEST_F(DiskAnnBufferedBuildTest, MutableMergeDumpRetryUsesBuiltVectors) {
 
     ASSERT_TRUE(std::filesystem::remove(output));
     ASSERT_EQ(0, target->train());
+    EXPECT_FALSE(inspected->has_build_storage_params());
     EXPECT_TRUE(scratch_directories().empty());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, target->open(output.string(), {Storage::kMMAP, false, true}));
+    EXPECT_FALSE(inspected->has_build_storage_params());
     ASSERT_EQ(0, target->close());
     ASSERT_EQ(
         0, target->open(output.string(), {Storage::kBufferPool, false, true}));

@@ -384,6 +384,8 @@ int DiskAnnIndex::dump_and_open() {
     // published output so buffer-pool cache admission sees the freed budget.
     dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
+    proxima_index_params_.erase(core::PARAM_DISKANN_BUILDER_BUFFERED_BUILD);
+    proxima_index_params_.erase(core::PARAM_DISKANN_BUILDER_BUILD_STORAGE_PATH);
     builder_.reset();
     converter_.reset();
     holder_.reset();

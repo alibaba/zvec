@@ -337,7 +337,9 @@ TEST(DiskAnnPruneCandidates, ReleasesEachBatchAndRetriesWithoutRowCache) {
     int read_vector(diskann_id_t id,
                     IndexStorage::MemoryBlock &block) const override {
       if (read_error) return read_error;
-      return DiskAnnBuilderEntity::read_vector(id, block);
+      block = IndexStorage::MemoryBlock::MakeSharedView(
+          const_cast<void *>(get_vector(id)), scalar_rows);
+      return 0;
     }
     int read_vectors(const diskann_id_t *ids, IndexStorage::MemoryBlock *blocks,
                      size_t count) const override {
@@ -347,6 +349,9 @@ TEST(DiskAnnPruneCandidates, ReleasesEachBatchAndRetriesWithoutRowCache) {
         return IndexError_NoMemory;
       }
       if (++batches == reject_batch) return IndexError_NoMemory;
+      // Each live center or pivot holds one reference besides the owner.
+      const size_t live = scalar_rows.use_count() - 1;
+      EXPECT_LE(live + count, kVectorReadBatchSize);
       auto owner = std::make_shared<int>(0);
       previous = owner;
       for (size_t i = 0; i < count; ++i)
@@ -357,6 +362,7 @@ TEST(DiskAnnPruneCandidates, ReleasesEachBatchAndRetriesWithoutRowCache) {
     mutable size_t batches{0};
     size_t reject_batch{0};
     int read_error{0};
+    std::shared_ptr<int> scalar_rows = std::make_shared<int>(0);
     mutable std::weak_ptr<int> previous;
     mutable size_t refusals{0};
   };

@@ -328,7 +328,8 @@ int DiskAnnAlgorithm::collect_prune_candidates(diskann_id_t center,
   if (center_ret != 0) return center_ret;
   if (!center_block.data()) return IndexError_ReadData;
 
-  std::array<diskann_id_t, DiskAnnEntity::kVectorReadBatchSize> ids;
+  // The center stays pinned while each batch is compared.
+  std::array<diskann_id_t, DiskAnnEntity::kVectorReadBatchSize - 1> ids;
   size_t count = 0;
   const auto collect = [&]() {
     return dc.visit_vector_batches(
