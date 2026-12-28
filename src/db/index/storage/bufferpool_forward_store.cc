@@ -30,6 +30,7 @@
 #include <parquet/arrow/reader.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/doc.h>
+#include "db/common/read_doc_budget.h"
 #include "db/index/storage/store_helper.h"
 #include "lazy_record_batch_reader.h"
 #include "parquet_buffer_pool.h"
@@ -1319,7 +1320,8 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
 arrow::Result<bool> BufferPoolForwardStore::fetch_doc_fields_result(
     const std::vector<std::string> &columns,
     const std::vector<std::shared_ptr<arrow::Field>> &fields, int index,
-    std::optional<uint64_t> known_doc_id, Doc *doc) {
+    std::optional<uint64_t> known_doc_id, Doc *doc,
+    detail::ReadDocBudget *budget) {
   if (!doc || index < 0 || index >= num_rows_ || columns.empty() ||
       fields.size() != columns.size()) {
     return false;
@@ -1365,6 +1367,19 @@ arrow::Result<bool> BufferPoolForwardStore::fetch_doc_fields_result(
                 local_row, fields[i]->type()->id() != arrow::Type::LIST,
                 [&](const arrow::Array &chunk, int64_t row) {
                   if (chunk.IsNull(row)) return !is_doc_id && !is_uid;
+                  // Inline values may be read under a cache shard lock. Only
+                  // admit large copies here, while pinned outside that lock.
+                  if (budget && chunk.type_id() == arrow::Type::LIST) {
+                    budget->reserve_payload(*chunk.Slice(row, 1));
+                  } else if (budget &&
+                             (chunk.type_id() == arrow::Type::STRING ||
+                              chunk.type_id() == arrow::Type::BINARY)) {
+                    const auto bytes =
+                        static_cast<const arrow::BinaryArray &>(chunk)
+                            .value_length(row);
+                    if (bytes > static_cast<int64_t>(sizeof(scratch)))
+                      budget->reserve_bytes(bytes);
+                  }
                   return ReadDocFieldValue(chunk, row, scratch, sizeof(scratch),
                                            columns[i], *doc, value);
                 }));
@@ -1398,7 +1413,7 @@ arrow::Result<bool> BufferPoolForwardStore::fetch_doc_fields_result(
 arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
     const std::vector<std::string> &columns,
     const std::shared_ptr<arrow::Schema> &schema, int index,
-    std::optional<uint64_t> known_doc_id) {
+    std::optional<uint64_t> known_doc_id, detail::ReadDocBudget *budget) {
   if (index < 0 || index >= num_rows_ || columns.size() < 2 || !schema ||
       schema->num_fields() != static_cast<int>(columns.size()) ||
       columns[0] != GLOBAL_DOC_ID || columns[1] != USER_ID) {
@@ -1407,7 +1422,7 @@ arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
   auto doc = std::make_shared<Doc>();
   ARROW_ASSIGN_OR_RAISE(
       const bool ok, fetch_doc_fields_result(columns, schema->fields(), index,
-                                             known_doc_id, doc.get()));
+                                             known_doc_id, doc.get(), budget));
   return ok ? std::move(doc) : std::shared_ptr<Doc>(nullptr);
 }
 

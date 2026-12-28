@@ -29,6 +29,9 @@
 #include "base_forward_store.h"
 
 namespace zvec {
+namespace detail {
+class ReadDocBudget;
+}
 
 struct ParquetFileContext;
 class Doc;
@@ -104,7 +107,8 @@ class BufferPoolForwardStore
   arrow::Result<std::shared_ptr<Doc>> fetch_doc_result(
       const std::vector<std::string> &columns,
       const std::shared_ptr<arrow::Schema> &schema, int index,
-      std::optional<uint64_t> known_doc_id = std::nullopt);
+      std::optional<uint64_t> known_doc_id = std::nullopt,
+      detail::ReadDocBudget *budget = nullptr);
 
   // Materializes a column subset for one row directly into `doc`, releasing
   // each column's Arrow buffers before reading the next. Used by both single-
@@ -113,7 +117,8 @@ class BufferPoolForwardStore
   arrow::Result<bool> fetch_doc_fields_result(
       const std::vector<std::string> &columns,
       const std::vector<std::shared_ptr<arrow::Field>> &fields, int index,
-      std::optional<uint64_t> known_doc_id, Doc *doc);
+      std::optional<uint64_t> known_doc_id, Doc *doc,
+      detail::ReadDocBudget *budget = nullptr);
 
   /// Scan specified columns from the data source
   /// \param columns The list of column names to scan

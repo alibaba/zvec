@@ -51,6 +51,7 @@
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
+#include "db/common/read_doc_budget.h"
 #include "db/common/typedef.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
@@ -195,7 +196,8 @@ class SegmentImpl : public Segment,
       bool include_vector) override;
 
   bool populate_doc_vectors_unsafe(int segment_doc_id, uint64_t g_doc_id,
-                                   Doc *doc) const;
+                                   Doc *doc,
+                                   detail::ReadDocBudget &budget) const;
 
   CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
       const std::string &field_name) const override;
@@ -472,7 +474,8 @@ class SegmentImpl : public Segment,
 
   arrow::Result<Doc::Ptr> fetch_direct_doc_unsafe(
       const std::vector<std::string> &columns,
-      const std::shared_ptr<arrow::Schema> &schema, int row) const;
+      const std::shared_ptr<arrow::Schema> &schema, int row,
+      detail::ReadDocBudget &budget) const;
   Result<Doc::Ptr> fetch_doc_locked(
       int segment_doc_id, uint64_t g_doc_id,
       const std::vector<std::string> &forward_columns,
@@ -1404,7 +1407,8 @@ void SegmentImpl::invalidate_fetch_projection() {
 
 arrow::Result<Doc::Ptr> SegmentImpl::fetch_direct_doc_unsafe(
     const std::vector<std::string> &columns,
-    const std::shared_ptr<arrow::Schema> &schema, int row) const {
+    const std::shared_ptr<arrow::Schema> &schema, int row,
+    detail::ReadDocBudget &budget) const {
   const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
   const auto &offsets = get_persist_block_offsets(BlockType::SCALAR);
   if (row < 0 || static_cast<size_t>(row) >= doc_ids_.size() ||
@@ -1431,8 +1435,9 @@ arrow::Result<Doc::Ptr> SegmentImpl::fetch_direct_doc_unsafe(
         if (all_in_block) {
           auto *store =
               dynamic_cast<BufferPoolForwardStore *>(persist_stores_[i].get());
-          return store ? store->fetch_doc_result(
-                             columns, schema, row - offsets[i], doc_ids_[row])
+          return store ? store->fetch_doc_result(columns, schema,
+                                                 row - offsets[i],
+                                                 doc_ids_[row], &budget)
                        : arrow::Result<Doc::Ptr>(Doc::Ptr(nullptr));
         }
       }
@@ -1500,7 +1505,7 @@ arrow::Result<Doc::Ptr> SegmentImpl::fetch_direct_doc_unsafe(
     ARROW_ASSIGN_OR_RAISE(const bool ok,
                           group.store->fetch_doc_fields_result(
                               group.cols, group.fields, group.block_row,
-                              doc_ids_[row], doc.get()));
+                              doc_ids_[row], doc.get(), &budget));
     if (!ok) {
       return Doc::Ptr(nullptr);
     }
@@ -1578,21 +1583,25 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_locked(
     const std::vector<std::string> &forward_columns,
     const std::shared_ptr<arrow::Schema> &result_schema,
     bool include_vector) const try {
+  detail::ReadDocBudget budget(!options_.enable_mmap_);
+  budget.reserve_rows(
+      1, forward_columns.size() - std::min<size_t>(2, forward_columns.size()) +
+             (include_vector ? collection_schema_->vector_fields().size() : 0));
+  auto finish = [&](Doc::Ptr doc) -> Result<Doc::Ptr> {
+    if (include_vector && !collection_schema_->vector_fields().empty() &&
+        !populate_doc_vectors_unsafe(segment_doc_id, g_doc_id, doc.get(),
+                                     budget)) {
+      return Doc::Ptr(nullptr);
+    }
+    return budget.retain(std::move(doc));
+  };
   if (!options_.enable_mmap_ && result_schema) {
-    auto direct =
-        fetch_direct_doc_unsafe(forward_columns, result_schema, segment_doc_id);
+    auto direct = fetch_direct_doc_unsafe(forward_columns, result_schema,
+                                          segment_doc_id, budget);
     if (!direct.ok()) {
       return tl::make_unexpected(ForwardReadError(direct.status()));
     }
-    if (*direct) {
-      auto doc = std::move(*direct);
-      if (include_vector && !collection_schema_->vector_fields().empty()) {
-        if (!populate_doc_vectors_unsafe(segment_doc_id, g_doc_id, doc.get())) {
-          return Doc::Ptr(nullptr);
-        }
-      }
-      return doc;
-    }
+    if (*direct) return finish(std::move(*direct));
   }
 
   // fetch forward columns
@@ -1632,6 +1641,7 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_locked(
   // column 1 is the uid(pk)
   if (auto str_scalar = std::dynamic_pointer_cast<arrow::StringScalar>(
           (*exec_batch)[1].scalar())) {
+    budget.reserve_bytes(str_scalar->view().size());
     doc->set_pk(std::string(str_scalar->view()));
   } else {
     LOG_ERROR("Primary key scalar is not of string type");
@@ -1650,6 +1660,7 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_locked(
       case arrow::Type::STRING: {
         auto str_scalar =
             std::dynamic_pointer_cast<arrow::StringScalar>(column_scalar);
+        budget.reserve_bytes(str_scalar->view().size());
         doc->set(column_name, std::string(str_scalar->view()));
         break;
       }
@@ -1698,6 +1709,7 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_locked(
       case arrow::Type::BINARY: {
         auto binary_scalar =
             std::dynamic_pointer_cast<arrow::BinaryScalar>(column_scalar);
+        budget.reserve_bytes(binary_scalar->view().size());
         doc->set(column_name, std::string(binary_scalar->view()));
         break;
       }
@@ -1710,6 +1722,7 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_locked(
           if (list_type) {
             // Element array type is guaranteed by value_type.
             const arrow::Array *values = list_scalar->value.get();
+            budget.reserve_payload(*values);
             switch (list_type->value_type()->id()) {
               case arrow::Type::BOOL:
                 doc->set(column_name,
@@ -1773,22 +1786,15 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_locked(
     }
   }
 
-  // fetch vector
-  if (!include_vector) {
-    return doc;
-  }
-  if (!populate_doc_vectors_unsafe(segment_doc_id, g_doc_id, doc.get())) {
-    return Doc::Ptr(nullptr);
-  }
-  return doc;
+  return finish(std::move(doc));
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
                                     "Insufficient memory to fetch document"));
 }
 
-bool SegmentImpl::populate_doc_vectors_unsafe(int segment_doc_id,
-                                              uint64_t g_doc_id,
-                                              Doc *doc) const {
+bool SegmentImpl::populate_doc_vectors_unsafe(
+    int segment_doc_id, uint64_t g_doc_id, Doc *doc,
+    detail::ReadDocBudget &budget) const {
   for (const auto &field : collection_schema_->vector_fields()) {
     int block_idx = find_persist_block_id(BlockType::VECTOR_INDEX,
                                           segment_doc_id, field->name());
@@ -1810,6 +1816,8 @@ bool SegmentImpl::populate_doc_vectors_unsafe(int segment_doc_id,
         auto vector_indexer = vector_indexers[block_idx];
         auto fetch_result = vector_indexer->fetch(block_doc_id);
         if (!fetch_result) {
+          if (fetch_result.error().code() == StatusCode::RESOURCE_EXHAUSTED)
+            throw std::bad_alloc();
           LOG_ERROR(
               "vector indexer fetch failed, block_doc_id: %d, block_idx: %d, "
               "segment_doc_id: %d",
@@ -1817,6 +1825,7 @@ bool SegmentImpl::populate_doc_vectors_unsafe(int segment_doc_id,
           return false;
         }
         const auto &vector_buffer = fetch_result.value();
+        auto scratch = budget.reserve_vector(vector_buffer);
         auto status =
             ConvertVectorDataBufferToDocField(field, vector_buffer, doc);
         if (!status.ok()) {
@@ -1842,6 +1851,8 @@ bool SegmentImpl::populate_doc_vectors_unsafe(int segment_doc_id,
           auto vector_indexer = iter->second;
           auto fetch_result = vector_indexer->fetch(block_doc_id);
           if (!fetch_result.has_value()) {
+            if (fetch_result.error().code() == StatusCode::RESOURCE_EXHAUSTED)
+              throw std::bad_alloc();
             LOG_ERROR(
                 "vector indexer fetch failed, column: %s, doc_count: %lu, "
                 "mem_block_offset: %d, block_doc_id: %d",
@@ -1850,6 +1861,7 @@ bool SegmentImpl::populate_doc_vectors_unsafe(int segment_doc_id,
             continue;
           }
           const auto &vector_buffer = fetch_result.value();
+          auto scratch = budget.reserve_vector(vector_buffer);
           auto status =
               ConvertVectorDataBufferToDocField(field, vector_buffer, doc);
           if (!status.ok()) {
@@ -2000,6 +2012,9 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
     int row;
     size_t pos;
   };
+  ailego::MemoryReservation workspace;
+  workspace.add_array(doc_ids.size(),
+                      sizeof(Doc::Ptr) + sizeof(RowTarget) + sizeof(int));
   DocPtrList result(doc_ids.size());
   std::vector<RowTarget> targets;
   targets.reserve(doc_ids.size());
@@ -2082,6 +2097,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
   bool shared_persisted_layout = can_try_direct;
   bool prev_block_has_all = false;
   int primary_row_end = 0;
+  workspace.add_array(scalar_blocks.size() + 1, sizeof(PhysicalRange));
   primary_ranges.reserve(scalar_blocks.size() + 1);
   for (size_t i = 0; i < scalar_blocks.size(); ++i) {
     const auto &block = scalar_blocks[i];
@@ -2183,10 +2199,12 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
     while (start < range_end) {
       if (store_columns.empty()) {
         const size_t count = range_end - start;
+        detail::ReadDocBudget budget(true);
+        budget.reserve_rows(count, 0);
         for (size_t i = 0; i < count; ++i) {
           auto doc = std::make_shared<Doc>();
           doc->set_doc_id(doc_ids[targets[start + i].pos]);
-          result[targets[start + i].pos] = std::move(doc);
+          result[targets[start + i].pos] = budget.retain(std::move(doc));
         }
         start = range_end;
         continue;
@@ -2239,6 +2257,18 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
         }
         table_res = fetch_unsafe(store_columns, chunk_rows,
                                  /*allow_copy_oom_stream_retry=*/false);
+      }
+
+      detail::ReadDocBudget budget(true);
+      if (table_res.ok()) {
+        try {
+          budget.reserve_rows(count, store_columns.size() - 1);
+          budget.reserve_payload(**table_res);
+        } catch (const std::bad_alloc &) {
+          // Release both allocations before the existing split/direct retry.
+          budget = detail::ReadDocBudget(true);
+          table_res = arrow::Status::OutOfMemory("Fetch result exceeds budget");
+        }
       }
 
       if (!table_res.ok()) {
@@ -2325,7 +2355,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
       // Release budgeted Arrow buffers before fetching the next chunk.
       table.reset();
       for (size_t i = 0; i < count; ++i) {
-        result[targets[start + i].pos] = std::move(docs[i]);
+        result[targets[start + i].pos] = budget.retain(std::move(docs[i]));
       }
       start += count;
       single_row_backoff = 1;

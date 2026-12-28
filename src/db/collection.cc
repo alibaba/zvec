@@ -46,6 +46,7 @@
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
 #include "db/common/profiler.h"
+#include "db/common/read_doc_budget.h"
 #include "db/common/typedef.h"
 #include "db/common/unpublished_artifact_guard.h"
 #include "db/common/utils.h"
@@ -2536,6 +2537,9 @@ Result<DocPtrMap> CollectionImpl::fetch(
 
   auto segments = get_all_segments();
 
+  const bool buffered = !options_.enable_mmap_;
+  detail::ReadDocBudget output_budget(buffered);
+  output_budget.reserve_map(pks);
   DocPtrMap results;
   if (!include_vector && pks.size() > 1) {
     struct Batch {
@@ -2543,6 +2547,15 @@ Result<DocPtrMap> CollectionImpl::fetch(
       std::vector<uint64_t> ids;
       std::vector<Doc::Ptr *> output;
     };
+    ailego::MemoryReservation routing;
+    if (buffered) {
+      // Entry pointers, multi_get output and the per-segment ID/output arrays.
+      routing.add_array(pks.size(),
+                        sizeof(void *) + sizeof(uint64_t) +
+                            2 * (sizeof(uint64_t) + sizeof(Doc::Ptr *)));
+      routing.add_array(std::min(pks.size(), segments.size()),
+                        2 * sizeof(Batch) + sizeof(Segment *) + sizeof(size_t));
+    }
     std::vector<Batch> batches;
     std::unordered_map<Segment *, size_t> batch_index;
     std::vector<DocPtrMap::value_type *> entries;
@@ -2557,6 +2570,12 @@ Result<DocPtrMap> CollectionImpl::fetch(
     std::vector<std::string> unique_keys;
     const auto *lookup_keys = &pks;
     if (entries.size() != pks.size()) {
+      if (buffered) {
+        routing.add_array(entries.size(), sizeof(std::string));
+        size_t bytes = 0;
+        for (const auto *entry : entries) bytes += entry->first.size();
+        routing.add(bytes);
+      }
       unique_keys.reserve(entries.size());
       for (const auto *entry : entries) unique_keys.push_back(entry->first);
       lookup_keys = &unique_keys;
@@ -2593,6 +2612,7 @@ Result<DocPtrMap> CollectionImpl::fetch(
         *batch.output[row] = std::move(docs[row]);
       }
     }
+    output_budget.retain_map(results);
     return results;
   }
 
@@ -2618,6 +2638,7 @@ Result<DocPtrMap> CollectionImpl::fetch(
     results.insert({pk, std::move(doc_res.value())});
   }
 
+  output_budget.retain_map(results);
   return results;
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
