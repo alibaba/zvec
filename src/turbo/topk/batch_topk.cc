@@ -219,9 +219,7 @@ void BatchTopK::reset(size_t k, float threshold, bool strict) {
 }
 void BatchTopK::reset_impl(size_t k, float threshold, bool strict,
                            batch_topk_internal::Isa isa, bool small) {
-  if (k > (std::numeric_limits<size_t>::max() - 31) / 2)
-    throw std::length_error("BatchTopK capacity overflow");
-  const size_t capacity = std::max(size_t{32}, (2 * k + 31) & ~size_t{31});
+  const size_t capacity = capacity_for(k);
   const size_t item_size = small ? sizeof(Candidate) : sizeof(uint64_t);
   if (capacity > std::numeric_limits<size_t>::max() / item_size)
     throw std::length_error("BatchTopK allocation size overflow");

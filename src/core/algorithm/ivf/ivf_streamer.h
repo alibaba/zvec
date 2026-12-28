@@ -84,6 +84,9 @@ class IVFStreamer : public IndexStreamer {
   //! Create a searcher context
   Context::Pointer create_context() const override;
 
+  //! Create a searcher context and report exact failure status.
+  int create_context_with_status(Context::Pointer &context) const override;
+
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
 
@@ -113,14 +116,7 @@ class IVFStreamer : public IndexStreamer {
       return IndexError_Runtime;
     }
 
-    //! The centroid index searcher may be different, so need to create one
-    auto centroid_ctx = centroid_index_->create_context();
-    if (!centroid_ctx) {
-      LOG_ERROR("Failed to create centroid index searcher context");
-      return IndexError_Runtime;
-    }
-
-    return ctx->update_context(entity, centroid_ctx, params_, magic_);
+    return ctx->update_context(entity, *centroid_index_, params_, magic_);
   }
 
  private:

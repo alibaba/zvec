@@ -14,8 +14,10 @@
 
 #pragma once
 
+#include <optional>
 #include <type_traits>
 #include <vector>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_context.h>
 
 namespace zvec {
@@ -69,6 +71,13 @@ class FlatQueryContext : public IndexContext {
                : nullptr;
   }
 
+  // Only the buffered IVF parent opts in. Its nprobe controls the size of
+  // these heaps independently of the final result count.
+  void set_centroid_memory(ailego::MemoryReservation memory) {
+    decltype(results_)().swap(results_);
+    centroid_memory_.emplace(std::move(memory));
+  }
+
   void clear_query_results() {
     for (auto &row : results_) row.clear();
     for (auto &row : group_results_) row.clear();
@@ -114,6 +123,7 @@ class FlatQueryContext : public IndexContext {
  protected:
   explicit FlatQueryContext(size_t initial_rows = 0) : results_(initial_rows) {}
 
+  std::optional<ailego::MemoryReservation> centroid_memory_;
   std::vector<Row> results_;
   std::vector<IndexGroupDocumentList> group_results_;
 

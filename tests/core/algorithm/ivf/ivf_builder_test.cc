@@ -484,6 +484,70 @@ TEST_F(IVFBuilderTest, PagedOriginalVectorsMatchPostingKeys) {
   }
 }
 
+TEST_F(IVFBuilderTest, BudgetedSegmentMetadataSurvivesChunkReopen) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto path = IVFUtility::GenerateRandomPath("ivf-segments");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  auto file = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, file);
+  ASSERT_EQ(0, file->create(path));
+  IVFDumper dump(index_meta_, file, 1, 32, nullptr, true, 3);
+  ASSERT_EQ(0, dump.reserve_keys(3, ""));
+  const uint64_t keys[] = {30, 10, 20};
+  const uint32_t mapping[] = {1, 2, 0};
+  const std::vector<float> row(dimension_, 1.0f);
+  for (auto key : keys)
+    ASSERT_EQ(0, dump.dump_inverted_vector(0, key, row.data()));
+  ASSERT_EQ(0, dump.dump_inverted_vector_finished());
+  // Cross the streaming buffer boundary and leave a partial alignment unit.
+  const std::string centroids((64UL << 10) + 3, 'x');
+  ASSERT_EQ(0, dump.dump_centroid_index(
+                   centroids.size(), [&](size_t off, void *out, size_t n) {
+                     std::memcpy(out, centroids.data() + off, n);
+                     return 0;
+                   }));
+  ASSERT_EQ(0, file->close());
+
+  auto storage = IndexFactory::CreateStorage("ChunkReadStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  size_t total = 0;
+  for (const auto &id : {IVF_INVERTED_BODY_SEG_ID, IVF_INVERTED_HEADER_SEG_ID,
+                         IVF_INVERTED_META_SEG_ID, IVF_KEYS_SEG_ID,
+                         IVF_MAPPING_SEG_ID, IVF_OFFSETS_SEG_ID,
+                         IVF_CENTROID_SEG_ID}) {
+    SCOPED_TRACE(id);
+    auto segment = storage->get(id);
+    ASSERT_NE(nullptr, segment);
+    const size_t bytes = segment->data_size();
+    EXPECT_EQ((32 - bytes % 32) % 32, segment->padding_size());
+    total += segment->capacity();
+    std::vector<char> data(segment->capacity());
+    ASSERT_EQ(data.size(), segment->fetch(0, data.data(), data.size()));
+    EXPECT_TRUE(std::all_of(data.begin() + bytes, data.end(),
+                            [](char c) { return c == 0; }));
+    const bool crc = id == IVF_INVERTED_META_SEG_ID || id == IVF_KEYS_SEG_ID ||
+                     id == IVF_MAPPING_SEG_ID || id == IVF_CENTROID_SEG_ID;
+    EXPECT_EQ(crc ? Crc32c::Hash(data.data(), bytes) : 0u, segment->data_crc());
+    if (id == IVF_KEYS_SEG_ID) {
+      ASSERT_EQ(sizeof(keys), bytes);
+      EXPECT_EQ(0, std::memcmp(data.data(), keys, bytes));
+    } else if (id == IVF_MAPPING_SEG_ID) {
+      ASSERT_EQ(sizeof(mapping), bytes);
+      EXPECT_EQ(0, std::memcmp(data.data(), mapping, bytes));
+    } else if (id == IVF_CENTROID_SEG_ID) {
+      ASSERT_EQ(centroids.size(), bytes);
+      EXPECT_EQ(0, std::memcmp(data.data(), centroids.data(), bytes));
+    }
+  }
+  EXPECT_EQ(total, dump.dumped_size());
+  EXPECT_EQ(0, storage->close());
+}
+
 TEST_F(IVFBuilderTest, SegmentFinishFailureDoesNotAdvanceDumpedSize) {
   struct FailingDumper : IndexDumper {
     int init(const Params &) override {
