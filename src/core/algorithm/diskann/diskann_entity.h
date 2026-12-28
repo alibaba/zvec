@@ -30,9 +30,15 @@ struct DiskAnnNeighborView {
   const diskann_id_t *ids;
   size_t count;
 
-  const diskann_id_t *begin() const { return ids; }
-  const diskann_id_t *end() const { return count ? ids + count : ids; }
-  size_t size() const { return count; }
+  const diskann_id_t *begin() const {
+    return ids;
+  }
+  const diskann_id_t *end() const {
+    return count ? ids + count : ids;
+  }
+  size_t size() const {
+    return count;
+  }
 };
 
 constexpr diskann_id_t kInvalidId = static_cast<diskann_id_t>(-1);

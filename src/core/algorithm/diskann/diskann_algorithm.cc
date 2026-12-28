@@ -212,7 +212,8 @@ int DiskAnnAlgorithm::inter_insert(diskann_id_t id,
 template <bool Buffered, class Visit>
 int DiskAnnAlgorithm::iterate_to_fixed_point(const DiskAnnBuildIds &init_ids,
                                              diskann_id_t excluded,
-                                             DiskAnnContext *ctx, Visit &visit) {
+                                             DiskAnnContext *ctx,
+                                             Visit &visit) {
   DistCalculator &dc = ctx->dist_calculator();
   auto &expanded_nodes = ctx->expanded_nodes();
   expanded_nodes.clear();
@@ -359,7 +360,8 @@ int DiskAnnAlgorithm::collect_prune_candidates(diskann_id_t center,
 }
 
 int DiskAnnAlgorithm::occlude_list(diskann_id_t id, PruneCandidates &pool,
-                                   DiskAnnBuildIds &result, DiskAnnContext *ctx) {
+                                   DiskAnnBuildIds &result,
+                                   DiskAnnContext *ctx) {
   if (pool.size() == 0) return 0;
 
   DistCalculator &dc = ctx->dist_calculator();

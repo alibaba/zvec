@@ -26,8 +26,8 @@ namespace zvec::core {
 class DiskAnnSearchVisitFilter {
  public:
   using Allocator = ailego::ConditionalBudgetedAllocator<uint64_t>;
-  void init(uint64_t vectors, const Allocator &allocator =
-                                  Allocator(ailego::AllocationBudget::kProcess)) {
+  void init(uint64_t vectors, const Allocator &allocator = Allocator(
+                                  ailego::AllocationBudget::kProcess)) {
     const uint64_t words =
         vectors / kBitsPerWord + (vectors % kBitsPerWord != 0);
     if (words > (std::numeric_limits<size_t>::max)()) throw std::bad_alloc();

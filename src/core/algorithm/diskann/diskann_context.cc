@@ -278,9 +278,9 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
           search_visit_filter_.init(entity_->doc_cnt(), allocator);
         }
       } else if (type == kBuilderContext) {
-        ret = mmap_visit_filter_.init(VisitFilter::ByteMap, entity_->doc_cnt(),
-                                     entity_->doc_cnt(),
-                                     DiskAnnEntity::kDefaultBFNegativeProbility);
+        ret = mmap_visit_filter_.init(
+            VisitFilter::ByteMap, entity_->doc_cnt(), entity_->doc_cnt(),
+            DiskAnnEntity::kDefaultBFNegativeProbility);
         if (ret != 0) return ret;
       }
       expanded_nodes_ = PruneCandidates(allocator);

@@ -292,8 +292,7 @@ int DiskAnnBuilderEntity::read_vector(diskann_id_t id,
   if (!buffered_state_) return DiskAnnEntity::read_vector(id, block);
   const auto &segment = buffered_state_->vectors;
   const size_t size = meta_.element_size();
-  if (!segment ||
-      segment->read_immutable(id * size, block, size) != size ||
+  if (!segment || segment->read_immutable(id * size, block, size) != size ||
       !block.data()) {
     block.reset();
     const int ret = segment ? segment->read_error() : IndexError_ReadData;

@@ -614,9 +614,9 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
       if (!cur) break;
     }
 
-    auto *codes = buffered ? input + batch_size * elem_size
-                           : entity_.block_compressed_data().data() +
-                                 id * pq_chunk_num_;
+    auto *codes =
+        buffered ? input + batch_size * elem_size
+                 : entity_.block_compressed_data().data() + id * pq_chunk_num_;
     if (thread_count > 1) {
       auto task_group = threads->make_group();
       if (!task_group) {
