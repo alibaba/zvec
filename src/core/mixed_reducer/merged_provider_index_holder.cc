@@ -1836,17 +1836,6 @@ class MergedProviderIndexHolder::OrdinalReader final
     reset();
   }
 
-  size_t read_workspace_bytes() const override {
-    // Only one source is open at a time. Match the initial reservation in
-    // ReserveStringCapacity when a decoded row exceeds inline storage.
-    const size_t bytes = owner_->element_size();
-    if (bytes <= std::string().capacity()) return 0;
-    for (const auto &source : owner_->sources_) {
-      if (source.need_revert) return 2 * (bytes + 1);
-    }
-    return 0;
-  }
-
   int read(size_t ordinal, uint64_t *key, const void **data) override try {
     block_ = {};
     if (data) *data = nullptr;

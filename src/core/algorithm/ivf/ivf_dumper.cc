@@ -18,10 +18,9 @@
 namespace zvec {
 namespace core {
 
-size_t IVFDumper::estimate_key_workspace(size_t rows, size_t block_rows,
-                                         const IndexMeta &meta,
-                                         size_t input_read_bytes,
-                                         bool code_allocated) {
+size_t IVFDumper::estimate_dump_workspace(size_t rows, size_t lists,
+                                          size_t block_rows,
+                                          const IndexMeta &meta) {
   // The key and mapping columns are emitted separately. The wider keys
   // share a batch with the records being read.
   const auto batch = std::min(rows, kKeyBatch);
@@ -40,40 +39,17 @@ size_t IVFDumper::estimate_key_workspace(size_t rows, size_t block_rows,
       ailego::MemoryLimitPool::workspace_buffer_charge(ailego::kVectorPageSize);
   const auto scratch_bytes =
       ailego::BudgetedAllocator<uint8_t>::charge_bytes(scratch);
-  // The earlier label and snapshot decisions still need to reserve the
-  // encoded row. During a paged Turbo dump it is already charged.
-  const auto read_bytes = input_read_bytes + page_bytes;
-  if (!transpose && !meta.quantizer_name().empty())
-    return std::max(batch_bytes,
-                    read_bytes + (code_allocated ? 0 : scratch_bytes));
-  // Transpose after the fetch, with either the copied row or a pinned page.
-  const auto held =
-      transpose ? std::max(input_read_bytes, page_bytes) : page_bytes;
-  return std::max({batch_bytes, read_bytes, held + scratch_bytes});
-}
-
-size_t IVFDumper::estimate_dump_workspace(size_t rows, size_t lists,
-                                          size_t block_rows,
-                                          const IndexMeta &meta,
-                                          size_t input_read_bytes) {
   // The posting block and list metadata stay live through dump_key_column.
   const auto block =
       IVFUtility::AlignedSize(std::min(rows, block_rows), meta.element_size());
   return ailego::BudgetedAllocator<InvertedListMeta>::charge_bytes(lists) +
          ailego::BudgetedAllocator<uint8_t>::charge_bytes(block) +
          ailego::BudgetedAllocator<uint64_t>::charge_bytes(block_rows) +
-         estimate_key_workspace(rows, block_rows, meta, input_read_bytes,
-                                /*code_allocated=*/false);
+         std::max(batch_bytes, page_bytes + scratch_bytes);
 }
 
-int IVFDumper::reserve_keys(size_t count, const std::string &prefix,
-                            size_t input_read_bytes) {
-  if (key_records_)
-    return key_records_->init(
-        count, prefix, IVFBuildRecords::Order::kKeys,
-        estimate_key_workspace(count, block_vector_count_, meta_,
-                               input_read_bytes,
-                               quantizer_ && !prefix.empty()));
+int IVFDumper::reserve_keys(size_t count, const std::string &prefix) {
+  if (key_records_) return key_records_->init(count, prefix);
   keys_.reserve(count);
   return 0;
 }
@@ -99,13 +75,25 @@ int IVFDumper::append_keys(const uint64_t *keys, size_t count) {
     keys_.insert(keys_.end(), keys, keys + count);
     return 0;
   }
-  std::array<IVFBuildRecords::Record, kDefaultBlockCount> records;
+  using Record = IVFBuildRecords::Record;
+  std::array<Record, kDefaultBlockCount> local;
+  // Wait for the first posting block so the input reader and encoder have
+  // their buffers. A short stack batch suffices if the window cannot fit.
+  if (!key_count_ && key_records_->spilled())
+    (void)key_window_.try_resize(IVFBuildRecords::kRunSize * sizeof(Record));
+  auto *window = reinterpret_cast<Record *>(key_window_.data());
+  const size_t capacity = window ? IVFBuildRecords::kRunSize : local.size();
   while (count) {
-    const size_t n = std::min(count, records.size());
+    const size_t pending = window ? key_count_ % capacity : 0;
+    const size_t n = std::min(count, capacity - pending);
+    Record *records = window ? window : local.data();
     for (size_t i = 0; i < n; ++i)
-      records[i] = {keys[i], static_cast<uint32_t>(key_count_ + i)};
-    const int ret = key_records_->write(key_count_, records.data(), n);
-    if (ret != 0) return ret;
+      records[pending + i] = {keys[i], static_cast<uint32_t>(key_count_ + i)};
+    if (!window || pending + n == capacity) {
+      const int ret =
+          key_records_->write(key_count_ - pending, records, pending + n);
+      if (ret != 0) return ret;
+    }
     key_count_ += n;
     keys += n;
     count -= n;
@@ -292,6 +280,18 @@ int IVFDumper::dump_inverted_vector_finished() {
 
   if (key_records_) {
     if (key_count_ != header_.total_vector_count) return IndexError_Mismatch;
+    if (key_window_.data()) {
+      const size_t tail = key_count_ % IVFBuildRecords::kRunSize;
+      if (tail) {
+        ret = key_records_->write(
+            key_count_ - tail,
+            reinterpret_cast<const IVFBuildRecords::Record *>(
+                key_window_.data()),
+            tail);
+        if (ret != 0) return ret;
+      }
+      key_window_.clear();
+    }
     ret = dump_key_column(false);
     ivf_check_error_code(ret);
     ret = key_records_->sort();

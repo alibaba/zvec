@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <gtest/gtest.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/interface/index_factory.h>
@@ -198,7 +199,7 @@ TEST(IVFBufferedBuildTest, PqTrainingFitsAcrossRecordSpillBoundary) {
   }
 }
 
-void CheckPqDumpRetry(uint32_t count, size_t room) {
+void CheckPqBuildBudget(uint32_t count, size_t room, bool retry_dump) {
   SCOPED_TRACE(room);
   auto &budget = ailego::PoolPayloadBudget::get_instance();
   const auto previous = budget.capacity();
@@ -224,8 +225,10 @@ void CheckPqDumpRetry(uint32_t count, size_t room) {
   constexpr auto mode = StorageOptions::StorageType::kBufferPool;
   auto index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_TRUE(index);
-  // Block publication once so the budget applies only to the dump retry.
-  ASSERT_TRUE(std::filesystem::create_directory(path));
+  // A blocked publication isolates the key decision from label admission.
+  if (retry_dump) {
+    ASSERT_TRUE(std::filesystem::create_directory(path));
+  }
   ASSERT_EQ(0, index->open(path, {mode, true}));
   for (uint32_t i = 0; i < count; ++i) {
     float row[4];
@@ -233,8 +236,10 @@ void CheckPqDumpRetry(uint32_t count, size_t room) {
       row[j] = static_cast<float>((i * 13 + j * 7 + i * j) % 1009) * 0.0005f;
     ASSERT_EQ(0, index->add(VectorData{DenseVector{row}}, i));
   }
-  ASSERT_EQ(core::IndexError_CreateFile, index->train());
-  ASSERT_TRUE(std::filesystem::remove(path));
+  if (retry_dump) {
+    ASSERT_EQ(core::IndexError_CreateFile, index->train());
+    ASSERT_TRUE(std::filesystem::remove(path));
+  }
 
   auto &pool = ailego::MemoryLimitPool::get_instance();
   auto &queue = ailego::BlockEvictionQueue::get_instance();
@@ -260,19 +265,35 @@ void CheckPqDumpRetry(uint32_t count, size_t room) {
   ASSERT_EQ(0, index->close());
 }
 
+TEST(IVFBufferedBuildTest,
+     PqBuildAccountsForCosineAndOpqBeforeAdmittingLabels) {
+  // On 16 KiB pages the first train used to admit both tables one byte
+  // above the first budget, leaving the input page short by 80 bytes.
+  for (size_t room : {3186556, 3186557, 3186636, 3186637})
+    CheckPqBuildBudget(65536, room, /*retry_dump=*/false);
+}
+
 TEST(IVFBufferedBuildTest, PqDumpAccountsForCosineAndOpqBeforeAdmittingKeys) {
   // On 16 KiB pages the extra byte used to admit the key table without
   // leaving room for normalization and rotation during the posting pass.
-  CheckPqDumpRetry(108000, 1761492);
-  CheckPqDumpRetry(108000, 1761493);
+  for (size_t room : {1761492, 1761493})
+    CheckPqBuildBudget(108000, room, /*retry_dump=*/true);
 }
 
-TEST(IVFBufferedBuildTest, PqDumpKeepsKeysWhenSpillingCostsMore) {
-  // The resident keys fit, but opening a temporary writer can exhaust the
-  // budget even before the first page is read.
-  CheckPqDumpRetry(64000, 1540704);
-  CheckPqDumpRetry(64000, 1540705);
-  CheckPqDumpRetry(64000, 1570000);
+TEST(IVFBufferedBuildTest, PqDumpFitsBelowFormerWriterCost) {
+  // These budgets straddle the former fixed cost of a writable page table.
+  for (size_t room : {1540704, 1540705, 1570000})
+    CheckPqBuildBudget(64000, room, /*retry_dump=*/true);
+}
+
+TEST(IVFBufferedBuildTest, KeyWindowLeavesRoomForTheFirstInputPage) {
+  // On 16 KiB pages the short batch fit at 60 KiB, but an early 64 KiB
+  // allocation crowded out input reads at 65 and 96 KiB. Allow for the
+  // mapped row and source page on systems with larger pages.
+  const size_t page = ailego::MemoryLimitPool::page_buffer_size();
+  const size_t extra = page > (16UL << 10) ? 2 * (page - (16UL << 10)) : 0;
+  for (size_t kib : {60, 65, 96, 100})
+    CheckPqBuildBudget(65536, (kib << 10) + extra, /*retry_dump=*/true);
 }
 
 TEST(IVFBufferedBuildTest, FlushWhilePublishedReaderAwaitsRetry) {
@@ -350,6 +371,49 @@ TEST(IVFBufferedBuildTest, FlushWhilePublishedReaderAwaitsRetry) {
   EXPECT_EQ(0, reader->close());
 }
 
+TEST(IVFBufferedBuildTest, RecordStorageUsesOneRunAsTheCutoff) {
+  using Records = core::IVFBuildRecords;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = budget.capacity();
+  ASSERT_EQ(0, budget.init(256UL << 10));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous)); });
+  constexpr size_t run = Records::kRunSize;
+  for (size_t n : {run - 1, run, run + 1}) {
+    Records records;
+    ASSERT_EQ(0, records.init(n, "./ivf-run"));
+    EXPECT_EQ(n > run, records.spilled());
+  }
+  Records overwrite;
+  ASSERT_EQ(0, overwrite.init(run + 1, {}));
+  EXPECT_FALSE(overwrite.spilled());
+}
+
+TEST(IVFBufferedBuildTest, SpilledRecordsSupportConcurrentOrdinalReads) {
+  using Records = core::IVFBuildRecords;
+  constexpr uint32_t count = Records::kRunSize + 3;
+  Records records;
+  ASSERT_EQ(0, records.init(count, "./ivf-concurrent"));
+  ASSERT_TRUE(records.spilled());
+  std::vector<Records::Record> rows(count);
+  EXPECT_EQ(core::IndexError_ReadData, records.read(0, rows.data(), 1));
+  for (uint32_t i = 0; i < count; ++i) rows[count - 1 - i] = {i / 3, i};
+  ASSERT_EQ(0, records.write(0, rows.data(), count));
+  ASSERT_EQ(0, records.sort());
+  std::vector<std::future<bool>> workers;
+  for (uint32_t first = 0; first < 4; ++first) {
+    workers.push_back(std::async(std::launch::async, [&, first] {
+      for (uint32_t i = first; i < count; i += 4) {
+        Records::Record row;
+        if (records.read(i, &row, 1) || row.id != i || row.key != i / 3)
+          return false;
+      }
+      return true;
+    }));
+  }
+  for (auto &worker : workers) EXPECT_TRUE(worker.get());
+}
+
 TEST(IVFBufferedBuildTest, SpillsRecordsLargerThanTheBudget) {
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   const auto previous = pool.capacity();
@@ -363,14 +427,15 @@ TEST(IVFBufferedBuildTest, SpillsRecordsLargerThanTheBudget) {
   for (uint32_t count : {(1U << 18) + 3, (1U << 19) + 3}) {
     ASSERT_GT(count * sizeof(Record), pool.capacity());
     core::IVFBuildRecords records;
-    ASSERT_EQ(0, records.init(count, "./ivf-spill",
-                              core::IVFBuildRecords::Order::kLabels, 0));
+    const size_t metadata = pool.metadata_used();
+    ASSERT_EQ(0, records.init(count, "./ivf-spill"));
+    ASSERT_TRUE(records.spilled());
+    EXPECT_EQ(metadata, pool.metadata_used());
     std::vector<Record> rows(count);
     for (uint32_t i = 0; i < count; ++i) rows[count - 1 - i] = {i / 2, i};
     ASSERT_EQ(0, records.write(0, rows.data(), count));
-    const size_t writable = pool.metadata_used();
     ASSERT_EQ(0, records.sort());
-    EXPECT_LT(pool.metadata_used(), writable);
+    EXPECT_EQ(metadata, pool.metadata_used());
     ASSERT_EQ(0, records.read(0, rows.data(), count));
     for (uint32_t i = 0; i < count; ++i) {
       ASSERT_EQ(i / 2, rows[i].key);
@@ -390,7 +455,7 @@ TEST(IVFBufferedBuildTest, LabelSortPreservesOriginalVectorOrder) {
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
 
-  // These resident tables still cross the external sort run boundary.
+  // Both tables cross the external sort run boundary with a partial tail.
   for (bool packed : {false, true}) {
     SCOPED_TRACE(packed);
     const uint32_t rows = packed ? 8195 : 4099;

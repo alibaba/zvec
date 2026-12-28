@@ -21,6 +21,7 @@
 #include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/stable_vector_holder.h"
+#include "utility/temporary_buffer_storage.h"
 #include "ivf_build_records.h"
 #include "ivf_centroid_index.h"
 
@@ -219,11 +220,6 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
       return storage_ != nullptr;
     }
 
-    size_t read_workspace_bytes() const {
-      if (!storage_) return 0;
-      return ailego::MemoryLimitPool::workspace_buffer_charge(element_size());
-    }
-
     int reserve(size_t elems, bool budget_copy = false) {
       try {
         if (lifetime_) {
@@ -354,8 +350,6 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   int dump_index(const IndexDumper::Pointer &dumper,
                  const std::string *output_path);
 
-  size_t input_read_workspace_bytes() const;
-
   //! Read one original vector; the returned data is consumed before next read.
   int read_vector(size_t id, uint64_t *key, const void **data,
                   bool original_only);
@@ -409,7 +403,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   }
 
   void label(const char *vectors, size_t element_size, uint32_t first_id,
-             size_t count);
+             size_t count, IVFBuildRecords::Record *output);
   bool should_budget_attempt(const IndexHolder *holder) const;
   const std::string &build_path(bool budgeted) const;
   int train_centroids(const IndexTrainer::Pointer &trainer,

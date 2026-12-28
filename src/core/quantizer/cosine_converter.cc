@@ -283,15 +283,6 @@ class CosineConverterHolder : public IndexHolder,
     OrdinalReader(IndexHolder::Pointer front, Reader::Pointer source)
         : front_(std::move(front)), source_(std::move(source)) {}
 
-    size_t read_workspace_bytes() const override {
-      const size_t bytes = front_->element_size() + NORM_SIZE;
-      const size_t row =
-          bytes < ailego::BudgetedAlignedBuffer::kRetainedThreshold
-              ? bytes
-              : ailego::MemoryLimitPool::retained_block_size(bytes);
-      return source_->read_workspace_bytes() + row;
-    }
-
     int read(size_t ordinal, uint64_t *key, const void **data) override try {
       if (data) *data = nullptr;
       if (!data || !key) return IndexError_InvalidArgument;

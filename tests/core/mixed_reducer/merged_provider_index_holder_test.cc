@@ -960,7 +960,6 @@ TEST(MergedProviderIndexHolderTest, PlainTurboFp32KeepsOrdinalReads) {
             ReadAll(merged));
   OrdinalAccessHolder::Reader::Pointer reader;
   ASSERT_EQ(0, merged->create_ordinal_reader(&reader));
-  EXPECT_EQ(0u, reader->read_workspace_bytes());
   uint64_t key = 0;
   const void *data = nullptr;
   ASSERT_EQ(0, reader->read(1, &key, &data));
@@ -1055,7 +1054,6 @@ TEST(MergedProviderIndexHolderTest, BufferedIvfDecodesFilteredFlatRowsOnDemand) 
   OrdinalAccessHolder::Reader::Pointer first, second;
   ASSERT_EQ(0, merged->create_ordinal_reader(&first));
   ASSERT_EQ(0, merged->create_ordinal_reader(&second));
-  EXPECT_EQ(2 * (merged->element_size() + 1), first->read_workspace_bytes());
   uint64_t key = 42;
   const void *a = nullptr;
   const void *b = nullptr;

@@ -15,6 +15,7 @@
 
 #include <optional>
 #include <core/quantizer/quantizer_params.h>
+#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/core/framework/index_framework.h>
 #include "metric/metric_params.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
@@ -213,14 +214,11 @@ class IVFDumper {
             size_t inverted_list_count)
       : IVFDumper(meta, dumper, inverted_list_count, kDefaultBlockCount) {}
 
-  // Builders know the number of rows. Standalone dumpers can still append
-  // blocks without declaring the final size.
+  // Only a resident input snapshot needs to reserve future dump workspace.
   static size_t estimate_dump_workspace(size_t rows, size_t lists,
                                         size_t block_rows,
-                                        const IndexMeta &meta,
-                                        size_t input_read_bytes);
-  int reserve_keys(size_t count, const std::string &prefix,
-                   size_t input_read_bytes = 0);
+                                        const IndexMeta &meta);
+  int reserve_keys(size_t count, const std::string &prefix);
   void prepare_overwrite(size_t rows, size_t quantizer_count);
 
   //! Dump a vector in row major order
@@ -292,11 +290,6 @@ class IVFDumper {
   static constexpr size_t kKeyBatch = 1024;
   static constexpr size_t kOffsetBatch = 4096;
 
-  static size_t estimate_key_workspace(size_t rows, size_t block_rows,
-                                       const IndexMeta &meta,
-                                       size_t input_read_bytes,
-                                       bool code_allocated);
-
   struct KeyBatch {
     ailego::BudgetedVector<IVFBuildRecords::Record> records;
     ailego::BudgetedVector<uint64_t> keys;
@@ -320,6 +313,7 @@ class IVFDumper {
   size_t block_vector_count_{kDefaultBlockCount};
   ailego::ConditionalBudgetedVector<InvertedListMeta> inverted_lists_meta_;
   std::optional<IVFBuildRecords> key_records_;
+  ailego::BudgetedMappedBuffer key_window_;
   size_t key_count_{0};
   std::vector<uint64_t> keys_{};
   uint32_t cur_list_id_{0};

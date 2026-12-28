@@ -3,9 +3,10 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
-#include "utility/temporary_buffer_storage.h"
+#include <zvec/ailego/io/file.h>
 
 namespace zvec::core {
 
@@ -23,24 +24,23 @@ class IVFBuildRecords {
     }
   };
 
-  enum class Order { kLabels, kKeys };
+  static constexpr size_t kRunSize = (64UL << 10) / sizeof(Record);
 
-  // Include tables that will coexist with this allocation during dump.
-  static bool keep_resident(size_t bytes, size_t file_bytes,
-                            size_t pending_bytes, size_t dump_workspace);
-
-  int init(size_t count, const std::string &prefix, Order order,
-           size_t dump_workspace);
+  int init(size_t count, const std::string &prefix);
+  bool spilled() const {
+    return file_ != nullptr;
+  }
   int write(size_t index, const Record *records, size_t count);
   int read(size_t index, Record *records, size_t count) const;
   int sort();
 
  private:
-  Order order_{Order::kKeys};
+  int write_file(size_t offset, const Record *records, size_t count);
+
   size_t count_{0};
   size_t base_{0};
   ailego::BudgetedVector<Record> memory_;
-  TemporaryBufferStorage::Pointer file_;
+  std::unique_ptr<ailego::File> file_;
 };
 
 }  // namespace zvec::core

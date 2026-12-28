@@ -2,81 +2,84 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ivf_build_records.h"
 #include <algorithm>
+#include <filesystem>
 #include <limits>
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
+#include <zvec/ailego/utility/file_helper.h>
+#include <zvec/core/framework/index_error.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <fcntl.h>
+#endif
 
 namespace zvec::core {
-namespace {
 
-constexpr size_t kRunSize = 64 * 1024 / sizeof(IVFBuildRecords::Record);
-
-}  // namespace
-
-bool IVFBuildRecords::keep_resident(size_t bytes, size_t file_bytes,
-                                    size_t pending_bytes,
-                                    size_t dump_workspace) {
-  if (bytes > TemporaryBufferStorage::EstimatedOverheadBytes(file_bytes))
-    return false;
-
-  const auto &pool = ailego::MemoryLimitPool::get_instance();
-  size_t room = pool.capacity();
-  if (!room) return true;
-
-  // Count reclaimable pages and cache entries as potential headroom. Actual
-  // allocations still go through pool admission, including pin and RSS checks.
-  const auto external = pool.external_used();
-  const auto fixed = external - std::min(external, pool.evictable_cache_used());
-  room -= std::min(room, pool.metadata_used());
-  room -= std::min(room, fixed);
-  // If even the writer's fixed metadata cannot fit, try the resident path.
-  // Otherwise the writer can retire before dump, unlike a resident copy.
-  const auto writer =
-      ailego::VecBufferPool::metadata_bytes_for_page_count(1, true, true);
-  if (room <= writer) return true;
-  room -= std::min(room, dump_workspace);
-  room -= std::min(room, pending_bytes);
-  return bytes <= room;
-}
-
-int IVFBuildRecords::init(size_t count, const std::string &prefix, Order order,
-                          size_t dump_workspace) {
+int IVFBuildRecords::init(size_t count, const std::string &prefix) try {
   if (file_ || !memory_.empty()) return IndexError_NoReady;
   if (count > std::numeric_limits<uint32_t>::max() ||
-      count > std::numeric_limits<size_t>::max() / sizeof(Record) / 2)
+      count > std::numeric_limits<ssize_t>::max() / sizeof(Record) / 2)
     return IndexError_Overflow;
 
-  // Labels must leave room for keys during dump. When keys are created,
-  // the resident labels or their sealed reader are already charged.
-  const size_t bytes = ailego::BudgetedAllocator<Record>::charge_bytes(count);
-  const size_t pending = order == Order::kLabels ? bytes : 0;
-  const size_t file_bytes = 2 * count * sizeof(Record);
-  if (prefix.empty() || count == 0 ||
-      keep_resident(bytes, file_bytes, pending, dump_workspace)) {
+  // An empty prefix includes in-place overwrites, which must have all
+  // storage ready before truncation. A single run needs no external merge.
+  if (prefix.empty() || count <= kRunSize) {
     memory_.resize(count);
   } else {
-    const int ret = TemporaryBufferStorage::CreateWithDefault(
-        prefix, "ivf-records", file_bytes, &file_);
-    if (ret != 0) return ret;
+    auto file = std::make_unique<ailego::File>();
+    // TemporaryPath unlinks on scope exit on POSIX. Windows deletes on close.
+    // Keep the original handle through all merge passes and dump retries.
+    ailego::File::TemporaryPath path;
+    std::error_code error;
+    bool started = false;
+    auto create = [&](const std::filesystem::path &parent) {
+      return file->create_temporary(parent, path, error, &started);
+    };
+    if (!create(ailego::FileHelper::PathFromUtf8(prefix).parent_path())) {
+      if (started) return IndexError_CreateFile;
+      if (error != std::errc::permission_denied &&
+          error != std::errc::operation_not_permitted &&
+          error != std::errc::read_only_file_system)
+        return IndexError_OpenFile;
+      const auto temp = std::filesystem::temp_directory_path(error);
+      if (error || !create(temp)) {
+        if (started) return IndexError_CreateFile;
+        if (!create({}))
+          return started ? IndexError_CreateFile : IndexError_OpenFile;
+      }
+    }
+    file_ = std::move(file);
   }
-  order_ = order;
   count_ = count;
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::exception &) {
+  return IndexError_Runtime;
+}
+
+int IVFBuildRecords::write_file(size_t offset, const Record *records,
+                                size_t count) {
+  const size_t bytes = count * sizeof(Record);
+  return file_->write(offset * sizeof(Record), records, bytes) == bytes
+             ? 0
+             : IndexError_WriteData;
 }
 
 int IVFBuildRecords::write(size_t index, const Record *records, size_t count) {
   if (index > count_ || count > count_ - index) return IndexError_OutOfRange;
-  if (file_)
-    return file_->write((base_ + index) * sizeof(Record), records,
-                        count * sizeof(Record));
+  if (file_) return write_file(base_ + index, records, count);
   std::copy_n(records, count, memory_.begin() + index);
   return 0;
 }
 
 int IVFBuildRecords::read(size_t index, Record *records, size_t count) const {
   if (index > count_ || count > count_ - index) return IndexError_OutOfRange;
-  if (file_)
-    return file_->read((base_ + index) * sizeof(Record), records,
-                       count * sizeof(Record));
+  if (file_) {
+    const size_t bytes = count * sizeof(Record);
+    return file_->read((base_ + index) * sizeof(Record), records, bytes) ==
+                   bytes
+               ? 0
+               : IndexError_ReadData;
+  }
   std::copy_n(memory_.begin() + index, count, records);
   return 0;
 }
@@ -134,8 +137,7 @@ int IVFBuildRecords::sort() {
           merged[pending++] = right[ri++];
         }
         if (pending == tile || written + pending == end) {
-          const int ret = file_->write((output + written) * sizeof(Record),
-                                       merged, pending * sizeof(Record));
+          const int ret = write_file(output + written, merged, pending);
           if (ret != 0) return ret;
           written += pending;
           pending = 0;
@@ -146,10 +148,14 @@ int IVFBuildRecords::sort() {
     // Read directly from the final run, even when it ends in the second half.
     base_ = output;
   }
-  // Labels are read-only through quantizer training and every dump retry.
-  // Retire their writer before the key table needs its own workspace.
-  workspace.clear();
-  return order_ == Order::kLabels ? file_->seal() : file_->flush();
+#if defined(__linux__) && !defined(__ANDROID__) && defined(POSIX_FADV_DONTNEED)
+  // The other half is dead after the last merge. Keep the sorted half hot
+  // for readers and retries. Cache advice has no bearing on correctness.
+  const size_t bytes = count_ * sizeof(Record);
+  (void)::posix_fadvise(file_->native_handle(), base_ ? 0 : bytes, bytes,
+                        POSIX_FADV_DONTNEED);
+#endif
+  return 0;
 }
 
 }  // namespace zvec::core

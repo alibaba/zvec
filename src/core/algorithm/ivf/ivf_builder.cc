@@ -138,6 +138,31 @@ class LabelFilteredIndexHolder : public IndexHolder,
   ReadId read_;
 };
 
+static bool KeepSnapshotResident(size_t bytes, size_t pending_bytes,
+                                 size_t dump_workspace) {
+  if (bytes > TemporaryBufferStorage::EstimatedOverheadBytes(bytes))
+    return false;
+
+  const auto &pool = ailego::MemoryLimitPool::get_instance();
+  size_t room = pool.capacity();
+  if (!room) return true;
+
+  // Count reclaimable pages and cache entries as potential headroom. Actual
+  // allocations still go through pool admission, including pin and RSS checks.
+  const auto external = pool.external_used();
+  const auto fixed = external - std::min(external, pool.evictable_cache_used());
+  room -= std::min(room, pool.metadata_used());
+  room -= std::min(room, fixed);
+  // If even the writer's fixed metadata cannot fit, try the resident path.
+  // Otherwise the writer can retire before dump, unlike a resident copy.
+  const auto writer =
+      ailego::VecBufferPool::metadata_bytes_for_page_count(1, true, true);
+  if (room <= writer) return true;
+  room -= std::min(room, dump_workspace);
+  room -= std::min(room, pending_bytes);
+  return bytes <= room;
+}
+
 int IVFBuilder::RandomAccessIndexHolder::prepare_snapshot(
     const std::string &prefix, size_t count, size_t dump_workspace) {
   const size_t bytes = element_size();
@@ -151,8 +176,7 @@ int IVFBuilder::RandomAccessIndexHolder::prepare_snapshot(
   const size_t table =
       ailego::BudgetedAllocator<IVFBuildRecords::Record>::charge_bytes(count);
   if (table > SIZE_MAX / 2) return IndexError_Overflow;
-  if (IVFBuildRecords::keep_resident(payload, payload, 2 * table,
-                                     dump_workspace))
+  if (KeepSnapshotResident(payload, 2 * table, dump_workspace))
     return reserve(count, true);
   const int ret = TemporaryBufferStorage::CreateWithDefault(prefix, "ivf-input",
                                                             payload, &storage_);
@@ -687,7 +711,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     if (!borrows_source && paged) {
       // A resident snapshot can return rows directly.
       const size_t dump_workspace = IVFDumper::estimate_dump_workspace(
-          holder->count(), lists, block_vector_count_, quantized_meta_, 0);
+          holder->count(), lists, block_vector_count_, quantized_meta_);
       const size_t offsets =
           ailego::BudgetedAllocator<size_t>::charge_bytes(lists + 1);
       if (offsets > SIZE_MAX - dump_workspace) return IndexError_Overflow;
@@ -759,11 +783,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   if (budget_workspace_) {
     const size_t rows = converted_holder->count();
     label_offsets_.assign(lists + 1, 0);
-    const size_t dump_workspace = IVFDumper::estimate_dump_workspace(
-        rows, lists, block_vector_count_, quantized_meta_,
-        input_read_workspace_bytes());
-    const int status = label_records_.init(
-        rows, path, IVFBuildRecords::Order::kLabels, dump_workspace);
+    const int status = label_records_.init(rows, path);
     if (status != 0) return status;
   } else {
     labels_.resize(centroid_index_->centroids_count());
@@ -1043,7 +1063,8 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params, bool budgeted) {
 }
 
 void IVFBuilder::label(const char *vectors, size_t element_size,
-                       uint32_t first_id, size_t count) try {
+                       uint32_t first_id, size_t count,
+                       IVFBuildRecords::Record *output) try {
   if (err_code_.load() != 0) return;
   std::array<uint32_t, kBatchSize> centroids;
   int ret = IndexError_Unsupported;
@@ -1073,7 +1094,9 @@ void IVFBuilder::label(const char *vectors, size_t element_size,
     }
     records[i] = {centroids[i], first_id + static_cast<uint32_t>(i)};
   }
-  if (budget_workspace_) {
+  if (output) {
+    std::copy_n(records.data(), count, output);
+  } else if (budget_workspace_) {
     ret = label_records_.write(first_id, records.data(), count);
     if (ret != 0) {
       record_error(ret);
@@ -1127,13 +1150,14 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
   size_t window_size = std::min(
       holder->count(), std::max<size_t>(1, kLabelMemoryBudget / elem_size));
   char *vectors = nullptr;
+  IVFBuildRecords::Record *output = nullptr;
   if (budget_workspace_) {
     // The iterator reads its first row lazily. Leave half the available
     // budget for input pages, row buffers and centroid search.
     auto &pool = ailego::MemoryLimitPool::get_instance();
     const size_t available = pool.capacity() ? pool.available() : SIZE_MAX;
     size_t limit = available / 2;
-    window_size = std::min<size_t>(window_size, 4096);
+    window_size = std::min(window_size, IVFBuildRecords::kRunSize);
     if (const auto charge = centroid_index_->label_task_bytes(kBatchSize)) {
       // Bound batches between joins when the workers' combined scan buffers
       // would exceed the budget. Always allow one task to make progress.
@@ -1145,10 +1169,19 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
     }
     // Fall back to synchronous assignment if even one copy is too large.
     while (window_size > 0) {
-      const size_t bytes = window_size * elem_size;
+      // Workers write disjoint slots. Flush one contiguous range after
+      // joining, including a partial final window.
+      const size_t output_bytes =
+          label_records_.spilled()
+              ? window_size * sizeof(IVFBuildRecords::Record)
+              : 0;
+      const size_t bytes = output_bytes + window_size * elem_size;
       if (pool.workspace_buffer_charge(bytes) <= limit &&
           workspace.try_resize(bytes)) {
-        vectors = workspace.data();
+        if (output_bytes)
+          output =
+              reinterpret_cast<IVFBuildRecords::Record *>(workspace.data());
+        vectors = workspace.data() + output_bytes;
         break;
       }
       window_size /= 2;
@@ -1173,7 +1206,7 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
     }
     if (!vectors) {
       label(static_cast<const char *>(data), elem_size,
-            static_cast<uint32_t>(id++), 1);
+            static_cast<uint32_t>(id++), 1, nullptr);
       continue;
     }
     // Iterator data may be transient. Copy into a single reusable mapping
@@ -1186,12 +1219,19 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
         id == holder->count()) {
       auto task = ailego::Closure::New(
           this, &IVFBuilder::label, vectors + batch_start * elem_size,
-          elem_size, static_cast<uint32_t>(id - batch_count), batch_count);
+          elem_size, static_cast<uint32_t>(id - batch_count), batch_count,
+          output ? output + batch_start : nullptr);
       task_group->submit(std::move(task));
       batch_start = window_count;
     }
-    if (window_count == window_size) {
+    if (window_count == window_size || id == holder->count()) {
       task_group->wait_finish();
+      if (int ret = err_code_.load()) return ret;
+      if (output) {
+        const int ret =
+            label_records_.write(id - window_count, output, window_count);
+        if (ret != 0) return ret;
+      }
       window_count = 0;
       batch_start = 0;
     }
@@ -1249,12 +1289,6 @@ int IVFBuilder::validate_borrowed_source(bool check_layout) const {
     return stable->validate_stable_data(check_layout);
   }
   return 0;
-}
-
-size_t IVFBuilder::input_read_workspace_bytes() const {
-  if (!budget_workspace_) return 0;
-  return source_reader_ ? source_reader_->read_workspace_bytes()
-                        : holder_->read_workspace_bytes();
 }
 
 int IVFBuilder::read_vector(size_t id, uint64_t *key, const void **data,
@@ -1323,15 +1357,8 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
   }
 
   const auto &path = build_path(budget_workspace_);
-  auto reserve_keys = [&] {
-    return ivf_dumper->reserve_keys(stats_.built_count(), path,
-                                    input_read_workspace_bytes());
-  };
-  const bool defer_keys = !path.empty() && turbo_quantizer_;
-  if (!defer_keys) {
-    ret = reserve_keys();
-    ivf_check_error_code(ret);
-  }
+  ret = ivf_dumper->reserve_keys(stats_.built_count(), path);
+  ivf_check_error_code(ret);
 
   // A second pass over the same posting order avoids retaining a second
   // full ordinal array just to write the original vectors.
@@ -1385,12 +1412,6 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
       code.resize(turbo_quantizer_->quantized_datapoint_vector_length());
     }
     auto dump_rows = [&](auto encode) -> int {
-      // The encoded row and any normalization and rotation buffers are now
-      // charged to the pool for the entire posting pass.
-      if (defer_keys) {
-        const int key_status = reserve_keys();
-        if (key_status != 0) return key_status;
-      }
       const int status = create_for_overwrite();
       if (status != 0) return status;
       return visit_rows([&](size_t list, uint64_t key, const void *data) {

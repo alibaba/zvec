@@ -263,8 +263,7 @@ TEST_F(SharedBuildInputTest, IvfMergeFitsSmallBudgetAcrossSortRunBoundary) {
         ASSERT_EQ(
             0, target->open(ailego::FileHelper::PathToUtf8(dst), {bp, true}));
         {
-          // Both record tables fit alongside the dump workspace, even when
-          // the input is one row larger than a 64 KiB sort run.
+          // New targets spill at 4097 rows. Overwrites stay resident.
           ailego::MemoryReservation filler;
           reserve_all_except(&filler, 768UL << 10);
           ASSERT_EQ(0, target->merge({src}, {}));
@@ -284,24 +283,15 @@ TEST_F(SharedBuildInputTest, IvfMergeFitsSmallBudgetAcrossSortRunBoundary) {
   }
 }
 
-TEST_F(SharedBuildInputTest, IvfMergeFitsBothSidesOfRecordSpillBoundary) {
+TEST_F(SharedBuildInputTest, IvfMergeFitsBothSidesOfFormerWriterBoundary) {
   using namespace core_interface;
-  using Record = core::IVFBuildRecords::Record;
-  using Allocator = ailego::BudgetedAllocator<Record>;
   constexpr auto bp = StorageOptions::StorageType::kBufferPool;
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;
   constexpr uint32_t dim = 4;
-  // These scratch files fit in one page-table segment. Find the last row
-  // count that the per-table estimate would keep resident on this platform.
-  const size_t overhead =
-      core::TemporaryBufferStorage::EstimatedOverheadBytes(1);
-  const uint32_t last =
-      (overhead - Allocator::charge_bytes(0)) / sizeof(Record);
-  const size_t room = 2 * overhead - (96UL << 10);
-  ASSERT_GT(2 * Allocator::charge_bytes(last), room);
-  // Leave 40 KiB beyond the two tables to exercise the handoff from
-  // reading the last source page to writing the key batch.
-  const uint32_t near_limit = (room - (40UL << 10)) / (2 * sizeof(Record));
+  // The old per-table decision failed at 109500 rows and passed at 109600.
+  constexpr size_t room = 3328UL << 10;
+  constexpr uint32_t near_limit =
+      (room - (40UL << 10)) / (2 * sizeof(core::IVFBuildRecords::Record));
   auto param = IVFIndexParamBuilder()
                    .with_data_type(DataType::DT_FP32)
                    .with_metric_type(MetricType::kL2sq)
@@ -310,7 +300,7 @@ TEST_F(SharedBuildInputTest, IvfMergeFitsBothSidesOfRecordSpillBoundary) {
                    .with_n_iters(1)
                    .build();
   for (auto mode : {bp, mmap}) {
-    for (uint32_t rows : {near_limit, last, last + 1}) {
+    for (uint32_t rows : {near_limit, 109500u, 109600u}) {
       const auto name = std::to_string(rows) + (mode == bp ? "-bp" : "-mmap");
       SCOPED_TRACE(name);
       const auto dst = directory_ / (name + ".ivf");

@@ -276,10 +276,6 @@ class BufferedInput::Reader : public core::OrdinalAccessHolder::Reader {
  public:
   explicit Reader(std::shared_ptr<BufferedInput> owner)
       : owner_(std::move(owner)) {}
-  size_t read_workspace_bytes() const override {
-    return ailego::MemoryLimitPool::workspace_buffer_charge(
-        owner_->element_size());
-  }
   int read(size_t ordinal, uint64_t *key, const void **data) override {
     if (!key || !data) return core::IndexError_InvalidArgument;
     *data = nullptr;
