@@ -38,9 +38,13 @@ namespace {
 thread_local size_t refused_aligned_size = 0;
 thread_local size_t max_sector_bytes = SIZE_MAX;
 thread_local bool refuse_next_sector = false;
+thread_local size_t two_sector_allocations = 0;
 }  // namespace
 
 void *operator new(size_t size, std::align_val_t alignment) {
+  if (static_cast<size_t>(alignment) == zvec::core::DiskAnnUtil::kSectorSize &&
+      size == 2 * zvec::core::DiskAnnUtil::kSectorSize)
+    ++two_sector_allocations;
   if (refuse_next_sector &&
       static_cast<size_t>(alignment) == zvec::core::DiskAnnUtil::kSectorSize &&
       size == zvec::core::DiskAnnUtil::kSectorSize) {
@@ -402,6 +406,180 @@ TEST_P(DiskAnnReadBudgetTest, SectorGrowthOnlyNeedsTheNewBatch) {
   ASSERT_EQ(0, ctx.ensure_sector_buffer(32));
   EXPECT_EQ(bytes, ctx.sector_buffer_size());
   EXPECT_EQ(entity->buffered ? bytes : 0u, pool.external_used());
+}
+
+TEST_P(DiskAnnReadBudgetTest, ResultGrowthKeepsSectorsAcrossBudgetModes) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  struct Entity : core::DiskAnnSearcherEntity {
+    bool uses_buffer_pool() const noexcept override {
+      return true;
+    }
+  };
+  auto entity = std::make_shared<Entity>();
+  *entity->mutable_doc_cnt() = kDocs;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, kDimension);
+  auto measure = core::IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, measure);
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  auto &rss = ailego::MemoryLimitPool::get_instance();
+  using Budget = ailego::QueueResidentSampleTestPeer;
+  for (bool pooled : {true, false}) {
+    ASSERT_EQ(0, pool.init(pooled ? kPoolBytes : 0));
+    for (bool limited : {false, true}) {
+      SCOPED_TRACE(pooled);
+      SCOPED_TRACE(limited);
+      if (limited) {
+        ASSERT_TRUE(Budget::configure_headroom(rss, 2UL << 20));
+      }
+      for (bool fetch : {false, true}) {
+        SCOPED_TRACE(fetch);
+        core::DiskAnnContext ctx(meta, measure, entity);
+        ASSERT_EQ(0, ctx.init(core::DiskAnnContext::kSearcherContext, 16, 8,
+                              meta.element_size(), false));
+        ctx.set_topk(kDocs);
+        ctx.set_fetch_vector(fetch);
+        ASSERT_EQ(0, ctx.ensure_sector_buffer(2));
+        const auto *sectors = ctx.sector_buffer();
+        size_t immediate;
+        const size_t room = ctx.graph_read_capacity(&immediate);
+        if (!pooled && !limited) EXPECT_EQ(SIZE_MAX, room);
+        if (!pooled && limited) {
+          EXPECT_EQ(Budget::available(rss), immediate);
+          EXPECT_EQ(immediate + ctx.sector_buffer_size(), room);
+        }
+        const auto waits = pool.stats().capacity_waits;
+        const auto &entries = ctx.topk_heap().container();
+        constexpr size_t kBeamBytes = 2 * core::DiskAnnUtil::kSectorSize;
+        size_t growths = 0;
+        if (pooled && !limited && !fetch) {
+          // The heap fits immediately, but the beam estimate needs to
+          // include a cache page to avoid dropping the existing sectors.
+          char *page = nullptr;
+          const auto bytes = ailego::MemoryLimitPool::page_buffer_size();
+          ASSERT_TRUE(rss.try_acquire_buffer(bytes, page));
+          auto release = ailego::ScopeGuard::Make(
+              [&] { rss.release_buffer(page, bytes); });
+          ailego::MemoryReservation pressure;
+          ASSERT_GT(pool.available(), kBeamBytes);
+          pressure.add(pool.available() - kBeamBytes);
+          ASSERT_EQ(kBeamBytes, pool.available());
+          ASSERT_LT(entries.capacity(), 2u);
+          ASSERT_TRUE(ctx.prepare_result_capacity(2, kBeamBytes));
+          ASSERT_EQ(sectors, ctx.sector_buffer());
+          ++growths;
+        }
+        for (uint32_t i = 0; i < kDocs; i += 2) {
+          const auto before = entries.capacity();
+          ASSERT_TRUE(ctx.prepare_result_capacity(2, kBeamBytes));
+          if (entries.capacity() > before) ++growths;
+          ASSERT_EQ(sectors, ctx.sector_buffer());
+          for (uint32_t id : {i, i + 1}) {
+            if (fetch) {
+              std::array<float, kDimension> row{};
+              ctx.emplace_vector_candidate(id, static_cast<float>(id),
+                                           row.data());
+            } else {
+              ctx.topk_heap().emplace(
+                  id,
+                  core::VectorInfo(static_cast<float>(id), core::kInvalidId));
+            }
+          }
+        }
+        EXPECT_EQ(kDocs, entries.size());
+        EXPECT_LE(growths, 9u);  // 2, 4, ..., 512
+        EXPECT_EQ(waits, pool.stats().capacity_waits);
+      }
+      ASSERT_TRUE(rss.configure_process_rss_limit(0));
+    }
+  }
+}
+
+TEST_P(DiskAnnReadBudgetTest, BufferedQueryBudgetMatrix) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  const auto path = (directory_ / "matrix.index").string();
+  const auto flat_path = (directory_ / "matrix.flat").string();
+  const auto param = parameters(false);
+  auto flat_param =
+      FlatIndexParamBuilder()
+          .with_metric_type(MetricType::kL2sq)
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(kDimension)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
+          .build();
+  flat_param->major_order = core::IndexMeta::MO_COLUMN;
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  ASSERT_NO_FATAL_FAILURE(build_index(flat_path, *flat_param, &rows, 317));
+  const VectorData input{DenseVector{rows.data()}};
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  auto &rss = ailego::MemoryLimitPool::get_instance();
+  std::array<std::vector<std::pair<uint64_t, float>>, 3> expected;
+  for (bool pooled : {true, false}) {
+    ASSERT_EQ(0, pool.init(pooled ? kPoolBytes : 0));
+    for (bool limited : {false, true}) {
+      SCOPED_TRACE(pooled);
+      SCOPED_TRACE(limited);
+      ASSERT_TRUE(rss.configure_process_rss_limit(limited ? kHighRss : 0));
+      auto index = IndexFactory::CreateAndInitIndex(*param);
+      auto flat = IndexFactory::CreateAndInitIndex(*flat_param);
+      ASSERT_NE(nullptr, index);
+      ASSERT_NE(nullptr, flat);
+      ASSERT_EQ(0, index->open(path, {GetParam(), false, true}));
+      ASSERT_EQ(0, flat->open(flat_path, {StorageType::kMMAP, false, true}));
+      auto query = std::make_shared<DiskAnnQueryParam>();
+      constexpr size_t kTopK = 128;
+      query->topk = kTopK;
+      query->list_size = 192;
+      const auto waits = pool.stats().capacity_waits;
+      for (bool linear : {false, true}) {
+        query->is_linear = linear;
+        for (bool fetch : {false, true}) {
+          SCOPED_TRACE(linear);
+          SCOPED_TRACE(fetch);
+          query->fetch_vector = fetch;
+          SearchResult result;
+          const auto before = two_sector_allocations;
+          ASSERT_EQ(0, index->search(input, query, &result));
+          // Exact scans reuse a single two-node buffer throughout the scan.
+          if (linear) EXPECT_EQ(1u, two_sector_allocations - before);
+          ASSERT_EQ(kTopK, result.doc_list_.size());
+          std::vector<std::pair<uint64_t, float>> actual;
+          for (const auto &doc : result.doc_list_) {
+            actual.emplace_back(doc.key(), doc.score());
+            if (!fetch) continue;
+            ASSERT_LT(doc.key(), kDocs);
+            ASSERT_EQ(kDimension * sizeof(float), doc.vector_string().size());
+            EXPECT_EQ(0, std::memcmp(doc.vector_string().data(),
+                                     rows.data() + doc.key() * kDimension,
+                                     doc.vector_string().size()));
+          }
+          auto &baseline = expected[linear ? 1 : 0];
+          if (baseline.empty()) baseline = actual;
+          EXPECT_EQ(baseline, actual);
+        }
+      }
+      query->is_linear = false;
+      query->fetch_vector = false;
+      query->refiner_param = std::make_shared<RefinerParam>();
+      query->refiner_param->reference_index = flat;
+      query->refiner_param->scale_factor_ = 2;
+      std::array<int64_t, kTopK> ids;
+      std::array<float, kTopK> scores;
+      ASSERT_EQ(0, index->search_internal_ids(input, query, ids.data(),
+                                              scores.data()));
+      std::vector<std::pair<uint64_t, float>> refined;
+      for (size_t i = 0; i < kTopK; ++i) {
+        ASSERT_GE(ids[i], 0);
+        refined.emplace_back(ids[i], scores[i]);
+      }
+      if (expected[2].empty()) expected[2] = refined;
+      EXPECT_EQ(expected[2], refined);
+      EXPECT_EQ(waits, pool.stats().capacity_waits);
+      ASSERT_EQ(0, index->close());
+      ASSERT_EQ(0, flat->close());
+      ASSERT_TRUE(rss.configure_process_rss_limit(0));
+    }
+  }
 }
 
 TEST_P(DiskAnnReadBudgetTest, ShortExactSearchKeepsOnlyCurrentHeap) {
@@ -1256,10 +1434,14 @@ TEST_P(DiskAnnReadBudgetTest, PagedScoringYieldsToGraphReadsUnderRssPressure) {
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   // At 1 MiB the batch fits. Simulate a competing allocation taking the
   // first sector after the estimate, before the medoid can be read.
-  for (size_t kib : {288, 302, 304, 1024}) {
+  const auto check_budget = [&](size_t kib) {
     SCOPED_TRACE(kib);
-    ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
-    ASSERT_GT(pool.available(), 8UL << 20);
+    if (pool.capacity()) {
+      ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+      ASSERT_GT(pool.available(), 8UL << 20);
+    } else {
+      ASSERT_EQ(0, index->open(path, {GetParam(), false, true}));
+    }
     ASSERT_TRUE(Budget::configure_headroom(rss, kib << 10));
     const auto waits = pool.stats().capacity_waits;
     visits.clear();
@@ -1277,6 +1459,14 @@ TEST_P(DiskAnnReadBudgetTest, PagedScoringYieldsToGraphReadsUnderRssPressure) {
     }
     ASSERT_TRUE(rss.configure_process_rss_limit(0));
     ASSERT_EQ(0, index->close());
+  };
+  for (size_t kib : {288, 302, 304, 1024}) {
+    ASSERT_NO_FATAL_FAILURE(check_budget(kib));
+  }
+  // With the pool off, RSS alone must still trigger the same fallback.
+  ASSERT_EQ(0, pool.init(0));
+  for (size_t kib : {288, 1024}) {
+    ASSERT_NO_FATAL_FAILURE(check_budget(kib));
   }
 }
 
