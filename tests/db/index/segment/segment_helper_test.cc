@@ -817,15 +817,14 @@ TEST_P(SegmentCompactReuseTest, OptimizedSegmentsReuseFirstIndexer) {
                                      vf->index_params());
   }
 
-  // For quantized index types (e.g. HNSW_RABITQ) the built index lives in
-  // get_quant_vector_indexer; get_vector_indexer keeps the raw FLAT
-  // indexer. See CompactTask_QuantizedVectorIndexThreeSegmentsRegression.
-  const bool quantized =
-      QuantizeTypeOf(param.vector_index_params) != QuantizeType::UNDEFINED;
+  const auto quantizer = QuantizeTypeOf(param.vector_index_params);
+  const bool quantized = quantizer != QuantizeType::UNDEFINED;
   for (int i = 0; i < kSegCount; i++) {
-    auto in_indexers = quantized
-                           ? segs[i]->get_quant_vector_indexer("dense_fp32")
-                           : segs[i]->get_vector_indexer("dense_fp32");
+    auto in_indexers = segs[i]->get_quant_vector_indexer("dense_fp32");
+    if (!quantized || (i != 0 && quantizer == QuantizeType::RABITQ)) {
+      EXPECT_TRUE(in_indexers.empty());
+      in_indexers = segs[i]->get_vector_indexer("dense_fp32");
+    }
     ASSERT_FALSE(in_indexers.empty());
     ASSERT_EQ(IndexerType(in_indexers.front()),
               i == 0 ? param.expected_output_type : IndexType::FLAT);

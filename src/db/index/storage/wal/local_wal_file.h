@@ -13,15 +13,25 @@
 // limitations under the License.
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <zvec/ailego/io/file.h>
 #include "wal_file.h"
 
 namespace zvec {
 
-class LocalWalFile final : public WalFile {
+class LocalWalFile : public WalFile {
  public:
   explicit LocalWalFile(const std::string &wal_path) : wal_path_(wal_path) {}
+
+  ~LocalWalFile() override {
+    if (file_.is_valid()) {
+      close();
+    }
+  }
 
   int append(std::string_view data) override;
   int prepare_for_read() override;
@@ -32,6 +42,23 @@ class LocalWalFile final : public WalFile {
   int flush() override;
   int remove() override;
   bool has_record() override;
+
+  uint64_t last_sequence() const override {
+    std::lock_guard lock(file_mutex_);
+    return appended_;
+  }
+  int sync(uint64_t target) override;
+
+  // Process-wide count of successful WAL syncs for tests and benchmarks only.
+  static uint64_t TotalSyncCount() {
+    return total_sync_count_.load(std::memory_order_relaxed);
+  }
+
+ protected:
+  // The background worker can call this test hook. Subclasses that override it
+  // must call close() in their destructor to join the worker before their
+  // members are destroyed.
+  virtual bool sync_file(ailego::File &file);
 
  private:
   // 1. UNCHECKED - An existing WAL is open but has not been validated.
@@ -44,15 +71,31 @@ class LocalWalFile final : public WalFile {
   int start_read();
   Result<std::optional<std::string>> read_record();
   int start_append();
-  int sync_file();
+
+  void sync_loop();
+  int close_file(bool remove_file);
 
   const std::string wal_path_;
-  std::mutex file_mutex_;
+  mutable std::mutex file_mutex_;
   ailego::File file_;
+  // Held until the first POSIX sync or close.
+  ailego::File parent_directory_;
   State state_{State::UNCHECKED};
   bool read_only_{false};
   uint32_t max_docs_wal_flush_{0};
-  uint32_t docs_count_{0};
+  uint64_t appended_{0};
+  uint64_t synced_{0};
+  // Only sync failures block cleanup of an unreadable WAL.
+  bool sync_failed_{false};
+  std::chrono::milliseconds interval_{0};
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point deadline_{Clock::time_point::max()};
+  std::condition_variable wakeup_;
+  static std::atomic<uint64_t> total_sync_count_;
+  bool syncing_{false};
+  bool removed_{false};
+  std::thread worker_;
+  bool stopping_{false};
 
   // Cached WAL size in bytes, including the file header and any incomplete
   // final record. Only this handle writes the file. In APPENDING, the file

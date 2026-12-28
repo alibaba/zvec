@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "concurrent_roaring_bitmap.h"
+#include <cstring>
 #include <zvec/ailego/hash/crc32c.h>
 
 
@@ -47,84 +48,64 @@ Status ConcurrentRoaringBitmap32::deserialize(const std::string &in) {
 }
 
 
-Status ConcurrentRoaringBitmap64::serialize(const std::string &file_path,
-                                            bool overwrite) {
-  std::unique_lock<std::shared_mutex> lock(mutex_);
-  FILE file;
-  const std::string file_str = "[" + file_path + "]";
-
+Status ConcurrentRoaringBitmap64::serialize_impl(
+    const std::string &file_path, bool overwrite,
+    const DurableFile::Hook &hook) {
+  std::lock_guard snapshot_lock(snapshot_mutex_);
+  std::shared_lock lock(mutex_);
   if (FILE::IsExist(file_path)) {
     if (!FILE::IsRegular(file_path)) {
-      auto msg = debug_str(file_str, " is not a regular file");
-      LOG_ERROR("%s", msg.c_str());
-      return Status::InvalidArgument(msg);
+      return Status::InvalidArgument(
+          debug_str(file_path, " is not a regular file"));
     }
     if (!overwrite) {
-      auto msg = debug_str(file_str, " already exists");
-      LOG_ERROR("%s", msg.c_str());
-      return Status::AlreadyExists(msg);
+      return Status::AlreadyExists(debug_str(file_path, " already exists"));
     }
-    if (!FILE::RemovePath(file_path)) {
-      auto msg = debug_str("failed to remove ", file_str);
-      LOG_ERROR("%s", msg.c_str());
-      return Status::InternalError(msg);
-    }
-  }
-  if (!file.create(file_path.c_str(), 0)) {
-    auto msg = debug_str("failed to create ", file_str);
-    LOG_ERROR("%s", msg.c_str());
-    return Status::InternalError(msg);
   }
 
-  // Serialize bitmap to buffer
-  BitmapMetaHeader header;
-  size_t bitmap_size;
-  std::vector<char> bitmap_buffer;
-  if (is_32bit_) {
-    bitmap_size = bitmap32_->getSizeInBytes();
-    bitmap_buffer.resize(bitmap_size);
-    if (bitmap32_->write(bitmap_buffer.data()) != bitmap_size) {
-      auto msg = debug_str("failed to serialize bitmap to buffer");
-      LOG_ERROR("%s", msg.c_str());
-      return Status::InternalError(msg);
-    }
-    header.is_32bit = 1;
-  } else {
-    bitmap_size = bitmap64_->getSizeInBytes();
-    bitmap_buffer.resize(bitmap_size);
-    if (bitmap64_->write(bitmap_buffer.data()) != bitmap_size) {
-      auto msg = debug_str("failed to serialize bitmap to buffer");
-      LOG_ERROR("%s", msg.c_str());
-      return Status::InternalError(msg);
-    }
-    header.is_32bit = 0;
+  // Serialize bitmap to buffer, reserving space for the existing header.
+  BitmapMetaHeader header{};
+  const size_t bitmap_size =
+      is_32bit_ ? bitmap32_->getSizeInBytes() : bitmap64_->getSizeInBytes();
+  std::string snapshot(sizeof(header) + bitmap_size, '\0');
+  char *data = snapshot.data() + sizeof(header);
+  const size_t written =
+      is_32bit_ ? bitmap32_->write(data) : bitmap64_->write(data);
+  if (written != bitmap_size) {
+    return Status::InternalError(
+        debug_str("failed to serialize bitmap to buffer"));
   }
   header.magic = roaring_magic_number;
-  header.checksum = ailego::Crc32c::Hash(bitmap_buffer.data(), bitmap_size);
+  header.is_32bit = is_32bit_;
+  const auto identifier = identifier_;
   header.timestamp = time(nullptr);
+  lock.unlock();
 
-  // Write meta header to file
-  if (file.write(&header, sizeof(header)) != sizeof(header)) {
-    auto msg = debug_str("failed to serialize header to ", file_str);
-    LOG_ERROR("%s", msg.c_str());
-    return Status::InternalError(msg);
+  // The buffer owns the captured state. Keep concurrent publications ordered
+  // without blocking readers during checksum calculation or disk sync.
+  header.checksum = ailego::Crc32c::Hash(data, bitmap_size);
+
+  // Write the meta header and serialized bitmap as a single snapshot.
+  std::memcpy(snapshot.data(), &header, sizeof(header));
+  auto outcome = overwrite ? DurableFile::Replace(file_path, snapshot, hook)
+                           : DurableFile::CreateNew(file_path, snapshot, hook);
+  if (!outcome.status.ok()) {
+    // A directory sync failure can leave a complete candidate on disk. Never
+    // remove it here or let the caller commit a manifest referencing it.
+    LOG_ERROR("%s: failed to publish bitmap [%s]: %s", identifier.c_str(),
+              file_path.c_str(), outcome.status.message().c_str());
+    return outcome.status;
   }
 
-  // Write serialized bitmap to file
-  if (file.write(bitmap_buffer.data(), bitmap_size) != bitmap_size) {
-    auto msg = debug_str("failed to write bitmap data to ", file_str);
-    LOG_ERROR("%s", msg.c_str());
-    return Status::InternalError(msg);
-  };
-
   LOG_DEBUG("%s: serialized bitmap to file[%s], checksum[%u], timestamp[%zu]",
-            identifier_.c_str(), file_path.c_str(), header.checksum,
+            identifier.c_str(), file_path.c_str(), header.checksum,
             (size_t)header.timestamp);
   return Status::OK();
 }
 
 
 Status ConcurrentRoaringBitmap64::deserialize(const std::string &file_path) {
+  std::lock_guard snapshot_lock(snapshot_mutex_);
   std::unique_lock<std::shared_mutex> lock(mutex_);
   FILE file;
   const std::string file_str = "[" + file_path + "]";

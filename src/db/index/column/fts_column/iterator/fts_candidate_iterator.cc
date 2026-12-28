@@ -37,6 +37,11 @@ uint32_t CandidateDocIterator::next_doc() {
 }
 
 uint32_t CandidateDocIterator::advance(uint32_t target) {
+  // If already positioned at or past target (or exhausted), stay put so
+  // repeated advance(cur_doc) calls from ConjunctionIterator do not skip cur.
+  if (pos_ > 0 && cached_doc_id_ >= target) {
+    return cached_doc_id_;
+  }
   // Start from pos_: everything before it is already consumed.
   auto begin = ids_.begin() + pos_;
   auto it = std::lower_bound(begin, ids_.end(), target);

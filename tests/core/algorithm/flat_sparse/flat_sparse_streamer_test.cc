@@ -31,7 +31,6 @@
 #include "tests/test_util.h"
 #include "utility/sparse_utility.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
-#include "../legacy_document_slots.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -158,43 +157,6 @@ TEST_F(FlatSparseStreamerTest, RetainedProviderReadsGapFilledInNewChunk) {
     EXPECT_FALSE(iter->is_valid());
     EXPECT_EQ(0, iter->status());
   }
-}
-
-TEST_F(FlatSparseStreamerTest, LegacyUnmappedKeysUsePhysicalSlotsAfterReopen) {
-  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
-  const auto path = dir_ + "legacy_key";
-  ASSERT_EQ(0, storage->init({}));
-  ASSERT_EQ(0, storage->open(path, true));
-  auto writer = IndexFactory::CreateStreamer("FlatSparseStreamer");
-  ASSERT_EQ(0, writer->init(*index_meta_ptr_, {}));
-  ASSERT_EQ(0, writer->open(storage));
-  auto ctx = writer->create_context();
-  uint32_t dim = 17;
-  float value = 1;
-  // Old writers appended arbitrary primary keys even in identity mode.
-  ASSERT_EQ(0, writer->add_impl(42, 1, &dim, &value,
-                                IndexQueryMeta(IndexMeta::DT_FP32), ctx));
-  ASSERT_EQ(0, writer->flush(0));
-  ASSERT_EQ(0, writer->close());
-  auto reader = IndexFactory::CreateStreamer("FlatSparseStreamer");
-  Params params;
-  params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, false);
-  ASSERT_EQ(0, reader->init(*index_meta_ptr_, params));
-  ASSERT_EQ(IndexError_Mismatch, reader->open(storage));
-  ASSERT_NO_FATAL_FAILURE(test::RemoveStoredStreamerKeyMode(
-      storage.get(), PARAM_FLAT_SPARSE_USE_ID_MAP));
-  ASSERT_EQ(0, storage->close());
-  ASSERT_EQ(0, storage->open(path, false));
-  ASSERT_EQ(0, reader->open(storage));
-  auto provider = reader->create_sparse_provider();
-  auto iter = provider->create_iterator();
-  ASSERT_TRUE(iter->is_valid());
-  EXPECT_EQ(0U, iter->key());
-  uint32_t count = 0;
-  std::string dims, values;
-  EXPECT_EQ(0,
-            provider->get_sparse_vector(iter->key(), &count, &dims, &values));
-  EXPECT_EQ(1U, count);
 }
 
 TEST_F(FlatSparseStreamerTest, StaleNullReservationPreservesExistingSlots) {

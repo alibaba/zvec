@@ -15,6 +15,7 @@
 #include <ailego/utility/memory_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_helper.h>
+#include "utility/budgeted_input_policy.h"
 
 namespace zvec {
 namespace core {
@@ -94,7 +95,8 @@ int IndexHelper::DeserializeFromStorage(IndexStorage *storage,
 
 /*! Two Pass Index Holder
  */
-class TwoPassIndexHolder : public IndexHolder {
+class TwoPassIndexHolder : public IndexHolder,
+                           public virtual BudgetedInputPolicy {
  private:
   /*! First Pass Iterator
    * store elements during iterating for second iterating.
@@ -225,8 +227,13 @@ class TwoPassIndexHolder : public IndexHolder {
         data_type_(front_->data_type()),
         dimension_(front_->dimension()),
         element_size_(front_->element_size()),
-        count_(front_->count()) {
+        count_(front_->count()),
+        budget_workspace_(ShouldBudgetWorkspace(front_.get())) {
     set_slot_count(front_->slot_count());
+  }
+
+  bool budget_workspace() const override {
+    return budget_workspace_;
   }
 
   //! Retrieve count of elements in holder (-1 indicates unknown)
@@ -285,6 +292,7 @@ class TwoPassIndexHolder : public IndexHolder {
   size_t dimension_;
   size_t element_size_;
   size_t count_;
+  bool budget_workspace_{false};
 };
 
 IndexHolder::Pointer IndexHelper::MakeTwoPassHolder(

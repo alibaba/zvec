@@ -14,6 +14,7 @@
 
 #include "multi_chunk_cluster.h"
 #include <chrono>
+#include "utility/lloyd_status.h"
 
 namespace zvec {
 namespace core {
@@ -167,7 +168,7 @@ int MultiChunkClusterAlgorithm::mount(IndexFeatures::Pointer features) {
 
 //! cluster
 int MultiChunkClusterAlgorithm::cluster(IndexThreads::Pointer threads,
-                                        IndexCluster::CentroidList &cents) {
+                                        IndexCluster::CentroidList &cents) try {
   if (chunk_count_ == 0) {
     LOG_ERROR("Invalid Chunk Count: %u", chunk_count_);
 
@@ -184,45 +185,21 @@ int MultiChunkClusterAlgorithm::cluster(IndexThreads::Pointer threads,
     threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
   }
 
-  auto task_group = threads->make_group();
-  if (!task_group) {
-    LOG_ERROR("Failed to create task group");
-    return IndexError_Runtime;
+  // A failed lane may stop before completing its chunks. Wait on the
+  // submitted tasks themselves and publish only a complete set of centers.
+  IndexCluster::CentroidList candidate(static_cast<size_t>(chunk_count_) *
+                                       cluster_count_);
+  ailego::LloydTasks tasks(*threads);
+  const size_t lanes = threads->count();
+  for (size_t i = 0; i < std::min<size_t>(lanes, chunk_count_); ++i) {
+    tasks.submit([&, i] { return do_cluster(i, lanes, &candidate); });
   }
-
-  cents.clear();
-  cents.resize(chunk_count_ * cluster_count_);
-
-  std::atomic<size_t> finished{0};
-
-  for (size_t i = 0; i < threads->count(); ++i) {
-    task_group->submit(
-        ailego::Closure::New(this, &MultiChunkClusterAlgorithm::do_cluster, i,
-                             threads->count(), &cents, &finished));
-  }
-
-  {
-    std::unique_lock<std::mutex> lk(mutex_);
-    while (finished.load() < chunk_count_) {
-      cond_.wait_until(lk, std::chrono::system_clock::now() +
-                               std::chrono::seconds(check_interval_secs_));
-      if (error_.load(std::memory_order_acquire)) {
-        LOG_ERROR("Failed to cluster while waiting finish");
-        return errcode_;
-      }
-      LOG_INFO("Finish Chunk Count %zu, Finished Percent %.3f%%",
-               finished.load(), finished.load() * 100.0f / chunk_count_);
-    }
-  }
-
-  if (error_.load(std::memory_order_acquire)) {
-    LOG_ERROR("Failed to cluster while waiting finish");
-    return errcode_;
-  }
-
-  task_group->wait_finish();
-
+  int ret = LloydIndexStatus(tasks.wait());
+  if (ret != 0) return ret;
+  cents.swap(candidate);
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 //! Classify

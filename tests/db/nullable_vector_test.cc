@@ -64,6 +64,17 @@ class NullableVectorTest
       case 7:
         return std::make_shared<DiskAnnIndexParams>(MetricType::L2, 16, 32);
 #endif
+      case 8:
+        return std::make_shared<HnswIndexParams>(MetricType::L2, 16, 100,
+                                                 QuantizeType::UNIFORM_UINT8);
+      case 9:
+        return std::make_shared<HnswIndexParams>(MetricType::L2, 16, 100,
+                                                 QuantizeType::PQ, false,
+                                                 QuantizerParam(false, 4, 4));
+      case 10:
+        return std::make_shared<IVFIndexParams>(MetricType::L2, 2, 3, false,
+                                                QuantizeType::PQ,
+                                                QuantizerParam(false, 4, 4));
       default:
         return std::make_shared<FlatIndexParams>(MetricType::L2);
     }
@@ -183,7 +194,7 @@ class NullableVectorTest
                     zero.size() * sizeof(float)));
     knn.topk_ = 100;
     knn.include_vector_ = true;
-    if (std::get<0>(GetParam()) == 2)
+    if (std::get<0>(GetParam()) == 2 || std::get<0>(GetParam()) == 10)
       knn.target_.query_params_ = std::make_shared<IVFQueryParams>(2);
     if (std::get<0>(GetParam()) == 3)
       knn.target_.query_params_ =
@@ -297,6 +308,12 @@ TEST_P(NullableVectorTest, AllNullColumnsKeepEveryDocument) {
   ASSERT_TRUE(collection_->optimize().ok());
   ASSERT_TRUE(reopen());
   check();
+
+  for (int i = 16; i < 48; ++i) write(i);
+  check();
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_TRUE(reopen(true));
+  check();
 }
 
 class NullableVectorRolloverTest : public NullableVectorTest {};
@@ -323,7 +340,7 @@ TEST_P(NullableVectorRolloverTest, SegmentRolloverPreservesRowsAndVectors) {
 }
 
 std::vector<int> IndexTypes() {
-  std::vector<int> types{0, 1, 2, 3, 4};
+  std::vector<int> types{0, 1, 2, 3, 4, 8, 9, 10};
 #if RABITQ_SUPPORTED
   types.insert(types.end(), {5, 6});
 #endif
@@ -569,71 +586,6 @@ TEST_F(NullableVectorStorageTest, CoreKeysStayEqualToDocumentIds) {
     check();
     ASSERT_TRUE(indexer.close().ok());
     FileHelper::RemoveDirectory(path);
-  }
-}
-
-TEST_F(NullableVectorStorageTest, AllNullBackingAcceptsLaterVectors) {
-  const std::string path = "test_nullable_empty_backing";
-  for (bool ivf : {false, true}) {
-    for (bool reopen : {false, true}) {
-      SCOPED_TRACE(ivf);
-      SCOPED_TRACE(reopen);
-      FileHelper::RemoveDirectory(path);
-      ASSERT_TRUE(FileHelper::CreateDirectory(path));
-      FieldSchema field("vec", DataType::VECTOR_FP32, 16, true,
-                        std::make_shared<FlatIndexParams>(MetricType::L2));
-      auto source =
-          std::make_shared<VectorColumnIndexer>(path + "/source", field);
-      ASSERT_TRUE(source->open({true, true}).ok());
-      ASSERT_TRUE(source->insert_null(0).ok());
-      std::vector<float> data(16, 11);
-      ASSERT_TRUE(
-          source->insert({vector_column_params::DenseVector{data.data()}}, 1)
-              .ok());
-      if (ivf)
-        field.set_index_params(
-            std::make_shared<IVFIndexParams>(MetricType::L2, 1, 3));
-      else
-        field.set_index_params(
-            std::make_shared<HnswIndexParams>(MetricType::L2));
-      VectorColumnIndexer target(path + "/target", field);
-      ASSERT_TRUE(target.open({true, true}).ok());
-      ASSERT_TRUE(target.insert_null(0).ok());
-      ASSERT_TRUE(target.insert_null(1).ok());
-      ASSERT_TRUE(target.flush().ok());
-      if (reopen) {
-        ASSERT_TRUE(target.close().ok());
-        ASSERT_TRUE(target.open({true, false, false, 2}).ok());
-      }
-      if (!ivf) {
-        ASSERT_TRUE(
-            target.insert({vector_column_params::DenseVector{data.data()}}, 2)
-                .ok());
-      }
-      ASSERT_TRUE(target.merge({source}).ok());
-      const uint32_t rows = ivf ? 4 : 5;
-      EXPECT_EQ(target.row_count(), rows);
-      ASSERT_TRUE(target.close().ok());
-      auto opened = target.open({true, false, true, rows});
-      ASSERT_TRUE(opened.ok()) << opened.message();
-      for (uint32_t row = 0; row < rows; ++row) {
-        const bool present = row == rows - 1 || (!ivf && row == 2);
-        auto fetched = target.fetch(row);
-        ASSERT_EQ(fetched.has_value(), present) << row;
-        if (fetched) {
-          const auto &bytes = std::get<vector_column_params::DenseVectorBuffer>(
-                                  fetched->vector_buffer)
-                                  .data;
-          ASSERT_EQ(bytes.size(), data.size() * sizeof(float));
-          EXPECT_EQ(std::memcmp(bytes.data(), data.data(), bytes.size()), 0);
-        } else {
-          EXPECT_EQ(fetched.error().code(), StatusCode::NOT_FOUND);
-        }
-      }
-      ASSERT_TRUE(target.close().ok());
-      ASSERT_TRUE(source->close().ok());
-      FileHelper::RemoveDirectory(path);
-    }
   }
 }
 

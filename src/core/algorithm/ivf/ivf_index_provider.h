@@ -18,10 +18,11 @@
 #include <list>
 #include <mutex>
 #include <new>
-#include <numeric>
 #include <string>
 #include <vector>
 #include <zvec/core/framework/index_searcher.h>
+#include "utility/budgeted_input_policy.h"
+#include "utility/document_slot_mapping.h"
 #include "ivf_entity.h"
 
 namespace zvec {
@@ -29,11 +30,14 @@ namespace core {
 
 /*! IVF IndexProvider
  */
-class IVFIndexProvider : public IndexProvider {
+class IVFIndexProvider : public StorageBackedIndexProvider {
  public:
   IVFIndexProvider(const IndexMeta &meta, const IVFEntity::Pointer &entity,
-                   const std::string &owner)
-      : meta_(meta), entity_(entity), owner_class_(owner) {}
+                   const std::string &owner, bool budget_workspace)
+      : StorageBackedIndexProvider(budget_workspace),
+        meta_(meta),
+        entity_(entity),
+        owner_class_(owner) {}
 
   IVFIndexProvider(const IVFIndexProvider &) = delete;
   IVFIndexProvider &operator=(const IVFIndexProvider &) = delete;
@@ -41,21 +45,23 @@ class IVFIndexProvider : public IndexProvider {
  public:
   //! Create a new iterator
   Iterator::Pointer create_iterator() override {
+    if (!entity_) return std::make_unique<NullSlotIterator>(0);
     return Iterator::Pointer(new (std::nothrow) SortedIterator(
         entity_, read_mutex_, element_size()));
   }
 
   Iterator::Pointer create_slot_iterator() override {
+    if (!entity_) return std::make_unique<NullSlotIterator>(slot_count());
     return std::make_unique<SortedIterator>(entity_, read_mutex_,
                                             element_size(), true);
   }
   size_t slot_count() const override {
-    return entity_->slot_count();
+    return entity_ ? entity_->slot_count() : NullDocumentSlots(meta_);
   }
 
   //! Retrieve count of vectors
   size_t count() const override {
-    return entity_->live_vector_count();
+    return entity_ ? entity_->vector_count() : 0;
   }
 
   //! Retrieve dimension of vector
@@ -78,30 +84,36 @@ class IVFIndexProvider : public IndexProvider {
   // provider destruction, or thread exit.
   const void *get_vector(uint64_t key) const override {
     try {
+      if (!entity_) return nullptr;
       auto &buffer = thread_result_buffer();
       std::lock_guard<std::mutex> lock(*read_mutex_);
       IndexStorage::MemoryBlock data;
       if (entity_->get_vector_by_key(key, data) != 0) {
         return nullptr;
       }
-      return CopyVector(entity_, data.data(), element_size(), &buffer);
+      return CopyVector(entity_, data.data(), element_size(), &buffer) == 0
+                 ? buffer.data()
+                 : nullptr;
     } catch (const std::bad_alloc &) {
       return nullptr;
     }
   }
 
   //! Return independently owned bytes, including for decoded Turbo postings.
-  int get_vector(uint64_t key,
-                 IndexStorage::MemoryBlock &block) const override {
+  int get_vector(uint64_t key, IndexStorage::MemoryBlock &block) const override
+      try {
+    if (!entity_) return IndexError_NoExist;
     auto buffer = std::make_shared<std::string>();
     std::lock_guard<std::mutex> lock(*read_mutex_);
     IndexStorage::MemoryBlock data;
-    if (entity_->get_vector_by_key(key, data) != 0 ||
-        !CopyVector(entity_, data.data(), element_size(), buffer.get())) {
-      return IndexError_ReadData;
-    }
+    int ret = entity_->get_vector_by_key(key, data);
+    if (ret != 0) return ret;
+    ret = CopyVector(entity_, data.data(), element_size(), buffer.get());
+    if (ret != 0) return ret;
     block = IndexStorage::MemoryBlock::MakeSharedView(buffer->data(), buffer);
     return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   //! Retrieve the owner class
@@ -133,36 +145,23 @@ class IVFIndexProvider : public IndexProvider {
     return buffers.back().data;
   }
 
-  // Copy storage-owned and column-major scratch bytes before releasing the
-  // shared read lock. Decoded bytes already belong to the output buffer.
-  static const void *CopyVector(const IVFEntity::Pointer &entity,
-                                const void *data, size_t size,
-                                std::string *buffer) {
-    const void *decoded = DecodeVector(entity, data, buffer);
-    if (!decoded) {
-      return nullptr;
-    }
-    if (decoded != buffer->data()) {
-      buffer->assign(static_cast<const char *>(decoded), size);
-    }
-    return buffer->data();
-  }
-
-  // Providers feed clustering/reducers, which need vectors in the original
-  // input space even when postings use a different encoded layout.
-  static const void *DecodeVector(const IVFEntity::Pointer &entity,
-                                  const void *data, std::string *buffer) {
-    if (!data || !entity->quantizer() || entity->has_orignal_feature()) {
-      return data;
+ public:
+  // Convert an already fetched row to the provider's output layout.
+  // Callers using column-major scratch must hold the read lock until copied.
+  static int CopyVector(const IVFEntity::Pointer &entity, const void *data,
+                        size_t size, std::string *buffer) {
+    if (!data) return IndexError_ReadData;
+    if (!entity->quantizer() || entity->has_orignal_feature()) {
+      buffer->assign(static_cast<const char *>(data), size);
+      return 0;
     }
     const auto &meta = entity->meta();
     IndexQueryMeta qmeta(meta.data_type(), meta.dimension());
     qmeta.set_meta(meta.data_type(), meta.dimension(),
                    static_cast<uint32_t>(entity->quantizer()->type()),
                    meta.extra_meta_size());
-    if (entity->quantizer()->dequantize(data, qmeta, buffer) != 0) {
-      return nullptr;
-    }
+    int ret = entity->quantizer()->dequantize(data, qmeta, buffer);
+    if (ret != 0) return ret;
     const size_t dim = entity->quantizer()->dim();
     if (entity->quantizer()->input_data_type() == turbo::DataType::kFp16 &&
         buffer->size() == dim * sizeof(float)) {
@@ -176,9 +175,10 @@ class IVFIndexProvider : public IndexProvider {
       }
       *buffer = std::move(half);
     }
-    return buffer->data();
+    return 0;
   }
 
+ private:
   class SortedIterator : public IndexProvider::Iterator {
    public:
     SortedIterator(const IVFEntity::Pointer &entity,
@@ -189,16 +189,7 @@ class IVFIndexProvider : public IndexProvider {
           element_size_(element_size),
           include_empty_(include_empty) {
       std::lock_guard<std::mutex> lock(*read_mutex_);
-      count_ = entity_->key_order_mapping_count(include_empty_);
-      use_mapping_ = entity_->has_key_order_mapping();
-      if (!use_mapping_) {
-        // Fallback: compute sorting if mapping segment is unavailable
-        fallback_.resize(count_);
-        std::iota(fallback_.begin(), fallback_.end(), size_t(0));
-        std::sort(fallback_.begin(), fallback_.end(), [&](size_t a, size_t b) {
-          return entity_->get_key(a) < entity_->get_key(b);
-        });
-      }
+      count_ = entity_->slot_count();
     }
 
     //! Retrieve pointer of data
@@ -214,11 +205,10 @@ class IVFIndexProvider : public IndexProvider {
       }
       if (!vector_loaded_) {
         IndexStorage::MemoryBlock data;
-        if (entity_->get_vector(local_id, data) != 0 ||
-            !CopyVector(entity_, data.data(), element_size_, &vector_)) {
-          status_ = IndexError_ReadData;
-          return nullptr;
-        }
+        status_ = entity_->get_vector(local_id, data);
+        if (status_ != 0) return nullptr;
+        status_ = CopyVector(entity_, data.data(), element_size_, &vector_);
+        if (status_ != 0) return nullptr;
         vector_loaded_ = true;
       }
       return vector_.data();
@@ -228,8 +218,9 @@ class IVFIndexProvider : public IndexProvider {
     bool is_valid() const override {
       std::lock_guard<std::mutex> lock(*read_mutex_);
       while (status_ == 0 && pos_ < count_) {
-        if (use_mapping_ && !ensure_mapping_chunk()) return false;
-        if (include_empty_ || current_local_id() != UINT32_MAX) return true;
+        const auto id = current_local_id();
+        if (status_ != 0) return false;
+        if (include_empty_ || id != UINT32_MAX) return true;
         ++pos_;
       }
       return false;
@@ -283,8 +274,8 @@ class IVFIndexProvider : public IndexProvider {
         return false;
       }
       if (entity_->get_key_order_mapping(mapping_chunk_begin_,
-                                         mapping_chunk_.data(), chunk_count,
-                                         include_empty_) != chunk_count) {
+                                         mapping_chunk_.data(),
+                                         chunk_count) != chunk_count) {
         mapping_chunk_.clear();
         status_ = IndexError_ReadData;
         return false;
@@ -293,7 +284,7 @@ class IVFIndexProvider : public IndexProvider {
                       [this](uint32_t id) {
                         return id >= entity_->vector_count() &&
                                !(id == UINT32_MAX &&
-                                 count_ > entity_->live_vector_count());
+                                 count_ > entity_->vector_count());
                       })) {
         mapping_chunk_.clear();
         status_ = IndexError_InvalidFormat;
@@ -303,12 +294,6 @@ class IVFIndexProvider : public IndexProvider {
     }
 
     size_t current_local_id() const {
-      if (status_ != 0 || pos_ >= count_) {
-        return UINT32_MAX;
-      }
-      if (!use_mapping_) {
-        return fallback_[pos_];
-      }
       if (!ensure_mapping_chunk()) {
         return UINT32_MAX;
       }
@@ -322,11 +307,9 @@ class IVFIndexProvider : public IndexProvider {
     size_t element_size_;
     mutable std::string vector_;
     mutable bool vector_loaded_{false};
-    bool use_mapping_{false};
     mutable int status_{0};
     mutable std::vector<uint32_t> mapping_chunk_;
     mutable size_t mapping_chunk_begin_{0};
-    std::vector<size_t> fallback_;  // used only if mapping_ unavailable
     size_t count_{0};
     mutable size_t pos_{0};
     bool include_empty_{false};

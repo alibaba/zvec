@@ -45,7 +45,7 @@ if(APPLE)
   )
 endif()
 
-file(GLOB ALL_TEST_SRCS *_test.cc)
+file(GLOB ALL_TEST_SRCS CONFIGURE_DEPENDS *_test.cc)
 
 # The collection DiskAnn stress cases repeatedly rebuild large indexes and are
 # intended for desktop CI. Mobile CI exercises DiskAnn through the focused
@@ -71,3 +71,8 @@ foreach(CC_SRCS ${ALL_TEST_SRCS})
   db_test_force_load_core(${CC_TARGET})
   cc_test_suite(zvec ${CC_TARGET})
 endforeach()
+
+if(MSVC)
+  # collection_test.cc exceeds the standard COFF section limit on Windows ARM64.
+  target_compile_options(collection_test PRIVATE /bigobj)
+endif()

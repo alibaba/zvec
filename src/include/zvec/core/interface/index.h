@@ -143,8 +143,11 @@ class ZVEC_CORE_API Index {
   virtual int train();
 
   // The filter receives document IDs in concatenated source order. Key-mapped
-  // streamers cannot be merged as document rows.
-  // Merge source indexes into this index.
+  // streamers cannot be merged as document rows. Sources must expose values
+  // that the merge can decode. For HNSW RaBitQ with live rows, pass the
+  // original Flat index as the source. An HNSW RaBitQ target needs the
+  // original vectors in output ID order for nonempty graph construction.
+  //
   // Source borrowing contract for deferred-dump indexes (IVF, DiskANN): every
   // source must stay unmodified in the same open session from merge() until
   // publication completes (including across train() retries after a failed
@@ -160,7 +163,8 @@ class ZVEC_CORE_API Index {
   // TODO: static reduce
 
   // Write a document row, including a NULL reservation. Writable streamers
-  // require use_id_map=false for positional writes.
+  // require use_id_map=false for positional writes. Until merge trains
+  // a global quantizer, HNSW only accepts NULL reservations.
   virtual int add(const VectorData &vector, uint32_t doc_id);
 
   virtual int fetch(const uint32_t doc_id,
@@ -290,26 +294,20 @@ class ZVEC_CORE_API Index {
 
  protected:
   bool has_untrained_streamer_converter() const {
-    return !builder_ && converter_ && !reformer_;
-  }
-  core::IndexStreamer::Pointer current_empty_builder() const {
-    return pending_quantizer_training_ ? std::atomic_load(&empty_builder_)
-                                       : empty_builder_;
+    return !requires_trained_reader() && converter_ && !reformer_;
   }
   bool has_only_empty_slots() const {
-    return current_empty_builder() ||
-           (untrained_streamer_is_empty_ && has_untrained_streamer_converter());
+    return pending_quantizer_training_ || has_untrained_streamer_converter() ||
+           (requires_trained_reader() && is_trained_ &&
+            streamer_->vector_count() == 0);
   }
-  static int read_empty_slot_count(const core::IndexProvider::Pointer &provider,
-                                   uint32_t *slots);
+  static int read_empty_slot_count(
+      const core::IndexProvider::Pointer &provider, uint32_t *slots,
+      int nonempty_error = core::IndexError_Mismatch);
   int add_null(uint32_t doc_id);
-  int open_empty_builder(const core::IndexStorage::Pointer &storage);
-  int persist_empty_builder(uint32_t slots);
-
   std::string file_path_;
-  core::IndexStreamer::Pointer empty_builder_;
-  std::mutex pending_slot_mutex_;
 
+  void reset_query_contexts(bool enabled);
   bool init_context();
   core::IndexContext::Pointer &acquire_context();
 
@@ -332,8 +330,8 @@ class ZVEC_CORE_API Index {
 
    private:
     Index &index_;
-    core::IndexContext::Pointer diskann_;
-    core::IndexContext::Pointer *context_{&diskann_};
+    core::IndexContext::Pointer owned_;
+    core::IndexContext::Pointer *context_{&owned_};
     int status_{core::IndexError_Runtime};
     bool reusable_{false};
   };
@@ -341,10 +339,14 @@ class ZVEC_CORE_API Index {
  private:
   bool restore_before_open_{false};
 
-  struct DiskAnnContextRegistry;
-  struct ThreadDiskAnnContexts;
-  static ThreadDiskAnnContexts &thread_diskann_contexts();
-  std::shared_ptr<DiskAnnContextRegistry> diskann_contexts_;
+  bool is_diskann() const {
+    return param_.index_type == IndexType::kDiskAnn;
+  }
+
+  struct QueryContextRegistry;
+  struct ThreadQueryContexts;
+  static ThreadQueryContexts &thread_query_contexts();
+  std::shared_ptr<QueryContextRegistry> query_contexts_;
 
  protected:
   int reset_build_pipeline(const BaseIndexParam &param);
@@ -355,6 +357,13 @@ class ZVEC_CORE_API Index {
   int flush_if_reopening_same_file(const std::string &file_path);
   static int allocate_open_session(
       std::shared_ptr<std::atomic<bool>> *out) noexcept;
+  static int normalize_read_status(int status) noexcept {
+    if (status == core::IndexError_NoMemory ||
+        status == core::IndexError_Busy) {
+      return status;
+    }
+    return core::IndexError_Runtime;
+  }
   void commit_open_session(
       std::shared_ptr<std::atomic<bool>> next_session) noexcept;
   void end_open_session() noexcept;
@@ -386,10 +395,7 @@ class ZVEC_CORE_API Index {
 
   bool is_provider_ready() const noexcept {
     if (!is_open_) return false;
-    if (current_empty_builder()) return true;
-    if (!streamer_ || pending_quantizer_training_) {
-      return false;
-    }
+    if (!streamer_) return false;
     if (!is_trained_ && (requires_trained_reader() || buffered_input_ ||
                          dumped_counts_.has_value())) {
       return false;
@@ -398,10 +404,8 @@ class ZVEC_CORE_API Index {
   }
 
   bool is_trained_{false};
-  // Trained streaming quantizers open their empty target after merge training.
+  // A model-free graph accepts NULL slots until merge supplies training data.
   bool pending_quantizer_training_{false};
-  // Established at open. A missing decoder alone says nothing about live rows.
-  bool untrained_streamer_is_empty_{false};
   // Live vectors accepted into the in-memory build input.
   std::atomic<uint32_t> doc_cache_count_{0};
   struct DumpedCounts {

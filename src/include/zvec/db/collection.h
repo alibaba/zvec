@@ -61,6 +61,9 @@ class ZVEC_API Collection {
 
   virtual Status flush() = 0;
 
+  //! Sync pending records in the active WAL file without creating a checkpoint.
+  virtual Status sync_wal() = 0;
+
   virtual Result<std::string> path() const = 0;
 
   virtual Result<CollectionStats> stats() const = 0;
@@ -146,6 +149,24 @@ class ZVEC_API Collection {
   //! introspection and testing; not part of the stable public API.
   virtual Result<std::string> debug_get_hnsw_storage_mode(
       const std::string &column_name) const = 0;
+
+  // Request cancellation of the currently running optimize on this collection.
+  // Returns true if this request was accepted before publication began. An
+  // optimize that is still waiting for another maintenance operation is not
+  // running yet, so the request returns false and does not affect it. The
+  // optimize call waits for its build tasks and cleanup before returning
+  // CANCELLED. If removing an unpublished vector index file fails, a later
+  // optimize or writable open retries removal. Some steps notice the request
+  // only when they finish: sealing buffered writes, synchronous I/O, training
+  // or building an IVF, IVF_RABITQ or DiskANN index, and training the
+  // HNSW_RABITQ quantizer. Build tasks queued behind other work in the shared
+  // optimize thread pool can also delay the return. A completed seal is
+  // retained. An idle collection or a repeated request returns false. A
+  // subsequent optimize starts with a fresh cancellation state. The caller must
+  // keep the collection alive throughout the call.
+  virtual bool cancel_optimize() noexcept {
+    return false;
+  }
 };
 
 }  // namespace zvec

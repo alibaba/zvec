@@ -33,20 +33,26 @@
 //!   ZVEC_PERF_ITERATIONS  measured runs per bench    (default 30)
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <numeric>
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
+#include <zvec/ailego/logger/logger.h>
+#include "db/sqlengine/planner/optimizer.h"
 #include "db/sqlengine/sqlengine.h"
+#include "db/sqlengine/sqlengine_impl.h"
 #include "zvec/db/query_params.h"
 #include "zvec/db/schema.h"
 #include "recall_base.h"
+#include "test_helper.h"
 
 namespace zvec::sqlengine {
 namespace {
@@ -65,32 +71,52 @@ int64_t DocCount() {
 
 int Iterations() {
   if (const char *value = std::getenv("ZVEC_PERF_ITERATIONS")) {
-    return std::atoi(value);
+    return std::max(1, std::atoi(value));
   }
   return 30;
 }
 
+int MultiSegmentCount() {
+  if (const char *value = std::getenv("ZVEC_PERF_SEGMENTS")) {
+    return std::max(2, std::atoi(value));
+  }
+  return 16;
+}
+
+int64_t MultiSegmentDocsPerSeg() {
+  if (const char *value = std::getenv("ZVEC_PERF_MULTI_SEG_DOCS")) {
+    return std::max<int64_t>(1000, std::atoll(value));
+  }
+  return 2000;
+}
+
 // Executes fn once for warm-up, then measures repeated runs and prints a
 // one-line [PERF] report with latency percentiles and throughput.
-void RunBench(const std::string &name,
-              const std::function<Result<DocPtrList>()> &fn) {
+// Templated on callable so the returned Result<Container> is destroyed after
+// stopping the timer, preserving exact timing boundaries across containers.
+template <typename Fn>
+void RunBench(const std::string &name, Fn &&fn) {
   auto result = fn();  // warm-up also validates the query
   if (!result.has_value()) {
     std::printf("[PERF] %-34s | ERROR: %s\n", name.c_str(),
                 result.error().c_str());
+    ADD_FAILURE() << name << " warm-up failed: " << result.error().c_str();
     return;
   }
   const size_t rows = result.value().size();
 
+  const int iters = Iterations();
   std::vector<double> samples_us;
-  samples_us.reserve(Iterations());
-  for (int i = 0; i < Iterations(); ++i) {
+  samples_us.reserve(static_cast<size_t>(iters));
+  for (int i = 0; i < iters; ++i) {
     const auto start = std::chrono::steady_clock::now();
     auto r = fn();
     const auto end = std::chrono::steady_clock::now();
     if (!r.has_value()) {
       std::printf("[PERF] %-34s | ERROR on run %d: %s\n", name.c_str(), i,
                   r.error().c_str());
+      ADD_FAILURE() << name << " failed on run " << i << ": "
+                    << r.error().c_str();
       return;
     }
     samples_us.push_back(
@@ -443,6 +469,393 @@ TEST_F(FtsPerfBench, MatchWithInvertedFilter) {
   // mediumword only appears in docs whose id % 100 == 0, all of which have
   // tag = 0, so filter on tag = 0 keeps every match.
   RunBench("fts_match_plus_filter", fts_match("mediumword", "", "tag = 0"));
+}
+
+// ============================================================================
+// Multi-segment benchmarks (sealed IPC segments with heterogeneous stats)
+// ============================================================================
+
+class CountingSilentLogger final : public ailego::Logger {
+ public:
+  int init(const ailego::Params &) override {
+    return 0;
+  }
+  int cleanup() override {
+    return 0;
+  }
+  void log(int, const char *, int, const char *, va_list) override {
+    count_.fetch_add(1, std::memory_order_relaxed);
+  }
+  uint64_t count() const {
+    return count_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  std::atomic<uint64_t> count_{0};
+};
+
+class ScopedInfoLogger {
+ public:
+  ScopedInfoLogger()
+      : logger_(std::make_shared<CountingSilentLogger>()),
+        override_(logger_, ailego::Logger::LEVEL_INFO) {}
+  uint64_t count() const {
+    return logger_->count();
+  }
+
+ private:
+  std::shared_ptr<CountingSilentLogger> logger_;
+  ScopedLoggerOverride override_;
+};
+
+class MultiSegmentPerfBench : public ::testing::Test {
+ protected:
+  static constexpr uint32_t kDim = 32;
+
+  static void SetUpTestSuite() {
+    setup_ok_ = false;
+    dir_created_ = false;
+    if (!PerfEnabled()) {
+      return;
+    }
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    root_path_ = "./multi_seg_perf_bench_collection_" + std::to_string(ts);
+    FileHelper::RemoveDirectory(root_path_);
+    ASSERT_TRUE(FileHelper::CreateDirectory(root_path_));
+    dir_created_ = true;
+    build_schema();
+
+    const int num_segments = MultiSegmentCount();
+    const int64_t docs_per_seg = MultiSegmentDocsPerSeg();
+
+    const auto start = std::chrono::steady_clock::now();
+    segments_.reserve(static_cast<size_t>(num_segments));
+    for (int seg_idx = 0; seg_idx < num_segments; ++seg_idx) {
+      auto seg = create_and_seal_segment(seg_idx, docs_per_seg);
+      ASSERT_NE(seg, nullptr) << "failed to create segment " << seg_idx;
+      segments_.push_back(std::move(seg));
+    }
+    const auto end = std::chrono::steady_clock::now();
+    const double total_ms =
+        std::chrono::duration<double, std::milli>(end - start).count();
+    std::printf("[PERF] %-34s | segs=%2d docs=%6lld | total=%9.1fms\n",
+                "multi_seg_build_sealed", num_segments,
+                static_cast<long long>(num_segments * docs_per_seg), total_ms);
+    std::fflush(stdout);
+
+    engine_ = SQLEngine::create(std::make_shared<Profiler>());
+    setup_ok_ = (engine_ != nullptr);
+  }
+
+  static void TearDownTestSuite() {
+    segments_.clear();
+    engine_.reset();
+    schema_.reset();
+    if (dir_created_ && !root_path_.empty()) {
+      FileHelper::RemoveDirectory(root_path_);
+    }
+    dir_created_ = false;
+    setup_ok_ = false;
+    root_path_.clear();
+  }
+
+  void SetUp() override {
+    PERF_SKIP();
+    ASSERT_TRUE(setup_ok_) << "MultiSegmentPerfBench suite setup failed";
+  }
+
+  static std::string make_query_vector() {
+    std::vector<float> v(kDim);
+    for (uint32_t d = 0; d < kDim; ++d) {
+      v[d] = static_cast<float>(d + 1) * 0.1f;
+    }
+    std::string raw(v.size() * sizeof(float), '\0');
+    std::memcpy(raw.data(), v.data(), raw.size());
+    return raw;
+  }
+
+  static std::string build_complex_forward_filter() {
+    return "(age >= 10 and age <= 80) and "
+           "category in ('cat_0', 'cat_1', 'cat_2', 'cat_3', 'cat_4', "
+           "'cat_5', 'cat_6', 'cat_7', 'cat_8', 'cat_9', 'cat_10', "
+           "'cat_11', 'cat_12', 'cat_13', 'cat_14', 'cat_15') and "
+           "(id >= 0 or score > 10.0) and name != 'excluded_user'";
+  }
+
+  std::function<Result<DocPtrList>()> vector_query(const std::string &filter,
+                                                   int topk = 10) const {
+    const std::string qvec = make_query_vector();
+    return [qvec, filter, topk]() -> Result<DocPtrList> {
+      SearchQuery query;
+      query.topk_ = topk;
+      query.target_.field_name_ = "vec";
+      query.target_.set_vector(qvec);
+      query.filter_ = filter;
+      query.output_fields_ = {"id", "age", "category"};
+      return engine_->execute(schema_, query, segments_);
+    };
+  }
+
+  std::function<Result<DocPtrList>()> fts_query(const std::string &query_string,
+                                                const std::string &filter,
+                                                int topk = 10) const {
+    return [query_string, filter, topk]() -> Result<DocPtrList> {
+      SearchQuery query;
+      query.topk_ = topk;
+      query.target_.field_name_ = "content";
+      FtsClause fts;
+      fts.query_string_ = query_string;
+      query.target_.clause_ = fts;
+      query.filter_ = filter;
+      query.output_fields_ = {"id", "age", "category"};
+      return engine_->execute(schema_, query, segments_);
+    };
+  }
+
+  std::function<Result<DocPtrList>()> scalar_query(const std::string &filter,
+                                                   int topk = 100) const {
+    return [filter, topk]() -> Result<DocPtrList> {
+      SearchQuery query;
+      query.topk_ = topk;
+      query.filter_ = filter;
+      query.output_fields_ = {"id", "age", "category", "name"};
+      return engine_->execute(schema_, query, segments_);
+    };
+  }
+
+  std::function<Result<GroupResults>()> group_by_query(
+      const std::string &filter, uint32_t group_count = 5,
+      uint32_t topk_per_group = 3) const {
+    const std::string qvec = make_query_vector();
+    return
+        [qvec, filter, group_count, topk_per_group]() -> Result<GroupResults> {
+          GroupByVectorQuery gq;
+          gq.target_.field_name_ = "vec";
+          gq.target_.set_vector(qvec);
+          gq.filter_ = filter;
+          gq.group_by_field_name_ = "category";
+          gq.group_count_ = group_count;
+          gq.topk_per_group_ = topk_per_group;
+          gq.output_fields_ = {"id", "age", "category"};
+          return engine_->execute_group_by(schema_, gq, segments_);
+        };
+  }
+
+ private:
+  static void build_schema() {
+    auto invert_params = std::make_shared<InvertIndexParams>(true);
+    auto fts_params = std::make_shared<FtsIndexParams>(
+        "whitespace", std::vector<std::string>{"lowercase"}, "");
+    schema_ = std::make_shared<CollectionSchema>(
+        "multi_seg_perf_bench",
+        std::vector<FieldSchema::Ptr>{
+            std::make_shared<FieldSchema>("id", DataType::INT64, false),
+            std::make_shared<FieldSchema>("age", DataType::INT32, false),
+            std::make_shared<FieldSchema>("score", DataType::DOUBLE, false),
+            std::make_shared<FieldSchema>("category", DataType::STRING, false),
+            std::make_shared<FieldSchema>("name", DataType::STRING, false),
+            std::make_shared<FieldSchema>("invert_age", DataType::INT32, false,
+                                          invert_params),
+            std::make_shared<FieldSchema>("invert_tag", DataType::STRING, false,
+                                          invert_params),
+            std::make_shared<FieldSchema>("content", DataType::STRING, false,
+                                          fts_params),
+            std::make_shared<FieldSchema>(
+                "vec", DataType::VECTOR_FP32, kDim, false,
+                std::make_shared<FlatIndexParams>(MetricType::L2)),
+        });
+  }
+
+  static Segment::Ptr create_and_seal_segment(int seg_idx,
+                                              int64_t docs_per_seg) {
+    const std::string seg_dir = root_path_ + "/seg_" + std::to_string(seg_idx);
+    FileHelper::CreateDirectory(seg_dir);
+
+    auto id_map = IDMap::CreateAndOpen("ms_perf_" + std::to_string(seg_idx),
+                                       seg_dir + "/id_map", true, false);
+    if (!id_map) {
+      std::printf("[PERF] IDMap::CreateAndOpen failed for segment %d\n",
+                  seg_idx);
+      return nullptr;
+    }
+    auto delete_store =
+        std::make_shared<DeleteStore>("ms_perf_" + std::to_string(seg_idx));
+
+    Version v1;
+    v1.set_schema(*schema_);
+    v1.set_enable_mmap(true);
+    const std::string manifest_dir = seg_dir + "/manifest";
+    FileHelper::CreateDirectory(manifest_dir);
+    auto vm = VersionManager::Create(manifest_dir, v1);
+    if (!vm.has_value()) {
+      std::printf("[PERF] VersionManager::Create failed: %s\n",
+                  vm.error().c_str());
+      return nullptr;
+    }
+
+    const uint64_t base_doc_id =
+        static_cast<uint64_t>(seg_idx) * static_cast<uint64_t>(docs_per_seg);
+    SegmentOptions options;
+    options.read_only_ = false;
+    options.enable_mmap_ = true;
+    options.max_buffer_size_ = 4 * 1024 * 1024;
+
+    auto created = Segment::CreateAndOpen(
+        seg_dir, *schema_, static_cast<SegmentID>(seg_idx), base_doc_id, id_map,
+        delete_store, vm.value(), options);
+    if (!created.has_value()) {
+      std::printf("[PERF] Segment::CreateAndOpen failed: %s\n",
+                  created.error().c_str());
+      return nullptr;
+    }
+    auto seg = created.value();
+
+    std::vector<float> vec(kDim);
+    for (int64_t local = 0; local < docs_per_seg; ++local) {
+      const uint64_t gdoc = base_doc_id + static_cast<uint64_t>(local);
+      Doc doc;
+      doc.set_pk("pk_" + std::to_string(gdoc));
+      doc.set_doc_id(gdoc);
+      doc.set<int64_t>("id", static_cast<int64_t>(gdoc));
+      doc.set<int32_t>("age", static_cast<int32_t>(local % 100));
+      doc.set<double>("score", static_cast<double>(local % 100));
+      doc.set<std::string>("category", "cat_" + std::to_string(local % 20));
+      doc.set<std::string>("name", "user_" + std::to_string(local % 50));
+
+      // Heterogeneous invert_age distribution across segments for
+      // `invert_age >= 5`: even segments have 95% >= 5 (CDF estimate ~94% >=
+      // 90% threshold -> triggers invert->forward rewrite), odd segments have
+      // 5% >= 5 (stays on inverted index).
+      int32_t inv_age = 0;
+      if (seg_idx % 2 == 0) {
+        inv_age = static_cast<int32_t>(local % 100);
+      } else {
+        inv_age =
+            (local % 20 == 0) ? static_cast<int32_t>(50 + (local % 50)) : 0;
+      }
+      doc.set<int32_t>("invert_age", inv_age);
+      doc.set<std::string>("invert_tag", "tag_" + std::to_string(local % 10));
+
+      std::string content = "alpha beta";
+      if (local % 4 == 0) content += " gamma";
+      if (local % 5 == 0) content += " delta";
+      if (local % 20 == 0) content += " rare_token";
+      doc.set<std::string>("content", content);
+
+      for (uint32_t d = 0; d < kDim; ++d) {
+        vec[d] = static_cast<float>((local + d * 7 + seg_idx) % 64) * 0.05f;
+      }
+      doc.set<std::vector<float>>("vec", vec);
+
+      auto s = seg->insert(doc);
+      if (!s.ok()) {
+        std::printf("[PERF] seg->insert failed: %s\n", s.c_str());
+        return nullptr;
+      }
+    }
+
+    auto dump_status = seg->dump();
+    if (!dump_status.ok()) {
+      std::printf("[PERF] seg->dump failed: %s\n", dump_status.c_str());
+      return nullptr;
+    }
+    seg->remove_writing_forward_block();
+    auto meta = *seg->meta();
+    seg.reset();
+
+    SegmentOptions ro_options = options;
+    ro_options.read_only_ = true;
+    auto reopened = Segment::Open(seg_dir, *schema_, meta, id_map, delete_store,
+                                  vm.value(), ro_options);
+    if (!reopened.has_value()) {
+      std::printf("[PERF] Segment::Open failed: %s\n",
+                  reopened.error().c_str());
+      return nullptr;
+    }
+    return reopened.value();
+  }
+
+ protected:
+  static inline std::string root_path_;
+  static inline bool dir_created_{false};
+  static inline bool setup_ok_{false};
+  static inline CollectionSchema::Ptr schema_;
+  static inline std::vector<Segment::Ptr> segments_;
+  static inline SQLEngine::Ptr engine_;
+};
+
+TEST_F(MultiSegmentPerfBench, VectorNoFilter) {
+  RunBench("ms_vec_no_filter", vector_query(""));
+}
+
+TEST_F(MultiSegmentPerfBench, VectorComplexForwardFilter) {
+  RunBench("ms_vec_complex_fwd_filter",
+           vector_query(build_complex_forward_filter()));
+}
+
+TEST_F(MultiSegmentPerfBench, VectorHeterogeneousInvertFilter) {
+  const std::string filter = "invert_age >= 5 and age <= 80";
+  // Verify that the heterogeneous distribution actually triggers both
+  // rewritten (even segments) and non-rewritten (odd segments) plans.
+  auto impl = std::make_shared<SQLEngineImpl>(std::make_shared<Profiler>());
+  SearchQuery probe;
+  probe.topk_ = 10;
+  probe.target_.field_name_ = "vec";
+  probe.target_.set_vector(make_query_vector());
+  probe.filter_ = filter;
+  auto base_info = impl->build_query_info(schema_, probe, nullptr);
+  ASSERT_TRUE(base_info.has_value()) << base_info.error().c_str();
+  auto opt = InvertCondOptimizer::CreateInvertCondOptimizer(schema_.get());
+  size_t rewritten_count = 0;
+  size_t kept_invert_count = 0;
+  for (const auto &seg : segments_) {
+    auto info = base_info.value()->clone();
+    if (opt->optimize(seg.get(), info.get())) {
+      ++rewritten_count;
+    } else {
+      ++kept_invert_count;
+    }
+  }
+  ASSERT_GT(rewritten_count, 0u);
+  ASSERT_GT(kept_invert_count, 0u);
+
+  RunBench("ms_vec_hetero_invert_filter", vector_query(filter));
+}
+
+TEST_F(MultiSegmentPerfBench, FtsStructuredQueryNoFilter) {
+  RunBench(
+      "ms_fts_query_no_filter",
+      fts_query("(alpha OR beta) AND (gamma OR delta) AND rare_token", ""));
+}
+
+TEST_F(MultiSegmentPerfBench, FtsStructuredQueryWithComplexFilter) {
+  RunBench("ms_fts_query_complex_filter",
+           fts_query("(alpha OR beta) AND (gamma OR delta) AND rare_token",
+                     build_complex_forward_filter()));
+}
+
+TEST_F(MultiSegmentPerfBench, GroupByVectorWithComplexFilter) {
+  RunBench("ms_groupby_vec_complex_filter",
+           group_by_query(build_complex_forward_filter()));
+}
+
+TEST_F(MultiSegmentPerfBench, InvertScalarWithComplexFilter) {
+  RunBench("ms_invert_scalar_complex",
+           scalar_query("invert_tag = 'tag_0' and " +
+                        build_complex_forward_filter()));
+}
+
+TEST_F(MultiSegmentPerfBench, InvertScalarInfoLogOverhead) {
+  ScopedInfoLogger info_log;
+  RunBench("ms_invert_scalar_info_log_100",
+           scalar_query("invert_tag = 'tag_0'", 100));
+  RunBench("ms_invert_scalar_info_log_2000",
+           scalar_query("invert_tag = 'tag_0'", 2000));
+}
+
+TEST_F(MultiSegmentPerfBench, GroupByInfoLogOverhead) {
+  ScopedInfoLogger info_log;
+  RunBench("ms_groupby_info_log", group_by_query("invert_tag = 'tag_0'"));
 }
 
 }  // namespace zvec::sqlengine

@@ -15,7 +15,6 @@
 
 #include <utility>
 #include <zvec/core/framework/index_framework.h>
-#include "utility/document_slot_mapping.h"
 #include "diskann_read_memory.h"
 
 namespace zvec {
@@ -183,8 +182,7 @@ class DiskAnnEntity {
   virtual size_t slot_count() const {
     return doc_cnt();
   }
-  virtual int read_slot_id(size_t slot, diskann_id_t *id,
-                           LegacyDocumentSlotCursor &) const {
+  virtual int read_slot_id(size_t slot, diskann_id_t *id) const {
     if (!id) return IndexError_InvalidArgument;
     *id = kInvalidId;
     if (slot >= slot_count()) return IndexError_OutOfRange;
@@ -226,13 +224,8 @@ class DiskAnnEntity {
     return pq_meta_.chunk_num;
   }
 
-  //! Physical graph nodes, including deleted nodes in legacy indexes.
   uint64_t doc_cnt() const {
     return meta_header_.doc_cnt;
-  }
-
-  size_t vector_count() const {
-    return doc_cnt() - deleted_count_;
   }
 
   uint64_t *mutable_doc_cnt() {
@@ -273,7 +266,6 @@ class DiskAnnEntity {
   constexpr static uint32_t kRevision = 0U;
 
  protected:
-  size_t deleted_count_{0};
   DiskAnnMetaHeader meta_header_{};
   DiskAnnPqMeta pq_meta_{};
 };

@@ -352,6 +352,14 @@ class QueryInfo {
 
   bool is_filter_unsatisfiable() const;
 
+  //! Deep-copy mutable condition trees (search_cond, invert_cond, filter_cond,
+  //! post_invert_cond, post_filter_cond) and field-name containers so
+  //! per-segment optimization can mutate each copy independently.
+  //! Execution-time read-only descriptors (vector_cond_info, fts_cond_info,
+  //! group_by, query_fields elements, query_orderbys elements) are shared by
+  //! pointer and must not be mutated after analysis.
+  Ptr clone() const;
+
  private:
   QueryNode::Ptr search_cond_{nullptr};
 

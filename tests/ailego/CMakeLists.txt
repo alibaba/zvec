@@ -2,7 +2,7 @@
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 include(${PROJECT_ROOT_DIR}/cmake/option.cmake)
 
-file(GLOB_RECURSE ALL_TEST_SRCS *_test.cc)
+file(GLOB_RECURSE ALL_TEST_SRCS CONFIGURE_DEPENDS *_test.cc)
 
 # Exercise the process-wide cache singleton contract when both a host and a
 # component DSO embed zvec_ailego's static archive.  The storage layer relies

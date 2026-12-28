@@ -74,8 +74,6 @@ inline const std::string PARAM_HNSW_STREAMER_SCALING_FACTOR(
     "proxima.hnsw.streamer.scaling_factor");
 inline const std::string PARAM_HNSW_STREAMER_BRUTE_FORCE_THRESHOLD(
     "proxima.hnsw.streamer.brute_force_threshold");
-inline const std::string PARAM_HNSW_STREAMER_INITIAL_EMPTY_SLOTS(
-    "proxima.hnsw.streamer.initial_empty_slots");
 inline const std::string PARAM_HNSW_STREAMER_DOCS_HARD_LIMIT(
     "proxima.hnsw.streamer.docs_hard_limit");
 inline const std::string PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT(

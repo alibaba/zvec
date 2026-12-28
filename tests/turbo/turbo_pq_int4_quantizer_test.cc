@@ -1555,8 +1555,18 @@ TEST(PqInt4Quantizer, SymmetricBatchAndRestoredAdc) {
         }
       }
     }
-    // Deserialization deliberately omits the build-only SDC table. Verify
-    // its supported search path instead of calling SDC without that table.
+    // Restored models compare packed codes directly, without a pair table.
+    auto direct =
+        std::dynamic_pointer_cast<zvec::turbo::PqInt4Quantizer>(restored);
+    ASSERT_TRUE(direct);
+    auto symmetric = direct->sym_distance(codes[0].data(), qmeta);
+    ASSERT_TRUE(symmetric.valid());
+    for (const void *code : rows) {
+      const float expected =
+          original->calc_distance_dp_dp(code, codes[0].data());
+      EXPECT_NEAR(expected, symmetric(code),
+                  1e-5f * std::max(1.0f, std::fabs(expected)));
+    }
     auto query_iter = holder->create_iterator();
     ASSERT_TRUE(query_iter->is_valid());
     std::string lut(original->quantized_query_vector_length(), '\0');

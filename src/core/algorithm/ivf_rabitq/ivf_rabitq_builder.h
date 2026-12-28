@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
-
 #include <memory>
 #include <string>
 #include <vector>
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_meta.h>
 #include <zvec/core/interface/constants.h>
+#include "utility/document_slot_mapping.h"
 #include "ivf_rabitq_index_format.h"
 
 namespace zvec {
@@ -34,6 +34,7 @@ class RabitqConverter;
 class IvfRabitqBuilder : public IndexBuilder {
  public:
   size_t slot_count() const override {
+    if (auto slots = NullDocumentSlots(meta_)) return slots;
     return mapping_buf_.size();
   }
 

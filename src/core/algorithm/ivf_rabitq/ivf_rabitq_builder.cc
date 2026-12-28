@@ -392,6 +392,11 @@ int IvfRabitqBuilder::train(IndexThreads::Pointer threads,
     return IndexError_Runtime;
   }
 
+  if (IsNullDocumentRange(
+          holder, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS))) {
+    state_ = TRAINED;
+    return 0;
+  }
   ailego::ElapsedTime timer;
 
   // Create and configure RabitqConverter
@@ -493,6 +498,14 @@ int IvfRabitqBuilder::build(IndexThreads::Pointer threads,
     return IndexError_Runtime;
   }
 
+  if (IsNullDocumentRange(
+          holder, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS))) {
+    if (holder->slot_count() > UINT32_MAX) return IndexError_Overflow;
+    meta_.mutable_attributes()->set(
+        kNullDocumentSlots, static_cast<uint32_t>(holder->slot_count()));
+    state_ = BUILT;
+    return 0;
+  }
   if (!reformer_ || !reformer_->loaded()) {
     LOG_ERROR("Reformer not loaded");
     return IndexError_NoReady;
@@ -568,6 +581,11 @@ int IvfRabitqBuilder::dump(const IndexDumper::Pointer &dumper) {
   if (!dumper) {
     LOG_ERROR("Null dumper");
     return IndexError_InvalidArgument;
+  }
+
+  if (NullDocumentSlots(meta_)) {
+    meta_.set_builder("IvfRabitqBuilder", 0, params_);
+    return IndexHelper::SerializeToDumper(meta_, dumper.get());
   }
 
   ailego::ElapsedTime timer;

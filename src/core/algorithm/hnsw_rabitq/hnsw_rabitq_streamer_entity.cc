@@ -223,7 +223,7 @@ int HnswRabitqStreamerEntity::read_key(node_id_t id, key_t *key) const {
     LOG_ERROR("Read key failed, node_id=%u", id);
     return IndexError_ReadData;
   }
-  *key = key_map_.key_for_slot(id, *static_cast<const key_t *>(block.data()));
+  *key = *static_cast<const key_t *>(block.data());
   return 0;
 }
 
@@ -632,32 +632,30 @@ int HnswRabitqStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
     return ret;
   }
 
-  size_t size =
-      vec ? node_chunk->write(chunk_offset, vec, vector_size()) : vector_size();
-  if (ailego_unlikely(size != vector_size())) {
-    LOG_ERROR("Chunk write vec failed, ret=%zu", size);
-    return IndexError_WriteData;
+  if (vec) {
+    const size_t size = node_chunk->write(chunk_offset, vec, vector_size());
+    if (ailego_unlikely(size != vector_size())) {
+      LOG_ERROR("Chunk write vec failed, ret=%zu", size);
+      return IndexError_WriteData;
+    }
+    // A failed upper-layer allocation must leave a reserved slot empty.
+    if (int ret = add_upper_neighbor(level, id); ret != 0) return ret;
   }
 
-  size = node_chunk->write(chunk_offset + vector_size(), &key, sizeof(key_t));
+  const size_t size =
+      node_chunk->write(chunk_offset + vector_size(), &key, sizeof(key_t));
   if (ailego_unlikely(size != sizeof(key_t))) {
-    LOG_ERROR("Chunk write vec failed, ret=%zu", size);
+    LOG_ERROR("Chunk write key failed, ret=%zu", size);
     return IndexError_WriteData;
   }
-  //! level 0 neighbors is inited to zero by default
 
-  int ret = vec ? add_upper_neighbor(level, id) : 0;
-  if (ret != 0) {
-    return ret;
-  }
-
-  if (*mutable_doc_cnt() <= id) {
-    *mutable_doc_cnt() = id + 1;
+  if (id >= doc_cnt()) {
     chunk_offset += node_size();
     if (ailego_unlikely(node_chunk->resize(chunk_offset) != chunk_offset)) {
       LOG_ERROR("Chunk resize to %zu failed", chunk_offset);
       return IndexError_Runtime;
     }
+    *mutable_doc_cnt() = id + 1;
   }
 
   broker_->mark_dirty();

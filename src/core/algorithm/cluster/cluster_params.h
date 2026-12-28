@@ -23,6 +23,13 @@ inline const std::string GENERAL_CLUSTER_COUNT = "zvec.general.cluster.count";
 inline const std::string GENERAL_THREAD_COUNT =
     "zvec.general.cluster.thread_count";
 
+// Nonempty only for a build that opted in to Buffer Pool workspaces.
+inline const std::string CLUSTER_TRAINING_STORAGE_PATH =
+    "zvec.cluster.training.storage_path";
+// True when cluster workspaces should be charged against MemoryLimitPool.
+inline const std::string CLUSTER_BUDGET_WORKSPACE =
+    "zvec.cluster.budget_workspace";
+
 //! Optimize K-means
 inline const std::string OPTKMEANS_CLUSTER_COUNT =
     "zvec.optkmeans.cluster.count";

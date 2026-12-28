@@ -113,9 +113,7 @@ int IVFSearcher::load(IndexStorage::Pointer container,
   if (!entity_) {
     return IndexError_NoMemory;
   }
-  bool document_ids = false;
-  params_.get(PARAM_IVF_SEARCHER_DOCUMENT_IDS, &document_ids);
-  ret = entity_->load(container, document_ids);
+  ret = entity_->load(container);
   ivf_check_error_code(ret);
 
   // Restore from the persisted descriptor, including when an injected
@@ -227,7 +225,8 @@ int IVFSearcher::search_bf(
       ivf_check_error_code(ret);
     }
     entity->normalize(q, &heap);
-    ctx->topk_to_result(q);
+    ret = ctx->topk_to_result(q);
+    ivf_check_error_code(ret);
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
@@ -314,7 +313,8 @@ int IVFSearcher::search_impl(const void *query, const IndexQueryMeta &qmeta,
       ivf_check_error_code(ret);
     }
     entity->normalize(q, &heap);
-    ctx->topk_to_result(q);
+    ret = ctx->topk_to_result(q);
+    ivf_check_error_code(ret);
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
@@ -425,7 +425,8 @@ int IVFSearcher::search_many(const void *query, const IndexQueryMeta &qmeta,
       ret = entity->retrieve_keys(&heaps[q]);
       ivf_check_error_code(ret);
       entity->normalize(base + q, &heaps[q]);
-      ctx->topk_to_result(base + q, heaps[q]);
+      ret = ctx->topk_to_result(base + q, heaps[q]);
+      ivf_check_error_code(ret);
     }
   }
   return 0;
@@ -485,7 +486,7 @@ IndexProvider::Pointer IVFSearcher::create_provider() const {
   auto *provider = new (std::nothrow) IVFIndexProvider(
       (entity->has_orignal_feature() || entity->quantizer()) ? meta_
                                                              : entity->meta(),
-      entity, "IVFSearcher");
+      entity, "IVFSearcher", entity_->uses_buffer_pool());
   if (!provider) {
     LOG_ERROR("Failed to alloc IVFIndexProvider");
     return Provider::Pointer();

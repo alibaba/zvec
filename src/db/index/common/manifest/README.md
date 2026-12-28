@@ -108,9 +108,10 @@ counts values during its existing iterator passes, without an extra count scan.
 Builders preserve empty slots through their native mapping segments. There is
 no separate `IndexDocumentRange` segment. Search does not read the DB bitmap.
 
-An all-NULL column uses a Flat backing with invalid-key slots even when its
-declared index requires training. The sidecar is flushed and published before
-the manifest references the block.
+An all-NULL column keeps its declared index type after optimization. HNSW
+reserves slots without training. Batch builders store the document count in
+the index metadata and omit the model and vector payloads. The sidecar is
+flushed and published before the manifest references the block.
 
 Opening a nullable vector block without the manifest flag returns
 `NotSupported`, even if a sidecar exists or the user never inserted a NULL.

@@ -123,6 +123,9 @@ class ZVEC_AILEGO_API File {
   //! Close the local file
   void close();
 
+  //! Consume the handle and report deferred errors from the final close.
+  bool close_checked();
+
   //! Reset the file
   void reset();
 

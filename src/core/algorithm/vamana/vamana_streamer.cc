@@ -440,17 +440,17 @@ void VamanaStreamer::update_entry_point_to_medoid() {
   }
 }
 
-int VamanaStreamer::finalize_build() {
+int VamanaStreamer::finalize_build(const std::atomic<bool> *stop_flag) {
   if (!two_pass_build_enabled_) {
     return 0;
   }
 
   shared_mutex_.lock();
   AILEGO_DEFER([&]() { shared_mutex_.unlock(); });
-  return finalize_build_locked();
+  return finalize_build_locked(stop_flag);
 }
 
-int VamanaStreamer::finalize_build_locked() {
+int VamanaStreamer::finalize_build_locked(const std::atomic<bool> *stop_flag) {
   if (!two_pass_build_enabled_ || build_finalized_.load()) {
     return 0;
   }
@@ -489,7 +489,7 @@ int VamanaStreamer::finalize_build_locked() {
   ctx->update_dist_calculator_distance(add_distance_, add_batch_distance_);
 
   LOG_INFO("Vamana two-pass second graph pass: alpha=%.2f", alpha_);
-  ret = alg_->refine_graph(ctx.get(), alpha_);
+  ret = alg_->refine_graph(ctx.get(), alpha_, stop_flag);
   if (ret != 0) return ret;
   if (ctx->error()) {
     return IndexError_Runtime;
@@ -561,8 +561,10 @@ IndexProvider::Pointer VamanaStreamer::create_provider() const {
     LOG_ERROR("Clone VamanaEntity failed");
     return nullptr;
   }
-  return IndexProvider::Pointer(
-      new VamanaIndexProvider(meta_, entity, "VamanaStreamer"));
+  const bool budget_workspace =
+      entity_->storage_mode() == VamanaStorageMode::kBufferPool;
+  return IndexProvider::Pointer(new VamanaIndexProvider(
+      meta_, entity, "VamanaStreamer", budget_workspace));
 }
 
 void VamanaStreamer::prepare_write() {

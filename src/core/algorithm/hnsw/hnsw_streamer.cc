@@ -112,8 +112,11 @@ int HnswStreamer::RestoreQuantizer(
     return ret;
   }
 
-  auto segment = storage->get(HNSW_TURBO_QUANTIZER_SEG_ID);
-  if (quantizer->require_train() && (!segment || !segment->data_size())) {
+  const bool pending = NeedsTraining(quantized_meta);
+  if (pending && !quantizer->require_train()) return IndexError_InvalidFormat;
+  auto segment = pending ? nullptr : storage->get(HNSW_TURBO_QUANTIZER_SEG_ID);
+  if (!pending && quantizer->require_train() &&
+      (!segment || !segment->data_size())) {
     LOG_ERROR("Missing trained HNSW quantizer state");
     return IndexError_InvalidFormat;
   }
@@ -372,6 +375,7 @@ int HnswStreamer::cleanup() {
   }
 
   LOG_INFO("HnswStreamer cleanup");
+  training_storage_.reset();
 
   meta_.clear();
   metric_.reset();
@@ -529,20 +533,11 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
     return ret;
   }
   if (new_index) {
-    // Once IndexMeta exists, reopen uses the native graph. Materialize its
-    // previously committed NULL prefix before publishing that metadata.
-    uint32_t initial_slots = 0;
-    if (meta_.streamer_params().get(PARAM_HNSW_STREAMER_INITIAL_EMPTY_SLOTS,
-                                    &initial_slots) &&
-        initial_slots != 0) {
-      ret = entity_->add_vector_with_id(0, initial_slots - 1, nullptr);
-      if (ret != 0) return ret;
-    }
     if (!quantizer_ && !meta_.quantizer_name().empty()) {
       ret = RestoreQuantizer(stg_ref, meta_, &quantizer_);
       if (ret != 0) return ret;
     }
-    if (quantizer_) {
+    if (quantizer_ && !NeedsTraining(meta_)) {
       ret = DumpTurboQuantizerSegment(stg_ref, *quantizer_);
       if (ret != 0) return ret;
     }
@@ -561,11 +556,16 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
       LOG_ERROR("IndexMeta mismatch from the previous in index");
       return IndexError_Mismatch;
     }
+    if (NeedsTraining(index_meta))
+      meta_.mutable_attributes()->set(kPendingModel, true);
+    else
+      meta_.mutable_attributes()->erase(kPendingModel);
     if (!index_meta.quantizer_name().empty()) {
       meta_.set_quantizer(index_meta.quantizer_name(),
                           index_meta.quantizer_revision(),
                           index_meta.quantizer_params());
-      if (!quantizer_ || quantizer_->require_train()) {
+      if (!quantizer_ ||
+          (quantizer_->require_train() && !NeedsTraining(meta_))) {
         ret = RestoreQuantizer(stg_ref, meta_, &quantizer_);
         if (ret != 0) return ret;
       }
@@ -598,7 +598,10 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
     }
     // Read-only queries use ADC; the centroid-pair SDC table is only needed
     // for graph construction. Prepare it before admitting concurrent inserts.
-    if (!read_only) {
+    if (NeedsTraining(meta_)) {
+      if (!quantizer_->require_train()) return IndexError_InvalidFormat;
+      training_storage_ = stg_ref;
+    } else if (!read_only) {
       ret = quantizer_->prepare_build();
       if (ret != 0) return ret;
     }
@@ -802,6 +805,25 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
   return 0;
 }
 
+int HnswStreamer::train(IndexHolder::Pointer holder) {
+  std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
+  if (!training_storage_ || read_only_ || state_ != STATE_OPENED)
+    return IndexError_NoReady;
+  int ret = quantizer_->train(std::move(holder));
+  if (ret != 0) return ret;
+  ret = quantizer_->prepare_build();
+  if (ret != 0) return ret;
+  ret = DumpTurboQuantizerSegment(training_storage_, *quantizer_);
+  if (ret != 0) return ret;
+  auto trained = meta_;
+  trained.mutable_attributes()->erase(kPendingModel);
+  ret = entity_->set_index_meta(trained);
+  if (ret != 0) return ret;
+  meta_ = std::move(trained);
+  training_storage_.reset();
+  return 0;
+}
+
 bool HnswStreamer::lock_for_add() {
   if (shared_mutex_.try_lock_shared()) return true;
   // A checkpoint can finish while the insert waits. Dumps still reject
@@ -842,6 +864,7 @@ int HnswStreamer::close() {
     return ret;
   }
   stats_.clear();
+  training_storage_.reset();
   state_ = STATE_INITED;
 
   return 0;
@@ -877,7 +900,7 @@ int HnswStreamer::dump(const IndexDumper::Pointer &dumper) {
     LOG_ERROR("Failed to serialize meta into dumper.");
     return ret;
   }
-  if (quantizer_ && quantizer_->require_train()) {
+  if (quantizer_ && quantizer_->require_train() && !training_storage_) {
     std::string state;
     ret = quantizer_->serialize(&state);
     if (ret != 0) return ret;
@@ -958,8 +981,10 @@ IndexProvider::Pointer HnswStreamer::create_provider() const {
   }
   std::shared_ptr<const void> lifetime;
   entity_->retain_stable_data(&lifetime);
-  return Provider::Pointer(new HnswIndexProvider(meta_, entity, "HnswStreamer",
-                                                 std::move(lifetime)));
+  const bool budget_workspace =
+      entity_->storage_mode() == HnswStorageMode::kBufferPool;
+  return Provider::Pointer(new HnswIndexProvider(
+      meta_, entity, "HnswStreamer", budget_workspace, std::move(lifetime)));
 }
 
 void HnswStreamer::prepare_write() {
@@ -1013,6 +1038,7 @@ void HnswStreamer::bind_search_dist_space(HnswContext *ctx) const {
 int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
                                    const IndexQueryMeta &qmeta,
                                    IndexStreamer::Context::Pointer &context) {
+  if (training_storage_) return IndexError_NoReady;
   if (use_id_map_) return IndexError_Unsupported;
   if (id == kInvalidNodeId) return IndexError_InvalidArgument;
   if (read_only_) return IndexError_Unsupported;
@@ -1117,6 +1143,7 @@ int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
 int HnswStreamer::add_impl(uint64_t pkey, const void *query,
                            const IndexQueryMeta &qmeta,
                            IndexStreamer::Context::Pointer &context) {
+  if (training_storage_) return IndexError_NoReady;
   if (read_only_) return IndexError_Unsupported;
   if (!use_id_map_) return IndexError_Unsupported;
   if (pkey == kInvalidKey) return IndexError_InvalidArgument;

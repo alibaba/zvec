@@ -16,6 +16,7 @@
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/ailego/utility/type_helper.h>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
 
 namespace zvec {
@@ -66,7 +67,8 @@ static inline void ConvertSphericalInjection(const T1 *src, size_t dim,
 /*! MIPS Holder (Float)
  */
 class MipsConverterHolder : public IndexHolder,
-                            public SequentialIteratorHolder {
+                            public SequentialIteratorHolder,
+                            public virtual BudgetedInputPolicy {
  public:
   /*! MIPS Holder Iterator
    */
@@ -182,6 +184,10 @@ class MipsConverterHolder : public IndexHolder,
     return front_->multipass();
   }
 
+  bool budget_workspace() const override {
+    return ShouldBudgetWorkspace(front_.get());
+  }
+
   //! Create a new iterator
   IndexHolder::Iterator::Pointer create_iterator() override {
     IndexHolder::Iterator::Pointer iter = front_->create_iterator();
@@ -220,7 +226,8 @@ class MipsConverterHolder : public IndexHolder,
 /*! MIPS Holder (Forced Half Float)
  */
 class MipsConverterForcedHalfHolder : public IndexHolder,
-                                      public SequentialIteratorHolder {
+                                      public SequentialIteratorHolder,
+                                      public virtual BudgetedInputPolicy {
  public:
   /*! MIPS Holder Iterator
    */
@@ -336,6 +343,10 @@ class MipsConverterForcedHalfHolder : public IndexHolder,
     return front_->multipass();
   }
 
+  bool budget_workspace() const override {
+    return ShouldBudgetWorkspace(front_.get());
+  }
+
   //! Create a new iterator
   IndexHolder::Iterator::Pointer create_iterator() override {
     IndexHolder::Iterator::Pointer iter = front_->create_iterator();
@@ -375,7 +386,8 @@ class MipsConverterForcedHalfHolder : public IndexHolder,
 /*! MIPS Holder (Half Float)
  */
 class MipsConverterHalfHolder : public IndexHolder,
-                                public SequentialIteratorHolder {
+                                public SequentialIteratorHolder,
+                                public virtual BudgetedInputPolicy {
  public:
   /*! MIPS Holder Iterator
    */
@@ -489,6 +501,10 @@ class MipsConverterHalfHolder : public IndexHolder,
   //! Retrieve if it can multi-pass
   bool multipass() const override {
     return front_->multipass();
+  }
+
+  bool budget_workspace() const override {
+    return ShouldBudgetWorkspace(front_.get());
   }
 
   //! Create a new iterator

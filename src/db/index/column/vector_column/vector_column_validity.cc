@@ -52,8 +52,6 @@ Status VectorColumnIndexer::insert_null(uint32_t doc_id) {
     return Status::InvalidArgument("Vector row ID is out of range");
   if (doc_id < row_count_)
     return Status::InvalidArgument("Vector rows must be appended");
-  auto status = ensure_empty_index();
-  if (!status.ok()) return status;
   if (index->add({core_interface::NullVector{}}, doc_id) != 0)
     return Status::InternalError("Failed to allocate NULL vector document");
   null_rows_.addRange(row_count_, uint64_t{doc_id} + 1);

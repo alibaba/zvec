@@ -16,6 +16,7 @@
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_searcher.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "utility/budgeted_input_policy.h"
 #include "utility/entity_vector_iterator.h"
 #include "utility/live_vector_count.h"
 #include "vamana_entity.h"
@@ -23,12 +24,15 @@
 namespace zvec {
 namespace core {
 
-class VamanaIndexProvider : public IndexProvider {
+class VamanaIndexProvider : public StorageBackedIndexProvider {
  public:
   VamanaIndexProvider(const IndexMeta &meta,
                       const VamanaEntity::Pointer &entity,
-                      const std::string &owner)
-      : meta_(meta), entity_(entity), owner_class_(owner) {}
+                      const std::string &owner, bool budget_workspace)
+      : StorageBackedIndexProvider(budget_workspace),
+        meta_(meta),
+        entity_(entity),
+        owner_class_(owner) {}
 
   VamanaIndexProvider(const VamanaIndexProvider &) = delete;
   VamanaIndexProvider &operator=(const VamanaIndexProvider &) = delete;

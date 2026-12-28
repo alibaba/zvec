@@ -21,6 +21,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/interface/index_param.h>
 #include <zvec/turbo/turbo.h>
+#include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
 #include "../metric/metric_params.h"
 
@@ -248,7 +249,8 @@ class UniformUint7Converter : public IndexConverter {
  private:
   //! IndexHolder that applies uniform uint7 quantization on-the-fly
   class UniformUint7Holder : public IndexHolder,
-                             public SequentialIteratorHolder {
+                             public SequentialIteratorHolder,
+                             public virtual BudgetedInputPolicy {
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -329,6 +331,10 @@ class UniformUint7Converter : public IndexConverter {
 
     size_t count() const override {
       return front_->count();
+    }
+
+    bool budget_workspace() const override {
+      return ShouldBudgetWorkspace(front_.get());
     }
 
     size_t dimension() const override {

@@ -24,15 +24,17 @@ namespace zvec::core {
 // Lloyd and K-MC2 access block layout only through the context. Keep blocks
 // row-major so Turbo can scan them without transposing inside the hot loop.
 // Centroid accumulation, convergence and spherical normalization stay intact.
-template <typename T, bool InnerProduct = false>
+template <typename T, bool InnerProduct = false, bool Budgeted = false>
 class TurboKmeansContext
-    : public std::conditional_t<InnerProduct,
-                                turbo::NumericalInnerProductKmeansContext<T>,
-                                turbo::NumericalKmeansContext<T>> {
+    : public std::conditional_t<
+          InnerProduct,
+          turbo::NumericalInnerProductKmeansContext<T, 32, Budgeted>,
+          turbo::NumericalKmeansContext<T, 32, Budgeted>> {
  public:
-  using Base = std::conditional_t<InnerProduct,
-                                  turbo::NumericalInnerProductKmeansContext<T>,
-                                  turbo::NumericalKmeansContext<T>>;
+  using Base = std::conditional_t<
+      InnerProduct, turbo::NumericalInnerProductKmeansContext<T, 32, Budgeted>,
+      turbo::NumericalKmeansContext<T, 32, Budgeted>>;
+  using BudgetedContext = TurboKmeansContext<T, InnerProduct, true>;
   using Base::Base;
   using Base::BatchCount;
 

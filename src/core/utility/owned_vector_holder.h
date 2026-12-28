@@ -31,7 +31,8 @@ class OwnedVectorHolder final : public IndexHolder, public StableVectorHolder {
  public:
   using Pointer = std::shared_ptr<OwnedVectorHolder>;
 
-  static int CopyFrom(const IndexHolder::Pointer &source, Pointer *output) {
+  static int CopyFrom(const IndexHolder::Pointer &source, Pointer *output,
+                      bool budget_policy = false) {
     if (!source || !output || source->element_size() == 0) {
       return IndexError_InvalidArgument;
     }
@@ -40,8 +41,8 @@ class OwnedVectorHolder final : public IndexHolder, public StableVectorHolder {
     if (count > std::numeric_limits<size_t>::max() / bytes) {
       return IndexError_NoMemory;
     }
-    auto snapshot =
-        std::shared_ptr<OwnedVectorHolder>(new OwnedVectorHolder(*source));
+    auto snapshot = std::shared_ptr<OwnedVectorHolder>(
+        new OwnedVectorHolder(*source, budget_policy));
     auto &storage = *snapshot->storage_;
     storage.values.reserve(count * bytes);
     storage.keys.reserve(count);
@@ -89,6 +90,12 @@ class OwnedVectorHolder final : public IndexHolder, public StableVectorHolder {
     *lifetime = storage_;
     return 0;
   }
+  bool budget_workspace() const override {
+    return budget_policy_;
+  }
+  bool budget_borrowed_tables() const override {
+    return budget_policy_;
+  }
 
  private:
   struct Storage {
@@ -119,14 +126,16 @@ class OwnedVectorHolder final : public IndexHolder, public StableVectorHolder {
     size_t position_{0};
   };
 
-  explicit OwnedVectorHolder(const IndexHolder &source)
+  OwnedVectorHolder(const IndexHolder &source, bool budget_policy)
       : dimension_(source.dimension()),
         data_type_(source.data_type()),
-        element_size_(source.element_size()) {}
+        element_size_(source.element_size()),
+        budget_policy_(budget_policy) {}
 
   size_t dimension_;
   IndexMeta::DataType data_type_;
   size_t element_size_;
+  bool budget_policy_{false};
   std::shared_ptr<Storage> storage_{std::make_shared<Storage>()};
 };
 

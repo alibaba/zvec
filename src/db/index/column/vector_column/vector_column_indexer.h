@@ -142,20 +142,14 @@ class VectorColumnIndexer {
       std::vector<uint64_t> *candidates = nullptr) const;
   Status load_nulls(const vector_column_params::ReadOptions &options);
   Status flush_nulls();
-  Status ensure_empty_index();
-  Status recreate_empty_index(bool use_empty_flat);
   bool has_vector(uint32_t row) const;
-  bool all_null() const {
-    return null_rows_.cardinality() == row_count_;
-  }
   // protected:
   //  virtual bool init_proxima_params() = 0;
 
   // proxima or other engine index param like VSAGE
   // build proxima index
   Status create_proxima_index(
-      const vector_column_params::ReadOptions &read_options,
-      bool use_empty_flat);
+      const vector_column_params::ReadOptions &read_options);
 
  protected:
   friend ProximaEngineHelper;
@@ -175,8 +169,6 @@ class VectorColumnIndexer {
   uint32_t row_count_{0};
   bool nulls_dirty_{false};
   bool read_only_{false};
-  bool use_mmap_{true};
-  bool empty_flat_index_{false};
 };
 
 

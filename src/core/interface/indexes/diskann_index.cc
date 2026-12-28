@@ -222,11 +222,7 @@ int DiskAnnIndex::open(const std::string &file_path,
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     if (!streamer_) return core::IndexError_Runtime;
-    ret = open_empty_builder(storage);
-    if (ret == core::IndexError_NoExist) {
-      ret = streamer_->open(storage);
-      if (ret == 0) empty_builder_.reset();
-    }
+    ret = streamer_->open(storage);
     if (ret != 0) {
       LOG_ERROR("Failed to open streamer, path: %s", next_path.c_str());
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
@@ -276,8 +272,6 @@ int DiskAnnIndex::train() try {
     if (ret != 0) return ret;
     ret = generate_holder();
     if (ret != 0) return ret;
-    if (holder_->count() == 0 && holder_->slot_count() != 0)
-      return persist_empty_builder(holder_->slot_count());
     ret = builder_->train(holder_);
     const int read_status = buffered_input_ ? buffered_input_->status() : 0;
     if (read_status != 0) return read_status;
@@ -322,7 +316,7 @@ int DiskAnnIndex::dump_and_open() {
               buffered_input_ ? buffered_input_->status() : 0;
           if (read_status != 0) return read_status;
           if (dump_ret != 0) return dump_ret;
-          if (converter_) {
+          if (builder_->stats().dumped_count() && converter_) {
             dump_ret = converter_->dump(dumper);
             if (dump_ret != 0) return dump_ret;
           }
@@ -355,7 +349,7 @@ int DiskAnnIndex::dump_and_open() {
   if (!streamer_) return core::IndexError_NoReady;
   ret = streamer_->open(storage_);
   if (ret != 0) return ret;
-  if (reformer_) {
+  if (streamer_->vector_count() && reformer_) {
     ret = reformer_->load(storage_);
     if (ret != 0) return ret;
   }
@@ -391,7 +385,7 @@ int DiskAnnIndex::_prepare_for_search(
     return core::IndexError_Unsupported;
   }
 
-  if (empty_builder_) return 0;
+  if (!context) return 0;
   context->set_topk(diskann_search_param->topk);
   context->set_fetch_vector(diskann_search_param->fetch_vector);
   if (diskann_search_param->filter) {
@@ -439,7 +433,6 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
   if (ret != 0) return ret;
   committed = true;
   previous_builder.reset();
-  if (empty_builder_) return 0;
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
   // The merge reads its supplied sources. Retain accepted direct input

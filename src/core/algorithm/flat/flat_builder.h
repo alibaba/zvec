@@ -15,6 +15,7 @@
 
 #include <memory>
 #include <numeric>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_helper.h>
 #include "flat_utility.h"
@@ -72,6 +73,16 @@ class FlatBuilder : public IndexBuilder {
   const IndexBuilder::Stats &stats() const override {
     return stats_;
   }
+
+ protected:
+  using Keys = ailego::ConditionalBudgetedVector<uint64_t>;
+
+  //! Dump index keys
+  int write_keys(const Keys &keys, IndexDumper *dumper);
+
+  //! Dump index keys mapping
+  int write_mapping(const Keys &keys, IndexDumper *dumper);
+
 
  private:
   int init_impl(const IndexMeta &meta, const ailego::Params &params,

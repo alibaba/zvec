@@ -20,12 +20,15 @@
 #include <sys/uio.h>
 #include <cerrno>
 #endif
+#include <filesystem>
+#include <utility>
 #include <zvec/ailego/hash/crc32c.h>
 #include "db/common/file_helper.h"
 #include "db/common/typedef.h"
 
 namespace zvec {
 
+std::atomic<uint64_t> LocalWalFile::total_sync_count_{0};
 
 namespace {
 
@@ -76,6 +79,19 @@ int LocalWalFile::open(const WalOptions &options) {
   std::lock_guard<std::mutex> lock(file_mutex_);
   if (file_.is_valid() || (options.create_new && options.read_only)) return -1;
 
+#ifndef _WIN32
+  // Keep the original directory even if a relative WAL path later resolves
+  // elsewhere. A reopened WAL may have survived a process exit before syncing.
+  ailego::File directory;
+  if (!options.read_only) {
+    const auto parent =
+        ailego::FileHelper::PathFromUtf8(wal_path_).parent_path();
+    if (!directory.open(parent.empty() ? "." : parent.c_str(), true)) {
+      WLOG_ERROR("Cannot open WAL parent directory");
+      return -1;
+    }
+  }
+#endif
   if (options.create_new) {
     if (!file_.create_exclusive(wal_path_.c_str())) {
       WLOG_ERROR("Cannot create WAL");
@@ -101,24 +117,81 @@ int LocalWalFile::open(const WalOptions &options) {
   }
   read_only_ = options.read_only;
   max_docs_wal_flush_ = options.max_docs_wal_flush;
-  docs_count_ = 0;
+#ifndef _WIN32
+  parent_directory_ = std::move(directory);
+#endif
+  interval_ = std::chrono::milliseconds(options.sync_interval_ms);
+  appended_ = file_size_ > sizeof(WalHeader) ? 1 : 0;
+  synced_ = 0;
+  stopping_ = false;
+  removed_ = false;
+  sync_failed_ = false;
+  deadline_ = !read_only_ && interval_.count() && appended_
+                  ? Clock::now() + interval_
+                  : Clock::time_point::max();
+  if (!read_only_ && interval_.count()) {
+    try {
+      worker_ = std::thread(&LocalWalFile::sync_loop, this);
+    } catch (const std::system_error &e) {
+      WLOG_ERROR("Cannot start WAL sync worker: %s", e.what());
+      const auto identity = file_.identity();
+      file_.close();
+      parent_directory_.close();
+      if (options.create_new) {
+        ailego::File::DeleteIfSame(wal_path_, identity);
+      }
+      return -1;
+    }
+  }
   return 0;
 }
 
 int LocalWalFile::close() {
-  std::lock_guard<std::mutex> lock(file_mutex_);
-  if (!file_.is_valid()) return -1;
-  file_.close();
-  return 0;
+  return close_file(false);
 }
 
 int LocalWalFile::remove() {
-  std::lock_guard<std::mutex> lock(file_mutex_);
-  if (read_only_) return -1;
-  file_.close();
-  if (FileHelper::FileExists(wal_path_) && !FileHelper::RemoveFile(wal_path_)) {
-    WLOG_ERROR("Cannot remove WAL");
+  return close_file(true);
+}
+
+int LocalWalFile::close_file(bool remove_file) {
+  {
+    std::lock_guard lock(file_mutex_);
+    if (remove_file && removed_) {
+      return 0;
+    }
+    if ((remove_file && read_only_) || (!remove_file && !file_.is_valid()) ||
+        (file_.is_valid() && stopping_)) {
+      return -1;
+    }
+    stopping_ = true;
+    wakeup_.notify_all();
+  }
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+  std::unique_lock lock(file_mutex_);
+  wakeup_.wait(lock, [this] { return !syncing_; });
+  if (file_.is_valid()) {
+    file_.close();
+    parent_directory_.close();
+    WLOG_INFO("Wal close success");
+  }
+  if (sync_failed_) {
     return -1;
+  }
+  if (remove_file) {
+    if (!FileHelper::RemoveFile(wal_path_)) {
+      std::error_code ec;
+      const auto path = ailego::FileHelper::PathFromUtf8(wal_path_);
+      if (std::filesystem::symlink_status(path, ec).type() !=
+          std::filesystem::file_type::not_found) {
+        WLOG_ERROR("Failed to remove WAL: %s", wal_path_.c_str());
+        return -1;
+      }
+    }
+    removed_ = true;
+    WLOG_INFO("Wal remove success.");
   }
   return 0;
 }
@@ -128,20 +201,76 @@ bool LocalWalFile::has_record() {
   return file_.is_valid() && file_size_ > sizeof(WalHeader);
 }
 
-int LocalWalFile::flush() {
-  std::lock_guard<std::mutex> lock(file_mutex_);
-  if (!file_.is_valid() || read_only_ || state_ == State::FAILED) return -1;
-  return sync_file();
+bool LocalWalFile::sync_file(ailego::File &file) {
+#ifdef _WIN32
+  return file.flush();
+#else
+  do {
+    errno = 0;
+    if (file.flush()) {
+      return true;
+    }
+  } while (errno == EINTR);
+  return false;
+#endif
 }
 
-int LocalWalFile::sync_file() {
-  if (!file_.flush()) {
-    WLOG_ERROR("Cannot flush WAL");
-    state_ = State::FAILED;
+int LocalWalFile::flush() {
+  std::unique_lock lock(file_mutex_);
+  if (!file_.is_valid()) {
     return -1;
   }
-  docs_count_ = 0;
-  return 0;
+  const auto target = appended_;
+  lock.unlock();
+  return sync(target);
+}
+
+int LocalWalFile::sync(uint64_t target) {
+  std::unique_lock lock(file_mutex_);
+  wakeup_.wait(lock, [&] {
+    return !syncing_ || synced_ >= target || sync_failed_ || stopping_;
+  });
+  if (state_ == State::FAILED || read_only_ ||
+      (!file_.is_valid() && !removed_)) {
+    return -1;
+  }
+  // A pinned, retired handle can still acknowledge a previously synced prefix.
+  if (synced_ >= target) {
+    return 0;
+  }
+  if (!file_.is_valid() || stopping_ || target > appended_) {
+    return -1;
+  }
+  const auto before_sync = appended_;
+  syncing_ = true;
+  // Appends during I/O start their own deadline. Only acknowledge this prefix.
+  deadline_ = Clock::time_point::max();
+  lock.unlock();
+  const bool file_synced = sync_file(file_);
+  bool directory_synced = true;
+  if (file_synced && parent_directory_.is_valid()) {
+    // A file fsync alone does not persist its entry in the directory.
+    directory_synced = sync_file(parent_directory_);
+    parent_directory_.close();
+  }
+  lock.lock();
+  syncing_ = false;
+  if (!file_synced || !directory_synced) {
+    state_ = State::FAILED;
+    sync_failed_ = true;
+  }
+  const bool success = state_ != State::FAILED;
+  if (success) {
+    synced_ = before_sync;
+    total_sync_count_.fetch_add(1, std::memory_order_relaxed);
+  }
+  lock.unlock();
+  wakeup_.notify_all();
+  if (!file_synced || !directory_synced) {
+    WLOG_ERROR("%s sync failed",
+               directory_synced ? "WAL" : "WAL parent directory");
+  }
+  return success ? 0 : -1;
 }
 
 int LocalWalFile::append(std::string_view data) {
@@ -152,8 +281,10 @@ int LocalWalFile::append(std::string_view data) {
   const RecordHeader header{static_cast<uint32_t>(data.size()),
                             ailego::Crc32c::Hash(data.data(), data.size(), 0)};
 
-  std::lock_guard<std::mutex> lock(file_mutex_);
-  if (!file_.is_valid() || read_only_ || state_ == State::FAILED) return -1;
+  std::unique_lock lock(file_mutex_);
+  if (!file_.is_valid() || read_only_ || stopping_ || state_ == State::FAILED) {
+    return -1;
+  }
   if (state_ != State::APPENDING && start_append() != 0) return -1;
 
   if (!WriteRecord(file_, header, data)) {
@@ -168,8 +299,16 @@ int LocalWalFile::append(std::string_view data) {
     return -1;
   }
   file_size_ += sizeof(header) + data.size();
-  if (max_docs_wal_flush_ && ++docs_count_ == max_docs_wal_flush_) {
-    return sync_file();
+  ++appended_;
+  if (interval_.count() && deadline_ == Clock::time_point::max()) {
+    deadline_ = Clock::now() + interval_;
+    wakeup_.notify_all();
+  }
+  // A zero document threshold disables count-based sync.
+  if (max_docs_wal_flush_ && appended_ - synced_ >= max_docs_wal_flush_) {
+    const auto target = appended_;
+    lock.unlock();
+    return sync(target);
   }
   return 0;
 }
@@ -201,9 +340,28 @@ int LocalWalFile::start_append() {
   return 0;
 }
 
+void LocalWalFile::sync_loop() {
+  std::unique_lock lock(file_mutex_);
+  while (!stopping_ && state_ != State::FAILED) {
+    if (deadline_ == Clock::time_point::max()) {
+      wakeup_.wait(lock);
+    } else if (Clock::now() < deadline_) {
+      const auto deadline = deadline_;
+      wakeup_.wait_until(lock, deadline);
+    } else {
+      const auto target = appended_;
+      lock.unlock();
+      sync(target);
+      lock.lock();
+    }
+  }
+}
+
 int LocalWalFile::prepare_for_read() {
   std::lock_guard<std::mutex> lock(file_mutex_);
-  if (!file_.is_valid() || state_ == State::FAILED) return -1;
+  if (!file_.is_valid() || stopping_ || state_ == State::FAILED) {
+    return -1;
+  }
   return start_read();
 }
 
@@ -223,7 +381,7 @@ int LocalWalFile::start_read() {
 
 Result<std::optional<std::string>> LocalWalFile::next() {
   std::lock_guard<std::mutex> lock(file_mutex_);
-  if (!file_.is_valid() || state_ != State::READING) {
+  if (!file_.is_valid() || stopping_ || state_ != State::READING) {
     return tl::make_unexpected(
         Status::InternalError("WAL is not ready for reading"));
   }

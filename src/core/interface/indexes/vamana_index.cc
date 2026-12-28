@@ -33,7 +33,7 @@ int VamanaIndex::merge(const std::vector<Index::Pointer> &indexes,
     LOG_ERROR("Failed to access Vamana streamer for two-pass build");
     return core::IndexError_Runtime;
   }
-  ret = vamana_streamer->finalize_build();
+  ret = vamana_streamer->finalize_build(options.stop_flag);
   if (ret != 0) {
     LOG_ERROR("Failed to finalize Vamana two-pass build, err: %s",
               core::IndexError::What(ret));

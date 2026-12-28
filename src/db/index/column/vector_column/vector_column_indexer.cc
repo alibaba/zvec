@@ -31,16 +31,14 @@ Status VectorColumnIndexer::open(
   if (index != nullptr) {
     return Status::InvalidArgument("Index already opened");
   }
-  use_mmap_ = read_options.use_mmap;
 
   // TODO: pass read_options to proxima index
   if (engine_name_ == "proxima") {
-    // The bitmap identifies an all-NULL Flat backing before core opens it.
     if (!read_options.create_new) {
       auto status = load_nulls(read_options);
       if (!status.ok()) return status;
     }
-    auto status = create_proxima_index(read_options, !read_options.create_new);
+    auto status = create_proxima_index(read_options);
     if (!status.ok()) return status;
     if (read_options.create_new) {
       status = load_nulls(read_options);
@@ -59,18 +57,9 @@ Status VectorColumnIndexer::open(
 }
 
 Status VectorColumnIndexer::create_proxima_index(
-    const vector_column_params::ReadOptions &read_options,
-    bool use_empty_flat) {
-  FieldSchema storage_field(field_schema_);
-  empty_flat_index_ = use_empty_flat && has_null_bitmap() && all_null();
-  if (empty_flat_index_) {
-    auto params = std::dynamic_pointer_cast<VectorIndexParams>(
-        field_schema_.index_params());
-    storage_field.set_index_params(
-        std::make_shared<FlatIndexParams>(params->metric_type()));
-  }
+    const vector_column_params::ReadOptions &read_options) {
   auto index_param_result =
-      ProximaEngineHelper::convert_to_engine_index_param(storage_field);
+      ProximaEngineHelper::convert_to_engine_index_param(field_schema_);
   if (!index_param_result.has_value()) {
     return Status::InvalidArgument(index_param_result.error().message());
   }
@@ -100,8 +89,6 @@ Status VectorColumnIndexer::flush() {
   if (index == nullptr) {
     return Status::InvalidArgument("Index not opened");
   }
-  auto status = ensure_empty_index();
-  if (!status.ok()) return status;
 
   if (0 != index->flush()) {
     return Status::InternalError("Failed to flush index");
@@ -117,37 +104,12 @@ Status VectorColumnIndexer::close() {
     return Status::InvalidArgument("Index not opened");
   }
 
-  auto status = ensure_empty_index();
-  if (!status.ok()) return status;
-  status = flush_nulls();
+  auto status = flush_nulls();
   if (!status.ok()) return status;
   if (0 != index->close()) {
     return Status::InternalError("Failed to close index");
   }
   index.reset();
-  return Status::OK();
-}
-
-Status VectorColumnIndexer::ensure_empty_index() {
-  if (has_null_bitmap() && all_null() && !read_only_ && !empty_flat_index_) {
-    return recreate_empty_index(true);
-  }
-  return Status::OK();
-}
-
-Status VectorColumnIndexer::recreate_empty_index(bool use_empty_flat) {
-  if (index->close() != 0)
-    return Status::InternalError("Failed to close empty index");
-  index.reset();
-  if (FileHelper::FileExists(index_file_path_) &&
-      !FileHelper::RemoveFile(index_file_path_))
-    return Status::InternalError("Failed to replace empty vector index");
-  auto status = create_proxima_index({use_mmap_, true}, use_empty_flat);
-  if (!status.ok()) return status;
-  if (row_count_ &&
-      index->add({core_interface::NullVector{}}, row_count_ - 1) != 0)
-    return Status::InternalError(
-        "Failed to restore empty vector document range");
   return Status::OK();
 }
 
@@ -185,13 +147,10 @@ Status VectorColumnIndexer::merge(
 
   auto engine_filter =
       ProximaEngineHelper::convert_to_engine_filter(filter.get());
-  core_interface::MergeOptions engine_options{merge_options.write_concurrency,
-                                              merge_options.pool};
   roaring::Roaring merged_nulls = null_rows_;
   uint32_t merged_rows = row_count_;
   if (has_null_bitmap()) {
     uint64_t source_offset = 0;
-    size_t added_vectors = 0;
     // Evaluate the document filter once. Core consumes this stable snapshot
     // when assigning IDs over the complete ranges, including NULL tails.
     auto dropped = std::make_shared<roaring::Roaring64Map>();
@@ -205,10 +164,7 @@ Status VectorColumnIndexer::merge(
         }
         if (merged_rows == UINT32_MAX)
           return Status::InvalidArgument("Too many vector rows to merge");
-        if (source->has_vector(row))
-          ++added_vectors;
-        else
-          merged_nulls.add(merged_rows);
+        if (!source->has_vector(row)) merged_nulls.add(merged_rows);
         ++merged_rows;
       }
       source_offset += rows;
@@ -217,33 +173,19 @@ Status VectorColumnIndexer::merge(
       engine_filter->set(
           [dropped](uint64_t row) { return dropped->contains(row); });
     }
-    if (added_vectors == 0) {
-      if (merged_rows > row_count_) {
-        auto status = ensure_empty_index();
-        if (!status.ok()) return status;
-        if (index->add({core_interface::NullVector{}}, merged_rows - 1) != 0)
-          return Status::InternalError(
-              "Failed to append NULL vector documents");
-      }
-      if (index->get_doc_count() != merged_rows)
-        return Status::InternalError("NULL vector merge lost document slots");
-      null_rows_ = std::move(merged_nulls);
-      row_count_ = merged_rows;
-      nulls_dirty_ = true;
-      return Status::OK();
-    }
-    if (empty_flat_index_) {
-      auto status = recreate_empty_index(false);
-      if (!status.ok()) return status;
-    }
+    if (merged_rows == row_count_) return Status::OK();
   }
   std::vector<core_interface::Index::Pointer> engine_indexers;
   for (const auto &source : indexers) {
     if (source->index_file_path() == index_file_path()) continue;
     engine_indexers.push_back(source->index);
   }
-  if (index->merge(engine_indexers, *engine_filter, engine_options) != 0)
-    return Status::InternalError("Failed to merge index");
+  const int ret = index->merge(engine_indexers, *engine_filter, merge_options);
+  if (merge_options.stop_flag &&
+      merge_options.stop_flag->load(std::memory_order_relaxed)) {
+    return Status::Cancelled();
+  }
+  if (ret != 0) return Status::InternalError("Failed to merge index");
   if (has_null_bitmap()) {
     if (index->get_doc_count() != merged_rows)
       return Status::InternalError("Vector merge lost document slots");
@@ -267,10 +209,6 @@ Status VectorColumnIndexer::insert(
   auto engine_vector_data =
       ProximaEngineHelper::convert_to_engine_vector(vector_data, is_sparse_);
   if (!engine_vector_data) return engine_vector_data.error();
-  if (empty_flat_index_) {
-    auto status = recreate_empty_index(false);
-    if (!status.ok()) return status;
-  }
   if (has_null_bitmap() && doc_id > row_count_ &&
       index->add({core_interface::NullVector{}}, doc_id - 1) != 0)
     return Status::InternalError("Failed to allocate skipped vector documents");
@@ -330,18 +268,13 @@ VectorColumnIndexer::acquire_search_indexes(
                      std::vector<uint64_t> *keys) -> Status {
     std::shared_lock lock(column.nulls_mutex_);
     if (!column.index) return Status::InvalidArgument("Index not opened");
-    if (column.has_null_bitmap()) {
-      // Appends may replace an all-NULL backing. Only nonempty backings
-      // escape this lock and those remain in place until merge or close.
-      if (column.all_null()) return Status::OK();
-      if (keys) {
-        auto is_missing = [&](uint64_t row) {
-          return row > UINT32_MAX || !column.has_vector(row);
-        };
-        keys->erase(std::remove_if(keys->begin(), keys->end(), is_missing),
-                    keys->end());
-        if (keys->empty()) return Status::OK();
-      }
+    if (keys && column.has_null_bitmap()) {
+      auto is_missing = [&](uint64_t row) {
+        return row > UINT32_MAX || !column.has_vector(row);
+      };
+      keys->erase(std::remove_if(keys->begin(), keys->end(), is_missing),
+                  keys->end());
+      if (keys->empty()) return Status::OK();
     }
     backing = column.index;
     return Status::OK();

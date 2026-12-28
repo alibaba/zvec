@@ -62,16 +62,11 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
           std::nullopt);
     }
 
-    auto table = self->segment_->fetch(self->fetched_columns_, indices);
-    if (!table) {
-      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::UnknownError("fetch table failed"));
-    }
-    auto batch = table->CombineChunksToBatch();
+    auto batch =
+        self->segment_->fetch_record_batch(self->fetched_columns_, indices);
     if (!batch.ok()) {
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::ExecutionError("combine chunks to batch failed:",
-                                        batch.status().ToString()));
+          batch.status());
     }
     cp::ExecBatch exec_batch(*batch.ValueUnsafe());
     return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(

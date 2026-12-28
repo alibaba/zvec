@@ -97,6 +97,23 @@ class MemStoreTest : public testing::Test {
   std::shared_ptr<MemForwardStore> store_;
 };
 
+TEST_F(MemStoreTest, ScanReportsConversionFailure) {
+  ASSERT_TRUE(store_->insert(CreateDoc(1)).ok());
+  // Force FromRecordBatches to reject the saved batch and the live cache.
+  auto batch = store_->convert_to_record_batch();
+  ASSERT_TRUE(batch.ok());
+  auto partial = (*batch)->SelectColumns({0});
+  ASSERT_TRUE(partial.ok());
+  store_->batches_.push_back(*partial);
+  auto reader = store_->scan({"age"});
+  store_->batches_.clear();
+  ASSERT_NE(reader, nullptr);
+  ASSERT_EQ(reader->schema()->field(0)->name(), "age");
+  RecordBatchPtr out;
+  EXPECT_TRUE(reader->ReadNext(&out).IsInvalid());
+  EXPECT_EQ(out, nullptr);
+}
+
 // A failed checkpoint must retain its buffers and propagate the I/O error.
 TEST_F(MemStoreTest, ClosePropagatesFlushAndFooterFailures) {
   class FailingWriter : public ChunkedFileWriter {

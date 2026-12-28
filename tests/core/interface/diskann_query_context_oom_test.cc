@@ -251,12 +251,34 @@ TEST_P(QueryContextOomTest, DiskAnnReadersReleaseFailedContexts) {
   auto streamer = core::IndexFactory::CreateStreamer("DiskAnnStreamer");
   ASSERT_NE(nullptr, searcher);
   ASSERT_NE(nullptr, streamer);
+  // The serialized PQ string must be freed before the indexer clones the
+  // entity. Assigning an empty string can retain its allocation on libstdc++.
+  auto segment =
+      searcher_storage->get(core::DiskAnnEntity::kDiskAnnPqMetaSegmentId);
+  ASSERT_TRUE(segment);
+  ASSERT_GT(segment->data_size(), sizeof(core::DiskAnnPqMeta));
+  const size_t bytes = segment->data_size() - sizeof(core::DiskAnnPqMeta);
+  // Windows DiskANN rejects loads with retained FileReadStorage segments.
+  segment.reset();
+  const size_t allocation = std::string(bytes, '\0').capacity() + 1;
+  auto check_load = [&](auto load) {
+    AllocationProbe attempt{allocation, 0};
+    attempt.next_size = sizeof(core::DiskAnnSearcherEntity);
+    {
+      probe = &attempt;
+      const auto reset = ailego::ScopeGuard::Make([] { probe = nullptr; });
+      ASSERT_EQ(0, load());
+    }
+    EXPECT_TRUE(attempt.released_before_next);
+  };
   ASSERT_EQ(0, searcher->init(ailego::Params{}));
-  ASSERT_EQ(0, searcher->load(searcher_storage, nullptr));
+  ASSERT_NO_FATAL_FAILURE(
+      check_load([&] { return searcher->load(searcher_storage, nullptr); }));
   core::IndexMeta meta(core::IndexMeta::DataType::DT_FP32, 1);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
   ASSERT_EQ(0, streamer->init(meta, ailego::Params{}));
-  ASSERT_EQ(0, streamer->open(streamer_storage));
+  ASSERT_NO_FATAL_FAILURE(
+      check_load([&] { return streamer->open(streamer_storage); }));
 
   const core::IndexQueryMeta query_meta(core::IndexMeta::DataType::DT_FP32, 1);
   const float query = 256.0F;

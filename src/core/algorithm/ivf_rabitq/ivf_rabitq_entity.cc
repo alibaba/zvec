@@ -33,9 +33,7 @@
 namespace zvec {
 namespace core {
 
-int IvfRabitqEntity::load(IndexStorage::Pointer storage, bool document_ids,
-                          bool *has_out_of_range_keys) {
-  if (has_out_of_range_keys) *has_out_of_range_keys = false;
+int IvfRabitqEntity::load(IndexStorage::Pointer storage) {
   if (!storage) {
     LOG_ERROR("Invalid storage for IvfRabitqEntity::load");
     return IndexError_InvalidArgument;
@@ -151,7 +149,7 @@ int IvfRabitqEntity::load(IndexStorage::Pointer storage, bool document_ids,
   }
   keys_ = reinterpret_cast<const uint64_t *>(keys_block_.data());
 
-  ret = load_key_order_mapping(storage, document_ids, has_out_of_range_keys);
+  ret = load_key_order_mapping(storage);
   if (ret != 0) {
     return ret;
   }
@@ -237,13 +235,13 @@ int IvfRabitqEntity::get_vector_by_key(
 int IvfRabitqEntity::key_to_id(uint64_t key, uint32_t *id) const {
   *id = UINT32_MAX;
   if (key == UINT64_MAX) return 0;
-  if (mapping_count() > total_vector_count()) {
-    return key < mapping_count() ? read_mapping(key, id) : 0;
+  if (slot_count() > total_vector_count()) {
+    return key < slot_count() ? read_mapping(key, id) : 0;
   }
   if (!keys_ || !mapping_) return IndexError_InvalidFormat;
 
   size_t start = 0;
-  size_t end = live_vector_count();
+  size_t end = total_vector_count();
   while (start < end) {
     size_t rank = start + (end - start) / 2;
     uint32_t local_id;
@@ -344,16 +342,12 @@ int IvfRabitqEntity::read_mapping(size_t rank, uint32_t *id) const {
       mapping_->fetch(rank * sizeof(*id), id, sizeof(*id)) != sizeof(*id)) {
     return IndexError_ReadData;
   }
-  if (*id == UINT32_MAX && mapping_count() > total_vector_count()) return 0;
+  if (*id == UINT32_MAX && slot_count() > total_vector_count()) return 0;
   return *id < total_vector_count() ? 0 : IndexError_InvalidFormat;
 }
 
-int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage,
-                                            bool document_ids,
-                                            bool *has_out_of_range_keys) {
+int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage) {
   mapping_.reset();
-  legacy_slot_count_ = 0;
-  deleted_count_ = 0;
 
   if (header_.total_vector_count == 0) {
     return 0;
@@ -381,15 +375,7 @@ int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage,
     return ValidateDocumentSlotMapping(*mapping_, total_vector_count(), keys_,
                                        nullptr);
   }
-  return ReadCompactDocumentSpan(
-      *storage, total_vector_count(), document_ids,
-      [this](size_t rank, uint64_t *key) {
-        uint32_t id;
-        const int ret = read_mapping(rank, &id);
-        if (ret == 0) *key = get_key(id);
-        return ret;
-      },
-      &deleted_count_, &legacy_slot_count_, has_out_of_range_keys);
+  return 0;
 }
 
 int IvfRabitqEntity::init_data_layout() {
@@ -561,7 +547,6 @@ int IvfRabitqEntity::search_cluster_impl(uint32_t cluster_id,
           continue;
         }
         uint64_t key = cur_keys[offset + i];
-        if (key == UINT64_MAX) continue;
         if constexpr (HasFilter) {
           if ((*filter)(key)) {
             continue;
@@ -581,7 +566,6 @@ int IvfRabitqEntity::search_cluster_impl(uint32_t cluster_id,
       for (uint32_t i = 0; i < batch_size; ++i) {
         if (low_dist[i] < distk) {
           uint64_t key = cur_keys[offset + i];
-          if (key == UINT64_MAX) continue;
           if constexpr (HasFilter) {
             if ((*filter)(key)) {
               continue;
@@ -657,7 +641,6 @@ int IvfRabitqEntity::search_cluster_group_by_impl(
 
     for (uint32_t i = 0; i < batch_size; ++i) {
       const uint64_t key = keys[offset + i];
-      if (key == UINT64_MAX) continue;
       if constexpr (HasFilter) {
         if ((*filter)(key)) {
           continue;

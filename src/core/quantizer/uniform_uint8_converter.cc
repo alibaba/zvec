@@ -22,6 +22,7 @@
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/interface/index_param.h>
+#include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
 #include "../metric/metric_params.h"
 
@@ -234,7 +235,8 @@ class UniformUint8Converter : public IndexConverter {
   }
 
   class UniformUint8Holder : public IndexHolder,
-                             public SequentialIteratorHolder {
+                             public SequentialIteratorHolder,
+                             public virtual BudgetedInputPolicy {
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -315,6 +317,10 @@ class UniformUint8Converter : public IndexConverter {
 
     bool multipass() const override {
       return holder_->multipass();
+    }
+
+    bool budget_workspace() const override {
+      return ShouldBudgetWorkspace(holder_.get());
     }
 
     IndexHolder::Iterator::Pointer create_iterator() override {

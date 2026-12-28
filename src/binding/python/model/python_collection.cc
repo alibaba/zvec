@@ -54,6 +54,9 @@ inline void throw_if_error(const Status &status) {
       throw py::key_error(status.message());
     case StatusCode::INVALID_ARGUMENT:
       throw py::value_error(status.message());
+    case StatusCode::CANCELLED:
+      PyErr_SetString(PyExc_InterruptedError, status.c_str());
+      throw py::error_already_set();
     case StatusCode::INTERNAL_ERROR:
     case StatusCode::ALREADY_EXISTS:
     case StatusCode::NOT_SUPPORTED:
@@ -207,6 +210,15 @@ void ZVecPyCollection::bind_ddl_methods(
              }
              throw_if_error(status);
            })
+      .def("SyncWal",
+           [](Collection &self) {
+             Status status;
+             {
+               py::gil_scoped_release release;
+               status = self.sync_wal();
+             }
+             throw_if_error(status);
+           })
       .def("Flush", [](Collection &self) {
         Status status;
         {
@@ -237,6 +249,7 @@ void ZVecPyCollection::bind_ddl_methods(
              }
              throw_if_error(status);
            })
+      .def("CancelOptimize", &Collection::cancel_optimize)
       .def("Optimize", [](Collection &self, const OptimizeOptions &options) {
         Status status;
         {

@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_trainer.h>
 
@@ -30,6 +31,14 @@ class StratifiedClusterTrainer : public IndexTrainer {
 
   //! Destructor
   ~StratifiedClusterTrainer() override = default;
+
+  // Borrow only while this trainer owns the published tree.
+  const IndexCluster::CentroidList &centroids() const {
+    return centroids_;
+  }
+  bool budgeted() const {
+    return centroid_memory_.bytes() != 0;
+  }
 
  protected:
   //! Initialize Trainer
@@ -67,6 +76,7 @@ class StratifiedClusterTrainer : public IndexTrainer {
   uint32_t thread_count_{0u};
   bool cluster_auto_tuning_{false};
   IndexCluster::Pointer cluster_{};
+  ailego::MemoryReservation centroid_memory_;
   IndexCluster::CentroidList centroids_{};
 
   uint32_t suggest_centriod_cnt_{0u};

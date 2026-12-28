@@ -21,7 +21,6 @@
 #include <exception>
 #include <new>
 #include <vector>
-#include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_storage.h>
 
@@ -29,6 +28,32 @@ namespace zvec::core {
 
 // A batch index records whether its keys can be used as document IDs.
 inline constexpr char kExternalVectorKeys[] = "external_vector_keys";
+
+// A batch index with no postings needs only its document span in IndexMeta.
+// This attribute is explicit: missing codebooks or posting segments are errors.
+inline constexpr char kNullDocumentSlots[] = "null_document_slots";
+
+inline bool IsNullDocumentRange(const IndexHolder::Pointer &holder,
+                                bool document_ids) {
+  return document_ids && holder && holder->count() == 0 &&
+         holder->slot_count() != 0;
+}
+
+inline uint32_t NullDocumentSlots(const IndexMeta &meta) {
+  return meta.attributes().get_as_uint32(kNullDocumentSlots);
+}
+
+inline int ValidateNullDocumentRange(const IndexMeta &meta,
+                                     const IndexMeta &configured,
+                                     const char *builder) {
+  if (!NullDocumentSlots(meta)) return IndexError_InvalidFormat;
+  if (meta.builder_name() != builder ||
+      meta.data_type() != configured.data_type() ||
+      meta.dimension() != configured.dimension() ||
+      meta.metric_name() != configured.metric_name())
+    return IndexError_Mismatch;
+  return 0;
+}
 
 // Native providers rebuild live postings. Document providers and holders that
 // explicitly declare a span retain the empty rows as well.
@@ -38,6 +63,27 @@ inline size_t BuilderSlotCount(const IndexHolder &holder, bool document_ids) {
   const auto count = holder.count();
   return count == size_t(-1) ? 0 : count;
 }
+
+// An implicit range has no on-disk mapping and never exposes a payload.
+class NullSlotIterator final : public IndexHolder::Iterator {
+ public:
+  explicit NullSlotIterator(uint32_t slots) : remaining_(slots) {}
+  const void *data() const override {
+    return nullptr;
+  }
+  bool is_valid() const override {
+    return remaining_ != 0;
+  }
+  uint64_t key() const override {
+    return UINT64_MAX;
+  }
+  void next() override {
+    if (remaining_) --remaining_;
+  }
+
+ private:
+  uint32_t remaining_;
+};
 
 // Map each populated row to its posting after a builder reorders the vectors.
 inline int BuildDocumentSlotMapping(const uint64_t *keys, size_t count,
@@ -54,73 +100,6 @@ inline int BuildDocumentSlotMapping(const uint64_t *keys, size_t count,
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
 }
-
-// Compact legacy mappings sort deleted postings after all live keys.
-template <class ReadOrderedKey>
-int ReadCompactDocumentSpan(IndexStorage &storage, size_t count,
-                            bool document_ids, ReadOrderedKey read_key,
-                            size_t *deleted_count, size_t *document_span,
-                            bool *has_out_of_range_keys) {
-  *document_span = 0;
-  *deleted_count = 0;
-  if (count == 0) return 0;
-
-  uint64_t last;
-  int ret = read_key(count - 1, &last);
-  if (ret != 0) return ret;
-  if (last == UINT64_MAX) {
-    size_t first = 0, end = count - 1;
-    while (first < end) {
-      const size_t mid = first + (end - first) / 2;
-      uint64_t key;
-      ret = read_key(mid, &key);
-      if (ret != 0) return ret;
-      if (key == UINT64_MAX)
-        end = mid;
-      else
-        first = mid + 1;
-    }
-    *deleted_count = count - first;
-    if (!document_ids || first == 0) return 0;
-    ret = read_key(first - 1, &last);
-    if (ret != 0) return ret;
-  }
-  if (!document_ids) return 0;
-  if (last >= UINT32_MAX) {
-    // These keys are usable in native reads but cannot identify document rows.
-    if (has_out_of_range_keys) *has_out_of_range_keys = true;
-    return 0;
-  }
-  if (*deleted_count || last >= count) {
-    // Only infer missing rows when the writer did not declare external keys.
-    IndexMeta meta;
-    ret = IndexHelper::DeserializeFromStorage(&storage, &meta);
-    if (ret != 0 && ret != IndexError_NoExist) return ret;
-    if (!meta.attributes().get_as_bool(kExternalVectorKeys))
-      *document_span = std::max(count, static_cast<size_t>(last + 1));
-  }
-  return 0;
-}
-
-// Slot iterators advance monotonically. Keep the next live legacy posting so
-// a long gap only compares against its key, without another storage read.
-class LegacyDocumentSlotCursor {
- public:
-  template <class ReadOrderedKey>
-  int read(size_t slot, size_t live, ReadOrderedKey read_key, uint32_t *id) {
-    while (rank_ < live && (next_id_ == UINT32_MAX || next_key_ < slot)) {
-      int ret = read_key(rank_++, &next_id_, &next_key_);
-      if (ret != 0) return ret;
-    }
-    *id = next_key_ == slot ? next_id_ : UINT32_MAX;
-    return 0;
-  }
-
- private:
-  size_t rank_{0};
-  uint32_t next_id_{UINT32_MAX};
-  uint64_t next_key_{UINT64_MAX};
-};
 
 // Every live slot must map back to its own document key exactly once.
 // Sequential reads keep long NULL tails cheap even with the page cache off.

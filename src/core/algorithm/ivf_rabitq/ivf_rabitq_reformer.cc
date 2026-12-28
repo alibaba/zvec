@@ -436,6 +436,13 @@ int IvfRabitqReformer::create_query_state(const float *query,
   // Rotate query
   state->rotated_query.resize(impl_->padded_dim);
   impl_->rotator->rotate(query, state->rotated_query.data());
+  // RaBitQ-Library throws when it prepares a lookup table from non-finite
+  // values. Rotation can overflow, so check its output and not the input.
+  if (!std::all_of(state->rotated_query.begin(), state->rotated_query.end(),
+                   [](float value) { return std::isfinite(value); })) {
+    LOG_ERROR("Query is not finite after rotation");
+    return IndexError_InvalidArgument;
+  }
   state->query_norm_sq =
       std::inner_product(query, query + impl_->dimension, query, 0.0f);
 

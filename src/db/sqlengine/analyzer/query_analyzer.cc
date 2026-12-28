@@ -161,24 +161,39 @@ Result<QueryInfo::Ptr> QueryAnalyzer::analyze(const CollectionSchema &schema,
           Status::InvalidArgument("group by not "
                                   "support order by forward"));
     }
-    auto forward_field = schema.get_forward_field(group->group_by_field);
+    auto forward_field = validate_group_by_field(schema, group->group_by_field);
     if (!forward_field) {
-      return tl::make_unexpected(Status::InvalidArgument(
-          group->group_by_field, "not defined in schema"));
+      return tl::make_unexpected(forward_field.error());
     }
-    if (forward_field->is_array_type()) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("group by fields "
-                                  "should not be array data type"));
-    }
-    if (forward_field->is_vector_field()) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("group by fields "
-                                  "should not be vector data type"));
-    }
-    query_info->set_group_by_schema_ptr(forward_field);
+    query_info->set_group_by_schema_ptr(forward_field.value());
   }
   return query_info;
+}
+
+Result<const FieldSchema *> QueryAnalyzer::validate_group_by_field(
+    const CollectionSchema &schema, const std::string &group_by_field) {
+  auto forward_field = schema.get_forward_field(group_by_field);
+  if (!forward_field) {
+    return tl::make_unexpected(
+        Status::InvalidArgument(group_by_field, "not defined in schema"));
+  }
+  if (forward_field->is_array_type()) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("group by fields "
+                                "should not be array data type"));
+  }
+  if (forward_field->is_vector_field()) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("group by fields "
+                                "should not be vector data type"));
+  }
+  if (forward_field->data_type() == DataType::BINARY ||
+      forward_field->data_type() == DataType::UNDEFINED) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("group by fields "
+                                "do not support binary or undefined type"));
+  }
+  return forward_field;
 }
 
 Result<QueryInfo::Ptr> QueryAnalyzer::create_queryinfo_from_sqlinfo(

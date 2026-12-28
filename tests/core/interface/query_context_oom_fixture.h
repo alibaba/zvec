@@ -25,6 +25,8 @@ struct AllocationProbe {
   bool refused_filter{false};
   bool destroyed_context{false};
   bool destroyed_filter{false};
+  size_t next_size{0};
+  bool released_before_next{false};
 };
 
 thread_local AllocationProbe *probe = nullptr;
@@ -40,6 +42,9 @@ void *operator new(std::size_t size) {
   if (!ptr) throw std::bad_alloc();
   if (probe && !probe->context && size == probe->context_size) {
     probe->context = ptr;
+  } else if (probe && probe->context && size == probe->next_size) {
+    probe->released_before_next = probe->destroyed_context;
+    probe->next_size = 0;
   }
   return ptr;
 }

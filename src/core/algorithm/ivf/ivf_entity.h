@@ -16,6 +16,7 @@
 #include <string_view>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_framework.h>
 #include "ivf_distance_calculator.h"
 #include "ivf_index_format.h"
@@ -43,12 +44,17 @@ class IVFEntity {
   IVFEntity &operator=(const IVFEntity &) = delete;
 
   //! load the index from container
-  virtual int load(const IndexStorage::Pointer &container,
-                   bool document_ids = false,
-                   bool *has_out_of_range_keys = nullptr);
+  virtual int load(const IndexStorage::Pointer &container);
 
   //! Prepare the posting distance once per query, after centroid selection.
   int bind_query(const void *query, const IndexQueryMeta &qmeta);
+
+  //! Drop the query LUT or packed encoding before the context goes idle.
+  void reset_query() {
+    query_distance_ = {};
+    packed_query_ = {};
+    query_encoding_ = {};
+  }
 
   const turbo::DistanceImpl &query_distance() const {
     return query_distance_;
@@ -115,23 +121,21 @@ class IVFEntity {
   //! Retrieve the primary keys by local id in heap
   int retrieve_keys(IndexDocumentHeap *heap) const {
     for (auto &it : heap->mutable_container()) {
-      uint64_t key = this->get_key(it.index());
-      if (key == kInvalidKey) {
+      IndexStorage::MemoryBlock data;
+      const auto *key = get_keys(it.index(), 1, data);
+      if (!key) return keys_->read_error();
+      if (*key == kInvalidKey) {
         return IndexError_ReadData;
       }
-      it.set_key(key);
+      it.set_key(*key);
     }
 
     return 0;
   }
 
-  //! Compact posting count, including legacy deleted postings.
+  //! Compact posting count, excluding NULL slots.
   size_t vector_count() const {
     return header_.total_vector_count;
-  }
-
-  size_t live_vector_count() const {
-    return vector_count() - deleted_count_;
   }
 
   //! Retrieve the inverted list count
@@ -152,6 +156,11 @@ class IVFEntity {
   //! Retrieve IndexMeta of the inverted index
   const IndexMeta &meta() const {
     return meta_;
+  }
+
+  //! True when the backing storage uses the shared BufferPool.
+  bool uses_buffer_pool() const noexcept {
+    return container_ && container_->vec_buffer_pool() != nullptr;
   }
 
   //! Retrieve a block of vectors
@@ -224,22 +233,11 @@ class IVFEntity {
 
   //! Addressable slots, including NULL gaps.
   size_t slot_count() const {
-    return legacy_slot_count_ ? legacy_slot_count_ : mapping_count();
-  }
-  int slot_to_id(size_t slot, uint32_t *id) const;
-
-  //! Test whether the sorted-rank to local-id mapping is available.
-  bool has_key_order_mapping() const {
-    return mapping_ != nullptr;
-  }
-
-  size_t key_order_mapping_count(bool include_empty) const {
-    return include_empty ? slot_count() : mapping_count() - deleted_count_;
+    return mapping_ ? mapping_->data_size() / sizeof(uint32_t) : 0;
   }
 
   //! Fetch a range of sorted slots. Copying avoids retaining transient reads.
-  size_t get_key_order_mapping(size_t rank, uint32_t *out, size_t count,
-                               bool include_empty = true) const;
+  size_t get_key_order_mapping(size_t rank, uint32_t *out, size_t count) const;
 
   //! Retrieve vector by local id
   int get_vector(size_t id, IndexStorage::MemoryBlock &block) const;
@@ -414,11 +412,7 @@ class IVFEntity {
 
   //! Distinguish missing keys from storage read failures.
   int key_to_id(uint64_t key, uint32_t *id) const;
-  int read_ordered_key(size_t rank, uint32_t *id, uint64_t *key) const;
-  int find_ordered_key(uint64_t key, size_t *rank, uint32_t *id) const;
-  size_t mapping_count() const {
-    return mapping_ ? mapping_->data_size() / sizeof(uint32_t) : vector_count();
-  }
+  int read_mapping(size_t rank, uint32_t *id) const;
 
   int key_normalize_value(uint32_t id, float *value) const;
 
@@ -455,7 +449,7 @@ class IVFEntity {
   // kernels; it must not change query transformation or provider decoding.
   turbo::Quantizer::Pointer distance_quantizer_{};
   // Each context owns its entity clone and therefore its query buffer/LUT.
-  std::string query_encoding_{};
+  ailego::BudgetedStringBuffer query_encoding_;
   turbo::DistanceImpl query_distance_{};
   turbo::PackedCodeQuantizer *packed_quantizer_{nullptr};
   // Non-owning view into query_encoding_; both belong to this context.
@@ -466,8 +460,6 @@ class IVFEntity {
   IndexStorage::Segment::Pointer keys_{};
   IndexStorage::Segment::Pointer offsets_{};
   IndexStorage::Segment::Pointer mapping_{};
-  size_t legacy_slot_count_{0};
-  size_t deleted_count_{0};
   IndexStorage::Segment::Pointer features_{};
   IndexStorage::Segment::Pointer integer_quantizer_params_{};
   mutable std::string vector_{};  // temporary buffer for colomn major order

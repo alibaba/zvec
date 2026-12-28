@@ -16,13 +16,38 @@
 #include <cstring>
 #include <tuple>
 #include <gtest/gtest.h>
+#include <zvec/core/interface/index.h>
 #include "algorithm/hnsw/hnsw_index_provider.h"
+#include "algorithm/hnsw/hnsw_streamer.h"
 #include "algorithm/hnsw/hnsw_streamer_entity.h"
 #include "algorithm/vamana/vamana_index_provider.h"
 #include "algorithm/vamana/vamana_streamer_entity.h"
 
 namespace zvec::core {
 namespace {
+
+TEST(IndexFetchTest, PropagatesVectorReadErrors) {
+  struct FailingStreamer : HnswStreamer {
+    int get_vector_by_id(uint32_t, IndexStorage::MemoryBlock &) const override {
+      return IndexError_ReadData;
+    }
+    int get_sparse_vector_by_id(uint32_t, uint32_t *, std::string *,
+                                std::string *) const override {
+      return IndexError_ReadData;
+    }
+  };
+  struct FailingIndex : core_interface::HNSWIndex {
+    explicit FailingIndex(bool sparse) {
+      is_open_ = true;
+      is_sparse_ = sparse;
+      streamer_ = std::make_shared<FailingStreamer>();
+    }
+  };
+  for (bool sparse : {false, true}) {
+    core_interface::VectorDataBuffer result;
+    EXPECT_EQ(IndexError_ReadData, FailingIndex(sparse).fetch(0, &result));
+  }
+}
 
 class FailingSegment : public IndexStorage::Segment {
  public:
@@ -102,7 +127,7 @@ TYPED_TEST(ProviderReadErrorTest, ShortKeyReadIsNotAnEmptySlot) {
   segment->records[1].key = 1;
   auto entity = std::make_shared<Entity>(stats, segment);
   IndexMeta meta(IndexMeta::DataType::DT_FP32, 2);
-  Provider provider(meta, entity, "test");
+  Provider provider(meta, entity, "test", /*budget_workspace=*/false);
   for (bool include_empty : {false, true}) {
     segment->failed_offset = sizeof(FailingSegment::Record) + 2 * sizeof(float);
     auto iter = include_empty ? provider.create_slot_iterator()
@@ -178,7 +203,7 @@ TYPED_TEST(ProviderReadErrorTest, ShortVectorReadIsSticky) {
   segment->failed_offset = sizeof(FailingSegment::Record);
   auto entity = std::make_shared<Entity>(stats, segment);
   IndexMeta meta(IndexMeta::DataType::DT_FP32, 2);
-  Provider provider(meta, entity, "test");
+  Provider provider(meta, entity, "test", /*budget_workspace=*/false);
   auto iter = provider.create_iterator();
   ASSERT_TRUE(iter->is_valid());
   EXPECT_EQ(nullptr, iter->data());

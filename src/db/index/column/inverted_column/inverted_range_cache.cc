@@ -132,7 +132,8 @@ Status InvertedRangeCache::Build(RocksdbContext &context,
                                  rocksdb::ColumnFamilyHandle *ranges,
                                  uint32_t max_id,
                                  const roaring_bitmap_t *null_bitmap,
-                                 std::unique_ptr<InvertedRangeCache> *out) {
+                                 std::unique_ptr<InvertedRangeCache> *out,
+                                 const std::atomic<bool> *stop_flag) {
   if (!ranges) {
     return Status::InvalidArgument("Range column family handle is null");
   }
@@ -154,6 +155,8 @@ Status InvertedRangeCache::Build(RocksdbContext &context,
   uint64_t decode_work = 0;
   InvertedRangePostingReader reader;
   for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+      return Status::Cancelled();
     Bucket bucket;
     if (!decode_bucket(iter->key().ToString(), bucket)) {
       return Status::InternalError("Invalid range bucket key");
@@ -210,6 +213,8 @@ Status InvertedRangeCache::Build(RocksdbContext &context,
     return (cache->total_cardinality * q + kQuantiles - 1) / kQuantiles;
   };
   for (iter->SeekToFirst(); iter->Valid(); iter->Next(), ++bucket_index) {
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+      return Status::Cancelled();
     if (bucket_index >= cache->buckets.size() ||
         iter->key() != cache->buckets[bucket_index].key) {
       return Status::InternalError("Range bucket changed during prefix build");

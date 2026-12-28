@@ -139,9 +139,9 @@ class DistCalculator {
 
   int quantize_query(const void *query_rotated) try {
     if (!quantizer_ || !query_rotated) return IndexError_InvalidArgument;
-    cosine_pq_ = cosine_metric_
-                     ? dynamic_cast<const turbo::PqInt8Quantizer *>(quantizer_)
-                     : nullptr;
+    // The context already owns an admitted LUT. PQ8 can consume it directly.
+    adc_pq_ = dynamic_cast<const turbo::PqInt8Quantizer *>(quantizer_);
+    cosine_pq_ = cosine_metric_ ? adc_pq_ : nullptr;
     quant_query_scratch_.resize(quantizer_->quantized_query_vector_length() *
                                 (cosine_pq_ && !inverse_norms_ ? 2 : 1));
     if (cosine_pq_ &&
@@ -151,6 +151,7 @@ class DistCalculator {
     }
     cosine_pq_ = nullptr;
     quantizer_->quantize_query(query_rotated, quant_query_scratch_.data());
+    if (adc_pq_) return 0;
     quant_dist_impl_ =
         quantizer_->distance(quant_query_scratch_.data(), IndexQueryMeta());
     return quant_dist_impl_.valid() ? 0 : IndexError_Unsupported;
@@ -189,6 +190,9 @@ class DistCalculator {
     } else if (cosine_pq_) {
       cosine_pq_->cosine_distance_batch(quant_dp_list_.data(),
                                         quant_query_scratch_.data(), n, dists);
+    } else if (adc_pq_) {
+      adc_pq_->calc_distance_dp_query_batch(quant_dp_list_.data(), n,
+                                            quant_query_scratch_.data(), dists);
     } else {
       quant_dist_impl_.batch(quant_dp_list_.data(), n, dists);
     }
@@ -318,6 +322,7 @@ class DistCalculator {
   bool error_{false};
 
   const turbo::Quantizer *quantizer_{nullptr};
+  const turbo::PqInt8Quantizer *adc_pq_{nullptr};
   const turbo::PqInt8Quantizer *cosine_pq_{nullptr};
   bool cosine_metric_{false};
   const float *inverse_norms_{nullptr};

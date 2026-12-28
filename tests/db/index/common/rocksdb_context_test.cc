@@ -20,6 +20,8 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <zvec/ailego/logger/logger.h>
+#include "db/common/constants.h"
+#include "db/index/common/id_map.h"
 
 using namespace zvec;
 namespace fs = std::filesystem;
@@ -82,6 +84,44 @@ struct RecordingLogger : public ailego::Logger {
 };
 
 }  // namespace
+
+TEST_F(RocksdbContextTest, IdSnapshotKeepsItsValueAfterSourceDeletion) {
+  auto map = IDMap::CreateAndOpen("source", path("source"), true, false);
+  ASSERT_TRUE(map);
+  ASSERT_TRUE(map->upsert("record", 42).ok());
+  ASSERT_TRUE(map->create_snapshot(path("snapshot")).ok());
+  ASSERT_TRUE(map->remove("record").ok());
+  uint64_t id;
+  ASSERT_TRUE(map->get("record", &id).ok());
+  EXPECT_EQ(INVALID_DOC_ID, id);
+
+  auto snapshot =
+      IDMap::CreateAndOpen("snapshot", path("snapshot"), false, true);
+  ASSERT_TRUE(snapshot);
+  EXPECT_FALSE(snapshot->remove("record").ok());
+  ASSERT_TRUE(snapshot->get("record", &id).ok());
+  EXPECT_EQ(42u, id);
+}
+
+TEST_F(RocksdbContextTest, ClosedIdMapRejectsReadsAndWrites) {
+  auto map = IDMap::CreateAndOpen("source", path("source"), true, false);
+  ASSERT_TRUE(map);
+  ASSERT_TRUE(map->close().ok());
+  EXPECT_TRUE(map->close().ok());
+  uint64_t id;
+  std::vector<uint64_t> ids{42};
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION, map->get("a", &id).code());
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION,
+            map->multi_get({"a", "b"}, &ids).code());
+  EXPECT_TRUE(ids.empty());
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION, map->upsert("a", 42).code());
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION, map->remove("a").code());
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION, map->flush().code());
+  EXPECT_EQ(StatusCode::FAILED_PRECONDITION,
+            map->create_snapshot(path("snapshot")).code());
+  EXPECT_EQ(0u, map->count());
+  EXPECT_EQ(0u, map->storage_size_in_bytes());
+}
 
 TEST_F(RocksdbContextTest, CreateWritesOptionsFileOnce) {
   RocksdbContext empty;

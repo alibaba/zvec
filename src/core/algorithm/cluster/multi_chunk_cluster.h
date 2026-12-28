@@ -90,9 +90,8 @@ class MultiChunkClusterAlgorithm {
   int init_distance_func();
 
   //! cluster thread
-  virtual void do_cluster(size_t idx, size_t chunk_step,
-                          IndexCluster::CentroidList *cents,
-                          std::atomic<size_t> *finished) = 0;
+  virtual ailego::LloydStatus do_cluster(size_t idx, size_t chunk_step,
+                                         IndexCluster::CentroidList *cents) = 0;
 
   //! label thread
   virtual void do_label(size_t idx, size_t step,
@@ -150,9 +149,8 @@ class MultiChunkNumericalAlgorithm : public MultiChunkClusterAlgorithm {
 
  protected:
   //! cluster thread
-  void do_cluster(size_t idx, size_t chunk_step,
-                  IndexCluster::CentroidList *cents,
-                  std::atomic<size_t> *finished) override;
+  ailego::LloydStatus do_cluster(size_t idx, size_t chunk_step,
+                                 IndexCluster::CentroidList *cents) override;
 
   //! label thread
   void do_label(size_t idx, size_t step,
@@ -163,9 +161,8 @@ class MultiChunkNumericalAlgorithm : public MultiChunkClusterAlgorithm {
 
 //! cluster thread
 template <typename T>
-void MultiChunkNumericalAlgorithm<T>::do_cluster(
-    size_t idx, size_t chunk_step, IndexCluster::CentroidList *cents,
-    std::atomic<size_t> *finished) {
+ailego::LloydStatus MultiChunkNumericalAlgorithm<T>::do_cluster(
+    size_t idx, size_t chunk_step, IndexCluster::CentroidList *cents) {
   for (size_t chunk = idx; chunk < chunk_count_; chunk += chunk_step) {
     auto chunk_dim = chunk_dims_[chunk];
 
@@ -184,17 +181,14 @@ void MultiChunkNumericalAlgorithm<T>::do_cluster(
 
     IndexThreads::Pointer local_threads =
         std::make_shared<SingleQueueIndexThreads>(1, false);
-    if (!local_threads) {
-      error_ = IndexError_NoMemory;
-      return;
-    }
 
     turbo::Kmc2CentroidsGenerator<turbo::NumericalKmeans<T, IndexThreads>,
                                   IndexThreads>
         cent_gen;
     cent_gen.set_chain_length(markov_chain_length_);
     cent_gen.set_assumption_free(assumption_free_);
-    cent_gen(&algorithm, *local_threads);
+    auto status = algorithm.init_centroids(*local_threads, cent_gen);
+    if (status != ailego::LloydStatus::kOk) return status;
 
     double cost = 0.0;
 
@@ -202,13 +196,8 @@ void MultiChunkNumericalAlgorithm<T>::do_cluster(
       double old_cost, new_epsilon;
       old_cost = cost;
 
-      bool result = algorithm.cluster_once(*local_threads, &cost);
-      if (result != true) {
-        LOG_ERROR("(%u) Failed to cluster.", i + 1);
-        errcode_ = -1;
-
-        return;
-      }
+      status = algorithm.cluster_once(*local_threads, &cost);
+      if (status != ailego::LloydStatus::kOk) return status;
 
       new_epsilon = std::abs(cost - old_cost);
       if (new_epsilon < epsilon_) {
@@ -230,15 +219,8 @@ void MultiChunkNumericalAlgorithm<T>::do_cluster(
 
     LOG_INFO("(%zu) Chunk Done. Clusters Count: %zu, Features: %zu, Cost: %f",
              chunk, algorithm.centroids().count(), features_->count(), cost);
-
-    (*finished)++;
-    {
-      std::lock_guard<std::mutex> lk(mutex_);
-      cond_.notify_one();
-    }
   }
-
-  return;
+  return ailego::LloydStatus::kOk;
 }
 
 //! label thread
@@ -300,9 +282,8 @@ class MultiChunkNumericalInnerProductAlgorithm
 
  protected:
   //! cluster thread
-  void do_cluster(size_t idx, size_t chunk_step,
-                  IndexCluster::CentroidList *cents,
-                  std::atomic<size_t> *finished) override;
+  ailego::LloydStatus do_cluster(size_t idx, size_t chunk_step,
+                                 IndexCluster::CentroidList *cents) override;
 
   //! label thread
   void do_label(size_t idx, size_t chunk_step,
@@ -313,9 +294,8 @@ class MultiChunkNumericalInnerProductAlgorithm
 
 //! cluster thread
 template <typename T>
-void MultiChunkNumericalInnerProductAlgorithm<T>::do_cluster(
-    size_t idx, size_t chunk_step, IndexCluster::CentroidList *cents,
-    std::atomic<size_t> *finished) {
+ailego::LloydStatus MultiChunkNumericalInnerProductAlgorithm<T>::do_cluster(
+    size_t idx, size_t chunk_step, IndexCluster::CentroidList *cents) {
   for (size_t chunk = idx; chunk < chunk_count_; chunk += chunk_step) {
     auto chunk_dim = chunk_dims_[chunk];
 
@@ -334,17 +314,14 @@ void MultiChunkNumericalInnerProductAlgorithm<T>::do_cluster(
 
     IndexThreads::Pointer local_threads =
         std::make_shared<SingleQueueIndexThreads>(1, false);
-    if (!local_threads) {
-      error_ = IndexError_NoMemory;
-      return;
-    }
 
     turbo::Kmc2CentroidsGenerator<
         turbo::NumericalInnerProductKmeans<T, IndexThreads>, IndexThreads>
         cent_gen;
     cent_gen.set_chain_length(markov_chain_length_);
     cent_gen.set_assumption_free(assumption_free_);
-    cent_gen(&algorithm, *local_threads);
+    auto status = algorithm.init_centroids(*local_threads, cent_gen);
+    if (status != ailego::LloydStatus::kOk) return status;
 
     double cost = 0.0;
 
@@ -352,13 +329,8 @@ void MultiChunkNumericalInnerProductAlgorithm<T>::do_cluster(
       double old_cost, new_epsilon;
       old_cost = cost;
 
-      bool result = algorithm.cluster_once(*local_threads, &cost);
-      if (result != true) {
-        LOG_ERROR("(%zu) Failed to cluster.", (size_t)(i + 1));
-        errcode_ = -1;
-
-        return;
-      }
+      status = algorithm.cluster_once(*local_threads, &cost);
+      if (status != ailego::LloydStatus::kOk) return status;
 
       new_epsilon = std::abs(cost - old_cost);
       if (new_epsilon < epsilon_) {
@@ -380,13 +352,8 @@ void MultiChunkNumericalInnerProductAlgorithm<T>::do_cluster(
 
     LOG_INFO("(%zu) Chunk Done. Clusters Count: %zu, Features: %zu, Cost: %f",
              chunk, algorithm.centroids().count(), features_->count(), cost);
-
-    (*finished)++;
-    {
-      std::lock_guard<std::mutex> lk(mutex_);
-      cond_.notify_one();
-    }
   }
+  return ailego::LloydStatus::kOk;
 }
 
 //! label thread

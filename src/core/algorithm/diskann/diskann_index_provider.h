@@ -20,6 +20,8 @@
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_searcher.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "utility/budgeted_input_policy.h"
+#include "utility/document_slot_mapping.h"
 #include "diskann_context.h"
 #include "diskann_indexer.h"
 
@@ -36,7 +38,7 @@ class DiskAnnProviderTestPeer;
 //! reader used by DiskAnn search. The provider owns the indexer, its in-memory
 //! entity and independent I/O contexts, so it remains valid after its source
 //! streamer is closed.
-class DiskAnnIndexProvider : public IndexProvider {
+class DiskAnnIndexProvider : public StorageBackedIndexProvider {
   friend class DiskAnnProviderTestPeer;
 
  private:
@@ -56,8 +58,9 @@ class DiskAnnIndexProvider : public IndexProvider {
                        const IndexMetric::Pointer &measure,
                        const DiskAnnEntity::Pointer &entity,
                        const DiskAnnIndexer::Pointer &indexer,
-                       const std::string &owner)
-      : meta_(meta),
+                       const std::string &owner, bool budget_workspace)
+      : StorageBackedIndexProvider(budget_workspace),
+        meta_(meta),
         measure_(measure),
         entity_(entity),
         indexer_(indexer),
@@ -75,6 +78,7 @@ class DiskAnnIndexProvider : public IndexProvider {
 
  public:
   IndexProvider::Iterator::Pointer create_iterator() override {
+    if (!entity_) return std::make_unique<NullSlotIterator>(0);
     std::unique_ptr<Iterator> iterator(
         new (std::nothrow) Iterator(meta_, measure_, entity_, indexer_));
     if (!iterator || !iterator->ready()) {
@@ -84,12 +88,13 @@ class DiskAnnIndexProvider : public IndexProvider {
   }
 
   IndexProvider::Iterator::Pointer create_slot_iterator() override {
+    if (!entity_) return std::make_unique<NullSlotIterator>(slot_count());
     auto iter =
         std::make_unique<Iterator>(meta_, measure_, entity_, indexer_, true);
     return iter->ready() ? std::move(iter) : nullptr;
   }
   size_t slot_count() const override {
-    return entity_->slot_count();
+    return entity_ ? entity_->slot_count() : NullDocumentSlots(meta_);
   }
 
   bool ready() const {
@@ -97,7 +102,7 @@ class DiskAnnIndexProvider : public IndexProvider {
   }
 
   size_t count() const override {
-    return entity_->vector_count();
+    return entity_ ? entity_->doc_cnt() : 0;
   }
 
   size_t dimension() const override {
@@ -192,8 +197,7 @@ class DiskAnnIndexProvider : public IndexProvider {
     }
 
     const void *data() const override {
-      if (!is_valid() || !ready() || current_key_ == kInvalidKey)
-        return nullptr;
+      if (!is_valid() || !ready() || local_id_ == kInvalidId) return nullptr;
       if (!data_loaded_) {
         // Allocate fetch workspace only when a real vector is requested.
         if (!context_) {
@@ -230,19 +234,15 @@ class DiskAnnIndexProvider : public IndexProvider {
     friend class DiskAnnProviderTestPeer;
 
     void advance(diskann_id_t start_id) {
-      const size_t total =
-          include_empty_ ? entity_->slot_count() : entity_->doc_cnt();
+      cur_id_ = start_id;
       current_key_ = kInvalidKey;
-      for (cur_id_ = start_id; cur_id_ < total; ++cur_id_) {
-        local_id_ = cur_id_;
-        if (include_empty_) {
-          status_ = entity_->read_slot_id(cur_id_, &local_id_, cursor_);
-          if (status_ != 0 || local_id_ == kInvalidId) return;
-        }
-        status_ = entity_->read_key(local_id_, &current_key_);
-        if (status_ != 0 || include_empty_ || current_key_ != kInvalidKey)
-          return;
+      if (!is_valid()) return;
+      local_id_ = cur_id_;
+      if (include_empty_) {
+        status_ = entity_->read_slot_id(cur_id_, &local_id_);
+        if (status_ != 0 || local_id_ == kInvalidId) return;
       }
+      status_ = entity_->read_key(local_id_, &current_key_);
     }
 
     IndexMeta meta_;
@@ -253,7 +253,6 @@ class DiskAnnIndexProvider : public IndexProvider {
     mutable std::string vector_buffer_;
     mutable bool data_loaded_{false};
     mutable int status_{0};
-    LegacyDocumentSlotCursor cursor_;
     diskann_id_t cur_id_{0};
     diskann_id_t local_id_{kInvalidId};
     diskann_key_t current_key_{kInvalidKey};

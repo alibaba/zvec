@@ -22,7 +22,6 @@
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/interface/constants.h>
 #include "algorithm/ivf/ivf_params.h"
-#include "utility/document_slot_mapping.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_helper.h"
@@ -95,11 +94,21 @@ int IvfRabitqStreamer::open(IndexStorage::Pointer storage) {
     return IndexError_NoReady;
   }
 
-  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &meta_);
+  IndexMeta persisted;
+  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &persisted);
   if (ret != 0) {
     LOG_ERROR("Failed to deserialize meta from storage");
     return ret;
   }
+  if (persisted.attributes().has(kNullDocumentSlots)) {
+    ret = ValidateNullDocumentRange(persisted, meta_, "IvfRabitqBuilder");
+    if (ret != 0) return ret;
+    meta_ = std::move(persisted);
+    storage_ = storage;
+    state_ = STATE_LOADED;
+    return 0;
+  }
+  meta_ = std::move(persisted);
   ret = PrepareAndCheckIvfRabitqInternalMeta(meta_, params_, &rabitq_meta_,
                                              &metric_name_);
   if (ret != 0) {
@@ -126,16 +135,11 @@ int IvfRabitqStreamer::load_index(IndexStorage::Pointer storage) {
   // Validate the main header and all entity segment ranges before loading the
   // reformer, whose persisted dimensions control allocations and rotator setup.
   entity_ = std::make_shared<IvfRabitqEntity>();
-  bool document_ids = false;
-  params_.get(PARAM_IVF_SEARCHER_DOCUMENT_IDS, &document_ids);
-  bool has_out_of_range_keys;
-  int ret = entity_->load(storage, document_ids, &has_out_of_range_keys);
+  int ret = entity_->load(storage);
   if (ret != 0) {
     LOG_ERROR("Failed to load IvfRabitqEntity, ret=%d", ret);
     return ret;
   }
-  if (has_out_of_range_keys)
-    meta_.mutable_attributes()->set(kExternalVectorKeys, true);
   if (entity_->dimension() != rabitq_meta_.dimension()) {
     LOG_ERROR("RaBitQ dimension mismatch: entity=%zu, meta=%zu",
               (size_t)entity_->dimension(),
@@ -208,13 +212,11 @@ IndexProvider::Pointer IvfRabitqStreamer::create_provider() const {
     LOG_ERROR("Load the index first before create provider");
     return Provider::Pointer();
   }
-  if (!entity_) {
-    LOG_ERROR("IVF RaBitQ entity is not available");
-    return Provider::Pointer();
-  }
 
-  auto *provider = new (std::nothrow)
-      IvfRabitqIndexProvider(meta_, entity_, "IvfRabitqStreamer");
+  const bool budget_workspace =
+      storage_ && storage_->vec_buffer_pool() != nullptr;
+  auto *provider = new (std::nothrow) IvfRabitqIndexProvider(
+      meta_, entity_, "IvfRabitqStreamer", budget_workspace);
   if (!provider) {
     LOG_ERROR("Failed to alloc IvfRabitqIndexProvider");
     return Provider::Pointer();
@@ -223,7 +225,7 @@ IndexProvider::Pointer IvfRabitqStreamer::create_provider() const {
 }
 
 size_t IvfRabitqStreamer::vector_count() const {
-  return state_ == STATE_LOADED ? entity_->live_vector_count() : 0;
+  return entity_ ? entity_->total_vector_count() : 0;
 }
 
 const void *IvfRabitqStreamer::get_vector(uint64_t /*key*/) const {
@@ -289,6 +291,10 @@ int IvfRabitqStreamer::search_impl_internal(const void *query,
   if (!query) {
     LOG_ERROR("Null query");
     return IndexError_InvalidArgument;
+  }
+  if (state_ == STATE_LOADED && !entity_) {
+    if (context) context->reset();
+    return 0;
   }
   if (!reformer_ || !reformer_->loaded()) {
     LOG_ERROR("Reformer not loaded for search");
@@ -417,6 +423,10 @@ int IvfRabitqStreamer::search_group_by_impl_internal(
     LOG_ERROR("Null query");
     return IndexError_InvalidArgument;
   }
+  if (state_ == STATE_LOADED && !entity_) {
+    if (context) context->reset();
+    return 0;
+  }
   if (!reformer_ || !reformer_->loaded() || !entity_) {
     return IndexError_NoReady;
   }
@@ -518,6 +528,10 @@ int IvfRabitqStreamer::search_bf_by_p_keys_impl(
     Context::Pointer &context) const {
   if (!query || p_keys.size() != count) {
     return IndexError_InvalidArgument;
+  }
+  if (state_ == STATE_LOADED && !entity_) {
+    if (context) context->reset();
+    return 0;
   }
   if (!reformer_ || !reformer_->loaded() || !entity_) {
     return IndexError_NoReady;

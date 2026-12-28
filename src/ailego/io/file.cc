@@ -86,6 +86,19 @@ void FinishMappedPages(size_t bytes, bool materialized) {
 
 }  // namespace
 
+bool File::close_checked() {
+  if (!is_valid()) return true;
+  const auto handle = native_handle_;
+  native_handle_ = InvalidHandle;
+#if defined(_WIN32) || defined(_WIN64)
+  return ::CloseHandle(handle) != 0;
+#else
+  // A failed close can already have released the descriptor. Retrying could
+  // close an unrelated file opened by another thread.
+  return ::close(handle) == 0;
+#endif
+}
+
 size_t File::MemoryMapFootprint(size_t offset, size_t len) {
   return MappedPageBytes(len, offset % FileMappingOffsetAlignment());
 }

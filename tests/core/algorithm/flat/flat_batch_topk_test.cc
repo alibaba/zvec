@@ -233,44 +233,29 @@ void CheckStreamer() {
                              : streamer->init(meta, params));
       ASSERT_EQ(0, streamer->open(storage));
       auto context = streamer->create_context();
+      const std::set<size_t> holes{7, 34, 98};
       for (size_t i = 0; i < kCount; ++i) {
-        ASSERT_EQ(0, streamer->add_impl(Key(i), data.data() + i * kDimension,
-                                        qmeta, context));
+        if (holes.count(i)) {
+          ASSERT_EQ(0, streamer->reserve_slots(i + 1));
+        } else {
+          ASSERT_EQ(0, streamer->add_impl(Key(i), data.data() + i * kDimension,
+                                          qmeta, context));
+        }
       }
-      // Seed on-disk deletion bits and an invalid slot through the storage
-      // interface: Flat does not expose a public remove operation. Reopening
-      // exercises both normal block scans and contiguous-cache reconstruction.
-      auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
-      ASSERT_NE(nullptr, flat);
-      const size_t block_size = flat->entity().linear_block_size();
-      auto segment = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
-      ASSERT_NE(nullptr, segment);
-      for (size_t id : {7U, 98U}) {
-        DeletionMap deleted;
-        deleted.set(id % 32);
-        const size_t offset = (id / 32 + 1) * block_size - sizeof(BlockHeader) -
-                              sizeof(DeletionMap);
-        ASSERT_EQ(sizeof(deleted),
-                  segment->write(offset, &deleted, sizeof(deleted)));
-      }
-      const uint64_t invalid = kInvalidKey;
-      const size_t key_offset =
-          block_size + 32 * meta.element_size() + 2 * sizeof(uint64_t);
-      ASSERT_EQ(sizeof(invalid),
-                segment->write(key_offset, &invalid, sizeof(invalid)));
-      segment.reset();
       ASSERT_EQ(0, streamer->flush(0));
       ASSERT_EQ(0, streamer->close());
       ASSERT_EQ(0, streamer->open(storage));
       context = streamer->create_context();
-      EXPECT_EQ(kCount, flat->entity().slot_count());
-      EXPECT_EQ(kCount - 3, streamer->create_provider()->count());
+      auto provider = streamer->create_provider();
+      ASSERT_NE(nullptr, provider);
+      EXPECT_EQ(kCount, provider->slot_count());
+      EXPECT_EQ(kCount - holes.size(), provider->count());
       auto *flat_context =
           dynamic_cast<FlatStreamerContext<32> *>(context.get());
       ASSERT_NE(nullptr, flat_context);
       std::multiset<uint64_t> expected_filter_keys;
       for (size_t i = 0; i < kCount; ++i) {
-        if (i == 7 || i == 34 || i == 98) continue;
+        if (holes.count(i)) continue;
         for (uint32_t q = 0; q < kQueryCount; ++q) {
           expected_filter_keys.insert(Key(i));
         }
@@ -278,7 +263,7 @@ void CheckStreamer() {
       for (uint32_t topk : {1U, 10U, 65U, 120U, 10U}) {
         for (int mode : {0, 1, 2}) {
           std::multiset<uint64_t> filter_keys;
-          std::set<size_t> excluded{7, 34, 98};
+          auto excluded = holes;
           for (size_t i = 0; i < kCount; ++i) {
             if (mode == 2 || (mode == 1 && i % 3 == 0)) excluded.insert(i);
           }
@@ -304,14 +289,12 @@ void CheckStreamer() {
           for (size_t q = 0; q < kQueryCount; ++q) {
             Check(context->result(q), data, data.data() + q * kDimension, topk,
                   40.0f, excluded, true);
-            // Contiguous reconstruction preserves empty and deleted slots.
-            // The retained legacy K>=N unfiltered path computes clean blocks
-            // before discarding invalid keys; preserve that existing counter.
-            const bool legacy_invalid =
-                !contiguous && topk >= kCount && mode == 0;
-            EXPECT_EQ(excluded.size() - legacy_invalid,
+            // Full scans score holes before skipping them.
+            const size_t scored_holes =
+                !contiguous && topk >= kCount && mode == 0 ? holes.size() : 0;
+            EXPECT_EQ(excluded.size() - scored_holes,
                       flat_context->mutable_stats(q)->filtered_count());
-            EXPECT_EQ(kCount - excluded.size() + legacy_invalid,
+            EXPECT_EQ(kCount - excluded.size() + scored_holes,
                       flat_context->mutable_stats(q)->dist_calced_count());
           }
         }
@@ -322,12 +305,12 @@ void CheckStreamer() {
       ASSERT_EQ(0, streamer->search_bf_impl(data.data() + 70 * kDimension,
                                             qmeta, context));
       Check(context->result(), data, data.data() + 70 * kDimension, 7,
-            std::numeric_limits<float>::max(), {7, 34, 98}, true);
+            std::numeric_limits<float>::max(), holes, true);
       context->set_threshold(0.0f);
       ASSERT_EQ(0, streamer->search_bf_impl(data.data() + 70 * kDimension,
                                             qmeta, context));
       Check(context->result(), data, data.data() + 70 * kDimension, 7, 0.0f,
-            {7, 34, 98}, true);
+            holes, true);
       context.reset();
       ASSERT_EQ(0, streamer->close());
       ASSERT_EQ(0, storage->close());

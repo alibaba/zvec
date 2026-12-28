@@ -674,7 +674,7 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
 
   int read_key(node_id_t id, key_t *key) const override {
     if (has_packed_key_snapshot_ && id < graph_capacity_) {
-      *key = key_map_.key_for_slot(id, packed_key(id));
+      *key = packed_key(id);
       return 0;
     }
     return VamanaMmapStreamerEntity::read_key(id, key);

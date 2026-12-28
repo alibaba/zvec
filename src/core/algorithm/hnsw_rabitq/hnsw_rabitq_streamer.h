@@ -62,6 +62,9 @@ class HnswRabitqStreamer : public IndexStreamer {
   //! Cleanup Streamer
   int cleanup() override;
 
+  using IndexRunner::train;
+  int train(IndexHolder::Pointer holder) override;
+
   //! Create a context
   Context::Pointer create_context() const override;
 
@@ -211,6 +214,7 @@ class HnswRabitqStreamer : public IndexStreamer {
   Stats stats_{};
   HnswRabitqStreamerEntity entity_;
   HnswRabitqAlgorithm::UPointer alg_;
+  IndexStorage::Pointer training_storage_;
   IndexMeta meta_{};
   IndexMetric::Pointer metric_{};
 
@@ -251,6 +255,7 @@ class HnswRabitqStreamer : public IndexStreamer {
   bool get_vector_enabled_{false};
   bool force_padding_topk_enabled_{false};
   bool use_id_map_{true};
+  bool uses_buffer_pool_{false};
 
   //! avoid add vector while dumping index
   ailego::SharedMutex shared_mutex_{};

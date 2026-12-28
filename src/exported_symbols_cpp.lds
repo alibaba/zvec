@@ -18,6 +18,13 @@
     _ZTSN4zvec*;
     _ZTTN4zvec*;
     _ZGVN4zvec*;
+    /* Guard variables of local statics in inline functions, such as
+       Singleton<T>::Instance(). A C++ client and the library resolve to one
+       exported object, so they must also share its guard. Otherwise each
+       side constructs the object and registers its destructor. Mirrors
+       __ZGVZN4zvec* in exported_symbols_cpp.txt on macOS. */
+    _ZGVZN4zvec*;
+    _ZGVZNK4zvec*;
   local:
     *;
 };

@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,7 +32,8 @@ class HnswBulkBuilder final {
  public:
   HnswBulkBuilder(const IndexMeta &meta, const ailego::Params &params,
                   std::shared_ptr<turbo::Quantizer> quantizer,
-                  const IndexQueryMeta &vector_meta);
+                  const IndexQueryMeta &vector_meta,
+                  const std::atomic<bool> *stop_flag = nullptr);
   ~HnswBulkBuilder();
 
   HnswBulkBuilder(const HnswBulkBuilder &) = delete;
@@ -59,6 +61,11 @@ class HnswBulkBuilder final {
   }
 
  private:
+  bool cancelled() const {
+    return stop_flag_ && stop_flag_->load(std::memory_order_relaxed);
+  }
+
+  const std::atomic<bool> *stop_flag_;
   IndexMeta meta_;
   ailego::Params params_;
   std::shared_ptr<turbo::Quantizer> quantizer_;

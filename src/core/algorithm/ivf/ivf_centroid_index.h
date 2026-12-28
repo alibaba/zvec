@@ -13,8 +13,10 @@
 // limitations under the License.
 #pragma once
 
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/budgeted_input_policy.h"
 #include "ivf_params.h"
 #include "ivf_utility.h"
 
@@ -78,7 +80,8 @@ class IVFCentroidIndex {
       IndexSearcher::Context::Pointer &ctx) const;
 
   //! Build Centroid Index From Centroid List
-  int build(const IndexCluster::CentroidList &centroid_list);
+  int build(const IndexCluster::CentroidList &centroid_list,
+            bool budgeted = false);
 
   //! Load Centroid Index From container
   int load(const IndexStorage::Pointer &container, const ailego::Params params);
@@ -103,7 +106,9 @@ class IVFCentroidIndex {
  private:
   /*! Centroids IndexHolder
    */
-  class CentroidsIndexHolder : public IndexHolder {
+  class CentroidsIndexHolder : public IndexHolder, public BudgetedInputPolicy {
+    using Rows = ailego::ConditionalBudgetedVector<const void *>;
+
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -111,7 +116,7 @@ class IVFCentroidIndex {
       typedef std::unique_ptr<Iterator> Pointer;
 
       //! Constructor
-      Iterator(std::vector<const void *> *features) : features_(features) {}
+      Iterator(Rows *features) : features_(features) {}
 
       //! Destructor
       ~Iterator() override = default;
@@ -138,14 +143,18 @@ class IVFCentroidIndex {
 
      private:
       //! Members
-      std::vector<const void *> *features_{nullptr};
+      Rows *features_{nullptr};
       uint32_t id_{0};
     };
 
     //! Constructor
     CentroidsIndexHolder(const IndexMeta &meta,
-                         const IndexCluster::CentroidList &centroid_list)
-        : dimension_(meta.dimension()),
+                         const IndexCluster::CentroidList &centroid_list,
+                         bool budgeted)
+        : budgeted_(budgeted),
+          features_(
+              ailego::ConditionalBudgetedAllocator<const void *>(budgeted)),
+          dimension_(meta.dimension()),
           element_size_(meta.element_size()),
           data_type_(meta.data_type()) {
       using CentroidList = IndexCluster::CentroidList;
@@ -165,6 +174,10 @@ class IVFCentroidIndex {
           };
 
       get_leaf_features(centroid_list);
+    }
+
+    bool budget_workspace() const override {
+      return budgeted_;
     }
 
     //! Retrieve count of elements in holder (-1 indicates unknown)
@@ -200,21 +213,22 @@ class IVFCentroidIndex {
 
    private:
     //! Members
-    std::vector<const void *> features_{};
+    const bool budgeted_;
+    Rows features_{};
     size_t dimension_{0};
     size_t element_size_{0};
     IndexMeta::DataType data_type_{IndexMeta::DataType::DT_UNDEFINED};
   };
 
   int build_index(const IndexCluster::CentroidList &centroid_list,
-                  const IndexDumper::Pointer &dumper);
+                  bool budgeted);
 
   //! Prepare trainer for clustering index
   IndexTrainer::Pointer prepare_trainer(
       const IndexCluster::CentroidList &centroid_list);
 
   //! Quantize the centroid vectors in holder
-  IndexHolder::Pointer quantize_holder(const IndexHolder::Pointer &holder);
+  int quantize_holder(IndexHolder::Pointer &holder);
 
 
  private:
@@ -223,6 +237,7 @@ class IVFCentroidIndex {
   constexpr static const char *kTempralPathPrefix = "IVF";
 
   //! Members
+  ailego::MemoryReservation index_memory_;
   IndexMeta meta_{};
 
   IndexSearcher::Pointer searcher_{};

@@ -197,7 +197,7 @@ class InvertedColumnIndexer {
    * \brief Seal the index and generate statistical indexes
    * \return Status indicating success or failure of the operation
    */
-  Status seal();
+  Status seal(const std::atomic<bool> *stop_flag = nullptr);
 
 
   /*!
@@ -364,7 +364,7 @@ class InvertedColumnIndexer {
 
   rocksdb::Status index_array_len(uint32_t id, uint32_t len);
 
-  Status generate_statistical_indexes();
+  Status generate_statistical_indexes(const std::atomic<bool> *stop_flag);
 
 
  private:

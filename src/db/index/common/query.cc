@@ -68,8 +68,13 @@ Status QueryTarget::validate(const FieldSchema *schema,
     return Status::OK();
   }
 
-  // FTS is handled above; the remaining targets require a vector payload.
-  if (no_vector_payload) {
+  // FTS is handled above; the remaining targets require a payload of the kind
+  // the selected field expects. A handle reused across a dense and a sparse
+  // search keeps the stale buffer of the other kind, which on its own would
+  // satisfy the combined emptiness check behind no_vector_payload.
+  if (no_vector_payload ||
+      (schema->is_dense_vector() && opt_view->query_vector_.empty()) ||
+      (schema->is_sparse_vector() && opt_view->sparse_indices_.empty())) {
     return Status::InvalidArgument("Invalid query for field[", field_name,
                                    "]: query vector must not be empty");
   }

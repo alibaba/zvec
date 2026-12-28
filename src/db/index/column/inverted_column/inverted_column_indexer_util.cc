@@ -21,7 +21,10 @@ namespace zvec {
 
 
 InvertedColumnIndexer::~InvertedColumnIndexer() {
-  LOG_INFO("Closed %s", id().c_str());
+  try {
+    LOG_INFO("Closed %s", id().c_str());
+  } catch (...) {
+  }
 }
 
 

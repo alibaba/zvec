@@ -14,7 +14,6 @@
 #include "ivf_streamer.h"
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_segment_storage.h>
-#include "utility/document_slot_mapping.h"
 #include "ivf_centroid_index.h"
 #include "ivf_index_provider.h"
 #include "ivf_params.h"
@@ -67,11 +66,21 @@ int IVFStreamer::open(IndexStorage::Pointer storage) {
   }
 
   ailego::ElapsedTime timer;
-  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &meta_);
+  IndexMeta persisted;
+  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &persisted);
   if (ret != 0) {
     LOG_ERROR("Failed to deserialize meta from storage");
     return ret;
   }
+  if (persisted.attributes().has(kNullDocumentSlots)) {
+    ret = ValidateNullDocumentRange(persisted, meta_, "IVFBuilder");
+    if (ret != 0) return ret;
+    meta_ = std::move(persisted);
+    quantizer_.reset();
+    searcher_state_ = STATE_LOADED;
+    return 0;
+  }
+  meta_ = std::move(persisted);
 
   //! Load centroid index
   centroid_index_ = std::make_shared<IVFCentroidIndex>();
@@ -114,13 +123,8 @@ int IVFStreamer::open(IndexStorage::Pointer storage) {
   if (!entity_) {
     return IndexError_NoMemory;
   }
-  bool document_ids = false;
-  params_.get(PARAM_IVF_SEARCHER_DOCUMENT_IDS, &document_ids);
-  bool has_out_of_range_keys;
-  ret = entity_->load(storage, document_ids, &has_out_of_range_keys);
+  ret = entity_->load(storage);
   ivf_check_error_code(ret);
-  if (has_out_of_range_keys)
-    meta_.mutable_attributes()->set(kExternalVectorKeys, true);
 
   // Restore from the persisted descriptor, including when an injected
   // quantizer was supplied. Legacy postings retain their original metric.
@@ -179,6 +183,10 @@ int IVFStreamer::search_bf(
   if (searcher_state_ != STATE_LOADED) {
     return IndexError_Runtime;
   }
+  if (!entity_) {
+    if (context) context->reset();
+    return 0;
+  }
   if (!query || qmeta.element_size() != meta_.element_size() ||
       (quantizer_ && (qmeta.data_type() != meta_.data_type() ||
                       qmeta.dimension() != meta_.dimension()))) {
@@ -229,7 +237,8 @@ int IVFStreamer::search_bf(
       ivf_check_error_code(ret);
     }
     entity->normalize(q, &heap);
-    ctx->topk_to_result(q);
+    ret = ctx->topk_to_result(q);
+    ivf_check_error_code(ret);
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
@@ -245,6 +254,10 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
                              uint32_t count, Context::Pointer &context) const {
   if (searcher_state_ != STATE_LOADED) {
     return IndexError_Runtime;
+  }
+  if (!entity_) {
+    if (context) context->reset();
+    return 0;
   }
   if (entity_->vector_count() <= bruteforce_threshold_) {
     return this->search_bf_impl(query, qmeta, count, context);
@@ -310,7 +323,8 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
       ivf_check_error_code(ret);
     }
     entity->normalize(q, &heap);
-    ctx->topk_to_result(q);
+    ret = ctx->topk_to_result(q);
+    ivf_check_error_code(ret);
     query = static_cast<const char *>(query) + iv_qmeta.element_size();
   }
 
@@ -327,6 +341,7 @@ IndexSearcher::Context::Pointer IVFStreamer::create_context() const {
     return nullptr;
   }
 
+  if (!entity_) return nullptr;
   auto entity = entity_->clone();
   if (!entity) {
     LOG_ERROR("Failed to clone IVFEntity");
@@ -362,6 +377,9 @@ IndexProvider::Pointer IVFStreamer::create_provider() const {
     return nullptr;
   }
 
+  if (!entity_)
+    return std::make_shared<IVFIndexProvider>(meta_, nullptr, "IVFStreamer",
+                                              false);
   auto entity = entity_->clone();
   if (!entity) {
     LOG_ERROR("Failed to clone IVFEntity");
@@ -371,7 +389,7 @@ IndexProvider::Pointer IVFStreamer::create_provider() const {
   auto *provider = new (std::nothrow) IVFIndexProvider(
       (entity->has_orignal_feature() || entity->quantizer()) ? meta_
                                                              : entity->meta(),
-      entity, "IVFStreamer");
+      entity, "IVFStreamer", entity_->uses_buffer_pool());
   if (!provider) {
     LOG_ERROR("Failed to alloc IVFIndexProvider");
     return Provider::Pointer();

@@ -265,6 +265,9 @@ Result<void> FtsRocksdbReducer::collect_effective_stats(
     iter->SeekToFirst();
 
     while (iter->Valid()) {
+      if (stop_flag_ && stop_flag_->load(std::memory_order_relaxed)) {
+        return tl::make_unexpected(Status::Cancelled());
+      }
       const std::string posting_data = iter->value().ToString();
 
       if (!BitPackedPostingList::is_bitpacked_format(posting_data.data(),
@@ -332,6 +335,9 @@ Result<void> FtsRocksdbReducer::merge_and_flush_postings(
   std::vector<uint32_t> doc_ids_buf, tfs_buf, doc_lens_buf;
 
   while (true) {
+    if (stop_flag_ && stop_flag_->load(std::memory_order_relaxed)) {
+      return tl::make_unexpected(Status::Cancelled());
+    }
     // Pick the lex-smallest current term across cursors.
     std::string min_term;
     bool found = false;
@@ -436,6 +442,9 @@ Result<void> FtsRocksdbReducer::reduce_positions(
   iter->SeekToFirst();
 
   for (; iter->Valid(); iter->Next()) {
+    if (stop_flag_ && stop_flag_->load(std::memory_order_relaxed)) {
+      return tl::make_unexpected(Status::Cancelled());
+    }
     const std::string key = iter->key().ToString();
 
     std::string term;

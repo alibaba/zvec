@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <zvec/db/config.h>
 #include <zvec/db/doc.h>
 #include <zvec/db/index_params.h>
 #include <zvec/db/query_params.h>
@@ -50,6 +51,20 @@ int main() {
       query_params.nprobe() != 4) {
     return 5;
   }
+
+#if defined(__ELF__)
+  // The client and the shared library both instantiate the inline
+  // Singleton<GlobalConfig>::Instance(). Creating the worker pools inside the
+  // library must not construct the client's configuration a second time.
+  zvec::GlobalConfig::ConfigData config;
+  config.query_thread_count = 1;
+  config.optimize_thread_count = 1;
+  auto &global = zvec::GlobalConfig::Instance();
+  if (!global.initialize(config).ok() || global.optimize_thread_count() != 1 ||
+      &global.log_config() != config.log_config.get()) {
+    return 6;
+  }
+#endif
 
   return 0;
 }

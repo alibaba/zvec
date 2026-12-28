@@ -16,6 +16,7 @@
 #include <iostream>
 #include <numeric>
 #include <ailego/pattern/defer.h>
+#include "utility/document_slot_mapping.h"
 #include "utility/ordinal_access_holder.h"
 #include "diskann_algorithm.h"
 #include "diskann_util.h"
@@ -39,7 +40,7 @@ void DiskAnnBuilderEntity::clear() {
   reserved_docs_ = 0;
   entrypoints_.clear();
   meta_.clear();
-  std::string().swap(pq_quantizer_meta_buffer_);
+  ailego::ConditionalBudgetedString().swap(pq_quantizer_meta_buffer_);
   std::vector<uint8_t>().swap(block_compressed_data_);
   meta_header_.clear();
   pq_meta_.clear();

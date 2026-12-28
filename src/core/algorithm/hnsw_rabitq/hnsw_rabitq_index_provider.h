@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include "utility/budgeted_input_policy.h"
 #include "utility/entity_vector_iterator.h"
 #include "utility/live_vector_count.h"
 #include "zvec/core/framework/index_provider.h"
@@ -23,12 +24,15 @@
 namespace zvec {
 namespace core {
 
-class HnswRabitqIndexProvider : public IndexProvider {
+class HnswRabitqIndexProvider : public StorageBackedIndexProvider {
  public:
   HnswRabitqIndexProvider(const IndexMeta &meta,
                           const HnswRabitqEntity::Pointer &entity,
-                          const std::string &owner)
-      : meta_(meta), entity_(entity), owner_class_(owner) {}
+                          const std::string &owner, bool budget_workspace)
+      : StorageBackedIndexProvider(budget_workspace),
+        meta_(meta),
+        entity_(entity),
+        owner_class_(owner) {}
 
   HnswRabitqIndexProvider(const HnswRabitqIndexProvider &) = delete;
   HnswRabitqIndexProvider &operator=(const HnswRabitqIndexProvider &) = delete;
