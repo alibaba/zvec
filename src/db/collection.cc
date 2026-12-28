@@ -363,6 +363,8 @@ class CollectionImpl : public Collection {
   // Prepared during open and immutable until close. Queries hold
   // schema_handle_mtx_ shared; close holds it exclusively before clearing.
   std::vector<Segment::Ptr> read_only_segments_;
+  // Same order as read_only_segments_. Clean segments have a null filter.
+  std::vector<IndexFilter::Ptr> read_only_filters_;
   std::unordered_map<std::string, QueryInternalIdsField>
       query_internal_ids_fields_;
 
@@ -541,6 +543,7 @@ Status CollectionImpl::close_unsafe() {
   }
 
   query_internal_ids_fields_.clear();
+  read_only_filters_.clear();
   read_only_segments_.clear();
 
   // always release resources regardless of flush outcome
@@ -2033,6 +2036,18 @@ void CollectionImpl::prepare_query_internal_ids() {
   read_only_segments_ = get_all_segments();
   for (const auto &field : schema_->vector_fields()) {
     if (!field->is_dense_vector()) continue;
+    if (read_only_filters_.empty()) {
+      // Resolve once for all dense fields. Count deletions against the
+      // physical global IDs, then pass a segment-local filter to the index.
+      const auto deleted = delete_store_->make_filter();
+      read_only_filters_.reserve(read_only_segments_.size());
+      for (const auto &segment : read_only_segments_) {
+        const bool needs_filter =
+            deleted && segment->doc_count(deleted) < segment->doc_count();
+        read_only_filters_.push_back(needs_filter ? segment->get_filter()
+                                                  : nullptr);
+      }
+    }
     const auto *index_params =
         dynamic_cast<const VectorIndexParams *>(field->index_params().get());
     QueryInternalIdsField resolved{field.get(), {}};
@@ -2049,7 +2064,7 @@ void CollectionImpl::prepare_query_internal_ids() {
       resolved.indexers.push_back(std::move(indexer));
     }
     if (resolved.indexers.size() == 1 && resolved.indexers[0] &&
-        !read_only_segments_[0]->get_filter() &&
+        !read_only_filters_[0] &&
         read_only_segments_[0]->has_identity_doc_ids()) {
       const auto [primary, reference] =
           resolved.indexers[0]->single_block_indexers();
@@ -2167,8 +2182,7 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
     const auto &indexer = indexers[segment_id];
     if (!indexer || !indexer->has_searchable_indexers()) continue;
     searched = true;
-    auto filter = segment->get_filter();
-    params.filter = filter.get();
+    params.filter = read_only_filters_[segment_id].get();
     auto status = indexer->search_internal_ids(
         vector_data, params, out.ids.data(),
         out.scores.empty() ? nullptr : out.scores.data());

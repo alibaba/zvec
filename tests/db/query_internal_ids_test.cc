@@ -245,56 +245,45 @@ TEST(QueryInternalIdsTest, PreservesOrdinalsAfterReopenAndCompaction) {
   auto created = Collection::CreateAndOpen(path, schema, CollectionOptions{});
   ASSERT_TRUE(created) << created.error().message();
   auto writer = std::move(created.value());
-  std::vector<Doc> docs;
-  for (int i = 0; i < 16; ++i) {
-    Doc doc;
-    doc.set_pk(std::to_string(i));
-    doc.set<std::vector<float>>("vector", std::vector<float>(32, i));
-    docs.push_back(std::move(doc));
-  }
-  auto inserted = writer->insert(docs);
-  ASSERT_TRUE(inserted) << inserted.error().message();
-  for (const auto &status : inserted.value()) ASSERT_TRUE(status.ok());
-  ASSERT_TRUE(writer->optimize(OptimizeOptions{1}).ok());
-  ASSERT_TRUE(writer->close().ok());
-  writer.reset();
-
-  // Reopen with identity IDs, a delete filter, then compacted IDs with gaps.
-  for (int phase = 0; phase < 3; ++phase) {
-    SCOPED_TRACE(phase);
-    if (phase != 0) {
-      auto reopened = Collection::Open(path, CollectionOptions{});
-      ASSERT_TRUE(reopened) << reopened.error().message();
-      writer = std::move(reopened.value());
-      if (phase == 1) {
-        // Keep ID 0 so the identity check must also detect internal gaps.
-        auto deleted = writer->delete_({"7", "9"});
-        ASSERT_TRUE(deleted) << deleted.error().message();
-        for (const auto &status : deleted.value()) ASSERT_TRUE(status.ok());
-      } else {
-        ASSERT_TRUE(writer->optimize(OptimizeOptions{1}).ok());
-      }
-      ASSERT_TRUE(writer->close().ok());
-      writer.reset();
+  auto insert_range = [&](int begin, int end) {
+    std::vector<Doc> docs;
+    for (int i = begin; i < end; ++i) {
+      Doc doc;
+      doc.set_pk(std::to_string(i));
+      doc.set<std::vector<float>>("vector", std::vector<float>(32, i));
+      docs.push_back(std::move(doc));
     }
-
+    auto inserted = writer->insert(docs);
+    ASSERT_TRUE(inserted) << inserted.error().message();
+    for (const auto &status : inserted.value()) ASSERT_TRUE(status.ok());
+  };
+  auto reopen_writer = [&] {
+    auto reopened = Collection::Open(path, CollectionOptions{});
+    ASSERT_TRUE(reopened) << reopened.error().message();
+    writer = std::move(reopened.value());
+  };
+  auto erase = [&](const std::vector<std::string> &keys) {
+    auto deleted = writer->delete_(keys);
+    ASSERT_TRUE(deleted) << deleted.error().message();
+    for (const auto &status : deleted.value()) ASSERT_TRUE(status.ok());
+  };
+  auto check_reader = [&](size_t live_rows, int64_t nearest, int64_t farthest) {
+    ASSERT_TRUE(writer->close().ok());
+    writer.reset();
     auto opened = Collection::Open(path, CollectionOptions{true, true});
     ASSERT_TRUE(opened) << opened.error().message();
     auto reader = std::move(opened.value());
-    std::vector<float> vector(32, 4.1f);
-    SearchQuery query;
-    query.topk_ = 20;
-    query.target_.field_name_ = "vector";
-    query.target_.set_vector(
-        std::string(reinterpret_cast<const char *>(vector.data()),
-                    vector.size() * sizeof(float)));
+    const auto query =
+        MakeSearchQuery("vector", std::vector<float>(32, 4.1f), nullptr, 20);
     auto expected = reader->query(query);
     ASSERT_TRUE(expected) << expected.error().message();
-    ASSERT_EQ(expected->size(), phase == 0 ? 16 : 14);
+    ASSERT_EQ(expected->size(), live_rows);
     for (bool scores : {false, true}) {
       auto actual = reader->query_internal_ids(query, scores);
       ASSERT_TRUE(actual) << actual.error().message();
       ASSERT_EQ(actual->ids.size(), query.topk_);
+      EXPECT_EQ(actual->ids.front(), nearest);
+      EXPECT_EQ(actual->ids[live_rows - 1], farthest);
       auto resolved = reader->resolve_internal_ids(actual->ids);
       ASSERT_TRUE(resolved) << resolved.error().message();
       ASSERT_EQ(resolved->size(), actual->ids.size());
@@ -314,7 +303,27 @@ TEST(QueryInternalIdsTest, PreservesOrdinalsAfterReopenAndCompaction) {
       }
     }
     ASSERT_TRUE(reader->close().ok());
-  }
+  };
+
+  ASSERT_NO_FATAL_FAILURE(insert_range(0, 16));
+  ASSERT_TRUE(writer->optimize(OptimizeOptions{1}).ok());
+  ASSERT_NO_FATAL_FAILURE(check_reader(16, 4, 15));
+
+  // Cross the purge threshold while keeping both ends of the ID range.
+  ASSERT_NO_FATAL_FAILURE(reopen_writer());
+  ASSERT_NO_FATAL_FAILURE(erase({"1", "3", "5", "7", "9", "11"}));
+  ASSERT_NO_FATAL_FAILURE(check_reader(10, 4, 15));
+
+  ASSERT_NO_FATAL_FAILURE(reopen_writer());
+  ASSERT_TRUE(writer->optimize(OptimizeOptions{1}).ok());
+  ASSERT_NO_FATAL_FAILURE(check_reader(10, 4, 15));
+
+  // The compacted segment now filters local row 2 (global ID 4).
+  // The next segment must still return its own row 2 (global ID 18).
+  ASSERT_NO_FATAL_FAILURE(reopen_writer());
+  ASSERT_NO_FATAL_FAILURE(erase({"4"}));
+  ASSERT_NO_FATAL_FAILURE(insert_range(16, 19));
+  ASSERT_NO_FATAL_FAILURE(check_reader(12, 6, 18));
   FileHelper::RemoveDirectory(path);
 }
 
