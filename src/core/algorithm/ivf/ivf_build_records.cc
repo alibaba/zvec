@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -343,6 +344,17 @@ int IVFBuildRecords::read(size_t index, Record *records, size_t count,
     records += n;
   }
   return 0;
+}
+
+int IVFBuildRecords::read_key_batch(size_t index, size_t *count,
+                                    const Record **data, ReadWindow &window) {
+  if (appended_ != count_ || pending_) return IndexError_NoReady;
+  // Between the final flush and sort, the aligned merge buffer is idle.
+  // After sort consumes it, the mapping scan uses its own window.
+  if (!minimum_.data()) return read_batch(index, count, data, window);
+  minimum_.swap(window.buffer);
+  AILEGO_DEFER([&] { minimum_.swap(window.buffer); });
+  return read_batch(index, count, data, window);
 }
 
 int IVFBuildRecords::read_batch(size_t index, size_t *count,

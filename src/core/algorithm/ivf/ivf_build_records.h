@@ -85,12 +85,15 @@ class IVFBuildRecords {
   int write(size_t index, const Record *records, size_t count);
   int read(size_t index, Record *records, size_t count,
            ReadWindow *window = nullptr) const;
-  // Expose the contiguous part of a spilled run, valid until the next refill.
-  int read_batch(size_t index, size_t *count, const Record **data,
-                 ReadWindow &window) const;
+  // Exclusive key publication. The returned rows are valid until the next
+  // refill or sort.
+  int read_key_batch(size_t index, size_t *count, const Record **data,
+                     ReadWindow &window);
   int sort();
 
  private:
+  int read_batch(size_t index, size_t *count, const Record **data,
+                 ReadWindow &window) const;
   int begin_write();
   int write_file(size_t offset, const Record *records, size_t count);
   int write_run(size_t offset, Record *records, size_t count);

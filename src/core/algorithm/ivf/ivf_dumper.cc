@@ -80,7 +80,7 @@ int IVFDumper::dump_key_column(bool mapping) {
     size_t n = std::min(kKeyBatch, key_count_ - begin);
     const auto *rows = records.data();
     int ret = key_records_->direct_io()
-                  ? key_records_->read_batch(begin, &n, &rows, window)
+                  ? key_records_->read_key_batch(begin, &n, &rows, window)
                   : key_records_->read(begin, records.data(), n);
     if (ret != 0) return ret;
     for (size_t i = 0; i < n; ++i) {
@@ -207,6 +207,7 @@ int IVFDumper::dump_inverted_vector_finished() {
     int ret = this->dump_block();
     ivf_check_error_code(ret);
   }
+  if (key_records_ && !overwrite_) block_.release_transpose();
   header_.block_size = block_.block_size();
   size_t segment_size = header_.inverted_body_size;
   int ret = dumper_->append(IVF_INVERTED_BODY_SEG_ID, segment_size, 0, 0);

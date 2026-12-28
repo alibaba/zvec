@@ -1328,9 +1328,20 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
   ret = ivf_dumper->reserve_keys(stats_.built_count(), path);
   ivf_check_error_code(ret);
 
+  const size_t lists = centroid_index_->centroids_count();
+  if (!path.empty() && posting_meta.major_order() == IndexMeta::MO_COLUMN) {
+    // A short list can start the optional key writer before the first
+    // full block. Reserve its transpose scratch before emitting any list.
+    for (size_t i = 0; i < lists; ++i) {
+      if (label_count(i) >= block_vector_count_) {
+        ivf_dumper->reserve_transpose();
+        break;
+      }
+    }
+  }
+
   // A second pass over the same posting order avoids retaining a second
   // full ordinal array just to write the original vectors.
-  const size_t lists = centroid_index_->centroids_count();
   bool reduced_windows = false;
   auto visit_rows = [&](auto consume, bool original_only = false) -> int {
     // Adjacent lists can share a physical block. Keep it for the entire pass.

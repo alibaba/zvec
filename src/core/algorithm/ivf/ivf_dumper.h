@@ -146,6 +146,10 @@ class IVFDumper {
       transpose_buffer_.reserve(data_.size());
     }
 
+    void release_transpose() {
+      decltype(data_)(data_.get_allocator()).swap(transpose_buffer_);
+    }
+
    private:
     //! Transpose the block vectors
     void transpose() {
@@ -214,6 +218,9 @@ class IVFDumper {
       : IVFDumper(meta, dumper, inverted_list_count, kDefaultBlockCount) {}
 
   int reserve_keys(size_t count, const std::string &prefix);
+  void reserve_transpose() {
+    block_.reserve_transpose();
+  }
   void prepare_overwrite(size_t rows, size_t quantizer_count);
   int release_key_window(bool *released) {
     *released = false;
