@@ -225,8 +225,24 @@ Result<IndexResults::Ptr> NativeExecutor::recall_vector(
   query_params.dimension = vector_cond->dimension();
   query_params.query_params = vector_cond->query_params();
 
+  auto validate_before_empty = [&]() -> Status {
+    if (const auto &group_by = query_info->group_by(); group_by) {
+      vector_column_params::QueryParams check_params;
+      check_params.topk = query_params.topk;
+      check_params.data_type = query_params.data_type;
+      check_params.dimension = query_params.dimension;
+      check_params.query_params = query_params.query_params;
+      check_params.group_by =
+          std::make_unique<vector_column_params::GroupByParams>(
+              group_by->group_topk, group_by->group_count,
+              [](uint64_t) { return std::string{}; });
+      return vector_indexer->validate_query_params(check_params);
+    }
+    return vector_indexer->validate_query_params(query_params);
+  };
+
   if (doc_filter && doc_filter->all_filtered()) {
-    auto valid = vector_indexer->validate_query_params(query_params);
+    auto valid = validate_before_empty();
     if (!valid.ok()) {
       return tl::make_unexpected(valid);
     }
@@ -238,7 +254,7 @@ Result<IndexResults::Ptr> NativeExecutor::recall_vector(
     auto brute_force_keys = doc_filter->get_bf_by_keys_and_update(bf_ratio);
     if (brute_force_keys) {
       if (brute_force_keys->empty()) {
-        auto valid = vector_indexer->validate_query_params(query_params);
+        auto valid = validate_before_empty();
         if (!valid.ok()) {
           return tl::make_unexpected(valid);
         }
@@ -381,39 +397,38 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
 
   // Single-segment fast path: inline synchronous execution, no heap merge.
   if (segments.size() == 1) {
-    Result<IndexResults::Ptr> res;
-    try {
-      res = tasks[0]();
-    } catch (const std::bad_alloc &) {
-      return tl::make_unexpected(
-          Status(StatusCode::RESOURCE_EXHAUSTED, std::string()));
-    }
-    tasks[0] = nullptr;
-    if (!res) {
-      return tl::make_unexpected(res.error());
-    }
-    if (!*res) {
-      return tl::make_unexpected(
-          Status::InternalError("Missing single-segment recall results"));
-    }
-    auto iter = (*res)->create_iterator();
-    if (!iter) {
-      return tl::make_unexpected(
-          Status::InternalError("Missing recall result iterator"));
-    }
     std::vector<int> rows;
     std::vector<float> scores;
-    const size_t initial_cap = std::min<size_t>(topn, (*res)->count());
-    rows.reserve(std::min<size_t>(initial_cap, 1024));
-    scores.reserve(std::min<size_t>(initial_cap, 1024));
-    for (uint32_t i = 0; i < topn && iter->valid(); ++i, iter->next()) {
-      const auto row = iter->doc_id();
-      if (row > static_cast<idx_t>(std::numeric_limits<int32_t>::max())) {
-        return tl::make_unexpected(
-            Status::InvalidArgument("Local row ID overflow"));
+    try {
+      auto res = tasks[0]();
+      tasks[0] = nullptr;
+      if (!res) {
+        return tl::make_unexpected(res.error());
       }
-      rows.push_back(static_cast<int>(row));
-      scores.push_back(iter->score());
+      if (!*res) {
+        return tl::make_unexpected(
+            Status::InternalError("Missing single-segment recall results"));
+      }
+      auto iter = (*res)->create_iterator();
+      if (!iter) {
+        return tl::make_unexpected(
+            Status::InternalError("Missing recall result iterator"));
+      }
+      const size_t initial_cap = std::min<size_t>(topn, (*res)->count());
+      rows.reserve(std::min<size_t>(initial_cap, 1024));
+      scores.reserve(std::min<size_t>(initial_cap, 1024));
+      for (uint32_t i = 0; i < topn && iter->valid(); ++i, iter->next()) {
+        const auto row = iter->doc_id();
+        if (row > static_cast<idx_t>(std::numeric_limits<int32_t>::max())) {
+          return tl::make_unexpected(
+              Status::InvalidArgument("Local row ID overflow"));
+        }
+        rows.push_back(static_cast<int>(row));
+        scores.push_back(iter->score());
+      }
+    } catch (const std::bad_alloc &) {
+      return tl::make_unexpected(
+          Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
     }
     if (rows.empty()) {
       return DocPtrList{};
@@ -433,29 +448,36 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
   }
 
   // Multi-segment bounded-window recall + global TopKCandidates heap.
+  // Map allocation failures during recall, iterator creation, and heap growth
+  // to RESOURCE_EXHAUSTED (matching legacy TopKMergeNode), while leaving
+  // downstream materialization bad_alloc mapped to INTERNAL_ERROR below.
   TopKCandidates candidates(topn, descending);
-  auto status = run_bounded_recall_windows(
-      tasks, pool, [&](size_t segment, IndexResults &results) -> Status {
-        auto iter = results.create_iterator();
-        if (!iter) {
-          return Status::InvalidArgument("Missing topK result iterator");
-        }
-        for (uint64_t ordinal = 0; ordinal < topn && iter->valid();
-             ++ordinal, iter->next()) {
-          const auto row = iter->doc_id();
-          if (row > static_cast<idx_t>(std::numeric_limits<int32_t>::max())) {
-            return Status::InvalidArgument("Local row ID overflow");
+  try {
+    auto status = run_bounded_recall_windows(
+        tasks, pool, [&](size_t segment, IndexResults &results) -> Status {
+          auto iter = results.create_iterator();
+          if (!iter) {
+            return Status::InvalidArgument("Missing topK result iterator");
           }
-          candidates.offer(
-              {segment, ordinal, static_cast<int32_t>(row), iter->score()});
-        }
-        return Status::OK();
-      });
-  if (!status.ok()) {
-    return tl::make_unexpected(status);
+          for (uint64_t ordinal = 0; ordinal < topn && iter->valid();
+               ++ordinal, iter->next()) {
+            const auto row = iter->doc_id();
+            if (row > static_cast<idx_t>(std::numeric_limits<int32_t>::max())) {
+              return Status::InvalidArgument("Local row ID overflow");
+            }
+            candidates.offer(
+                {segment, ordinal, static_cast<int32_t>(row), iter->score()});
+          }
+          return Status::OK();
+        });
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
+    }
+    candidates.finish();
+  } catch (const std::bad_alloc &) {
+    return tl::make_unexpected(
+        Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
   }
-
-  candidates.finish();
   const auto &winners = candidates.rows();
   if (winners.empty()) {
     return DocPtrList{};
@@ -558,46 +580,50 @@ Result<GroupResults> NativeExecutor::execute_group_by(
 
   const bool descending = query_info->vector_cond_info()->is_reverse_sort();
   const TopKCandidates::Better better{descending};
-  std::unordered_map<std::string, std::vector<RankedDoc>> group_to_ranked;
-
-  auto status = run_bounded_recall_windows(
-      tasks, pool, [&](size_t segment, IndexResults &results) -> Status {
-        auto iter = results.create_iterator();
-        if (!iter) {
-          return Status::InvalidArgument("Missing group_by result iterator");
-        }
-        for (uint64_t ordinal = 0; iter->valid(); ++ordinal, iter->next()) {
-          const auto &gid = iter->group_id();
-          const auto row = iter->doc_id();
-          if (row > static_cast<idx_t>(std::numeric_limits<int32_t>::max())) {
-            return Status::InvalidArgument("Local row ID overflow");
-          }
-          group_to_ranked[gid].push_back(RankedDoc{
-              segment, ordinal, static_cast<int32_t>(row), iter->score()});
-        }
-        return Status::OK();
-      });
-  if (!status.ok()) {
-    return tl::make_unexpected(status);
-  }
-
-  if (group_to_ranked.empty()) {
-    return GroupResults{};
-  }
-
   struct RankedGroup {
     std::string group_id;
     std::vector<RankedDoc> docs;
   };
   std::vector<RankedGroup> groups;
-  groups.reserve(group_to_ranked.size());
-  for (auto &kv : group_to_ranked) {
-    auto &vec = kv.second;
-    if (vec.empty()) continue;
-    const size_t keep = std::min<size_t>(group_topk, vec.size());
-    std::partial_sort(vec.begin(), vec.begin() + keep, vec.end(), better);
-    vec.resize(keep);
-    groups.push_back(RankedGroup{kv.first, std::move(vec)});
+  try {
+    std::unordered_map<std::string, std::vector<RankedDoc>> group_to_ranked;
+    auto status = run_bounded_recall_windows(
+        tasks, pool, [&](size_t segment, IndexResults &results) -> Status {
+          auto iter = results.create_iterator();
+          if (!iter) {
+            return Status::InvalidArgument("Missing group_by result iterator");
+          }
+          for (uint64_t ordinal = 0; iter->valid(); ++ordinal, iter->next()) {
+            const auto &gid = iter->group_id();
+            const auto row = iter->doc_id();
+            if (row > static_cast<idx_t>(std::numeric_limits<int32_t>::max())) {
+              return Status::InvalidArgument("Local row ID overflow");
+            }
+            group_to_ranked[gid].push_back(RankedDoc{
+                segment, ordinal, static_cast<int32_t>(row), iter->score()});
+          }
+          return Status::OK();
+        });
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
+    }
+
+    if (group_to_ranked.empty()) {
+      return GroupResults{};
+    }
+
+    groups.reserve(group_to_ranked.size());
+    for (auto &kv : group_to_ranked) {
+      auto &vec = kv.second;
+      if (vec.empty()) continue;
+      const size_t keep = std::min<size_t>(group_topk, vec.size());
+      std::partial_sort(vec.begin(), vec.begin() + keep, vec.end(), better);
+      vec.resize(keep);
+      groups.push_back(RankedGroup{kv.first, std::move(vec)});
+    }
+  } catch (const std::bad_alloc &) {
+    return tl::make_unexpected(
+        Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
   }
 
   auto group_better = [descending](const RankedGroup &a, const RankedGroup &b) {

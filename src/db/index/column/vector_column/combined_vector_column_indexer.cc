@@ -297,17 +297,49 @@ Status CombinedVectorColumnIndexer::validate_query_params(
     return Status::OK();
   }
   const auto &q_params = query_params.query_params;
-  if (q_params && q_params->is_using_refiner() &&
-      normal_indexers_.size() != indexers_.size()) {
-    return Status::InvalidArgument(
-        "normal indexers size[", normal_indexers_.size(),
-        "] not match indexers size[", indexers_.size(), "]");
+  bool need_refine = false;
+  float scale_factor = 0.0f;
+  if (q_params && q_params->is_using_refiner()) {
+    if (normal_indexers_.size() != indexers_.size()) {
+      return Status::InvalidArgument(
+          "normal indexers size[", normal_indexers_.size(),
+          "] not match indexers size[", indexers_.size(), "]");
+    }
+    scale_factor = q_params->scale_factor();
+    need_refine = true;
   }
-  for (const auto &indexer : indexers_) {
+  for (size_t i = 0; i < indexers_.size(); ++i) {
+    const auto &indexer = indexers_[i];
     if (!indexer) {
       return Status::InvalidArgument("vector indexer is null");
     }
-    auto s = indexer->validate_query_params(query_params);
+    if (!need_refine) {
+      auto s = indexer->validate_query_params(query_params);
+      if (!s.ok()) {
+        return s;
+      }
+      continue;
+    }
+    std::unique_ptr<vector_column_params::GroupByParams> group_by;
+    if (query_params.group_by) {
+      group_by = std::make_unique<vector_column_params::GroupByParams>(
+          query_params.group_by->group_topk, query_params.group_by->group_count,
+          query_params.group_by->group_by);
+    }
+    vector_column_params::QueryParams block_params{
+        query_params.data_type,
+        query_params.dimension,
+        query_params.topk,
+        nullptr,
+        query_params.fetch_vector,
+        query_params.query_params,
+        std::move(group_by),
+        {},
+        std::make_shared<vector_column_params::RefinerParam>(
+            vector_column_params::RefinerParam{scale_factor,
+                                               normal_indexers_[i]}),
+        query_params.extra_params};
+    auto s = indexer->validate_query_params(block_params);
     if (!s.ok()) {
       return s;
     }

@@ -28,6 +28,7 @@
 #include "db/common/constants.h"
 #include "db/index/common/doc_field_converter.h"
 #include "db/index/segment/forward_read_view.h"
+#include "db/sqlengine/common/fetch_retry.h"
 
 namespace zvec::sqlengine {
 namespace {
@@ -38,6 +39,42 @@ struct ViewColMeta {
   ViewColKind kind{ViewColKind::kSkip};
   const FieldSchema *schema{nullptr};
 };
+
+// Cap the speculative field-map reservation for partially-null nullable columns
+// so wide sparse/all-null projections do not retain full hash bucket arrays per
+// document, while dense non-nullable / zero-null projections avoid rehashing.
+constexpr size_t kMaxNullableFieldReserveHint = 8;
+
+void accumulate_vector_reserve_counts(const QueryInfo &query_info,
+                                      size_t *guaranteed,
+                                      size_t *partial_nullable) {
+  if (!query_info.is_include_vector()) {
+    return;
+  }
+  for (const auto &vf : query_info.selected_vector_fields()) {
+    if (!vf.field_schema_ptr) {
+      continue;
+    }
+    if (vf.field_schema_ptr->nullable()) {
+      ++(*partial_nullable);
+    } else {
+      ++(*guaranteed);
+    }
+  }
+}
+
+void reserve_doc_fields(Doc *const *docs, size_t count, size_t guaranteed,
+                        size_t partial_nullable) {
+  const size_t hint =
+      guaranteed +
+      std::min<size_t>(partial_nullable, kMaxNullableFieldReserveHint);
+  if (hint == 0) {
+    return;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    docs[i]->reserve_fields(hint);
+  }
+}
 
 template <typename T>
 inline T load_typed(const void *values, int64_t abs_idx) {
@@ -312,6 +349,8 @@ Status materialize_scalars_from_view(const ForwardReadView &view,
   // time via QueryInfo's pre-built schema map.
   const auto &fetched_schemas = query_info.all_fetched_schemas();
   std::vector<ViewColMeta> col_metas(selected_cols.size());
+  size_t guaranteed_fields = 0;
+  size_t partial_nullable_fields = 0;
   for (size_t c = 0; c < selected_cols.size(); ++c) {
     const auto &name = selected_cols[c];
     if (name == USER_ID) {
@@ -324,9 +363,24 @@ Status materialize_scalars_from_view(const ForwardReadView &view,
           !FieldSchema::is_vector_field(it->second->data_type())) {
         col_metas[c].kind = ViewColKind::kUserField;
         col_metas[c].schema = it->second;
+        const auto &col = *view.column(static_cast<int>(c));
+        const int64_t len = col.length();
+        const int64_t nulls = col.data() ? col.data()->null_count() : 0;
+        if (len > 0 && nulls == len) {
+          continue;
+        }
+        if (!it->second->nullable() || nulls == 0) {
+          ++guaranteed_fields;
+        } else {
+          ++partial_nullable_fields;
+        }
       }
     }
   }
+  accumulate_vector_reserve_counts(query_info, &guaranteed_fields,
+                                   &partial_nullable_fields);
+  reserve_doc_fields(docs.data(), docs.size(), guaranteed_fields,
+                     partial_nullable_fields);
 
   // Group columns by identical ChunkLayout so each distinct layout locates
   // rows only once.
@@ -442,6 +496,14 @@ Status materialize_scalars_from_table(const arrow::Table &table,
     fill_chunked_doc_id(doc_id_col);
   }
 
+  struct ResolvedTableCol {
+    const FieldSchema *schema{nullptr};
+    std::shared_ptr<arrow::ChunkedArray> col;
+  };
+  std::vector<ResolvedTableCol> user_cols;
+  user_cols.reserve(query_info.select_item_schema_ptrs().size());
+  size_t guaranteed_fields = 0;
+  size_t partial_nullable_fields = 0;
   for (const auto &[field_name, field_schema] :
        query_info.select_item_schema_ptrs()) {
     if (!field_schema ||
@@ -458,23 +520,38 @@ Status materialize_scalars_from_table(const arrow::Table &table,
                                    field_name, "] expected=", count,
                                    " actual=", col->length());
     }
+    const int64_t nulls = col->null_count();
+    if (!(count > 0 && nulls == static_cast<int64_t>(count))) {
+      if (!field_schema->nullable() || nulls == 0) {
+        ++guaranteed_fields;
+      } else {
+        ++partial_nullable_fields;
+      }
+    }
+    user_cols.push_back(ResolvedTableCol{field_schema, std::move(col)});
+  }
+  accumulate_vector_reserve_counts(query_info, &guaranteed_fields,
+                                   &partial_nullable_fields);
+  reserve_doc_fields(docs, count, guaranteed_fields, partial_nullable_fields);
+
+  for (const auto &entry : user_cols) {
     size_t offset = 0;
-    for (const auto &chunk : col->chunks()) {
+    for (const auto &chunk : entry.col->chunks()) {
       if (!chunk || chunk->length() == 0) continue;
       if (offset + static_cast<size_t>(chunk->length()) > count) {
         return Status::InternalError(
-            "Column chunk length overflow in fetched table: [", field_name,
-            "]");
+            "Column chunk length overflow in fetched table: [",
+            entry.schema->name(), "]");
       }
-      auto s = ConvertArrowColumnToDocPtrs(chunk.get(), *field_schema,
+      auto s = ConvertArrowColumnToDocPtrs(chunk.get(), *entry.schema,
                                            docs + offset);
       if (!s.ok()) return s;
       offset += static_cast<size_t>(chunk->length());
     }
     if (offset != count) {
       return Status::InternalError(
-          "Column chunk total length mismatch in fetched table: [", field_name,
-          "] expected=", count, " actual=", offset);
+          "Column chunk total length mismatch in fetched table: [",
+          entry.schema->name(), "] expected=", count, " actual=", offset);
     }
   }
   return Status::OK();
@@ -523,7 +600,8 @@ Status fetch_and_materialize_scalars_batched(
   }
 
   std::vector<int> batch_rows;
-  size_t batch_limit = std::min(total, kMaxFetchBatchRows);
+  size_t max_batch_rows = kMaxFetchBatchRows;
+  size_t batch_limit = std::min(total, max_batch_rows);
   size_t offset = 0;
   while (offset < total) {
     const size_t count = std::min(batch_limit, total - offset);
@@ -539,11 +617,12 @@ Status fetch_and_materialize_scalars_batched(
 
     auto table_res = segment.fetch(selected_cols, *req_rows);
     if (!table_res.ok()) {
-      if (table_res.status().IsCapacityError() && count > 1) {
+      if (should_retry_multirow_fetch(table_res.status(), count)) {
         if (offset == 0) {
           ensure_sorted();
         }
         batch_limit = std::max<size_t>(1, count / 2);
+        max_batch_rows = std::min(max_batch_rows, batch_limit);
         continue;
       }
       if (table_res.status().IsOutOfMemory()) {
@@ -564,7 +643,8 @@ Status fetch_and_materialize_scalars_batched(
     }
 
     // Adapt subsequent batch row count to actual fetched Arrow buffer bytes so
-    // wide rows stay well below Arrow's 2 GiB builder capacity limit.
+    // wide rows stay well below Arrow's 2 GiB builder capacity limit and
+    // respect any tightened OOM ceiling.
     const int64_t table_bytes = arrow::util::TotalBufferSize(*table);
     table.reset();
     offset += count;
@@ -574,8 +654,7 @@ Status fetch_and_materialize_scalars_batched(
       const size_t avg_row_bytes =
           std::max<size_t>(1, (bytes + count - 1) / count);
       const size_t target_rows = kTargetFetchBatchBytes / avg_row_bytes;
-      batch_limit =
-          std::clamp<size_t>(target_rows, size_t{1}, kMaxFetchBatchRows);
+      batch_limit = std::clamp<size_t>(target_rows, size_t{1}, max_batch_rows);
     }
   }
   return Status::OK();
@@ -620,12 +699,6 @@ Status materialize_segment_rows(const Segment &segment,
                                 const std::vector<Doc *> &docs) {
   if (rows.empty()) {
     return Status::OK();
-  }
-  const size_t user_field_count = query_info.select_item_schema_ptrs().size();
-  if (user_field_count > 0) {
-    for (Doc *doc : docs) {
-      doc->reserve_fields(user_field_count);
-    }
   }
 
   const auto &selected_scalar_cols =
@@ -755,12 +828,8 @@ Status DocMaterializer::materialize_batch_rows(const Segment &segment,
   const size_t start_idx = docs->size();
   docs->resize(start_idx + count);
   std::vector<Doc *> batch_docs(count);
-  const size_t user_field_count = query_info.select_item_schema_ptrs().size();
   for (size_t i = 0; i < count; ++i) {
     auto doc = std::make_shared<Doc>();
-    if (user_field_count > 0) {
-      doc->reserve_fields(user_field_count);
-    }
     batch_docs[i] = doc.get();
     (*docs)[start_idx + i] = std::move(doc);
   }
@@ -810,6 +879,14 @@ Status DocMaterializer::materialize_batch_rows(const Segment &segment,
     }
   }
 
+  struct ResolvedBatchCol {
+    const FieldSchema *schema{nullptr};
+    std::shared_ptr<arrow::Array> col;
+  };
+  std::vector<ResolvedBatchCol> user_cols;
+  user_cols.reserve(query_info.select_item_schema_ptrs().size());
+  size_t guaranteed_fields = 0;
+  size_t partial_nullable_fields = 0;
   for (const auto &[field_name, field_schema] :
        query_info.select_item_schema_ptrs()) {
     if (!field_schema ||
@@ -826,8 +903,24 @@ Status DocMaterializer::materialize_batch_rows(const Segment &segment,
                                    field_name, "] expected=", batch.num_rows(),
                                    " actual=", col->length());
     }
-    auto s = ConvertArrowColumnRowsToDocPtrs(col.get(), *field_schema, rows,
-                                             count, batch_docs.data());
+    const int64_t nulls = col->null_count();
+    if (!(batch.num_rows() > 0 && nulls == batch.num_rows())) {
+      if (!field_schema->nullable() || nulls == 0) {
+        ++guaranteed_fields;
+      } else {
+        ++partial_nullable_fields;
+      }
+    }
+    user_cols.push_back(ResolvedBatchCol{field_schema, std::move(col)});
+  }
+  accumulate_vector_reserve_counts(query_info, &guaranteed_fields,
+                                   &partial_nullable_fields);
+  reserve_doc_fields(batch_docs.data(), count, guaranteed_fields,
+                     partial_nullable_fields);
+
+  for (const auto &entry : user_cols) {
+    auto s = ConvertArrowColumnRowsToDocPtrs(entry.col.get(), *entry.schema,
+                                             rows, count, batch_docs.data());
     if (!s.ok()) {
       return s;
     }

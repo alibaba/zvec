@@ -31,6 +31,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
 #include "db/common/global_resource.h"
+#include "db/sqlengine/common/fetch_retry.h"
 #include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/filter_expr_builder.h"
 #include "db/sqlengine/executor/flat_bitset.h"
@@ -277,10 +278,11 @@ Status filter_candidate_ids_via_arrow(
   std::vector<int> sub_ids;
   std::vector<uint32_t> local_offsets;
 
-  size_t cap = (byte_budget_row_cap && *byte_budget_row_cap > 0)
-                   ? *byte_budget_row_cap
-                   : max_batch_rows;
-  size_t batch_limit = std::min(candidate_ids.size(), cap);
+  size_t max_rows_cap = max_batch_rows;
+  if (byte_budget_row_cap && *byte_budget_row_cap > 0) {
+    max_rows_cap = std::min(max_rows_cap, *byte_budget_row_cap);
+  }
+  size_t batch_limit = std::min(candidate_ids.size(), max_rows_cap);
   size_t off = 0;
   while (off < candidate_ids.size() && out_matched->size() < max_take) {
     const size_t n = std::min(batch_limit, candidate_ids.size() - off);
@@ -294,8 +296,9 @@ Status filter_candidate_ids_via_arrow(
 
     auto table_res = segment.fetch(filter_cols, *req_ids);
     if (!table_res.ok()) {
-      if (table_res.status().IsCapacityError() && n > 1) {
+      if (should_retry_multirow_fetch(table_res.status(), n)) {
         batch_limit = std::max<size_t>(1, n / 2);
+        max_rows_cap = std::min(max_rows_cap, batch_limit);
         if (byte_budget_row_cap) {
           *byte_budget_row_cap = std::min(*byte_budget_row_cap, batch_limit);
         }
@@ -354,7 +357,7 @@ Status filter_candidate_ids_via_arrow(
       const size_t bytes = static_cast<size_t>(table_bytes);
       const size_t avg_row_bytes = std::max<size_t>(1, (bytes + n - 1) / n);
       const size_t target_rows = std::clamp<size_t>(
-          kTargetFilterBatchBytes / avg_row_bytes, size_t{1}, max_batch_rows);
+          kTargetFilterBatchBytes / avg_row_bytes, size_t{1}, max_rows_cap);
       if (byte_budget_row_cap) {
         *byte_budget_row_cap = target_rows;
       }

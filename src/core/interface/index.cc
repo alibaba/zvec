@@ -1086,12 +1086,15 @@ int Index::search_with_source(
   return core::IndexError_Unsupported;
 }
 
-int Index::search(const VectorData &vector_data,
-                  const BaseIndexQueryParam::Pointer &search_param,
-                  SearchResult *result) try {
+int Index::validate_search_param(
+    const BaseIndexQueryParam::Pointer &search_param, int *out_coarse_topk) {
   if (!is_open_) {
     LOG_ERROR("Index is not open");
     return core::IndexError_Runtime;
+  }
+  if (!search_param) {
+    LOG_ERROR("Search param is null");
+    return core::IndexError_InvalidArgument;
   }
 
   const bool has_group_by = has_group_by_search(search_param);
@@ -1103,6 +1106,50 @@ int Index::search(const VectorData &vector_data,
   if (search_param->refiner_param != nullptr && has_group_by) {
     LOG_ERROR("group_by search is not supported with refiner");
     return core::IndexError_Unsupported;
+  }
+
+  if (const int ret = _validate_search_param(search_param); ret != 0) {
+    return ret;
+  }
+
+  if (!is_sparse_ && search_param->refiner_param != nullptr) {
+    auto &reference_index = search_param->refiner_param->reference_index;
+    if (reference_index == nullptr) {
+      LOG_ERROR("Reference index is not set");
+      return core::IndexError_Runtime;
+    }
+    if (reference_index->param_.index_type != IndexType::kFlat &&
+        reference_index->param_.index_type != IndexType::kIVF) {
+      LOG_ERROR("Reference index must be Flat or IVF");
+      return core::IndexError_Runtime;
+    }
+    if (reference_index->param_.use_external_vector) {
+      return core::IndexError_Unsupported;
+    }
+    if (!reference_index->is_open_ || reference_index->is_sparse_) {
+      LOG_ERROR("Reference index must be open and dense");
+      return core::IndexError_Runtime;
+    }
+
+    const int coarse_topk = _get_coarse_search_topk(search_param);
+    if (coarse_topk < 0) {
+      return coarse_topk;
+    }
+    if (out_coarse_topk) {
+      *out_coarse_topk = coarse_topk;
+    }
+  }
+
+  return 0;
+}
+
+int Index::search(const VectorData &vector_data,
+                  const BaseIndexQueryParam::Pointer &search_param,
+                  SearchResult *result) try {
+  int coarse_topk = 0;
+  if (const int ret = validate_search_param(search_param, &coarse_topk);
+      ret != 0) {
+    return ret;
   }
 
   if (!is_trained_) {
@@ -1141,23 +1188,6 @@ int Index::search(const VectorData &vector_data,
     ret = _dense_search(vector_data, search_param, result, context);
   } else {
     auto &reference_index = search_param->refiner_param->reference_index;
-    if (reference_index == nullptr) {
-      LOG_ERROR("Reference index is not set");
-      context->reset();
-      return core::IndexError_Runtime;
-    }
-    if (reference_index->param_.index_type != IndexType::kFlat &&
-        reference_index->param_.index_type != IndexType::kIVF) {
-      LOG_ERROR("Reference index must be Flat or IVF");
-      context->reset();
-      return core::IndexError_Runtime;
-    }
-
-    const int coarse_topk = _get_coarse_search_topk(search_param);
-    if (coarse_topk < 0) {
-      context->reset();
-      return coarse_topk;
-    }
     try {
       context->set_topk(coarse_topk);
       context->set_fetch_vector(false);  // no need to fetch vector

@@ -161,6 +161,12 @@ class ZVEC_CORE_API Index {
                      const BaseIndexQueryParam::Pointer &search_param,
                      SearchResult *result);
 
+  // Validates index-level search constraints (open state, group-by support,
+  // refiner compatibility, index-specific query parameter bounds, and coarse
+  // top-k computation) shared by search() and zero-hit empty short-circuits.
+  int validate_search_param(const BaseIndexQueryParam::Pointer &search_param,
+                            int *out_coarse_topk = nullptr);
+
   // Advanced dense ANN API for latency-sensitive callers. Writes sorted keys
   // and optional public scores into caller-owned storage. The common ANN path
   // avoids SearchResult materialization; constrained modes reuse search().
@@ -236,6 +242,11 @@ class ZVEC_CORE_API Index {
                                const BaseIndexQueryParam::Pointer &search_param,
                                const std::vector<std::vector<uint64_t>> &keys,
                                SearchResult *result);
+  virtual int _validate_search_param(
+      const BaseIndexQueryParam::Pointer &search_param) const {
+    (void)search_param;
+    return 0;
+  }
   virtual int _prepare_for_search(
       const VectorData &query, const BaseIndexQueryParam::Pointer &search_param,
       core::IndexContext::Pointer &context) = 0;
@@ -458,6 +469,8 @@ class ZVEC_CORE_API FlatIndex : public Index {
   int create_and_init_converter_reformer(
       const QuantizerParam &param, const BaseIndexParam &index_param) override;
 
+  int _validate_search_param(
+      const BaseIndexQueryParam::Pointer &search_param) const override;
   int _prepare_for_search(const VectorData &query,
                           const BaseIndexQueryParam::Pointer &search_param,
                           core::IndexContext::Pointer &context) override;
@@ -505,6 +518,8 @@ class ZVEC_CORE_API IVFIndex : public Index {
                             SearchResult *result,
                             core::IndexContext::Pointer &context) override;
 
+  int _validate_search_param(
+      const BaseIndexQueryParam::Pointer &search_param) const override;
   int _prepare_for_search(const VectorData &query,
                           const BaseIndexQueryParam::Pointer &search_param,
                           core::IndexContext::Pointer &context) override;
@@ -570,6 +585,8 @@ class ZVEC_CORE_API HNSWIndex : public Index {
   int create_and_init_converter_reformer(
       const QuantizerParam &param, const BaseIndexParam &index_param) override;
 
+  int _validate_search_param(
+      const BaseIndexQueryParam::Pointer &search_param) const override;
   int _prepare_for_search(const VectorData &query,
                           const BaseIndexQueryParam::Pointer &search_param,
                           core::IndexContext::Pointer &context) override;
@@ -596,6 +613,8 @@ class ZVEC_CORE_API VamanaIndex : public Index {
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;
 
+  int _validate_search_param(
+      const BaseIndexQueryParam::Pointer &search_param) const override;
   int _prepare_for_search(const VectorData &query,
                           const BaseIndexQueryParam::Pointer &search_param,
                           core::IndexContext::Pointer &context) override;
@@ -613,6 +632,8 @@ class ZVEC_CORE_API HNSWRabitqIndex : public Index {
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;
 
+  int _validate_search_param(
+      const BaseIndexQueryParam::Pointer &search_param) const override;
   int _prepare_for_search(const VectorData &query,
                           const BaseIndexQueryParam::Pointer &search_param,
                           core::IndexContext::Pointer &context) override;
@@ -634,6 +655,8 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
 
   int create_and_init_streamer(const BaseIndexParam &param) override;
 
+  int _validate_search_param(
+      const BaseIndexQueryParam::Pointer &search_param) const override;
   int _prepare_for_search(const VectorData &query,
                           const BaseIndexQueryParam::Pointer &search_param,
                           core::IndexContext::Pointer &context) override;
@@ -672,6 +695,8 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
 
   int create_and_init_streamer(const BaseIndexParam &param) override;
 
+  int _validate_search_param(
+      const BaseIndexQueryParam::Pointer &search_param) const override;
   int _prepare_for_search(const VectorData &query,
                           const BaseIndexQueryParam::Pointer &search_param,
                           core::IndexContext::Pointer &context) override;

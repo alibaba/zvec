@@ -561,22 +561,30 @@ int IVFIndex::_collect_dense_result(
   return 0;
 }
 
-int IVFIndex::_prepare_for_search(
-    const VectorData & /*query*/,
-    const BaseIndexQueryParam::Pointer &search_param,
-    core::IndexContext::Pointer &context) {
+int IVFIndex::_validate_search_param(
+    const BaseIndexQueryParam::Pointer &search_param) const {
   const auto &ivf_search_param =
       std::dynamic_pointer_cast<IVFQueryParam>(search_param);
-
   if (!ivf_search_param) {
     LOG_ERROR("Invalid search param type, expected IVFQueryParam");
     return core::IndexError_InvalidArgument;
   }
-
   if (search_param->group_by_param && search_param->group_by_param->group_by) {
     LOG_ERROR("group_by search is not supported for IVF index");
     return core::IndexError_Unsupported;
   }
+  return 0;
+}
+
+int IVFIndex::_prepare_for_search(
+    const VectorData & /*query*/,
+    const BaseIndexQueryParam::Pointer &search_param,
+    core::IndexContext::Pointer &context) {
+  if (const int ret = _validate_search_param(search_param); ret != 0) {
+    return ret;
+  }
+  const auto ivf_search_param =
+      std::static_pointer_cast<IVFQueryParam>(search_param);
 
   context->reset_threshold();
   context->set_topk(ivf_search_param->topk);

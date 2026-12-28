@@ -178,6 +178,9 @@ Status VectorColumnIndexer::validate_query_params(
   if (!engine_query_param_result.has_value()) {
     return engine_query_param_result.error();
   }
+  if (0 != index->validate_search_param(engine_query_param_result.value())) {
+    return Status::InternalError("Failed to search vector");
+  }
   return Status::OK();
 }
 

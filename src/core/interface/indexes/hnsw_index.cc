@@ -529,24 +529,32 @@ int HNSWIndex::create_and_init_streamer(const BaseIndexParam &param) {
 }
 
 
-int HNSWIndex::_prepare_for_search(
-    const VectorData & /*vector_data*/,
-    const BaseIndexQueryParam::Pointer &search_param,
-    core::IndexContext::Pointer &context) {
+int HNSWIndex::_validate_search_param(
+    const BaseIndexQueryParam::Pointer &search_param) const {
   const auto &hnsw_search_param =
       std::dynamic_pointer_cast<HNSWQueryParam>(search_param);
-
   if (ailego_unlikely(!hnsw_search_param)) {
     LOG_ERROR("Invalid search param type, expected HNSWQueryParam");
     return core::IndexError_InvalidArgument;
   }
-
   if (0 >= hnsw_search_param->ef_search ||
       hnsw_search_param->ef_search > 2048) {
     LOG_ERROR(
         "ef_search must be greater than 0 and less than or equal to 2048.");
     return core::IndexError_Runtime;
   }
+  return 0;
+}
+
+int HNSWIndex::_prepare_for_search(
+    const VectorData & /*vector_data*/,
+    const BaseIndexQueryParam::Pointer &search_param,
+    core::IndexContext::Pointer &context) {
+  if (const int ret = _validate_search_param(search_param); ret != 0) {
+    return ret;
+  }
+  const auto hnsw_search_param =
+      std::static_pointer_cast<HNSWQueryParam>(search_param);
 
   // Set group state first so set_topk() derives the effective candidate count.
   _set_group_by_on_context(search_param, context);

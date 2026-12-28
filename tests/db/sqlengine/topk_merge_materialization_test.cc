@@ -786,6 +786,100 @@ TEST(TopKMergeMaterializationTest, WorkerAllocationFailureReleasesTasks) {
   EXPECT_TRUE(lease.expired());
 }
 
+TEST(TopKMergeMaterializationTest,
+     MergeAllocationFailurePreservesResourceExhausted) {
+  struct ThrowingIteratorResults : public IndexResults {
+    size_t count() const override {
+      return 1;
+    }
+    IteratorUPtr create_iterator() override {
+      throw std::bad_alloc();
+    }
+  };
+
+  // Multi-segment merge: recall succeeds and calling-thread create_iterator()
+  // throws std::bad_alloc. Must preserve RESOURCE_EXHAUSTED and release tasks.
+  {
+    ailego::ThreadPool pool(1, false);
+    auto owner = std::make_shared<int>(0);
+    std::weak_ptr<int> lease = owner;
+    std::vector<NativeExecutor::RecallTask> tasks = {
+        [owner]() -> Result<IndexResults::Ptr> {
+          return MakeRows({{0, 1.0f}});
+        },
+        []() -> Result<IndexResults::Ptr> {
+          return std::make_shared<ThrowingIteratorResults>();
+        }};
+    owner.reset();
+    ASSERT_FALSE(lease.expired());
+    auto docs = RunRankedTasks(std::move(tasks), 2, &pool);
+    ASSERT_FALSE(docs.has_value());
+    EXPECT_EQ(docs.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_TRUE(docs.error().message().empty());
+    EXPECT_TRUE(lease.expired());
+  }
+
+  // Single-segment fast path: create_iterator() throws std::bad_alloc.
+  {
+    std::vector<NativeExecutor::RecallTask> tasks = {
+        []() -> Result<IndexResults::Ptr> {
+          return std::make_shared<ThrowingIteratorResults>();
+        }};
+    auto docs = RunRankedTasks(std::move(tasks), 2, nullptr);
+    ASSERT_FALSE(docs.has_value());
+    EXPECT_EQ(docs.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_TRUE(docs.error().message().empty());
+  }
+
+  // GroupBy merge path: create_iterator() throws std::bad_alloc.
+  {
+    struct ThrowingGroupIndexer : public CombinedVectorColumnIndexer {
+      Result<IndexResults::Ptr> search(
+          const vector_column_params::VectorData &,
+          const vector_column_params::QueryParams &) override {
+        return std::make_shared<ThrowingIteratorResults>();
+      }
+    };
+    struct ThrowingGroupSegment : public MinimalFetchSegment {
+      explicit ThrowingGroupSegment(SegmentID id)
+          : MinimalFetchSegment(id),
+            indexer_(std::make_shared<ThrowingGroupIndexer>()) {}
+      CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
+          const std::string &) const override {
+        return indexer_;
+      }
+      CombinedVectorColumnIndexer::Ptr indexer_;
+    };
+
+    CollectionSchema schema(
+        "group_merge_oom",
+        {std::make_shared<FieldSchema>("grp", DataType::STRING, false),
+         std::make_shared<FieldSchema>(
+             "vec", DataType::VECTOR_FP32, 4, false,
+             std::make_shared<FlatIndexParams>(MetricType::L2))});
+    auto qinfo = std::make_shared<QueryInfo>();
+    const std::vector<float> qvec{1.f, 0.f, 0.f, 0.f};
+    std::string raw_qvec(reinterpret_cast<const char *>(qvec.data()),
+                         qvec.size() * sizeof(float));
+    qinfo->set_vector_cond_info(
+        std::make_shared<QueryInfo::QueryVectorCondInfo>(
+            schema.get_field("vec"), raw_qvec,
+            core::IndexMeta::DataType::DT_FP32, 4, std::string_view{},
+            std::string_view{}, nullptr));
+    qinfo->set_group_by(std::make_shared<GroupBy>("grp", 2, 2));
+    qinfo->set_group_by_schema_ptr(schema.get_field("grp"));
+
+    std::vector<Segment::Ptr> segments{
+        std::make_shared<ThrowingGroupSegment>(0),
+        std::make_shared<ThrowingGroupSegment>(1)};
+    ailego::ThreadPool pool(1, false);
+    auto res = NativeExecutor::execute_group_by(schema, segments, qinfo, &pool);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_TRUE(res.error().message().empty());
+  }
+}
+
 TEST(TopKMergeMaterializationTest, RecallReadFailurePreservesOutOfMemory) {
   auto success = []() -> Result<IndexResults::Ptr> {
     return MakeRows({{1, 1.0f}});

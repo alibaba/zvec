@@ -1,6 +1,9 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -5222,6 +5225,371 @@ TEST(PlanLifetimeTest, SegmentPlannerAndMultiBatchArrowBindReuse) {
       EXPECT_EQ((*res)[0]->get<int32_t>(output_fields[c]), c * 10 + 1);
     }
     ASSERT_TRUE(opened.value()->close().ok());
+  }
+}
+
+TEST(PlanLifetimeTest, ZeroHitForwardFilterPreservesVectorRequestValidation) {
+  auto make_qvec = []() {
+    const std::vector<float> v{1.f, 0.f, 0.f, 0.f};
+    return std::string(reinterpret_cast<const char *>(v.data()),
+                       v.size() * sizeof(float));
+  };
+  const std::string raw_qvec = make_qvec();
+
+  auto populate_and_optimize = [&](const std::string &name,
+                                   const IndexParams::Ptr &vec_params,
+                                   int num_docs) {
+    ScopedTempDir tmp(name);
+    EXPECT_TRUE(tmp.ok());
+    CollectionSchema schema(
+        name,
+        {std::make_shared<FieldSchema>("category", DataType::INT32, false),
+         std::make_shared<FieldSchema>("grp", DataType::STRING, false),
+         std::make_shared<FieldSchema>("vec", DataType::VECTOR_FP32, 4, false,
+                                       vec_params)});
+    schema.set_max_doc_count_per_segment(10000);
+    auto created = Collection::CreateAndOpen(tmp.path() + "/col", schema,
+                                             CollectionOptions{false, true});
+    EXPECT_TRUE(created.has_value())
+        << (created ? "" : created.error().message());
+    auto col = created.value();
+    std::vector<Doc> docs;
+    docs.reserve(num_docs);
+    for (int i = 0; i < num_docs; ++i) {
+      Doc d;
+      d.set_pk("pk_" + std::to_string(i));
+      d.set<int32_t>("category", i % 4);
+      d.set<std::string>("grp", "g_" + std::to_string(i % 3));
+      d.set<std::vector<float>>(
+          "vec", {static_cast<float>(i + 1), static_cast<float>(i % 7),
+                  static_cast<float>(i % 5), 1.f});
+      docs.push_back(std::move(d));
+    }
+    auto ins = col->insert(docs);
+    EXPECT_TRUE(ins.has_value()) << (ins ? "" : ins.error().message());
+    EXPECT_TRUE(col->flush().ok());
+    EXPECT_TRUE(col->optimize().ok());
+    return std::pair<std::shared_ptr<ScopedTempDir>, Collection::Ptr>{
+        std::make_shared<ScopedTempDir>(std::move(tmp)), std::move(col)};
+  };
+
+  // 1. Optimized FLAT: negative refine scale & GroupBy+refiner rejected on both
+  // matching (`category = 0`) and zero-hit unindexed (`category = 999`) filter.
+  {
+    auto [tmp, col] = populate_and_optimize(
+        "zero_hit_val_flat", std::make_shared<FlatIndexParams>(MetricType::L2),
+        16);
+    for (const char *filter : {"category = 0", "category = 999"}) {
+      SCOPED_TRACE(filter);
+      SearchQuery bad_scale;
+      bad_scale.topk_ = 4;
+      bad_scale.filter_ = filter;
+      bad_scale.target_.field_name_ = "vec";
+      bad_scale.target_.set_vector(raw_qvec);
+      bad_scale.target_.query_params_ =
+          std::make_shared<FlatQueryParams>(true, -1.f);
+      auto res = col->query(bad_scale);
+      EXPECT_FALSE(res.has_value())
+          << "Expected invalid refine scale rejection for " << filter;
+
+      GroupByVectorQuery bad_gb_refine;
+      bad_gb_refine.filter_ = filter;
+      bad_gb_refine.group_by_field_name_ = "grp";
+      bad_gb_refine.group_count_ = 2;
+      bad_gb_refine.topk_per_group_ = 2;
+      bad_gb_refine.target_.field_name_ = "vec";
+      bad_gb_refine.target_.set_vector(raw_qvec);
+      bad_gb_refine.target_.query_params_ =
+          std::make_shared<FlatQueryParams>(true, 2.f);
+      auto gb_res = col->group_by_query(bad_gb_refine);
+      EXPECT_FALSE(gb_res.has_value())
+          << "Expected GroupBy+refiner rejection for " << filter;
+    }
+
+    // Valid FLAT query with zero-hit unindexed filter succeeds with 0 hits.
+    SearchQuery valid_q;
+    valid_q.topk_ = 4;
+    valid_q.filter_ = "category = 999";
+    valid_q.target_.field_name_ = "vec";
+    valid_q.target_.set_vector(raw_qvec);
+    valid_q.target_.query_params_ = std::make_shared<FlatQueryParams>();
+    auto ok_res = col->query(valid_q);
+    ASSERT_TRUE(ok_res.has_value()) << ok_res.error().message();
+    EXPECT_TRUE(ok_res->empty());
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  // 2. Optimized IVF: GroupBy rejected on both matching and zero-hit filters.
+  {
+    auto [tmp, col] = populate_and_optimize(
+        "zero_hit_val_ivf",
+        std::make_shared<IVFIndexParams>(MetricType::L2, 2, 5), 32);
+    for (const char *filter : {"category = 0", "category = 999"}) {
+      SCOPED_TRACE(filter);
+      GroupByVectorQuery gb;
+      gb.filter_ = filter;
+      gb.group_by_field_name_ = "grp";
+      gb.group_count_ = 2;
+      gb.topk_per_group_ = 2;
+      gb.target_.field_name_ = "vec";
+      gb.target_.set_vector(raw_qvec);
+      gb.target_.query_params_ = std::make_shared<IVFQueryParams>(2);
+      auto res = col->group_by_query(gb);
+      EXPECT_FALSE(res.has_value())
+          << "Expected IVF GroupBy rejection for " << filter;
+    }
+    ASSERT_TRUE(col->close().ok());
+  }
+
+  // 3. Optimized HNSW: invalid ef_search = 0 rejected on both filters.
+  {
+    auto [tmp, col] = populate_and_optimize(
+        "zero_hit_val_hnsw",
+        std::make_shared<HnswIndexParams>(MetricType::L2, 8, 32), 16);
+    for (const char *filter : {"category = 0", "category = 999"}) {
+      SCOPED_TRACE(filter);
+      SearchQuery q;
+      q.topk_ = 4;
+      q.filter_ = filter;
+      q.target_.field_name_ = "vec";
+      q.target_.set_vector(raw_qvec);
+      q.target_.query_params_ = std::make_shared<HnswQueryParams>(0);
+      auto res = col->query(q);
+      EXPECT_FALSE(res.has_value())
+          << "Expected HNSW ef=0 rejection for " << filter;
+    }
+    ASSERT_TRUE(col->close().ok());
+  }
+
+#if DISKANN_SUPPORTED
+  // 4. Optimized DiskANN: GroupBy rejected on both matching and zero-hit
+  // unindexed forward filters.
+  {
+    auto [tmp, col] = populate_and_optimize(
+        "zero_hit_val_diskann",
+        std::make_shared<DiskAnnIndexParams>(MetricType::L2, 16, 32, 2), 64);
+    for (const char *filter : {"category = 0", "category = 999"}) {
+      SCOPED_TRACE(filter);
+      GroupByVectorQuery gb;
+      gb.filter_ = filter;
+      gb.group_by_field_name_ = "grp";
+      gb.group_count_ = 2;
+      gb.topk_per_group_ = 2;
+      gb.target_.field_name_ = "vec";
+      gb.target_.set_vector(raw_qvec);
+      gb.target_.query_params_ = std::make_shared<DiskAnnQueryParams>(16);
+      auto res = col->group_by_query(gb);
+      EXPECT_FALSE(res.has_value())
+          << "Expected DiskANN GroupBy rejection for " << filter;
+    }
+    ASSERT_TRUE(col->close().ok());
+  }
+#endif
+}
+
+TEST(PlanLifetimeTest, WideNullableProjectionCapsFieldMapReservation) {
+  constexpr int kNumCols = 256;
+  constexpr int kNumRows = 2048;
+
+  std::vector<FieldSchema::Ptr> fields;
+  std::vector<std::string> output_fields;
+  fields.reserve(kNumCols);
+  output_fields.reserve(kNumCols);
+  for (int c = 0; c < kNumCols; ++c) {
+    std::string name = "b_" + std::to_string(c);
+    fields.push_back(std::make_shared<FieldSchema>(name, DataType::BOOL, true));
+    output_fields.push_back(std::move(name));
+  }
+
+  // Test both all-null (0 buckets reserved) and sparse-null (row 0 populated,
+  // capped at 8 buckets rather than 256) on sealed IPC (ForwardReadView +
+  // batch scan paths).
+  for (bool sparse_one_row : {false, true}) {
+    SCOPED_TRACE(sparse_one_row ? "sparse_one_row" : "all_null");
+    ScopedTempDir tmp(sparse_one_row ? "wide_nullable_sparse"
+                                     : "wide_nullable_all_null");
+    ASSERT_TRUE(tmp.ok());
+    CollectionSchema schema("wide_null", fields);
+    schema.set_max_doc_count_per_segment(10000);
+    {
+      auto created = Collection::CreateAndOpen(tmp.path() + "/col", schema,
+                                               CollectionOptions{false, true});
+      ASSERT_TRUE(created.has_value()) << created.error().message();
+      constexpr int kInsertChunk = 256;
+      for (int base = 0; base < kNumRows; base += kInsertChunk) {
+        std::vector<Doc> docs(kInsertChunk);
+        for (int i = 0; i < kInsertChunk; ++i) {
+          const int r = base + i;
+          docs[i].set_pk("p_" + std::to_string(r));
+          if (sparse_one_row && r == 0) {
+            for (int c = 0; c < kNumCols; ++c) {
+              docs[i].set<bool>(output_fields[c], (c % 2) == 0);
+            }
+          }
+        }
+        auto ins = created.value()->insert(docs);
+        ASSERT_TRUE(ins.has_value()) << ins.error().message();
+        for (const auto &st : *ins) {
+          ASSERT_TRUE(st.ok()) << st.message();
+        }
+      }
+      ASSERT_TRUE(created.value()->flush().ok());
+      ASSERT_TRUE(created.value()->optimize().ok());
+      ASSERT_TRUE(created.value()->close().ok());
+    }
+
+    auto opened =
+        Collection::Open(tmp.path() + "/col", CollectionOptions{true, true});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+
+    SearchQuery q;
+    q.topk_ = kNumRows;
+    q.output_fields_ = output_fields;
+
+    auto res = opened.value()->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), static_cast<size_t>(kNumRows));
+
+    for (const auto &doc : *res) {
+      if (sparse_one_row && doc->pk() == "p_0") {
+        EXPECT_EQ(doc->field_names().size(), static_cast<size_t>(kNumCols));
+        EXPECT_EQ(doc->get<bool>("b_0"), true);
+        EXPECT_EQ(doc->get<bool>("b_1"), false);
+      } else {
+        EXPECT_TRUE(doc->is_empty());
+      }
+    }
+
+#ifdef __APPLE__
+    // Measure heap bytes released when clearing the DocPtrList. Uncapped
+    // reserve(256) retained 2,048 bytes/doc (> 4 MiB for 2,048 docs); null-
+    // aware capping keeps released bytes well below 1.5 MiB.
+    malloc_statistics_t before_clear{};
+    malloc_zone_statistics(nullptr, &before_clear);
+    res->clear();
+    res->shrink_to_fit();
+    malloc_statistics_t after_clear{};
+    malloc_zone_statistics(nullptr, &after_clear);
+    const size_t released =
+        before_clear.size_in_use > after_clear.size_in_use
+            ? before_clear.size_in_use - after_clear.size_in_use
+            : 0;
+    EXPECT_LT(released, 1536u << 10)
+        << "Expected capped field-map reservation, released=" << released;
+#endif
+
+    ASSERT_TRUE(opened.value()->close().ok());
+  }
+}
+
+TEST(PlanLifetimeTest,
+     MultirowFetchOomHalvesAndClampsAcrossMaterializeBfAndScalarScan) {
+  class OomBatchMockSegment : public MockSegment {
+   public:
+    explicit OomBatchMockSegment(size_t max_ok_rows, int total_rows)
+        : max_ok_rows_(max_ok_rows), total_rows_(total_rows) {}
+
+    uint64_t doc_count_snapshot() const override {
+      return static_cast<uint64_t>(total_rows_);
+    }
+
+    arrow::Result<TablePtr> fetch(
+        const std::vector<std::string> &columns,
+        const std::vector<int> &indices) const override {
+      seen_batch_sizes_.push_back(indices.size());
+      if (indices.size() > max_ok_rows_) {
+        return arrow::Status::OutOfMemory("mock pool refused");
+      }
+      arrow::FieldVector fields;
+      std::vector<std::shared_ptr<arrow::Array>> arrays;
+      for (const auto &col : columns) {
+        if (col == USER_ID) {
+          fields.push_back(arrow::field(col, arrow::utf8()));
+          arrow::StringBuilder sb;
+          for (int row : indices) {
+            ARROW_RETURN_NOT_OK(sb.Append("pk_" + std::to_string(row)));
+          }
+          ARROW_ASSIGN_OR_RAISE(auto arr, sb.Finish());
+          arrays.push_back(std::move(arr));
+        } else if (col == "val") {
+          fields.push_back(arrow::field(col, arrow::int32()));
+          arrow::Int32Builder ib;
+          for (int row : indices) {
+            ARROW_RETURN_NOT_OK(ib.Append(row));
+          }
+          ARROW_ASSIGN_OR_RAISE(auto arr, ib.Finish());
+          arrays.push_back(std::move(arr));
+        } else {
+          return arrow::Status::Invalid("Unexpected column: " + col);
+        }
+      }
+      return arrow::Table::Make(arrow::schema(std::move(fields)),
+                                std::move(arrays),
+                                static_cast<int64_t>(indices.size()));
+    }
+
+    const std::vector<size_t> &seen_batch_sizes() const {
+      return seen_batch_sizes_;
+    }
+    void clear_seen() const {
+      seen_batch_sizes_.clear();
+    }
+
+   private:
+    size_t max_ok_rows_;
+    int total_rows_;
+    mutable std::vector<size_t> seen_batch_sizes_;
+  };
+
+  // 1. DocMaterializer multi-row OOM halves (16 -> 8 -> 4) and clamps
+  // subsequent batches to <= 4 without repeating OOM retries.
+  {
+    OomBatchMockSegment seg(/*max_ok_rows=*/4, /*total_rows=*/16);
+    QueryInfo qinfo;
+    FieldSchema val_schema("val", DataType::INT32, false);
+    qinfo.add_select_item_schema_ptr("val", &val_schema);
+    std::vector<int> rows(16);
+    std::iota(rows.begin(), rows.end(), 0);
+    std::vector<float> scores(16, 1.0f);
+    DocPtrList docs(16);
+    std::vector<Doc *> ptrs(16);
+    for (int i = 0; i < 16; ++i) {
+      docs[i] = std::make_shared<Doc>();
+      ptrs[i] = docs[i].get();
+    }
+    auto s = DocMaterializer::materialize_single_segment(
+        seg, qinfo, rows, scores.data(), ptrs.data());
+    ASSERT_TRUE(s.ok()) << s.message();
+    for (int i = 0; i < 16; ++i) {
+      EXPECT_EQ(docs[i]->pk(), "pk_" + std::to_string(i));
+      EXPECT_EQ(docs[i]->get<int32_t>("val"), i);
+    }
+    // Expected batch sequence: 16 (OOM), 8 (OOM), 4, 4, 4, 4 (clamped).
+    const std::vector<size_t> expected{16, 8, 4, 4, 4, 4};
+    EXPECT_EQ(seg.seen_batch_sizes(), expected);
+  }
+
+  // 2. Single-row OOM (max_ok_rows = 0) preserves RESOURCE_EXHAUSTED.
+  {
+    OomBatchMockSegment seg(/*max_ok_rows=*/0, /*total_rows=*/4);
+    QueryInfo qinfo;
+    FieldSchema val_schema("val", DataType::INT32, false);
+    qinfo.add_select_item_schema_ptr("val", &val_schema);
+    std::vector<int> rows{0, 1, 2, 3};
+    std::vector<float> scores(4, 1.0f);
+    DocPtrList docs(4);
+    std::vector<Doc *> ptrs(4);
+    for (int i = 0; i < 4; ++i) {
+      docs[i] = std::make_shared<Doc>();
+      ptrs[i] = docs[i].get();
+    }
+    auto s = DocMaterializer::materialize_single_segment(
+        seg, qinfo, rows, scores.data(), ptrs.data());
+    ASSERT_FALSE(s.ok());
+    EXPECT_EQ(s.code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(s.message(), "mock pool refused");
+    const std::vector<size_t> expected{4, 2, 1};
+    EXPECT_EQ(seg.seen_batch_sizes(), expected);
   }
 }
 

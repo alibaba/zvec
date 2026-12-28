@@ -27,6 +27,7 @@
 #include <arrow/table.h>
 #include <arrow/util/byte_size.h>
 #include <zvec/ailego/logger/logger.h>
+#include "db/sqlengine/common/fetch_retry.h"
 #include "db/sqlengine/executor/filter_expr_builder.h"
 #include "db/sqlengine/planner/invert_search.h"
 
@@ -493,7 +494,8 @@ Status filter_bf_ids_via_arrow_batch(
   }
 
   std::vector<int> batch_ids;
-  size_t batch_limit = std::min(ids.size(), kMaxBfFetchBatchRows);
+  size_t max_batch_rows = kMaxBfFetchBatchRows;
+  size_t batch_limit = std::min(ids.size(), max_batch_rows);
   batch_ids.reserve(batch_limit);
   arrow::compute::ExecContext exec_ctx(arrow::default_memory_pool());
   std::optional<arrow::compute::Expression> bound_expr;
@@ -507,8 +509,9 @@ Status filter_bf_ids_via_arrow_batch(
     }
     auto table_res = segment.fetch(columns, batch_ids);
     if (!table_res.ok()) {
-      if (table_res.status().IsCapacityError() && n > 1) {
+      if (should_retry_multirow_fetch(table_res.status(), n)) {
         batch_limit = std::max<size_t>(1, n / 2);
+        max_batch_rows = std::min(max_batch_rows, batch_limit);
         continue;
       }
       return status_from_arrow(
@@ -567,8 +570,7 @@ Status filter_bf_ids_via_arrow_batch(
     off += n;
 
     if (off < ids.size() && table_bytes > 0) {
-      batch_limit =
-          compute_next_bf_batch_limit(n, table_bytes, kMaxBfFetchBatchRows);
+      batch_limit = compute_next_bf_batch_limit(n, table_bytes, max_batch_rows);
     }
   }
   return Status::OK();

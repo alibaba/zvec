@@ -470,22 +470,30 @@ int FlatIndex::create_and_init_streamer(const BaseIndexParam &param) {
   return 0;
 }
 
-int FlatIndex::_prepare_for_search(
-    const VectorData & /*vector_data*/,
-    const BaseIndexQueryParam::Pointer &search_param,
-    core::IndexContext::Pointer &context) {
+int FlatIndex::_validate_search_param(
+    const BaseIndexQueryParam::Pointer &search_param) const {
   auto flat_search_param =
       std::dynamic_pointer_cast<FlatQueryParam>(search_param);
-
   if (ailego_unlikely(!flat_search_param)) {
     LOG_ERROR("Invalid search param type, expected FlatQueryParam");
     return core::IndexError_InvalidArgument;
   }
-
   if (param_.use_external_vector &&
       (flat_search_param->group_by_param || search_param->refiner_param)) {
     return core::IndexError_Unsupported;
   }
+  return 0;
+}
+
+int FlatIndex::_prepare_for_search(
+    const VectorData & /*vector_data*/,
+    const BaseIndexQueryParam::Pointer &search_param,
+    core::IndexContext::Pointer &context) {
+  if (const int ret = _validate_search_param(search_param); ret != 0) {
+    return ret;
+  }
+  auto flat_search_param =
+      std::static_pointer_cast<FlatQueryParam>(search_param);
 
   context->set_topk(flat_search_param->topk);
   context->set_fetch_vector(flat_search_param->fetch_vector);
