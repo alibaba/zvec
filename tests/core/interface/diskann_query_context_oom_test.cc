@@ -205,7 +205,6 @@ TEST_P(QueryContextOomTest, DiskAnnCandidateArraysRespectPoolAndRetry) {
   const auto key = result.doc_list_.front().key();
   if (GetParam()) {
     // FP16 normalization needs temporary output arrays on the fast path.
-    // After charging the coarse keys, only the ordinary refiner can fit.
     const auto fp16_path = (directory_ / "flat_fp16.index").string();
     auto fp16_param =
         ci::FlatIndexParamBuilder()
@@ -224,33 +223,34 @@ TEST_P(QueryContextOomTest, DiskAnnCandidateArraysRespectPoolAndRetry) {
     ASSERT_NE(nullptr, fp16);
     ASSERT_EQ(0, fp16->open(fp16_path, {Storage::kMMAP, false, true}));
     query->refiner_param->reference_index = fp16;
-    float score = -1;
-    id = -1;
-    auto &pool = ailego::MemoryLimitPool::get_instance();
-    const auto waits = pool.stats().capacity_waits;
-    ASSERT_EQ(0, limited(sizeof(uint64_t), [&] {
-                return index.search_internal_ids(input, query, &id, &score);
-              }));
-    EXPECT_EQ(waits, pool.stats().capacity_waits);
-    EXPECT_EQ(key, id);
-    EXPECT_EQ(result.doc_list_.front().score(), score);
-    // This time both temporary outputs fit. The Flat refiner must charge
-    // normalization to the originating DiskANN pool as well.
-    const auto scratch =
+    query->refiner_param->scale_factor_ = 1;
+    const float value = 256.25F;
+    const ci::VectorData fp16_input{ci::DenseVector{&value}};
+    ci::SearchResult expected;
+    ASSERT_EQ(0, index.search(fp16_input, query, &expected));
+    ASSERT_EQ(1u, expected.doc_list_.size());
+
+    // One coarse key, then both temporary outputs, then normalization too.
+    const size_t keys = sizeof(uint64_t);
+    const size_t outputs =
+        keys +
         core::DiskAnnReadVector<int64_t>::allocator_type::charge_bytes(1) +
         core::DiskAnnReadVector<float>::allocator_type::charge_bytes(1);
-    query->refiner_param->scale_factor_ = 1;
-    id = -1;
-    score = -1;
-    EXPECT_EQ(core::IndexError_NoMemory,
-              limited(sizeof(uint64_t) + scratch, [&] {
-                return index.search_internal_ids(input, query, &id, &score);
-              }));
-    EXPECT_EQ(-1, id);
-    EXPECT_EQ(-1, score);
-    ASSERT_EQ(0, index.search_internal_ids(input, query, &id, &score));
-    EXPECT_EQ(key, id);
-    EXPECT_EQ(result.doc_list_.front().score(), score);
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    for (size_t bytes :
+         {keys, outputs, outputs + sizeof(core::IndexDocument)}) {
+      SCOPED_TRACE(bytes);
+      id = -1;
+      float score = -1;
+      const auto waits = pool.stats().capacity_waits;
+      EXPECT_EQ(0, limited(bytes, [&] {
+                  return index.search_internal_ids(fp16_input, query, &id,
+                                                   &score);
+                }));
+      EXPECT_EQ(waits, pool.stats().capacity_waits);
+      EXPECT_EQ(expected.doc_list_.front().key(), id);
+      EXPECT_EQ(expected.doc_list_.front().score(), score);
+    }
     query->refiner_param->reference_index = flat;
     ASSERT_EQ(0, fp16->close());
   }

@@ -225,7 +225,7 @@ class ZVEC_CORE_API Index {
   template <typename Id>
   int _normalize_buffer_scores(const VectorData &query, const Id *ids,
                                float *scores, size_t count, bool process_rss,
-                               bool buffered);
+                               bool buffered, bool optional_workspace = false);
   int _search_refine_internal_ids(
       const VectorData &query, const BaseIndexQueryParam::Pointer &search_param,
       int64_t *output_ids, float *output_scores);

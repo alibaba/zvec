@@ -248,26 +248,24 @@ int Index::_search_refine_internal_ids(
               query, keys, ids, scores, topk, query_meta, reference_context);
           if (fast_status != 0 || !scores) return fast_status;
           return reference->_normalize_buffer_scores(
-              vector_data, ids, scores, topk, is_diskann(), buffered);
+              vector_data, ids, scores, topk, is_diskann(), buffered,
+              /*optional_workspace=*/true);
         };
         if (is_diskann() && output_scores && reference->reformer_ &&
             keys.size() >= topk) {
           // A reformer can fail after the fast path has produced its scores.
-          const auto alloc = core::DiskAnnOptionalAllocator(buffered);
-          core::DiskAnnReadVector<int64_t> ids(alloc);
-          core::DiskAnnReadVector<float> scores(alloc);
           try {
-            ids.resize(topk);
-            scores.resize(topk);
-          } catch (const std::bad_alloc &) {
-            // The existing refiner fallback can publish its result directly.
-          }
-          if (ids.size() == topk && scores.size() == topk) {
+            const auto alloc = core::DiskAnnOptionalAllocator(buffered);
+            core::DiskAnnReadVector<int64_t> ids(topk, alloc);
+            core::DiskAnnReadVector<float> scores(topk, alloc);
             ret = run_fast(ids.data(), scores.data());
             if (ret == 0) {
               std::copy(ids.begin(), ids.end(), output_ids);
               std::copy(scores.begin(), scores.end(), output_scores);
             }
+          } catch (const std::bad_alloc &) {
+            // Temporary outputs and normalization can both yield to refinement.
+            fast_status = core::IndexError_NotImplemented;
           }
         } else {
           ret = run_fast(output_ids, output_scores);
@@ -300,7 +298,7 @@ template <typename Id>
 int Index::_normalize_buffer_scores(const VectorData &vector_data,
                                     const Id *output_ids, float *output_scores,
                                     size_t count, bool process_rss,
-                                    bool buffered) {
+                                    bool buffered, bool optional_workspace) {
   if (!output_scores || count == 0) return 0;
   if (metric_ && metric_->support_normalize()) {
     for (size_t i = 0; i < count; ++i) {
@@ -318,10 +316,12 @@ int Index::_normalize_buffer_scores(const VectorData &vector_data,
   }
   core::DiskAnnReadReservation normalization_memory(buffered);
   core::IndexDocumentList documents;
-  if (process_rss)
-    normalization_memory.reserve(documents, count);
-  else
+  if (!process_rss)
     documents.reserve(count);
+  else if (optional_workspace)
+    normalization_memory.reserve<false>(documents, count);
+  else
+    normalization_memory.reserve<true>(documents, count);
   for (size_t i = 0; i < count; ++i) {
     documents.emplace_back(static_cast<uint64_t>(output_ids[i]),
                            output_scores[i]);
