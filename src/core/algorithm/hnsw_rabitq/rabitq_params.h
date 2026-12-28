@@ -25,6 +25,9 @@ enum class RabitqMetricType {
   kIP = 1,
 };
 
+// Persisted only on empty HNSW indexes waiting for the first training merge.
+inline constexpr char kHnswRabitqPendingModel[] = "hnsw_rabitq.pending_model";
+
 // RaBitQ Converter parameters
 inline const std::string PARAM_RABITQ_NUM_CLUSTERS(
     "proxima.rabitq.num_clusters");

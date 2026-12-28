@@ -335,7 +335,7 @@ class ZVEC_CORE_API Index {
   void end_open_session() noexcept;
 
   // Reinitialize after abandoning a build or cleaning up the
-  // dedicated IVF RaBitQ streamer.
+  // dedicated RaBitQ streamers.
   template <typename Param>
   int restore_build_pipeline(const Param &param, bool *restored = nullptr) {
     if (restored) *restored = false;
@@ -371,7 +371,7 @@ class ZVEC_CORE_API Index {
   }
 
   bool is_trained_{false};
-  // Trained streaming quantizers open their empty target after merge training.
+  // A merge must train the quantizer before the target accepts vectors.
   bool pending_quantizer_training_{false};
   // Unique documents accepted into the in-memory IVF or DiskANN build input.
   std::atomic<uint32_t> doc_cache_count_{0};
@@ -609,6 +609,9 @@ class ZVEC_CORE_API VamanaIndex : public Index {
 class ZVEC_CORE_API HNSWRabitqIndex : public Index {
  public:
   HNSWRabitqIndex() = default;
+
+  int open(const std::string &file_path,
+           StorageOptions storage_options) override;
 
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;

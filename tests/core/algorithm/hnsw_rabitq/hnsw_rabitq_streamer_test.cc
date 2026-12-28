@@ -24,6 +24,7 @@
 #include "hnsw_rabitq_streamer.h"
 #include "rabitq_converter.h"
 #include "rabitq_reformer.h"
+#include "rabitq_utils.h"
 
 using namespace std;
 using namespace zvec::ailego;
@@ -81,6 +82,37 @@ TEST_F(HnswRabitqStreamerTest, TestFirstUpperNeighbor) {
   ASSERT_EQ(0, entity.add_vector(1, 0, vector.data(), &id));
   ASSERT_EQ(0U, id);
   ASSERT_EQ(0, entity.close());
+}
+
+TEST_F(HnswRabitqStreamerTest, TrainedModelsAreLocalToOneFile) {
+  auto holder =
+      make_shared<MultiPassIndexProvider<IndexMeta::DataType::DT_FP32>>(dim);
+  for (size_t i = 0; i < 4; ++i) {
+    NumericalVector<float> vec(dim);
+    for (size_t j = 0; j < dim; ++j) vec[j] = static_cast<float>(i + j);
+    ASSERT_TRUE(holder->emplace(i, vec));
+  }
+  IndexStreamer::Pointer streamer = make_shared<HnswRabitqStreamer>(holder);
+  ailego::Params params;
+  params.set(PARAM_HNSW_RABITQ_GENERAL_DIMENSION, dim);
+  params.set(PARAM_RABITQ_NUM_CLUSTERS, 1U);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  for (int i = 0; i < 3; ++i) {
+    SCOPED_TRACE(i);
+    if (i == 2) {
+      ASSERT_EQ(0, streamer->cleanup());
+      ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    }
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(dir_ + "/model" + std::to_string(i), true));
+    ASSERT_EQ(0, streamer->open(storage));
+    EXPECT_FALSE(storage->has(RABITQ_CONVERTER_SEG_ID));
+    ASSERT_EQ(0, streamer->train(holder));
+    EXPECT_TRUE(storage->has(RABITQ_CONVERTER_SEG_ID));
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
 }
 
 TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {

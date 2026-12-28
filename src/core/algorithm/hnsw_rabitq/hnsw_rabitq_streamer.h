@@ -52,12 +52,15 @@ class HnswRabitqStreamer : public IndexStreamer {
   }
 
   void set_reformer(IndexReformer::Pointer reformer) {
-    reformer_ = std::dynamic_pointer_cast<RabitqReformer>(reformer);
+    injected_reformer_ = std::dynamic_pointer_cast<RabitqReformer>(reformer);
   }
 
  protected:
   //! Initialize Streamer
   int init(const IndexMeta &imeta, const ailego::Params &params) override;
+
+  using IndexRunner::train;
+  int train(IndexHolder::Pointer holder) override;
 
   //! Cleanup Streamer
   int cleanup() override;
@@ -154,6 +157,7 @@ class HnswRabitqStreamer : public IndexStreamer {
  private:
   inline int check_params(const void *query,
                           const IndexQueryMeta &qmeta) const {
+    if (!reformer_) return IndexError_NoReady;
     if (ailego_unlikely(!query)) {
       LOG_ERROR("null query");
       return IndexError_InvalidArgument;
@@ -214,7 +218,11 @@ class HnswRabitqStreamer : public IndexStreamer {
   IndexMetric::MatrixBatchDistance add_batch_distance_{};
   IndexMetric::MatrixBatchDistance search_batch_distance_{};
 
-  RabitqReformer::Pointer reformer_{};            // RaBitQ reformer
+  // Only an explicitly supplied model belongs to the streamer configuration.
+  // Loaded and trained models belong to the current file.
+  RabitqReformer::Pointer injected_reformer_;
+  RabitqReformer::Pointer reformer_;
+  IndexStorage::Pointer training_storage_;
   HnswRabitqQueryAlgorithm::UPointer query_alg_;  // query algorithm
   // provider_ provides raw vector, which is used to build graph
   IndexProvider::Pointer provider_{};

@@ -398,21 +398,10 @@ class SegmentHelper {
       VectorColumnIndexer::Ptr *merged_indexer,
       std::atomic<bool> *stop_flag = nullptr);
 
-  // Returns a FieldSchema clone whose index_params is ready for building the
-  // quantize indexer.
-  //   - HNSW_RABITQ: clones index params, trains a RabitqConverter against
-  //     `raw_vector_provider`, and attaches the resulting reformer and
-  //     provider to the cloned params.
-  //   - IVF_RABITQ: uses the cloned field unchanged because its builder owns
-  //     KMeans and RaBitQ training.
-  //   - Other quantize types: clones the field with its current index_params
-  //     unchanged.
-  // `raw_vector_provider` must remain alive until an HNSW_RABITQ quantize
-  // indexer has been flushed; it may be null for other cases.
-  static Status PrepareQuantizeField(
-      const FieldSchema &field,
-      const core::IndexProvider::Pointer &raw_vector_provider,
-      std::shared_ptr<FieldSchema> *out_field);
+  // Bind the merged Flat for HNSW RaBitQ graph construction. Core trains
+  // the model from the merge sources. Other index types need no binding.
+  static Status BindRawVectorProvider(FieldSchema &field,
+                                      const VectorColumnIndexer::Ptr &raw);
 
   // Build a fresh FTS RocksDB under output_segment_path by streaming all
   // FTS fields from input_segments through FtsRocksdbReducer.

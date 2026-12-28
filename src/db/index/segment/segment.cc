@@ -2646,8 +2646,6 @@ Status SegmentImpl::create_vector_index(
             ? field->data_type()
             : configured_flat_data_type;
 
-    core::IndexProvider::Pointer raw_vector_provider;
-
     const auto current_flat_params =
         vector_indexers_[column].size() == 1
             ? std::dynamic_pointer_cast<FlatIndexParams>(
@@ -2707,27 +2705,14 @@ Status SegmentImpl::create_vector_index(
       block.set_max_doc_id(meta()->max_doc_id());
       block.set_doc_count(meta()->doc_count());
       new_segment_meta->add_persisted_block(block);
-      if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
-        raw_vector_provider = new_vector_indexer->create_index_provider();
-      }
-    } else if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
-      raw_vector_provider =
-          vector_indexers_[column][0]->create_index_provider();
     }
 
-    auto field_with_new_index_params = std::make_shared<FieldSchema>(*field);
-    field_with_new_index_params->set_index_params(index_params);
-
-    // For HNSW_RABITQ, PrepareQuantizeField trains a reformer with
-    // raw_vector_provider. IVF_RABITQ trains inside its builder. For other
-    // quantize types, field_with_new_index_params is reused as-is.
-    std::shared_ptr<FieldSchema> field_for_quantize;
-    {
-      auto s = SegmentHelper::PrepareQuantizeField(*field_with_new_index_params,
-                                                   raw_vector_provider,
-                                                   &field_for_quantize);
-      CHECK_RETURN_STATUS(s);
-    }
+    FieldSchema field_for_quantize(*field);
+    field_for_quantize.set_index_params(*index_params);
+    auto bind_status = SegmentHelper::BindRawVectorProvider(
+        field_for_quantize,
+        new_vector_indexer ? new_vector_indexer : vector_indexers_[column][0]);
+    CHECK_RETURN_STATUS(bind_status);
 
     const BlockID quant_block_id = next_vec_block_id++;
     std::string index_file_path = FileHelper::MakeQuantizeVectorIndexPath(
@@ -2768,7 +2753,7 @@ Status SegmentImpl::create_vector_index(
     }
 
     auto vector_indexer =
-        merge_vector_indexer(index_file_path, *field_for_quantize,
+        merge_vector_indexer(index_file_path, field_for_quantize,
                              *quantize_sources, concurrency, stop_flag);
     if (!vector_indexer.has_value()) {
       return vector_indexer.error();

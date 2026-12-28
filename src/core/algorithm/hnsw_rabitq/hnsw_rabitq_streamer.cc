@@ -18,6 +18,7 @@
 #include <ailego/pattern/defer.h>
 #include <ailego/utility/memory_helper.h>
 #include <zvec/core/interface/constants.h>
+#include "algorithm/hnsw_rabitq/rabitq_converter.h"
 #include "algorithm/hnsw_rabitq/rabitq_reformer.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/ailego/logger/logger.h"
@@ -36,7 +37,7 @@ HnswRabitqStreamer::HnswRabitqStreamer() : entity_(stats_) {}
 HnswRabitqStreamer::HnswRabitqStreamer(IndexProvider::Pointer provider,
                                        RabitqReformer::Pointer reformer)
     : entity_(stats_),
-      reformer_(std::move(reformer)),
+      injected_reformer_(std::move(reformer)),
       provider_(std::move(provider)) {}
 
 HnswRabitqStreamer::~HnswRabitqStreamer() {
@@ -247,6 +248,9 @@ int HnswRabitqStreamer::cleanup() {
 
   LOG_INFO("HnswRabitqStreamer cleanup");
 
+  query_alg_.reset();
+  reformer_.reset();
+  training_storage_.reset();
   meta_.clear();
   metric_.reset();
   stats_.clear();
@@ -288,8 +292,12 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
     return IndexError_NoReady;
   }
 
-  // try to load reformer
-  if (reformer_ == nullptr) {
+  if (!stg) return IndexError_InvalidArgument;
+  reformer_ = injected_reformer_;
+  meta_.mutable_attributes()->erase(kHnswRabitqPendingModel);
+  if (!reformer_ && !stg->has(RABITQ_CONVERTER_SEG_ID)) {
+    meta_.mutable_attributes()->set(kHnswRabitqPendingModel, true);
+  } else if (!reformer_) {
     reformer_ = std::make_shared<RabitqReformer>();
     ailego::Params reformer_params;
     reformer_params.set(PARAM_RABITQ_METRIC_NAME, meta_.metric_name());
@@ -304,26 +312,23 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
       LOG_ERROR("Failed to load reformer, ret=%d", ret);
       return ret;
     }
-  } else {
-    if (!stg->has(RABITQ_CONVERTER_SEG_ID)) {
-      int ret = reformer_->dump(stg);
-      if (ret != 0) {
-        LOG_ERROR("Failed to dump reformer, ret=%d", ret);
-        return ret;
-      }
-      LOG_INFO("Dump reformer success.");
+  } else if (!stg->has(RABITQ_CONVERTER_SEG_ID)) {
+    int ret = reformer_->dump(stg);
+    if (ret != 0) {
+      LOG_ERROR("Failed to dump reformer, ret=%d", ret);
+      return ret;
     }
   }
 
-  const bool uses_buffer_pool = stg && stg->vec_buffer_pool() != nullptr;
-  int ret = entity_.open(std::move(stg), max_index_size_, check_crc_enabled_);
+  const bool uses_buffer_pool = stg->vec_buffer_pool() != nullptr;
+  int ret = entity_.open(stg, max_index_size_, check_crc_enabled_);
   if (ret != 0) {
     return ret;
   }
   uses_buffer_pool_ = uses_buffer_pool;
 
   // Verify ex_bits consistency to avoid quantized data layout mismatch
-  if (reformer_->ex_bits() != entity_.ex_bits()) {
+  if (reformer_ && reformer_->ex_bits() != entity_.ex_bits()) {
     LOG_ERROR(
         "ex_bits mismatch between reformer(%zu) and entity(%zu). "
         "Reformer and entity must use the same total_bits configuration",
@@ -350,6 +355,19 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
         index_meta.data_type() != meta_.data_type()) {
       LOG_ERROR("IndexMeta mismatch from the previous in index");
       return IndexError_Mismatch;
+    }
+    if (!reformer_) {
+      // A missing model is legitimate only for an explicitly pending index.
+      if (entity_.doc_cnt() != 0 ||
+          !index_meta.attributes().get_as_bool(kHnswRabitqPendingModel))
+        return IndexError_InvalidFormat;
+      const auto &params = index_meta.streamer_params();
+      if (params.get_as_uint32(PARAM_HNSW_RABITQ_GENERAL_DIMENSION) !=
+          meta_.streamer_params().get_as_uint32(
+              PARAM_HNSW_RABITQ_GENERAL_DIMENSION))
+        return IndexError_Mismatch;
+      meta_.set_streamer(index_meta.streamer_name(),
+                         index_meta.streamer_revision(), params);
     }
     // The IndexMetric Params may be updated like MipsSquaredEuclidean
     auto metric_params = index_meta.metric_params();
@@ -412,9 +430,56 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
   state_ = STATE_OPENED;
   magic_ = IndexContext::GenerateMagic();
 
-  query_alg_ = HnswRabitqQueryAlgorithm::UPointer(new HnswRabitqQueryAlgorithm(
-      entity_, reformer_->num_clusters(), reformer_->rabitq_metric_type()));
+  if (reformer_) {
+    query_alg_ = std::make_unique<HnswRabitqQueryAlgorithm>(
+        entity_, reformer_->num_clusters(), reformer_->rabitq_metric_type());
+  } else {
+    training_storage_ = std::move(stg);
+  }
+  return 0;
+}
 
+int HnswRabitqStreamer::train(IndexHolder::Pointer holder) {
+  std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
+  if (state_ != STATE_OPENED || !training_storage_ || !provider_)
+    return IndexError_NoReady;
+
+  // COSINE storage appends the norm. Train on exactly the coordinates used
+  // to size the graph codes, before padding to a multiple of 64.
+  const auto &params = meta_.streamer_params();
+  const auto dimension =
+      params.get_as_uint32(PARAM_HNSW_RABITQ_GENERAL_DIMENSION);
+  IndexMeta training_meta(meta_.data_type(), dimension);
+  training_meta.set_metric(meta_.metric_name(), 0, ailego::Params{});
+  if (!holder || holder->data_type() != training_meta.data_type() ||
+      (holder->dimension() != dimension &&
+       holder->dimension() != meta_.dimension()) ||
+      holder->element_size() < training_meta.element_size())
+    return IndexError_Mismatch;
+
+  RabitqConverter converter;
+  int ret = converter.init(training_meta, params);
+  if (ret != 0) return ret;
+  ret = converter.train(std::move(holder));
+  if (ret != 0) return ret;
+  IndexReformer::Pointer result;
+  ret = converter.to_reformer(&result);
+  if (ret != 0) return ret;
+  auto model = std::dynamic_pointer_cast<RabitqReformer>(result);
+  if (!model || model->ex_bits() != entity_.ex_bits())
+    return IndexError_Mismatch;
+  auto query = std::make_unique<HnswRabitqQueryAlgorithm>(
+      entity_, model->num_clusters(), model->rabitq_metric_type());
+  ret = model->dump(training_storage_);
+  if (ret != 0) return ret;
+  auto trained = meta_;
+  trained.mutable_attributes()->erase(kHnswRabitqPendingModel);
+  ret = entity_.set_index_meta(trained);
+  if (ret != 0) return ret;
+  meta_ = std::move(trained);
+  reformer_ = std::move(model);
+  query_alg_ = std::move(query);
+  training_storage_.reset();
   return 0;
 }
 
@@ -431,6 +496,9 @@ int HnswRabitqStreamer::close() {
   if (ret != 0) {
     return ret;
   }
+  query_alg_.reset();
+  reformer_.reset();
+  training_storage_.reset();
   uses_buffer_pool_ = false;
   state_ = STATE_INITED;
 
@@ -456,6 +524,7 @@ int HnswRabitqStreamer::dump(const IndexDumper::Pointer &dumper) {
     LOG_ERROR("Failed to serialize meta into dumper.");
     return ret;
   }
+  if (!reformer_) return entity_.dump(dumper);
   ret = reformer_->dump(dumper);
   if (ret != 0) {
     LOG_ERROR("Failed to dump reformer into dumper.");
@@ -542,14 +611,13 @@ int HnswRabitqStreamer::update_context(HnswRabitqContext *ctx) const {
 int HnswRabitqStreamer::add_with_id_impl(
     uint32_t id, const void *query, const IndexQueryMeta &qmeta,
     IndexStreamer::Context::Pointer &context) {
-  if (!provider_) {
-    LOG_ERROR("Provider is nullptr, cannot add vector");
-    return IndexError_InvalidArgument;
-  }
-
   int ret = check_params(query, qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
+  }
+  if (!provider_) {
+    LOG_ERROR("Provider is nullptr, cannot add vector");
+    return IndexError_InvalidArgument;
   }
 
   HnswRabitqContext *ctx = dynamic_cast<HnswRabitqContext *>(context.get());
@@ -638,14 +706,13 @@ int HnswRabitqStreamer::add_with_id_impl(
 int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
                                  const IndexQueryMeta &qmeta,
                                  IndexStreamer::Context::Pointer &context) {
-  if (!provider_) {
-    LOG_ERROR("Provider is nullptr, cannot add vector");
-    return IndexError_InvalidArgument;
-  }
-
   int ret = check_params(query, qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
+  }
+  if (!provider_) {
+    LOG_ERROR("Provider is nullptr, cannot add vector");
+    return IndexError_InvalidArgument;
   }
 
   HnswRabitqContext *ctx = dynamic_cast<HnswRabitqContext *>(context.get());
