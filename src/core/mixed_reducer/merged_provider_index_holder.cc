@@ -1857,9 +1857,6 @@ class MergedProviderIndexHolder::OrdinalReader final
                                      map_->keys32[slice.key_offset + rank]))
             : source.first_key + map_->iterator_rank(source, source_index_,
                                                      rank, &group_cache_);
-    // Admit the decoded row before taking a page pin. Each reader owns
-    // its scratch independently of the provider and other training lanes.
-    if (source.need_revert) decoded_.reserve(owner_->element_size());
     const void *raw = nullptr;
     int ret = provider_->get_vector(source_key, block_);
     if (ret == IndexError_NotImplemented) {
@@ -1903,8 +1900,22 @@ class MergedProviderIndexHolder::OrdinalReader final
     if (provider_ && ordinal >= source_begin_ &&
         ordinal < owner_->sources_[source_index_].output_end)
       return 0;
-    reset();
+    // A later provider may need decoding even if the first one is FP32.
+    // Charge the row before the first page pin and optional dump buffers.
+    // Only an explicit reset ends this pass and releases the row.
     auto &sources = owner_->sources_;
+    if (!provider_) {
+      size_t begin = 0;
+      for (const auto &source : sources) {
+        if (source.need_revert && source.output_end > begin) {
+          decoded_.reserve(owner_->element_size());
+          break;
+        }
+        begin = source.output_end;
+      }
+    }
+    provider_.reset();
+    group_cache_.reset();
     auto it = std::upper_bound(
         sources.begin(), sources.end(), ordinal,
         [](size_t n, const Source &s) { return n < s.output_end; });
