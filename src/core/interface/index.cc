@@ -159,22 +159,6 @@ Index::QueryContext::~QueryContext() {
   }
 }
 
-// A source without a decoder can still contribute NULL slots. Propagate
-// key read errors so an unreadable index never looks empty.
-int Index::read_empty_slot_count(const core::IndexProvider::Pointer &provider,
-                                 uint32_t *slots, int nonempty_error) {
-  if (!provider) return core::IndexError_ReadData;
-  auto iter = provider->create_iterator();
-  if (!iter) return core::IndexError_ReadData;
-  const bool has_value = iter->is_valid();
-  if (iter->status() != 0) return iter->status();
-  if (has_value) return nonempty_error;
-  const auto span = provider->slot_count();
-  if (span > UINT32_MAX) return core::IndexError_Overflow;
-  *slots = static_cast<uint32_t>(span);
-  return 0;
-}
-
 int Index::train() {
   if (pending_quantizer_training_)
     return is_trained() ? 0 : core::IndexError_NoReady;
@@ -765,7 +749,7 @@ int Index::open_with_session(
   pending_quantizer_training_ = core::NeedsTraining(streamer_->meta());
   if (pending_quantizer_training_ && !storage_options.create_new) {
     uint32_t slots;
-    ret = read_empty_slot_count(streamer_->create_provider(), &slots);
+    ret = core::ReadEmptySlotCount(streamer_->create_provider(), &slots);
     if (ret != 0) return ret;
   }
 
@@ -781,7 +765,7 @@ int Index::open_with_session(
           return core::IndexError_Runtime;
         uint32_t slots;
         const int slot_status =
-            read_empty_slot_count(streamer_->create_provider(), &slots);
+            core::ReadEmptySlotCount(streamer_->create_provider(), &slots);
         if (slot_status != 0) return slot_status;
         if (slots != 0) is_trained_ = true;
       }
@@ -1839,9 +1823,9 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         index->has_untrained_streamer_converter()) {
       uint32_t slots;
       const int ret =
-          read_empty_slot_count(source->create_provider(), &slots,
-                                hnsw_rabitq ? core::IndexError_Unsupported
-                                            : core::IndexError_Mismatch);
+          core::ReadEmptySlotCount(source->create_provider(), &slots,
+                                   hnsw_rabitq ? core::IndexError_Unsupported
+                                               : core::IndexError_Mismatch);
       if (ret != 0) return ret;
     }
     source_streamers.push_back(std::move(source));

@@ -23,6 +23,7 @@
 #include <vector>
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_storage.h>
+#include "utility/ordinal_access_holder.h"
 
 namespace zvec::core {
 
@@ -33,10 +34,33 @@ inline constexpr char kExternalVectorKeys[] = "external_vector_keys";
 // This attribute is explicit: missing codebooks or posting segments are errors.
 inline constexpr char kNullDocumentSlots[] = "null_document_slots";
 
-inline bool IsNullDocumentRange(const IndexHolder::Pointer &holder,
-                                bool document_ids) {
-  return document_ids && holder && holder->count() == 0 &&
-         holder->slot_count() != 0;
+// count() can return zero on a key read error. Only a clean end of live
+// iteration proves that the entire document range is empty.
+inline int ReadEmptySlotCount(const IndexHolder::Pointer &holder,
+                              uint32_t *slots,
+                              int nonempty_error = IndexError_Mismatch) {
+  if (!holder) return IndexError_ReadData;
+  IndexHolder::Iterator::Pointer iter;
+  const int ret =
+      CreateHolderIterator(holder.get(), &iter, IndexError_ReadData);
+  if (ret != 0) return ret;
+  const bool has_value = iter->is_valid();
+  if (iter->status() != 0) return iter->status();
+  if (has_value) return nonempty_error;
+  const auto span = holder->slot_count();
+  if (span > UINT32_MAX) return IndexError_Overflow;
+  *slots = static_cast<uint32_t>(span);
+  return 0;
+}
+
+// A zero span leaves the builder on its normal training or build path.
+inline int ReadNullDocumentSlots(const IndexHolder::Pointer &holder,
+                                 bool document_ids, uint32_t *slots) {
+  *slots = 0;
+  if (!document_ids || !holder || holder->count() != 0 ||
+      holder->slot_count() == 0)
+    return 0;
+  return ReadEmptySlotCount(holder, slots, IndexError_ReadData);
 }
 
 inline uint32_t NullDocumentSlots(const IndexMeta &meta) {

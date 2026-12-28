@@ -311,8 +311,12 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
     return IndexError_Runtime;
   }
 
-  if (IsNullDocumentRange(
-          holder, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS))) {
+  const bool document_ids =
+      params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS);
+  uint32_t null_slots;
+  const int status = ReadNullDocumentSlots(holder, document_ids, &null_slots);
+  if (status != 0) return status;
+  if (null_slots) {
     state_ = TRAINED;
     return 0;
   }
@@ -507,11 +511,13 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     return IndexError_Runtime;
   }
 
-  if (IsNullDocumentRange(
-          holder, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS))) {
-    if (holder->slot_count() > UINT32_MAX) return IndexError_Overflow;
-    meta_.mutable_attributes()->set(
-        kNullDocumentSlots, static_cast<uint32_t>(holder->slot_count()));
+  const bool document_ids =
+      params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS);
+  uint32_t null_slots;
+  const int status = ReadNullDocumentSlots(holder, document_ids, &null_slots);
+  if (status != 0) return status;
+  if (null_slots) {
+    meta_.mutable_attributes()->set(kNullDocumentSlots, null_slots);
     state_ = BUILT;
     return 0;
   }

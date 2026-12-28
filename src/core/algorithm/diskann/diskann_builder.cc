@@ -711,7 +711,10 @@ int DiskAnnBuilder::train(IndexThreads::Pointer threads,
     return IndexError_InvalidArgument;
   }
 
-  if (IsNullDocumentRange(holder, document_ids_)) {
+  uint32_t null_slots;
+  const int status = ReadNullDocumentSlots(holder, document_ids_, &null_slots);
+  if (status != 0) return status;
+  if (null_slots) {
     state_ = BUILD_STATE_TRAINED;
     return 0;
   }
@@ -779,10 +782,11 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     return IndexError_InvalidArgument;
   }
 
-  if (IsNullDocumentRange(holder, document_ids_)) {
-    if (holder->slot_count() > UINT32_MAX) return IndexError_Overflow;
-    raw_meta_.mutable_attributes()->set(
-        kNullDocumentSlots, static_cast<uint32_t>(holder->slot_count()));
+  uint32_t null_slots;
+  const int status = ReadNullDocumentSlots(holder, document_ids_, &null_slots);
+  if (status != 0) return status;
+  if (null_slots) {
+    raw_meta_.mutable_attributes()->set(kNullDocumentSlots, null_slots);
     state_ = BUILD_STATE_BUILT;
     return 0;
   }

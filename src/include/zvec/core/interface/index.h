@@ -301,9 +301,6 @@ class ZVEC_CORE_API Index {
            (requires_trained_reader() && is_trained_ &&
             streamer_->vector_count() == 0);
   }
-  static int read_empty_slot_count(
-      const core::IndexProvider::Pointer &provider, uint32_t *slots,
-      int nonempty_error = core::IndexError_Mismatch);
   int add_null(uint32_t doc_id);
   std::string file_path_;
 
