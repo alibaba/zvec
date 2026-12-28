@@ -49,22 +49,19 @@ inline DataType FlatStorageDataTypeForField(DataType field_data_type,
                                                   : DataType::UNDEFINED;
 }
 
-// These quantizers encode each record independently and therefore produce a
-// valid quantized index during insert, before optimize sees the full dataset.
-//
-// Rotated INT8/INT4 records are the exception: every index draws its own
-// random rotation, and the merge copies records whose reformer names match
-// without re-encoding them. Copying them into a new index would pair them with
-// a different rotation, so they are rebuilt from the raw Flat sources.
+// Only per-record encodings can populate a second Flat before Optimize.
+inline bool WritesQuantizedFlat(QuantizeType type) {
+  return type == QuantizeType::FP16 || type == QuantizeType::INT8 ||
+         type == QuantizeType::INT4;
+}
+
+// Each rotated INT8/INT4 index draws its own random rotation. Merging records
+// with matching reformer names would copy their codes without re-encoding
+// them for the new rotation, so rebuild from the primary Flat instead.
 inline bool CanReuseInsertTimeQuantizedVectors(
     const VectorIndexParams &params) {
-  if (params.quantizer_param().enable_rotate()) {
-    return false;
-  }
-  const QuantizeType quantize_type = params.quantize_type();
-  return quantize_type == QuantizeType::FP16 ||
-         quantize_type == QuantizeType::INT8 ||
-         quantize_type == QuantizeType::INT4;
+  return WritesQuantizedFlat(params.quantize_type()) &&
+         !params.quantizer_param().enable_rotate();
 }
 
 // Both segment and block names use canonical decimal uint32 IDs.

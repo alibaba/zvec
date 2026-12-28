@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <set>
 #include <thread>
@@ -42,6 +43,7 @@
 #include "db/index/common/meta.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/segment/segment.h"
+#include "db/index/storage/wal/wal_file.h"
 #include "utils/utils.h"
 #include "zvec/db/options.h"
 #include "zvec/db/query_params.h"
@@ -817,18 +819,22 @@ TEST_P(SegmentCompactReuseTest, OptimizedSegmentsReuseFirstIndexer) {
                                      vf->index_params());
   }
 
-  // For quantized index types (e.g. HNSW_RABITQ) the built index lives in
-  // get_quant_vector_indexer; get_vector_indexer keeps the raw FLAT
-  // indexer. See CompactTask_QuantizedVectorIndexThreeSegmentsRegression.
-  const bool quantized =
-      QuantizeTypeOf(param.vector_index_params) != QuantizeType::UNDEFINED;
+  const auto quantizer = QuantizeTypeOf(param.vector_index_params);
+  const bool quantized = quantizer != QuantizeType::UNDEFINED;
   for (int i = 0; i < kSegCount; i++) {
-    auto in_indexers = quantized
-                           ? segs[i]->get_quant_vector_indexer("dense_fp32")
-                           : segs[i]->get_vector_indexer("dense_fp32");
+    auto in_indexers = segs[i]->get_quant_vector_indexer("dense_fp32");
+    if (!quantized || (i != 0 && quantizer == QuantizeType::RABITQ)) {
+      EXPECT_TRUE(in_indexers.empty());
+      in_indexers = segs[i]->get_vector_indexer("dense_fp32");
+    }
     ASSERT_FALSE(in_indexers.empty());
     ASSERT_EQ(IndexerType(in_indexers.front()),
               i == 0 ? param.expected_output_type : IndexType::FLAT);
+    if (quantized) {
+      auto search = segs[i]->get_quant_combined_vector_indexer("dense_fp32");
+      EXPECT_EQ(search->single_block_indexers().first,
+                in_indexers.front().get());
+    }
   }
 
   auto [compact_task, output_segment] =
@@ -900,6 +906,74 @@ INSTANTIATE_TEST_SUITE_P(
     testing::Values(SegmentCompactReuseParam{
         std::make_shared<IvfRabitqIndexParams>(MetricType::IP, 32, 7, 0),
         IndexType::IVF_RABITQ}));
+
+TEST_F(SegmentHelperTest, LegacyRabitqFlatDoesNotHideReplayedRows) {
+  CollectionSchema schema(col_name);
+  schema.add_field(std::make_shared<FieldSchema>(
+      "v", DataType::VECTOR_FP32, 128, false,
+      std::make_shared<HnswRabitqIndexParams>(MetricType::IP)));
+  auto vm = create_version_manager(schema);
+  vm->set_enable_mmap(write_options().enable_mmap_);
+  auto seg = test::TestHelper::CreateSegmentWithDoc(
+      col_path, schema, 0, 0, id_map, delete_store, vm, write_options(), 0, 1);
+  ASSERT_NE(seg, nullptr);
+  ASSERT_TRUE(seg->flush().ok());
+  ASSERT_TRUE(seg->get_quant_vector_indexer("v").empty());
+
+  // Reproduce the second untrained Flat written by older versions.
+  auto meta = *seg->meta();
+  seg.reset();
+  const auto legacy_id = meta.writing_forward_block()->id();
+  FieldSchema field(*schema.get_field("v"));
+  field.set_index_params(
+      MakeDefaultQuantVectorIndexParams(MetricType::IP, QuantizeType::RABITQ));
+  VectorColumnIndexer legacy(
+      FileHelper::MakeQuantizeVectorIndexPath(col_path, "v", 0, legacy_id),
+      field);
+  const std::vector<float> first(128, 0.1f);
+  const vector_column_params::VectorData vector{
+      vector_column_params::DenseVector{first.data()}};
+  ASSERT_TRUE(legacy.open({true, true}).ok());
+  ASSERT_TRUE(legacy.insert(vector, 0).ok());
+  ASSERT_TRUE(legacy.close().ok());
+  meta.add_persisted_block(
+      {legacy_id, BlockType::VECTOR_INDEX_QUANTIZE, 0, 0, 1, {"v"}});
+
+  // An old writer crashed with a second, unpublished qindex near the ID limit.
+  constexpr BlockID kWritingId = std::numeric_limits<BlockID>::max() - 3;
+  meta.writing_forward_block()->set_id(kWritingId);
+  const auto stale =
+      FileHelper::MakeQuantizeVectorIndexPath(col_path, "v", 0, kWritingId + 2);
+  ASSERT_TRUE(FileHelper::CopyFile(legacy.index_file_path(), stale));
+  WalFilePtr wal;
+  const auto path = FileHelper::MakeWalPath(col_path, 0, kWritingId);
+  ASSERT_EQ(WalFile::CreateAndOpen(path, {0, true}, &wal), 0);
+  auto doc = test::TestHelper::CreateDoc(1, schema);
+  doc.set_operator(Operator::INSERT);
+  const auto bytes = doc.serialize();
+  ASSERT_EQ(wal->append(std::string(bytes.begin(), bytes.end())), 0);
+  ASSERT_EQ(wal->close(), 0);
+
+  vector_column_params::QueryParams params;
+  params.topk = 2;
+  params.query_params = std::make_shared<HnswRabitqQueryParams>();
+  for (auto phase : {"after WAL replay", "after flush and reopen"}) {
+    SCOPED_TRACE(phase);
+    auto opened = Segment::Open(col_path, schema, meta, id_map, delete_store,
+                                vm, write_options());
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto indexer = opened.value()->get_quant_combined_vector_indexer("v");
+    int64_t ids[2]{};
+    auto status = indexer->search_internal_ids(vector, params, ids, nullptr);
+    ASSERT_TRUE(status.ok()) << status.message();
+    EXPECT_EQ(ids[0], 1);
+    EXPECT_EQ(ids[1], 0);
+    ASSERT_TRUE(opened.value()->flush().ok());
+    meta = *opened.value()->meta();
+    EXPECT_EQ(meta.writing_forward_block()->id(), kWritingId + 2);
+    EXPECT_FALSE(FileHelper::FileExists(stale));
+  }
+}
 #endif
 
 TEST_F(SegmentHelperTest, CompactTask_FilterMultiSegmentsRegression) {
