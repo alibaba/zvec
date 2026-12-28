@@ -220,7 +220,7 @@ class DiskAnnContext : public IndexContext,
   }
 
   int ensure_sector_buffer(size_t sectors, bool optional = false);
-  size_t graph_read_capacity() const;
+  size_t graph_read_capacity(size_t *immediate = nullptr) const;
 
   void release_buffered_sectors() {
     if (entity_->uses_buffer_pool()) sector_buffer_ = {};

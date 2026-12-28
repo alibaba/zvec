@@ -137,18 +137,29 @@ void DiskAnnContext::prepare_vector_candidates() {
   }
 }
 
-size_t DiskAnnContext::graph_read_capacity() const {
+size_t DiskAnnContext::graph_read_capacity(size_t *immediate) const {
   // Cache pages can be reclaimed and the previous drained sectors reused.
   auto &pool = ailego::MemoryLimitPool::get_instance();
-  const size_t capacity = pool.capacity();
-  const size_t external = pool.external_used();
-  const size_t fixed = pool.metadata_used() + external -
-                       std::min(external, sector_buffer_size());
-  const size_t room = capacity - std::min(capacity, fixed);
-  if (!pool.process_rss_limit()) return room;
+  size_t room = SIZE_MAX;
+  const bool pooled =
+      DiskAnnReadBudget(true) == ailego::AllocationBudget::kWorkspace;
+  if (pooled) {
+    const size_t capacity = pool.capacity();
+    const size_t external = pool.external_used();
+    const size_t fixed = pool.metadata_used() + external -
+                         std::min(external, sector_buffer_size());
+    room = capacity - std::min(capacity, fixed);
+  }
   // Existing sectors are already charged to RSS and can be reused in place.
   const size_t held = std::min(room, sector_buffer_size());
-  return held + std::min(room - held, pool.process_rss_available());
+  if (pool.process_rss_limit())
+    room = held + std::min(room - held, pool.process_rss_available());
+  if (immediate) {
+    // Growth keeps the current sectors. Page prefetch may already be
+    // disabled while free workspace and RSS still suffice for the heap.
+    *immediate = pooled ? std::min(pool.available(), room - held) : room - held;
+  }
+  return room;
 }
 
 bool DiskAnnContext::prepare_result_capacity(size_t eligible, size_t beam_bytes,
@@ -166,12 +177,13 @@ bool DiskAnnContext::prepare_result_capacity(size_t eligible, size_t beam_bytes,
   // A reallocation needs the whole new array while the old one is live.
   // Grow geometrically only with spare room for another beam, which also
   // bounds this hop's vector data. Each allocation still needs admission.
-  size_t reclaimable = graph_read_capacity();
-  // Heap-only growth can reclaim cache pages in one allocation. Releasing
-  // the read buffer on every cache miss would force smaller reads each hop.
-  size_t room =
-      vectors ? ailego::MemoryLimitPool::get_instance().prefetch_available()
-              : reclaimable - std::min(reclaimable, sector_buffer_size());
+  size_t immediate = 0;
+  size_t reclaimable = graph_read_capacity(vectors ? &immediate : nullptr);
+  // Heap-only growth can trim idle pages in one non-blocking allocation.
+  // For vector slots, require immediate headroom for the whole batch.
+  size_t room = vectors
+                    ? immediate
+                    : reclaimable - std::min(reclaimable, sector_buffer_size());
   const auto growth = [&](const auto &array) {
     if (target <= array.capacity()) return target;
     const size_t capacity =

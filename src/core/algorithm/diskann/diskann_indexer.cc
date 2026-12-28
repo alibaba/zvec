@@ -1284,9 +1284,8 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
   DiskAnnReadVector<diskann_id_t> unvisited(alloc);
   DiskAnnReadVector<float> distances(alloc);
   const size_t node_bytes = sector_num_per_node * DiskAnnUtil::kSectorSize;
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const bool paged = buffer_backed_ && paged_quant_codes_ &&
-                     !ctx->group_by_search() && pool.capacity();
+  const bool paged =
+      buffer_backed_ && paged_quant_codes_ && !ctx->group_by_search();
   // Optional batch storage is only needed while expanding the graph.
   bool single_code = false;
   auto release_scoring = ailego::ScopeGuard::Make([&] {
@@ -1364,7 +1363,7 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
 
   size_t batch_limit = effective_beam_width;
   auto reserve_batch = [&](size_t &count) -> int {
-    if (buffer_backed_ && paged_quant_codes_ && pool.capacity()) {
+    if (buffer_backed_ && paged_quant_codes_) {
       size_t room = ctx->graph_read_capacity();
       if (paged && !single_code && room < node_bytes) {
         use_single_code();
