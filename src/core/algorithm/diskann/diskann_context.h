@@ -398,7 +398,8 @@ class DiskAnnContext : public IndexContext,
 
  private:
   void clear_scratch(bool discard_slots = false);
-  void release_result_scratch(bool discard_slots = false);
+  void release_result_scratch(bool discard_slots = false,
+                              size_t prepared_topk = 0);
   void prepare_vector_candidates();
 
   //! Hooks required by TopkResultBuilder.

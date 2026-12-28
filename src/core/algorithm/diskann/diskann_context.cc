@@ -71,11 +71,12 @@ void DiskAnnContext::SearchResults::commit() {
 
 void DiskAnnContext::clear_scratch(bool discard_slots) {
   const size_t capacity = candidate_vectors_.capacity();
-  release_result_scratch(
-      discard_slots ||
-      (capacity &&
-       (capacity / 2 > topk_ ||
-        ailego::MemoryLimitPool::get_instance().under_process_rss_pressure())));
+  const bool trim_slots =
+      capacity &&
+      (capacity / 2 > topk_ ||
+       ailego::MemoryLimitPool::get_instance().under_process_rss_pressure());
+  release_result_scratch(discard_slots || trim_slots,
+                         discard_slots ? 0 : topk_);
   best_list_nodes_.clear();
   expanded_nodes_.clear();
   mmap_visit_filter_.clear();
@@ -83,20 +84,21 @@ void DiskAnnContext::clear_scratch(bool discard_slots) {
   error_code_ = 0;
 }
 
-void DiskAnnContext::release_result_scratch(bool discard_slots) {
+void DiskAnnContext::release_result_scratch(bool discard_slots,
+                                            size_t prepared_topk) {
   release_candidates();
   topk_heap_.clear();
-  // The eviction queue cannot reclaim a context once the next search has
-  // checked it out. Only retain small arrays outside the shared pool.
+  // set_topk() may already have reserved the heap for this search. Keep
+  // that allocation on entry, but return pooled arrays on every exit.
   auto &entries = topk_heap_.mutable_container();
-  const size_t retained =
-      entries.get_allocator().budget() == ailego::AllocationBudget::kWorkspace
-          ? 0
-          : 256;
-  if (entries.capacity() > retained) {
+  const bool pooled =
+      entries.get_allocator().budget() == ailego::AllocationBudget::kWorkspace;
+  constexpr size_t kRetainedEntries = 256;
+  if (entries.capacity() > (pooled ? prepared_topk : kRetainedEntries)) {
     std::decay_t<decltype(entries)>(entries.get_allocator()).swap(entries);
   }
-  if (discard_slots || candidate_vectors_.capacity() > retained) {
+  if (discard_slots ||
+      candidate_vectors_.capacity() > (pooled ? 0 : kRetainedEntries)) {
     decltype(candidate_vectors_)(candidate_vectors_.get_allocator())
         .swap(candidate_vectors_);
   }

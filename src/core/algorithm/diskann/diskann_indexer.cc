@@ -936,10 +936,9 @@ int DiskAnnIndexer::exact_search(DiskAnnContext *ctx,
   ailego::ElapsedTime query_timer;
   ailego::ElapsedTime cpu_timer;
 
-  const auto alloc = DiskAnnReadAllocator(buffer_backed_);
-  DiskAnnReadVector<diskann_id_t> frontier(alloc);
-  frontier.reserve(beam_width_);
-  DiskAnnReadVector<diskann_id_t> cached(alloc);
+  // Cache hits do not consume a read slot, so only misses have a fixed bound.
+  std::array<diskann_id_t, beam_width_> frontier;
+  DiskAnnReadVector<diskann_id_t> cached{DiskAnnReadAllocator(buffer_backed_)};
   DiskAnnReadReservation request_memory(buffer_backed_);
   std::vector<AlignedRead> frontier_read_reqs;
   request_memory.reserve(frontier_read_reqs, beam_width_);
@@ -947,8 +946,8 @@ int DiskAnnIndexer::exact_search(DiskAnnContext *ctx,
   const size_t total = keys ? keys->size() : doc_cnt_;
   size_t next = 0;
   while (next < total) {
-    frontier.clear();
-    while (next < total && frontier.size() < beam_width_) {
+    size_t frontier_size = 0;
+    while (next < total && frontier_size < frontier.size()) {
       const size_t index = next++;
       diskann_id_t id;
       if (keys) {
@@ -969,18 +968,18 @@ int DiskAnnIndexer::exact_search(DiskAnnContext *ctx,
         cached.push_back(id);
         stats.cache_hits++;
       } else {
-        frontier.push_back(id);
+        frontier[frontier_size++] = id;
       }
     }
 
     // Prepare results once for the selected candidates. Only split physical
     // reads, so filters and key lookups never run twice after a refusal.
     if (buffer_backed_ && !ctx->group_by_search())
-      ctx->prepare_result_capacity(frontier.size() + cached.size(),
+      ctx->prepare_result_capacity(frontier_size + cached.size(),
                                    beam_width_ * node_bytes);
     size_t begin = 0;
     do {
-      size_t count = std::min(batch_limit, frontier.size() - begin);
+      size_t count = std::min(batch_limit, frontier_size - begin);
       uint8_t *sectors = nullptr;
       if (count) {
         const int reserve = reserve_read_batch(ctx, count, batch_limit);
@@ -1021,7 +1020,7 @@ int DiskAnnIndexer::exact_search(DiskAnnContext *ctx,
         stats.cpu_us += cpu_timer.micro_seconds();
       }
       begin += count;
-    } while (begin < frontier.size());
+    } while (begin < frontier_size);
   }
 
   stats.total_us += query_timer.micro_seconds();

@@ -391,6 +391,38 @@ TEST_P(DiskAnnReadBudgetTest, SectorGrowthOnlyNeedsTheNewBatch) {
   EXPECT_EQ(entity->buffered ? bytes : 0u, pool.external_used());
 }
 
+TEST_P(DiskAnnReadBudgetTest, ShortExactSearchKeepsOnlyCurrentHeap) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  struct Entity : core::DiskAnnSearcherEntity {
+    bool uses_buffer_pool() const noexcept override {
+      return true;
+    }
+  };
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, 16);
+  auto measure = core::IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, measure);
+  core::DiskAnnContext ctx(meta, measure, std::make_shared<Entity>());
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const size_t base = pool.external_used();
+  for (bool commit : {true, false}) {
+    ctx.set_topk(1);
+    const auto &entries = ctx.topk_heap().container();
+    const auto *prepared = entries.data();
+    ASSERT_GE(entries.capacity(), 1u);
+    ASSERT_GT(pool.external_used(), base);
+    {
+      core::DiskAnnContext::SearchResults results(ctx);
+      EXPECT_EQ(prepared, entries.data());
+      ASSERT_TRUE(
+          ctx.prepare_result_capacity(1, core::DiskAnnUtil::kSectorSize));
+      EXPECT_EQ(prepared, entries.data());
+      if (commit) results.commit();
+    }
+    EXPECT_EQ(0u, entries.capacity());
+    EXPECT_EQ(base, pool.external_used());
+  }
+}
+
 TEST_P(DiskAnnReadBudgetTest, GroupRankingFollowsSearchStorage) {
   struct Entity : core::DiskAnnSearcherEntity {
     bool uses_buffer_pool() const noexcept override {

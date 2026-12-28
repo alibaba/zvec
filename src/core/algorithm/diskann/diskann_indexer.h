@@ -163,7 +163,7 @@ class DiskAnnIndexer {
 
   std::map<diskann_id_t, void *> coord_cache_;
   std::map<diskann_id_t, std::pair<uint32_t, diskann_id_t *>> neighbor_cache_;
-  uint32_t beam_width_{2};
+  static constexpr uint32_t beam_width_ = 2;
   uint32_t io_limit_{std::numeric_limits<uint32_t>::max()};
 
   uint64_t doc_cnt_{0};
