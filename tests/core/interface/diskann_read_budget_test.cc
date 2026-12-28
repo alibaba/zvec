@@ -25,6 +25,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
+#include "../../../src/core/algorithm/diskann/diskann_builder_entity.h"
 #include "../../../src/core/algorithm/diskann/diskann_context.h"
 #include "../../../src/core/algorithm/diskann/diskann_entity.h"
 #include "../../../src/core/algorithm/diskann/diskann_file_reader.h"
@@ -207,6 +208,32 @@ TEST_P(DiskAnnReadBudgetTest, RepeatedSearchPreservesResultsAfterCacheWarmup) {
     }
     ASSERT_EQ(0, index->close());
   }
+}
+
+TEST_P(DiskAnnReadBudgetTest, BuilderQueryBuffersFollowBuildStorage) {
+  const bool buffered = GetParam() == StorageType::kBufferPool;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, 17);
+  auto measure = core::IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, measure);
+  auto entity = std::make_shared<core::DiskAnnBuilderEntity>();
+  ASSERT_EQ(0, entity->init(meta, 8, 16, 0, 1));
+  if (buffered) {
+    ASSERT_EQ(0,
+              entity->enable_buffered_build((directory_ / "build").string()));
+  }
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const size_t before = pool.external_used();
+  const size_t stride = core::DiskAnnUtil::round_up(meta.element_size(), 32);
+  {
+    core::DiskAnnContext ctx(meta, measure, entity);
+    ASSERT_EQ(0, ctx.init(core::DiskAnnContext::kBuilderContext, 8, 4,
+                          meta.element_size()));
+    EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(ctx.query()) % 32);
+    EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(ctx.query_rotated()) % 32);
+    EXPECT_NE(ctx.query(), ctx.query_rotated());
+    EXPECT_EQ(before + (buffered ? 2 * stride : 0), pool.external_used());
+  }
+  EXPECT_EQ(before, pool.external_used());
 }
 
 TEST_P(DiskAnnReadBudgetTest, NewStorageResetsPreviousBuildState) {

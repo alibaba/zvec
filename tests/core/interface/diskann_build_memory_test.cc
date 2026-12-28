@@ -8,7 +8,10 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
@@ -72,6 +75,11 @@ TEST(DiskAnnBuildMemory, ReadOnlyCannotCreateStorage) {
   }
 }
 TEST(DiskAnnBuildMemory, ReleaseStateAndReopenDirectAndMerged) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   for (bool fp16 : {false, true}) {
     for (bool merge : {false, true}) {
       for (auto metric : {MetricType::kL2sq, MetricType::kCosine}) {
@@ -101,7 +109,15 @@ TEST(DiskAnnBuildMemory, ReleaseStateAndReopenDirectAndMerged) {
           ASSERT_EQ(0, (merge ? source : target)
                            ->add(VectorData{DenseVector{data.data()}}, id));
         }
-        ASSERT_EQ(0, merge ? target->merge({source}, {}) : target->train());
+        {
+          // Leave room for IndexUnpacker metadata when train reopens the
+          // published index. The MMAP build workspace must use the heap.
+          constexpr size_t reopen_bytes = 4096;
+          ailego::MemoryReservation pressure;
+          ASSERT_GT(pool.capacity() - pool.used(), reopen_bytes);
+          pressure.add(pool.capacity() - pool.used() - reopen_bytes);
+          ASSERT_EQ(0, merge ? target->merge({source}, {}) : target->train());
+        }
         EXPECT_TRUE(converter.expired());
         EXPECT_EQ(nullptr, inspected->converted());
         EXPECT_TRUE(inspected->builder().expired());

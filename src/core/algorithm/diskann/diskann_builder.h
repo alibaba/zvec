@@ -60,16 +60,31 @@ class DiskAnnBuilder : public IndexBuilder {
     return stats_;
   }
 
+  bool buffered_build() const {
+    return entity_.buffered_build();
+  }
+
+  // A mutable merge source can change before a failed dump is retried.
+  // Buffered builds already own the graph's exact input bytes on disk.
+  bool retain_merge_graph_input();
+
   int do_norm(const void *data_ptr, std::string *norm_data);
 
  private:
+  friend struct DiskAnnBuilderTestPeer;
   int train_quantized_data(IndexThreads::Pointer threads);
   int generate_quantized_data(IndexThreads::Pointer threads);
 
-  void encode_pq_batch(const uint8_t *block_data, uint64_t block_start_id,
+  void encode_pq_batch(const uint8_t *block_data, uint8_t *block_codes,
                        uint64_t begin, uint64_t end);
   int build_internal(IndexThreads::Pointer threads);
   int prune_internal(IndexThreads::Pointer threads);
+
+  // Publish the first failure before logging, which can itself throw.
+  bool record_error(int code) noexcept {
+    int expected = 0;
+    return errcode_.compare_exchange_strong(expected, code);
+  }
 
   void do_build(uint64_t idx, size_t step_size,
                 std::atomic<uint64_t> *finished);
@@ -108,6 +123,7 @@ class DiskAnnBuilder : public IndexBuilder {
   bool memory_limit_set_{false};
   uint32_t max_pq_chunk_num_{kDefaultPqChunkNum};
   uint32_t pq_chunk_num_{kDefaultPqChunkNum};
+  bool retain_merge_graph_input_{false};
   uint32_t build_thread_count_{0};
   uint32_t max_train_sample_count_{kDefaultMaxTrainSampleCount};
   double train_sample_ratio_{kDefaultTrainSampleRatio};
@@ -118,8 +134,7 @@ class DiskAnnBuilder : public IndexBuilder {
   BuildState state_{BUILD_STATE_INIT};
   Stats stats_;
 
-  int errcode_{0};
-  std::atomic_bool error_{false};
+  std::atomic<int> errcode_{0};
 
   IndexMetric::Pointer metric_{};
 
