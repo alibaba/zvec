@@ -51,6 +51,10 @@ class HalfFloatHolder : public IndexHolder,
           reader_(std::move(reader)),
           convert_func_(convert_func) {}
 
+    size_t read_workspace_bytes() const override {
+      return reader_->read_workspace_bytes();
+    }
+
     int read(size_t ordinal, uint64_t *key, const void **data) override {
       if (!key || !data) {
         return IndexError_InvalidArgument;

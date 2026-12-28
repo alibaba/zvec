@@ -631,11 +631,6 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   const auto &path = build_path(budget_workspace_);
 
   const size_t lists = centroid_index_->centroids_count();
-  const size_t dump_workspace =
-      budget_workspace_
-          ? IVFDumper::estimate_dump_workspace(
-                holder->count(), lists, block_vector_count_, quantized_meta_)
-          : 0;
 
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
   // iterator pointers may be transient, so merely retaining them is unsafe.
@@ -686,6 +681,9 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       return IndexError_NoMemory;
     }
     if (!borrows_source && paged) {
+      // A resident snapshot can return rows directly.
+      const size_t dump_workspace = IVFDumper::estimate_dump_workspace(
+          holder->count(), lists, block_vector_count_, quantized_meta_, 0);
       const size_t offsets =
           ailego::BudgetedAllocator<size_t>::charge_bytes(lists + 1);
       if (offsets > SIZE_MAX - dump_workspace) return IndexError_Overflow;
@@ -747,6 +745,9 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   if (budget_workspace_) {
     const size_t rows = converted_holder->count();
     label_offsets_.assign(lists + 1, 0);
+    const size_t dump_workspace = IVFDumper::estimate_dump_workspace(
+        rows, lists, block_vector_count_, quantized_meta_,
+        input_read_workspace_bytes());
     const int status = label_records_.init(
         rows, path, IVFBuildRecords::Order::kLabels, dump_workspace);
     if (status != 0) return status;
@@ -1234,6 +1235,12 @@ int IVFBuilder::validate_borrowed_source(bool check_layout) const {
   return 0;
 }
 
+size_t IVFBuilder::input_read_workspace_bytes() const {
+  if (!budget_workspace_) return 0;
+  return source_reader_ ? source_reader_->read_workspace_bytes()
+                        : holder_->read_workspace_bytes();
+}
+
 int IVFBuilder::read_vector(size_t id, uint64_t *key, const void **data,
                             bool original_only) {
   if (source_reader_) {
@@ -1300,7 +1307,8 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
   }
 
   const auto &path = build_path(budget_workspace_);
-  ret = ivf_dumper->reserve_keys(stats_.built_count(), path);
+  ret = ivf_dumper->reserve_keys(stats_.built_count(), path,
+                                 input_read_workspace_bytes());
   ivf_check_error_code(ret);
 
   // A second pass over the same posting order avoids retaining a second

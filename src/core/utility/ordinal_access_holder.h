@@ -51,6 +51,12 @@ class OrdinalAccessHolder : public SequentialIteratorHolder {
     // scratch buffer.
     virtual int read(size_t ordinal, uint64_t *key, const void **data) = 0;
 
+    // Pool workspace owned by this reader while fetching a row. The caller
+    // budgets the storage page separately. Direct views need no row buffer.
+    virtual size_t read_workspace_bytes() const {
+      return 0;
+    }
+
     // Release the current provider/buffers, retaining the ordinal mapping so
     // that a later dump can read the source again.
     virtual void reset() = 0;

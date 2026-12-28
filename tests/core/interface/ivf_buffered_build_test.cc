@@ -65,6 +65,72 @@ TEST(IVFBufferedBuildTest, LabelWindowLeavesRoomForBufferedInput) {
   EXPECT_EQ(count, builder.stats().built_count());
 }
 
+TEST(IVFBufferedBuildTest, ColdInputFitsAcrossRecordSpillBoundary) {
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous)); });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto param = IVFIndexParamBuilder()
+                         .with_dimension(4)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_n_list(1)
+                         .with_n_iters(1)
+                         .build();
+  constexpr auto mode = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t count = 65536;
+  auto fill = [](uint32_t i, float *row) {
+    for (uint32_t j = 0; j < 4; ++j)
+      row[j] = static_cast<float>((i * 13 + j * 7) % 1009) * 0.0005f;
+  };
+  // On 16 KiB pages these cover a spilled label table, the former failure
+  // with both tables resident, and enough room for both tables and reads.
+  for (size_t room_kib : {3102, 3106, 3112}) {
+    SCOPED_TRACE(room_kib);
+    const auto path = core::IVFUtility::GenerateRandomPath("ivf-cold-input");
+    auto cleanup = ailego::ScopeGuard::Make([&] {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+      EXPECT_FALSE(ec);
+    });
+    auto writer = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_TRUE(writer);
+    ASSERT_EQ(0, writer->open(path, {mode, true}));
+    float row[4];
+    for (uint32_t i = 0; i < count; ++i) {
+      fill(i, row);
+      ASSERT_EQ(0, writer->add(VectorData{DenseVector{row}}, i));
+    }
+    auto &queue = ailego::BlockEvictionQueue::get_instance();
+    for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(pool.capacity());
+    {
+      const size_t room = room_kib << 10;
+      ASSERT_GT(pool.available(), room);
+      ailego::MemoryReservation pressure;
+      pressure.add(pool.available() - room);
+      const auto before = pool.stats().capacity_wait_timeouts;
+      ASSERT_EQ(0, writer->train());
+      EXPECT_EQ(before, pool.stats().capacity_wait_timeouts);
+    }
+    ASSERT_EQ(0, writer->close());
+    auto reader = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_TRUE(reader);
+    ASSERT_EQ(0, reader->open(path, {mode, false}));
+    for (auto i : {0u, count / 2, count - 1}) {
+      VectorDataBuffer result;
+      ASSERT_EQ(0, reader->fetch(i, &result));
+      const auto &bytes =
+          std::get<DenseVectorBuffer>(result.vector_buffer).data;
+      fill(i, row);
+      ASSERT_EQ(sizeof(row), bytes.size());
+      EXPECT_EQ(0, std::memcmp(row, bytes.data(), sizeof(row)));
+    }
+    EXPECT_EQ(0, reader->close());
+  }
+}
+
 TEST(IVFBufferedBuildTest, FlushWhilePublishedReaderAwaitsRetry) {
   class ReopenProbe : public IVFIndex {
    public:

@@ -217,8 +217,10 @@ class IVFDumper {
   // blocks without declaring the final size.
   static size_t estimate_dump_workspace(size_t rows, size_t lists,
                                         size_t block_rows,
-                                        const IndexMeta &meta);
-  int reserve_keys(size_t count, const std::string &prefix);
+                                        const IndexMeta &meta,
+                                        size_t input_read_bytes);
+  int reserve_keys(size_t count, const std::string &prefix,
+                   size_t input_read_bytes = 0);
   void prepare_overwrite(size_t rows, size_t quantizer_count);
 
   //! Dump a vector in row major order
@@ -291,7 +293,8 @@ class IVFDumper {
   static constexpr size_t kOffsetBatch = 4096;
 
   static size_t estimate_key_workspace(size_t rows, size_t block_rows,
-                                       const IndexMeta &meta);
+                                       const IndexMeta &meta,
+                                       size_t input_read_bytes);
 
   struct KeyBatch {
     ailego::BudgetedVector<IVFBuildRecords::Record> records;

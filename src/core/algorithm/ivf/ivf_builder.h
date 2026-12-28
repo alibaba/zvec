@@ -219,6 +219,11 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
       return storage_ != nullptr;
     }
 
+    size_t read_workspace_bytes() const {
+      if (!storage_) return 0;
+      return ailego::MemoryLimitPool::workspace_buffer_charge(element_size());
+    }
+
     int reserve(size_t elems, bool budget_copy = false) {
       try {
         if (lifetime_) {
@@ -348,6 +353,8 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   //! Dump the index to dumper
   int dump_index(const IndexDumper::Pointer &dumper,
                  const std::string *output_path);
+
+  size_t input_read_workspace_bytes() const;
 
   //! Read one original vector; the returned data is consumed before next read.
   int read_vector(size_t id, uint64_t *key, const void **data,

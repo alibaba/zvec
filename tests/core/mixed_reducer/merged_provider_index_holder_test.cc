@@ -960,6 +960,7 @@ TEST(MergedProviderIndexHolderTest, PlainTurboFp32KeepsOrdinalReads) {
             ReadAll(merged));
   OrdinalAccessHolder::Reader::Pointer reader;
   ASSERT_EQ(0, merged->create_ordinal_reader(&reader));
+  EXPECT_EQ(0u, reader->read_workspace_bytes());
   uint64_t key = 0;
   const void *data = nullptr;
   ASSERT_EQ(0, reader->read(1, &key, &data));
@@ -1016,16 +1017,19 @@ TEST(MergedProviderIndexHolderTest, BufferedIvfDecodesFilteredFlatRowsOnDemand) 
   };
   RestoreTestBudget restore;
   ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
+  // Force the decoded FP32 row beyond the string's inline capacity.
+  constexpr size_t kDecodedDim = 16;
   auto source = std::make_shared<TestStreamer>(
       [](size_t) {
         return MakeProvider<IndexMeta::DT_FP16, ailego::Float16>(
-            {{4, 2.0F}, {9, 3.0F}, {UINT64_MAX, 0.0F}, {22, 7.0F}});
+            {{4, 2.0F}, {9, 3.0F}, {UINT64_MAX, 0.0F}, {22, 7.0F}},
+            kDecodedDim);
       },
-      std::make_shared<ProviderLifetimeStats>(), kDimension,
+      std::make_shared<ProviderLifetimeStats>(), kDecodedDim,
       IndexMeta::DT_FP16);
   source->set_name("FlatStreamer");
   auto quantizer = std::make_shared<Quantizer>();
-  IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+  IndexMeta meta(IndexMeta::DT_FP32, kDecodedDim);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params());
   ASSERT_EQ(0, quantizer->init(meta, {}));
   auto builder = std::make_shared<RetainingTestBuilder>("IVFBuilder");
@@ -1038,7 +1042,7 @@ TEST(MergedProviderIndexHolderTest, BufferedIvfDecodesFilteredFlatRowsOnDemand) 
   reducer.set_thread_pool(&pool);
   ASSERT_EQ(0, reducer.set_target_streamer_wiht_info(
                    builder, source, nullptr, nullptr,
-                   IndexQueryMeta(IndexMeta::DT_FP32, kDimension)));
+                   IndexQueryMeta(IndexMeta::DT_FP32, kDecodedDim)));
   ASSERT_EQ(0, reducer.feed_streamer_with_reformer(source, nullptr, quantizer));
   IndexFilter filter;
   // A filtered Flat hole never needs a lookup and must not disable borrowing.
@@ -1051,6 +1055,7 @@ TEST(MergedProviderIndexHolderTest, BufferedIvfDecodesFilteredFlatRowsOnDemand) 
   OrdinalAccessHolder::Reader::Pointer first, second;
   ASSERT_EQ(0, merged->create_ordinal_reader(&first));
   ASSERT_EQ(0, merged->create_ordinal_reader(&second));
+  EXPECT_EQ(2 * (merged->element_size() + 1), first->read_workspace_bytes());
   uint64_t key = 42;
   const void *a = nullptr;
   const void *b = nullptr;

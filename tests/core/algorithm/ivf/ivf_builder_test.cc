@@ -229,6 +229,44 @@ TEST_F(IVFBuilderTest, BufferedAssignmentAndDumpRetryAfterBudgetPressure) {
   ASSERT_EQ(0, dumper->close());
 }
 
+TEST_F(IVFBuilderTest, OnlySpilledSnapshotsNeedAMappedInputRow) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  // Use an input wider than a page and a much smaller posting. The mapping
+  // must follow the original row width, even on platforms with 4 KiB pages.
+  IndexMeta input(IndexMeta::DT_FP32, kVectorPageSize / sizeof(float) + 1);
+  IVFBuilder::RandomAccessIndexHolder resident(input), spilled(input);
+  ASSERT_EQ(0, resident.prepare_snapshot("ivf-resident", 1, 0));
+  EXPECT_EQ(0u, resident.read_workspace_bytes());
+  ASSERT_EQ(0, spilled.prepare_snapshot("ivf-spilled", 1, pool.capacity()));
+  std::vector<float> row(input.dimension(), 1.0f);
+  ASSERT_EQ(0, spilled.emplace(0, row.data()));
+  ASSERT_EQ(0, spilled.seal());
+  const size_t mapped =
+      MemoryLimitPool::workspace_buffer_charge(input.element_size());
+  EXPECT_EQ(mapped, spilled.read_workspace_bytes());
+  const size_t before = pool.external_used();
+  IVFDumper dumper(index_meta_, nullptr, 1, 32, nullptr, true, 1);
+  const size_t fixed = pool.external_used() - before;
+  const size_t page = MemoryLimitPool::workspace_buffer_charge(kVectorPageSize);
+  EXPECT_EQ(fixed + mapped + page,
+            IVFDumper::estimate_dump_workspace(1, 1, 32, index_meta_,
+                                               spilled.read_workspace_bytes()));
+  index_meta_.set_quantizer("Fp32Quantizer", 0, Params());
+  const size_t code =
+      BudgetedAllocator<uint8_t>::charge_bytes(index_meta_.element_size());
+  EXPECT_EQ(fixed + mapped + page + code,
+            IVFDumper::estimate_dump_workspace(1, 1, 32, index_meta_,
+                                               spilled.read_workspace_bytes()));
+  BudgetedMappedBuffer buffer;
+  const void *data = nullptr;
+  ASSERT_EQ(0, spilled.read_element(0, &buffer, &data));
+  EXPECT_EQ(0, std::memcmp(row.data(), data, input.element_size()));
+}
+
 TEST_F(IVFBuilderTest, WideSnapshotLeavesRoomForPostingBlock) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
@@ -908,6 +946,10 @@ class OrdinalTestHolder : public IndexHolder, public OrdinalAccessHolder {
   class OrdinalReader : public OrdinalAccessHolder::Reader {
    public:
     explicit OrdinalReader(OrdinalTestHolder *owner) : owner_(owner) {}
+    size_t read_workspace_bytes() const override {
+      ++owner_->workspace_checks;
+      return owner_->workspace_bytes;
+    }
     int read(size_t id, uint64_t *key, const void **data) override {
       ++owner_->reads;
       if (owner_->read_error) return owner_->read_error;
@@ -955,6 +997,7 @@ class OrdinalTestHolder : public IndexHolder, public OrdinalAccessHolder {
   }
   size_t reader_creations{0}, iterations{0}, reads{0}, resets{0},
       extra_count{0};
+  size_t workspace_checks{0}, workspace_bytes{0};
   int create_error{0}, read_error{0};
   bool null_reader{false}, null_data{false}, aligned_data{false};
 
@@ -998,6 +1041,8 @@ TEST_F(IVFBuilderTest, HalfFloatOrdinalReaderConvertsLazilyAndRetainsSource) {
   OrdinalAccessHolder::Reader::Pointer reader, other;
   ASSERT_EQ(0, ordinal->create_ordinal_reader(&reader));
   ASSERT_EQ(0, ordinal->create_ordinal_reader(&other));
+  source->workspace_bytes = 123;
+  EXPECT_EQ(source->workspace_bytes, reader->read_workspace_bytes());
   EXPECT_EQ(0u, source->iterations);
   EXPECT_EQ(0u, source->reads);
   EXPECT_EQ(2u, source->reader_creations);
@@ -1072,6 +1117,9 @@ TEST_F(IVFBuilderTest, BudgetedCosineOrdinalRowsMatchSequentialConversion) {
     ASSERT_NE(nullptr, ordinal);
     OrdinalAccessHolder::Reader::Pointer reader;
     ASSERT_EQ(0, ordinal->create_ordinal_reader(&reader));
+    source->workspace_bytes = 123;
+    EXPECT_EQ(source->workspace_bytes + converted->element_size(),
+              reader->read_workspace_bytes());
     EXPECT_EQ(0u, source->iterations);
     EXPECT_EQ(0u, source->reads);
     uint64_t key = 999;
@@ -1264,6 +1312,33 @@ TEST_F(IVFBuilderTest, HalfFloatOrdinalSourceIsBorrowedAndDumpCanRetry) {
   }
 }
 
+TEST_F(IVFBuilderTest, DumpRetryBudgetsTheRecreatedOrdinalReader) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  prepare_index_holder(100, 64);
+  auto source = std::make_shared<OrdinalTestHolder>(holder_);
+  params_.set(CLUSTER_TRAINING_STORAGE_PATH, "ivf-reader-retry");
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(threads_, holder_));
+  ASSERT_EQ(0, builder.build(threads_, source));
+  EXPECT_EQ(1u, source->workspace_checks);
+  for (int error : {static_cast<int>(IndexError_NoMemory), 0}) {
+    source->read_error = error;
+    auto dumper = IndexFactory::CreateDumper("MemoryDumper");
+    ASSERT_EQ(0, dumper->create("ivf-reader-retry"));
+    const auto checks = source->workspace_checks;
+    EXPECT_EQ(error, builder.dump(dumper));
+    EXPECT_EQ(checks + 1, source->workspace_checks);
+    ASSERT_EQ(0, dumper->close());
+    builder.release_deferred_dump_cache();
+  }
+  EXPECT_EQ(2u, source->reader_creations);
+  EXPECT_EQ(source->count(), builder.stats().dumped_count());
+}
+
 TEST_F(IVFBuilderTest, OrdinalSourceIsReadAtDumpAndRetainedForRepeatedDumps) {
   for (bool turbo : {false, true}) {
     SCOPED_TRACE(turbo);
@@ -1415,6 +1490,7 @@ TEST_F(IVFBuilderTest, StableSourceKeepsOriginalAddressesAndBackingData) {
   ASSERT_EQ(0, source->retain_stable_data(&lifetime));
   IVFBuilder::RandomAccessIndexHolder borrowed(index_meta_, std::move(lifetime));
   ASSERT_EQ(0, borrowed.reserve(source->count()));
+  EXPECT_EQ(0u, borrowed.read_workspace_bytes());
   const void *first = nullptr;
   for (auto iter = source->create_iterator(); iter->is_valid(); iter->next()) {
     if (!first) first = iter->data();
