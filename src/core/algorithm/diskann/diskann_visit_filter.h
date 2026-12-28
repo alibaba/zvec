@@ -18,24 +18,24 @@
 #include <cstdint>
 #include <limits>
 #include <new>
-#include "utility/visit_filter.h"
-#include "diskann_read_memory.h"
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 
 namespace zvec::core {
 
 // Exact visitation with one bit per vector and one generation byte per word.
-// Query workspace is charged to RSS independently of the page cache.
 class DiskAnnSearchVisitFilter {
  public:
-  void init(uint64_t vectors) {
+  using Allocator = ailego::ConditionalBudgetedAllocator<uint64_t>;
+  void init(uint64_t vectors, const Allocator &allocator =
+                                  Allocator(ailego::AllocationBudget::kProcess)) {
     const uint64_t words =
         vectors / kBitsPerWord + (vectors % kBitsPerWord != 0);
     if (words > (std::numeric_limits<size_t>::max)()) throw std::bad_alloc();
 
     // Hold the partial allocation locally so a rejected second allocation
     // releases the first before the caller retries context creation.
-    DiskAnnReadVector<uint64_t> bits(static_cast<size_t>(words));
-    DiskAnnReadVector<uint8_t> generations(static_cast<size_t>(words));
+    decltype(bits_) bits(static_cast<size_t>(words), allocator);
+    decltype(generations_) generations(static_cast<size_t>(words), allocator);
     bits_.swap(bits);
     generations_.swap(generations);
     generation_ = 1;
@@ -66,8 +66,8 @@ class DiskAnnSearchVisitFilter {
 
  private:
   static constexpr uint32_t kBitsPerWord = 64;
-  DiskAnnReadVector<uint64_t> bits_;
-  DiskAnnReadVector<uint8_t> generations_;
+  ailego::ConditionalBudgetedVector<uint64_t> bits_;
+  ailego::ConditionalBudgetedVector<uint8_t> generations_;
   uint8_t generation_{1};
 };
 

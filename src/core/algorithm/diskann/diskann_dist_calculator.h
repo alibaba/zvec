@@ -25,6 +25,7 @@
 #include "diskann_entity.h"
 #include "diskann_pq_read_batch.h"
 #include "diskann_resident_pq_batch.h"
+#include "diskann_util.h"
 #include "diskann_visit_filter.h"
 
 namespace zvec {
@@ -42,7 +43,11 @@ class DistCalculator {
       : entity_(entity),
         query_(nullptr),
         dim_(meta.dimension()),
-        compare_cnt_(0) {
+        compare_cnt_(0),
+        quant_dp_list_(
+            DiskAnnReadAllocator(entity && entity->uses_buffer_pool())),
+        quant_query_scratch_(quant_dp_list_.get_allocator()),
+        quant_code_scratch_(quant_dp_list_.get_allocator()) {
     bind_distance(meta, measure, data_quantizer);
   }
 
@@ -159,7 +164,40 @@ class DistCalculator {
     return IndexError_NoMemory;
   }
 
-  int quantized_dist(const diskann_id_t *ids, uint32_t n, float *dists) try {
+  // The medoid may have borrowed a resident page. Prepare the copy path too,
+  // before graph reads can consume the remaining workspace.
+  void prepare_paged_scoring(size_t count) {
+    quant_dp_list_.reserve(count);
+    if (quant_code_size_ &&
+        count > quant_code_scratch_.max_size() / quant_code_size_)
+      throw std::bad_alloc();
+    quant_code_scratch_.reserve(count * quant_code_size_);
+  }
+
+  void release_query_scoring() {
+    if (quant_query_scratch_.get_allocator().budget() !=
+        ailego::AllocationBudget::kWorkspace)
+      return;
+    release_paged_scoring();
+    quant_dist_impl_ = {};
+    decltype(quant_query_scratch_)(quant_query_scratch_.get_allocator())
+        .swap(quant_query_scratch_);
+  }
+
+  void release_paged_scoring(bool keep_small = false) {
+    if (keep_small &&
+        quant_code_scratch_.capacity() <= DiskAnnUtil::kSectorSize &&
+        quant_dp_list_.capacity() <= DiskAnnUtil::kSectorSize / sizeof(void *))
+      return;
+    decltype(quant_code_scratch_)(quant_code_scratch_.get_allocator())
+        .swap(quant_code_scratch_);
+    decltype(quant_dp_list_)(quant_dp_list_.get_allocator())
+        .swap(quant_dp_list_);
+    resident_pq_batch_.clear();
+  }
+
+  int quantized_dist(const diskann_id_t *ids, uint32_t n, float *dists,
+                     bool borrow_pages = true) try {
     if (n == 0) return 0;
     auto release =
         ailego::ScopeGuard::Make([&] { resident_pq_batch_.release(); });
@@ -174,7 +212,7 @@ class DistCalculator {
       }
     }
     if (paged_codes_ &&
-        !(pq_pool_ && pq_pool_->cache_enabled() &&
+        !(borrow_pages && pq_pool_ && pq_pool_->cache_enabled() &&
           resident_pq_batch_.read(*pq_pool_, *paged_codes_, ids, n,
                                   quant_code_size_, quant_dp_list_, true))) {
       const int status =

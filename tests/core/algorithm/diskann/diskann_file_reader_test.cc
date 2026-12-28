@@ -466,7 +466,7 @@ TEST(DiskAnnFileReaderTest,
 
   auto &memory_pool = ailego::PoolPayloadBudget::get_instance();
   ASSERT_EQ(
-      memory_pool.init(2 * native_page_size +
+      memory_pool.init(2 * native_page_size + 1024 +
                        ailego::VecBufferPool::metadata_bytes_for_page_count(2)),
       0);
   auto pool = std::make_shared<ailego::VecBufferPool>(original.path(), false);
@@ -483,8 +483,8 @@ TEST(DiskAnnFileReaderTest,
   ASSERT_NE(output, nullptr);
   const size_t offset = native_page_size - sector_size;
   std::vector<AlignedRead> requests{{offset, 2 * sector_size, output.get()}};
-  // The required read workspace can use RSS headroom even when the only
-  // cache page is pinned and the cold slice must bypass the cache.
+  // Leave 1 KiB for the read plan while the first page is pinned.
+  // The cold slice still has to bypass the cache.
   auto &rss = ailego::MemoryLimitPool::get_instance();
   const size_t previous_rss = rss.process_rss_limit();
   const auto restore_rss = ailego::ScopeGuard::Make(
@@ -532,6 +532,9 @@ TEST(DiskAnnFileReaderTest, BufferPoolWithoutPageTableUsesBypassOnly) {
       {0, kPageSize, static_cast<uint8_t *>(output.get()) + kPageSize}};
   IOContext ctx{};
   EXPECT_EQ(reader.read(requests, ctx), 0);
+  // Fixed-depth I/O control state uses the process budget even with a
+  // one-byte pool. The separate RSS-limited case exercises pread fallback.
+  EXPECT_NE(nullptr, ctx);
   EXPECT_EQ(std::memcmp(output.get(), source.data() + ailego::kVectorPageSize,
                         kPageSize),
             0);
@@ -592,10 +595,8 @@ TEST(DiskAnnFileReaderTest, BufferPoolPreadWhenIoContextDoesNotFit) {
       EXPECT_TRUE(rss.configure_process_rss_limit(0));
       if (background_running) Budget::resume_background(rss);
     });
-    // A cold page needs a split and lookup plan if the page table is enabled.
-    // Allow their descriptors, leaving too little for an I/O context.
-    const size_t allowance = use_cache ? 128 : 0;
-    ASSERT_TRUE(Budget::configure_with_headroom(rss, allowance));
+    // Deny even a small process-backed I/O context on every platform.
+    ASSERT_TRUE(Budget::configure_with_headroom(rss, 0));
     IOContext ctx{};
     const auto release = ailego::ScopeGuard::Make([&] { destroy_io_ctx(ctx); });
     const int status = reader.read(requests, ctx);
@@ -605,7 +606,7 @@ TEST(DiskAnnFileReaderTest, BufferPoolPreadWhenIoContextDoesNotFit) {
     EXPECT_EQ(0,
               std::memcmp(output.get(), source.data() + page_size, page_size));
 
-    ASSERT_TRUE(Budget::configure_with_headroom(rss, allowance));
+    ASSERT_TRUE(Budget::configure_with_headroom(rss, 0));
     std::memset(output.get(), 0, page_size);
     PendingBatch batch;
     ASSERT_EQ(0, reader.submit(batch, requests, ctx));

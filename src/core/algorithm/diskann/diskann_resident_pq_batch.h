@@ -155,12 +155,19 @@ class ResidentPqBatch {
     page_count_ = 0;
   }
 
+  void clear() {
+    release();
+    decltype(page_ids_)().swap(page_ids_);
+    decltype(pages_)().swap(pages_);
+    decltype(crossing_codes_)().swap(crossing_codes_);
+  }
+
  private:
   static constexpr size_t kMaxCodes = 256;
   static constexpr size_t kHashSlots = 1024;
-  DiskAnnReadVector<ailego::block_id_t> page_ids_;
-  DiskAnnReadVector<char *> pages_;
-  DiskAnnReadVector<uint8_t> crossing_codes_;
+  ailego::OptionalBudgetedVector<ailego::block_id_t> page_ids_;
+  ailego::OptionalBudgetedVector<char *> pages_;
+  ailego::OptionalBudgetedVector<uint8_t> crossing_codes_;
   ailego::VecBufferPool *pool_{nullptr};
   size_t page_count_{0};
 };

@@ -329,6 +329,9 @@ TEST(DiskAnnFileReaderWindowsTest, BufferPoolWithoutPageTableUsesBypassOnly) {
                                     {0, kPageSize, output.get() + kPageSize}};
   IOContext ctx = nullptr;
   EXPECT_EQ(reader.read(requests, ctx), 0);
+  // The IOCP backend and both fixed-depth control arrays fit outside the
+  // one-byte page budget. The read still needs a live completion context.
+  EXPECT_NE(nullptr, ctx);
   EXPECT_TRUE(verify_page(output.get(), 7));
   EXPECT_TRUE(verify_page(output.get() + kPageSize, 0));
   EXPECT_EQ(pool->stats().bypass_bytes, 2 * kPageSize);

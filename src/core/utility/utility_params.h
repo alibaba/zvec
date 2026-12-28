@@ -79,6 +79,8 @@ inline const std::string BUFFER_READ_STORAGE_FOOTER_OFFSET =
 // the process RSS limit, leaving the native pool for cache admission.
 inline const std::string BUFFER_READ_STORAGE_PROCESS_RSS_SCRATCH =
     "proxima.buffer.read.storage.process_rss_scratch";
+inline const std::string BUFFER_READ_STORAGE_FORCE_BYPASS =
+    "proxima.buffer.read_storage.force_bypass";
 inline const std::string BUFFER_READ_STORAGE_WARMUP_MODE =
     "proxima.buffer.read_storage.warmup_mode";
 inline const std::string BUFFER_READ_STORAGE_WARMUP_NONE = "none";

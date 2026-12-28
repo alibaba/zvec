@@ -2,19 +2,38 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <limits>
 #include <new>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
-#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 
 namespace zvec::core {
+
+// Bypass-only storage still needs process admission when the pool is off.
+inline ailego::AllocationBudget DiskAnnReadBudget(
+    bool buffered, ailego::AllocationBudget fallback =
+                       ailego::AllocationBudget::kProcess) {
+  if (!buffered) return fallback;
+  return ailego::MemoryLimitPool::get_instance().capacity()
+             ? ailego::AllocationBudget::kWorkspace
+             : ailego::AllocationBudget::kProcess;
+}
+
+inline void ResizeDiskAnnReadBuffer(ailego::BudgetedAlignedBuffer &buffer,
+                                    size_t bytes, size_t align, bool buffered) {
+  if (DiskAnnReadBudget(buffered) == ailego::AllocationBudget::kWorkspace)
+    buffer.resize(bytes, align);
+  else
+    buffer.resize_process_rss(bytes, align);
+}
 
 class DiskAnnReadReservation {
  public:
   DiskAnnReadReservation() = default;
+  explicit DiskAnnReadReservation(bool workspace) : workspace_(workspace) {}
   DiskAnnReadReservation(const DiskAnnReadReservation &) = delete;
   DiskAnnReadReservation &operator=(const DiskAnnReadReservation &) = delete;
   DiskAnnReadReservation(DiskAnnReadReservation &&other) noexcept {
@@ -25,9 +44,22 @@ class DiskAnnReadReservation {
     return *this;
   }
   ~DiskAnnReadReservation() {
-    if (bytes_)
-      ailego::MemoryLimitPool::get_instance().release_heap_process_backing(
-          bytes_, stamp_);
+    if (!bytes_) return;
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    if (workspace_)
+      pool.release_heap_external(
+          bytes_,
+          ailego::ProcessRssBudget::HeapProjection::Full(bytes_, stamp_));
+    else
+      pool.release_heap_process_backing(bytes_, stamp_);
+  }
+
+  // A vector moved to the caller is no longer scratch. Keep its process
+  // backing until the last owner of the result releases it.
+  void publish() noexcept {
+    if (workspace_ && bytes_)
+      ailego::MemoryLimitPool::get_instance().release_workspace_plan(bytes_);
+    workspace_ = false;
   }
   void adopt(size_t bytes,
              ailego::ProcessRssBudget::MaterializationStamp stamp) noexcept {
@@ -49,7 +81,7 @@ class DiskAnnReadReservation {
   template <typename T>
   T *create() {
     T *value;
-    allocate(sizeof(T), [&] {
+    allocate<false>(sizeof(T), [&] {
       value = new T();
       return sizeof(T);
     });
@@ -68,7 +100,7 @@ class DiskAnnReadReservation {
     if (size > value.max_size() ||
         size > (std::numeric_limits<size_t>::max)() - kAllocationSlack)
       throw std::bad_alloc();
-    DiskAnnReadReservation replacement_charge;
+    DiskAnnReadReservation replacement_charge(workspace_);
     std::string replacement;
     replacement_charge.allocate(size + kAllocationSlack, [&] {
       replacement = std::string(size, '\0');
@@ -78,14 +110,14 @@ class DiskAnnReadReservation {
     swap(replacement_charge);
   }
 
-  template <typename T>
+  template <bool WaitForReclaim = true, typename T>
   void reserve(std::vector<T> &value, size_t count) {
     if (count <= value.capacity()) return;
     constexpr auto max_count = (std::numeric_limits<size_t>::max)() / sizeof(T);
     if (count > max_count) throw std::bad_alloc();
-    DiskAnnReadReservation replacement_charge;
+    DiskAnnReadReservation replacement_charge(workspace_);
     std::vector<T> replacement;
-    replacement_charge.allocate(count * sizeof(T), [&] {
+    replacement_charge.allocate<WaitForReclaim>(count * sizeof(T), [&] {
       replacement.reserve(count);
       return replacement.capacity() * sizeof(T);
     });
@@ -95,10 +127,22 @@ class DiskAnnReadReservation {
   }
 
   // Admit one aggregate reservation for related allocations.
-  template <typename Allocate>
+  template <bool WaitForReclaim = true, typename Allocate>
   void allocate(size_t maximum, Allocate &&allocate) {
     ailego_assert(bytes_ == 0);
     auto &pool = ailego::MemoryLimitPool::get_instance();
+    if (DiskAnnReadBudget(workspace_) == ailego::AllocationBudget::kWorkspace) {
+      using Pending = ailego::MemoryLimitPool::PendingAllocation;
+      Pending pending(pool, WaitForReclaim ? Pending::Kind::kWorkspace
+                                           : Pending::Kind::kLockedExternal);
+      if (!pending.reserve(maximum)) throw std::bad_alloc();
+      const size_t actual = allocate();
+      if (actual > maximum) throw std::bad_alloc();
+      stamp_ = pending.commit(actual);
+      bytes_ = actual;
+      return;
+    }
+    workspace_ = false;
     if (!pool.try_reserve_process_backing(maximum)) throw std::bad_alloc();
     size_t actual;
     try {
@@ -114,70 +158,23 @@ class DiskAnnReadReservation {
 
  private:
   void swap(DiskAnnReadReservation &other) noexcept {
+    std::swap(workspace_, other.workspace_);
     std::swap(bytes_, other.bytes_);
     std::swap(stamp_, other.stamp_);
   }
+  bool workspace_{false};
   size_t bytes_{0};
   ailego::ProcessRssBudget::MaterializationStamp stamp_{};
 };
 
-template <typename T>
-class DiskAnnReadAllocator {
-  struct alignas(
-      alignof(T) > alignof(ailego::ProcessRssBudget::MaterializationStamp)
-          ? alignof(T)
-          : alignof(ailego::ProcessRssBudget::MaterializationStamp)) Header {
-    ailego::ProcessRssBudget::MaterializationStamp stamp;
-  };
-
- public:
-  using value_type = T;
-  using is_always_equal = std::true_type;
-
-  DiskAnnReadAllocator() = default;
-  template <typename U>
-  DiskAnnReadAllocator(const DiskAnnReadAllocator<U> &) {}
-
-  size_t max_size() const noexcept {
-    return (std::numeric_limits<size_t>::max() - sizeof(Header)) / sizeof(T);
-  }
-
-  T *allocate(size_t count) {
-    if (count > max_size()) throw std::bad_alloc();
-    const size_t bytes = sizeof(Header) + count * sizeof(T);
-    auto &pool = ailego::MemoryLimitPool::get_instance();
-    if (!pool.try_reserve_process_backing(bytes)) throw std::bad_alloc();
-    void *raw;
-    try {
-      raw = ::operator new(bytes, std::align_val_t{alignof(Header)});
-    } catch (...) {
-      pool.finish_process_backing(bytes, false);
-      throw;
-    }
-    auto *header = new (raw) Header{pool.finish_process_backing(bytes, true)};
-    return reinterpret_cast<T *>(header + 1);
-  }
-
-  void deallocate(T *data, size_t count) noexcept {
-    if (!data) return;
-    auto *header = reinterpret_cast<Header *>(data) - 1;
-    const auto stamp = header->stamp;
-    ::operator delete(header, std::align_val_t{alignof(Header)});
-    ailego::MemoryLimitPool::get_instance().release_heap_process_backing(
-        sizeof(Header) + count * sizeof(T), stamp);
-  }
-
-  template <typename U>
-  bool operator==(const DiskAnnReadAllocator<U> &) const noexcept {
-    return true;
-  }
-  template <typename U>
-  bool operator!=(const DiskAnnReadAllocator<U> &) const noexcept {
-    return false;
-  }
-};
+inline auto DiskAnnReadAllocator(
+    bool buffered, ailego::AllocationBudget fallback =
+                       ailego::AllocationBudget::kProcess) {
+  return ailego::ConditionalBudgetedAllocator<uint8_t>(
+      DiskAnnReadBudget(buffered, fallback));
+}
 
 template <typename T>
-using DiskAnnReadVector = std::vector<T, DiskAnnReadAllocator<T>>;
+using DiskAnnReadVector = ailego::ConditionalBudgetedVector<T>;
 
 }  // namespace zvec::core

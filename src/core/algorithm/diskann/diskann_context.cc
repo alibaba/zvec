@@ -28,7 +28,13 @@ DiskAnnContext::DiskAnnContext(const IndexMeta &meta,
                                const turbo::Quantizer::Pointer &data_quantizer)
     : IndexContext(measure),
       dc_(entity.get(), meta, measure, data_quantizer),
-      entity_{entity} {}
+      entity_{entity},
+      candidate_vectors_(
+          DiskAnnReadAllocator(entity && entity->uses_buffer_pool())),
+      topk_heap_(TopkEntries(candidate_vectors_.get_allocator())),
+      group_topk_heaps_(
+          DiskAnnReadAllocator(entity && entity->uses_buffer_pool(),
+                               ailego::AllocationBudget::kHeap)) {}
 
 DiskAnnContext::SearchResults::SearchResults(DiskAnnContext &context)
     : context_(context) {
@@ -38,6 +44,7 @@ DiskAnnContext::SearchResults::SearchResults(DiskAnnContext &context)
 
 DiskAnnContext::SearchResults::~SearchResults() {
   context_.staged_results_ = nullptr;
+  context_.dc_.release_query_scoring();
   if (committed_) {
     context_.release_result_scratch();
   } else {
@@ -64,28 +71,35 @@ void DiskAnnContext::SearchResults::commit() {
 
 void DiskAnnContext::clear_scratch(bool discard_slots) {
   const size_t capacity = candidate_vectors_.capacity();
-  release_result_scratch(
-      discard_slots ||
-      (capacity &&
-       (capacity / 2 > topk_ ||
-        ailego::MemoryLimitPool::get_instance().under_process_rss_pressure())));
+  const bool trim_slots =
+      capacity &&
+      (capacity / 2 > topk_ ||
+       ailego::MemoryLimitPool::get_instance().under_process_rss_pressure());
+  release_result_scratch(discard_slots || trim_slots,
+                         discard_slots ? 0 : topk_);
   best_list_nodes_.clear();
   expanded_nodes_.clear();
   visit_filter_.clear();
   error_code_ = 0;
 }
 
-void DiskAnnContext::release_result_scratch(bool discard_slots) {
+void DiskAnnContext::release_result_scratch(bool discard_slots,
+                                            size_t prepared_topk) {
   release_candidates();
   topk_heap_.clear();
-  // Keep small allocations for reuse when the context returns to the pool.
-  constexpr size_t kRetainedEntries = 256;
+  // set_topk() may already have reserved the heap for this search. Keep
+  // that allocation on entry, but return pooled arrays on every exit.
   auto &entries = topk_heap_.mutable_container();
-  if (entries.capacity() > kRetainedEntries) {
-    std::decay_t<decltype(entries)>{}.swap(entries);
+  const bool pooled =
+      entries.get_allocator().budget() == ailego::AllocationBudget::kWorkspace;
+  constexpr size_t kRetainedEntries = 256;
+  if (entries.capacity() > (pooled ? prepared_topk : kRetainedEntries)) {
+    std::decay_t<decltype(entries)>(entries.get_allocator()).swap(entries);
   }
-  if (discard_slots || candidate_vectors_.capacity() > kRetainedEntries) {
-    decltype(candidate_vectors_){}.swap(candidate_vectors_);
+  if (discard_slots ||
+      candidate_vectors_.capacity() > (pooled ? 0 : kRetainedEntries)) {
+    decltype(candidate_vectors_)(candidate_vectors_.get_allocator())
+        .swap(candidate_vectors_);
   }
   group_topk_heaps_.clear();
 }
@@ -123,18 +137,92 @@ void DiskAnnContext::prepare_vector_candidates() {
   }
 }
 
+size_t DiskAnnContext::graph_read_capacity() const {
+  // Cache pages can be reclaimed and the previous drained sectors reused.
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t capacity = pool.capacity();
+  const size_t external = pool.external_used();
+  const size_t fixed = pool.metadata_used() + external -
+                       std::min(external, sector_buffer_size());
+  return capacity - std::min(capacity, fixed);
+}
+
+bool DiskAnnContext::prepare_result_capacity(size_t eligible, size_t beam_bytes,
+                                             bool can_release_batch) {
+  if (!eligible || topk_heap_.full()) return true;
+  const size_t limit = topk_heap_.limit();
+  const size_t size = topk_heap_.size();
+  const size_t target = size + std::min(eligible, limit - size);
+  auto &entries = topk_heap_.mutable_container();
+  const bool vectors = use_vector_candidates();
+  if (target <= entries.capacity() &&
+      (!vectors || target <= candidate_vectors_.size()))
+    return true;
+
+  // A reallocation needs the whole new array while the old one is live.
+  // Grow geometrically only with spare room for another beam, which also
+  // bounds this hop's vector data. Each allocation still needs admission.
+  size_t reclaimable = graph_read_capacity();
+  // Heap-only growth can reclaim cache pages in one allocation. Releasing
+  // the read buffer on every cache miss would force smaller reads each hop.
+  size_t room =
+      vectors ? ailego::MemoryLimitPool::get_instance().prefetch_available()
+              : reclaimable - std::min(reclaimable, sector_buffer_size());
+  const auto growth = [&](const auto &array) {
+    if (target <= array.capacity()) return target;
+    const size_t capacity =
+        std::max(target, std::min(limit, 2 * array.capacity()));
+    const size_t bytes = array.get_allocator().charge_bytes(capacity);
+    room -= std::min(room, bytes);
+    reclaimable -= std::min(reclaimable, bytes);
+    return capacity;
+  };
+  const size_t entry_count = growth(entries);
+  const size_t slot_count = vectors ? growth(candidate_vectors_) : 0;
+  const auto prepare = [&](size_t heap_count, size_t vector_count) {
+    entries.reserve(heap_count);
+    if (vectors) {
+      candidate_vectors_.reserve(vector_count);
+      ensure_vector_slots(target);
+    }
+  };
+  if (room >= beam_bytes) {
+    try {
+      prepare(entry_count, slot_count);
+      return true;
+    } catch (const std::bad_alloc &) {
+      // Another query may have consumed the estimated headroom.
+      reclaimable = 0;
+    }
+  }
+
+  // The previous reads have drained. Give even the last sector back before
+  // attempting the minimum growth, then size reads from the remaining room.
+  release_buffered_sectors();
+  if (can_release_batch && reclaimable < beam_bytes) return false;
+  prepare(target, target);
+  return true;
+}
+
+void DiskAnnContext::ensure_vector_slots(size_t count) {
+  while (candidate_vectors_.size() < count) {
+    // Only publish a complete slot, so a refused allocation can be retried.
+    VectorCandidate candidate(entity_->uses_buffer_pool());
+    candidate.memory.resize(candidate.bytes, element_size_);
+    candidate_vectors_.push_back(std::move(candidate));
+  }
+}
+
 void DiskAnnContext::emplace_vector_candidate(diskann_id_t id, float score,
                                               const void *src) {
   if (topk_heap_.full() && !(score < topk_heap_.front().second.dist_)) return;
   diskann_id_t slot =
       topk_heap_.full() ? topk_heap_.front().second.vector_slot_ : kInvalidId;
   if (slot == kInvalidId) {
-    if (candidate_vectors_.empty()) prepare_vector_candidates();
+    if (candidate_vectors_.empty() && !entity_->uses_buffer_pool())
+      prepare_vector_candidates();
     slot = candidate_slots_used_;
-    if (slot == candidate_vectors_.size()) {
-      auto &candidate = candidate_vectors_.emplace_back();
-      candidate.memory.resize(candidate.bytes, element_size_);
-    }
+    if (slot == candidate_vectors_.size()) ensure_vector_slots(slot + 1);
     ++candidate_slots_used_;
   }
   std::memcpy(candidate_vectors_[slot].bytes.data(), src, element_size_);
@@ -169,6 +257,7 @@ void DiskAnnContext::topk_to_result(uint32_t idx) {
           auto payload = std::allocate_shared<std::string>(
               DiskAnnResultPayloads::Allocator<std::string>{},
               std::move(candidate.bytes));
+          candidate.memory.publish();
           batch.attach_vector(std::move(candidate.memory));
           result.emplace_back(key, entry.second.dist_, entry.first,
                               std::move(payload));
@@ -196,12 +285,20 @@ DiskAnnContext::Pointer DiskAnnContext::create_fetch_context(
   return nullptr;
 }
 
-int DiskAnnContext::ensure_sector_buffer(size_t sectors) try {
+int DiskAnnContext::ensure_sector_buffer(size_t sectors, bool optional) try {
   if (sectors == 0 || sectors > DiskAnnUtil::kMaxSectorReadNum)
     return IndexError_InvalidArgument;
   const size_t bytes = sectors * DiskAnnUtil::kSectorSize;
   if (bytes > sector_buffer_.size()) {
-    sector_buffer_.resize_process_rss(bytes, DiskAnnUtil::kSectorSize);
+    // The previous batch is drained. Don't charge both beams during growth.
+    release_buffered_sectors();
+    if (optional && DiskAnnReadBudget(entity_->uses_buffer_pool()) ==
+                        ailego::AllocationBudget::kWorkspace) {
+      sector_buffer_.resize_optional(bytes, DiskAnnUtil::kSectorSize);
+    } else {
+      ResizeDiskAnnReadBuffer(sector_buffer_, bytes, DiskAnnUtil::kSectorSize,
+                              entity_->uses_buffer_pool());
+    }
   }
   return 0;
 } catch (const std::bad_alloc &) {
@@ -246,7 +343,8 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
         DiskAnnUtil::round_up(static_cast<size_t>(element_size_), 256);
     if (stride > (std::numeric_limits<size_t>::max)() / 3)
       return IndexError_InvalidLength;
-    query_workspace_.resize_process_rss(3 * stride, 256);
+    ResizeDiskAnnReadBuffer(query_workspace_, 3 * stride, 256,
+                            entity_->uses_buffer_pool());
     auto *buffer = static_cast<char *>(query_workspace_.data());
     query_ = buffer;
     query_rotated_ = buffer + stride;
@@ -277,9 +375,10 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
         return IndexError_InvalidArgument;
       }
 
-      search_visit_filter_.init(entity_->doc_cnt());
+      search_visit_filter_.init(entity_->doc_cnt(),
+                                candidate_vectors_.get_allocator());
 
-      if (setup_io_context) {
+      if (setup_io_context && !entity_->uses_buffer_pool()) {
         ret = setup_io_ctx(io_ctx_);
         if (ret != 0) {
           LOG_ERROR("setup io ctx error, ret=%d", ret);
@@ -294,7 +393,7 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
         return ret;
       }
 
-      if (setup_io_context) {
+      if (setup_io_context && !entity_->uses_buffer_pool()) {
         ret = setup_io_ctx(io_ctx_);
         if (ret != 0) {
           LOG_ERROR("setup fetch io ctx error, ret=%d", ret);

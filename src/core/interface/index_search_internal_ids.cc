@@ -101,12 +101,25 @@ int Index::search_internal_ids(const VectorData &vector_data,
 
   thread_local std::vector<uint64_t> shared_keys;
   thread_local std::vector<float> shared_scores;
+  const bool buffered = is_diskann() && storage_ && storage_->vec_buffer_pool();
+  core::DiskAnnReadReservation key_memory(buffered), score_memory(buffered);
   std::vector<uint64_t> diskann_keys;
   std::vector<float> diskann_scores;
   auto &keys = is_diskann() ? diskann_keys : shared_keys;
   auto &score_buffer = is_diskann() ? diskann_scores : shared_scores;
   auto *scores = output_scores ? &score_buffer : nullptr;
-  if (ret == 0) {
+  if (ret == 0 && buffered) {
+    ret = streamer_->search_impl(query, query_meta, 1, context);
+    if (ret == 0) {
+      const auto &docs = context->result();
+      key_memory.reserve(keys, docs.size());
+      if (scores) score_memory.reserve(*scores, docs.size());
+      for (const auto &doc : docs) {
+        keys.push_back(doc.key());
+        if (scores) scores->push_back(doc.score());
+      }
+    }
+  } else if (ret == 0) {
     ret = streamer_->search_candidates_impl(query, query_meta, keys, context,
                                             scores);
   }
@@ -195,14 +208,24 @@ int Index::_search_refine_internal_ids(
   // within a thread, as is the existing candidate/context scratch.
   thread_local std::string coarse_query_storage;
   thread_local std::string reference_query_storage;
-  thread_local std::vector<uint64_t> keys;
+  thread_local std::vector<uint64_t> shared_keys;
+  const bool buffered = is_diskann() && storage_ && storage_->vec_buffer_pool();
+  core::DiskAnnReadReservation key_memory(buffered);
+  std::vector<uint64_t> local_keys;
+  auto &keys = buffered ? local_keys : shared_keys;
   const void *query = nullptr;
   core::IndexQueryMeta query_meta;
   ret = _prepare_dense_query(vector_data, &coarse_query_storage, &query,
                              &query_meta);
   if (ret == 0) {
-    ret =
-        _execute_dense_search(query, query_meta, search_param, context, &keys);
+    ret = _execute_dense_search(query, query_meta, search_param, context,
+                                buffered ? nullptr : &keys);
+    if (ret == 0 && buffered) {
+      // Charge only the returned candidates and release them after refinement.
+      const auto &docs = context->result();
+      key_memory.reserve(keys, docs.size());
+      for (const auto &doc : docs) keys.push_back(doc.key());
+    }
   }
   if (ret == 0) {
     auto &reference_context = reference->acquire_context();
@@ -230,8 +253,9 @@ int Index::_search_refine_internal_ids(
         if (is_diskann() && output_scores && reference->reformer_ &&
             keys.size() >= topk) {
           // A reformer can fail after the fast path has produced its scores.
-          core::DiskAnnReadVector<int64_t> ids;
-          core::DiskAnnReadVector<float> scores;
+          const auto alloc = core::DiskAnnReadAllocator(buffered);
+          core::DiskAnnReadVector<int64_t> ids(alloc);
+          core::DiskAnnReadVector<float> scores(alloc);
           try {
             ids.resize(topk);
             scores.resize(topk);

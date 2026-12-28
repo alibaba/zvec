@@ -19,8 +19,10 @@
 #include <zvec/core/framework/index_factory.h>
 #include "diskann_indexer.h"
 #include "diskann_params.h"
+#include "diskann_pq_read_batch.h"
 #include "diskann_read_cache.h"
 #include "diskann_util.h"
+#include "../streamer_layout_test_helper.h"
 
 using namespace zvec::core;
 
@@ -267,6 +269,32 @@ TEST(DiskAnnReadCacheTest, ConcurrentEvictionPreservesBytes) {
   }
   for (auto &thread : threads) thread.join();
   EXPECT_EQ(errors.load(), 0u);
+}
+
+TEST(DiskAnnPqReadBatchTest, PublishesViewsOnlyAfterEveryCodeIsRead) {
+  // A short fetch without a storage error still fails the entire batch.
+  struct ShortSegment : LayoutTestSegment {
+    using LayoutTestSegment::LayoutTestSegment;
+    int read_error() const override {
+      return 0;
+    }
+  };
+  ShortSegment segment(4);
+  const uint32_t ids[]{0, 1};
+  const void *views[2]{};
+  DiskAnnReadVector<uint8_t> codes;
+  ASSERT_EQ(3u, segment.write(0, "abc", 3));
+  EXPECT_EQ(IndexError_ReadData,
+            ReadPagedQuantizedCodes(segment, ids, 2, 2, codes, views));
+  EXPECT_EQ(nullptr, views[0]);
+  EXPECT_EQ(nullptr, views[1]);
+
+  ASSERT_EQ(1u, segment.write(3, "d", 1));
+  ASSERT_EQ(0, ReadPagedQuantizedCodes(segment, ids, 2, 2, codes, views));
+  EXPECT_EQ(codes.data(), views[0]);
+  EXPECT_EQ(codes.data() + 2, views[1]);
+  EXPECT_EQ((DiskAnnReadVector<uint8_t>{'a', 'b', 'c', 'd'}), codes);
+  EXPECT_EQ(0, ReadPagedQuantizedCodes(segment, nullptr, 0, 2, codes, nullptr));
 }
 
 TEST(DiskAnnCachePreloadTest, BoundsBatchByScratchBufferCapacity) {

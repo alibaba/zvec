@@ -71,8 +71,8 @@ class DiskAnnIndexer {
   VectorInfo make_candidate_info(const DiskAnnContext *ctx, float score,
                                  const void *src) const {
     if (!ctx->fetch_vector()) return VectorInfo(score, kInvalidId);
-    return VectorInfo(score, std::string(static_cast<const char *>(src),
-                                         meta_.element_size()));
+    return VectorInfo(score, static_cast<const char *>(src),
+                      meta_.element_size(), buffer_backed_);
   }
 
   void emplace_candidate(DiskAnnContext *ctx, TopkHeap &heap, diskann_id_t id,
@@ -112,6 +112,9 @@ class DiskAnnIndexer {
   void reset_cache_storage();
   int cached_beam_search_impl(DiskAnnContext *ctx);
   AlignedRead node_read(diskann_id_t id, uint8_t *sector_buffer) const;
+  int reserve_read_batch(DiskAnnContext *ctx, size_t &count,
+                         size_t &batch_limit) const;
+  int exact_search(DiskAnnContext *ctx, const std::vector<diskann_key_t> *keys);
 
   DiskAnnEntity::Pointer entity_{};
   IndexStorage::Pointer storage_{};
@@ -133,13 +136,14 @@ class DiskAnnIndexer {
   uint32_t max_node_size_{0};
   bool node_record_reads_{false};
 #if defined(__APPLE__)
-  DiskAnnReadVector<float> cosine_inverse_norms_;
+  DiskAnnReadVector<float> cosine_inverse_norms_{DiskAnnReadAllocator(false)};
 #endif
   uint64_t quant_code_size_{0};
   uint64_t disk_bytes_per_point_{0};
   uint64_t index_segment_offset_{0};
   uint64_t sector_num_per_node_{0};
 
+  ailego::BudgetedAlignedBuffer centroid_workspace_;
   void *centroid_data_{nullptr};
   size_t centroid_stride_{0};
 
@@ -159,7 +163,7 @@ class DiskAnnIndexer {
 
   std::map<diskann_id_t, void *> coord_cache_;
   std::map<diskann_id_t, std::pair<uint32_t, diskann_id_t *>> neighbor_cache_;
-  uint32_t beam_width_{2};
+  static constexpr uint32_t beam_width_ = 2;
   uint32_t io_limit_{std::numeric_limits<uint32_t>::max()};
 
   uint64_t doc_cnt_{0};

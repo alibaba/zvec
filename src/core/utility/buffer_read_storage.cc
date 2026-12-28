@@ -604,6 +604,7 @@ class BufferReadStorage : public IndexStorage {
     params.get(BUFFER_READ_STORAGE_CHECKSUM_VALIDATION, &checksum_validation_);
     params.get(BUFFER_READ_STORAGE_HEADER_OFFSET, &header_offset_);
     params.get(BUFFER_READ_STORAGE_FOOTER_OFFSET, &footer_offset_);
+    params.get(BUFFER_READ_STORAGE_FORCE_BYPASS, &force_bypass_);
     params.get(BUFFER_READ_STORAGE_WARMUP_MODE, &warmup_mode_);
     params.get(BUFFER_READ_STORAGE_PROCESS_RSS_SCRATCH, &process_rss_scratch_);
     if (warmup_mode_ != BUFFER_READ_STORAGE_WARMUP_NONE &&
@@ -715,8 +716,7 @@ class BufferReadStorage : public IndexStorage {
       bool candidate_cache_enabled = false;
       const size_t available =
           ailego::MemoryLimitPool::get_instance().available();
-      if (metadata_bytes != std::numeric_limits<size_t>::max() &&
-          metadata_bytes <= available &&
+      if (!force_bypass_ && metadata_bytes <= available &&
           ailego::kVectorPageSize <= available - metadata_bytes) {
         candidate_cache_enabled = candidate_pool->init() == 0;
       }
@@ -824,6 +824,7 @@ class BufferReadStorage : public IndexStorage {
  private:
   IndexUnpacker::Limits unpack_limits_{};
   bool checksum_validation_{false};
+  bool force_bypass_{false};
   std::string warmup_mode_{BUFFER_READ_STORAGE_WARMUP_SEQUENTIAL};
   int64_t header_offset_{0};
   int64_t footer_offset_{0};

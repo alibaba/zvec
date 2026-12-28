@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -32,7 +33,7 @@ namespace core {
 //! contexts inherit from this base and supply the small set of accessors and
 //! hooks listed below (make this base a `friend` if any of them are private):
 //!   - HeapT &topk_heap();
-//!   - std::map<std::string, HeapT> &group_topk_heaps();
+//!   - A map of group IDs to heaps returned by group_topk_heaps();
 //!   - ResultList &mutable_results();        // std::vector<IndexDocumentList>
 //!   - GroupList &mutable_group_results();   // std::vector<IndexGroupDocList>
 //!   - uint32_t topk() const;
@@ -98,36 +99,30 @@ class TopkResultBuilder {
     auto &group_heaps = derived().group_topk_heaps();
     group_results[idx].clear();
 
-    std::vector<std::pair<std::string, HeapT>> group_topk_list;
-    std::vector<std::pair<std::string, float>> best_score_in_groups;
+    // The map owns each key and heap until materialization finishes. Rank
+    // references using the same allocator as the group map.
+    using Map = std::decay_t<decltype(group_heaps)>;
+    using Rank = std::pair<typename Map::value_type *, float>;
+    using Alloc = typename std::allocator_traits<
+        typename Map::allocator_type>::template rebind_alloc<Rank>;
+    std::vector<Rank, Alloc> ranked(group_heaps.get_allocator());
+    ranked.reserve(group_heaps.size());
     for (auto &entry : group_heaps) {
       HeapT &heap = entry.second;
+      if (heap.size() == 0) continue;
       heap.sort();
-      if (heap.size() > 0) {
-        best_score_in_groups.emplace_back(
-            entry.first, derived().result_score(heap[0].second));
-      }
+      ranked.emplace_back(&entry, derived().result_score(heap[0].second));
     }
+    std::sort(ranked.begin(), ranked.end(),
+              [](const Rank &a, const Rank &b) { return a.second < b.second; });
 
-    std::sort(best_score_in_groups.begin(), best_score_in_groups.end(),
-              [](const std::pair<std::string, float> &a,
-                 const std::pair<std::string, float> &b) {
-                return a.second < b.second;
-              });
-
-    // truncate to group num
-    for (uint32_t i = 0;
-         i < derived().group_num() && i < best_score_in_groups.size(); ++i) {
-      const std::string &group_id = best_score_in_groups[i].first;
-      group_topk_list.emplace_back(group_id, group_heaps[group_id]);
-    }
-
-    group_results[idx].resize(group_topk_list.size());
-    for (uint32_t i = 0; i < group_topk_list.size(); ++i) {
-      const std::string &group_id = group_topk_list[i].first;
-      group_results[idx][i].set_group_id(group_id);
-
-      HeapT &heap = group_topk_list[i].second;
+    const size_t count = std::min<size_t>(derived().group_num(), ranked.size());
+    group_results[idx].resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      auto &entry = *ranked[i].first;
+      group_results[idx][i].mutable_group_id()->assign(entry.first.data(),
+                                                       entry.first.size());
+      HeapT &heap = entry.second;
       uint32_t size =
           std::min(derived().group_topk(), static_cast<uint32_t>(heap.size()));
       for (uint32_t j = 0; j < size; ++j) {
