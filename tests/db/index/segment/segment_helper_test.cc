@@ -988,6 +988,22 @@ TEST_P(LegacyRabitqFlatTest, DoesNotHideReplayedRows) {
     EXPECT_EQ(meta.writing_forward_block()->id(), kWritingId + 2);
     EXPECT_FALSE(FileHelper::FileExists(stale));
   }
+  if (GetParam() == IndexType::FLAT) {
+    auto seg = Segment::Open(col_path, schema, meta, id_map, delete_store, vm,
+                             write_options());
+    ASSERT_TRUE(seg.has_value());
+    const auto path = col_path + "/reduce";
+    ASSERT_TRUE(FileHelper::CreateDirectory(path));
+    BlockID id = 0;
+    std::function<BlockID()> next = [&] { return id++; };
+    std::vector<BlockMeta> blocks;
+    auto status = SegmentHelper::ReduceVectorIndex(
+        std::make_shared<CollectionSchema>(schema), {seg.value()}, path,
+        nullptr, next, 0, 1, 2, 1, &blocks);
+    ASSERT_TRUE(status.ok()) << status.message();
+    ASSERT_EQ(1U, blocks.size());
+    EXPECT_EQ(BlockType::VECTOR_INDEX, blocks.front().type());
+  }
 }
 INSTANTIATE_TEST_SUITE_P(Rabitq, LegacyRabitqFlatTest,
                          testing::Values(IndexType::FLAT,

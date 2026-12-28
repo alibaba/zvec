@@ -710,13 +710,18 @@ Status SegmentHelper::ReduceVectorIndex(
           segment_detail::FlatStorageDataTypeForField(
               field->data_type(), vector_index_params->flat_data_type())));
 
+      // Legacy FLAT + RABITQ fields never have a trained index to build.
+      const bool legacy_rabitq_flat =
+          vector_index_params->type() == IndexType::FLAT &&
+          vector_index_params->quantize_type() == QuantizeType::RABITQ;
       VectorColumnIndexer::Ptr vector_indexer;
       s = MergeWithOptionalReuse(
           vector_index_path, *field_without_quantize,
           collect_merge_indexers(&Segment::get_vector_indexer), filter,
           concurrency,
-          vector_index_params->type() == IndexType::IVF ? nullptr
-                                                        : &vector_indexer,
+          vector_index_params->type() == IndexType::IVF || legacy_rabitq_flat
+              ? nullptr
+              : &vector_indexer,
           stop_flag);
       CHECK_RETURN_STATUS(s);
 
@@ -727,10 +732,6 @@ Status SegmentHelper::ReduceVectorIndex(
       AILEGO_DEFER([&] {
         if (vector_indexer && !s.ok()) vector_indexer->close();
       });
-      FieldSchema field_for_quantize(*field);
-      s = BindRawVectorProvider(field_for_quantize, vector_indexer);
-      CHECK_RETURN_STATUS(s);
-
       BlockMeta new_block_meta;
       new_block_meta.set_id(vector_block_id);
       new_block_meta.set_type(BlockType::VECTOR_INDEX);
@@ -739,6 +740,11 @@ Status SegmentHelper::ReduceVectorIndex(
       new_block_meta.set_max_doc_id(max_doc_id);
       new_block_meta.set_doc_count(doc_count);
       output_block_metas->push_back(new_block_meta);
+      if (legacy_rabitq_flat) continue;
+
+      FieldSchema field_for_quantize(*field);
+      s = BindRawVectorProvider(field_for_quantize, vector_indexer);
+      CHECK_RETURN_STATUS(s);
 
       // create quantize index
       auto vector_quan_block_id = block_id_generator();
@@ -881,12 +887,14 @@ Status SegmentHelper::MergeWithOptionalReuse(
 
 Status SegmentHelper::BindRawVectorProvider(
     FieldSchema &field, const VectorColumnIndexer::Ptr &raw) {
-  // Older schemas can contain HNSW + RABITQ without a dedicated streamer.
-  if (field.index_type() == IndexType::HNSW)
-    return field.index_params()->validate();
+  // Older schemas can request RaBitQ on indexes without a RaBitQ builder.
+  const auto &index =
+      static_cast<const VectorIndexParams &>(*field.index_params());
+  if (index.quantize_type() != QuantizeType::RABITQ) return Status::OK();
+  if (index.type() != IndexType::HNSW_RABITQ) return index.validate();
   auto params =
       std::dynamic_pointer_cast<HnswRabitqIndexParams>(field.index_params());
-  if (!params) return Status::OK();
+  if (!params) return Status::InvalidArgument("Invalid HNSW_RABITQ parameters");
   auto provider = raw ? raw->create_index_provider() : nullptr;
   if (!provider)
     return Status::InternalError("Failed to open HNSW RaBitQ graph input");

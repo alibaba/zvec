@@ -2632,8 +2632,6 @@ Status SegmentImpl::create_vector_index(
     new_segment_meta->add_persisted_block(block);
 
   } else {
-    auto original_index_params =
-        std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
     const auto configured_flat_data_type =
         segment_detail::FlatStorageDataTypeForField(
             field->data_type(), vector_index_params->flat_data_type());
@@ -2653,11 +2651,12 @@ Status SegmentImpl::create_vector_index(
             ? current_flat_params->storage_data_type()
             : field->data_type();
 
+    // A single block may itself be a graph index, even for the same metric.
     const bool need_flat_rebuild =
-        !(vector_index_params->metric_type() ==
-              original_index_params->metric_type() &&
-          vector_indexers_[column].size() == 1 &&
-          current_flat_data_type == desired_flat_data_type);
+        !current_flat_params ||
+        vector_index_params->metric_type() !=
+            current_flat_params->metric_type() ||
+        current_flat_data_type != desired_flat_data_type;
     auto base_id_res = try_allocate_block_ids(need_flat_rebuild ? 2 : 1);
     if (!base_id_res.has_value()) {
       return base_id_res.error();
