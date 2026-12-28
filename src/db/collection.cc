@@ -2686,6 +2686,12 @@ Status CollectionImpl::recovery() {
 
   version_manager_ = version_manager.value();
   const auto v = version_manager_->get_current_version();
+  s = v.validate_for_recovery();
+  if (!s.ok()) {
+    return Status::InternalError("Invalid collection manifest: ", path_, ", ",
+                                 s.message());
+  }
+
   schema_ = std::make_shared<CollectionSchema>(v.schema());
   options_.enable_mmap_ = v.enable_mmap();
   s = recover_idmap_and_delete_store();
@@ -2693,8 +2699,7 @@ Status CollectionImpl::recovery() {
 
   // recover persist segments
   segment_manager_ = std::make_shared<SegmentManager>();
-
-  auto segment_metas = v.persisted_segment_metas();
+  const auto segment_metas = v.persisted_segment_metas();
 
   // Remove crash-leftover segment dirs before opening segments; safe
   // under the exclusive file lock held above. Read-only opens hold only

@@ -4502,6 +4502,66 @@ TEST_F(CollectionTest, Feature_Optimize_Superseded_Index_File_Removed) {
   }
 }
 
+TEST_F(CollectionTest, IncompleteManifestDoesNotRemoveSegments) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> docs{make_doc("saved", 42)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_TRUE(collection_->close().ok());
+
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value());
+  auto version = manager.value()->get_current_version();
+  ASSERT_NE(version.writing_segment_meta(), nullptr);
+  const auto writing_id = version.writing_segment_meta()->id();
+  const auto next_id = version.next_segment_id();
+  const auto segment = FileHelper::MakeSegmentPath(col_path, writing_id);
+  const auto orphan = FileHelper::MakeTempSegmentPath(col_path, next_id);
+  ASSERT_TRUE(std::filesystem::create_directory(orphan));
+
+  // Keep the previous manifest to catch silent rollback.
+  const auto path =
+      FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, 2);
+  ASSERT_FALSE(std::filesystem::exists(path));
+  auto expect_rejected = [&] {
+    auto opened = Collection::Open(col_path, options_);
+    ASSERT_FALSE(opened.has_value());
+    EXPECT_EQ(opened.error().code(), StatusCode::INTERNAL_ERROR);
+    EXPECT_NE(opened.error().message().find("manifest"), std::string::npos);
+    EXPECT_TRUE(std::filesystem::is_directory(segment));
+    EXPECT_TRUE(std::filesystem::is_directory(orphan));
+  };
+
+  std::ofstream(path, std::ios::binary).close();
+  ASSERT_FALSE(VersionManager::Recovery(col_path).has_value());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+
+  for (const auto id : {writing_id, next_id, next_id + 1}) {
+    SCOPED_TRACE(id);
+    auto invalid = version;
+    const auto meta = std::make_shared<SegmentMeta>(id);
+    ASSERT_TRUE(invalid.add_persisted_segment_meta(meta).ok());
+    ASSERT_TRUE(Version::Save(path, invalid).ok());
+    ASSERT_NO_FATAL_FAILURE(expect_rejected());
+  }
+
+  version.set_next_segment_id(0);
+  ASSERT_TRUE(Version::Save(path, version).ok());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+  version.set_next_segment_id(next_id);
+  version.writing_segment_meta()->remove_writing_forward_block();
+  ASSERT_TRUE(Version::Save(path, version).ok());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+  version.reset_writing_segment_meta(nullptr);
+  ASSERT_TRUE(Version::Save(path, version).ok());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+
+  ASSERT_TRUE(FileHelper::RemoveFile(path));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_FALSE(std::filesystem::exists(orphan));
+  ASSERT_NO_FATAL_FAILURE(expect_value("saved", 42));
+}
+
 TEST_F(CollectionTest, Feature_Recovery_Orphan_Segment_Dirs_Removed) {
   namespace fs = std::filesystem;
   int doc_count = 1000;
