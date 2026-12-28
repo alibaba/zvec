@@ -34,6 +34,12 @@ struct MemoryLimitPoolTestPeer {
 };
 }  // namespace zvec::ailego
 namespace zvec::core {
+struct ChunkReadStorageTestPeer {
+  static void set_posting_epoch(ChunkReadStorage &storage, uint64_t epoch) {
+    storage.set_posting_epoch_for_test(epoch);
+  }
+};
+
 namespace {
 class ChunkReadLeaseReuseTest : public testing::Test {
  protected:
@@ -75,6 +81,68 @@ class ChunkReadLeaseReuseTest : public testing::Test {
     ASSERT_EQ(0, storage->open(path, false));
     segment = storage->get("payload");
     ASSERT_NE(nullptr, segment);
+  }
+  // Keep the fixture's header and write the directory after a sparse payload.
+  // Even the >1 GiB case only needs to read a stream window.
+  void open_large_postings(size_t bytes, size_t budget, size_t cache) {
+    const size_t start = segment->data_offset();
+    segment.reset();
+    ASSERT_EQ(0, storage->close());
+    ASSERT_EQ(0, pool.init(budget));
+    ailego::MemoryLimitPoolTestPeer::stop_background(pool);
+    ailego::File file;
+    ASSERT_TRUE(file.open(path, false, false));
+    ASSERT_TRUE(file.truncate(start));
+    IndexFormat::SegmentMetaBuffer directory(2);
+    ASSERT_TRUE(directory.append("payload", bytes, 0, 0));
+    ASSERT_TRUE(directory.append("IndexVersion", 4, 28, 0));
+    directory.resize(ailego_align(directory.size(), 32));
+    IndexFormat::MetaFooter footer;
+    IndexFormat::SetupMetaFooter(&footer);
+    footer.segment_count = 2;
+    footer.segments_meta_crc = directory.crc();
+    footer.segments_meta_size = directory.size();
+    footer.content_size = bytes + 32;
+    const size_t end = start + footer.content_size;
+    footer.total_size = end + directory.size() + sizeof(footer);
+    IndexFormat::UpdateMetaFooter(&footer, 0);
+    ASSERT_EQ(4u, file.write(start + bytes, "test", 4));
+    ASSERT_EQ(directory.size(),
+              file.write(end, directory.data(), directory.size()));
+    ASSERT_EQ(sizeof(footer),
+              file.write(end + directory.size(), &footer, sizeof(footer)));
+    file.close();
+    ailego::Params params;
+    params.set(CHUNK_READ_STORAGE_CACHE_BYTES, cache);
+    ASSERT_EQ(0, storage->init(params));
+    ASSERT_EQ(0, storage->open(path, false));
+    segment = storage->get("payload");
+    ASSERT_NE(nullptr, segment);
+  }
+  void check_large_posting_epoch(uint64_t first, uint64_t gap, bool recent) {
+    constexpr size_t len = 160UL << 20;
+    ASSERT_NO_FATAL_FAILURE(open_large_postings(2 * len, 384UL << 20, len));
+    auto reader = std::dynamic_pointer_cast<ChunkReadSegment>(segment);
+    ASSERT_TRUE(reader);
+    ASSERT_EQ(0, reader->set_read_chunks({{0, len}, {len, len}}));
+    RangeScan scan;
+    ASSERT_EQ(0, reader->open_range(0, len, page, page, scan));
+    ASSERT_EQ(len, storage->stats().cache_bytes);
+
+    // The local cache holds one posting. Only a recent miss may replace it.
+    ChunkReadStorageTestPeer::set_posting_epoch(*storage, first - 1);
+    ASSERT_EQ(0, reader->open_range(len, len, page, page, scan));
+    ASSERT_TRUE(scan.workspace);
+    if (gap > 1)
+      ChunkReadStorageTestPeer::set_posting_epoch(*storage, first + gap - 1);
+    ASSERT_EQ(0, reader->open_range(len, len, page, page, scan));
+    if (!recent) {
+      ASSERT_TRUE(scan.workspace);
+      EXPECT_EQ(0u, storage->stats().backing_reuses);
+      ASSERT_EQ(0, reader->open_range(len, len, page, page, scan));
+    }
+    ASSERT_TRUE(scan.whole.data());
+    EXPECT_EQ(1u, storage->stats().backing_reuses);
   }
   void TearDown() override {
     segment.reset();
@@ -248,8 +316,7 @@ TEST_F(ChunkReadLeaseReuseTest, OpenSizesSlotsIndependentlyOfBuildPressure) {
   EXPECT_EQ(metadata, storage->stats().metadata_bytes);
 }
 
-TEST_F(ChunkReadLeaseReuseTest,
-       OversizedPostingStreamsWithoutEvictingHotPages) {
+TEST_F(ChunkReadLeaseReuseTest, WholePostingCacheRespectsSharedWatermark) {
   segment.reset();
   ASSERT_EQ(0, storage->close());
   constexpr size_t mib = 1UL << 20;
@@ -271,14 +338,23 @@ TEST_F(ChunkReadLeaseReuseTest,
   hot.reset();
   const auto cached = storage->stats().cache_bytes;
   ASSERT_EQ(page, cached);
-  // This list fits in the pool, but exceeds the per-posting limit.
+  // A list above the former 8 MiB limit is cached on its first read.
   {
     RangeScan scan;
-    ASSERT_EQ(0, reader->open_range(page + 4 * mib, 9 * mib, page, 2 * page, scan));
-    EXPECT_TRUE(scan.workspace);
-    EXPECT_FALSE(scan.whole.data());
-    EXPECT_LE(storage->stats().workspace_bytes, 2 * page);
+    ASSERT_EQ(0, reader->open_range(page + 4 * mib, 9 * mib, page, 2 * page,
+                                    scan));
+    ASSERT_NE(nullptr, scan.whole.data());
+    EXPECT_GT(storage->stats().cache_bytes, cached);
+    const auto calls = storage->stats().io_calls;
+    ASSERT_EQ(0, reader->open_range(page + 4 * mib, 9 * mib, page, 2 * page,
+                                    scan));
+    EXPECT_EQ(calls, storage->stats().io_calls);
   }
+  auto &queue = ailego::BlockEvictionQueue::get_instance();
+  for (int i = 0; i < 8; ++i) queue.reclaim_for_allocation(pool.capacity());
+  ASSERT_EQ(1u, segment->read(0, hot, 1));
+  hot.reset();
+  ASSERT_EQ(cached, storage->stats().cache_bytes);
   // This list fits below capacity, but cannot pass the high watermark even
   // if all cache is evicted. Repeated misses must leave the hot page alone.
   const size_t pressure = pool.available() - 4 * mib - mib / 4;
@@ -295,6 +371,174 @@ TEST_F(ChunkReadLeaseReuseTest,
   const auto calls = storage->stats().io_calls;
   ASSERT_EQ(1u, segment->read(0, hot, 1));
   EXPECT_EQ(calls, storage->stats().io_calls);
+}
+
+TEST_F(ChunkReadLeaseReuseTest, At128MiBReplacementAndTemporaryWholeStillWork) {
+  constexpr size_t len = 128UL << 20;
+  ASSERT_NO_FATAL_FAILURE(open_large_postings(2 * len, 3 * len, len));
+  auto reader = std::dynamic_pointer_cast<ChunkReadSegment>(segment);
+  ASSERT_TRUE(reader);
+  ASSERT_EQ(0, reader->set_read_chunks({{0, len}, {len, len}}));
+  RangeScan scan, temporary;
+  ASSERT_EQ(0, reader->open_range(0, len, page, page, scan));
+  ASSERT_EQ(len, storage->stats().cache_bytes);
+  scan = {};
+  ASSERT_EQ(0, reader->open_range(len, len, page, page, scan));
+  ASSERT_TRUE(scan.whole.data());
+  EXPECT_EQ(1u, storage->stats().backing_reuses);
+  // The only cache backing is now pinned. Spare pool capacity permits
+  // a temporary whole read at the limit.
+  ASSERT_EQ(0, reader->open_range(0, len, page, page, temporary));
+  ASSERT_TRUE(temporary.whole.data());
+  EXPECT_EQ(len, storage->stats().workspace_bytes);
+}
+
+TEST_F(ChunkReadLeaseReuseTest, LargePostingRequiresRecentMissAtLocalLimit) {
+  const size_t len = (128UL << 20) + page;
+  constexpr size_t bypass = 200UL << 20;
+  ASSERT_NO_FATAL_FAILURE(open_large_postings(2 * len + bypass, 384UL << 20,
+                                             192UL << 20));
+  auto reader = std::dynamic_pointer_cast<ChunkReadSegment>(segment);
+  ASSERT_TRUE(reader);
+  ASSERT_EQ(0, reader->set_read_chunks(
+                   {{0, len}, {len, len}, {2 * len, bypass}}));
+  RangeScan scan;
+  ASSERT_EQ(0, reader->open_range(0, len, page, 2 * page, scan));
+  ASSERT_TRUE(scan.whole.data());
+  const auto before = storage->stats();
+  ASSERT_GE(before.cache_bytes, len);
+  ASSERT_EQ(0u, pool.cache_allocation_shortfall(before.cache_bytes));
+  auto stream = [&] {
+    ASSERT_EQ(0, reader->open_range(len, len, page, 2 * page, scan));
+    ASSERT_TRUE(scan.workspace);
+    EXPECT_FALSE(scan.whole.data());
+    EXPECT_EQ(before.cache_bytes, storage->stats().cache_bytes);
+    EXPECT_EQ(0u, storage->stats().backing_reuses);
+    EXPECT_LE(storage->stats().workspace_bytes, 2 * page);
+  };
+  ASSERT_NO_FATAL_FAILURE(stream());
+  // Both hits and bypasses count toward the 1024-scan aging window.
+  for (int i = 0; i < 1023; ++i) {
+    ASSERT_EQ(0, reader->open_range(0, len, page, 2 * page, scan));
+    ASSERT_TRUE(scan.whole.data());
+  }
+  ASSERT_EQ(0, reader->open_range(2 * len, bypass, page, 2 * page, scan));
+  ASSERT_TRUE(scan.workspace);
+  ASSERT_NO_FATAL_FAILURE(stream());
+  EXPECT_EQ(before.io_calls, storage->stats().io_calls);
+  ASSERT_EQ(0, reader->open_range(len, len, page, 2 * page, scan));
+  ASSERT_TRUE(scan.whole.data());
+  EXPECT_EQ(1u, storage->stats().backing_reuses);
+  EXPECT_EQ(before.io_calls + 1, storage->stats().io_calls);
+
+  // Replacing this posting and returning immediately must start a new
+  // probation period, even though the last admission was recent.
+  ASSERT_EQ(0, reader->open_range(0, len, page, page, scan));
+  ASSERT_TRUE(scan.workspace);
+  ASSERT_EQ(0, reader->open_range(0, len, page, page, scan));
+  ASSERT_TRUE(scan.whole.data());
+  ASSERT_EQ(0, reader->open_range(len, len, page, page, scan));
+  EXPECT_TRUE(scan.workspace);
+}
+
+TEST_F(ChunkReadLeaseReuseTest, LargePostingMissAt32BitWrapIsNotLost) {
+  // The first miss has zero low bits, but is not the no-history sentinel.
+  check_large_posting_epoch(uint64_t{1} << 32, 1, /*recent=*/true);
+}
+
+TEST_F(ChunkReadLeaseReuseTest, LargePostingMissExpiresAfter32BitCycle) {
+  // Truncating the elapsed scans to 32 bits would make this look consecutive.
+  check_large_posting_epoch(42, (uint64_t{1} << 32) + 1, /*recent=*/false);
+}
+
+TEST_F(ChunkReadLeaseReuseTest, LargePostingMissAtWindowLimitIsRecent) {
+  check_large_posting_epoch((uint64_t{1} << 32) - 1, 1024, /*recent=*/true);
+}
+
+TEST_F(ChunkReadLeaseReuseTest, LargePostingFirstMissPreservesSharedCache) {
+  // Different size classes force global reclaim instead of backing reuse.
+  constexpr size_t small = 32UL << 20, len = 160UL << 20;
+  ASSERT_NO_FATAL_FAILURE(
+      open_large_postings(small + len, 256UL << 20, 256UL << 20));
+  auto reader = std::dynamic_pointer_cast<ChunkReadSegment>(segment);
+  ASSERT_TRUE(reader);
+  ASSERT_EQ(0, reader->set_read_chunks({{0, small}, {small, len}}));
+  auto &queue = ailego::BlockEvictionQueue::get_instance();
+  for (size_t i = 0; i < queue.kQueueCount; ++i)
+    ASSERT_TRUE(queue.add_single_block({}, static_cast<int>(i)));
+  auto reclaim = [&] {
+    for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(pool.capacity());
+  };
+  reclaim();
+  const auto metadata = pool.metadata_used();
+  const auto external = pool.external_used();
+  // At 144 MiB replacement is feasible. At 120 MiB even reclaiming the
+  // whole cache is insufficient. At 132 MiB only the watermark rules it out.
+  for (size_t free_mib : {144, 120, 132}) {
+    SCOPED_TRACE(free_mib);
+    RangeScan scan;
+    ASSERT_EQ(0, reader->open_range(0, small, page, page, scan));
+    ASSERT_TRUE(scan.whole.data());
+    scan = {};
+    const auto before = storage->stats();
+    ASSERT_EQ(small, before.cache_bytes);
+    size_t pressure = pool.available() - (free_mib << 20);
+    ASSERT_TRUE(pool.try_charge_external(pressure));
+    auto refund =
+        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    ASSERT_GT(pool.cache_allocation_shortfall(len), 0u);
+    ASSERT_EQ(free_mib != 120,
+              pool.available() + pool.evictable_cache_used() >= len);
+    ASSERT_EQ(free_mib == 144, pool.cache_payload_limit() >= len);
+    ASSERT_EQ(0, reader->open_range(small, len, page, page, scan));
+    ASSERT_TRUE(scan.workspace);
+    EXPECT_EQ(before.cache_bytes, storage->stats().cache_bytes);
+    EXPECT_EQ(before.io_calls, storage->stats().io_calls);
+    EXPECT_EQ(before.trims, storage->stats().trims);
+
+    // Recover just enough to permit replacement, never a free admission.
+    if (free_mib < 144) {
+      const size_t recovered = (144 - free_mib) << 20;
+      pool.release_external(recovered);
+      pressure -= recovered;
+    }
+    ASSERT_GT(pool.cache_allocation_shortfall(len), 0u);
+    ASSERT_GE(pool.cache_payload_limit(), len);
+    ASSERT_EQ(0, reader->open_range(small, len, page, page, scan));
+    ASSERT_TRUE(scan.whole.data());
+    EXPECT_EQ(len, storage->stats().cache_bytes);
+    EXPECT_GT(storage->stats().trims, before.trims);
+    ASSERT_EQ(0, reader->open_range(small, len, page, page, scan));
+    ASSERT_TRUE(scan.whole.data());
+    EXPECT_EQ(before.io_calls + 1, storage->stats().io_calls);
+    scan = {};
+    reclaim();
+    EXPECT_EQ(0u, storage->stats().cache_bytes);
+    EXPECT_EQ(0u, storage->stats().workspace_bytes);
+    EXPECT_EQ(metadata, pool.metadata_used());
+    EXPECT_EQ(external + pressure, pool.external_used());
+  }
+}
+
+TEST_F(ChunkReadLeaseReuseTest, AboveOneGiBAlwaysStreams) {
+  const size_t len = (1UL << 30) + page;
+  constexpr size_t budget = 1536UL << 20;
+  ASSERT_NO_FATAL_FAILURE(open_large_postings(len, budget, budget));
+  auto reader = std::dynamic_pointer_cast<ChunkReadSegment>(segment);
+  ASSERT_TRUE(reader);
+  ASSERT_EQ(0, reader->set_read_chunks({{0, len}}));
+  for (int i = 0; i < 2; ++i) {
+    RangeScan scan;
+    ASSERT_EQ(0, reader->open_range(0, len, page, 2 * page, scan));
+    ASSERT_TRUE(scan.workspace);
+    EXPECT_FALSE(scan.whole.data());
+    EXPECT_EQ(0u, storage->stats().cache_bytes);
+    EXPECT_LE(storage->stats().workspace_bytes, 2 * page);
+    IndexStorage::Segment::ScatterBlock batch;
+    ASSERT_EQ(0, reader->read_stream(scan, len - page, page, batch));
+    ASSERT_EQ(1u, batch.spans.size());
+    EXPECT_EQ(page, batch.spans.front().size);
+  }
 }
 
 TEST_F(ChunkReadLeaseReuseTest, PointReadDoesNotLoadAnEntireColdPostingList) {

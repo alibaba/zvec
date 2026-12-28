@@ -25,8 +25,11 @@ namespace zvec {
 namespace core {
 namespace {
 constexpr size_t kDirectoryLimit = 128UL << 10;
-// Bound each whole-list admission, including alignment and size-class slack.
-constexpr size_t kMaxChunkBytes = 8UL << 20;
+// Thresholds apply to the charged size, including alignment and class slack.
+constexpr size_t kMaxFirstMissReplacementBytes = 128UL << 20;
+constexpr size_t kMaxWholeCacheBytes = 1UL << 30;
+constexpr size_t kMaxTemporaryWholeBytes = 128UL << 20;
+constexpr uint32_t kPostingMissWindow = 1024;
 constexpr int kUnloaded = std::numeric_limits<int>::min();
 constexpr int kLoading = kUnloaded + 1;
 constexpr int kEvicting = std::numeric_limits<int>::min() / 2;
@@ -196,6 +199,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     std::atomic<uint8_t> priority{0};
     std::atomic<bool> has_point_pages{false}, superseded{false};
     bool ever_loaded{false};
+    uint64_t last_miss_epoch{0};  // Only the kLoading owner reads or writes it.
     size_t offset{0}, bytes{0}, allocation_bytes{0};
     size_t reuse_next{0};  // immutable capacity-class ring after layout setup
     Pool::CacheBuffer *buffer{nullptr};
@@ -643,23 +647,50 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   }
 
   bool can_cache_chunk(size_t bytes) const {
-    return bytes <= kMaxChunkBytes && bytes <= cache_limit &&
+    return bytes <= kMaxWholeCacheBytes && bytes <= cache_limit &&
            bytes <= Pool::get_instance().cache_payload_limit();
   }
 
-  Pool::CacheBuffer *acquire_backing(Layout *layout, size_t capacity,
-                                     bool speculative) {
+  // Called under kLoading, including when the budget rules out a fill.
+  bool record_miss(Entry &item) {
+    const auto now = posting_epoch.load(std::memory_order_relaxed);
+    const auto last = std::exchange(item.last_miss_epoch, now);
+    return last && now - last <= kPostingMissWindow;
+  }
+  void record_bypassed_miss(Entry &item) {
+    if (item.allocation_bytes <= kMaxFirstMissReplacementBytes ||
+        item.allocation_bytes > kMaxWholeCacheBytes ||
+        item.allocation_bytes > cache_limit)
+      return;
+    // Never count a resident list or race a concurrent fill's publish().
+    int expected = kUnloaded;
+    if (!item.refs.compare_exchange_strong(expected, kLoading,
+                                            std::memory_order_acq_rel))
+      return;
+    record_miss(item);
+    item.refs.store(kUnloaded, std::memory_order_release);
+    loaded.notify_all();
+  }
+
+  Pool::CacheBuffer *acquire_backing(Entry &item, Layout *layout,
+                                     size_t capacity, bool speculative) {
     auto &pool = Pool::get_instance();
-    if (capacity > cache_limit || (layout && capacity > kMaxChunkBytes) ||
-        capacity > pool.cache_payload_limit())
-      return nullptr;
+    const bool large = layout && capacity > kMaxFirstMissReplacementBytes;
+    const bool allow_replacement = !large || record_miss(item);
+    if (!can_cache_chunk(capacity)) return nullptr;
     if (!pool.can_reuse_cache_backing()) {
-      if (speculative) reclaim_local(1);
+      if (speculative && !large) reclaim_local(1);
       return nullptr;
     }
     bool claimed = claim_capacity(capacity);
     if (claimed) {
       if (auto *buffer = pool.try_acquire_cache_buffer(capacity)) return buffer;
+    }
+    // A large posting may use free space immediately. Before displacing any
+    // cached data (even a same-class backing), require a recent second miss.
+    if (!allow_replacement) {
+      if (claimed) cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
+      return nullptr;
     }
     // At the shared watermark, avoid aging this query's just-used lists.
     // Multiple local CLOCK passes are reserved for a hard per-reader limit.
@@ -715,6 +746,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   void publish(Entry &item) {
     if (item.ever_loaded) replacements.fetch_add(1, std::memory_order_relaxed);
     item.ever_loaded = true;
+    item.last_miss_epoch = 0;
     item.referenced.store(false, std::memory_order_relaxed);
     item.priority.store(0, std::memory_order_relaxed);
     fills.fetch_add(1, std::memory_order_relaxed);
@@ -773,7 +805,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     const size_t capacity = item->allocation_bytes
                                 ? item->allocation_bytes
                                 : cache_class(range.requested).bytes;
-    auto *buffer = acquire_backing(layout, capacity, scan_window);
+    auto *buffer = acquire_backing(*item, layout, capacity, scan_window);
     if (!buffer) {
       item->refs.store(kUnloaded, std::memory_order_release);
       return nullptr;
@@ -1069,6 +1101,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   Range *victims{nullptr};
   size_t victim_index{0};
   std::atomic<size_t> cache_bytes{0}, layout_metadata{0};
+  std::atomic<uint64_t> posting_epoch{1};
   std::atomic<uint64_t> hits{0}, fills{0}, replacements{0};
   std::atomic<uint64_t> io_calls{0}, io_bytes{0}, copied{0};
   std::atomic<uint64_t> trims{0};
@@ -1191,6 +1224,9 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment {
     auto *item = layout_->find(offset_ + offset);
     if (!item || item->offset != offset_ + offset || item->bytes != len)
       return IndexError_InvalidFormat;
+    // Age misses once per valid posting scan, including hits and bypasses.
+    // Point reads and the individual batches of a scan do not advance it.
+    state_->posting_epoch.fetch_add(1, std::memory_order_relaxed);
     // Exclude this range's own capacity from reclaimable space while pinned.
     auto &pool = Pool::get_instance();
     const size_t room = pool.available() + pool.evictable_cache_used();
@@ -1208,6 +1244,8 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment {
       } else if (chunk_read_error != IndexError_NoMemory) {
         return chunk_read_error;
       }
+    } else if (!resident) {
+      state_->record_bypassed_miss(*item);
     }
 
     // Only the smallest read unit can wait for mandatory admission.
@@ -1249,7 +1287,7 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment {
     // A pinned local cache or size-class padding can prevent admission even
     // when the exact aligned range fits. Borrow only spare space, using the
     // same execution view as the streaming fallback.
-    if (item->allocation_bytes <= kMaxChunkBytes &&
+    if (item->allocation_bytes <= kMaxTemporaryWholeBytes &&
         pool.can_reuse_cache_backing()) {
       const size_t bytes = AlignPage(range.required);
       if (bytes <= state_->cache_limit && fits(bytes) &&
@@ -1420,6 +1458,9 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment {
 };
 
 ChunkReadStorage::~ChunkReadStorage() = default;
+void ChunkReadStorage::set_posting_epoch_for_test(uint64_t epoch) {
+  state_->posting_epoch.store(epoch, std::memory_order_relaxed);
+}
 int ChunkReadStorage::init(const ailego::Params &params) {
   params.get(CHUNK_READ_STORAGE_CACHE_BYTES, &cache_bytes_);
   params.get(CHUNK_READ_STORAGE_MAX_READ_BYTES, &max_read_bytes_);

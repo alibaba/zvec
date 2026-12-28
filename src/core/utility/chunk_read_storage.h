@@ -96,6 +96,9 @@ class ChunkReadStorage : public IndexStorage {
   Stats stats() const;
 
  private:
+  friend struct ChunkReadStorageTestPeer;
+  void set_posting_epoch_for_test(uint64_t epoch);
+
   struct State;
   class ReadSegment;
   std::shared_ptr<State> state_;
