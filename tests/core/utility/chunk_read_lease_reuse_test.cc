@@ -59,6 +59,23 @@ class ChunkReadLeaseReuseTest : public testing::Test {
     segment = storage->get("payload");
     ASSERT_NE(nullptr, segment);
   }
+  void open_sparse_cache(size_t count) {
+    segment.reset();
+    ASSERT_EQ(0, storage->close());
+    payload.resize(count * page);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = char(i % 251);
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(payload.size(), dumper->write(payload.data(), payload.size()));
+    ASSERT_EQ(0, dumper->append("payload", payload.size(), 0, 0));
+    ASSERT_EQ(0, dumper->close());
+    ailego::Params params;
+    params.set(CHUNK_READ_STORAGE_CACHE_BYTES, 16 * page);
+    ASSERT_EQ(0, storage->init(params));
+    ASSERT_EQ(0, storage->open(path, false));
+    segment = storage->get("payload");
+    ASSERT_NE(nullptr, segment);
+  }
   void TearDown() override {
     segment.reset();
     storage.reset();
@@ -838,22 +855,23 @@ TEST_F(ChunkReadLeaseReuseTest, WarmHitReusesChargedDescriptorAtFullBudget) {
   EXPECT_EQ(io_calls, storage->stats().io_calls);
 }
 
-TEST_F(ChunkReadLeaseReuseTest, OptionalTableLeavesRoomForColdRead) {
-  // Measure the table on this platform, then start with a cold reader.
-  const size_t initial = storage->stats().metadata_bytes;
+TEST_F(ChunkReadLeaseReuseTest, OptionalTablesYieldToMandatoryWorkspace) {
+  // Span multiple former 256-page segments with a small local cache.
+  ASSERT_NO_FATAL_FAILURE(open_sparse_cache(1025));
+  const auto metadata = storage->stats().metadata_bytes;
+  auto &queue = ailego::BlockEvictionQueue::get_instance();
   IndexStorage::MemoryBlock block;
-  ASSERT_EQ(64u, segment->read(32, block, 64));
-  block.reset();
-  ASSERT_GT(storage->stats().metadata_bytes, initial);
-  const size_t table = storage->stats().metadata_bytes - initial;
-  segment.reset();
-  ASSERT_EQ(0, storage->close());
-  ASSERT_EQ(0, storage->open(path, false));
-  segment = storage->get("payload");
-  ASSERT_NE(nullptr, segment);
-
-  // Either the optional table or the required page fits, but not both.
-  const size_t room = std::max(table, page) + std::min(table, page) / 2;
+  for (size_t i = 0; i <= 1024; i += 32) {
+    const size_t offset = i * page + 32;
+    ASSERT_EQ(64u, segment->read(offset, block, 64));
+    check(block, offset, 64);
+    block.reset();
+  }
+  for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(pool.capacity());
+  EXPECT_EQ(0u, storage->stats().cache_bytes);
+  EXPECT_EQ(metadata, storage->stats().metadata_bytes);
+  // With only the aligned read and descriptor budget left, bypass must work.
+  const size_t room = page + page / 2;
   ASSERT_GT(pool.available(), room);
   {
     const size_t pressure = pool.available() - room;
@@ -864,12 +882,59 @@ TEST_F(ChunkReadLeaseReuseTest, OptionalTableLeavesRoomForColdRead) {
       ASSERT_EQ(64u, segment->read(offset, block, 64)) << segment->read_error();
       check(block, offset, 64);
       block.reset();
-      EXPECT_EQ(initial, storage->stats().metadata_bytes);
+      EXPECT_EQ(metadata, storage->stats().metadata_bytes);
     }
   }
   ASSERT_EQ(64u, segment->read(32, block, 64));
   check(block, 32, 64);
-  EXPECT_EQ(initial + table, storage->stats().metadata_bytes);
+  EXPECT_EQ(metadata, storage->stats().metadata_bytes);
+}
+
+TEST_F(ChunkReadLeaseReuseTest,
+       PageReusePreservesPinsDuringConcurrentEviction) {
+  ASSERT_NO_FATAL_FAILURE(open_sparse_cache(128));
+  auto posting =
+      std::dynamic_pointer_cast<ChunkReadSegment>(storage->get("payload"));
+  ASSERT_NE(nullptr, posting);
+  ASSERT_EQ(0, posting->set_read_chunks({{0, 6 * page}}));
+  const auto metadata = storage->stats().metadata_bytes;
+  IndexStorage::MemoryBlock held;
+  ASSERT_EQ(64u, posting->read(32, held, 64));
+  std::atomic<bool> valid{true};
+  std::vector<std::thread> workers;
+  for (size_t t = 0; t < 4; ++t) {
+    workers.emplace_back([&, t] {
+      auto reader = storage->get("payload");
+      for (size_t i = 0; i < 512; ++i) {
+        const size_t offset = ((i * 7 + t * 13) % 128) * page + 32;
+        IndexStorage::MemoryBlock block;
+        if (reader->read(offset, block, 64) != 64 ||
+            std::memcmp(block.data(), payload.data() + offset, 64) != 0)
+          valid = false;
+        if (i % 16 == 0)
+          ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
+              page);
+      }
+    });
+  }
+  for (auto &worker : workers) worker.join();
+  EXPECT_TRUE(valid);
+  EXPECT_GT(storage->stats().replacements, 0u);
+  EXPECT_EQ(metadata, storage->stats().metadata_bytes);
+
+  // A whole-list fill supersedes the old page only after its last pin drops.
+  auto &queue = ailego::BlockEvictionQueue::get_instance();
+  for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(pool.capacity());
+  ASSERT_EQ(page, storage->stats().cache_bytes);
+  IndexStorage::MemoryBlock whole;
+  ASSERT_EQ(6 * page, posting->read(0, whole, 6 * page));
+  check(whole, 0, 6 * page);
+  check(held, 32, 64);
+  EXPECT_EQ(7 * page, storage->stats().cache_bytes);
+  held.reset();
+  EXPECT_EQ(6 * page, storage->stats().cache_bytes);
+  ASSERT_EQ(0, storage->close());
+  check(whole, 0, 6 * page);
 }
 
 TEST_F(ChunkReadLeaseReuseTest, ColdReadRefusalReportsNoMemoryAndAllowsRetry) {

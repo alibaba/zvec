@@ -14,6 +14,7 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
 #include "interface/indexes/buffered_input.h"
+#include "utility/chunk_read_storage.h"
 #include "utility/utility_params.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
@@ -775,6 +776,98 @@ TEST(IVFBufferedBuildTest, IdleReadersReturnQueryWorkspaceBeforeWorkerExit) {
       EXPECT_TRUE(reader->entity.expired());
       ASSERT_EQ(0, reader->close());
     }
+  }
+}
+
+TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
+  using Storage = StorageOptions::StorageType;
+  constexpr uint32_t dim = 1024, rows = 16384;
+  const auto file =
+      std::string("ivf-point-budget-") +
+      std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+    EXPECT_FALSE(ec);
+  });
+  auto params = IVFIndexParamBuilder()
+                    .with_dimension(dim)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_n_list(1)
+                    .with_n_iters(1)
+                    .build();
+  std::vector<float> row(dim);
+  const VectorData input{DenseVector{row.data()}};
+  {
+    auto writer = IndexFactory::CreateAndInitIndex(*params);
+    ASSERT_NE(nullptr, writer);
+    ASSERT_EQ(0, writer->open(file, {Storage::kMMAP, true}));
+    for (uint32_t id = 0; id < rows; ++id) {
+      row[0] = static_cast<float>(id);
+      ASSERT_EQ(0, writer->add(input, id));
+    }
+    ASSERT_EQ(0, writer->train());
+    ASSERT_EQ(0, writer->close());
+  }
+  row[0] = 0;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(2UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  auto reclaim = [&] {
+    auto &queue = ailego::BlockEvictionQueue::get_instance();
+    for (int i = 0; i < 64; ++i) queue.reclaim_for_allocation(pool.capacity());
+  };
+  struct Reader : IVFIndex {
+    using Index::init;
+    using IVFIndex::open;
+    auto stats() const {
+      return std::dynamic_pointer_cast<core::ChunkReadStorage>(storage_)
+          ->stats();
+    }
+  };
+  std::vector<std::shared_ptr<Reader>> readers;
+  for (uint32_t k : {3950u, 3800u}) {
+    auto reader = std::make_shared<Reader>();
+    ASSERT_EQ(0, reader->init(*params));
+    ASSERT_EQ(0, reader->open(file, {Storage::kBufferPool, false, true}));
+    readers.push_back(reader);
+    SCOPED_TRACE(readers.size());
+    auto large = [&] {
+      auto q = IVFQueryParamBuilder().with_topk(k).with_nprobe(1).build();
+      SearchResult result;
+      ASSERT_EQ(0, readers.front()->search(input, q, &result));
+      ASSERT_EQ(k, result.doc_list_.size());
+      for (uint32_t i = 0; i < k; ++i) ASSERT_EQ(i, result.doc_list_[i].key());
+    };
+    ASSERT_NO_FATAL_FAILURE(large());
+    reclaim();
+    for (auto &r : readers) {
+      const auto initial = r->stats().metadata_bytes;
+      // Power-of-two strides used to create a new permanent table for
+      // almost every other key. They must also remain cacheable.
+      for (int pass = 0; pass < 2; ++pass) {
+        const auto calls = r->stats().io_calls;
+        for (uint32_t id = 0; id < rows; id += rows / 32) {
+          auto keys = std::make_shared<std::vector<uint64_t>>(1, id);
+          auto point =
+              IVFQueryParamBuilder().with_topk(1).with_bf_pks(keys).build();
+          SearchResult result;
+          ASSERT_EQ(0, r->search(input, point, &result));
+          ASSERT_EQ(1u, result.doc_list_.size());
+          ASSERT_EQ(id, result.doc_list_[0].key());
+        }
+        if (pass && readers.size() == 1) EXPECT_EQ(calls, r->stats().io_calls);
+        EXPECT_EQ(initial, r->stats().metadata_bytes);
+      }
+    }
+    ASSERT_NO_FATAL_FAILURE(large());
+    reclaim();
+    for (const auto &r : readers) EXPECT_EQ(0u, r->stats().cache_bytes);
+    ASSERT_NO_FATAL_FAILURE(large());
   }
 }
 

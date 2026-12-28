@@ -204,7 +204,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
              priority.exchange(0, std::memory_order_relaxed);
     }
   };
-  static constexpr size_t kEntries = 256;
+  static constexpr size_t kPageWays = 16;
   static constexpr size_t kReuseClasses =
       std::numeric_limits<size_t>::digits * 4;
   static constexpr size_t kNoEntry = std::numeric_limits<size_t>::max();
@@ -213,11 +213,6 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     Entry *first{};
     size_t count{};
     Range *next{};
-  };
-  struct TableSegment {
-    Range range;
-    MetadataCharge charge{sizeof(TableSegment), true};
-    std::array<Entry, kEntries> entries;
   };
   struct Layout {
     explicit Layout(size_t count)
@@ -324,15 +319,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     for (auto *layout = layouts.get(); layout; layout = layout->next.get())
       for (size_t i = 0; i < layout->size; ++i)
         release_backing(detach_backing(layout->entries[i]));
-    for (size_t i = 0; table && i < table_count; ++i) {
-      auto *segment = table[i].load(std::memory_order_relaxed);
-      if (!segment) continue;
-      for (auto &item : segment->entries) {
-        assert(item.refs.load(std::memory_order_relaxed) <= 0);
-        release_backing(detach_backing(item));
-      }
-      delete segment;
-    }
+    for (size_t i = 0; i < pages.count; ++i)
+      release_backing(detach_backing(pages.first[i]));
   }
 
   bool initialize(const std::string &file_path, size_t cache, size_t max_read,
@@ -353,21 +341,12 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
                                    budget / (count * 16)}));
     }
     max_read_bytes = AlignPage(max_read);
-    chunks = file_size / page + (file_size % page != 0);
-    table_count = chunks / kEntries + (chunks % kEntries != 0);
     // The unpacker's SegmentMap and its names already use budgeted allocators.
     metadata_charge = sizeof(State) + file_path.size() +
                       count * (sizeof(ScanWorkspace) + sizeof(ReadSlot) +
                                sizeof(std::unique_ptr<ScanWorkspace>) +
                                sizeof(std::unique_ptr<ReadSlot>));
-    if (table_count > (std::numeric_limits<size_t>::max() - metadata_charge) /
-                          sizeof(std::atomic<TableSegment *>))
-      throw std::bad_alloc();
-    metadata_charge += table_count * sizeof(std::atomic<TableSegment *>);
     metadata_owner = std::make_unique<MetadataCharge>(metadata_charge);
-    table = std::make_unique<std::atomic<TableSegment *>[]>(table_count);
-    for (size_t i = 0; i < table_count; ++i)
-      table[i].store(nullptr, std::memory_order_relaxed);
     workspaces.initialize(count);
     read_slots.reserve(count);
     // Execution backing is independent of cache chunk size.
@@ -376,46 +355,100 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     }
     return true;
   }
+  // Reserve page descriptors once, after reading the directory. A point read
+  // must never convert spare query workspace into permanent reader metadata.
+  void init_pages() {
+    auto &pool = Pool::get_instance();
+    const size_t chunks = 1 + (reader.size() - 1) / chunk_bytes;
+    const size_t limit =
+        std::min(cache_limit, pool.cache_payload_limit()) / chunk_bytes;
+    if (!limit) return;
+    // Small files keep direct indexing. For larger files, bound the directory
+    // by the number of pages the cache could hold, rounded to whole sets.
+    const size_t sets = 1 + (limit - 1) / kPageWays;
+    const size_t count = std::min(chunks, sets * kPageWays);
+    const size_t charge = count * sizeof(Entry);
+    if (pool.cache_allocation_shortfall(charge + chunk_bytes)) return;
+    try {
+      auto owner = std::make_unique<MetadataCharge>(charge, /*optional=*/true);
+      page_entries = std::make_unique<Entry[]>(count);
+      page_charge = std::move(owner);
+    } catch (const std::bad_alloc &) {
+      return;  // No optional cache. Ordinary reads use the uncached path.
+    }
+    metadata_charge += charge;
+    if (count == chunks) {
+      for (size_t i = 0; i < count; ++i) {
+        page_entries[i].offset = i * chunk_bytes;
+        page_entries[i].bytes =
+            std::min(chunk_bytes, reader.size() - i * chunk_bytes);
+      }
+    } else {
+      page_sets = sets;
+    }
+    add_range(pages, page_entries.get(), count);
+  }
   void start() {
+    init_pages();
     auto &queue = ailego::BlockEvictionQueue::get_instance();
     version = queue.next_version();
     queue.set_valid(this);
     registered = true;
   }
-  // A lookup without a read range never creates a table.
-  Entry *entry(size_t key, size_t offset = 0, size_t len = 0) {
-    if (key >= chunks) return nullptr;
-    auto &slot = table[key / kEntries];
-    auto *segment = slot.load(std::memory_order_acquire);
-    if (!segment && cache_limit && len) {
-      std::lock_guard<std::mutex> lock(table_mutex);
-      segment = slot.load(std::memory_order_relaxed);
-      if (!segment) {
-        // A table lives until close. Skip it if admitting it would crowd
-        // out the aligned backing needed to read this range uncached.
-        const size_t bytes = AlignPage(reader.range(offset, len).required);
-        if (Pool::get_instance().cache_allocation_shortfall(
-                sizeof(TableSegment) + bytes))
-          return nullptr;
-        try {
-          segment = new TableSegment();
-        } catch (const std::bad_alloc &) {
-          return nullptr;
-        }
-        for (size_t i = 0; i < kEntries; ++i) {
-          auto &item = segment->entries[i];
-          item.offset = (key / kEntries * kEntries + i) * chunk_bytes;
-          item.bytes = item.offset < reader.size()
-                           ? std::min(chunk_bytes, reader.size() - item.offset)
-                           : 0;
-        }
-        add_range(segment->range, segment->entries.data(), kEntries);
-        table_metadata.fetch_add(sizeof(TableSegment),
-                                 std::memory_order_relaxed);
-        slot.store(segment, std::memory_order_release);
-      }
+  // Return a pinned page only. The queue tracks a stable slot, never a page
+  // number. A slot can change identity only from kUnloaded under load_mutex.
+  Entry *page(size_t key, bool supersede = false) {
+    if (!pages.count) return nullptr;
+    if (!page_sets) {
+      auto *item = &pages.first[key];
+      if (supersede) return pin(*item, true) ? item : nullptr;
+      return cached(item, nullptr);
     }
-    return segment ? &segment->entries[key % kEntries] : nullptr;
+    // Mix high bits into the set index for power-of-two vector strides.
+    const uint64_t hash = uint64_t{key} * 0x9e3779b97f4a7c15ULL;
+    auto *set = pages.first + ((hash >> 32) % page_sets) * kPageWays;
+    const size_t offset = key * chunk_bytes;
+    std::unique_lock<std::mutex> lock(load_mutex);
+    for (;;) {
+      Entry *slot = nullptr;
+      for (size_t i = 0; i < kPageWays; ++i) {
+        auto &item = set[i];
+        if (item.bytes && item.offset == offset) {
+          if (pin(item, supersede)) return &item;
+          slot = &item;
+          break;
+        }
+        if (!slot && item.refs.load(std::memory_order_acquire) == kUnloaded)
+          slot = &item;
+      }
+      if (supersede) return nullptr;
+      Pool::CacheBuffer *victim = nullptr;
+      if (!slot) {
+        for (size_t i = 0; i < kPageWays; ++i) {
+          if ((victim = detach_cold(set[i], 0))) {
+            slot = &set[i];
+            break;
+          }
+        }
+        if (!slot) return nullptr;
+      }
+      int expected = kUnloaded;
+      if (!slot->refs.compare_exchange_strong(expected, kLoading,
+                                              std::memory_order_acq_rel)) {
+        if (victim) release_backing(victim);
+        if (expected == kLoading) {
+          loaded.wait_for(lock, std::chrono::milliseconds(1), [&] {
+            return slot->refs.load(std::memory_order_acquire) != kLoading;
+          });
+        }
+        continue;  // Recheck the tag after waiting or racing an eviction.
+      }
+      slot->offset = offset;
+      slot->bytes = std::min(chunk_bytes, reader.size() - offset);
+      lock.unlock();
+      release_backing(victim);
+      return fill(slot, nullptr, false);
+    }
   }
   bool enqueue(Entry &item) {
     ailego::BlockEvictionQueue::BlockType block;
@@ -673,8 +706,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   void supersede_pages(size_t offset, size_t len) {
     const size_t last = (offset + len - 1) / chunk_bytes;
     for (size_t key = offset / chunk_bytes; key <= last; ++key) {
-      auto *page = entry(key);
-      if (page && pin(*page, true)) unpin(*page);
+      if (auto *item = page(key, /*supersede=*/true)) unpin(*item);
     }
   }
   void publish(Entry &item) {
@@ -724,6 +756,9 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
                                              std::memory_order_acq_rel))
         break;
     }
+    return fill(item, layout, scan_window);
+  }
+  Entry *fill(Entry *item, Layout *layout, bool scan_window) {
     auto wake = ailego::ScopeGuard::Make([&] { loaded.notify_all(); });
     // Filling or reloading a large window can displace useful pages. Use the
     // normal page cache while the rest of this index exceeds spare capacity.
@@ -828,21 +863,21 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       out.size = len;
       return len;
     }
-    const auto locate = [&](size_t position) -> Entry * {
-      return layout ? layout->find(position)
-                    : entry(position / chunk_bytes, offset, len);
-    };
-    auto *first = locate(offset);
-    const bool single = first && len <= first->bytes - (offset - first->offset);
+    auto *first = layout ? layout->find(offset) : nullptr;
+    // Compute ordinary page bounds without borrowing an unpinned slot.
+    const bool single =
+        layout ? first && len <= first->bytes - (offset - first->offset)
+               : len <= chunk_bytes - offset % chunk_bytes;
     // A point read must not load an entire scan window. A full-window miss
     // that cannot get contiguous backing uses the ordinary shared page cache.
     if (single) {
       Entry *item = first;
       // Point lookups can reuse a resident chunk.
       // A cold point read warms only its pages until the whole list arrives.
-      const bool point =
-          layout && len < first->bytes && first->bytes > max_read_bytes;
-      if (point || (scan_windows && len != first->bytes)) {
+      if (!layout) {
+        item = page(offset / chunk_bytes);
+      } else if ((len < first->bytes && first->bytes > max_read_bytes) ||
+                 (scan_windows && len != first->bytes)) {
         if (!cached(first, layout, false, true)) {
           const size_t got = scatter(offset, len, out, contiguous);
           if (got && !scan_windows && len <= max_read_bytes) {
@@ -887,12 +922,14 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       return true;
     };
     for (size_t begin = offset; begin < offset + len;) {
-      Entry *source = locate(begin);
+      Entry *source = layout ? layout->find(begin) : nullptr;
       const size_t end =
           source
               ? std::min(source->offset + source->bytes, offset + len)
               : std::min((begin / chunk_bytes + 1) * chunk_bytes, offset + len);
-      Entry *item = single ? nullptr : cached(source, layout);
+      Entry *item = nullptr;
+      if (!single)
+        item = layout ? cached(source, layout) : page(begin / chunk_bytes);
       if (item) {
         // Record the pin before any descriptor growth or I/O can throw.
         try {
@@ -995,12 +1032,14 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   size_t max_read_bytes{0}, wait_ms{0};
   size_t stream_bytes{0};
   size_t index_offset{0}, metadata_charge{0}, cache_limit{0};
-  size_t chunks{0}, table_count{0};
+  size_t page_sets{0};
   uint32_t file_magic{0};
   std::string path;
   IndexUnpacker::SegmentMap segments;
   std::unique_ptr<MetadataCharge> metadata_owner;
-  std::unique_ptr<std::atomic<TableSegment *>[]> table;
+  Range pages;
+  std::unique_ptr<MetadataCharge> page_charge;
+  std::unique_ptr<Entry[]> page_entries;
   std::mutex layout_mutex;
   std::unique_ptr<Layout> layouts;
   // All live leases retain State. Destroy idle backing before its counter.
@@ -1016,7 +1055,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
   ailego::version_t version{0};
   Range *victims{nullptr};
   size_t victim_index{0};
-  std::atomic<size_t> cache_bytes{0}, table_metadata{0};
+  std::atomic<size_t> cache_bytes{0}, layout_metadata{0};
   std::atomic<uint64_t> hits{0}, fills{0}, replacements{0};
   std::atomic<uint64_t> io_calls{0}, io_bytes{0}, copied{0};
   std::atomic<uint64_t> trims{0};
@@ -1117,7 +1156,7 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment {
     state_->add_range(layout->range, layout->entries.get(), layout->size);
     layout->next = std::move(state_->layouts);
     state_->layouts = std::move(layout);
-    state_->table_metadata.fetch_add(charged);
+    state_->layout_metadata.fetch_add(charged);
     layout_ = published;
     return 0;
   } catch (const std::bad_alloc &) {
@@ -1514,7 +1553,7 @@ ChunkReadStorage::Stats ChunkReadStorage::stats() const {
   result.trims = s.trims.load();
   result.cache_bytes = s.cache_bytes.load();
   result.workspace_bytes = s.workspaces.allocated.load();
-  result.metadata_bytes = s.metadata_charge + s.table_metadata.load();
+  result.metadata_bytes = s.metadata_charge + s.layout_metadata.load();
   result.backing_reuses = s.backing_reuses.load();
   result.backing_reuse_scans = s.backing_reuse_scans.load();
   return result;
