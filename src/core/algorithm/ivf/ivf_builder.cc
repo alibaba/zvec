@@ -622,8 +622,12 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
 
   clear_build_data();
   budget_workspace_ = should_budget_attempt(holder.get());
+  turbo::PqModel *early_model = nullptr;
   AILEGO_DEFER([&]() {
     if (state_ != BUILT) {
+      // A build retry retrains PQ. A dump retry needs the completed model.
+      if (early_model && early_model->trained())
+        early_model->clear_trained_model();
       if (budget_workspace_ && converter_ && holder_) holder_->release_rows();
       clear_build_data();
     }
@@ -750,6 +754,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       (turbo_quantizer_->type() == turbo::QuantizeType::kPQ ||
        turbo_quantizer_->type() == turbo::QuantizeType::kPQFast);
   if (early_pq) {
+    early_model = turbo::PqTraining::UntrainedModel(*turbo_quantizer_);
     const int ret = this->prepare_quantizer(threads.get(), budget_workspace_);
     ivf_check_error_code(ret);
   }

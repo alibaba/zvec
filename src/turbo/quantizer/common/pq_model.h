@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <turbo/norm/normalizer.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
@@ -42,6 +43,19 @@ struct PqModel {
 
   void allocate_centroids(size_t bytes) {
     centroids = std::make_shared<Vector<uint8_t>>(bytes, allocator<uint8_t>());
+  }
+
+  // init() can preallocate centroids. Only a published model has a cache.
+  bool trained() const noexcept {
+    return !centroid_ptrs_cache.empty();
+  }
+
+  // A retry needs the OPQ settings, but creates a new rotation and codebook.
+  void clear_trained_model() noexcept {
+    PqModel empty(memory_policy());
+    empty.opq = std::move(opq);
+    empty.opq.reset_rotation();
+    *this = std::move(empty);
   }
 
   ailego::AllocationBudget memory_policy() const {

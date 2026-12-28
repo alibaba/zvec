@@ -48,6 +48,19 @@ struct PqTraining {
                            pq.memory_policy());
   }
 
+  static PqModel *UntrainedModel(Quantizer &target) noexcept {
+    auto untrained = [](PqModel &model) {
+      return model.trained() ? nullptr : &model;
+    };
+    if (auto *pq = dynamic_cast<PqInt8Quantizer *>(&target))
+      return untrained(pq->model_);
+    if (auto *pq = dynamic_cast<PqInt4Quantizer *>(&target))
+      return untrained(pq->model_);
+    if (auto *pq = dynamic_cast<PqFastQuantizer *>(&target))
+      return untrained(pq->model_);
+    return nullptr;
+  }
+
   // IVF and DiskANN use ADC on both storage backends. Keep the caller's
   // training options and let graph users request SDC via prepare_build().
   static int TrainForBuild(Quantizer &target, core::IndexHolder::Pointer input,
@@ -122,8 +135,8 @@ struct PqTraining {
       candidate.opq = live.opq.make_training_copy(budget);
       // Only an unused init() buffer can be lent to the first training run.
       // train, deserialize and import all populate the cache on success.
-      bool borrowed = live.centroids && live.centroid_ptrs_cache.empty() &&
-                      live.memory_policy() == budget;
+      bool borrowed =
+          live.centroids && !live.trained() && live.memory_policy() == budget;
       if (!live.centroids) {
         if (int ret = Allocate(pq, candidate); ret != 0) return ret;
       } else if (!borrowed) {

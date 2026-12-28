@@ -2166,6 +2166,71 @@ TEST(IVFPqStorage, OverwriteReservesEncodingWorkspaceBeforeTruncate) {
   }
 }
 
+TEST(IVFPqStorage, LabelAllocationFailureReleasesEarlyCodebook) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  const std::string path = "ivf_pq_label_retry.index";
+  test_util::RemoveTestFiles(path);
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  ASSERT_EQ(0, pool.init(8UL << 20));
+
+  constexpr uint32_t dim = 256, count = 641;
+  constexpr auto storage = StorageOptions::StorageType::kBufferPool;
+  PqQuantizerParam pq(2, 8, false);
+  pq.fast_scan = false;
+  auto params = IVFIndexParamBuilder()
+                    .with_dimension(dim)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_n_list(1)
+                    .with_n_iters(1)
+                    .with_quantizer_param(pq)
+                    .build();
+  auto index = IndexFactory::CreateAndInitIndex(*params);
+  ASSERT_TRUE(index);
+  ASSERT_EQ(0, index->open(path, {storage, true}));
+  for (uint32_t i = 0; i < count; ++i) {
+    float row[dim];
+    for (uint32_t j = 0; j < dim; ++j)
+      row[j] = static_cast<float>((i * 13 + j * 7) % 1009) * 0.0005f;
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row}}, i));
+  }
+
+  // Skip BufferedInput's ordinal table when its entries match the label
+  // record size. Only reject the labels, after PQ has published its model.
+  using Record = core::IVFBuildRecords::Record;
+  using Ordinal = std::pair<uint32_t, size_t>;
+  constexpr int label_hit = sizeof(Ordinal) == sizeof(Record) ? 2 : 1;
+  using Records = ailego::BudgetedVector<Record>;
+  const auto bytes =
+      AllocationProbe::Measure<Records>([&](auto &v) { v.resize(count); });
+  AllocationProbe fault{bytes, false, label_hit};
+  fault.aligned = true;
+  const size_t before = pool.external_used();
+  ASSERT_EQ(core::IndexError_NoMemory,
+            fault.run([&] { return index->train(); }));
+  ASSERT_EQ(label_hit, fault.hits.load());
+  EXPECT_FALSE(index->is_trained());
+  EXPECT_FALSE(std::ifstream(path).good());
+  // The prepared input and IVF centroids survive, but a full PQ8 codebook
+  // must not overlap the next training attempt.
+  EXPECT_LT(pool.external_used(), before + 256 * dim * sizeof(float));
+
+  ASSERT_EQ(0, index->train());
+  ASSERT_TRUE(index->is_trained());
+  VectorDataBuffer expected, actual;
+  ASSERT_EQ(0, index->fetch(count - 1, &expected));
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, index->open(path, {storage, false}));
+  ASSERT_EQ(0, index->fetch(count - 1, &actual));
+  EXPECT_EQ(std::get<DenseVectorBuffer>(expected.vector_buffer).data,
+            std::get<DenseVectorBuffer>(actual.vector_buffer).data);
+  ASSERT_EQ(0, index->close());
+}
+
 TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   const auto previous = pool.capacity();

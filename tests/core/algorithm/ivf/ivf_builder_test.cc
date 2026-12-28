@@ -1318,10 +1318,15 @@ TEST_F(IVFBuilderTest, PqBuildRetriesAfterSecondPassFails) {
     using OrdinalTestHolder::OrdinalTestHolder;
     int create_sequential_iterator(
         IndexHolder::Iterator::Pointer *out) override {
-      if (++passes == 2) return IndexError_NoMemory;
+      if (++passes == 2) {
+        model_bytes = pq->serialized_size();
+        return IndexError_NoMemory;
+      }
       *out = create_iterator();
       return 0;
     }
+    zvec::turbo::Quantizer::Pointer pq;
+    size_t model_bytes{0};
     size_t passes{0};
   };
   auto &pool = MemoryLimitPool::get_instance();
@@ -1332,6 +1337,9 @@ TEST_F(IVFBuilderTest, PqBuildRetriesAfterSecondPassFails) {
   Params pq_params;
   pq_params.set("num_chunk", 2U);
   pq_params.set("thread_count", 1U);
+  pq_params.set("rotate_type", std::string("opq"));
+  pq_params.set("opq_iter", 1U);
+  pq_params.set("opq_pq_iter", 1U);
   index_meta_.set_quantizer("PqInt4Quantizer", 0, pq_params);
   params_.set(CLUSTER_BUDGET_WORKSPACE, true);
   params_.set(CLUSTER_DEFAULT_STORAGE_PATH, "ivf-pq-retry");
@@ -1342,6 +1350,7 @@ TEST_F(IVFBuilderTest, PqBuildRetriesAfterSecondPassFails) {
     auto pq = IndexFactory::CreateQuantizer(index_meta_.quantizer_name());
     ASSERT_TRUE(pq);
     ASSERT_EQ(0, pq->configure(index_meta_, pq_params));
+    source->pq = pq;
     params_.set(PARAM_IVF_BUILDER_PAGED_BUILD, paged);
     IVFBuilder builder;
     ASSERT_EQ(0, builder.init(index_meta_, params_, pq));
@@ -1349,16 +1358,44 @@ TEST_F(IVFBuilderTest, PqBuildRetriesAfterSecondPassFails) {
     // Only a paged build has published the PQ model when labels fail.
     // For an overwrite, the second pass is still PQ training.
     EXPECT_EQ(IndexError_NoMemory, builder.build(threads_, source));
+    EXPECT_EQ(paged, source->model_bytes != 0);
+    EXPECT_EQ(0u, pq->serialized_size());
     EXPECT_EQ(paged ? AllocationBudget::kWorkspace : AllocationBudget::kHeap,
               pq->memory_policy());
     ASSERT_EQ(0, builder.build(threads_, source));
     EXPECT_EQ(4u, source->passes);
-    auto dumper = IndexFactory::CreateDumper("MemoryDumper");
-    ASSERT_TRUE(dumper);
-    ASSERT_EQ(0, dumper->create("ivf-pq-retry"));
-    ASSERT_EQ(0, builder.dump(dumper));
-    ASSERT_EQ(0, dumper->close());
+    // The retrained model must still include the OPQ rotation.
+    if (paged) EXPECT_EQ(source->model_bytes, pq->serialized_size());
+    std::string trained;
+    ASSERT_EQ(0, pq->serialize(&trained));
+    for (int error : {static_cast<int>(IndexError_NoMemory), 0}) {
+      source->read_error = error;
+      auto dumper = IndexFactory::CreateDumper("MemoryDumper");
+      ASSERT_TRUE(dumper);
+      ASSERT_EQ(0, dumper->create("ivf-pq-retry"));
+      EXPECT_EQ(error, builder.dump(dumper));
+      ASSERT_EQ(0, dumper->close());
+      builder.release_deferred_dump_cache();
+      std::string after;
+      ASSERT_EQ(0, pq->serialize(&after));
+      EXPECT_EQ(trained, after);
+    }
     EXPECT_EQ(source->count(), builder.stats().dumped_count());
+
+    if (paged) {
+      // A caller-supplied trained quantizer must survive a failed rebuild.
+      IVFBuilder rebuild;
+      ASSERT_EQ(0, rebuild.init(index_meta_, params_, pq));
+      ASSERT_EQ(0, rebuild.train(threads_, holder_));
+      source->passes = 1;  // Fail during training, before model replacement.
+      EXPECT_EQ(IndexError_NoMemory, rebuild.build(threads_, source));
+      std::string after;
+      ASSERT_EQ(0, pq->serialize(&after));
+      EXPECT_EQ(trained, after);
+      source->passes = 0;  // Fail during label assignment.
+      EXPECT_EQ(IndexError_NoMemory, rebuild.build(threads_, source));
+      EXPECT_EQ(trained.size(), pq->serialized_size());
+    }
   }
 }
 
