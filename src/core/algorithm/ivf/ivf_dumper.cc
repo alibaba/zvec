@@ -20,7 +20,8 @@ namespace core {
 
 size_t IVFDumper::estimate_key_workspace(size_t rows, size_t block_rows,
                                          const IndexMeta &meta,
-                                         size_t input_read_bytes) {
+                                         size_t input_read_bytes,
+                                         bool code_allocated) {
   // The key and mapping columns are emitted separately. The wider keys
   // share a batch with the records being read.
   const auto batch = std::min(rows, kKeyBatch);
@@ -39,11 +40,12 @@ size_t IVFDumper::estimate_key_workspace(size_t rows, size_t block_rows,
       ailego::MemoryLimitPool::workspace_buffer_charge(ailego::kVectorPageSize);
   const auto scratch_bytes =
       ailego::BudgetedAllocator<uint8_t>::charge_bytes(scratch);
-  // The reader holds its row across page fetches. Turbo's encoded row is
-  // also allocated for the entire posting pass.
+  // The earlier label and snapshot decisions still need to reserve the
+  // encoded row. During a paged Turbo dump it is already charged.
   const auto read_bytes = input_read_bytes + page_bytes;
   if (!transpose && !meta.quantizer_name().empty())
-    return std::max(batch_bytes, read_bytes + scratch_bytes);
+    return std::max(batch_bytes,
+                    read_bytes + (code_allocated ? 0 : scratch_bytes));
   // Transpose after the fetch, with either the copied row or a pinned page.
   const auto held =
       transpose ? std::max(input_read_bytes, page_bytes) : page_bytes;
@@ -60,15 +62,18 @@ size_t IVFDumper::estimate_dump_workspace(size_t rows, size_t lists,
   return ailego::BudgetedAllocator<InvertedListMeta>::charge_bytes(lists) +
          ailego::BudgetedAllocator<uint8_t>::charge_bytes(block) +
          ailego::BudgetedAllocator<uint64_t>::charge_bytes(block_rows) +
-         estimate_key_workspace(rows, block_rows, meta, input_read_bytes);
+         estimate_key_workspace(rows, block_rows, meta, input_read_bytes,
+                                /*code_allocated=*/false);
 }
 
 int IVFDumper::reserve_keys(size_t count, const std::string &prefix,
                             size_t input_read_bytes) {
   if (key_records_)
-    return key_records_->init(count, prefix, IVFBuildRecords::Order::kKeys,
-                              estimate_key_workspace(count, block_vector_count_,
-                                                     meta_, input_read_bytes));
+    return key_records_->init(
+        count, prefix, IVFBuildRecords::Order::kKeys,
+        estimate_key_workspace(count, block_vector_count_, meta_,
+                               input_read_bytes,
+                               quantizer_ && !prefix.empty()));
   keys_.reserve(count);
   return 0;
 }

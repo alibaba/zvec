@@ -294,7 +294,8 @@ class IVFDumper {
 
   static size_t estimate_key_workspace(size_t rows, size_t block_rows,
                                        const IndexMeta &meta,
-                                       size_t input_read_bytes);
+                                       size_t input_read_bytes,
+                                       bool code_allocated);
 
   struct KeyBatch {
     ailego::BudgetedVector<IVFBuildRecords::Record> records;

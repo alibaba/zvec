@@ -1318,7 +1318,7 @@ TEST_F(IVFBuilderTest, PqBuildRetriesAfterSecondPassFails) {
     using OrdinalTestHolder::OrdinalTestHolder;
     int create_sequential_iterator(
         IndexHolder::Iterator::Pointer *out) override {
-      if (++passes == 2) {
+      if (++passes == fail_pass) {
         model_bytes = pq->serialized_size();
         return IndexError_NoMemory;
       }
@@ -1327,6 +1327,7 @@ TEST_F(IVFBuilderTest, PqBuildRetriesAfterSecondPassFails) {
     }
     zvec::turbo::Quantizer::Pointer pq;
     size_t model_bytes{0};
+    size_t fail_pass{2};
     size_t passes{0};
   };
   auto &pool = MemoryLimitPool::get_instance();
@@ -1383,18 +1384,41 @@ TEST_F(IVFBuilderTest, PqBuildRetriesAfterSecondPassFails) {
     EXPECT_EQ(source->count(), builder.stats().dumped_count());
 
     if (paged) {
-      // A caller-supplied trained quantizer must survive a failed rebuild.
+      // A new codebook for these shifted rows would have the same size, but
+      // would change the meaning of codes produced by the supplied model.
+      auto shifted = std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(
+          dimension_);
+      for (size_t i = 0; i < holder_->count(); ++i) {
+        NumericalVector<float> row(dimension_);
+        std::fill_n(row.data(), dimension_, 100.0f + i);
+        shifted->emplace(i, row);
+      }
+      auto replacement = std::make_shared<Input>(shifted);
+      replacement->pq = pq;
+      std::vector<float> query(dimension_, 0.0f);
+      std::vector<char> code(pq->quantized_datapoint_vector_length());
+      pq->quantize_data(query.data(), code.data());
+      const IndexQueryMeta meta(pq->meta().data_type(), pq->meta().dimension());
+      std::string decoded;
+      ASSERT_EQ(0, pq->dequantize(code.data(), meta, &decoded));
       IVFBuilder rebuild;
       ASSERT_EQ(0, rebuild.init(index_meta_, params_, pq));
-      ASSERT_EQ(0, rebuild.train(threads_, holder_));
-      source->passes = 1;  // Fail during training, before model replacement.
-      EXPECT_EQ(IndexError_NoMemory, rebuild.build(threads_, source));
-      std::string after;
-      ASSERT_EQ(0, pq->serialize(&after));
-      EXPECT_EQ(trained, after);
-      source->passes = 0;  // Fail during label assignment.
-      EXPECT_EQ(IndexError_NoMemory, rebuild.build(threads_, source));
-      EXPECT_EQ(trained.size(), pq->serialized_size());
+      ASSERT_EQ(0, rebuild.train(threads_, shifted));
+      for (size_t pass : {1, 2}) {
+        SCOPED_TRACE(pass);
+        replacement->passes = 0;
+        replacement->fail_pass = pass;
+        ASSERT_EQ(IndexError_NoMemory, rebuild.build(threads_, replacement));
+        std::string after, result;
+        ASSERT_EQ(0, pq->serialize(&after));
+        EXPECT_TRUE(trained == after);
+        ASSERT_EQ(0, pq->dequantize(code.data(), meta, &result));
+        EXPECT_EQ(decoded, result);
+      }
+      ASSERT_EQ(0, rebuild.build(threads_, replacement));
+      std::string updated;
+      ASSERT_EQ(0, pq->serialize(&updated));
+      EXPECT_TRUE(trained != updated);
     }
   }
 }

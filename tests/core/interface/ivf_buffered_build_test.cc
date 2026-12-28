@@ -198,6 +198,83 @@ TEST(IVFBufferedBuildTest, PqTrainingFitsAcrossRecordSpillBoundary) {
   }
 }
 
+void CheckPqDumpRetry(uint32_t count, size_t room) {
+  SCOPED_TRACE(room);
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = budget.capacity();
+  ASSERT_EQ(0, budget.init(128UL << 20));
+  const auto path = core::IVFUtility::GenerateRandomPath("ivf-pq-dump");
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    EXPECT_FALSE(ec);
+    EXPECT_EQ(0, budget.init(previous));
+  });
+  PqQuantizerParam pq(2, 4, true);
+  pq.fast_scan = false;
+  pq.opq_iter = pq.opq_pq_iter = 1;
+  const auto param = IVFIndexParamBuilder()
+                         .with_quantizer_param(pq)
+                         .with_dimension(4)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_metric_type(MetricType::kCosine)
+                         .with_n_list(1)
+                         .with_n_iters(1)
+                         .build();
+  constexpr auto mode = StorageOptions::StorageType::kBufferPool;
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_TRUE(index);
+  // Block publication once so the budget applies only to the dump retry.
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  ASSERT_EQ(0, index->open(path, {mode, true}));
+  for (uint32_t i = 0; i < count; ++i) {
+    float row[4];
+    for (uint32_t j = 0; j < 4; ++j)
+      row[j] = static_cast<float>((i * 13 + j * 7 + i * j) % 1009) * 0.0005f;
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row}}, i));
+  }
+  ASSERT_EQ(core::IndexError_CreateFile, index->train());
+  ASSERT_TRUE(std::filesystem::remove(path));
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  auto &queue = ailego::BlockEvictionQueue::get_instance();
+  for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(pool.capacity());
+  {
+    const size_t fixed = pool.metadata_used() + pool.external_used() -
+                         pool.evictable_cache_used();
+    ASSERT_GT(pool.capacity(), fixed + room);
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.capacity() - fixed - room);
+    const auto before = pool.stats().capacity_wait_timeouts;
+    ASSERT_EQ(0, index->train());
+    EXPECT_EQ(before, pool.stats().capacity_wait_timeouts);
+  }
+  VectorDataBuffer expected, actual;
+  ASSERT_EQ(0, index->fetch(count - 1, &expected));
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, index->open(path, {mode, false}));
+  EXPECT_EQ(count, index->get_doc_count());
+  ASSERT_EQ(0, index->fetch(count - 1, &actual));
+  EXPECT_EQ(std::get<DenseVectorBuffer>(expected.vector_buffer).data,
+            std::get<DenseVectorBuffer>(actual.vector_buffer).data);
+  ASSERT_EQ(0, index->close());
+}
+
+TEST(IVFBufferedBuildTest, PqDumpAccountsForCosineAndOpqBeforeAdmittingKeys) {
+  // On 16 KiB pages the extra byte used to admit the key table without
+  // leaving room for normalization and rotation during the posting pass.
+  CheckPqDumpRetry(108000, 1761492);
+  CheckPqDumpRetry(108000, 1761493);
+}
+
+TEST(IVFBufferedBuildTest, PqDumpKeepsKeysWhenSpillingCostsMore) {
+  // The resident keys fit, but opening a temporary writer can exhaust the
+  // budget even before the first page is read.
+  CheckPqDumpRetry(64000, 1540704);
+  CheckPqDumpRetry(64000, 1540705);
+  CheckPqDumpRetry(64000, 1570000);
+}
+
 TEST(IVFBufferedBuildTest, FlushWhilePublishedReaderAwaitsRetry) {
   class ReopenProbe : public IVFIndex {
    public:

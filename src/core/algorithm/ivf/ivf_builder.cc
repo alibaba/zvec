@@ -747,14 +747,11 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       (source_holder_ ? source_holder_->count() : holder_->count()))
     return IndexError_Mismatch;
 
-  // PQ trains on the original rows. Release its training scratch before
-  // allocating labels and count the live codebook in the spill decision.
-  const bool early_pq =
-      paged && turbo_quantizer_ &&
-      (turbo_quantizer_->type() == turbo::QuantizeType::kPQ ||
-       turbo_quantizer_->type() == turbo::QuantizeType::kPQFast);
-  if (early_pq) {
+  // Train a fresh PQ model before allocating labels. A supplied codebook
+  // must survive label failures, so defer its replacement until after sorting.
+  if (paged && turbo_quantizer_)
     early_model = turbo::PqTraining::UntrainedModel(*turbo_quantizer_);
+  if (early_model) {
     const int ret = this->prepare_quantizer(threads.get(), budget_workspace_);
     ivf_check_error_code(ret);
   }
@@ -789,7 +786,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   }
 
-  if (!early_pq) {
+  if (!early_model) {
     ret = this->prepare_quantizer(threads.get(), budget_workspace_);
     ivf_check_error_code(ret);
   }
@@ -1326,9 +1323,15 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
   }
 
   const auto &path = build_path(budget_workspace_);
-  ret = ivf_dumper->reserve_keys(stats_.built_count(), path,
-                                 input_read_workspace_bytes());
-  ivf_check_error_code(ret);
+  auto reserve_keys = [&] {
+    return ivf_dumper->reserve_keys(stats_.built_count(), path,
+                                    input_read_workspace_bytes());
+  };
+  const bool defer_keys = !path.empty() && turbo_quantizer_;
+  if (!defer_keys) {
+    ret = reserve_keys();
+    ivf_check_error_code(ret);
+  }
 
   // A second pass over the same posting order avoids retaining a second
   // full ordinal array just to write the original vectors.
@@ -1382,6 +1385,12 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper,
       code.resize(turbo_quantizer_->quantized_datapoint_vector_length());
     }
     auto dump_rows = [&](auto encode) -> int {
+      // The encoded row and any normalization and rotation buffers are now
+      // charged to the pool for the entire posting pass.
+      if (defer_keys) {
+        const int key_status = reserve_keys();
+        if (key_status != 0) return key_status;
+      }
       const int status = create_for_overwrite();
       if (status != 0) return status;
       return visit_rows([&](size_t list, uint64_t key, const void *data) {
