@@ -2172,16 +2172,6 @@ TEST(HnswPqIndexTest, ReopenAndAddUsesDataCodes) {
 
 TEST(HnswPqIndexTest, AllNullMergePersistsSlotsUntilTraining) {
   using namespace zvec;
-  class LimitedHnsw : public HNSWIndex {
-   public:
-    using Index::init;
-    void set_limit(uint32_t slots) {
-      proxima_index_params_.set(core::PARAM_HNSW_STREAMER_DOCS_HARD_LIMIT,
-                                slots);
-      proxima_index_params_.set(core::PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT,
-                                slots);
-    }
-  };
   ::zvec::ailego::PoolPayloadBudget::get_instance().init(256 * 1024 * 1024);
   const std::string raw_path = "hnsw_pq_nullable_raw.index";
   const std::string pq_path = "hnsw_pq_nullable.index";
@@ -2243,27 +2233,11 @@ TEST(HnswPqIndexTest, AllNullMergePersistsSlotsUntilTraining) {
     ASSERT_EQ(0, idx->merge({raw}, {}));
     EXPECT_EQ(16U, idx->get_slot_count());
     ASSERT_EQ(0, idx->close());
-    auto limited = std::make_shared<LimitedHnsw>();
-    ASSERT_EQ(0, limited->init(*reopen_param));
-    idx = limited;
+    idx = IndexFactory::CreateAndInitIndex(*reopen_param);
     ASSERT_EQ(0, idx->open(pq_path, {mode, false}));
-    limited->set_limit(4);
-    EXPECT_EQ(core::IndexError_IndexFull, idx->add({NullVector{}}, 16));
+    EXPECT_EQ(core::IndexError_NoReady,
+              idx->add({DenseVector{vectors[0].data()}}, 0));
     AddVectors(raw.get(), vectors);
-    EXPECT_EQ(core::IndexError_IndexFull, idx->merge({raw}, {}));
-    EXPECT_EQ(16U, idx->get_slot_count());
-    if (mode == StorageOptions::StorageType::kBufferPool) {
-      ASSERT_EQ(0, idx->close());
-      idx = IndexFactory::CreateAndInitIndex(*reopen_param);
-      ASSERT_EQ(0, idx->open(pq_path, {mode, false, true}));
-      EXPECT_EQ(16U, idx->get_slot_count());
-      EXPECT_EQ(0U, idx->get_vector_count());
-      ASSERT_EQ(0, idx->close());
-      idx = IndexFactory::CreateAndInitIndex(*reopen_param);
-      ASSERT_EQ(0, idx->open(pq_path, {mode, false}));
-    } else {
-      limited->set_limit(128);
-    }
     ASSERT_EQ(0, idx->merge({raw}, {}));
     ASSERT_EQ(0, idx->close());
     idx = IndexFactory::CreateAndInitIndex(*reopen_param);

@@ -730,7 +730,7 @@ int MixedStreamerReducer::index_build(IndexHolder::Pointer target_holder) {
   auto threads =
       std::make_shared<BorrowedSingleQueueIndexThreads>(*thread_pool_);
   const auto slot_count = target_holder->slot_count();
-  if (target_builder_converter_) {
+  if (target_builder_converter_ && target_holder->count() != 0) {
     int ret = core::IndexConverter::TrainAndTransform(target_builder_converter_,
                                                       target_holder, threads);
     if (merged_holder_ && merged_holder_->status() != 0) {

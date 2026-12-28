@@ -2226,6 +2226,15 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
           source.has_wide_keys = true;
         }
         if (!data_validated) {
+          // NULL slots have no payload to decode. Check the first retained
+          // value before interpreting any bytes in the output layout.
+          if (!source.need_revert &&
+              (provider->data_type() != output_meta_.data_type() ||
+               provider->dimension() != output_meta_.dimension() ||
+               provider->element_size() != output_meta_.element_size())) {
+            set_status(IndexError_Mismatch);
+            return status();
+          }
           const void *source_data = iter->data();
           if (iter->status() != 0) {
             this->set_status(iter->status());
@@ -2415,17 +2424,6 @@ int MergedProviderIndexHolder::acquire_provider(
        provider->element_size() != source.quantizer->meta().element_size())) {
     LOG_ERROR("Source provider meta does not match quantizer, source=%zu",
               source_index);
-    this->set_status(IndexError_Mismatch);
-    return status();
-  }
-
-  if (!source.need_revert &&
-      (provider->data_type() != output_meta_.data_type() ||
-       provider->dimension() != output_meta_.dimension() ||
-       provider->element_size() != output_meta_.element_size())) {
-    LOG_ERROR(
-        "Source provider meta does not match merged holder output, source=%zu",
-        source_index);
     this->set_status(IndexError_Mismatch);
     return status();
   }

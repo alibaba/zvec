@@ -56,6 +56,7 @@
 #include "algorithm/ivf_rabitq/ivf_rabitq_entity.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_reformer.h"
+#include "utility/streamer_key_mode.h"
 #endif
 #include "algorithm/hnsw/hnsw_entity.h"
 #include "algorithm/hnsw/hnsw_params.h"
@@ -5150,6 +5151,71 @@ TEST(IndexInterface, Score) {
 }
 
 #if RABITQ_SUPPORTED
+TEST(IndexInterface, HnswRabitqTrainsOnFirstNonNullMerge) {
+  const std::string path = "rabitq_training.index";
+  zvec::test_util::RemoveTestFiles(path + "*");
+  const auto mode = StorageOptions::StorageType::kMMAP;
+  auto raw =
+      IndexFactory::CreateAndInitIndex(*FlatIndexParamBuilder()
+                                            .with_dimension(64)
+                                            .with_data_type(DataType::DT_FP32)
+                                            .build());
+  ASSERT_EQ(0, raw->open(path + ".raw", {mode, true}));
+  ASSERT_EQ(0, raw->add({NullVector{}}, 1));
+  auto param = HNSWRabitqIndexParamBuilder()
+                   .with_data_type(DataType::DT_FP32)
+                   .with_dimension(64)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_num_clusters(1)
+                   .build();
+  auto graph = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, graph->open(path, {mode, true}));
+  ASSERT_EQ(0, graph->merge({raw}, {}));
+  ASSERT_EQ(0, graph->close());
+  param->provider = raw->create_index_provider();
+  graph = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, graph->open(path, {mode, false}));
+  std::array<float, 64> row{1.0f};
+  const VectorData value{DenseVector{row.data()}};
+  auto query = HNSWRabitqQueryParamBuilder().with_topk(1).build();
+  SearchResult result;
+  ASSERT_EQ(0, graph->search(value, query, &result));
+  EXPECT_TRUE(result.doc_list_.empty());
+  EXPECT_EQ(zvec::core::IndexError_NoReady, graph->add(value, 2));
+  ASSERT_EQ(0, raw->add(value, 2));
+  IndexFilter skip_prefix;
+  skip_prefix.set([](uint64_t id) { return id < 2; });
+  ASSERT_EQ(0, graph->merge({raw}, skip_prefix));
+  ASSERT_EQ(0, graph->close());
+  param->provider.reset();
+  graph = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, graph->open(path, {mode, false, true}));
+  EXPECT_EQ(3U, graph->get_slot_count());
+  EXPECT_EQ(1U, graph->get_vector_count());
+  ASSERT_EQ(0, graph->search(value, query, &result));
+  ASSERT_EQ(1U, result.doc_list_.size());
+  EXPECT_EQ(2U, result.doc_list_[0].key());
+  ASSERT_EQ(0, graph->close());
+  ASSERT_EQ(0, raw->close());
+
+  // The marker cannot excuse a missing model for a graph with live keys.
+  auto storage = zvec::core::IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  zvec::core::IndexMeta meta;
+  ASSERT_EQ(
+      0, zvec::core::IndexHelper::DeserializeFromStorage(storage.get(), &meta));
+  EXPECT_FALSE(zvec::core::NeedsTraining(meta));
+  meta.mutable_attributes()->set(zvec::core::kPendingModel, true);
+  ASSERT_EQ(0,
+            zvec::core::IndexHelper::SerializeToStorage(meta, storage.get()));
+  ASSERT_EQ(0, storage->close());
+  graph = IndexFactory::CreateAndInitIndex(*param);
+  EXPECT_EQ(zvec::core::IndexError_Mismatch,
+            graph->open(path, {mode, false, true}));
+  zvec::test_util::RemoveTestFiles(path + "*");
+}
+
 TEST(IndexInterface, HNSWRabitqGeneral) {
   constexpr uint32_t kDimension = 64;
   const std::string index_name{"test_rabitq.index"};

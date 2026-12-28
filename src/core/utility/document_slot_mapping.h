@@ -29,6 +29,32 @@ namespace zvec::core {
 // A batch index records whether its keys can be used as document IDs.
 inline constexpr char kExternalVectorKeys[] = "external_vector_keys";
 
+// A batch index with no postings needs only its document span in IndexMeta.
+// This attribute is explicit: missing codebooks or posting segments are errors.
+inline constexpr char kNullDocumentSlots[] = "null_document_slots";
+
+inline bool IsNullDocumentRange(const IndexHolder::Pointer &holder,
+                                bool document_ids) {
+  return document_ids && holder && holder->count() == 0 &&
+         holder->slot_count() != 0;
+}
+
+inline uint32_t NullDocumentSlots(const IndexMeta &meta) {
+  return meta.attributes().get_as_uint32(kNullDocumentSlots);
+}
+
+inline int ValidateNullDocumentRange(const IndexMeta &meta,
+                                     const IndexMeta &configured,
+                                     const char *builder) {
+  if (!NullDocumentSlots(meta)) return IndexError_InvalidFormat;
+  if (meta.builder_name() != builder ||
+      meta.data_type() != configured.data_type() ||
+      meta.dimension() != configured.dimension() ||
+      meta.metric_name() != configured.metric_name())
+    return IndexError_Mismatch;
+  return 0;
+}
+
 // Native providers rebuild live postings. Document providers and holders that
 // explicitly declare a span retain the empty rows as well.
 inline size_t BuilderSlotCount(const IndexHolder &holder, bool document_ids) {
@@ -37,6 +63,27 @@ inline size_t BuilderSlotCount(const IndexHolder &holder, bool document_ids) {
   const auto count = holder.count();
   return count == size_t(-1) ? 0 : count;
 }
+
+// An implicit range has no on-disk mapping and never exposes a payload.
+class NullSlotIterator final : public IndexHolder::Iterator {
+ public:
+  explicit NullSlotIterator(uint32_t slots) : remaining_(slots) {}
+  const void *data() const override {
+    return nullptr;
+  }
+  bool is_valid() const override {
+    return remaining_ != 0;
+  }
+  uint64_t key() const override {
+    return UINT64_MAX;
+  }
+  void next() override {
+    if (remaining_) --remaining_;
+  }
+
+ private:
+  uint32_t remaining_;
+};
 
 // Map each populated row to its posting after a builder reorders the vectors.
 inline int BuildDocumentSlotMapping(const uint64_t *keys, size_t count,

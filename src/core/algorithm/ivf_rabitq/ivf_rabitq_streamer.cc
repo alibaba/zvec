@@ -94,11 +94,21 @@ int IvfRabitqStreamer::open(IndexStorage::Pointer storage) {
     return IndexError_NoReady;
   }
 
-  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &meta_);
+  IndexMeta persisted;
+  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &persisted);
   if (ret != 0) {
     LOG_ERROR("Failed to deserialize meta from storage");
     return ret;
   }
+  if (persisted.attributes().has(kNullDocumentSlots)) {
+    ret = ValidateNullDocumentRange(persisted, meta_, "IvfRabitqBuilder");
+    if (ret != 0) return ret;
+    meta_ = std::move(persisted);
+    storage_ = storage;
+    state_ = STATE_LOADED;
+    return 0;
+  }
+  meta_ = std::move(persisted);
   ret = PrepareAndCheckIvfRabitqInternalMeta(meta_, params_, &rabitq_meta_,
                                              &metric_name_);
   if (ret != 0) {
@@ -202,10 +212,6 @@ IndexProvider::Pointer IvfRabitqStreamer::create_provider() const {
     LOG_ERROR("Load the index first before create provider");
     return Provider::Pointer();
   }
-  if (!entity_) {
-    LOG_ERROR("IVF RaBitQ entity is not available");
-    return Provider::Pointer();
-  }
 
   const bool budget_workspace =
       storage_ && storage_->vec_buffer_pool() != nullptr;
@@ -219,7 +225,7 @@ IndexProvider::Pointer IvfRabitqStreamer::create_provider() const {
 }
 
 size_t IvfRabitqStreamer::vector_count() const {
-  return state_ == STATE_LOADED ? entity_->total_vector_count() : 0;
+  return entity_ ? entity_->total_vector_count() : 0;
 }
 
 const void *IvfRabitqStreamer::get_vector(uint64_t /*key*/) const {
@@ -285,6 +291,10 @@ int IvfRabitqStreamer::search_impl_internal(const void *query,
   if (!query) {
     LOG_ERROR("Null query");
     return IndexError_InvalidArgument;
+  }
+  if (state_ == STATE_LOADED && !entity_) {
+    if (context) context->reset();
+    return 0;
   }
   if (!reformer_ || !reformer_->loaded()) {
     LOG_ERROR("Reformer not loaded for search");
@@ -413,6 +423,10 @@ int IvfRabitqStreamer::search_group_by_impl_internal(
     LOG_ERROR("Null query");
     return IndexError_InvalidArgument;
   }
+  if (state_ == STATE_LOADED && !entity_) {
+    if (context) context->reset();
+    return 0;
+  }
   if (!reformer_ || !reformer_->loaded() || !entity_) {
     return IndexError_NoReady;
   }
@@ -514,6 +528,10 @@ int IvfRabitqStreamer::search_bf_by_p_keys_impl(
     Context::Pointer &context) const {
   if (!query || p_keys.size() != count) {
     return IndexError_InvalidArgument;
+  }
+  if (state_ == STATE_LOADED && !entity_) {
+    if (context) context->reset();
+    return 0;
   }
   if (!reformer_ || !reformer_->loaded() || !entity_) {
     return IndexError_NoReady;

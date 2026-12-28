@@ -1340,6 +1340,7 @@ TEST(PhysicalSlotsTest, AllNullBuildersPersistAndMergeWithoutTrainingData) {
             ASSERT_EQ(0, idx->open(file, {mode, false, true}));
           }
           EXPECT_TRUE(CountsAre(idx, slots, 0));
+          EXPECT_FALSE(idx->index_searcher()->meta().builder_name().empty());
           auto provider = idx->create_index_provider();
           ASSERT_NE(nullptr, provider);
           EXPECT_FALSE(provider->create_iterator()->is_valid());

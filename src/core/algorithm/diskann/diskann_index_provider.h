@@ -21,6 +21,7 @@
 #include <zvec/core/framework/index_searcher.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "utility/budgeted_input_policy.h"
+#include "utility/document_slot_mapping.h"
 #include "diskann_context.h"
 #include "diskann_indexer.h"
 
@@ -77,6 +78,7 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
 
  public:
   IndexProvider::Iterator::Pointer create_iterator() override {
+    if (!entity_) return std::make_unique<NullSlotIterator>(0);
     std::unique_ptr<Iterator> iterator(
         new (std::nothrow) Iterator(meta_, measure_, entity_, indexer_));
     if (!iterator || !iterator->ready()) {
@@ -86,12 +88,13 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
   }
 
   IndexProvider::Iterator::Pointer create_slot_iterator() override {
+    if (!entity_) return std::make_unique<NullSlotIterator>(slot_count());
     auto iter =
         std::make_unique<Iterator>(meta_, measure_, entity_, indexer_, true);
     return iter->ready() ? std::move(iter) : nullptr;
   }
   size_t slot_count() const override {
-    return entity_->slot_count();
+    return entity_ ? entity_->slot_count() : NullDocumentSlots(meta_);
   }
 
   bool ready() const {
@@ -99,7 +102,7 @@ class DiskAnnIndexProvider : public StorageBackedIndexProvider {
   }
 
   size_t count() const override {
-    return entity_->doc_cnt();
+    return entity_ ? entity_->doc_cnt() : 0;
   }
 
   size_t dimension() const override {

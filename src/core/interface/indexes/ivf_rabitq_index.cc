@@ -143,18 +143,12 @@ int IVFRabitqIndex::open(const std::string &file_path,
   if (!storage_options.create_new) {
     ret = storage->open(next_path, false);
     if (ret != 0) return ret;
-    ret = open_empty_builder(storage);
-    if (ret == core::IndexError_NoExist) {
-      next_streamer = std::make_shared<core::IvfRabitqStreamer>();
-      ret = next_streamer->init(proxima_index_meta_, proxima_index_params_);
-      if (ret != 0) return ret;
-      ret = next_streamer->open(storage);
-      if (ret != 0) {
-        next_streamer->close();
-        return ret;
-      }
-      empty_builder_.reset();
-    } else if (ret != 0) {
+    next_streamer = std::make_shared<core::IvfRabitqStreamer>();
+    ret = next_streamer->init(proxima_index_meta_, proxima_index_params_);
+    if (ret != 0) return ret;
+    ret = next_streamer->open(storage);
+    if (ret != 0) {
+      next_streamer->close();
       return ret;
     }
   } else {
@@ -164,11 +158,10 @@ int IVFRabitqIndex::open(const std::string &file_path,
     }
   }
   if (!storage_options.create_new) {
-    if (next_streamer) streamer_ = std::move(next_streamer);
+    streamer_ = std::move(next_streamer);
     is_trained_ = true;
   } else {
     build_stage_ = BuildStage::kCollecting;
-    empty_builder_.reset();
     is_trained_ = false;
   }
   storage_ = std::move(storage);
@@ -228,8 +221,6 @@ int IVFRabitqIndex::train() try {
     }
     int ret = generate_holder();
     if (ret != 0) return ret;
-    if (holder_->count() == 0 && holder_->slot_count() != 0)
-      return persist_empty_builder(holder_->slot_count());
     ret = builder_->train(holder_);
     if (const int status = buffered_input_ ? buffered_input_->status() : 0;
         status != 0) {
@@ -318,7 +309,6 @@ int IVFRabitqIndex::merge(const std::vector<Index::Pointer> &indexes,
   if (ret != 0) return ret;
   committed = true;
   previous_builder.reset();
-  if (empty_builder_) return 0;
   is_trained_ = false;
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
@@ -357,7 +347,7 @@ int IVFRabitqIndex::_prepare_for_search(
     LOG_ERROR("nprobe must be greater than 0");
     return core::IndexError_InvalidArgument;
   }
-  if (empty_builder_) return 0;
+  if (!context) return 0;
   _set_group_by_on_context(search_param, context);
   context->set_topk(search_param->topk);
   context->set_fetch_vector(false);

@@ -25,6 +25,7 @@
 #include "algorithm/hnsw/hnsw_streamer.h"
 #include "algorithm/hnsw/hnsw_streamer_entity.h"
 #include "algorithm/hnsw_sparse/hnsw_sparse_params.h"
+#include "utility/streamer_key_mode.h"
 
 namespace zvec::core_interface {
 
@@ -296,30 +297,9 @@ int HNSWIndex::prepare_streamer_open(const StorageOptions &options) {
   const int meta_status = core::IndexHelper::DeserializeFromStorage(
       storage_.get(), &persisted_meta);
   if (meta_status == core::IndexError_NoExist) {
-    int ret = open_empty_builder(storage_);
-    if (ret == core::IndexError_NoExist) {
-      return pending_quantizer_training_ && !create_if_missing
-                 ? core::IndexError_InvalidFormat
-                 : 0;
-    }
-    if (ret != 0) return ret;
-    const auto &meta = empty_builder_->meta();
-    const auto &name = meta.quantizer_name();
-    const bool pq = name == "PqInt4Quantizer" || name == "PqInt8Quantizer";
-    if (is_sparse_ || param_.use_external_vector || param_.provider || !pq)
-      return core::IndexError_Mismatch;
-    auto quantizer = core::IndexFactory::CreateQuantizer(name);
-    if (!quantizer) return core::IndexError_NoExist;
-    ret = quantizer->init(meta, meta.quantizer_params());
-    if (ret != 0) return ret;
-    converter_.reset();
-    reformer_.reset();
-    metric_.reset();
-    turbo_quantizer_ = std::move(quantizer);
-    proxima_index_meta_ = turbo_quantizer_->meta();
-    pending_quantizer_training_ = true;
-    is_trained_ = true;
-    return 0;
+    return pending_quantizer_training_ && !create_if_missing
+               ? core::IndexError_InvalidFormat
+               : 0;
   }
   if (meta_status != 0) return meta_status;
   if (persisted_meta.quantizer_name().empty()) {
@@ -371,7 +351,7 @@ int HNSWIndex::prepare_streamer_open(const StorageOptions &options) {
     return core::IndexError_Runtime;
   }
 
-  pending_quantizer_training_ = false;
+  pending_quantizer_training_ = core::NeedsTraining(persisted_meta);
   turbo_quantizer_ = restored;
   converter_.reset();
   reformer_.reset();
@@ -410,6 +390,7 @@ int HNSWIndex::create_and_init_converter_reformer(
     if (ret != 0) return ret;
     pending_quantizer_training_ = true;
     proxima_index_meta_ = turbo_quantizer_->meta();
+    proxima_index_meta_.mutable_attributes()->set(core::kPendingModel, true);
     streamer_vector_meta_.set_meta(
         proxima_index_meta_.data_type(), proxima_index_meta_.dimension(),
         static_cast<uint32_t>(turbo_quantizer_->type()),

@@ -18,6 +18,7 @@
 #include <string>
 #include <utility>
 #include "utility/budgeted_input_policy.h"
+#include "utility/document_slot_mapping.h"
 #include "zvec/core/framework/index_provider.h"
 #include "ivf_rabitq_entity.h"
 
@@ -28,9 +29,10 @@ namespace core {
  */
 class IvfRabitqIndexProvider : public StorageBackedIndexProvider {
  public:
-  IvfRabitqIndexProvider(const IndexMeta &, IvfRabitqEntity::Pointer entity,
+  IvfRabitqIndexProvider(const IndexMeta &meta, IvfRabitqEntity::Pointer entity,
                          const std::string &owner, bool budget_workspace)
       : StorageBackedIndexProvider(budget_workspace),
+        meta_(meta),
         entity_(std::move(entity)),
         owner_class_(owner) {}
 
@@ -39,45 +41,48 @@ class IvfRabitqIndexProvider : public StorageBackedIndexProvider {
 
   //! Create a new iterator
   Iterator::Pointer create_iterator() override {
+    if (!entity_) return std::make_unique<NullSlotIterator>(0);
     return Iterator::Pointer(new (std::nothrow) Iterator(entity_));
   }
 
   Iterator::Pointer create_slot_iterator() override {
+    if (!entity_) return std::make_unique<NullSlotIterator>(slot_count());
     return std::make_unique<Iterator>(entity_, true);
   }
   size_t slot_count() const override {
-    return entity_->slot_count();
+    return entity_ ? entity_->slot_count() : NullDocumentSlots(meta_);
   }
 
   //! Retrieve count of vectors
   size_t count() const override {
-    return entity_->total_vector_count();
+    return entity_ ? entity_->total_vector_count() : 0;
   }
 
   //! Retrieve dimension of vector
   size_t dimension() const override {
-    return entity_->padded_dim();
+    return entity_ ? entity_->padded_dim() : meta_.dimension();
   }
 
   //! Retrieve type of vector
   IndexMeta::DataType data_type() const override {
-    return IndexMeta::DataType::DT_UNDEFINED;
+    return entity_ ? IndexMeta::DataType::DT_UNDEFINED : meta_.data_type();
   }
 
   //! Retrieve vector size in bytes
   size_t element_size() const override {
-    return 0;
+    return entity_ ? 0 : meta_.element_size();
   }
 
   //! Retrieve a vector using a primary key
   const void *get_vector(uint64_t key) const override {
-    return entity_->get_vector_by_key(key);
+    return entity_ ? entity_->get_vector_by_key(key) : nullptr;
   }
 
   //! Retrieve a vector using a primary key
   int get_vector(const uint64_t key,
                  IndexStorage::MemoryBlock &block) const override {
-    return entity_->get_vector_by_key(key, block);
+    return entity_ ? entity_->get_vector_by_key(key, block)
+                   : IndexError_NoExist;
   }
 
   //! Retrieve the owner class
@@ -131,6 +136,7 @@ class IvfRabitqIndexProvider : public StorageBackedIndexProvider {
   };
 
  private:
+  IndexMeta meta_;
   IvfRabitqEntity::Pointer entity_;
   std::string owner_class_;
 };

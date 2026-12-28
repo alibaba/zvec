@@ -62,6 +62,9 @@ class HnswRabitqStreamer : public IndexStreamer {
   //! Cleanup Streamer
   int cleanup() override;
 
+  using IndexRunner::train;
+  int train(IndexHolder::Pointer holder) override;
+
   //! Create a context
   Context::Pointer create_context() const override;
 
@@ -211,6 +214,7 @@ class HnswRabitqStreamer : public IndexStreamer {
   Stats stats_{};
   HnswRabitqStreamerEntity entity_;
   HnswRabitqAlgorithm::UPointer alg_;
+  IndexStorage::Pointer training_storage_;
   IndexMeta meta_{};
   IndexMetric::Pointer metric_{};
 

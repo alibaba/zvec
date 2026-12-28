@@ -88,7 +88,7 @@ class IVFStreamer : public IndexStreamer {
   IndexProvider::Pointer create_provider() const override;
 
   size_t vector_count() const override {
-    return searcher_state_ == STATE_LOADED ? entity_->vector_count() : 0;
+    return entity_ ? entity_->vector_count() : 0;
   }
 
   //! Retrieve meta of index
@@ -110,7 +110,7 @@ class IVFStreamer : public IndexStreamer {
 
   int get_vector_by_id(const uint32_t id,
                        IndexStorage::MemoryBlock &block) const override {
-    return entity_->get_vector_by_key(id, block);
+    return entity_ ? entity_->get_vector_by_key(id, block) : IndexError_NoExist;
   }
 
  protected:

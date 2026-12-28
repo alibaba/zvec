@@ -22,6 +22,7 @@
 #include <vector>
 #include <zvec/core/framework/index_searcher.h>
 #include "utility/budgeted_input_policy.h"
+#include "utility/document_slot_mapping.h"
 #include "ivf_entity.h"
 
 namespace zvec {
@@ -44,21 +45,23 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
  public:
   //! Create a new iterator
   Iterator::Pointer create_iterator() override {
+    if (!entity_) return std::make_unique<NullSlotIterator>(0);
     return Iterator::Pointer(new (std::nothrow) SortedIterator(
         entity_, read_mutex_, element_size()));
   }
 
   Iterator::Pointer create_slot_iterator() override {
+    if (!entity_) return std::make_unique<NullSlotIterator>(slot_count());
     return std::make_unique<SortedIterator>(entity_, read_mutex_,
                                             element_size(), true);
   }
   size_t slot_count() const override {
-    return entity_->slot_count();
+    return entity_ ? entity_->slot_count() : NullDocumentSlots(meta_);
   }
 
   //! Retrieve count of vectors
   size_t count() const override {
-    return entity_->vector_count();
+    return entity_ ? entity_->vector_count() : 0;
   }
 
   //! Retrieve dimension of vector
@@ -81,6 +84,7 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
   // provider destruction, or thread exit.
   const void *get_vector(uint64_t key) const override {
     try {
+      if (!entity_) return nullptr;
       auto &buffer = thread_result_buffer();
       std::lock_guard<std::mutex> lock(*read_mutex_);
       IndexStorage::MemoryBlock data;
@@ -98,6 +102,7 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
   //! Return independently owned bytes, including for decoded Turbo postings.
   int get_vector(uint64_t key, IndexStorage::MemoryBlock &block) const override
       try {
+    if (!entity_) return IndexError_NoExist;
     auto buffer = std::make_shared<std::string>();
     std::lock_guard<std::mutex> lock(*read_mutex_);
     IndexStorage::MemoryBlock data;

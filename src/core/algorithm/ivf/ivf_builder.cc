@@ -120,6 +120,7 @@ class LabelFilteredIndexHolder : public IndexHolder {
 };
 
 size_t IVFBuilder::slot_count() const {
+  if (auto slots = NullDocumentSlots(meta_)) return slots;
   if (source_holder_)
     return BuilderSlotCount(
         *source_holder_, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS));
@@ -310,6 +311,11 @@ int IVFBuilder::train(IndexThreads::Pointer threads,
     return IndexError_Runtime;
   }
 
+  if (IsNullDocumentRange(
+          holder, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS))) {
+    state_ = TRAINED;
+    return 0;
+  }
   if (!threads) {
     threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
     if (!threads) {
@@ -501,6 +507,14 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     return IndexError_Runtime;
   }
 
+  if (IsNullDocumentRange(
+          holder, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS))) {
+    if (holder->slot_count() > UINT32_MAX) return IndexError_Overflow;
+    meta_.mutable_attributes()->set(
+        kNullDocumentSlots, static_cast<uint32_t>(holder->slot_count()));
+    state_ = BUILT;
+    return 0;
+  }
   ailego::ElapsedTime timer;
   if (!holder || holder->count() == 0) {
     LOG_ERROR("Input holder is nullptr or empty while building index");
@@ -667,6 +681,12 @@ int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   if (state_ != BUILT) {
     LOG_ERROR("Build the index before dump QC Index");
     return IndexError_Runtime;
+  }
+
+  if (NullDocumentSlots(meta_)) {
+    meta_.set_builder("IVFBuilder", 0, params_);
+    return IndexHelper::SerializeToDumper(StripTrainingWorkspace(meta_),
+                                          dumper.get());
   }
 
   ailego::ElapsedTime timer;

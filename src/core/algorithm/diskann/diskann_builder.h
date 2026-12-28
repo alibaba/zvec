@@ -27,6 +27,7 @@ namespace core {
 class DiskAnnBuilder : public IndexBuilder {
  public:
   size_t slot_count() const override {
+    if (auto slots = NullDocumentSlots(raw_meta_)) return slots;
     return holder_ ? BuilderSlotCount(*holder_, document_ids_) : 0;
   }
 

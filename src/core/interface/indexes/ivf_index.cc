@@ -174,25 +174,21 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
   if (ret != 0) return ret;
   const auto &quantizer =
       std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
-  if (loaded.reformer_) {
-    ret = loaded.reformer_->load(storage);
-    if (ret != 0) return ret;
-  } else if (!quantizer &&
-             (loaded.converter_ ||
-              persisted.data_type() != input_vector_meta_.data_type() ||
-              persisted.dimension() != input_vector_meta_.dimension())) {
-    // A legacy converter can store encoded rows without a persisted decoder.
-    // Only a verified empty index can be opened with that layout.
-    uint32_t slots;
-    ret = read_empty_slot_count(streamer->create_provider(), &slots);
-    if (ret != 0) return ret;
-    loaded.untrained_streamer_is_empty_ = true;
+  if (streamer->vector_count() != 0) {
+    if (loaded.reformer_) {
+      ret = loaded.reformer_->load(storage);
+      if (ret != 0) return ret;
+    } else if (!quantizer &&
+               (loaded.converter_ ||
+                persisted.data_type() != input_vector_meta_.data_type() ||
+                persisted.dimension() != input_vector_meta_.dimension())) {
+      return core::IndexError_Mismatch;
+    }
   }
   // Keep buffered PQ contexts with the reader so close can release the
   // codebook even when query threads outlive the index.
   reset_query_contexts(quantizer && quantizer->memory_policy() ==
                                         ailego::AllocationBudget::kWorkspace);
-  untrained_streamer_is_empty_ = loaded.untrained_streamer_is_empty_;
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
   streamer_vector_meta_ = loaded.streamer_vector_meta_;
@@ -250,11 +246,7 @@ int IVFIndex::open(const std::string &file_path,
                 core::IndexError::What(ret));
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
-    ret = open_empty_builder(storage);
-    if (ret == core::IndexError_NoExist) {
-      ret = load_streamer(storage);
-      if (ret == 0) empty_builder_.reset();
-    }
+    ret = load_streamer(storage);
     if (ret != 0) return ret;
     is_trained_ = true;
   } else {
@@ -283,8 +275,6 @@ int IVFIndex::open(const std::string &file_path,
       streamer_vector_meta_ = fresh.streamer_vector_meta_;
     }
     build_stage_ = BuildStage::kCollecting;
-    untrained_streamer_is_empty_ = false;
-    empty_builder_.reset();
     is_trained_ = false;
   }
   storage_ = std::move(storage);
@@ -318,8 +308,6 @@ int IVFIndex::train() try {
     if (ret != 0) {
       return ret;
     }
-    if (holder_->count() == 0 && holder_->slot_count() != 0)
-      return persist_empty_builder(holder_->slot_count());
     ret = builder_->train(holder_);
     if (const int status = buffered_input_ ? buffered_input_->status() : 0;
         status != 0) {
@@ -385,7 +373,8 @@ int IVFIndex::dump_and_open() {
             return dump_ret;
           }
           // Dump converter state (e.g., rotator for INT8+rotate) to dumper
-          if (converter_ && converter_->dump(dumper) != 0) {
+          if (builder_->stats().dumped_count() && converter_ &&
+              converter_->dump(dumper) != 0) {
             LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
             return core::IndexError_Runtime;
           }
@@ -523,7 +512,7 @@ int IVFIndex::_prepare_for_search(
     return core::IndexError_Unsupported;
   }
 
-  if (empty_builder_) return 0;
+  if (!context) return 0;
   auto *ivf_context = dynamic_cast<core::IVFSearcherContext *>(context.get());
   auto *ivf_streamer = static_cast<core::IVFStreamer *>(streamer_.get());
   // Bind the current entity before applying the query options.
@@ -591,7 +580,6 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   }
   committed = true;
   previous_builder.reset();
-  if (empty_builder_) return 0;
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
   if (buffered_input_) buffered_input_->reset_status();

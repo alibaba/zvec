@@ -21,6 +21,14 @@
 
 namespace zvec::core {
 
+// An untrained HNSW can persist document slots, but never live vectors.
+// A missing model without this marker is a damaged index.
+inline const std::string kPendingModel = "pending_quantizer_training";
+
+inline bool NeedsTraining(const IndexMeta &meta) {
+  return meta.attributes().get_as_bool(kPendingModel);
+}
+
 // Record the effective default as well as an explicitly selected mode.
 inline bool SetStreamerKeyMode(IndexMeta *meta, const char *name,
                                uint32_t revision, ailego::Params params,

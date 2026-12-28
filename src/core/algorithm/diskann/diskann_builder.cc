@@ -711,6 +711,10 @@ int DiskAnnBuilder::train(IndexThreads::Pointer threads,
     return IndexError_InvalidArgument;
   }
 
+  if (IsNullDocumentRange(holder, document_ids_)) {
+    state_ = BUILD_STATE_TRAINED;
+    return 0;
+  }
   if (!holder->is_matched(raw_meta_)) return IndexError_Mismatch;
   LOG_INFO("Begin DiskAnnBuilder::train");
 
@@ -775,6 +779,13 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     return IndexError_InvalidArgument;
   }
 
+  if (IsNullDocumentRange(holder, document_ids_)) {
+    if (holder->slot_count() > UINT32_MAX) return IndexError_Overflow;
+    raw_meta_.mutable_attributes()->set(
+        kNullDocumentSlots, static_cast<uint32_t>(holder->slot_count()));
+    state_ = BUILD_STATE_BUILT;
+    return 0;
+  }
   LOG_INFO("Start DiskAnnBuilder::build");
 
   auto start_time = ailego::Monotime::MilliSeconds();
@@ -910,6 +921,7 @@ int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
 
+  if (NullDocumentSlots(raw_meta_)) return 0;
   ret = entity_.dump(holder_, raw_meta_, dumper, document_ids_);
   if (ret != 0) {
     LOG_ERROR("Index dump failed, ret: %d", ret);
