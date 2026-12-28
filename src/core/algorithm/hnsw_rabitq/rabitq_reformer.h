@@ -55,7 +55,8 @@ class RabitqReformer : public IndexReformer {
               IndexQueryMeta *ometa) const override;
 
   int dump(const IndexDumper::Pointer &dumper);
-  int dump(const IndexStorage::Pointer &storage);
+  int dump(const IndexStorage::Pointer &storage,
+           bool reuse_pending_segment = false);
 
   int transform_to_entity(const void *query,
                           HnswRabitqQueryEntity *entity) const;

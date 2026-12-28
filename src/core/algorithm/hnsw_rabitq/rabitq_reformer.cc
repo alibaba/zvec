@@ -381,7 +381,8 @@ int RabitqReformer::dump(const IndexDumper::Pointer &dumper) {
   return 0;
 }
 
-int RabitqReformer::dump(const IndexStorage::Pointer &storage) {
+int RabitqReformer::dump(const IndexStorage::Pointer &storage,
+                         bool reuse_pending_segment) {
   if (!storage) {
     LOG_ERROR("Null storage");
     return IndexError_InvalidArgument;
@@ -406,11 +407,15 @@ int RabitqReformer::dump(const IndexStorage::Pointer &storage) {
       header_size + rotated_centroids_size + centroids_size + rotator_size;
   size_t total_size = align_size(data_size);
 
-  int ret = storage->append(RABITQ_CONVERTER_SEG_ID, total_size);
-  if (ret != 0) {
-    LOG_ERROR("Failed to append segment %s, ret=%d",
-              RABITQ_CONVERTER_SEG_ID.c_str(), ret);
-    return ret;
+  // A failed first training attempt can leave a partially written segment.
+  // Only a target whose metadata still marks the model pending can reuse it.
+  if (!reuse_pending_segment || !storage->has(RABITQ_CONVERTER_SEG_ID)) {
+    int ret = storage->append(RABITQ_CONVERTER_SEG_ID, total_size);
+    if (ret != 0) {
+      LOG_ERROR("Failed to append segment %s, ret=%d",
+                RABITQ_CONVERTER_SEG_ID.c_str(), ret);
+      return ret;
+    }
   }
 
   auto segment = storage->get(RABITQ_CONVERTER_SEG_ID);
@@ -418,6 +423,7 @@ int RabitqReformer::dump(const IndexStorage::Pointer &storage) {
     LOG_ERROR("Failed to get segment %s", RABITQ_CONVERTER_SEG_ID.c_str());
     return IndexError_ReadData;
   }
+  if (segment->capacity() < data_size) return IndexError_InvalidLength;
 
   size_t offset = 0;
 

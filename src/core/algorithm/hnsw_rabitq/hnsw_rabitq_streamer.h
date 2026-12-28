@@ -155,6 +155,9 @@ class HnswRabitqStreamer : public IndexStreamer {
   void print_debug_info() override;
 
  private:
+  int persist_model(const IndexStorage::Pointer &storage,
+                    RabitqReformer &model);
+
   inline int check_params(const void *query,
                           const IndexQueryMeta &qmeta) const {
     if (!reformer_) return IndexError_NoReady;
@@ -209,6 +212,7 @@ class HnswRabitqStreamer : public IndexStreamer {
   Stats stats_{};
   HnswRabitqStreamerEntity entity_;
   HnswRabitqAlgorithm::UPointer alg_;
+  IndexMeta configured_meta_{};
   IndexMeta meta_{};
   IndexMetric::Pointer metric_{};
 

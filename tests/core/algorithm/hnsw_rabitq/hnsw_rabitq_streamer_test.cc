@@ -21,10 +21,10 @@
 #include "zvec/ailego/utility/file_helper.h"
 #include "zvec/core/framework/index_holder.h"
 #include "zvec/core/framework/index_streamer.h"
-#include "hnsw_rabitq_streamer.h"
 #include "rabitq_converter.h"
 #include "rabitq_reformer.h"
 #include "rabitq_utils.h"
+#include "../streamer_layout_test_helper.h"
 
 using namespace std;
 using namespace zvec::ailego;
@@ -112,6 +112,49 @@ TEST_F(HnswRabitqStreamerTest, TrainedModelsAreLocalToOneFile) {
     EXPECT_TRUE(storage->has(RABITQ_CONVERTER_SEG_ID));
     ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(HnswRabitqStreamerTest, RetryInterruptedModelAndRestoreConfiguration) {
+  auto holder = make_shared<MultiPassIndexProvider<IndexMeta::DT_FP32>>(dim);
+  for (size_t i = 0; i < 8; ++i) {
+    NumericalVector<float> vec(dim);
+    for (size_t j = 0; j < dim; ++j) vec[j] = static_cast<float>(i + j);
+    ASSERT_TRUE(holder->emplace(i, vec));
+  }
+  auto storage = make_shared<LayoutTestStorage>();
+  IndexStreamer::Pointer streamer = make_shared<HnswRabitqStreamer>(holder);
+  ailego::Params params;
+  params.set(PARAM_HNSW_RABITQ_GENERAL_DIMENSION, dim);
+  params.set(PARAM_RABITQ_NUM_CLUSTERS, 1U);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  // Fail after append has reserved the model segment, before its first write.
+  storage->unreadable = true;
+  EXPECT_EQ(IndexError_ReadData, streamer->train(holder));
+  ASSERT_TRUE(storage->has(RABITQ_CONVERTER_SEG_ID));
+  storage->unreadable = false;
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, streamer->cleanup());
+
+  params.set(PARAM_RABITQ_NUM_CLUSTERS, 4U);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto segment = storage->segments.at(RABITQ_CONVERTER_SEG_ID);
+  segment->fail_write = true;
+  EXPECT_EQ(IndexError_WriteData, streamer->train(holder));
+  segment->fail_write = false;
+  for (uint32_t expected : {1U, 4U}) {
+    if (expected == 4) {
+      storage = make_shared<LayoutTestStorage>();
+      ASSERT_EQ(0, streamer->open(storage));
+    }
+    ASSERT_EQ(0, streamer->train(holder));
+    RabitqConverterHeader header;
+    ASSERT_EQ(sizeof(header), storage->get(RABITQ_CONVERTER_SEG_ID)
+                                  ->fetch(0, &header, sizeof(header)));
+    EXPECT_EQ(expected, header.num_clusters);
+    ASSERT_EQ(0, streamer->close());
   }
 }
 

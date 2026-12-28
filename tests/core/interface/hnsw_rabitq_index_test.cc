@@ -114,9 +114,16 @@ TEST(HnswRabitqMergeTest, CosineTrainsOnOriginalDimensionAndReopens) {
     ASSERT_EQ(0, empty->open(path + ".empty", {mmap, true}));
     std::mt19937 rng(1927);
     std::normal_distribution<float> sample;
-    std::vector<std::vector<float>> vectors(32, std::vector<float>(dim));
+    constexpr size_t kCount = 128;
+    std::vector<std::vector<float>> vectors(kCount, std::vector<float>(dim));
     for (uint32_t i = 0; i < vectors.size(); ++i) {
-      for (auto &value : vectors[i]) value = sample(rng);
+      // Large norms expose centroids trained on unnormalized coordinates.
+      float squared_norm = 0;
+      for (auto &value : vectors[i]) {
+        value = sample(rng);
+        squared_norm += value * value;
+      }
+      for (auto &value : vectors[i]) value *= 4096.f / std::sqrt(squared_norm);
       ASSERT_EQ(0, raw->add({DenseVector{vectors[i].data()}}, i));
     }
 
@@ -126,7 +133,6 @@ TEST(HnswRabitqMergeTest, CosineTrainsOnOriginalDimensionAndReopens) {
             .with_data_type(DataType::DT_FP32)
             .with_metric_type(MetricType::kCosine)
             .with_total_bits(kTotalBits)
-            .with_num_clusters(1)
             .with_quantizer_param(QuantizerParam(QuantizerType::kRabitq))
             .with_provider(raw->create_index_provider())
             .build();
@@ -142,8 +148,8 @@ TEST(HnswRabitqMergeTest, CosineTrainsOnOriginalDimensionAndReopens) {
     EXPECT_EQ(core::IndexError_NoReady,
               graph->add({DenseVector{vectors.front().data()}}, 0));
     IndexFilter first_half, second_half;
-    first_half.set([](uint64_t i) { return i >= 16; });
-    second_half.set([](uint64_t i) { return i < 16; });
+    first_half.set([](uint64_t i) { return i >= kCount / 2; });
+    second_half.set([](uint64_t i) { return i < kCount / 2; });
     ASSERT_EQ(0, graph->merge({raw}, first_half));
     EXPECT_TRUE(graph->is_trained());
     ASSERT_EQ(0, graph->merge({raw}, second_half));
