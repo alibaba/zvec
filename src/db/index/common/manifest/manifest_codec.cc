@@ -142,6 +142,7 @@ constexpr uint32_t kSegmentId = 1;
 constexpr uint32_t kPersistedBlocks = 2;
 constexpr uint32_t kWritingForwardBlock = 3;
 constexpr uint32_t kIndexedVectorFields = 4;
+constexpr uint32_t kCompactedDeletes = 5;
 }  // namespace f_segment
 namespace f_manifest {
 constexpr uint32_t kVersion = 1;
@@ -928,6 +929,7 @@ void ManifestCodec::EncodeSegmentMeta(const SegmentMeta &meta,
   for (const auto &field : meta.indexed_vector_fields()) {
     w.add_string(f_segment::kIndexedVectorFields, field);
   }
+  w.put_varint(f_segment::kCompactedDeletes, meta.compacted_deletes());
 }
 
 SegmentMeta::Ptr ManifestCodec::DecodeSegmentMeta(std::string_view buf) {
@@ -946,6 +948,9 @@ SegmentMeta::Ptr ManifestCodec::DecodeSegmentMeta(std::string_view buf) {
         break;
       case f_segment::kIndexedVectorFields:
         meta->add_indexed_vector_field(r.string_value());
+        break;
+      case f_segment::kCompactedDeletes:
+        meta->set_compacted_deletes(r.varint());
         break;
       default:
         break;

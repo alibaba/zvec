@@ -1060,7 +1060,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
 Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
                                        bool &publishing) {
   std::vector<Segment::Ptr> persist_segments;
-  IndexFilter::Ptr compact_filter;
+  DeleteStore::Ptr compact_snapshot;
 
   // Phase 1: prepare a replacement, then checkpoint and switch writers.
   {
@@ -1100,7 +1100,7 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     // A later upsert may exist only in the new writer's unsynced WAL.
     // Never purge its checkpointed predecessor during this compaction.
     if (!persist_segments.empty() && !delete_store_->empty()) {
-      compact_filter = delete_store_->clone()->make_filter();
+      compact_snapshot = delete_store_->clone();
     }
   }
 
@@ -1122,9 +1122,9 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
   if (persist_segments.empty()) return Status::OK();
 
   std::vector<SegmentID> expired;
-  auto plan =
-      prepare_compact_tasks(schema_, persist_segments, options.concurrency_,
-                            compact_filter, &expired);
+  auto plan = prepare_compact_tasks(
+      schema_, persist_segments, options.concurrency_,
+      compact_snapshot ? compact_snapshot->make_filter() : nullptr, &expired);
   if (!plan.has_value()) {
     return plan.error();
   }
@@ -1174,12 +1174,18 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     }
     task->disarm_unpublished_artifacts();
     moved_artifacts.arm(pending_moved_dir);
-    compact_task.output_segment_meta_->set_id(new_segment_id);
+    auto &meta = *compact_task.output_segment_meta_;
+    meta.set_id(new_segment_id);
+    if (compact_task.filter_) {
+      // Only a purging merge excludes every tombstone in the snapshot.
+      // Count inside the final bounds, including holes from earlier merges.
+      meta.set_compacted_deletes(
+          compact_snapshot->range_count(meta.min_doc_id(), meta.max_doc_id()));
+    }
 
-    auto new_segment =
-        Segment::Open(path_, *schema_, *compact_task.output_segment_meta_,
-                      id_map_, delete_store_, version_manager_,
-                      SegmentOptions{true, options_.enable_mmap_});
+    auto new_segment = Segment::Open(
+        path_, *schema_, meta, id_map_, delete_store_, version_manager_,
+        SegmentOptions{true, options_.enable_mmap_});
     if (!new_segment.has_value()) {
       return new_segment.error();
     }
@@ -2037,13 +2043,16 @@ void CollectionImpl::prepare_query_internal_ids() {
   for (const auto &field : schema_->vector_fields()) {
     if (!field->is_dense_vector()) continue;
     if (read_only_filters_.empty()) {
-      // Resolve once for all dense fields. Count deletions against the
-      // physical global IDs, then pass a segment-local filter to the index.
-      const auto deleted = delete_store_->make_filter();
+      // The read-only snapshot fixes both the segment bounds and the bitmap.
+      // Resolve once for all dense fields without scanning physical row IDs.
+      const bool has_deletes = !delete_store_->empty();
       read_only_filters_.reserve(read_only_segments_.size());
       for (const auto &segment : read_only_segments_) {
+        const auto meta = segment->meta();
         const bool needs_filter =
-            deleted && segment->doc_count(deleted) < segment->doc_count();
+            has_deletes && !delete_store_->range_is_clean(
+                               meta->min_doc_id(), meta->max_doc_id(),
+                               meta->compacted_deletes());
         read_only_filters_.push_back(needs_filter ? segment->get_filter()
                                                   : nullptr);
       }

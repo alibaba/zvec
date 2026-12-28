@@ -4513,12 +4513,11 @@ class PersistedDeletionFilter final : public Segment::DeletionFilter {
       : doc_ids_(std::move(doc_ids)),
         delete_store_(std::move(delete_store)),
         min_id_(meta.min_doc_id()),
-        max_id_(meta.max_doc_id()) {}
+        max_id_(meta.max_doc_id()),
+        compacted_deletes_(meta.compacted_deletes()) {}
 
   bool range_is_clean() const override {
-    // Compaction can leave holes. Only a zero count proves the segment clean.
-    return min_id_ <= max_id_ &&
-           delete_store_->range_count(min_id_, max_id_) == 0;
+    return delete_store_->range_is_clean(min_id_, max_id_, compacted_deletes_);
   }
 
   // Requires a fixed-width uint64 column with one raw span per chunk.
@@ -4629,6 +4628,7 @@ class PersistedDeletionFilter final : public Segment::DeletionFilter {
   const std::shared_ptr<const DeleteStore> delete_store_;
   const uint64_t min_id_;
   const uint64_t max_id_;
+  const uint64_t compacted_deletes_;
 };
 
 }  // namespace

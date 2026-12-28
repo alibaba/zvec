@@ -55,9 +55,8 @@ class Segment {
   class DeletionFilter : public IndexFilter {
    public:
     using Ptr = std::shared_ptr<DeletionFilter>;
-    // True when no deletion falls in the segment's global ID range. Only valid
-    // while that range cannot change, so only sealed read state may create a
-    // DeletionFilter.
+    // True when no retained row is deleted. Tombstones for rows removed
+    // during compaction can still fall inside the sealed segment's range.
     virtual bool range_is_clean() const = 0;
   };
 

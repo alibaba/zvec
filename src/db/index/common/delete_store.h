@@ -182,6 +182,14 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
     return bitmap_.range_cardinality(min_doc_id, max_doc_id);
   }
 
+  // The bitmap only grows. For a fixed segment, any increase over its
+  // checkpointed compaction count may represent a newly deleted row.
+  bool range_is_clean(uint64_t min_doc_id, uint64_t max_doc_id,
+                      uint64_t compacted_deletes) const {
+    return min_doc_id <= max_doc_id &&
+           range_count(min_doc_id, max_doc_id) == compacted_deletes;
+  }
+
   const std::string &collection_name() const {
     return collection_name_;
   }

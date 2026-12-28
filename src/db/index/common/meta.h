@@ -21,6 +21,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <utility>
 #include <vector>
 #include "db/common/constants.h"
 #include "db/common/utils.h"
@@ -193,6 +194,16 @@ class SegmentMeta {
     return id_;
   }
 
+  // Tombstones in [min_doc_id(), max_doc_id()] whose rows were physically
+  // removed. Older manifests and merges that retain deleted rows use zero.
+  uint64_t compacted_deletes() const {
+    return compacted_deletes_;
+  }
+
+  void set_compacted_deletes(uint64_t count) {
+    compacted_deletes_ = count;
+  }
+
   void add_persisted_block(const BlockMeta &block) {
     persisted_blocks_.push_back(block);
   }
@@ -204,6 +215,7 @@ class SegmentMeta {
   // Swaps mutable block metadata without touching immutable id_, avoiding data
   // races with lock-free readers of Segment::id().
   void swap_block_meta(SegmentMeta &other) noexcept {
+    std::swap(compacted_deletes_, other.compacted_deletes_);
     persisted_blocks_.swap(other.persisted_blocks_);
     writing_forward_block_.swap(other.writing_forward_block_);
     indexed_vector_fields_.swap(other.indexed_vector_fields_);
@@ -372,6 +384,7 @@ class SegmentMeta {
  public:
   bool operator==(const SegmentMeta &other) const {
     return id_ == other.id_ && persisted_blocks_ == other.persisted_blocks_ &&
+           compacted_deletes_ == other.compacted_deletes_ &&
            writing_forward_block_ == other.writing_forward_block_ &&
            indexed_vector_fields_ == other.indexed_vector_fields_;
   }
@@ -383,7 +396,8 @@ class SegmentMeta {
   std::string to_string() const {
     std::ostringstream oss;
     oss << "SegmentMeta{"
-        << "id:" << id_ << ",persisted_blocks:[";
+        << "id:" << id_ << ",compacted_deletes:" << compacted_deletes_
+        << ",persisted_blocks:[";
 
     for (size_t i = 0; i < persisted_blocks_.size(); ++i) {
       if (i > 0) oss << ",";
@@ -414,6 +428,8 @@ class SegmentMeta {
     std::ostringstream oss;
     oss << indent(indent_level) << "SegmentMeta{\n"
         << indent(indent_level + 1) << "id: " << id_ << ",\n"
+        << indent(indent_level + 1)
+        << "compacted_deletes: " << compacted_deletes_ << ",\n"
         << indent(indent_level + 1) << "persisted_blocks: [\n";
 
     for (size_t i = 0; i < persisted_blocks_.size(); ++i) {
@@ -451,6 +467,7 @@ class SegmentMeta {
 
  private:
   SegmentID id_{0};
+  uint64_t compacted_deletes_{0};
   std::vector<BlockMeta> persisted_blocks_;
   std::optional<BlockMeta> writing_forward_block_;
   std::set<std::string> indexed_vector_fields_;
