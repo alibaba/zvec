@@ -881,6 +881,9 @@ Status SegmentHelper::MergeWithOptionalReuse(
 
 Status SegmentHelper::BindRawVectorProvider(
     FieldSchema &field, const VectorColumnIndexer::Ptr &raw) {
+  // Older schemas can contain HNSW + RABITQ without a dedicated streamer.
+  if (field.index_type() == IndexType::HNSW)
+    return field.index_params()->validate();
   auto params =
       std::dynamic_pointer_cast<HnswRabitqIndexParams>(field.index_params());
   if (!params) return Status::OK();

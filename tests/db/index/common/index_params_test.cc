@@ -79,6 +79,13 @@ TEST(IndexParamsTest, VectorIndexParamsBase) {
   EXPECT_EQ(flat_params.quantize_type(), QuantizeType::INT8);
 }
 
+TEST(IndexParamsTest, HnswRequiresDedicatedRabitqParams) {
+  HnswIndexParams params(MetricType::L2, 16, 200, QuantizeType::RABITQ);
+  auto status = params.validate();
+  EXPECT_FALSE(status.ok());
+  EXPECT_NE(status.message().find("HNSW_RABITQ"), std::string::npos);
+}
+
 TEST(IndexParamsTest, HnswIndexParams) {
   // Test constructor
   HnswIndexParams params(MetricType::COSINE, 20, 150, QuantizeType::INT4, true,

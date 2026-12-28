@@ -907,11 +907,22 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_shared<IvfRabitqIndexParams>(MetricType::IP, 32, 7, 0),
         IndexType::IVF_RABITQ}));
 
-TEST_F(SegmentHelperTest, LegacyRabitqFlatDoesNotHideReplayedRows) {
+class LegacyRabitqFlatTest : public SegmentHelperTest,
+                             public testing::WithParamInterface<IndexType> {};
+
+TEST_P(LegacyRabitqFlatTest, DoesNotHideReplayedRows) {
   CollectionSchema schema(col_name);
-  schema.add_field(std::make_shared<FieldSchema>(
-      "v", DataType::VECTOR_FP32, 128, false,
-      std::make_shared<HnswRabitqIndexParams>(MetricType::IP)));
+  IndexParams::Ptr index;
+  if (GetParam() == IndexType::FLAT) {
+    index =
+        std::make_shared<FlatIndexParams>(MetricType::IP, QuantizeType::RABITQ);
+  } else if (GetParam() == IndexType::IVF_RABITQ) {
+    index = std::make_shared<IvfRabitqIndexParams>(MetricType::IP);
+  } else {
+    index = std::make_shared<HnswRabitqIndexParams>(MetricType::IP);
+  }
+  schema.add_field(std::make_shared<FieldSchema>("v", DataType::VECTOR_FP32,
+                                                 128, false, index));
   auto vm = create_version_manager(schema);
   vm->set_enable_mmap(write_options().enable_mmap_);
   auto seg = test::TestHelper::CreateSegmentWithDoc(
@@ -956,7 +967,7 @@ TEST_F(SegmentHelperTest, LegacyRabitqFlatDoesNotHideReplayedRows) {
 
   vector_column_params::QueryParams params;
   params.topk = 2;
-  params.query_params = std::make_shared<HnswRabitqQueryParams>();
+  params.query_params = std::make_shared<FlatQueryParams>();
   for (auto phase : {"after WAL replay", "after flush and reopen"}) {
     SCOPED_TRACE(phase);
     auto opened = Segment::Open(col_path, schema, meta, id_map, delete_store,
@@ -970,10 +981,18 @@ TEST_F(SegmentHelperTest, LegacyRabitqFlatDoesNotHideReplayedRows) {
     EXPECT_EQ(ids[1], 0);
     ASSERT_TRUE(opened.value()->flush().ok());
     meta = *opened.value()->meta();
+    // Older readers prefer any published qindex, even an incomplete one.
+    for (const auto &block : meta.persisted_blocks()) {
+      EXPECT_NE(BlockType::VECTOR_INDEX_QUANTIZE, block.type());
+    }
     EXPECT_EQ(meta.writing_forward_block()->id(), kWritingId + 2);
     EXPECT_FALSE(FileHelper::FileExists(stale));
   }
 }
+INSTANTIATE_TEST_SUITE_P(Rabitq, LegacyRabitqFlatTest,
+                         testing::Values(IndexType::FLAT,
+                                         IndexType::HNSW_RABITQ,
+                                         IndexType::IVF_RABITQ));
 #endif
 
 TEST_F(SegmentHelperTest, CompactTask_FilterMultiSegmentsRegression) {

@@ -2394,12 +2394,8 @@ CombinedVectorColumnIndexer::Ptr SegmentImpl::get_quant_combined_vector_indexer(
   auto vector_index_params =
       std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
   MetricType metric_type = vector_index_params->metric_type();
-  // A legacy RaBitQ writer may have a second Flat that excludes newer rows.
-  // Until Optimize builds the target index, only the primary Flat is complete.
-  const auto quantizer = vector_index_params->quantize_type();
-  const bool is_quantized =
-      !indexers.empty() && (segment_detail::WritesQuantizedFlat(quantizer) ||
-                            segment_meta_->vector_indexed(field_name));
+  // Until Optimize builds a trained index, search the writer's Flat blocks.
+  const bool is_quantized = !indexers.empty();
   if (!is_quantized) {
     indexers = normal_indexers;
   }
@@ -5929,6 +5925,14 @@ Status SegmentImpl::load_vector_index_blocks() {
                   vector_index_params->flat_data_type())));
         }
       } else {
+        // Legacy RaBitQ writers published a Flat .qindex before training.
+        // It can omit newer rows. FLAT fields are marked indexed at creation
+        // and never have a trained RaBitQ index.
+        if (vector_index_params->quantize_type() == QuantizeType::RABITQ &&
+            (vector_index_params->type() == IndexType::FLAT ||
+             !segment_meta_->vector_indexed(column))) {
+          continue;
+        }
         if (!segment_meta_->vector_indexed(column)) {
           new_field_params.set_index_params(MakeDefaultQuantVectorIndexParams(
               vector_index_params->metric_type(),
@@ -6394,6 +6398,14 @@ Status SegmentImpl::finish_memory_components(
     vector_targets.reserve(memory_vector_indexers_.size());
   }
   for (auto &[column_name, indexer] : memory_vector_indexers_) {
+    // Retire legacy .qindex references skipped by load_vector_index_blocks()
+    // in the same checkpoint as the appended rows. An older reader otherwise
+    // prefers the incomplete index. Leave files owned by prior versions alone.
+    if (!quant_vector_indexers_.count(column_name) &&
+        !get_persist_block_metas(BlockType::VECTOR_INDEX_QUANTIZE, column_name)
+             .empty()) {
+      next_meta.remove_vector_persisted_block(column_name, true);
+    }
     auto block_id = memory_vector_block_ids_.at(column_name);
     next_meta.add_persisted_block(BlockMeta{block_id,
                                             BlockType::VECTOR_INDEX,

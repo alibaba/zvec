@@ -98,6 +98,11 @@ Status VectorIndexParams::validate() const {
         "VECTOR_UINT8 Flat reference storage only supports L2 metric; got ",
         MetricTypeCodeBook::AsString(metric_type_));
   }
+  if (type_ == IndexType::HNSW && quantize_type_ == QuantizeType::RABITQ) {
+    return Status::InvalidArgument(
+        "HNSW index does not support RABITQ quantization; use the dedicated "
+        "HNSW_RABITQ index instead");
+  }
   if (quantize_type_ == QuantizeType::PQ) {
     if (type_ != IndexType::IVF && type_ != IndexType::HNSW) {
       return Status::InvalidArgument(
