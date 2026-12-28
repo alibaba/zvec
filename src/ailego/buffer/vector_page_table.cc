@@ -2614,9 +2614,10 @@ bool VecBufferPool::read_range_bypass(size_t file_offset, size_t length,
     }
     int read_fd = buffered_tail ? meta_fd_ : fd_;
     if (!writable_ && !direct_destination &&
-        (!cache_enabled() || PrepareReadScratch(scratch, 1) == 0)) {
+        (!cache_enabled() || !scratch.try_resize(kVectorPageSize))) {
       // The buffered descriptor was verified against the data descriptor
-      // when opening. A read-only copy needs no aligned workspace here.
+      // when opening. A read-only copy can use it without waiting for
+      // optional alignment scratch while the caller holds its workspace.
       read_fd = meta_fd_;
       direct_destination = true;
     }
