@@ -175,10 +175,15 @@ int IVFBuilder::RandomAccessIndexHolder::prepare_snapshot(
     return IndexError_Overflow;
   // The copied rows and keys survive both label assignment and dump.
   const size_t payload = count * (bytes + sizeof(uint64_t));
-  const size_t table =
-      ailego::BudgetedAllocator<IVFBuildRecords::Record>::charge_bytes(count);
-  if (table > SIZE_MAX / 2) return IndexError_Overflow;
-  if (KeepSnapshotResident(payload, 2 * table, dump_workspace))
+  // Only single-run label and key tables stay resident on this paged path.
+  // For larger tables dump_workspace already covers the minimum buffered
+  // merge page and key batch. Extra I/O windows are admitted at use time.
+  using Record = IVFBuildRecords::Record;
+  const size_t pending_bytes =
+      count <= IVFBuildRecords::kRunSize
+          ? 2 * ailego::BudgetedAllocator<Record>::charge_bytes(count)
+          : 0;
+  if (KeepSnapshotResident(payload, pending_bytes, dump_workspace))
     return reserve(count, true);
   const int ret = TemporaryBufferStorage::CreateWithDefault(prefix, "ivf-input",
                                                             payload, &storage_);

@@ -283,6 +283,58 @@ TEST_F(SharedBuildInputTest, IvfMergeFitsSmallBudgetAcrossSortRunBoundary) {
   }
 }
 
+TEST_F(SharedBuildInputTest, IvfSnapshotExcludesSpilledLabelAndKeyTables) {
+  using namespace core_interface;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr uint32_t dim = 2, count = 32768, hole = 5;
+  // A retained hole rules out ordinal reads. Decoding FP16 also rules out
+  // borrowing stable input pointers, so the merge needs a 512 KiB snapshot.
+  auto source = build_flat_source(
+      directory_ / "snapshot.flat", dim, hole, 1.f, mmap, false, true,
+      std::make_shared<QuantizerParam>(QuantizerType::kFP16));
+  for (uint32_t id = hole + 1; id < count; ++id) {
+    const auto row = make_row(dim, id, 1.f);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, source->flush());
+  auto param = IVFIndexParamBuilder()
+                   .with_data_type(DataType::DT_FP32)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_dimension(dim)
+                   .with_n_list(1)
+                   .with_n_iters(1)
+                   .build();
+  // The old snapshot decision failed at 1,024 KiB on Linux arm64 and at
+  // 1,536 KiB on macOS arm64, between two successful budgets.
+  for (size_t kib : {1024u, 1472u, 1536u, 1600u}) {
+    SCOPED_TRACE(kib);
+    const auto dst = ailego::FileHelper::PathToUtf8(
+        directory_ / (std::to_string(kib) + ".ivf"));
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_TRUE(target);
+    ASSERT_EQ(0, target->open(dst, {bp, true}));
+    {
+      ailego::MemoryReservation filler;
+      reserve_all_except(&filler, kib << 10);
+      ASSERT_EQ(0, target->merge({source}, {}));
+    }
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, target->open(dst, {bp, false, true}));
+    ASSERT_EQ(count, target->get_doc_count());
+    for (uint32_t id : {hole - 1, hole, hole + 1, count - 1}) {
+      VectorDataBuffer actual;
+      ASSERT_EQ(0, target->fetch(id, &actual));
+      auto expected =
+          id == hole ? std::vector<float>(dim, 0.f) : make_row(dim, id, 1.f);
+      EXPECT_EQ(as_bytes(expected),
+                std::get<DenseVectorBuffer>(actual.vector_buffer).data);
+    }
+    ASSERT_EQ(0, target->close());
+  }
+  ASSERT_EQ(0, source->close());
+}
+
 TEST_F(SharedBuildInputTest, IvfMergeFitsBothSidesOfFormerWriterBoundary) {
   using namespace core_interface;
   constexpr auto bp = StorageOptions::StorageType::kBufferPool;
