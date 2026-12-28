@@ -346,6 +346,14 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
 
   ret = entity_.open(stg, max_index_size_, check_crc_enabled_);
   if (ret != 0) return ret;
+  AILEGO_DEFER([&] {
+    if (state_ != STATE_OPENED) {
+      entity_.close();
+      stats_.clear();
+      reformer_.reset();
+      uses_buffer_pool_ = false;
+    }
+  });
   uses_buffer_pool_ = stg->vec_buffer_pool() != nullptr;
   if (pending && entity_.doc_cnt() != 0) return IndexError_InvalidFormat;
   if (reformer_ && reformer_->ex_bits() != entity_.ex_bits())
@@ -466,9 +474,16 @@ int HnswRabitqStreamer::train(IndexHolder::Pointer holder) {
 
 int HnswRabitqStreamer::persist_model(const IndexStorage::Pointer &storage,
                                       RabitqReformer &model) {
+  const auto &params = meta_.streamer_params();
+  auto clusters = params.get_as_int32(PARAM_RABITQ_NUM_CLUSTERS);
+  const auto samples = params.get_as_int32(PARAM_RABITQ_SAMPLE_COUNT);
+  if (clusters < 0 || samples < 0) return IndexError_InvalidArgument;
+  if (!clusters) clusters = core_interface::kDefaultHnswRabitqNumClusters;
+  if (samples) clusters = std::min(clusters, samples);
+
   auto trained = meta_;
   trained.mutable_attributes()->erase(kHnswRabitqPendingModel);
-  int ret = model.dump(storage, /*reuse_pending_segment=*/true);
+  int ret = model.dump(storage, clusters);
   if (ret != 0) return ret;
   ret = entity_.set_index_meta(trained);
   if (ret != 0) return ret;

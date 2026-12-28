@@ -116,36 +116,48 @@ TEST_F(HnswRabitqStreamerTest, TrainedModelsAreLocalToOneFile) {
 }
 
 TEST_F(HnswRabitqStreamerTest, RetryInterruptedModelAndRestoreConfiguration) {
-  auto holder = make_shared<MultiPassIndexProvider<IndexMeta::DT_FP32>>(dim);
-  for (size_t i = 0; i < 8; ++i) {
-    NumericalVector<float> vec(dim);
-    for (size_t j = 0; j < dim; ++j) vec[j] = static_cast<float>(i + j);
+  constexpr size_t dimension = 64;
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  using Provider = MultiPassIndexProvider<IndexMeta::DT_FP32>;
+  auto holder = make_shared<Provider>(dimension);
+  auto first = make_shared<Provider>(dimension);
+  for (size_t i = 0; i < 32; ++i) {
+    NumericalVector<float> vec(dimension);
+    for (size_t j = 0; j < dimension; ++j) vec[j] = static_cast<float>(i + j);
+    if (i == 0) {
+      ASSERT_TRUE(first->emplace(i, vec));
+    }
     ASSERT_TRUE(holder->emplace(i, vec));
   }
   auto storage = make_shared<LayoutTestStorage>();
+  storage->physical_page = 4096;
   IndexStreamer::Pointer streamer = make_shared<HnswRabitqStreamer>(holder);
   ailego::Params params;
-  params.set(PARAM_HNSW_RABITQ_GENERAL_DIMENSION, dim);
-  params.set(PARAM_RABITQ_NUM_CLUSTERS, 1U);
-  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  params.set(PARAM_HNSW_RABITQ_GENERAL_DIMENSION, dimension);
+  params.set(PARAM_RABITQ_NUM_CLUSTERS, 16U);
+  params.set(PARAM_RABITQ_TOTAL_BITS, 4U);
+  ASSERT_EQ(0, streamer->init(meta, params));
   ASSERT_EQ(0, streamer->open(storage));
   // Fail after append has reserved the model segment, before its first write.
   storage->unreadable = true;
-  EXPECT_EQ(IndexError_ReadData, streamer->train(holder));
+  EXPECT_EQ(IndexError_ReadData, streamer->train(first));
   ASSERT_TRUE(storage->has(RABITQ_CONVERTER_SEG_ID));
   storage->unreadable = false;
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, streamer->cleanup());
 
-  params.set(PARAM_RABITQ_NUM_CLUSTERS, 4U);
-  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  // A retry with more rows can produce more centroids than the first attempt.
+  params.set(PARAM_RABITQ_NUM_CLUSTERS, 1U);
+  params.set(PARAM_RABITQ_TOTAL_BITS, 5U);
+  ASSERT_EQ(0, streamer->init(meta, params));
   ASSERT_EQ(0, streamer->open(storage));
   auto segment = storage->segments.at(RABITQ_CONVERTER_SEG_ID);
   segment->fail_write = true;
   EXPECT_EQ(IndexError_WriteData, streamer->train(holder));
   segment->fail_write = false;
-  for (uint32_t expected : {1U, 4U}) {
-    if (expected == 4) {
+  for (uint32_t expected : {16U, 1U}) {
+    if (expected == 1) {
       storage = make_shared<LayoutTestStorage>();
       ASSERT_EQ(0, streamer->open(storage));
     }
@@ -154,8 +166,39 @@ TEST_F(HnswRabitqStreamerTest, RetryInterruptedModelAndRestoreConfiguration) {
     ASSERT_EQ(sizeof(header), storage->get(RABITQ_CONVERTER_SEG_ID)
                                   ->fetch(0, &header, sizeof(header)));
     EXPECT_EQ(expected, header.num_clusters);
+    EXPECT_EQ(expected == 16 ? 3U : 4U, header.ex_bits);
     ASSERT_EQ(0, streamer->close());
   }
+}
+
+TEST_F(HnswRabitqStreamerTest, RetryOpenAfterInjectedModelWriteFails) {
+  auto holder = make_shared<MultiPassIndexProvider<IndexMeta::DT_FP32>>(dim);
+  NumericalVector<float> vec(dim);
+  for (size_t j = 0; j < dim; ++j) vec[j] = static_cast<float>(j);
+  ASSERT_TRUE(holder->emplace(0, vec));
+  auto storage = make_shared<LayoutTestStorage>();
+  auto rabitq = make_shared<HnswRabitqStreamer>(holder);
+  IndexStreamer::Pointer streamer = rabitq;
+  ailego::Params params;
+  params.set(PARAM_HNSW_RABITQ_GENERAL_DIMENSION, dim);
+  params.set(PARAM_RABITQ_NUM_CLUSTERS, 1U);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  ASSERT_EQ(0, streamer->close());
+
+  RabitqConverter converter;
+  ASSERT_EQ(0, converter.init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, converter.train(holder));
+  IndexReformer::Pointer model;
+  ASSERT_EQ(0, converter.to_reformer(&model));
+  rabitq->set_reformer(model);
+  ASSERT_EQ(0, storage->append(RABITQ_CONVERTER_SEG_ID, 4096));
+  auto segment = storage->segments.at(RABITQ_CONVERTER_SEG_ID);
+  segment->fail_write = true;
+  EXPECT_EQ(IndexError_WriteData, streamer->open(storage));
+  segment->fail_write = false;
+  ASSERT_EQ(0, streamer->open(storage));
+  ASSERT_EQ(0, streamer->close());
 }
 
 TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {

@@ -382,7 +382,7 @@ int RabitqReformer::dump(const IndexDumper::Pointer &dumper) {
 }
 
 int RabitqReformer::dump(const IndexStorage::Pointer &storage,
-                         bool reuse_pending_segment) {
+                         size_t pending_clusters) {
   if (!storage) {
     LOG_ERROR("Null storage");
     return IndexError_InvalidArgument;
@@ -405,12 +405,14 @@ int RabitqReformer::dump(const IndexStorage::Pointer &storage,
   size_t rotator_size = impl_->rotator->dump_bytes();
   size_t data_size =
       header_size + rotated_centroids_size + centroids_size + rotator_size;
-  size_t total_size = align_size(data_size);
-
-  // A failed first training attempt can leave a partially written segment.
-  // Only a target whose metadata still marks the model pending can reuse it.
-  if (!reuse_pending_segment || !storage->has(RABITQ_CONVERTER_SEG_ID)) {
-    int ret = storage->append(RABITQ_CONVERTER_SEG_ID, total_size);
+  if (!pending_clusters || !storage->has(RABITQ_CONVERTER_SEG_ID)) {
+    // Segment capacity is fixed at append. A retry with more samples may
+    // produce more centroids than the interrupted first merge.
+    const size_t clusters = std::max(pending_clusters, impl_->num_clusters);
+    const size_t capacity =
+        header_size + rotator_size +
+        clusters * (impl_->dimension + impl_->padded_dim) * sizeof(float);
+    int ret = storage->append(RABITQ_CONVERTER_SEG_ID, align_size(capacity));
     if (ret != 0) {
       LOG_ERROR("Failed to append segment %s, ret=%d",
                 RABITQ_CONVERTER_SEG_ID.c_str(), ret);
