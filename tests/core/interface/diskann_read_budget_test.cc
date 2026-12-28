@@ -1302,6 +1302,89 @@ TEST_P(DiskAnnReadBudgetTest, FetchReleasesWorkspaceBeforeSearch) {
   EXPECT_EQ(expected, std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
 }
 
+TEST_P(DiskAnnReadBudgetTest, ReusedContextYieldsPriorSearchWorkspace) {
+  if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
+  constexpr size_t dimension = 2048;
+  const auto path = (directory_ / "switch.index").string();
+  const auto param = parameters(false, dimension);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const StorageOptions options{GetParam(), false, true};
+  const VectorData input{DenseVector{rows.data() + 4 * dimension}};
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  // No retry is allowed. A filter may already have observed the first attempt.
+  struct Run {
+    SearchResult result;
+    std::vector<uint64_t> visits;
+  };
+  enum Mode { Linear, Graph, Filtered, Keys };
+  const auto search = [&](Mode mode, Run &run) {
+    auto query = std::make_shared<DiskAnnQueryParam>();
+    query->topk = mode == Graph ? 1 : 256;
+    query->list_size = mode == Filtered ? 256 : 48;
+    query->is_linear = mode == Linear;
+    if (mode == Keys) {
+      query->bf_pks = std::make_shared<std::vector<uint64_t>>();
+      for (uint64_t key = 0; key < kDocs; ++key) query->bf_pks->push_back(key);
+    }
+    query->filter = std::make_shared<IndexFilter>();
+    query->filter->set([&](uint64_t key) {
+      run.visits.push_back(key);
+      return mode == Filtered && key != 4;
+    });
+    return index->search(input, query, &run.result);
+  };
+
+  std::array<Run, 4> expected;
+  for (auto mode : {Linear, Graph, Filtered, Keys}) {
+    ASSERT_EQ(0, index->open(path, options));
+    ASSERT_EQ(0, search(mode, expected[mode]));
+    if (mode == Filtered) {
+      ASSERT_LE(expected[mode].result.doc_list_.size(), 1u);
+    } else {
+      ASSERT_EQ(mode == Graph ? 1u : 256u,
+                expected[mode].result.doc_list_.size());
+    }
+    ASSERT_EQ(0, index->close());
+  }
+  // Keep the worker, index and reservation alive across the entire sequence.
+  // Equal Top-K does not imply equal memory demand when the filter changes.
+  for (bool cached : {false, true}) {
+    SCOPED_TRACE(cached);
+    if (cached) {
+      ASSERT_EQ(0, index->open(path, options));
+    } else {
+      ASSERT_NO_FATAL_FAILURE(OpenWithoutPageTable(index, path));
+    }
+    constexpr size_t room = 56UL << 10;
+    const size_t fixed = pool.metadata_used() + pool.external_used();
+    ASSERT_GT(pool.capacity(), fixed + room);
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.capacity() - fixed - room);
+    const auto timeouts = pool.stats().capacity_wait_timeouts;
+    for (auto mode :
+         {Linear, Graph, Graph, Linear, Linear, Filtered, Graph, Keys, Graph}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      Run actual;
+      ASSERT_EQ(0, search(mode, actual));
+      EXPECT_EQ(expected[mode].visits, actual.visits);
+      const auto &ref = expected[mode].result.doc_list_;
+      const auto &docs = actual.result.doc_list_;
+      ASSERT_EQ(ref.size(), docs.size());
+      for (size_t i = 0; i < docs.size(); ++i) {
+        EXPECT_EQ(ref[i].key(), docs[i].key());
+        EXPECT_EQ(ref[i].score(), docs[i].score());
+      }
+    }
+    EXPECT_EQ(timeouts, pool.stats().capacity_wait_timeouts);
+    ASSERT_EQ(0, index->close());
+    pressure.retain_at_most(0);
+    EXPECT_EQ(0u, pool.external_used());
+  }
+}
+
 TEST_P(DiskAnnReadBudgetTest, IdleContextsYieldToSerialWorkers) {
   if (GetParam() != StorageType::kBufferPool) GTEST_SKIP();
   constexpr size_t dimension = 2048;

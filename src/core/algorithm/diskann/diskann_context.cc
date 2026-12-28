@@ -44,6 +44,7 @@ DiskAnnContext::SearchResults::SearchResults(DiskAnnContext &context)
 
 DiskAnnContext::SearchResults::~SearchResults() {
   context_.staged_results_ = nullptr;
+  context_.dc_.release_query_scoring();
   if (committed_) {
     context_.release_result_scratch();
   } else {
@@ -85,13 +86,17 @@ void DiskAnnContext::clear_scratch(bool discard_slots) {
 void DiskAnnContext::release_result_scratch(bool discard_slots) {
   release_candidates();
   topk_heap_.clear();
-  // Keep small allocations for reuse when the context returns to the pool.
-  constexpr size_t kRetainedEntries = 256;
+  // The eviction queue cannot reclaim a context once the next search has
+  // checked it out. Only retain small arrays outside the shared pool.
   auto &entries = topk_heap_.mutable_container();
-  if (entries.capacity() > kRetainedEntries) {
+  const size_t retained =
+      entries.get_allocator().budget() == ailego::AllocationBudget::kWorkspace
+          ? 0
+          : 256;
+  if (entries.capacity() > retained) {
     std::decay_t<decltype(entries)>(entries.get_allocator()).swap(entries);
   }
-  if (discard_slots || candidate_vectors_.capacity() > kRetainedEntries) {
+  if (discard_slots || candidate_vectors_.capacity() > retained) {
     decltype(candidate_vectors_)(candidate_vectors_.get_allocator())
         .swap(candidate_vectors_);
   }

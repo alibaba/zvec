@@ -222,6 +222,16 @@ class DistCalculator {
     quant_code_scratch_.reserve(count * quant_code_size_);
   }
 
+  void release_query_scoring() {
+    if (quant_query_scratch_.get_allocator().budget() !=
+        ailego::AllocationBudget::kWorkspace)
+      return;
+    release_paged_scoring();
+    quant_dist_impl_ = {};
+    decltype(quant_query_scratch_)(quant_query_scratch_.get_allocator())
+        .swap(quant_query_scratch_);
+  }
+
   void release_paged_scoring(bool keep_small = false) {
     if (keep_small &&
         quant_code_scratch_.capacity() <= DiskAnnUtil::kSectorSize &&
