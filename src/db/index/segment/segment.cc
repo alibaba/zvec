@@ -6315,6 +6315,11 @@ Status SegmentImpl::recover() {
       if (!replay) {
         if (doc->get_operator() != Operator::DELETE) {
           wal_has_write = true;
+          // Reject an oversized row before replay applies earlier records.
+          // Pass 2 reserves again because the available budget can change.
+          ailego::MemoryReservation scalar_memory;
+          auto s = reserve_scalar_write(*doc, scalar_memory);
+          if (!s.ok()) return recovery_error(record_number, s);
         }
         if (fts_indexer_) {
           auto s = fts_indexer_->prepare_write(*doc);
