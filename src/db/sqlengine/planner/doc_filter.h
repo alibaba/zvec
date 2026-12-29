@@ -60,17 +60,18 @@ class DocFilter : public IndexFilter {
 
   bool is_filtered(uint64_t id) const override;
 
-  //! When invert cardinality <= \p ratio * doc_count, extract the ids and
-  //! clear invert_filter_ so the caller drives evaluation by ids instead of
-  //! bitmap-checking. Ratio is per-caller (vector vs FTS use different
-  //! GlobalConfig knobs) because per-candidate cost differs.
+  // Returns brute-force candidate local row IDs for the caller:
+  //   - std::nullopt: run normal index search
+  //   - empty vector: no surviving candidates; caller skips underlying index
+  //     search (e.g. zero-hit forward, inverted, or hybrid filter)
+  //   - non-empty vector: run brute-force search on the returned row IDs
+  // When invert cardinality <= `ratio * doc_count`, extracts the IDs and
+  // clears invert_filter_ so the caller drives evaluation by IDs instead of
+  // bitmap-checking. Ratio is per-caller (vector vs FTS use different
+  // GlobalConfig knobs) because per-candidate cost differs.
   std::optional<std::vector<uint64_t>> get_bf_by_keys_and_update(float ratio);
 
   bool empty() const;
-
-  bool all_filtered() const {
-    return all_filtered_;
-  }
 
   // Returns the first storage/evaluation error recorded inside is_filtered()
   // callbacks during search, or Status::OK() if none occurred.

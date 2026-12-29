@@ -291,62 +291,6 @@ CombinedVectorColumnIndexer::CombinedVectorColumnIndexer(
   min_doc_id_ = segment_meta.min_doc_id();
 }
 
-Status CombinedVectorColumnIndexer::validate_query_params(
-    const vector_column_params::QueryParams &query_params) const {
-  if (indexers_.empty()) {
-    return Status::OK();
-  }
-  const auto &q_params = query_params.query_params;
-  bool need_refine = false;
-  float scale_factor = 0.0f;
-  if (q_params && q_params->is_using_refiner()) {
-    if (normal_indexers_.size() != indexers_.size()) {
-      return Status::InvalidArgument(
-          "normal indexers size[", normal_indexers_.size(),
-          "] not match indexers size[", indexers_.size(), "]");
-    }
-    scale_factor = q_params->scale_factor();
-    need_refine = true;
-  }
-  for (size_t i = 0; i < indexers_.size(); ++i) {
-    const auto &indexer = indexers_[i];
-    if (!indexer) {
-      return Status::InvalidArgument("vector indexer is null");
-    }
-    if (!need_refine) {
-      auto s = indexer->validate_query_params(query_params);
-      if (!s.ok()) {
-        return s;
-      }
-      continue;
-    }
-    std::unique_ptr<vector_column_params::GroupByParams> group_by;
-    if (query_params.group_by) {
-      group_by = std::make_unique<vector_column_params::GroupByParams>(
-          query_params.group_by->group_topk, query_params.group_by->group_count,
-          query_params.group_by->group_by);
-    }
-    vector_column_params::QueryParams block_params{
-        query_params.data_type,
-        query_params.dimension,
-        query_params.topk,
-        nullptr,
-        query_params.fetch_vector,
-        query_params.query_params,
-        std::move(group_by),
-        {},
-        std::make_shared<vector_column_params::RefinerParam>(
-            vector_column_params::RefinerParam{scale_factor,
-                                               normal_indexers_[i]}),
-        query_params.extra_params};
-    auto s = indexer->validate_query_params(block_params);
-    if (!s.ok()) {
-      return s;
-    }
-  }
-  return Status::OK();
-}
-
 Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
     const vector_column_params::VectorData &vector_data,
     const vector_column_params::QueryParams &query_params) {

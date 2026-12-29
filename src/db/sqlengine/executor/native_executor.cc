@@ -39,28 +39,6 @@ namespace zvec::sqlengine {
 namespace cp = ::arrow::compute;
 namespace {
 
-class EmptyIndexResults final : public IndexResults {
- public:
-  size_t count() const override {
-    return 0;
-  }
-  IteratorUPtr create_iterator() override {
-    struct EmptyIter final : public Iterator {
-      idx_t doc_id() const override {
-        return INVALID_DOC_ID;
-      }
-      float score() const override {
-        return 0.0f;
-      }
-      void next() override {}
-      bool valid() const override {
-        return false;
-      }
-    };
-    return std::make_unique<EmptyIter>();
-  }
-};
-
 // Runs `tasks` in reverse-segment bounded windows of size <= pool->count().
 // On any submission or worker error, drains all submitted workers before
 // returning. Immediately passes each completed window's IndexResults to
@@ -226,41 +204,10 @@ Result<IndexResults::Ptr> NativeExecutor::recall_vector(
   query_params.dimension = vector_cond->dimension();
   query_params.query_params = vector_cond->query_params();
 
-  auto validate_before_empty = [&]() -> Status {
-    if (const auto &group_by = query_info->group_by(); group_by) {
-      vector_column_params::QueryParams check_params;
-      check_params.topk = query_params.topk;
-      check_params.data_type = query_params.data_type;
-      check_params.dimension = query_params.dimension;
-      check_params.query_params = query_params.query_params;
-      check_params.group_by =
-          std::make_unique<vector_column_params::GroupByParams>(
-              group_by->group_topk, group_by->group_count,
-              [](uint64_t) { return std::string{}; });
-      return vector_indexer->validate_query_params(check_params);
-    }
-    return vector_indexer->validate_query_params(query_params);
-  };
-
-  if (doc_filter && doc_filter->all_filtered()) {
-    auto valid = validate_before_empty();
-    if (!valid.ok()) {
-      return tl::make_unexpected(valid);
-    }
-    return std::make_shared<EmptyIndexResults>();
-  }
-
   IndexFilter::Ptr live_deletion;
   if (doc_filter) {
     auto brute_force_keys = doc_filter->get_bf_by_keys_and_update(bf_ratio);
     if (brute_force_keys) {
-      if (brute_force_keys->empty()) {
-        auto valid = validate_before_empty();
-        if (!valid.ok()) {
-          return tl::make_unexpected(valid);
-        }
-        return std::make_shared<EmptyIndexResults>();
-      }
       query_params.bf_pks.emplace_back(std::move(brute_force_keys.value()));
     }
     // Set filter after brute force check so unfiltered fast paths stay nullptr.
@@ -343,11 +290,6 @@ Result<IndexResults::Ptr> NativeExecutor::recall_fts(
   if (doc_filter) {
     if (auto bf_keys = doc_filter->get_bf_by_keys_and_update(bf_ratio)) {
       params.candidate_ids = std::move(bf_keys.value());
-    } else if (doc_filter->all_filtered()) {
-      // Pass an explicit empty candidate vector rather than returning early so
-      // FtsColumnIndexer::search() still performs query-level AST validation
-      // (e.g. rejecting root-level must_not) before short-circuiting on empty.
-      params.candidate_ids.emplace();
     }
     params.filter = doc_filter->empty() ? nullptr : doc_filter;
   } else {

@@ -84,36 +84,29 @@ int VamanaIndex::create_and_init_streamer(const BaseIndexParam &param) {
   return 0;
 }
 
-int VamanaIndex::_validate_search_param(
-    const BaseIndexQueryParam::Pointer &search_param) const {
+int VamanaIndex::_prepare_for_search(
+    const VectorData & /*vector_data*/,
+    const BaseIndexQueryParam::Pointer &search_param,
+    core::IndexContext::Pointer &context) {
   const auto &vamana_search_param =
       std::dynamic_pointer_cast<VamanaQueryParam>(search_param);
+
   if (ailego_unlikely(!vamana_search_param)) {
     LOG_ERROR("Invalid search param type, expected VamanaQueryParam");
     return core::IndexError_InvalidArgument;
   }
+
   if (search_param->group_by_param && search_param->group_by_param->group_by) {
     LOG_ERROR("group_by search is not supported for Vamana index");
     return core::IndexError_Unsupported;
   }
+
   if (vamana_search_param->ef_search == 0 ||
       vamana_search_param->ef_search > 2048) {
     LOG_ERROR(
         "ef_search must be greater than 0 and less than or equal to 2048.");
     return core::IndexError_Runtime;
   }
-  return 0;
-}
-
-int VamanaIndex::_prepare_for_search(
-    const VectorData & /*vector_data*/,
-    const BaseIndexQueryParam::Pointer &search_param,
-    core::IndexContext::Pointer &context) {
-  if (const int ret = _validate_search_param(search_param); ret != 0) {
-    return ret;
-  }
-  const auto vamana_search_param =
-      std::static_pointer_cast<VamanaQueryParam>(search_param);
 
   context->set_topk(vamana_search_param->topk);
   context->set_fetch_vector(vamana_search_param->fetch_vector);

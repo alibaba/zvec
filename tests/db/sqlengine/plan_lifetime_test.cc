@@ -1219,15 +1219,19 @@ TEST(PlanLifetimeTest,
   }
 }
 
-TEST(PlanLifetimeTest, AllFilteredVectorQueryStillValidatesQueryParams) {
-  ScopedTempDir dir("all_filtered_param_validation_test");
+TEST(PlanLifetimeTest, ZeroHitFilterReusesEmptyBfCandidates) {
+  ScopedTempDir dir("zero_hit_empty_bf_test");
   ASSERT_TRUE(dir.ok());
 
-  CollectionSchema schema("hnsw_param_validation");
+  CollectionSchema schema("hnsw_zero_hit_empty_bf");
   ASSERT_TRUE(schema
                   .add_field(std::make_shared<FieldSchema>(
                       "tag", DataType::INT32, false,
                       std::make_shared<InvertIndexParams>(true)))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "score_val", DataType::INT32, false))
                   .ok());
   ASSERT_TRUE(schema
                   .add_field(std::make_shared<FieldSchema>(
@@ -1245,6 +1249,7 @@ TEST(PlanLifetimeTest, AllFilteredVectorQueryStillValidatesQueryParams) {
     Doc d;
     d.set_pk("doc_" + std::to_string(i));
     d.set<int32_t>("tag", 1);
+    d.set<int32_t>("score_val", i);
     d.set<std::vector<float>>("vec", {static_cast<float>(i), 0.0f, 0.0f, 0.0f});
     docs.push_back(std::move(d));
   }
@@ -1257,33 +1262,33 @@ TEST(PlanLifetimeTest, AllFilteredVectorQueryStillValidatesQueryParams) {
   const std::string raw_qvec(reinterpret_cast<const char *>(qvec.data()),
                              qvec.size() * sizeof(float));
 
-  // Passing base QueryParams(IndexType::HNSW) instead of HnswQueryParams must
-  // fail identically whether the filter matches documents or filters all out.
-  for (const std::string &filter : {"tag = 1", "tag = 999"}) {
-    SCOPED_TRACE(filter);
+  // Passing base QueryParams(IndexType::HNSW) still fails on matching queries.
+  {
     SearchQuery q;
     q.topk_ = 4;
-    q.filter_ = filter;
+    q.filter_ = "tag = 1";
     q.target_.field_name_ = "vec";
     q.target_.set_vector(raw_qvec);
     q.target_.query_params_ = std::make_shared<QueryParams>(IndexType::HNSW);
     auto res = col->query(q);
-    EXPECT_FALSE(res.has_value())
-        << "Expected invalid base QueryParams to be rejected for filter: "
-        << filter;
+    EXPECT_FALSE(res.has_value());
   }
 
-  // Valid HnswQueryParams with zero-hit filter still succeeds with empty
-  // result.
-  SearchQuery valid_q;
-  valid_q.topk_ = 4;
-  valid_q.filter_ = "tag = 999";
-  valid_q.target_.field_name_ = "vec";
-  valid_q.target_.set_vector(raw_qvec);
-  valid_q.target_.query_params_ = std::make_shared<HnswQueryParams>(32);
-  auto valid_res = col->query(valid_q);
-  ASSERT_TRUE(valid_res.has_value()) << valid_res.error().message();
-  EXPECT_TRUE(valid_res.value().empty());
+  // Zero-hit inverted, pure-forward, and hybrid filters all short-circuit via
+  // empty BF candidates and return an empty result cleanly.
+  for (const char *filter :
+       {"tag = 999", "score_val = 999", "tag = 1 and score_val = 999"}) {
+    SCOPED_TRACE(filter);
+    SearchQuery valid_q;
+    valid_q.topk_ = 4;
+    valid_q.filter_ = filter;
+    valid_q.target_.field_name_ = "vec";
+    valid_q.target_.set_vector(raw_qvec);
+    valid_q.target_.query_params_ = std::make_shared<HnswQueryParams>(32);
+    auto valid_res = col->query(valid_q);
+    ASSERT_TRUE(valid_res.has_value()) << valid_res.error().message();
+    EXPECT_TRUE(valid_res.value().empty());
+  }
 
   ASSERT_TRUE(col->close().ok());
 }
@@ -5279,7 +5284,8 @@ TEST(PlanLifetimeTest, SegmentPlannerAndMultiBatchArrowBindReuse) {
   }
 }
 
-TEST(PlanLifetimeTest, ZeroHitForwardFilterPreservesVectorRequestValidation) {
+TEST(PlanLifetimeTest,
+     ZeroHitForwardFilterReturnsEmptyBfKeysAndSkipsVectorSearch) {
   auto make_qvec = []() {
     const std::vector<float> v{1.f, 0.f, 0.f, 0.f};
     return std::string(reinterpret_cast<const char *>(v.data()),
@@ -5324,27 +5330,51 @@ TEST(PlanLifetimeTest, ZeroHitForwardFilterPreservesVectorRequestValidation) {
         std::make_shared<ScopedTempDir>(std::move(tmp)), std::move(col)};
   };
 
-  // 1. Optimized FLAT: negative refine scale & GroupBy+refiner rejected on both
-  // matching (`category = 0`) and zero-hit unindexed (`category = 999`) filter.
+  // 1. Direct DocFilter check: pure-forward zero-hit returns an empty vector
+  // (skip search), while matching forward returns std::nullopt (normal search).
+  {
+    auto seg = std::make_shared<MockSegment>();
+    auto qinfo = std::make_shared<QueryInfo>();
+    static const FieldSchema id_schema("id", DataType::INT32, false);
+    qinfo->add_forward_filter_schema_ptr("id", &id_schema);
+
+    auto zero_expr = std::make_unique<arrow::compute::Expression>(
+        arrow::compute::greater(arrow::compute::field_ref("id"),
+                                arrow::compute::literal(int32_t{999999})));
+    DocFilter zero_df(seg, qinfo, std::move(zero_expr),
+                      ForwardFilterMode::kPrecomputed);
+    ASSERT_TRUE(zero_df.compute_filter(0.1f).ok());
+    auto zero_bf = zero_df.get_bf_by_keys_and_update(0.1f);
+    ASSERT_TRUE(zero_bf.has_value());
+    EXPECT_TRUE(zero_bf->empty());
+
+    auto hit_expr = std::make_unique<arrow::compute::Expression>(
+        arrow::compute::greater(arrow::compute::field_ref("id"),
+                                arrow::compute::literal(int32_t{0})));
+    DocFilter hit_df(seg, qinfo, std::move(hit_expr),
+                     ForwardFilterMode::kPrecomputed);
+    ASSERT_TRUE(hit_df.compute_filter(0.1f).ok());
+    EXPECT_FALSE(hit_df.get_bf_by_keys_and_update(0.1f).has_value());
+  }
+
+  // 2. Optimized FLAT: matching filter still validates refine scale and
+  // GroupBy+refiner; zero-hit unindexed filter returns empty cleanly.
   {
     auto [tmp, col] = populate_and_optimize(
         "zero_hit_val_flat", std::make_shared<FlatIndexParams>(MetricType::L2),
         16);
-    for (const char *filter : {"category = 0", "category = 999"}) {
-      SCOPED_TRACE(filter);
+    {
       SearchQuery bad_scale;
       bad_scale.topk_ = 4;
-      bad_scale.filter_ = filter;
+      bad_scale.filter_ = "category = 0";
       bad_scale.target_.field_name_ = "vec";
       bad_scale.target_.set_vector(raw_qvec);
       bad_scale.target_.query_params_ =
           std::make_shared<FlatQueryParams>(true, -1.f);
-      auto res = col->query(bad_scale);
-      EXPECT_FALSE(res.has_value())
-          << "Expected invalid refine scale rejection for " << filter;
+      EXPECT_FALSE(col->query(bad_scale).has_value());
 
       GroupByVectorQuery bad_gb_refine;
-      bad_gb_refine.filter_ = filter;
+      bad_gb_refine.filter_ = "category = 0";
       bad_gb_refine.group_by_field_name_ = "grp";
       bad_gb_refine.group_count_ = 2;
       bad_gb_refine.topk_per_group_ = 2;
@@ -5352,12 +5382,9 @@ TEST(PlanLifetimeTest, ZeroHitForwardFilterPreservesVectorRequestValidation) {
       bad_gb_refine.target_.set_vector(raw_qvec);
       bad_gb_refine.target_.query_params_ =
           std::make_shared<FlatQueryParams>(true, 2.f);
-      auto gb_res = col->group_by_query(bad_gb_refine);
-      EXPECT_FALSE(gb_res.has_value())
-          << "Expected GroupBy+refiner rejection for " << filter;
+      EXPECT_FALSE(col->group_by_query(bad_gb_refine).has_value());
     }
 
-    // Valid FLAT query with zero-hit unindexed filter succeeds with 0 hits.
     SearchQuery valid_q;
     valid_q.topk_ = 4;
     valid_q.filter_ = "category = 999";
@@ -5367,75 +5394,46 @@ TEST(PlanLifetimeTest, ZeroHitForwardFilterPreservesVectorRequestValidation) {
     auto ok_res = col->query(valid_q);
     ASSERT_TRUE(ok_res.has_value()) << ok_res.error().message();
     EXPECT_TRUE(ok_res->empty());
+
+    GroupByVectorQuery valid_gb;
+    valid_gb.filter_ = "category = 999";
+    valid_gb.group_by_field_name_ = "grp";
+    valid_gb.group_count_ = 2;
+    valid_gb.topk_per_group_ = 2;
+    valid_gb.target_.field_name_ = "vec";
+    valid_gb.target_.set_vector(raw_qvec);
+    valid_gb.target_.query_params_ = std::make_shared<FlatQueryParams>();
+    auto ok_gb = col->group_by_query(valid_gb);
+    ASSERT_TRUE(ok_gb.has_value()) << ok_gb.error().message();
+    EXPECT_TRUE(ok_gb->empty());
     ASSERT_TRUE(col->close().ok());
   }
 
-  // 2. Optimized IVF: GroupBy rejected on both matching and zero-hit filters.
-  {
-    auto [tmp, col] = populate_and_optimize(
-        "zero_hit_val_ivf",
-        std::make_shared<IVFIndexParams>(MetricType::L2, 2, 5), 32);
-    for (const char *filter : {"category = 0", "category = 999"}) {
-      SCOPED_TRACE(filter);
-      GroupByVectorQuery gb;
-      gb.filter_ = filter;
-      gb.group_by_field_name_ = "grp";
-      gb.group_count_ = 2;
-      gb.topk_per_group_ = 2;
-      gb.target_.field_name_ = "vec";
-      gb.target_.set_vector(raw_qvec);
-      gb.target_.query_params_ = std::make_shared<IVFQueryParams>(2);
-      auto res = col->group_by_query(gb);
-      EXPECT_FALSE(res.has_value())
-          << "Expected IVF GroupBy rejection for " << filter;
-    }
-    ASSERT_TRUE(col->close().ok());
-  }
-
-  // 3. Optimized HNSW: invalid ef_search = 0 rejected on both filters.
+  // 3. Optimized HNSW: matching filter still validates ef_search = 0; zero-hit
+  // unindexed forward filter returns empty via empty BF candidates.
   {
     auto [tmp, col] = populate_and_optimize(
         "zero_hit_val_hnsw",
         std::make_shared<HnswIndexParams>(MetricType::L2, 8, 32), 16);
-    for (const char *filter : {"category = 0", "category = 999"}) {
-      SCOPED_TRACE(filter);
-      SearchQuery q;
-      q.topk_ = 4;
-      q.filter_ = filter;
-      q.target_.field_name_ = "vec";
-      q.target_.set_vector(raw_qvec);
-      q.target_.query_params_ = std::make_shared<HnswQueryParams>(0);
-      auto res = col->query(q);
-      EXPECT_FALSE(res.has_value())
-          << "Expected HNSW ef=0 rejection for " << filter;
-    }
-    ASSERT_TRUE(col->close().ok());
-  }
+    SearchQuery bad_q;
+    bad_q.topk_ = 4;
+    bad_q.filter_ = "category = 0";
+    bad_q.target_.field_name_ = "vec";
+    bad_q.target_.set_vector(raw_qvec);
+    bad_q.target_.query_params_ = std::make_shared<HnswQueryParams>(0);
+    EXPECT_FALSE(col->query(bad_q).has_value());
 
-#if DISKANN_SUPPORTED
-  // 4. Optimized DiskANN: GroupBy rejected on both matching and zero-hit
-  // unindexed forward filters.
-  {
-    auto [tmp, col] = populate_and_optimize(
-        "zero_hit_val_diskann",
-        std::make_shared<DiskAnnIndexParams>(MetricType::L2, 16, 32, 2), 64);
-    for (const char *filter : {"category = 0", "category = 999"}) {
-      SCOPED_TRACE(filter);
-      GroupByVectorQuery gb;
-      gb.filter_ = filter;
-      gb.group_by_field_name_ = "grp";
-      gb.group_count_ = 2;
-      gb.topk_per_group_ = 2;
-      gb.target_.field_name_ = "vec";
-      gb.target_.set_vector(raw_qvec);
-      gb.target_.query_params_ = std::make_shared<DiskAnnQueryParams>(16);
-      auto res = col->group_by_query(gb);
-      EXPECT_FALSE(res.has_value())
-          << "Expected DiskANN GroupBy rejection for " << filter;
-    }
+    SearchQuery ok_q;
+    ok_q.topk_ = 4;
+    ok_q.filter_ = "category = 999";
+    ok_q.target_.field_name_ = "vec";
+    ok_q.target_.set_vector(raw_qvec);
+    ok_q.target_.query_params_ = std::make_shared<HnswQueryParams>(16);
+    auto ok_res = col->query(ok_q);
+    ASSERT_TRUE(ok_res.has_value()) << ok_res.error().message();
+    EXPECT_TRUE(ok_res->empty());
     ASSERT_TRUE(col->close().ok());
   }
-#endif
 }
 
 TEST(PlanLifetimeTest, WideNullableProjectionCapsFieldMapReservation) {

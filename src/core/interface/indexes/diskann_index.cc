@@ -74,13 +74,6 @@ int DiskAnnIndex::_dense_fetch(const uint32_t doc_id,
   return core::IndexError_Unsupported;
 }
 
-int DiskAnnIndex::_validate_search_param(
-    const BaseIndexQueryParam::Pointer &search_param) const {
-  (void)search_param;
-  LOG_ERROR("DiskAnn is not supported on this platform");
-  return core::IndexError_Unsupported;
-}
-
 int DiskAnnIndex::_prepare_for_search(
     const VectorData &query, const BaseIndexQueryParam::Pointer &search_param,
     core::IndexContext::Pointer &context) {
@@ -433,30 +426,21 @@ int DiskAnnIndex::_dense_fetch(const uint32_t doc_id,
   return core::IndexError_NoMemory;
 }
 
-int DiskAnnIndex::_validate_search_param(
-    const BaseIndexQueryParam::Pointer &search_param) const {
+int DiskAnnIndex::_prepare_for_search(
+    const VectorData & /*query*/,
+    const BaseIndexQueryParam::Pointer &search_param,
+    core::IndexContext::Pointer &context) {
   const auto &diskann_search_param =
       std::dynamic_pointer_cast<DiskAnnQueryParam>(search_param);
   if (diskann_search_param == nullptr) {
     LOG_ERROR("Invalid search param: expected DiskAnnQueryParam");
     return core::IndexError_InvalidArgument;
   }
+
   if (search_param->group_by_param && search_param->group_by_param->group_by) {
     LOG_ERROR("group_by search is not supported for DiskAnn index");
     return core::IndexError_Unsupported;
   }
-  return 0;
-}
-
-int DiskAnnIndex::_prepare_for_search(
-    const VectorData & /*query*/,
-    const BaseIndexQueryParam::Pointer &search_param,
-    core::IndexContext::Pointer &context) {
-  if (const int ret = _validate_search_param(search_param); ret != 0) {
-    return ret;
-  }
-  const auto diskann_search_param =
-      std::static_pointer_cast<DiskAnnQueryParam>(search_param);
 
   context->set_topk(diskann_search_param->topk);
   context->set_fetch_vector(diskann_search_param->fetch_vector);

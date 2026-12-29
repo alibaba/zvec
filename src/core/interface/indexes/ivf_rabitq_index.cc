@@ -365,27 +365,6 @@ int IVFRabitqIndex::_dense_fetch(const uint32_t doc_id,
   return core::IndexError_Unsupported;
 }
 
-int IVFRabitqIndex::_validate_search_param(
-    const BaseIndexQueryParam::Pointer &search_param) const {
-#if !RABITQ_SUPPORTED
-  (void)search_param;
-  LOG_ERROR("%s", core::kRabitqUnsupportedPlatform);
-  return core::IndexError_Unsupported;
-#else
-  const auto &ivf_rabitq_param =
-      std::dynamic_pointer_cast<IVFRabitqQueryParam>(search_param);
-  if (!ivf_rabitq_param) {
-    LOG_ERROR("Invalid search param type, expected IVFRabitqQueryParam");
-    return core::IndexError_InvalidArgument;
-  }
-  if (ivf_rabitq_param->nprobe == 0) {
-    LOG_ERROR("nprobe must be greater than 0");
-    return core::IndexError_InvalidArgument;
-  }
-  return 0;
-#endif  // RABITQ_SUPPORTED
-}
-
 int IVFRabitqIndex::_prepare_for_search(
     const VectorData & /*vector_data*/,
     const BaseIndexQueryParam::Pointer &search_param,
@@ -396,11 +375,17 @@ int IVFRabitqIndex::_prepare_for_search(
   LOG_ERROR("%s", core::kRabitqUnsupportedPlatform);
   return core::IndexError_Unsupported;
 #else
-  if (const int ret = _validate_search_param(search_param); ret != 0) {
-    return ret;
+  const auto &ivf_rabitq_param =
+      std::dynamic_pointer_cast<IVFRabitqQueryParam>(search_param);
+
+  if (!ivf_rabitq_param) {
+    LOG_ERROR("Invalid search param type, expected IVFRabitqQueryParam");
+    return core::IndexError_InvalidArgument;
   }
-  const auto ivf_rabitq_param =
-      std::static_pointer_cast<IVFRabitqQueryParam>(search_param);
+  if (ivf_rabitq_param->nprobe == 0) {
+    LOG_ERROR("nprobe must be greater than 0");
+    return core::IndexError_InvalidArgument;
+  }
   _set_group_by_on_context(search_param, context);
   context->set_topk(search_param->topk);
   context->set_fetch_vector(false);

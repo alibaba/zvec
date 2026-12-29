@@ -218,9 +218,7 @@ class ProximaEngineHelper {
         core_interface::RefinerParam rp;
         rp.scale_factor_ = db_query_params.refiner_param->scale_factor_;
         rp.reference_index =
-            db_query_params.refiner_param->reference_indexer
-                ? db_query_params.refiner_param->reference_indexer->index
-                : nullptr;
+            db_query_params.refiner_param->reference_indexer->index;
         engine_query_param->refiner_param =
             std::make_shared<core_interface::RefinerParam>(rp);
       }

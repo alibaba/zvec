@@ -696,6 +696,10 @@ bool DocFilter::is_filtered(uint64_t id) const {
 
 std::optional<std::vector<uint64_t>> DocFilter::get_bf_by_keys_and_update(
     float ratio) {
+  if (all_filtered_) {
+    precomputed_bf_keys_.reset();
+    return std::vector<uint64_t>{};
+  }
   if (precomputed_bf_keys_.has_value()) {
     auto out = std::move(precomputed_bf_keys_);
     precomputed_bf_keys_.reset();
