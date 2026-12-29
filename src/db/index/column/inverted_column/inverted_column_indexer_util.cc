@@ -50,7 +50,17 @@ InvertedColumnIndexer::TermBounds InvertedColumnIndexer::read_term_bounds()
   auto first = iter->key().ToString();
   iter->SeekToLast();
   if (!iter->Valid() || iter->key().size() != width) return {};
-  return {std::move(first), iter->key().ToString()};
+  auto last = iter->key().ToString();
+
+  // Sealed indexes require dense local IDs. Reject contradictory posting
+  // counts when statistics are available, even without range buckets.
+  const auto rows = uint64_t(max_id_.load()) + 1;
+  const auto nulls = null_bitmap_.cardinality();
+  if (first > last || nulls >= rows ||
+      (doc_range_stat_ && doc_range_stat_->total_doc_count() != rows - nulls)) {
+    return {};
+  }
+  return {std::move(first), std::move(last), nulls != 0};
 } catch (...) {
   // Bounds are optional. Leave the predicate to the normal query plan.
   return {};
@@ -58,19 +68,7 @@ InvertedColumnIndexer::TermBounds InvertedColumnIndexer::read_term_bounds()
 
 
 void InvertedColumnIndexer::publish_sealed(TermBounds bounds) {
-  // Sealed indexes cover the dense local ID domain. Cross-check the posting
-  // count when statistics are available, even if range buckets were dropped.
-  const auto width = field_.element_data_size();
-  if (!bounds.min.empty() && bounds.min.size() == width &&
-      bounds.max.size() == width && bounds.min <= bounds.max) {
-    const auto rows = uint64_t(max_id_.load()) + 1;
-    const auto nulls = null_bitmap_.cardinality();
-    if (nulls < rows && (!doc_range_stat_ ||
-                         doc_range_stat_->total_doc_count() == rows - nulls)) {
-      bounds.has_nulls = nulls != 0;
-      term_bounds_ = std::move(bounds);
-    }
-  }
+  term_bounds_ = std::move(bounds);
   read_only_ = true;
   sealed_.store(true, std::memory_order_release);
 }

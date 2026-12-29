@@ -380,8 +380,7 @@ class InvertedColumnIndexer {
   bool supports_term_bounds() const;
   TermBounds read_term_bounds() const noexcept;
   void publish_sealed(TermBounds bounds);
-  Status generate_statistical_indexes(const std::atomic<bool> *stop_flag,
-                                      TermBounds *bounds);
+  Status generate_statistical_indexes(const std::atomic<bool> *stop_flag);
 
 
  private:

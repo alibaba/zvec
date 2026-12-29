@@ -307,7 +307,8 @@ TEST_F(InvertedRangeCacheTest, ConstantTermSurvivesDroppedRangeBuckets) {
     context_.db_ = std::move(counter);
     AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
     ASSERT_TRUE(column_->seal().ok());
-    EXPECT_EQ(reader->term_iters.load(), 1u);
+    // One iterator for the statistics scan and one for the optional bounds.
+    EXPECT_EQ(reader->term_iters.load(), 2u);
     const auto reads = reader->reads.load();
     check();
     EXPECT_EQ(reader->reads.load(), reads);
