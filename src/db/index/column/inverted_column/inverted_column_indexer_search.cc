@@ -168,6 +168,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_ne(
         return tl::make_unexpected(s);
       }
     }
+    if (auto read_status = iter->status(); !read_status.ok()) {
+      roaring_bitmap_free(bitmap);
+      return tl::make_unexpected(Status::InternalError(
+          "Failed to read terms for !=: ", read_status.ToString()));
+    }
     roaring_bitmap_repair_after_lazy(bitmap);
     return bitmap;
   }
@@ -1105,6 +1110,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_non_null() const {
         LOG_ERROR("Failed to merge bitmap from %s", id().c_str());
         return tl::make_unexpected(s);
       }
+    }
+    if (auto read_status = iter->status(); !read_status.ok()) {
+      roaring_bitmap_free(bitmap);
+      return tl::make_unexpected(Status::InternalError(
+          "Failed to read non-null entries: ", read_status.ToString()));
     }
     roaring_bitmap_repair_after_lazy(bitmap);
     return bitmap;

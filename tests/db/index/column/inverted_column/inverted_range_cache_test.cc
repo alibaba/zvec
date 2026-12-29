@@ -368,6 +368,32 @@ TEST_F(InvertedRangeCacheTest, LegacySealUsesRangeScansOnReadOnlyOpen) {
 }
 
 
+TEST_F(InvertedRangeCacheTest, UnsealedScansRejectIteratorErrors) {
+  create();
+  for (int32_t id = 0; id < 10; ++id) {
+    ASSERT_TRUE(column_->insert(id, Raw(id)).ok());
+  }
+  ASSERT_TRUE(column_->insert_null(10).ok());
+  ASSERT_TRUE(column_->flush_special_values().ok());
+  reopen();
+  ASSERT_FALSE(column_->is_sealed());
+  auto ne = column_->search(Raw(3), CompareOp::NE);
+  auto non_null = column_->search_non_null();
+  ASSERT_NE(ne, nullptr);
+  ASSERT_NE(non_null, nullptr);
+  EXPECT_EQ(ne->count(), 9u);
+  EXPECT_EQ(non_null->count(), 10u);
+
+  auto original = std::move(context_.db_);
+  auto counter = std::make_unique<ReadCounter>(original.get());
+  counter->fail_iterator_cf = "value$TERMS";
+  context_.db_ = std::move(counter);
+  AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+  EXPECT_EQ(column_->search(Raw(3), CompareOp::NE), nullptr);
+  EXPECT_EQ(column_->search_non_null(), nullptr);
+}
+
+
 TEST_F(InvertedRangeCacheTest, LegacyRangeScansRejectIteratorErrors) {
   create();
   values();
