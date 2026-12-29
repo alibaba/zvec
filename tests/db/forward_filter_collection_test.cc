@@ -2582,18 +2582,22 @@ TEST_P(ParquetReadBudgetTest, WarmBatchPreservesResolvedIdsAndCachedValues) {
 }
 
 TEST_P(ParquetReadBudgetTest, BatchFetchRecoversAfterWideRow) {
+  constexpr int kColumns = 12;
+  constexpr size_t kWideFieldBytes = 32u << 10;
   CollectionSchema schema("wide_row");
-  for (int c = 0; c < 12; ++c)
+  for (int c = 0; c < kColumns; ++c)
     schema.add_field(std::make_shared<FieldSchema>("s" + std::to_string(c),
                                                    DataType::STRING, false));
   ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
-  std::vector<Doc> docs(129);
+  // End on a full batch after the reader doubles back up to 64 rows.
+  // A trailing single row would need a fresh decode with all prior Docs held.
+  std::vector<Doc> docs(128);
   std::vector<std::string> pks;
-  for (int r = 0; r < 129; ++r) {
+  for (size_t r = 0; r < docs.size(); ++r) {
     pks.push_back("p" + std::to_string(r));
     docs[r].set_pk(pks.back());
-    for (int c = 0; c < 12; ++c) {
-      auto value = r == 0 ? std::string(16u << 10, 'a' + c)
+    for (int c = 0; c < kColumns; ++c) {
+      auto value = r == 0 ? std::string(kWideFieldBytes, 'a' + c)
                           : std::to_string(r) + "_" + std::to_string(c);
       docs[r].set<std::string>("s" + std::to_string(c), std::move(value));
     }
@@ -2601,15 +2605,17 @@ TEST_P(ParquetReadBudgetTest, BatchFetchRecoversAfterWideRow) {
   ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
   ASSERT_TRUE(collection_->flush().ok());
   ASSERT_NO_FATAL_FAILURE(reopen());
-  // The 192 KiB first row and the 128 remaining Docs now count too.
+  // The 384 KiB first row fits, but retaining all 128 Docs does not.
   {
-    Pressure pressure(256u << 10);
+    Pressure pressure(576u << 10);
     ASSERT_TRUE(pressure.active());
     auto refused = collection_->fetch(pks, std::nullopt, false);
     ASSERT_FALSE(refused);
     EXPECT_EQ(refused.error().code(), StatusCode::RESOURCE_EXHAUSTED);
   }
-  Pressure pressure(576u << 10);
+  // Leave room for platform-dependent Doc overhead. Two copies of the wide
+  // row alone fill this budget, forcing a direct read before batching resumes.
+  Pressure pressure(2 * kColumns * kWideFieldBytes);
   ASSERT_TRUE(pressure.active());
   auto *pool = detail::parquet_memory_pool();
   const auto start = pool->total_bytes_allocated();
@@ -2617,10 +2623,10 @@ TEST_P(ParquetReadBudgetTest, BatchFetchRecoversAfterWideRow) {
   ASSERT_TRUE(result.has_value()) << result.error().message();
   ASSERT_EQ(result->size(), pks.size());
   ASSERT_NE(result->at("p0"), nullptr);
-  ASSERT_NE(result->at("p128"), nullptr);
+  ASSERT_NE(result->at("p127"), nullptr);
   EXPECT_EQ(result->at("p0")->get<std::string>("s0"),
-            std::string(16u << 10, 'a'));
-  EXPECT_EQ(result->at("p128")->get<std::string>("s11"), "128_11");
+            std::string(kWideFieldBytes, 'a'));
+  EXPECT_EQ(result->at("p127")->get<std::string>("s11"), "127_11");
   // Decoding every subsequent row separately allocates over 300 MiB.
   EXPECT_LT(pool->total_bytes_allocated() - start, 64LL << 20);
 }
