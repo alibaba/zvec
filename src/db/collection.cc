@@ -3669,6 +3669,12 @@ Status CollectionImpl::recovery(
 
   version_manager_ = version_manager.value();
   const auto v = version_manager_->get_current_version();
+  s = v.validate_for_recovery();
+  if (!s.ok()) {
+    return Status::InternalError("Invalid collection manifest: ", path_, ", ",
+                                 s.message());
+  }
+
   version_manager_->select_fts_runs(v.use_fts_runs());
   schema_ = std::make_shared<CollectionSchema>(v.schema());
   options_.enable_mmap_ = v.enable_mmap();
@@ -3678,8 +3684,7 @@ Status CollectionImpl::recovery(
 
   // recover persist segments
   segment_manager_ = std::make_shared<SegmentManager>();
-
-  auto segment_metas = v.persisted_segment_metas();
+  const auto segment_metas = v.persisted_segment_metas();
 
   // Only writable recovery holds the exclusive lock. Segment::Open reserves
   // IDs for files still on disk, so retire unpublished sealed indexes first.

@@ -64,6 +64,9 @@ class DurableFile {
   static Outcome PublishNew(ailego::File writer, const std::string &prepared,
                             const std::string &destination,
                             const Hook &hook = {});
+
+  // Flush pending writes to persistent storage.
+  static Status Sync(ailego::File &file, const std::string &path);
   static Status SyncPath(const std::string &path);
 
   // Sync the directory entry before a manifest can reference the file.
@@ -77,8 +80,6 @@ class DurableFile {
 
  private:
   friend class DurableFileTest;
-
-  static Status Sync(ailego::File &file, const std::string &path);
 
   // Sync and close the original writer. Replacements must be siblings.
   // New files can come from a private workspace on the same filesystem.

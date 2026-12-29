@@ -14,9 +14,11 @@
 
 #include "db/index/common/version_manager.h"
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <gtest/gtest.h>
 #include "db/common/file_helper.h"
+#include "db/index/common/manifest_codec.h"
 #include "db/index/common/meta.h"
 #include "zvec/db/schema.h"
 
@@ -136,6 +138,7 @@ TEST_F(VersionManagerTest, VersionLoadSave) {
   // Load version
   Version loaded_version;
   EXPECT_TRUE(Version::Load(manifest_path, &loaded_version).ok());
+  EXPECT_TRUE(loaded_version.validate_for_recovery().ok());
 
   // Verify loaded version matches original
   EXPECT_EQ(loaded_version.schema().name(), "test_collection");
@@ -182,6 +185,39 @@ TEST_F(VersionManagerTest, VersionLoadSave) {
   EXPECT_EQ(loaded_version.id_map_path_suffix(), 100);
   EXPECT_EQ(loaded_version.delete_snapshot_path_suffix(), 200);
   EXPECT_EQ(loaded_version.next_segment_id(), 3);
+
+  Version replacement;
+  replacement.set_schema(CollectionSchema("replacement"));
+  ASSERT_TRUE(Version::Save(manifest_path, replacement).ok());
+  ASSERT_TRUE(Version::Load(manifest_path, &loaded_version).ok());
+  EXPECT_EQ(loaded_version.validate_for_recovery().code(),
+            StatusCode::INTERNAL_ERROR);
+  EXPECT_EQ(loaded_version.schema().name(), "replacement");
+  EXPECT_TRUE(loaded_version.persisted_segment_metas().empty());
+  EXPECT_EQ(loaded_version.writing_segment_meta(), nullptr);
+}
+
+TEST_F(VersionManagerTest, DuplicateSegmentIdsLeaveLoadedVersionUnchanged) {
+  ManifestData manifest;
+  manifest.schema = std::make_shared<CollectionSchema>("invalid");
+  auto segment = std::make_shared<SegmentMeta>(7);
+  manifest.persisted_segment_metas = {segment, segment};
+  std::string encoded;
+  ASSERT_TRUE(ManifestCodec::Encode(manifest, &encoded).ok());
+  const auto path = test_path_ + "/manifest";
+  std::ofstream file(path, std::ios::binary);
+  file << encoded;
+  file.close();
+  ASSERT_TRUE(file.good());
+
+  Version version;
+  version.set_schema(CollectionSchema("original"));
+  version.reset_writing_segment_meta(std::make_shared<SegmentMeta>(1));
+  ASSERT_FALSE(Version::Load(path, &version).ok());
+  EXPECT_EQ(version.schema().name(), "original");
+  EXPECT_TRUE(version.persisted_segment_metas().empty());
+  ASSERT_NE(version.writing_segment_meta(), nullptr);
+  EXPECT_EQ(version.writing_segment_meta()->id(), 1u);
 }
 
 // Test VersionManager creation and recovery
@@ -307,6 +343,9 @@ TEST_F(VersionManagerTest, ErrorConditions) {
   std::string version_path = test_path_ + "/error_test";
 
   std::filesystem::create_directories(version_path);
+
+  EXPECT_EQ(Version::Save(version_path + "/manifest.0", Version{}).code(),
+            StatusCode::INVALID_ARGUMENT);
 
   // Create initial version
   Version initial_version;

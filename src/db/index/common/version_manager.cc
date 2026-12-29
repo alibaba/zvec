@@ -13,31 +13,32 @@
 // limitations under the License.
 
 #include "version_manager.h"
-#include <cerrno>
 #include <charconv>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <ailego/pattern/defer.h>
+#include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
-#include <zvec/ailego/utility/string_helper.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/db/status.h>
+#include "db/common/durable_file.h"
 #include "db/common/file_helper.h"
 #include "db/common/typedef.h"
+#include "db/common/utils.h"
 #include "db/index/column/fts_column/fts_container.h"
 #include "db/index/column/fts_column/fts_file_lifetime.h"
 #include "db/index/column/fts_column/fts_format.h"
 #include "db/index/column/fts_column/fts_write_budget.h"
 #include "db/index/common/manifest_codec.h"
-#include "db/index/common/type_helper.h"
 
 namespace zvec {
 namespace {
@@ -60,6 +61,9 @@ Result<std::string> ReadBytes(const std::string &path,
         Status{StatusCode::UNAVAILABLE, "Cannot read " + path});
   }
   const size_t size = file.size();
+  if (size == 0) {
+    return tl::make_unexpected(Status::InternalError("Empty manifest: ", path));
+  }
   if (size > limit.value_or(kManifestLimit)) {
     char first = '\0';
     if (!limit && file.read(0, &first, 1) != 1) {
@@ -75,31 +79,6 @@ Result<std::string> ReadBytes(const std::string &path,
   if (file.read(0, bytes.data(), bytes.size()) != bytes.size()) {
     return tl::make_unexpected(
         Status{StatusCode::UNAVAILABLE, "Short read of " + path});
-  }
-  return bytes;
-}
-
-Result<std::string> EncodeVersion(const Version &version, bool gated = false) {
-  ManifestData manifest;
-  manifest.requires_commit_record = gated || version.requires_commit_record();
-  manifest.writing_protocol = version.writing_protocol();
-  manifest.use_fts_runs = version.use_fts_runs();
-  manifest.schema = std::make_shared<CollectionSchema>(version.schema());
-  manifest.prefer_sealed_fts = version.prefer_sealed_fts();
-  manifest.enable_mmap = version.enable_mmap();
-  manifest.persisted_segment_metas = version.persisted_segment_metas();
-  manifest.writing_segment_meta = version.writing_segment_meta();
-  manifest.id_map_path_suffix = version.id_map_path_suffix();
-  manifest.delete_snapshot_path_suffix = version.delete_snapshot_path_suffix();
-  manifest.next_segment_id = version.next_segment_id();
-  std::string bytes;
-  auto status = ManifestCodec::Encode(manifest, &bytes);
-  if (!status.ok()) {
-    return tl::make_unexpected(status);
-  }
-  if (bytes.size() > kManifestLimit && bytes.front() == '\0') {
-    return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
-                                      "Manifest exceeds write budget"});
   }
   return bytes;
 }
@@ -208,55 +187,100 @@ Status Version::Load(const std::string &path, Version *version) {
     return encoded.error();
   }
 
-  auto status = Decode(*encoded, version);
+  auto status = Decode(*encoded, path, version);
   if (!status.ok()) {
     LOG_ERROR("Failed to parse manifest from file: %s", path.c_str());
   }
   return status;
 }
 
-Status Version::Decode(std::string_view bytes, Version *version) {
+Status Version::Decode(std::string_view bytes, const std::string &path,
+                       Version *version) {
   ManifestData manifest;
   auto status = ManifestCodec::Decode(bytes, &manifest);
   CHECK_RETURN_STATUS(status);
 
-  Version candidate;
-  Version *destination = version;
-  version = &candidate;
-  version->requires_commit_record_ = manifest.requires_commit_record;
-  version->writing_protocol_ = manifest.writing_protocol;
-  version->bootstrap_baseline_ = manifest.bootstrap_baseline;
-  version->use_fts_runs_ = manifest.use_fts_runs;
-  version->set_schema(*manifest.schema);
+  Version loaded;
+  loaded.requires_commit_record_ = manifest.requires_commit_record;
+  loaded.writing_protocol_ = manifest.writing_protocol;
+  loaded.bootstrap_baseline_ = manifest.bootstrap_baseline;
+  loaded.use_fts_runs_ = manifest.use_fts_runs;
+  loaded.prefer_sealed_fts_ = manifest.prefer_sealed_fts;
+  loaded.schema_ = std::move(manifest.schema);
+  loaded.enable_mmap_ = manifest.enable_mmap;
+  loaded.writing_segment_meta_ = std::move(manifest.writing_segment_meta);
+  loaded.id_map_path_suffix_ = manifest.id_map_path_suffix;
+  loaded.delete_snapshot_path_suffix_ = manifest.delete_snapshot_path_suffix;
+  loaded.next_segment_id_ = manifest.next_segment_id;
 
-  version->set_prefer_sealed_fts(manifest.prefer_sealed_fts);
-  version->set_enable_mmap(manifest.enable_mmap);
-
+  auto &segments = loaded.persisted_segment_metas_map_;
+  segments.reserve(manifest.persisted_segment_metas.size());
   for (auto &meta : manifest.persisted_segment_metas) {
-    status = version->add_persisted_segment_meta(meta);
-    CHECK_RETURN_STATUS(status);
+    const auto id = meta->id();
+    if (!segments.try_emplace(id, std::move(meta)).second) {
+      return Status::InternalError("Duplicate segment ID ", id,
+                                   " in manifest: ", path);
+    }
   }
-
-  if (manifest.writing_segment_meta) {
-    version->reset_writing_segment_meta(manifest.writing_segment_meta);
-  }
-
-  version->set_id_map_path_suffix(manifest.id_map_path_suffix);
-  version->set_delete_snapshot_path_suffix(
-      manifest.delete_snapshot_path_suffix);
-
-  version->set_next_segment_id(manifest.next_segment_id);
-  *destination = std::move(candidate);
-
+  *version = std::move(loaded);
   return Status::OK();
 }
 
+Result<std::string> Version::Encode(const Version &version, bool gated) {
+  if (!version.schema_) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("Cannot save a version without a schema"));
+  }
+
+  ManifestData manifest;
+  manifest.requires_commit_record = gated || version.requires_commit_record();
+  manifest.writing_protocol = version.writing_protocol();
+  manifest.use_fts_runs = version.use_fts_runs();
+  manifest.schema = version.schema_;
+  manifest.prefer_sealed_fts = version.prefer_sealed_fts();
+  manifest.enable_mmap = version.enable_mmap();
+  manifest.persisted_segment_metas = version.persisted_segment_metas();
+  manifest.writing_segment_meta = version.writing_segment_meta();
+  manifest.id_map_path_suffix = version.id_map_path_suffix();
+  manifest.delete_snapshot_path_suffix = version.delete_snapshot_path_suffix();
+  manifest.next_segment_id = version.next_segment_id();
+  std::string bytes;
+  auto status = ManifestCodec::Encode(manifest, &bytes);
+  if (!status.ok()) {
+    return tl::make_unexpected(status);
+  }
+  if (bytes.size() > kManifestLimit && bytes.front() == '\0') {
+    return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                      "Manifest exceeds write budget"});
+  }
+  return bytes;
+}
+
 Status Version::Save(const std::string &path, const Version &version) {
-  auto encoded = EncodeVersion(version);
+  auto encoded = Encode(version);
   if (!encoded) {
     return encoded.error();
   }
   return SaveNumberedManifest(path, *encoded).status;
+}
+
+Status Version::validate_for_recovery() const {
+  if (!writing_segment_meta_ ||
+      !writing_segment_meta_->has_writing_forward_block()) {
+    return Status::InternalError("Missing writing segment or forward block");
+  }
+
+  const auto writing_id = writing_segment_meta_->id();
+  if (next_segment_id_ <= writing_id) {
+    return Status::InternalError("Invalid next segment ID ", next_segment_id_);
+  }
+
+  for (const auto &[id, _] : persisted_segment_metas_map_) {
+    if (id == writing_id || id >= next_segment_id_) {
+      return Status::InternalError("Invalid persisted segment ID ", id);
+    }
+  }
+  return Status::OK();
 }
 
 std::string Version::to_string() const {
@@ -373,7 +397,7 @@ Result<VersionManager::Ptr> VersionManager::Recovery(const std::string &path) {
           Status::InternalError("Committed manifest checksum mismatch"));
     }
     Version version;
-    auto status = Version::Decode(*manifest, &version);
+    auto status = Version::Decode(*manifest, manifest_path, &version);
     CHECK_RETURN_STATUS_EXPECTED(status);
     auto manager =
         Ptr(new VersionManager(path, version, uint64_t(record->id) + 1));
@@ -592,7 +616,7 @@ Status VersionManager::checkpoint_locked(const Version &candidate,
     return commit_locked(candidate, hook);
   }
   Version prepared = candidate.clone();
-  auto encoded = EncodeVersion(prepared);
+  auto encoded = Version::Encode(prepared);
   if (!encoded) {
     return encoded.error();
   }
@@ -648,7 +672,7 @@ Status VersionManager::commit_locked(const Version &candidate,
   prepared.requires_commit_record_ = true;
   prepared.writing_protocol_ = true;
   prepared.bootstrap_baseline_ = false;
-  auto encoded = EncodeVersion(prepared, true);
+  auto encoded = Version::Encode(prepared, true);
   if (!encoded) {
     return encoded.error();
   }

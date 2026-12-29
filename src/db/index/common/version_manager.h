@@ -45,6 +45,8 @@ class Version {
 
   static Status Save(const std::string &path, const Version &version);
 
+  Status validate_for_recovery() const;
+
   // Independent candidate metadata for preparation before durable commit.
   // SegmentMeta pointers must not alias the currently published version.
   Version clone() const;
@@ -233,7 +235,9 @@ class Version {
 
  private:
   friend class VersionManager;
-  static Status Decode(std::string_view bytes, Version *version);
+  static Result<std::string> Encode(const Version &version, bool gated = false);
+  static Status Decode(std::string_view bytes, const std::string &path,
+                       Version *version);
   // Metadata snapshots pin the numbered manifest and deletion snapshot.
   // Native index/query owners pin their data files independently.
   std::shared_ptr<fts::FtsFileOwner> manifest_owner_;
