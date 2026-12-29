@@ -160,7 +160,9 @@ int HnswSparseStreamerEntity::get_vector_meta(
   if (ailego_unlikely(ret != read_size)) {
     LOG_ERROR("Read vector failed, offset=%u, read size=%zu, ret=%zu",
               loc.second, read_size, ret);
-    return IndexError_ReadData;
+    return node_chunks_[loc.first]->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   }
 
   return 0;
@@ -188,19 +190,9 @@ int HnswSparseStreamerEntity::get_vector_metas(
     std::vector<IndexStorage::MemoryBlock> &block_vecs) const {
   block_vecs.resize(count);
   for (auto i = 0U; i < count; ++i) {
-    auto loc = get_vector_chunk_loc(ids[i]);
-    ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
-    ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
-                       "invalid chunk offset");
-
-    size_t read_size = sparse_meta_size();
-
-    size_t ret =
-        node_chunks_[loc.first]->read(loc.second, block_vecs[i], read_size);
-    if (ailego_unlikely(ret != read_size)) {
-      LOG_ERROR("Read vector failed, offset=%u, read size=%zu, ret=%zu",
-                loc.second, read_size, ret);
-      return IndexError_ReadData;
+    const int ret = get_vector_meta(ids[i], block_vecs[i]);
+    if (ailego_unlikely(ret != 0)) {
+      return ret;
     }
   }
 
@@ -241,15 +233,17 @@ int HnswSparseStreamerEntity::get_sparse_data(
 
 //! Get sparse data from id
 const void *HnswSparseStreamerEntity::get_sparse_data(node_id_t id) const {
-  auto sparse_data = get_sparse_data_from_vector(get_vector_meta(id));
-
-  return sparse_data.first;
+  const void *meta = get_vector_meta(id);
+  return meta ? get_sparse_data_from_vector(meta).first : nullptr;
 }
 
 int HnswSparseStreamerEntity::get_sparse_data(
     node_id_t id, IndexStorage::MemoryBlock &block) const {
   IndexStorage::MemoryBlock meta_block;
-  get_vector_meta(id, meta_block);
+  const int ret = get_vector_meta(id, meta_block);
+  if (ailego_unlikely(ret != 0)) {
+    return ret;
+  }
   int sparse_length = 0;
   return get_sparse_data_from_vector(meta_block.data(), block, sparse_length);
 }

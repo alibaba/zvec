@@ -50,12 +50,15 @@ class LayoutTestSegment : public IndexStorage::Segment {
   }
   size_t read(size_t offset, IndexStorage::MemoryBlock &block,
               size_t len) override {
-    if (offset > used) {
+    if (read_failure || offset > used) {
       block.reset(nullptr);
       return 0;
     }
     block.reset(bytes.data() + offset);
     return std::min(len, used - offset);
+  }
+  int read_error() const override {
+    return read_failure ? read_failure : IndexError_ReadData;
   }
   size_t write(size_t offset, const void *data, size_t len) override {
     if (fail_write) return 0;
@@ -74,6 +77,7 @@ class LayoutTestSegment : public IndexStorage::Segment {
   }
   std::vector<char> bytes;
   size_t used{0};
+  int read_failure{0};
   bool fail_write{false};
 };
 

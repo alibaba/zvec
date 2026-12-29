@@ -149,7 +149,9 @@ int FlatSparseSearcherEntity::get_sparse_vector_ptr_by_id(
                           offset_chunk_offset, offset_info,
                           offset_size_per_node()) != offset_size_per_node())) {
     LOG_ERROR("Read offset info failed, offset=%u", offset_chunk_offset);
-    return IndexError_ReadData;
+    return sparse_offset_chunk_->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   };
 
   // sparse offset

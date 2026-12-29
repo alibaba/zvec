@@ -947,7 +947,9 @@ int FlatSparseStreamerEntity::get_sparse_vector_ptr_by_id(
   if (ailego_unlikely(read_len != offset_size_per_node())) {
     LOG_ERROR("Read offset info failed, offset=%u, read_len=%zu, expect=%u",
               offset_chunk_offset, read_len, offset_size_per_node());
-    return IndexError_ReadData;
+    return offset_chunk->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   };
 
   // sparse offset
