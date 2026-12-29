@@ -1903,6 +1903,39 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
     return collection->flush().ok();
   }
 
+#if GTEST_HAS_DEATH_TEST
+  static constexpr int kPersistedIds = 48 * 1024;
+
+  void seed_doc_id_wal() {
+    constexpr size_t kHeadroom = 512 * 1024;
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+          auto created = Collection::CreateAndOpen(
+              path_, id_schema(), CollectionOptions{false, false});
+          if (!created || !persist_ids(*created, kPersistedIds)) std::_Exit(11);
+          Pressure pressure(kHeadroom);
+          if (!pressure.active()) std::_Exit(12);
+          std::vector<Doc> docs{id_row(kPersistedIds)};
+          auto result = (*created)->insert(docs);
+          if (!result || !result->front().ok()) std::_Exit(13);
+          std::_Exit((*created)->sync_wal().ok() ? 0 : 14);
+        },
+        ::testing::ExitedWithCode(0), "");
+
+    GlobalResource::Instance().initialize();
+  }
+
+  void verify_replayed_id() {
+    const auto key = "k" + std::to_string(kPersistedIds);
+    auto rows = collection_->fetch({key});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    ASSERT_NE(rows->at(key), nullptr);
+    EXPECT_EQ(rows->at(key)->doc_id(), static_cast<uint64_t>(kPersistedIds));
+    EXPECT_EQ(rows->at(key)->get<int32_t>("n"), kPersistedIds);
+  }
+#endif
+
   void create_one_row() {
     CollectionSchema schema("one_row");
     schema.add_field(
@@ -2034,6 +2067,8 @@ TEST_P(ParquetReadBudgetTest, VectorInitFailurePreservesPendingWal) {
   auto result = collection_->insert(docs);
   ASSERT_TRUE(result.has_value()) << result.error().message();
   ASSERT_FALSE(result->front().ok());
+  EXPECT_NE(result->front().message().find("Close and reopen"),
+            std::string::npos);
   ASSERT_TRUE(collection_->sync_wal().ok());
   const auto wal = FileHelper::MakeWalPath(path_, 0, 0);
   ASSERT_TRUE(FileHelper::FileExists(wal));
@@ -2054,6 +2089,24 @@ TEST_P(ParquetReadBudgetTest, VectorInitFailurePreservesPendingWal) {
   EXPECT_EQ(rows->at("p0")->doc_id(), 0u);
   EXPECT_EQ(rows->at("p0")->get_ref<std::vector<float>>("vec"),
             docs.front().get_ref<std::vector<float>>("vec"));
+}
+
+TEST_P(ParquetReadBudgetTest,
+       ReplayFailureReportsRecordWithoutLiveWriteAdvice) {
+  ASSERT_NO_FATAL_FAILURE(write_wal(write_schema(), {write_row(0)}));
+  const auto blocked = std::filesystem::path(FileHelper::MakeForwardBlockPath(
+      FileHelper::MakeSegmentPath(path_, 0), 0, true));
+  ASSERT_TRUE(std::filesystem::create_directories(blocked / "child"));
+  auto failed = Collection::Open(path_, CollectionOptions{false, false});
+  ASSERT_FALSE(failed.has_value());
+  const auto &message = failed.error().message();
+  EXPECT_NE(message.find("WAL recovery failed"), std::string::npos) << message;
+  EXPECT_NE(message.find("at record 1"), std::string::npos) << message;
+  EXPECT_EQ(message.find("Close and reopen"), std::string::npos) << message;
+  ASSERT_TRUE(std::filesystem::remove(blocked / "child"));
+  ASSERT_TRUE(std::filesystem::remove(blocked));
+  ASSERT_NO_FATAL_FAILURE(open_for_replay());
+  ASSERT_NO_FATAL_FAILURE(verify_rows(1));
 }
 
 TEST_P(ParquetReadBudgetTest, WalStringArrayObjectsChargedBeforeDecode) {
@@ -2799,27 +2852,20 @@ TEST_P(ParquetReadBudgetTest, DocIdBudgetAppliesOnlyToBufferedSegments) {
 }
 
 #if GTEST_HAS_DEATH_TEST
-TEST_P(ParquetReadBudgetTest, DocIdGrowthRefusalPreservesWalForRetry) {
-  // The live writer has spare ID slots. Reopen reserves exactly the persisted
-  // count, so replaying one more row grows the ID array to 768 KiB.
-  constexpr int kRows = 48 * 1024;
-  constexpr size_t kHeadroom = 512 * 1024;
-  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-  ASSERT_EXIT(
-      {
-        auto created = Collection::CreateAndOpen(
-            path_, id_schema(), CollectionOptions{false, false});
-        if (!created || !persist_ids(*created, kRows)) std::_Exit(11);
-        Pressure pressure(kHeadroom);
-        if (!pressure.active()) std::_Exit(12);
-        std::vector<Doc> docs{id_row(kRows)};
-        auto result = (*created)->insert(docs);
-        if (!result || !result->front().ok()) std::_Exit(13);
-        std::_Exit((*created)->sync_wal().ok() ? 0 : 14);
-      },
-      ::testing::ExitedWithCode(0), "");
+TEST_P(ParquetReadBudgetTest, ReservesOnlyReplayedDocIds) {
+  ASSERT_NO_FATAL_FAILURE(seed_doc_id_wal());
+  {
+    // Growing 384 KiB to 768 KiB would exceed this budget while both arrays
+    // are live. The validated WAL needs just one additional ID.
+    Pressure pressure(1 << 20);
+    ASSERT_TRUE(pressure.active());
+    ASSERT_NO_FATAL_FAILURE(open_for_replay());
+  }
+  ASSERT_NO_FATAL_FAILURE(verify_replayed_id());
+}
 
-  GlobalResource::Instance().initialize();
+TEST_P(ParquetReadBudgetTest, DocIdGrowthRefusalPreservesWalForRetry) {
+  ASSERT_NO_FATAL_FAILURE(seed_doc_id_wal());
   std::filesystem::path wal;
   for (const auto &file : std::filesystem::directory_iterator(path_ + "/0")) {
     if (file.path().extension() == ".wal") {
@@ -2835,15 +2881,16 @@ TEST_P(ParquetReadBudgetTest, DocIdGrowthRefusalPreservesWalForRetry) {
   const auto original = read_wal();
   ASSERT_FALSE(original.empty());
   {
-    // The persisted 384 KiB must stay charged while allocating 768 KiB.
-    Pressure pressure(1 << 20);
+    // Even an exact reservation must temporarily hold both 384 KiB arrays.
+    Pressure pressure(736 << 10);
     ASSERT_TRUE(pressure.active());
     auto failed = Collection::Open(path_, CollectionOptions{false, false});
     ASSERT_FALSE(failed.has_value());
     ASSERT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED)
         << failed.error().message();
-    EXPECT_NE(failed.error().message().find("grow segment document IDs"),
-              std::string::npos)
+    EXPECT_NE(
+        failed.error().message().find("reserve document IDs for WAL replay"),
+        std::string::npos)
         << failed.error().message();
     EXPECT_EQ(read_wal(), original);
   }
@@ -2851,12 +2898,7 @@ TEST_P(ParquetReadBudgetTest, DocIdGrowthRefusalPreservesWalForRetry) {
   ASSERT_TRUE(collection_->flush().ok());
   EXPECT_FALSE(FileHelper::FileExists(wal.string()));
   ASSERT_NO_FATAL_FAILURE(reopen());
-  const auto key = "k" + std::to_string(kRows);
-  auto rows = collection_->fetch({key});
-  ASSERT_TRUE(rows.has_value()) << rows.error().message();
-  ASSERT_NE(rows->at(key), nullptr);
-  EXPECT_EQ(rows->at(key)->doc_id(), static_cast<uint64_t>(kRows));
-  EXPECT_EQ(rows->at(key)->get<int32_t>("n"), kRows);
+  ASSERT_NO_FATAL_FAILURE(verify_replayed_id());
 }
 
 TEST_P(ParquetReadBudgetTest, SyncedListsSurviveLevelBoundariesAndReplay) {
@@ -2924,10 +2966,21 @@ TEST_P(ParquetReadBudgetTest, SyncedListsSurviveLevelBoundariesAndReplay) {
     }
   };
   ASSERT_NO_FATAL_FAILURE(verify());
+  // INSERT and UPDATE consumed IDs during replay, DELETE did not. Exercise
+  // the first live append after filling the exact reservation.
+  Doc next;
+  next.set_pk("next");
+  next.set<int32_t>("rank", 43);
+  ASSERT_NO_FATAL_FAILURE(insert_rows({next}));
   ASSERT_TRUE(collection_->flush().ok());
   EXPECT_FALSE(FileHelper::FileExists(wal));
   ASSERT_NO_FATAL_FAILURE(reopen());
   ASSERT_NO_FATAL_FAILURE(verify());
+  auto appended = collection_->fetch({"next"});
+  ASSERT_TRUE(appended.has_value()) << appended.error().message();
+  ASSERT_NE(appended->at("next"), nullptr);
+  EXPECT_EQ(appended->at("next")->doc_id(), sizes.size() + 1);
+  EXPECT_EQ(appended->at("next")->get<int32_t>("rank"), 43);
 }
 
 TEST_P(ParquetReadBudgetTest, StreamsWalLargerThanAvailableMemory) {

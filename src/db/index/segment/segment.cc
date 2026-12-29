@@ -1277,8 +1277,6 @@ Status SegmentImpl::internal_delete(const Doc &doc) {
   return Status::OK();
 }
 
-// Preserve the original failure and recovery guidance if replay encounters
-// the same error as the live write.
 static Status BufferedWalApplyFailure(const Status &status) {
   return Status(status.code(),
                 ailego::StringHelper::Concat(
@@ -6356,11 +6354,25 @@ Status SegmentImpl::recover() {
   // With two passes we can detect corruption before updating the collection.
   // The first pass must be read-only because earlier updates could persist even
   // if a later record is corrupt and opening the collection fails.
-  bool wal_has_write = false;
+  uint64_t additional_ids = 0;
   bool streamed = false;
   for (bool replay : {false, true}) {
     if (replay) {
-      if (wal_has_write && !memory_store_ &&
+      // Open has not published this segment yet. Reserve once while the old
+      // IDs are still charged, avoiding geometric growth for a short WAL.
+      if (!options_.enable_mmap_ && additional_ids != 0) {
+        try {
+          if (additional_ids > doc_ids_.max_size() - doc_ids_.size()) {
+            throw std::bad_alloc();
+          }
+          doc_ids_.reserve(doc_ids_.size() + additional_ids);
+        } catch (const std::bad_alloc &) {
+          return recovery_error(0, Status(StatusCode::RESOURCE_EXHAUSTED,
+                                          "Insufficient memory to reserve "
+                                          "document IDs for WAL replay"));
+        }
+      }
+      if (additional_ids != 0 && !memory_store_ &&
           !collection_schema_->vector_fields().empty()) {
         // After validation, reclaim the previous writer's unpublished indexes
         // before replay allocates another set of IDs above the on-disk maximum.
@@ -6393,9 +6405,6 @@ Status SegmentImpl::recover() {
       if (!doc) break;
       ++record_number;
       if (!replay) {
-        if (doc->get_operator() != Operator::DELETE) {
-          wal_has_write = true;
-        }
         if (fts_indexer_) {
           auto s = fts_indexer_->prepare_write(*doc);
           if (!s.ok()) return recovery_error(record_number, s);
@@ -6438,11 +6447,10 @@ Status SegmentImpl::recover() {
         ++deletes;
       }
 
-      if (!status.ok()) {
-        if (!options_.enable_mmap_) status = BufferedWalApplyFailure(status);
-        return recovery_error(record_number, status);
-      }
+      if (!status.ok()) return recovery_error(record_number, status);
     }
+    // Validation advances the ID for INSERT and UPDATE only.
+    if (!replay) additional_ids = next_doc_id - first_replay_id;
   }
 
   if (streamed) {
