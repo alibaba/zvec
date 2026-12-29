@@ -155,6 +155,10 @@ class SegmentImpl : public Segment,
 
   uint64_t doc_count(const IndexFilter::Ptr filter = nullptr) override;
 
+  Status check_compaction_doc_ids() const override {
+    return doc_id_count_status_;
+  }
+
   bool has_record() override;
 
   void set_initial_doc_id(uint64_t min_doc_id) override;
@@ -619,6 +623,9 @@ class SegmentImpl : public Segment,
   mutable std::shared_mutex doc_ids_mtx_;
   // Maps segment-local doc ID (array index) to global doc ID (stored value)
   std::vector<uint64_t> doc_ids_;
+
+  // Set once during open, before the segment is published.
+  Status doc_id_count_status_;
 
   // Only valid for a read-only collection; queries never modify this flag.
   bool has_identity_doc_ids_{false};
@@ -5972,8 +5979,11 @@ Status SegmentImpl::load_persist_scalar_blocks() {
     std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
     doc_ids_.reserve(segment_meta_->doc_count());
   }
+  // The writing block is recovered from the WAL after the persisted blocks.
+  bool has_persisted_rows = false;
   for (const auto &block : segment_meta_->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) {
+      has_persisted_rows |= block.doc_count() != 0;
       auto forward_path = FileHelper::MakeForwardBlockPath(
           path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
 
@@ -5988,8 +5998,20 @@ Status SegmentImpl::load_persist_scalar_blocks() {
       persist_stores_.push_back(forward_store);
 
       if (!block.contain_column(GLOBAL_DOC_ID)) {
+        // DDL column blocks carry neither internal ID. Check the file too:
+        // a damaged manifest can omit both IDs and hide live rows from
+        // compaction, even when other blocks load successfully.
+        const auto schema = forward_store->physic_schema();
+        if (block.contain_column(USER_ID) || !schema ||
+            !schema->GetAllFieldIndices(GLOBAL_DOC_ID).empty() ||
+            !schema->GetAllFieldIndices(USER_ID).empty()) {
+          return Status::InternalError(
+              "Missing global document IDs in segment ", id(), " block ",
+              block.id_);
+        }
         continue;
       }
+      const auto first_row = doc_ids_.size();
       auto rb_reader = forward_store->scan({GLOBAL_DOC_ID});
       if (!rb_reader) {
         LOG_ERROR("Failed to create scan reader for persist block %u",
@@ -6025,9 +6047,22 @@ Status SegmentImpl::load_persist_scalar_blocks() {
                           values + uint64_array->length());
         }
       }
+      const auto loaded = doc_ids_.size() - first_row;
+      if (loaded != block.doc_count()) {
+        // Keep the locked fetch fallback when IDs are available, but do not
+        // let compaction turn a partial read into a permanent loss of rows.
+        doc_id_count_status_ = Status::InternalError(
+            "Global document ID count mismatch in segment ", id(), " block ",
+            block.id_, ": expected ", block.doc_count(), ", loaded ", loaded);
+        if (loaded == 0) return doc_id_count_status_;
+      }
     }
   }
 
+  if (has_persisted_rows && doc_ids_.empty()) {
+    return Status::InternalError("No global document IDs in nonempty segment ",
+                                 id());
+  }
   return Status::OK();
 }
 

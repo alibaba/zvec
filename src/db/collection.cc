@@ -283,7 +283,7 @@ class CollectionImpl : public Collection {
   Result<std::vector<SegmentTask::Ptr>> prepare_compact_tasks(
       const CollectionSchema::Ptr &schema,
       const std::vector<Segment::Ptr> &segments, int concurrency,
-      const IndexFilter::Ptr filter);
+      const IndexFilter::Ptr &filter, std::vector<SegmentID> *expired);
 
   std::vector<SegmentTask::Ptr> build_create_vector_index_task(
       const std::vector<Segment::Ptr> &segments, const std::string &column,
@@ -1118,8 +1118,10 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
   }
   if (persist_segments.empty()) return Status::OK();
 
-  auto plan = prepare_compact_tasks(schema_, persist_segments,
-                                    options.concurrency_, compact_filter);
+  std::vector<SegmentID> expired;
+  auto plan =
+      prepare_compact_tasks(schema_, persist_segments, options.concurrency_,
+                            compact_filter, &expired);
   if (!plan.has_value()) {
     return plan.error();
   }
@@ -1178,6 +1180,8 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     if (!new_segment.has_value()) {
       return new_segment.error();
     }
+    s = new_segment.value()->check_compaction_doc_ids();
+    CHECK_RETURN_STATUS(s);
     opened_segments.push_back(new_segment.value());
   }
 
@@ -1196,6 +1200,10 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
 
     Version new_version = version_manager_->get_current_version();
 
+    for (auto id : expired) {
+      s = new_version.remove_persisted_segment_meta(id);
+      CHECK_RETURN_STATUS(s);
+    }
     for (auto &task : tasks) {
       auto task_info = task->task_info();
 
@@ -1238,6 +1246,10 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
 
     // publish new segments, retire compacted inputs and reload rebuilt
     // vector indexes
+    for (auto id : expired) {
+      s = segment_manager_->destroy_segment(id);
+      CHECK_RETURN_STATUS(s);
+    }
     size_t opened_index = 0;
     for (auto &task : tasks) {
       auto task_info = task->task_info();
@@ -1280,19 +1292,32 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
 Result<std::vector<SegmentTask::Ptr>> CollectionImpl::prepare_compact_tasks(
     const CollectionSchema::Ptr &schema,
     const std::vector<Segment::Ptr> &segments, int concurrency,
-    const IndexFilter::Ptr filter) {
+    const IndexFilter::Ptr &filter, std::vector<SegmentID> *expired) {
   std::vector<SegmentTask::Ptr> tasks;
-  if (segments.empty()) return tasks;
 
+  // Fully deleted segments can be retired without copying any data. Exclude
+  // them from the purge ratio and reuse the live counts for grouping below.
+  std::vector<uint64_t> live_counts;
+  live_counts.reserve(segments.size());
   size_t physical_docs = 0;
   size_t live_docs = 0;
   for (const auto &segment : segments) {
     if (optimize_stop_.load(std::memory_order_relaxed)) {
       return tl::make_unexpected(Status::Cancelled());
     }
+    auto s = segment->check_compaction_doc_ids();
+    CHECK_RETURN_STATUS_EXPECTED(s);
+    const auto live = segment->doc_count(filter);
+    live_counts.push_back(live);
+    if (live == 0) {
+      expired->push_back(segment->id());
+      continue;
+    }
     physical_docs += segment->doc_count();
-    live_docs += segment->doc_count(filter);
+    live_docs += live;
   }
+  if (physical_docs == 0) return tasks;
+
   const bool purge_deleted_docs =
       live_docs < physical_docs * (1 - COMPACT_DELETE_RATIO_THRESHOLD);
 
@@ -1324,12 +1349,14 @@ Result<std::vector<SegmentTask::Ptr>> CollectionImpl::prepare_compact_tasks(
 
   const auto max_docs = schema->max_doc_count_per_segment();
   size_t group_docs = 0;
-  for (const auto &segment : segments) {
+  for (size_t i = 0; i < segments.size(); ++i) {
     if (optimize_stop_.load(std::memory_order_relaxed)) {
       return tl::make_unexpected(Status::Cancelled());
     }
+    if (live_counts[i] == 0) continue;
+    const auto &segment = segments[i];
     const auto docs =
-        purge_deleted_docs ? segment->doc_count(filter) : segment->doc_count();
+        purge_deleted_docs ? live_counts[i] : segment->doc_count();
     if (!group.empty() && group_docs + docs > max_docs) {
       auto s = prepare_group(/*last=*/false);
       CHECK_RETURN_STATUS_EXPECTED(s);
