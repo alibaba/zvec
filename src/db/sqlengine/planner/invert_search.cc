@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #include "invert_search.h"
+#include <algorithm>
+#include <limits>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/type.h>
 #include "db/sqlengine/analyzer/query_node.h"
@@ -36,7 +39,7 @@ const std::unordered_map<QueryNodeOp, CompareOp> kOpMap = {
 };
 
 Result<InvertedSearchResult::Ptr> InvertSearch::exec_invert_cond_tree(
-    const QueryNode *query_node) {
+    const QueryNode *query_node) try {
   if (query_node->type() == QueryNode::QueryNodeType::LOGIC_EXPR) {
     if (query_node->left() != nullptr) {
       auto left_res = exec_invert_cond_tree(query_node->left_node());
@@ -64,11 +67,28 @@ Result<InvertedSearchResult::Ptr> InvertSearch::exec_invert_cond_tree(
   }
 
   if (query_node->type() == QueryNode::QueryNodeType::REL_EXPR) {
-    return exec_invert_cond_node(query_node);
+    ailego::MemoryReservation result_memory;
+    ailego::MemoryReservation workspace;
+    if (segment_->uses_buffer_storage()) {
+      // Local row IDs are contiguous. Plan one dense Roaring container and
+      // its directory overhead per 64K IDs. A second bitmap may be live
+      // while decoding, merging or complementing the result.
+      const auto rows = segment_->doc_count_snapshot();
+      const auto containers = 1 + (rows ? (rows - 1) / 65536 : 0);
+      constexpr size_t kContainerAllowance = 8192 + 256;
+      result_memory.add_array(containers, kContainerAllowance);
+      workspace.add_array(containers, kContainerAllowance);
+    }
+    auto result = exec_invert_cond_node(query_node);
+    if (result) (*result)->keep_memory(std::move(result_memory));
+    return result;
   }
 
   return tl::make_unexpected(Status::InvalidArgument(
       "exec_invert_cond_tree unexpected type:", query_node->op_name()));
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient inverted search budget"));
 }
 
 CompareOp InvertSearch::query_nodeop2search_op(QueryNodeOp op) {
@@ -144,6 +164,26 @@ Result<InvertedSearchResult::Ptr> InvertSearch::exec_invert_cond_node(
       oper = oper == CompareOp::CONTAIN_ALL ? CompareOp::NOT_CONTAIN_ALL
                                             : CompareOp::NOT_CONTAIN_ANY;
     }
+    ailego::MemoryReservation input;
+    if (segment_->uses_buffer_storage()) {
+      const auto &terms = list_node->value_expr_list();
+      input.add_array(terms.size(), sizeof(std::string));
+      size_t bytes = 0;
+      size_t largest_key = 0;
+      for (const auto &term : terms) {
+        if (const auto *value =
+                dynamic_cast<const QueryConstantNode *>(term.get())) {
+          const auto length = value->value_view().size();
+          if (length > std::numeric_limits<size_t>::max() - bytes)
+            throw std::bad_alloc();
+          bytes += length;
+          largest_key = std::max(largest_key, length);
+        }
+      }
+      input.add(bytes);
+      // The materialized list stays live while each Get encodes one key.
+      input.add(largest_key);
+    }
     auto invert_res =
         invert_reader->multi_search(list_node->to_value_list(), oper);
     if (!invert_res) {
@@ -152,6 +192,16 @@ Result<InvertedSearchResult::Ptr> InvertSearch::exec_invert_cond_node(
     }
     return invert_res;
   } else if (!is_array_length) {
+    ailego::MemoryReservation input;
+    if (segment_->uses_buffer_storage()) {
+      if (const auto *value =
+              dynamic_cast<const QueryConstantNode *>(term_node.get())) {
+        // text() and the encoded key coexist. A suffix LIKE can also hold
+        // the extracted suffix and its reversed lookup key.
+        input.add_array(oper == CompareOp::LIKE ? 4 : 2,
+                        value->value_view().size());
+      }
+    }
     auto invert_term = term_node->text();
     auto invert_res = invert_reader->search(invert_term, oper);
     if (!invert_res) {

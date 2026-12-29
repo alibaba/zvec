@@ -30,6 +30,10 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
     if (!state.iter_) {
       auto invert_ret = self->prepare();
       if (!invert_ret) {
+        if (invert_ret.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+          return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+              arrow::Status::OutOfMemory(invert_ret.error().message()));
+        }
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
             arrow::Status::ExecutionError("prepare invert failed:",
                                           invert_ret.error().c_str()));
