@@ -1291,30 +1291,17 @@ InvertedSearchResult::Ptr InvertedColumnIndexer::search_non_null() const {
 
 InvertedColumnIndexer::RangeMatch InvertedColumnIndexer::classify_range(
     const std::string &value, CompareOp op, uint64_t rows) const {
-  const auto *cache = range_cache();
-  if (!cache || cache->buckets.empty() ||
-      uint64_t(max_id_.load()) + 1 != rows) {
+  if (!is_sealed() || term_bounds_.min.empty() ||
+      uint64_t(max_id_.load()) + 1 != rows ||
+      value.size() != term_bounds_.min.size()) {
     return RangeMatch::Unknown;
   }
-  const auto type = field_.data_type();
-  if (type != DataType::INT32 && type != DataType::INT64 &&
-      type != DataType::UINT32 && type != DataType::UINT64) {
-    return RangeMatch::Unknown;
-  }
-
-  // Bucket endpoints are actual ordered keys. The CDF used by evaluate_ratio
-  // is an estimate and cannot prove that a predicate is constant.
-  const auto &first = cache->buckets.front().begin;
-  const auto &last = cache->buckets.back().end;
-  if (value.size() != field_.element_data_size() ||
-      first.size() != value.size() || last.size() != value.size()) {
-    return RangeMatch::Unknown;
-  }
+  const auto &first = term_bounds_.min;
+  const auto &last = term_bounds_.max;
   const auto term = encode(value);
-  // A NULL never satisfies an inequality. Only the non-NULL rows contribute
-  // to total_cardinality, even if all the indexed keys pass.
+  // NULL never satisfies an inequality, even when every indexed key passes.
   const auto all =
-      cache->total_cardinality == rows ? RangeMatch::All : RangeMatch::Unknown;
+      term_bounds_.has_nulls ? RangeMatch::Unknown : RangeMatch::All;
   switch (op) {
     case CompareOp::LT:
       if (first >= term) return RangeMatch::None;

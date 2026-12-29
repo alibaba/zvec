@@ -240,7 +240,7 @@ rocksdb::Status InvertedColumnIndexer::index_array_len(uint32_t array_id,
 
 
 Status InvertedColumnIndexer::generate_statistical_indexes(
-    const std::atomic<bool> *stop_flag) {
+    const std::atomic<bool> *stop_flag, TermBounds *bounds) {
   if (read_only_) {
     return Status::PermissionDenied();
   }
@@ -269,6 +269,10 @@ Status InvertedColumnIndexer::generate_statistical_indexes(
   auto iter_term = ctx_.db_->NewIterator(ctx_.read_opts_, cf_terms_);
   iter_term->SeekToFirst();
   AILEGO_DEFER([&]() { delete iter_term; });
+  // Reuse the TERMS scan even when we later discard the range buckets.
+  if (iter_term->Valid() && supports_term_bounds()) {
+    bounds->min = iter_term->key().ToString();
+  }
 
   size_t doc_count = 0, term_count = 0;
   Status s;
@@ -387,6 +391,7 @@ Status InvertedColumnIndexer::generate_statistical_indexes(
     return Status::InternalError("Failed to read terms while sealing: ",
                                  read_status.ToString());
   }
+  if (!bounds->min.empty()) bounds->max = range_end_key;
 
   // Finalize
   if (range_slot_initialized) {
@@ -460,8 +465,9 @@ Status InvertedColumnIndexer::seal(const std::atomic<bool> *stop_flag) {
 
   rocksdb::WriteBatch batch;
   std::unique_ptr<InvertedRangeCache> cache;
+  TermBounds bounds;
   if (enable_range_optimization_) {
-    status = generate_statistical_indexes(stop_flag);
+    status = generate_statistical_indexes(stop_flag, &bounds);
     if (!status.ok()) {
       LOG_ERROR("Failed to generate statistical indexes in %s", id().c_str());
       return status;
@@ -480,6 +486,8 @@ Status InvertedColumnIndexer::seal(const std::atomic<bool> *stop_flag) {
       return Status::InternalError("Failed to update range prefixes: ",
                                    rs.ToString());
     }
+  } else {
+    bounds = read_term_bounds();
   }
 
   auto rs = batch.Put(key_sealed(), "sealed");
@@ -492,9 +500,8 @@ Status InvertedColumnIndexer::seal(const std::atomic<bool> *stop_flag) {
     return Status::InternalError("Failed to persist sealed index: ",
                                  rs.ToString());
   }
-  read_only_ = true;
   range_cache_ = std::move(cache);
-  sealed_.store(true, std::memory_order_release);
+  publish_sealed(std::move(bounds));
 
   return Status::OK();
 }

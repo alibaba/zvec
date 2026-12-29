@@ -323,11 +323,15 @@ TEST_P(ForwardFilterCollectionTest,
 }
 
 TEST_P(ForwardFilterCollectionTest, SealedVectorRangeAtZeroThreshold) {
-  // Three segments with enough distinct values to build range buckets.
+  // Only "value" builds range buckets. The constant "inverted" and the
+  // four-valued "bucket" have range optimization disabled.
   ASSERT_NO_FATAL_FAILURE(create_empty(2048));
   for (int base = 0; base < 6144; base += 512) {
     std::vector<Doc> docs;
-    for (int i = base; i < base + 512; ++i) docs.push_back(doc(i));
+    for (int i = base; i < base + 512; ++i) {
+      docs.push_back(doc(i));
+      docs.back().set<int32_t>("inverted", 7);
+    }
     auto inserted = collection_->insert(docs);
     ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
     for (const auto &status : inserted.value()) ASSERT_TRUE(status.ok());
@@ -343,20 +347,32 @@ TEST_P(ForwardFilterCollectionTest, SealedVectorRangeAtZeroThreshold) {
   const auto baseline = keys(collection_->query(query("")));
   ASSERT_EQ(baseline.size(), 8u);
   ASSERT_EQ(baseline.count("pk_59"), 0u);
-  for (const auto *predicate : {"value >= 0", "value <= 6143"}) {
+  for (const auto *predicate :
+       {"value >= 0", "value <= 6143", "inverted >= 7", "bucket <= 3"}) {
     SCOPED_TRACE(predicate);
     reset_probe();
     EXPECT_EQ(keys(collection_->query(query(predicate))), baseline);
     EXPECT_EQ(probe_->prepared(), 0);
     EXPECT_EQ(probe_->skipped_vector_blocks.load(), 0);
   }
-  for (const auto *predicate : {"value < 0", "value > 6143"}) {
+  for (const auto *predicate :
+       {"value < 0", "value > 6143", "inverted > 7", "bucket < 0"}) {
     SCOPED_TRACE(predicate);
     reset_probe();
     EXPECT_TRUE(keys(collection_->query(query(predicate))).empty());
     EXPECT_EQ(probe_->prepared(), 0);
     EXPECT_EQ(probe_->skipped_vector_blocks.load(), 3);
   }
+  // A partial range still requires candidate checks on all three segments.
+  reset_probe();
+  auto partial = collection_->query(query("bucket >= 3"));
+  ASSERT_TRUE(partial.has_value()) << partial.error().message();
+  ASSERT_EQ(partial->size(), 8u);
+  for (const auto &hit : *partial) {
+    EXPECT_EQ(hit->get<int32_t>("bucket"), 3);
+    EXPECT_NE(hit->pk(), "pk_59");
+  }
+  EXPECT_EQ(probe_->prepared(), 3);
   // Only the middle segment needs a candidate check. The first matches
   // entirely and the last is empty.
   reset_probe();
