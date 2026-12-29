@@ -24,6 +24,8 @@
 #include <parquet/arrow/writer.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
+#include "db/common/typedef.h"
+#include "db/index/segment/segment.h"
 #include "zvec/db/collection.h"
 #include "zvec/db/doc.h"
 #include "zvec/db/index_params.h"
@@ -419,6 +421,33 @@ Doc TestHelper::CreateDocNull(const uint64_t doc_id,
   return new_doc;
 }
 
+Status TestHelper::SegmentInsertDoc(const SegmentPtr &segment,
+                                    const CollectionSchema &schema,
+                                    const uint64_t start_doc_id,
+                                    const uint64_t end_doc_id, bool nullable,
+                                    bool upsert, bool batch) {
+  for (auto doc_id = start_doc_id; doc_id < end_doc_id; doc_id++) {
+    if (segment) {
+      Doc new_doc;
+      if (nullable) {
+        new_doc = CreateDocNull(doc_id, schema);
+      } else {
+        new_doc = CreateDoc(doc_id, schema);
+      }
+
+      Status s;
+      if (upsert) {
+        s = segment->upsert(new_doc);
+        CHECK_RETURN_STATUS(s);
+      } else {
+        s = segment->insert(new_doc);
+        CHECK_RETURN_STATUS(s);
+      }
+    }
+  }
+  return Status::OK();
+}
+
 Status TestHelper::CollectionInsertDoc(const Collection::Ptr &collection,
                                        const uint64_t start_doc_id,
                                        const uint64_t end_doc_id, bool nullable,
@@ -485,6 +514,32 @@ Status TestHelper::CollectionUpsertDoc(const Collection::Ptr &collection,
                                        bool batch) {
   return CollectionInsertDoc(collection, start_doc_id, end_doc_id, nullable,
                              true, batch);
+}
+
+SegmentPtr TestHelper::CreateSegmentWithDoc(
+    const std::string &col_path, const CollectionSchema &schema,
+    SegmentID segment_id, uint64_t min_doc_id, const IDMapPtr &id_map,
+    const DeleteStorePtr &delete_store,
+    const VersionManagerPtr &version_manager, const SegmentOptions &options,
+    uint64_t start_doc_id, uint32_t doc_count, bool nullable, bool upsert) {
+  auto result =
+      Segment::CreateAndOpen(col_path, schema, segment_id, min_doc_id, id_map,
+                             delete_store, version_manager, options);
+
+  if (!result.has_value()) {
+    return nullptr;
+  }
+
+  auto segment = std::move(result).value();
+
+  auto s = SegmentInsertDoc(segment, schema, start_doc_id,
+                            start_doc_id + doc_count, nullable, upsert);
+  if (!s.ok()) {
+    LOG_ERROR("Failed to insert doc, err: %s", s.message().c_str());
+    return nullptr;
+  }
+
+  return segment;
 }
 
 Collection::Ptr TestHelper::CreateCollectionWithDoc(

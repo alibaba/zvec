@@ -19,7 +19,7 @@
 #include <ailego/parallel/lock.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/ailego/utility/string_helper.h>
-#include <zvec/core/interface/index_param.h>
+#include <zvec/core/interface/index_fwd.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
 #include "db/common/constants.h"

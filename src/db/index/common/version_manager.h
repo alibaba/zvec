@@ -23,6 +23,7 @@
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
 #include "db/index/common/meta.h"
+#include "db/index/common/segment_fwd.h"
 
 namespace zvec {
 
@@ -188,7 +189,7 @@ class Version {
 // Wrapper of Current Version
 class VersionManager {
  public:
-  using Ptr = std::shared_ptr<VersionManager>;
+  using Ptr = VersionManagerPtr;
 
   static Result<VersionManager::Ptr> Recovery(const std::string &path);
 

@@ -38,6 +38,7 @@
 #include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
 #include "db/index/common/meta.h"
+#include "db/index/common/segment_fwd.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/segment/forward_read_view.h"
 #include "db/index/storage/base_forward_store.h"
@@ -48,7 +49,7 @@ class CombinedRecordBatchReader;
 
 class Segment {
  public:
-  using Ptr = std::shared_ptr<Segment>;
+  using Ptr = SegmentPtr;
 
   // How one query reads forward columns. A null view selects locked
   // Segment::fetch. Schema and row count are captured together with it.

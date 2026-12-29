@@ -20,6 +20,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/db/status.h>
 #include "db/common/rocksdb_context.h"
+#include "db/index/common/segment_fwd.h"
 
 
 namespace zvec {
@@ -27,7 +28,7 @@ namespace zvec {
 
 class IDMap {
  public:
-  using Ptr = std::shared_ptr<IDMap>;
+  using Ptr = IDMapPtr;
 
   explicit IDMap(std::string collection_name)
       : collection_name_(std::move(collection_name)) {};

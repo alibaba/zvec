@@ -42,7 +42,6 @@
 #include "db/index/common/meta.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/segment/segment.h"
-#include "utils/segment_test_utils.h"
 #include "utils/utils.h"
 #include "zvec/db/options.h"
 #include "zvec/db/query_params.h"
@@ -152,12 +151,12 @@ TEST_F(SegmentHelperTest, CompactTask_General) {
   auto version_manager = create_version_manager(*schema);
   auto seg_options = write_options();
 
-  auto seg1 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg1 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 0, 0, id_map, delete_store, version_manager,
       seg_options, 0, 1000);
   ASSERT_TRUE(seg1 != nullptr);
   ASSERT_TRUE(seg1->flush().ok());
-  auto seg2 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg2 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 1, 1000, id_map, delete_store, version_manager,
       seg_options, 1000, 1000);
   ASSERT_TRUE(seg2 != nullptr);
@@ -190,12 +189,12 @@ TEST_F(SegmentHelperTest, CompactTask_ScalarIndex) {
   auto version_manager = create_version_manager(*schema);
   auto seg_options = write_options();
 
-  auto seg1 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg1 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 0, 0, id_map, delete_store, version_manager,
       seg_options, 0, 1000);
   ASSERT_TRUE(seg1 != nullptr);
   ASSERT_TRUE(seg1->flush().ok());
-  auto seg2 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg2 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 1, 1000, id_map, delete_store, version_manager,
       seg_options, 1000, 1000);
   ASSERT_TRUE(seg2 != nullptr);
@@ -228,12 +227,12 @@ TEST_F(SegmentHelperTest, CompactTask_VectorIndex) {
   auto version_manager = create_version_manager(*schema);
   auto seg_options = write_options();
 
-  auto seg1 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg1 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 0, 0, id_map, delete_store, version_manager,
       seg_options, 0, 1000);
   ASSERT_TRUE(seg1 != nullptr);
   ASSERT_TRUE(seg1->flush().ok());
-  auto seg2 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg2 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 1, 1000, id_map, delete_store, version_manager,
       seg_options, 1000, 1000);
   ASSERT_TRUE(seg2 != nullptr);
@@ -270,7 +269,7 @@ TEST_F(SegmentHelperTest, CompactTask_MultipleSegments) {
   const int seg_count = 10;
   const int doc_count_per_seg = 100;
   for (int i = 0; i < seg_count; i++) {
-    auto seg = test::SegmentTestHelper::CreateWithDoc(
+    auto seg = test::TestHelper::CreateSegmentWithDoc(
         col_path, *schema, i, i * doc_count_per_seg, id_map, delete_store,
         version_manager, seg_options, i * doc_count_per_seg, doc_count_per_seg);
     ASSERT_TRUE(seg != nullptr);
@@ -302,7 +301,7 @@ TEST_F(SegmentHelperTest, CompactTask_Filter) {
   auto version_manager = create_version_manager(*schema);
   auto seg_options = write_options();
 
-  auto seg1 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg1 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 0, 0, id_map, delete_store, version_manager,
       seg_options, 0, 1000);
   ASSERT_TRUE(seg1 != nullptr);
@@ -330,7 +329,7 @@ TEST_F(SegmentHelperTest, CompactTask_FilterAll) {
   auto version_manager = create_version_manager(*schema);
   auto seg_options = write_options();
 
-  auto seg1 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg1 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 0, 0, id_map, delete_store, version_manager,
       seg_options, 0, 1000);
   ASSERT_TRUE(seg1 != nullptr);
@@ -362,7 +361,7 @@ TEST_F(SegmentHelperTest, CreateVectorIndexTask_AllFields) {
   auto version_manager = version_manager_tmp.value();
 
   // Create a segment
-  auto segment = test::SegmentTestHelper::CreateWithDoc(
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
       get_col_path(), *schema, 0, 0, id_map, delete_store, version_manager,
       SegmentOptions{false, true, DEFAULT_MAX_BUFFER_SIZE}, 0, 1000);
   ASSERT_TRUE(segment != nullptr);
@@ -421,7 +420,7 @@ TEST_F(SegmentHelperTest, CreateVectorIndexTask_SingleField) {
   auto version_manager = version_manager_tmp.value();
 
   // Create a segment
-  auto segment = test::SegmentTestHelper::CreateWithDoc(
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
       get_col_path(), *schema, 0, 0, id_map, delete_store, version_manager,
       SegmentOptions{false, true, DEFAULT_MAX_BUFFER_SIZE}, 0, 1000);
   ASSERT_TRUE(segment != nullptr);
@@ -467,13 +466,13 @@ TEST_F(SegmentHelperTest, CompactTask_VectorIndexThreeSegmentsRegression) {
   auto version_manager = create_version_manager(*schema);
   auto seg_options = write_options();
 
-  auto seg1 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg1 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 0, 0, id_map, delete_store, version_manager,
       seg_options, 0, 300);
-  auto seg2 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg2 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 1, 300, id_map, delete_store, version_manager,
       seg_options, 300, 300);
-  auto seg3 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg3 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 2, 600, id_map, delete_store, version_manager,
       seg_options, 600, 300);
   ASSERT_TRUE(seg1 != nullptr);
@@ -501,13 +500,13 @@ TEST_F(SegmentHelperTest,
   auto version_manager = create_version_manager(*schema);
   auto seg_options = write_options();
 
-  auto seg1 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg1 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 0, 0, id_map, delete_store, version_manager,
       seg_options, 0, 300);
-  auto seg2 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg2 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 1, 300, id_map, delete_store, version_manager,
       seg_options, 300, 300);
-  auto seg3 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg3 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 2, 600, id_map, delete_store, version_manager,
       seg_options, 600, 300);
   ASSERT_TRUE(seg1 != nullptr);
@@ -539,10 +538,10 @@ TEST_F(SegmentHelperTest, QuantizedIvfClosesRawFlatBeforeBuildingIndex) {
                                        QuantizeType::FP16));
   schema->add_field(field);
   auto version_manager = create_version_manager(*schema);
-  auto seg1 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg1 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 0, 0, id_map, delete_store, version_manager,
       write_options(), 0, 32);
-  auto seg2 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg2 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 1, 32, id_map, delete_store, version_manager,
       write_options(), 32, 32);
   ASSERT_NE(seg1, nullptr);
@@ -773,7 +772,7 @@ TEST_P(SegmentCompactReuseTest, OptimizedSegmentsReuseFirstIndexer) {
   constexpr uint32_t kDim = 128;
   std::vector<Segment::Ptr> segs;
   for (int i = 0; i < kSegCount; i++) {
-    auto seg = test::SegmentTestHelper::CreateWithDoc(
+    auto seg = test::TestHelper::CreateSegmentWithDoc(
         col_path, *schema, i, i * kDocsPerSeg, id_map, delete_store,
         version_manager, seg_options, i * kDocsPerSeg, kDocsPerSeg);
     ASSERT_NE(seg, nullptr);
@@ -908,10 +907,10 @@ TEST_F(SegmentHelperTest, CompactTask_FilterMultiSegmentsRegression) {
   auto version_manager = create_version_manager(*schema);
   auto seg_options = write_options();
 
-  auto seg1 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg1 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 0, 0, id_map, delete_store, version_manager,
       seg_options, 0, 400);
-  auto seg2 = test::SegmentTestHelper::CreateWithDoc(
+  auto seg2 = test::TestHelper::CreateSegmentWithDoc(
       col_path, *schema, 1, 400, id_map, delete_store, version_manager,
       seg_options, 400, 400);
   ASSERT_TRUE(seg1 != nullptr);

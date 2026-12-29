@@ -24,11 +24,11 @@
 #include <vector>
 #include "db/common/constants.h"
 #include "db/common/utils.h"
+#include "db/index/common/segment_fwd.h"
 #include "db/index/common/type_helper.h"
 
 namespace zvec {
 
-using SegmentID = uint32_t;
 using BlockID = uint32_t;
 
 class BlockMeta {

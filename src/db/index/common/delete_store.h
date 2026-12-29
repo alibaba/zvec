@@ -19,6 +19,7 @@
 #include <memory>
 #include <string>
 #include "db/common/concurrent_roaring_bitmap.h"
+#include "db/index/common/segment_fwd.h"
 #include "index_filter.h"
 
 
@@ -27,7 +28,7 @@ namespace zvec {
 
 class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
  public:
-  using Ptr = std::shared_ptr<DeleteStore>;
+  using Ptr = DeleteStorePtr;
 
   explicit DeleteStore(std::string collection_name)
       : collection_name_(std::move(collection_name)) {};

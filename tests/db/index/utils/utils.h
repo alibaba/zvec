@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 #include <arrow/status.h>
+#include "db/index/common/segment_fwd.h"
 #include "zvec/db/collection.h"
 #include "zvec/db/doc.h"
 #include "zvec/db/options.h"
@@ -168,6 +169,13 @@ class TestHelper {
   static Doc CreateDocNull(const uint64_t doc_id,
                            const CollectionSchema &schema, std::string pk = "");
 
+  static Status SegmentInsertDoc(const SegmentPtr &segment,
+                                 const CollectionSchema &schema,
+                                 const uint64_t start_doc_id,
+                                 const uint64_t end_doc_id,
+                                 bool nullable = false, bool upsert = false,
+                                 bool batch = false);
+
   static Status CollectionInsertDoc(const Collection::Ptr &collection,
                                     const uint64_t start_doc_id,
                                     const uint64_t end_doc_id,
@@ -178,6 +186,14 @@ class TestHelper {
                                     const uint64_t start_doc_id,
                                     const uint64_t end_doc_id,
                                     bool nullable = false, bool batch = false);
+
+  static SegmentPtr CreateSegmentWithDoc(
+      const std::string &col_path, const CollectionSchema &schema,
+      SegmentID segment_id, uint64_t min_doc_id, const IDMapPtr &id_map,
+      const DeleteStorePtr &delete_store,
+      const VersionManagerPtr &version_manager, const SegmentOptions &options,
+      uint64_t start_doc_id, uint32_t doc_count, bool nullable = false,
+      bool upsert = false);
 
   static Collection::Ptr CreateCollectionWithDoc(
       const std::string &path, const CollectionSchema &schema,

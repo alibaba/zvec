@@ -24,6 +24,7 @@
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/interface/constants.h>
+#include <zvec/core/interface/index_fwd.h>
 #include <zvec/export.h>
 
 namespace zvec::core_interface {
@@ -32,11 +33,8 @@ namespace zvec::core_interface {
 // #define MAX_EF_SEARCH 100
 
 class ZVEC_CORE_API IndexFactory;
-class ZVEC_CORE_API Index;
 class ZVEC_CORE_API BaseIndexParam;
 class ZVEC_CORE_API BaseIndexQueryParam;
-
-using IndexPtr = std::shared_ptr<Index>;
 
 struct StorageOptions {
   enum class StorageType { kNone, kMMAP, kMemory, kBufferPool };

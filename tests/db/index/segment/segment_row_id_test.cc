@@ -24,7 +24,6 @@
 #include <gtest/gtest.h>
 #include "db/common/constants.h"
 #include "db/index/storage/wal/wal_file.h"
-#include "utils/segment_test_utils.h"
 #include "utils/utils.h"
 #include "segment_test_fixture.h"
 
@@ -116,7 +115,7 @@ void ExpectFetchedLocalRowIDs(
 
 
 TEST_P(SegmentTest, FetchSingleRowWithLocalRowIDInRequestedPosition) {
-  auto segment = test::SegmentTestHelper::CreateWithDoc(
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -129,7 +128,7 @@ TEST_P(SegmentTest, FetchSingleRowWithLocalRowIDInRequestedPosition) {
 
 
 TEST_P(SegmentTest, ScanAndFetchPreserveLocalRowIDColumnPosition) {
-  auto segment = test::SegmentTestHelper::CreateWithDoc(
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -147,7 +146,7 @@ TEST_P(SegmentTest, ScanAndFetchPreserveLocalRowIDColumnPosition) {
 }
 
 TEST_P(SegmentTest, SharedBlockLocalRowIDsSurviveFlushAndNonzeroOffsets) {
-  auto segment = test::SegmentTestHelper::CreateWithDoc(
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 100, id_map_, delete_store_, version_manager_,
       options_, 100, 8);
   ASSERT_NE(segment, nullptr);
@@ -174,7 +173,7 @@ TEST_P(SegmentTest, SharedBlockLocalRowIDsSurviveFlushAndNonzeroOffsets) {
   ASSERT_TRUE(segment->flush().ok());
   check({7, 0, 7, 3});
   ASSERT_TRUE(
-      test::SegmentTestHelper::InsertDoc(segment, *schema_, 108, 116).ok());
+      test::TestHelper::SegmentInsertDoc(segment, *schema_, 108, 116).ok());
   check({12, 8, 15, 12});
   check({15, 0, 8, 3});
   ASSERT_TRUE(segment->dump().ok());
@@ -194,7 +193,7 @@ TEST_P(SegmentTest, SharedBlockLocalRowIDsSurviveFlushAndNonzeroOffsets) {
 TEST_P(SegmentTest, ScanLocalRowIDIsSegmentLocal) {
   options_.max_buffer_size_ = 1 * 1024;
 
-  auto segment = test::SegmentTestHelper::CreateWithDoc(
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 100, id_map_, delete_store_, version_manager_,
       options_, 100, 25);
   ASSERT_TRUE(segment != nullptr);
@@ -227,7 +226,7 @@ TEST_P(SegmentTest, ScanLocalRowIDIsSegmentLocal) {
 
 
 TEST_P(SegmentTest, ScanOnlyLocalRowIDDoesNotExposeGlobalDocID) {
-  auto segment = test::SegmentTestHelper::CreateWithDoc(
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 100, id_map_, delete_store_, version_manager_,
       options_, 100, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -264,7 +263,7 @@ TEST_P(SegmentTest, ScanOnlyLocalRowIDDoesNotExposeGlobalDocID) {
 
 
 TEST_P(SegmentTest, DocCountDeleteFilterWithNonZeroGlobalDocID) {
-  auto segment = test::SegmentTestHelper::CreateWithDoc(
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 100, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -282,7 +281,7 @@ TEST_P(SegmentTest, DocCountDeleteFilterWithNonZeroGlobalDocID) {
 
 
 TEST_P(SegmentTest, MapGlobalDocIDsInPlacePreservesPadding) {
-  auto segment = test::SegmentTestHelper::CreateWithDoc(
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 100, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_NE(segment, nullptr);
@@ -309,7 +308,7 @@ TEST_P(SegmentTest, ReadOnlyIdentityDocIDsInitializedDuringOpen) {
   for (size_t i = 0; i < cases.size(); ++i) {
     const auto &test_case = cases[i];
     SCOPED_TRACE(i);
-    auto writer = test::SegmentTestHelper::CreateWithDoc(
+    auto writer = test::TestHelper::CreateSegmentWithDoc(
         col_path_, *schema_, i, test_case.first_doc_id, id_map_, delete_store_,
         version_manager_, options_, test_case.first_doc_id, test_case.count);
     ASSERT_NE(writer, nullptr);
@@ -331,7 +330,7 @@ TEST_P(SegmentTest, ReadOnlyIdentityDocIDsAfterWritableWalRecovery) {
   CollectionSchema wal_schema(col_name_);
   wal_schema.add_field(
       std::make_shared<FieldSchema>("id", DataType::INT32, false));
-  auto writer = test::SegmentTestHelper::CreateWithDoc(
+  auto writer = test::TestHelper::CreateSegmentWithDoc(
       col_path_, wal_schema, 0, 100, id_map_, delete_store_, version_manager_,
       options_, 100, 0);
   ASSERT_NE(writer, nullptr);

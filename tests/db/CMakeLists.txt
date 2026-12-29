@@ -19,7 +19,7 @@ endfunction()
 _find_gtest()
 cc_library(
   NAME zvec_db_test_utils STATIC EXCLUDE
-  SRCS index/utils/utils.cc index/utils/segment_test_utils.cc
+  SRCS index/utils/utils.cc
   INCS . index/utils ${PROJECT_ROOT_DIR}/src ${FIND_GTEST_INCS}
   LIBS zvec zvec_core ${FIND_GTEST_LIBS}
 )
