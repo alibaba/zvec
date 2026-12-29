@@ -21,6 +21,7 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -3476,13 +3477,21 @@ class InvertedSealTest : public CollectionTest {
     int cleanup() override {
       return 0;
     }
-    void log(int, const char *, int, const char *format, va_list) override {
-      if (std::string_view(format) == trigger && !called.exchange(true)) {
+    void log(int, const char *, int, const char *format,
+             va_list args) override {
+      if (std::string_view(format) != trigger) return;
+      if (!path.empty()) {
+        char text[512];
+        std::vsnprintf(text, sizeof(text), format, args);
+        if (std::string_view(text).find(path) == std::string_view::npos) return;
+      }
+      if (++matches == 1) {
         on_match();
       }
     }
     std::string_view trigger;
-    std::atomic<bool> called{false};
+    std::string path;
+    std::atomic<size_t> matches{0};
     std::function<void()> on_match;
   };
 
@@ -3490,7 +3499,9 @@ class InvertedSealTest : public CollectionTest {
   // even if a regression blocks the insert or query on the collection lock.
   void during_optimize(std::string_view message,
                        const std::function<void()> &operation,
-                       StatusCode expected = StatusCode::OK) {
+                       StatusCode expected = StatusCode::OK,
+                       size_t expected_matches = 0,
+                       std::string_view path = {}) {
     std::promise<void> paused;
     std::promise<void> resume;
     auto barrier = std::make_shared<OptimizeLogger>(message, [&] {
@@ -3498,6 +3509,7 @@ class InvertedSealTest : public CollectionTest {
       EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(10)),
                 std::future_status::ready);
     });
+    barrier->path = path;
     auto previous = ailego::LoggerBroker::Register(barrier);
     int level = ailego::Logger::LEVEL_DEBUG;
     while (level <= ailego::Logger::LEVEL_FATAL &&
@@ -3519,14 +3531,21 @@ class InvertedSealTest : public CollectionTest {
     }
     auto status = optimizer.get();
     ASSERT_EQ(status.code(), expected) << status.message();
+    if (expected_matches) {
+      EXPECT_EQ(barrier->matches.load(), expected_matches);
+    }
   }
 
-  void write_during_optimize(std::string_view message) {
-    during_optimize(message, [&] {
-      std::vector<Doc> added{make_doc("new", 2000)};
-      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
-      ASSERT_NO_FATAL_FAILURE(check_range());
-    });
+  void write_during_optimize(std::string_view message,
+                             std::string_view path = {}) {
+    during_optimize(
+        message,
+        [&] {
+          std::vector<Doc> added{make_doc("new", 2000)};
+          ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+          ASSERT_NO_FATAL_FAILURE(check_range());
+        },
+        StatusCode::OK, /*expected_matches=*/0, path);
   }
 
   void fail_writer_switch() {
@@ -3657,6 +3676,81 @@ TEST_F(InvertedSealTest, CancelDuringDeferredSeal) {
   ASSERT_NO_FATAL_FAILURE(reopen());
   check_range({"1998", "1999"});
 }
+
+TEST_F(InvertedSealTest, RebuildAfterDeferredFlushFailure) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_TRUE(collection_->flush().ok());
+  auto checkpoint = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().message();
+  auto writer = (*checkpoint)->get_current_version().writing_segment_meta();
+  ASSERT_TRUE(writer);
+  const auto &blocks = writer->persisted_blocks();
+  auto block = std::find_if(blocks.begin(), blocks.end(), [](const auto &b) {
+    return b.type() == BlockType::SCALAR_INDEX;
+  });
+  ASSERT_NE(block, blocks.end());
+
+  // A real SST creation failure can leave the RocksDB handle unable to
+  // accept writes even after the directory becomes writable again.
+  auto path =
+      FileHelper::MakeInvertIndexPath(col_path, writer->id(), block->id());
+  DirectoryWriteBlockerForTest blocker(path);
+  if (!blocker.enabled()) {
+    GTEST_SKIP() << blocker.skip_reason();
+  }
+  auto failed = collection_->optimize();
+  blocker.restore();
+  ASSERT_FALSE(failed.ok());
+  ASSERT_NE(failed.message().find("Failed to flush ranges"), std::string::npos)
+      << failed.message();
+
+  // The retry must rebuild without reopening the collection. Pause while
+  // closing the old handle to verify that publication has released both locks.
+  ASSERT_NO_FATAL_FAILURE(write_during_optimize("Closed %s", path));
+  auto after = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(after.has_value()) << after.error().message();
+  auto rebuilt = (*after)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(rebuilt.size(), 1u);
+  EXPECT_NE(rebuilt.front()->id(), writer->id());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check_range();
+}
+
+class ReplacedSealTest : public InvertedSealTest,
+                         public ::testing::WithParamInterface<bool> {};
+
+TEST_P(ReplacedSealTest, OnlySealCompactionOutputOnRetry) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_NO_FATAL_FAILURE(during_optimize(
+      "Generated statistical indexes in %s",
+      [&] { EXPECT_TRUE(collection_->cancel_optimize()); },
+      StatusCode::CANCELLED));
+
+  std::vector<std::string> expected{"1998", "1999"};
+  const bool purge = GetParam();
+  if (purge) {
+    ASSERT_TRUE(collection_->delete_by_filter("value < 1000").ok());
+  } else {
+    std::vector<Doc> added{make_doc("new", 2000)};
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+    expected.emplace_back("new");
+  }
+
+  // Both a purge and a merge rebuild the index from the forward store.
+  // Only the output should generate statistics, including on a retry.
+  ASSERT_NO_FATAL_FAILURE(during_optimize(
+      "Generated statistical indexes in %s", [&] { check_range(expected); },
+      StatusCode::OK, /*expected_matches=*/1));
+  auto after = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(after.has_value()) << after.error().message();
+  auto segments = (*after)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(segments.size(), 1u);
+  EXPECT_EQ(segments.front()->doc_count(), purge ? 1000u : 2001u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check_range(expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(Optimize, ReplacedSealTest, ::testing::Bool());
 
 TEST_F(InvertedSealTest, ReadsAndWritesDuringSeal) {
   ASSERT_NO_FATAL_FAILURE(prepare_writer());

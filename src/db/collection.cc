@@ -280,7 +280,7 @@ class CollectionImpl : public Collection {
     return tmp_segment_id_allocator_.fetch_add(1);
   }
 
-  std::vector<SegmentTask::Ptr> build_compact_task(
+  Result<std::vector<SegmentTask::Ptr>> prepare_compact_tasks(
       const CollectionSchema::Ptr &schema,
       const std::vector<Segment::Ptr> &segments, int concurrency,
       const IndexFilter::Ptr filter);
@@ -1118,18 +1118,12 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
   }
   if (persist_segments.empty()) return Status::OK();
 
-  // Include work interrupted on an earlier optimize. Decide whether each
-  // segment can be reused only after its in-place optimizations finish.
-  for (const auto &segment : persist_segments) {
-    if (optimize_stop_.load(std::memory_order_relaxed)) {
-      return Status::Cancelled();
-    }
-    auto s = segment->optimize_in_place(&optimize_stop_);
-    CHECK_RETURN_STATUS(s);
+  auto plan = prepare_compact_tasks(schema_, persist_segments,
+                                    options.concurrency_, compact_filter);
+  if (!plan.has_value()) {
+    return plan.error();
   }
-
-  auto tasks = build_compact_task(schema_, persist_segments,
-                                  options.concurrency_, compact_filter);
+  auto &tasks = plan.value();
   if (optimize_stop_.load(std::memory_order_relaxed)) {
     return Status::Cancelled();
   }
@@ -1275,114 +1269,77 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     }
   }
 
-  // segment_manager_->destroy_segment() / Segment::destroy() closes the retired
-  // segments while the task still hold the shared_ptr of them. Clear to drop
-  // the compaction snapshots after releasing the write_mtx so the segment
-  // destructors perform recursive directory cleanup without blocking readers
-  // and writers.
+  // Drop the final references outside the publish locks. Retired segments
+  // close their inverted indexes and remove their directories here.
   tasks.clear();
   persist_segments.clear();
 
   return Status::OK();
 }
 
-std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
+Result<std::vector<SegmentTask::Ptr>> CollectionImpl::prepare_compact_tasks(
     const CollectionSchema::Ptr &schema,
     const std::vector<Segment::Ptr> &segments, int concurrency,
     const IndexFilter::Ptr filter) {
   std::vector<SegmentTask::Ptr> tasks;
   if (segments.empty()) return tasks;
 
-  size_t current_physical_doc_count = 0;
-  size_t current_live_doc_count = 0;
-  for (auto &segment : segments) {
+  size_t physical_docs = 0;
+  size_t live_docs = 0;
+  for (const auto &segment : segments) {
     if (optimize_stop_.load(std::memory_order_relaxed)) {
-      return {};
+      return tl::make_unexpected(Status::Cancelled());
     }
-    current_physical_doc_count += segment->doc_count();
-    current_live_doc_count += segment->doc_count(filter);
+    physical_docs += segment->doc_count();
+    live_docs += segment->doc_count(filter);
   }
   const bool purge_deleted_docs =
-      current_live_doc_count <
-      current_physical_doc_count * (1 - COMPACT_DELETE_RATIO_THRESHOLD);
+      live_docs < physical_docs * (1 - COMPACT_DELETE_RATIO_THRESHOLD);
 
-  auto max_doc_count_per_segment = schema->max_doc_count_per_segment();
+  std::vector<Segment::Ptr> group;
+  auto prepare_group = [&](bool last) -> Status {
+    // A merge or purge rebuilds indexes from the forward store. Only try
+    // in-place work (including a cancelled seal) if we could keep the input.
+    if (group.size() == 1 && !purge_deleted_docs) {
+      const auto &segment = group.front();
+      auto s = segment->optimize_in_place(&optimize_stop_);
+      CHECK_RETURN_STATUS(s);
+      if (!segment->needs_index_rebuild()) {
+        if (last || !segment->all_vector_index_ready()) {
+          tasks.push_back(SegmentTask::CreateCreateVectorIndexTask(
+              CreateVectorIndexTask{segment, "", nullptr, concurrency}));
+        }
+        return Status::OK();
+      }
+    }
 
-  std::vector<Segment::Ptr> current_group;
-  auto can_reuse_single_segment = [&] {
-    return current_group.size() == 1 && !purge_deleted_docs &&
-           !current_group.front()->needs_index_rebuild();
+    tasks.push_back(SegmentTask::CreateCompactTask(
+        CompactTask{path_, schema, group, allocate_segment_id_for_tmp_segment(),
+                    purge_deleted_docs ? filter : nullptr,
+                    !options_.enable_mmap_, concurrency}));
+    return Status::OK();
   };
 
-  current_physical_doc_count = 0;
-  current_live_doc_count = 0;
-
-  for (const auto &seg : segments) {
+  const auto max_docs = schema->max_doc_count_per_segment();
+  size_t group_docs = 0;
+  for (const auto &segment : segments) {
     if (optimize_stop_.load(std::memory_order_relaxed)) {
-      return {};
+      return tl::make_unexpected(Status::Cancelled());
     }
-    const auto seg_physical_doc_count = seg->doc_count();
-    const auto seg_live_doc_count = seg->doc_count(filter);
-
-    if (!current_group.empty()) {
-      SegmentTask::Ptr task;
-      bool skip_task{false};
-      if (purge_deleted_docs) {
-        if (current_live_doc_count + seg_live_doc_count >
-            max_doc_count_per_segment) {
-          // Compaction physically removes deleted rows.
-          task = SegmentTask::CreateCompactTask(
-              CompactTask{path_, schema, current_group,
-                          allocate_segment_id_for_tmp_segment(), filter,
-                          !options_.enable_mmap_, concurrency});
-        }
-      } else {
-        if (current_physical_doc_count + seg_physical_doc_count >
-            max_doc_count_per_segment) {
-          if (can_reuse_single_segment()) {
-            task =
-                SegmentTask::CreateCreateVectorIndexTask(CreateVectorIndexTask{
-                    current_group[0], "", nullptr, concurrency});
-            skip_task = current_group[0]->all_vector_index_ready();
-          } else {
-            // Merge segments while preserving deleted rows.
-            task = SegmentTask::CreateCompactTask(
-                CompactTask{path_, schema, current_group,
-                            allocate_segment_id_for_tmp_segment(), nullptr,
-                            !options_.enable_mmap_, concurrency});
-          }
-        }
-      }
-
-      if (task) {
-        current_group.clear();
-        current_physical_doc_count = 0;
-        current_live_doc_count = 0;
-        if (!skip_task) {
-          tasks.push_back(task);
-        }
-      }
+    const auto docs =
+        purge_deleted_docs ? segment->doc_count(filter) : segment->doc_count();
+    if (!group.empty() && group_docs + docs > max_docs) {
+      auto s = prepare_group(/*last=*/false);
+      CHECK_RETURN_STATUS_EXPECTED(s);
+      group.clear();
+      group_docs = 0;
     }
-
-    current_group.push_back(seg);
-    current_physical_doc_count += seg_physical_doc_count;
-    current_live_doc_count += seg_live_doc_count;
+    group.push_back(segment);
+    group_docs += docs;
   }
 
-  if (current_group.size() > 0) {
-    SegmentTask::Ptr task;
-    if (can_reuse_single_segment()) {
-      task = SegmentTask::CreateCreateVectorIndexTask(
-          CreateVectorIndexTask{current_group[0], "", nullptr, concurrency});
-    } else {
-      task = SegmentTask::CreateCompactTask(CompactTask{
-          path_, schema, current_group, allocate_segment_id_for_tmp_segment(),
-          purge_deleted_docs ? filter : nullptr, !options_.enable_mmap_,
-          concurrency});
-    }
-    tasks.push_back(task);
-  }
-
+  auto s = prepare_group(/*last=*/true);
+  CHECK_RETURN_STATUS_EXPECTED(s);
   return tasks;
 }
 

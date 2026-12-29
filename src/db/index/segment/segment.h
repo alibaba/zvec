@@ -311,8 +311,8 @@ class Segment {
   enum class DumpMode { kSealAll, kFreeze };
   virtual Status dump(DumpMode mode = DumpMode::kSealAll) = 0;
 
-  // Run on persisted inputs under collection maintenance, before deciding
-  // which segments can be reused. Interrupted work can be retried here.
+  // Run under collection maintenance on candidates for single-segment
+  // reuse. Inputs to a merge or purge are rebuilt from the forward store.
   virtual Status optimize_in_place(std::atomic<bool> *stop_flag) = 0;
 
   // True if an index still requires rebuilding the entire segment.

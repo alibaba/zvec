@@ -132,6 +132,26 @@ Status InvertedIndexer::create_snapshot(const std::string &snapshot_dir) {
 
 Status InvertedIndexer::seal(const std::vector<std::string> &field_names,
                              std::atomic<bool> *stop_flag) {
+  if (!field_names.empty()) {
+    return seal_impl(field_names, stop_flag);
+  }
+
+  // Column markers can be visible before the final flush and compaction.
+  // Default to rebuilding on error or exception. A failed RocksDB handle
+  // can keep refusing writes even after the underlying problem is fixed.
+  full_seal_state_ = FullSealState::kFailed;
+  auto s = seal_impl(field_names, stop_flag);
+  if (s.ok()) {
+    full_seal_state_ = FullSealState::kIdle;
+  } else if (s.code() == StatusCode::CANCELLED) {
+    full_seal_state_ = FullSealState::kInterrupted;
+  }
+  return s;
+}
+
+
+Status InvertedIndexer::seal_impl(const std::vector<std::string> &field_names,
+                                  std::atomic<bool> *stop_flag) {
   std::vector<InvertedColumnIndexer *> selected;
   std::vector<std::string> column_families;
   // An empty field list selects all fields for sealing.
@@ -168,11 +188,6 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names,
     }
   }
 
-  // Every column can be queryable before the final flush and compaction.
-  // Retry that work on the next optimize even if no column needs sealing.
-  if (field_names.empty()) {
-    full_seal_pending_ = true;
-  }
   auto s = flush();
   if (!s.ok()) {
     LOG_ERROR("Failed to flush %s during sealing", id().c_str());
@@ -181,9 +196,6 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names,
 
   s = rocksdb_context_.compact(column_families, stop_flag);
   if (s.ok()) {
-    if (field_names.empty()) {
-      full_seal_pending_ = false;
-    }
     LOG_INFO("Sealed %s", id().c_str());
   } else {
     LOG_ERROR("Failed to compact %s during sealing", id().c_str());

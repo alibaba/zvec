@@ -355,7 +355,7 @@ class SegmentImpl : public Segment,
   Status create(const SegmentOptions &options, uint64_t min_doc_id);
 
  private:
-  Status close();
+  Status close(bool retiring = false);
   // Caller holds seg_mtx_ exclusively (insert, dump, close, or public flush).
   Status flush_unsafe();
   Status cleanup();
@@ -834,14 +834,17 @@ void SegmentImpl::set_initial_doc_id(uint64_t min_doc_id) {
   doc_id_allocator_.store(min_doc_id);
 }
 
-Status SegmentImpl::close() {
+Status SegmentImpl::close(bool retiring) {
   // Exclusive: flush() below rewrites the stores readers read; destroy()
   // reaches here without the lock.
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   closed_ = true;
   persisted_read_state_.reset();
   flush_unsafe();
-  if (invert_indexers_) {
+  // Closing RocksDB can flush partially built ranges after a cancelled seal.
+  // Keep the frozen input's handle until the destructor calls close() outside
+  // the collection locks, before cleanup removes the segment directory.
+  if (!retiring || segment_meta_->has_writing_forward_block()) {
     invert_indexers_.reset();
   }
   close_fts_indexers();
@@ -3338,9 +3341,12 @@ Status SegmentImpl::optimize_in_place(std::atomic<bool> *stop_flag) {
 }
 
 bool SegmentImpl::needs_index_rebuild() const {
+  std::shared_lock lock(seg_mtx_);
+  if (invert_indexers_ && invert_indexers_->needs_rebuild()) {
+    return true;
+  }
   // A persisted segment reopened after an interrupted seal is read-only.
   // Missing seal markers there require a rebuild even for a single segment.
-  std::shared_lock lock(seg_mtx_);
   for (const auto &field : collection_schema_->invert_fields()) {
     auto indexer = get_scalar_indexer(field->name());
     if (!indexer || !indexer->is_sealed()) {
@@ -3533,12 +3539,8 @@ Status SegmentImpl::destroy() {
   }
   need_destroyed_ = true;
 
-  // destroy() may be called while the collection holds its exclusive schema
-  // lock. Release mapped files and other handles here, but defer recursive
-  // directory removal until the final reference is released outside the lock.
-  auto s = close();
-  CHECK_RETURN_STATUS(s);
-  return Status::OK();
+  // Release mapped files now. Retired inputs outlive the publish lock.
+  return close(/*retiring=*/true);
 }
 
 Status SegmentImpl::cleanup() {
