@@ -24,7 +24,7 @@
 #include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
 #include "db/index/common/version_manager.h"
-#include "utils/utils.h"
+#include "utils/segment_test_utils.h"
 #include "zvec/db/options.h"
 #include "segment_test_fixture.h"
 
@@ -78,7 +78,7 @@ TEST_P(AddColumnBatchBoundariesTest,
 
   options_.max_buffer_size_ = 16 * 1024 * 1024;
   constexpr int doc_count = 4097;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);

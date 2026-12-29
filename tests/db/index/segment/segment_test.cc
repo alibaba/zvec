@@ -39,6 +39,7 @@
 #include "db/index/common/id_map.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/storage/wal/wal_file.h"
+#include "utils/segment_test_utils.h"
 #include "utils/utils.h"
 #include "zvec/db/options.h"
 #include "segment_test_fixture.h"
@@ -46,7 +47,7 @@
 using namespace zvec;
 
 TEST_P(SegmentTest, EmptySchema) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 0);
   ASSERT_TRUE(segment != nullptr);
@@ -59,7 +60,7 @@ TEST_P(SegmentTest, EmptySchema) {
 TEST_P(SegmentTest, General) {
   options_.max_buffer_size_ = 1 * 1024;
 
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 25);
   ASSERT_TRUE(segment != nullptr);
@@ -114,7 +115,7 @@ TEST_P(SegmentTest, TokenizerFailureBeforeWrite) {
   schema_->add_field(
       std::make_shared<FieldSchema>("content", DataType::STRING, true,
                                     std::make_shared<FtsIndexParams>("jieba")));
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 0);
   ASSERT_NE(segment, nullptr);
@@ -170,14 +171,14 @@ TEST_P(SegmentTest, TokenizerFailureBeforeWrite) {
 }
 
 TEST_P(SegmentTest, InsertMoreData) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 0);
   ASSERT_TRUE(segment != nullptr);
 
   uint64_t max_doc = 1000;
   auto start = std::chrono::system_clock::now();
-  test::TestHelper::SegmentInsertDoc(segment, *schema_, 0, max_doc);
+  test::SegmentTestHelper::InsertDoc(segment, *schema_, 0, max_doc);
   auto end = std::chrono::system_clock::now();
   auto cost = std::chrono::duration_cast<std::chrono::milliseconds>(end - start)
                   .count();
@@ -207,7 +208,7 @@ TEST_P(SegmentTest, InsertScalarTypes) {
   schema_->add_field(std::make_shared<FieldSchema>(
       "array_binary", DataType::ARRAY_BINARY, false, invert_params));
 
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -222,7 +223,7 @@ TEST_P(SegmentTest, InsertVectorTypes) {
   // first insert 100 doc
   int doc_count = 100;
   {
-    auto segment = test::TestHelper::CreateSegmentWithDoc(
+    auto segment = test::SegmentTestHelper::CreateWithDoc(
         col_path_, *tmp_schema, 0, 0, id_map_, delete_store_, version_manager_,
         options_, 0, doc_count);
     ASSERT_TRUE(segment != nullptr);
@@ -243,7 +244,7 @@ TEST_P(SegmentTest, InsertVectorTypes) {
 }
 
 TEST_P(SegmentTest, FetchByGlobalDocID) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 1);
   ASSERT_TRUE(segment != nullptr);
@@ -264,7 +265,7 @@ TEST_P(SegmentTest, DefaultProjectionPreservesConcurrentReads) {
                   .add_field(std::make_shared<FieldSchema>(
                       "number", DataType::INT64, false))
                   .ok());
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, schema, 0, 100, id_map_, delete_store_, version_manager_,
       options_, 100, 8);
   ASSERT_NE(segment, nullptr);
@@ -301,7 +302,7 @@ TEST_P(SegmentTest, DefaultProjectionPreservesConcurrentReads) {
 
 TEST_P(SegmentTest, FetchSingleRow) {
   int doc_count = 10;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -329,7 +330,7 @@ TEST_P(SegmentTest, FetchSingleRowWithPersistStore) {
   // first insert 1000 doc
   int doc_count = 1000;
   {
-    auto segment = test::TestHelper::CreateSegmentWithDoc(
+    auto segment = test::SegmentTestHelper::CreateWithDoc(
         col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
         options_, 0, doc_count);
     ASSERT_TRUE(segment != nullptr);
@@ -346,7 +347,7 @@ TEST_P(SegmentTest, FetchSingleRowWithPersistStore) {
     ASSERT_TRUE(result.has_value());
     auto segment = result.value();
 
-    test::TestHelper::SegmentInsertDoc(segment, *schema_, doc_count,
+    test::SegmentTestHelper::InsertDoc(segment, *schema_, doc_count,
                                        doc_count * 2);
 
     auto func = [&](int index) -> void {
@@ -370,7 +371,7 @@ TEST_P(SegmentTest, FetchSingleRowWithPersistStore) {
 }
 
 TEST_P(SegmentTest, FetchSingleRowWithUserID) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -387,7 +388,7 @@ TEST_P(SegmentTest, FetchSingleRowWithUserID) {
 }
 
 TEST_P(SegmentTest, FetchSingleRowWithGlobalDocID) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -405,7 +406,7 @@ TEST_P(SegmentTest, FetchSingleRowWithGlobalDocID) {
 }
 
 TEST_P(SegmentTest, FetchSingleRowWithNegativeIndex) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -415,7 +416,7 @@ TEST_P(SegmentTest, FetchSingleRowWithNegativeIndex) {
 }
 
 TEST_P(SegmentTest, FetchSingleRowWithOutOfRangeIndex) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -425,7 +426,7 @@ TEST_P(SegmentTest, FetchSingleRowWithOutOfRangeIndex) {
 }
 
 TEST_P(SegmentTest, FetchSingleRowWithInvalidColumn) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -435,7 +436,7 @@ TEST_P(SegmentTest, FetchSingleRowWithInvalidColumn) {
 }
 
 TEST_P(SegmentTest, FetchSingleRowWithEmptyColumns) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -445,7 +446,7 @@ TEST_P(SegmentTest, FetchSingleRowWithEmptyColumns) {
 }
 
 TEST_P(SegmentTest, FetchSingleRowFromEmptySegment) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 0);
   ASSERT_TRUE(segment != nullptr);
@@ -455,7 +456,7 @@ TEST_P(SegmentTest, FetchSingleRowFromEmptySegment) {
 }
 
 TEST_P(SegmentTest, FetchSingleRowWithBinaryFields) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -481,7 +482,7 @@ TEST_P(SegmentTest, Recover) {
   // first insert 100 doc
   int doc_count = 100;
   {
-    auto segment = test::TestHelper::CreateSegmentWithDoc(
+    auto segment = test::SegmentTestHelper::CreateWithDoc(
         col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
         options_, 0, doc_count);
     ASSERT_TRUE(segment != nullptr);
@@ -567,7 +568,7 @@ TEST_P(SegmentTest, Recover) {
 }
 
 TEST_P(SegmentTest, UpdateDoc) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -602,7 +603,7 @@ TEST_P(SegmentTest, UpdateDoc) {
 
 TEST_P(SegmentTest, UpdateDocBatch) {
   int doc_count = 10;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -631,7 +632,7 @@ TEST_P(SegmentTest, UpdateDocBatch) {
 }
 
 TEST_P(SegmentTest, DeleteDoc) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -697,7 +698,7 @@ TEST_P(SegmentTest, DeletePropagatesIdMapFailureAndRetriesOnReplay) {
 
 TEST_P(SegmentTest, DeleteBatch) {
   int doc_count = 10;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -718,7 +719,7 @@ TEST_P(SegmentTest, DeleteBatch) {
 
 
 TEST_P(SegmentTest, UpsertDoc) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 5);
   ASSERT_TRUE(segment != nullptr);
@@ -759,7 +760,7 @@ TEST_P(SegmentTest, UpsertDoc) {
 
 TEST_P(SegmentTest, UpsertDocBatch) {
   int doc_count = 10;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -804,7 +805,7 @@ TEST_P(SegmentTest, UpsertDocBatch) {
 }
 
 TEST_P(SegmentTest, Flush) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 100);
   ASSERT_TRUE(segment != nullptr);
@@ -858,7 +859,7 @@ TEST_P(SegmentTest, RetryDeletionSnapshotAfterManifestFailure) {
 }
 
 TEST_P(SegmentTest, FlushAfterInsert) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 100);
   ASSERT_TRUE(segment != nullptr);
@@ -867,7 +868,7 @@ TEST_P(SegmentTest, FlushAfterInsert) {
   auto status = segment->flush();
   EXPECT_TRUE(status.ok()) << "Flush failed: " << status.message();
 
-  test::TestHelper::SegmentInsertDoc(segment, *schema_, 100, 150);
+  test::SegmentTestHelper::InsertDoc(segment, *schema_, 100, 150);
 
   ASSERT_EQ(segment->doc_count(), 150);
 
@@ -885,7 +886,7 @@ TEST_P(SegmentTest, FlushAfterInsert) {
 }
 
 TEST_P(SegmentTest, Dump) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 100);
   ASSERT_TRUE(segment != nullptr);
@@ -900,7 +901,7 @@ TEST_P(SegmentTest, Dump) {
 }
 
 TEST_P(SegmentTest, DocCount) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 50);
   ASSERT_TRUE(segment != nullptr);
@@ -922,14 +923,14 @@ TEST_P(SegmentTest, DocCount) {
 // TEST_P(SegmentTest, Insert100WData) {
 //   options_.max_buffer_size_ = 8 * 1024 * 1024;
 
-//   auto segment = test::TestHelper::CreateSegmentWithDoc(
+//   auto segment = test::SegmentTestHelper::CreateWithDoc(
 //       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
 //       options_, 0, 0);
 //   ASSERT_TRUE(segment != nullptr);
 
 //   uint64_t MAX_DOC = 1000000;
 //   auto start = std::chrono::system_clock::now();
-//   test::TestHelper::SegmentInsertDoc(segment, *schema_, 0, MAX_DOC);
+//   test::SegmentTestHelper::InsertDoc(segment, *schema_, 0, MAX_DOC);
 //   auto end = std::chrono::system_clock::now();
 //   auto cost = std::chrono::duration_cast<std::chrono::milliseconds>(end -
 //   start)
@@ -959,14 +960,14 @@ TEST_P(SegmentTest, DocCount) {
 TEST_P(SegmentTest, CombinedVectorColumnIndexer) {
   options_.max_buffer_size_ = 10 * 1024;
 
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 0);
   ASSERT_TRUE(segment != nullptr);
 
 
   uint64_t max_doc = 1000;
-  test::TestHelper::SegmentInsertDoc(segment, *schema_, 0, max_doc);
+  test::SegmentTestHelper::InsertDoc(segment, *schema_, 0, max_doc);
 
   Doc new_doc = test::TestHelper::CreateDoc(1000, *schema_);
   auto status = segment->insert(new_doc);
@@ -1024,14 +1025,14 @@ TEST_P(SegmentTest, CombinedVectorColumnIndexerWithQuantVectorIndex) {
       std::make_shared<HnswIndexParams>(MetricType::IP, 16, 20,
                                         QuantizeType::FP16));
 
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *tmp_schema, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 0);
   ASSERT_TRUE(segment != nullptr);
 
 
   uint64_t max_doc = 1000;
-  test::TestHelper::SegmentInsertDoc(segment, *schema_, 0, max_doc);
+  test::SegmentTestHelper::InsertDoc(segment, *schema_, 0, max_doc);
 
   Doc new_doc = test::TestHelper::CreateDoc(1000, *schema_);
   auto status = segment->insert(new_doc);
@@ -1092,14 +1093,14 @@ TEST_P(SegmentTest, CombinedVectorColumnIndexerQueryWithPks) {
   auto tmp_schema = test::TestHelper::CreateSchemaWithVectorIndex(
       false, "demo", std::make_shared<HnswIndexParams>(MetricType::IP));
 
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *tmp_schema, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 0);
   ASSERT_TRUE(segment != nullptr);
 
 
   uint64_t max_doc = 1000;
-  test::TestHelper::SegmentInsertDoc(segment, *schema_, 0, max_doc);
+  test::SegmentTestHelper::InsertDoc(segment, *schema_, 0, max_doc);
 
   auto combined_indexer = segment->get_combined_vector_indexer("dense_fp32");
   ASSERT_TRUE(combined_indexer != nullptr);
@@ -1146,7 +1147,7 @@ TEST_P(SegmentTest, CombinedVectorColumnIndexerQueryWithPks) {
 
 
 TEST_P(SegmentTest, ConcurrentInsertOperations) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 0);
   ASSERT_TRUE(segment != nullptr);
@@ -1179,7 +1180,7 @@ TEST_P(SegmentTest, ConcurrentInsertOperations) {
 }
 
 TEST_P(SegmentTest, ConcurrentMixedOperations) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 100);
   ASSERT_TRUE(segment != nullptr);
@@ -1221,7 +1222,7 @@ TEST_P(SegmentTest, ConcurrentMixedOperations) {
 
 // corner cases
 TEST_P(SegmentTest, DuplicateInsert) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 0);
   ASSERT_TRUE(segment != nullptr);
@@ -1250,7 +1251,7 @@ TEST_P(SegmentTest, DuplicateInsert) {
 }
 
 TEST_P(SegmentTest, DuplicateDelete) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 5);
   ASSERT_TRUE(segment != nullptr);
@@ -1267,7 +1268,7 @@ TEST_P(SegmentTest, DuplicateDelete) {
 }
 
 TEST_P(SegmentTest, DeleteNonExistentDoc) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 5);
   ASSERT_TRUE(segment != nullptr);
@@ -1277,7 +1278,7 @@ TEST_P(SegmentTest, DeleteNonExistentDoc) {
 }
 
 TEST_P(SegmentTest, UpdateNonExistentDoc) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 5);
   ASSERT_TRUE(segment != nullptr);
@@ -1290,7 +1291,7 @@ TEST_P(SegmentTest, UpdateNonExistentDoc) {
 }
 
 TEST_P(SegmentTest, UpsertNonExistentDoc) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 5);
   ASSERT_TRUE(segment != nullptr);
@@ -1308,7 +1309,7 @@ TEST_P(SegmentTest, UpsertNonExistentDoc) {
 }
 
 TEST_P(SegmentTest, ScanWithEmptyColumns) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 5);
   ASSERT_TRUE(segment != nullptr);
@@ -1318,7 +1319,7 @@ TEST_P(SegmentTest, ScanWithEmptyColumns) {
 }
 
 TEST_P(SegmentTest, ScanWithInvalidColumns) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -1329,7 +1330,7 @@ TEST_P(SegmentTest, ScanWithInvalidColumns) {
 }
 
 TEST_P(SegmentTest, FetchNonExistentDoc) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 5);
   ASSERT_TRUE(segment != nullptr);
@@ -1339,7 +1340,7 @@ TEST_P(SegmentTest, FetchNonExistentDoc) {
 }
 
 TEST_P(SegmentTest, FetchWithInvalidSegmentDocIDs) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 5);
   ASSERT_TRUE(segment != nullptr);
@@ -1351,7 +1352,7 @@ TEST_P(SegmentTest, FetchWithInvalidSegmentDocIDs) {
 }
 
 TEST_P(SegmentTest, FetchWithInvalidColumns) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
@@ -1365,7 +1366,7 @@ TEST_P(SegmentTest, FetchWithInvalidColumns) {
 TEST_P(SegmentTest, InsertEmptyDocWithNullableSchema) {
   auto nullable_schema = test::TestHelper::CreateNormalSchema(true, col_name_);
 
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *nullable_schema, 0, 0, id_map_, delete_store_,
       version_manager_, options_, 0, 0);
   ASSERT_TRUE(segment != nullptr);
@@ -1377,7 +1378,7 @@ TEST_P(SegmentTest, InsertEmptyDocWithNullableSchema) {
 }
 
 TEST_P(SegmentTest, MultipleDuplicateDeletes) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 5);
   ASSERT_TRUE(segment != nullptr);
@@ -1401,7 +1402,7 @@ TEST_P(SegmentTest, FetchWithTwoVectorFields) {
       std::make_shared<FlatIndexParams>(MetricType::IP)));
 
   int doc_count = 1000;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -1442,7 +1443,7 @@ TEST_P(SegmentTest, FetchWithTwoVectorFields) {
   segment = std::move(result).value();
   ASSERT_TRUE(segment != nullptr);
 
-  auto s = test::TestHelper::SegmentInsertDoc(
+  auto s = test::SegmentTestHelper::InsertDoc(
       segment, *schema_, doc_count, doc_count + incr_doc_count, false);
   ASSERT_TRUE(s.ok());
 
@@ -1461,7 +1462,7 @@ TEST_P(SegmentTest, FetchPerf) {
   // create segment
   int doc_count = 1000;
   options_.max_buffer_size_ = 100 * 1024;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -1566,7 +1567,7 @@ TEST_P(SegmentTest, AddColumn) {
   // create segment
   options_.max_buffer_size_ = 10 * 1024 * 1024;
   int doc_count = 1000;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -1802,7 +1803,7 @@ TEST_P(SegmentTest, AddNullableColumnWithoutExpressionMultiBlock) {
   // Use small buffer to force multiple scalar blocks within a single segment
   options_.max_buffer_size_ = 1 * 1024;
   int doc_count = 100;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -1900,7 +1901,7 @@ TEST_P(SegmentTest, AddColumnWithExpressionMultiBlock) {
   // Use small buffer to force multiple scalar blocks within a single segment
   options_.max_buffer_size_ = 1 * 1024;
   int doc_count = 100;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -2008,7 +2009,7 @@ TEST_P(SegmentTest, AddColumnWithExpressionMultiBlock) {
 TEST_P(SegmentTest, AlterColumnMultiBlock) {
   options_.max_buffer_size_ = 1 * 1024;
   int doc_count = 100;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -2098,7 +2099,7 @@ TEST_P(SegmentTest, AlterColumnMultiBlock) {
 TEST_P(SegmentTest, DropColumnMultiBlock) {
   options_.max_buffer_size_ = 1 * 1024;
   int doc_count = 100;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -2191,7 +2192,7 @@ TEST_P(SegmentTest, DropColumnMultiBlock) {
 TEST_P(SegmentTest, AddNullableThenAlterDropMultiBlock) {
   options_.max_buffer_size_ = 1 * 1024;
   int doc_count = 100;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -2300,7 +2301,7 @@ TEST_P(SegmentTest, AddNullableThenAlterDropMultiBlock) {
 TEST_P(SegmentTest, AlterColumn) {
   // create segment
   int doc_count = 1000;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -2416,7 +2417,7 @@ TEST_P(SegmentTest, AlterColumn) {
 TEST_P(SegmentTest, DropColumn) {
   // create segment
   int doc_count = 1000;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, doc_count);
   ASSERT_TRUE(segment != nullptr);
@@ -2512,7 +2513,7 @@ TEST_P(SegmentTest, DropColumn) {
 INSTANTIATE_TEST_SUITE_P(MMapTest, SegmentTest, testing::Values(true, false));
 
 TEST_P(SegmentTest, FetchBatchPreservesMissingAndDuplicateGlobalIDs) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 8);
   ASSERT_NE(segment, nullptr);
@@ -2548,7 +2549,7 @@ TEST_P(SegmentTest, FetchBatchPreservesMissingAndDuplicateGlobalIDs) {
 
 TEST_P(SegmentTest, FetchSharedBlockAndCrossBlockRowsPreserveOrder) {
   options_.max_buffer_size_ = 64 * 1024 * 1024;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 8);
   ASSERT_NE(segment, nullptr);
@@ -2577,7 +2578,7 @@ TEST_P(SegmentTest, FetchSharedBlockAndCrossBlockRowsPreserveOrder) {
   ASSERT_TRUE(segment->flush().ok());
   check({7, 1, 7, 0});
   ASSERT_TRUE(
-      test::TestHelper::SegmentInsertDoc(segment, *schema_, 8, 16).ok());
+      test::SegmentTestHelper::InsertDoc(segment, *schema_, 8, 16).ok());
   check({12, 8, 15, 12});
   check({15, 0, 8, 3});
   ASSERT_TRUE(segment->dump().ok());
@@ -2587,13 +2588,13 @@ TEST_P(SegmentTest, FetchSharedBlockAndCrossBlockRowsPreserveOrder) {
 
 TEST_P(SegmentTest, SharedLayoutCrossBlockOwnsReorderedArraysAndLocalIDs) {
   options_.max_buffer_size_ = 64 * 1024 * 1024;
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
       options_, 0, 8);
   ASSERT_NE(segment, nullptr);
   ASSERT_TRUE(segment->flush().ok());
   ASSERT_TRUE(
-      test::TestHelper::SegmentInsertDoc(segment, *schema_, 8, 16).ok());
+      test::SegmentTestHelper::InsertDoc(segment, *schema_, 8, 16).ok());
   const std::vector<int> rows{15, 0, 8, 3, 15, 0, 7, 9};
   const std::vector<std::string> columns{"array_binary", LOCAL_ROW_ID, "name",
                                          "id"};
@@ -2643,13 +2644,13 @@ TEST_P(SegmentTest, BufferedDirectDocFetchPreservesConcurrentReads) {
                   .add_field(std::make_shared<FieldSchema>(
                       "items", DataType::ARRAY_INT32, false))
                   .ok());
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, schema, 0, 100, id_map_, delete_store_, version_manager_,
       options_, 100, 4);
   ASSERT_NE(segment, nullptr);
   ASSERT_TRUE(segment->flush().ok());
   ASSERT_TRUE(
-      test::TestHelper::SegmentInsertDoc(segment, schema, 104, 108).ok());
+      test::SegmentTestHelper::InsertDoc(segment, schema, 104, 108).ok());
   std::atomic<bool> correct{true};
   auto check = [&]() {
     std::vector<std::thread> readers;
@@ -2696,7 +2697,7 @@ TEST_P(SegmentTest, FetchWhileScanRetainsCacheSpace) {
                         name, DataType::STRING, false))
                     .ok());
   }
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, schema, 0, 100, id_map_, delete_store_, version_manager_,
       options_, 100, 0);
   ASSERT_NE(segment, nullptr);
@@ -2756,7 +2757,7 @@ TEST_P(SegmentTest, BufferedBatchFetchSplitsAtArrowOffsetLimit) {
                         name, DataType::STRING, false))
                     .ok());
   }
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, schema, 0, 100, id_map_, delete_store_, version_manager_,
       options_, 100, 0);
   ASSERT_NE(segment, nullptr);
@@ -2808,7 +2809,7 @@ TEST_P(SegmentTest, BufferedBatchFetchPreservesBlockOrderAndOwnership) {
                   .add_field(std::make_shared<FieldSchema>(
                       "bytes", DataType::BINARY, false))
                   .ok());
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
+  auto segment = test::SegmentTestHelper::CreateWithDoc(
       col_path_, schema, 0, 100, id_map_, delete_store_, version_manager_,
       options_, 100, 0);
   ASSERT_NE(segment, nullptr);

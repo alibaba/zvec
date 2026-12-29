@@ -32,6 +32,7 @@
 #include <arrow/result.h>
 #include <arrow/table.h>
 #include <gtest/gtest.h>
+#include "db/common/constants.h"
 #include "utils/utils.h"
 
 using namespace zvec;

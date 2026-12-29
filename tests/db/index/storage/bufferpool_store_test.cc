@@ -35,6 +35,7 @@
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
 #include <zvec/db/doc.h>
+#include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/index/segment/column_merging_reader.h"
 #include "db/index/storage/bufferpool_forward_store.h"

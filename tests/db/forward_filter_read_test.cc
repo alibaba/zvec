@@ -32,6 +32,7 @@
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
 #include <zvec/db/config.h>
+#include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/index/segment/segment.h"
 #include "db/sqlengine/common/util.h"

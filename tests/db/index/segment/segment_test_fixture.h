@@ -25,6 +25,7 @@
 #include "db/index/common/id_map.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/segment/segment.h"
+#include "utils/segment_test_utils.h"
 #include "utils/utils.h"
 #include "zvec/db/options.h"
 
@@ -88,7 +89,7 @@ class SegmentTest : public testing::TestWithParam<bool> {
   }
 
   Segment::Ptr create_segment_with_docs(uint32_t count) {
-    return test::TestHelper::CreateSegmentWithDoc(
+    return test::SegmentTestHelper::CreateWithDoc(
         col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
         options_, 0, count);
   }
