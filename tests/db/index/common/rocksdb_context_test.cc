@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
+#include <rocksdb/memtablerep.h>
+#include <rocksdb/slice_transform.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
 #include "db/index/common/id_map.h"
@@ -164,6 +166,36 @@ TEST_F(RocksdbContextTest, CreateKeepsHandleOrder) {
     ASSERT_TRUE(reopened.open(path("order" + std::to_string(i)), false).ok());
     EXPECT_EQ(reopened.cf_handles_.size(), expected[i].size());
     ASSERT_TRUE(reopened.close().ok());
+  }
+}
+
+TEST_F(RocksdbContextTest, HashSkipListOnlyForWritableOpens) {
+  RocksdbContext ctx;
+  RocksdbContext::Args args;
+  args.db_path = path("hash_skiplist");
+  args.column_names = {"text"};
+  args.enable_hash_skiplist = true;
+  ASSERT_TRUE(ctx.create(args).ok());
+  ASSERT_TRUE(ctx.close().ok());
+
+  // FTS discovers all column families on reopen, including the default one.
+  args.column_names.clear();
+  for (bool read_only : {false, true, false}) {
+    SCOPED_TRACE(read_only);
+    ASSERT_TRUE(ctx.open(args, read_only).ok());
+    ASSERT_EQ(ctx.cf_handles_.size(), 2u);
+    EXPECT_TRUE(ctx.read_opts_.total_order_seek);
+    for (auto *cf : ctx.cf_handles_) {
+      SCOPED_TRACE(cf->GetName());
+      const auto opts = ctx.db_->GetOptions(cf);
+      EXPECT_STREQ(opts.memtable_factory->Name(),
+                   read_only ? rocksdb::SkipListFactory::kClassName()
+                             : "HashSkipListRepFactory");
+      ASSERT_NE(opts.prefix_extractor, nullptr);
+      EXPECT_EQ(opts.prefix_extractor->Transform("123456789").ToString(),
+                "12345678");
+    }
+    ASSERT_TRUE(ctx.close().ok());
   }
 }
 

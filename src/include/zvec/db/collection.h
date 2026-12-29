@@ -79,6 +79,9 @@ class ZVEC_API Collection {
 
   virtual Status drop_index(const std::string &column_name) = 0;
 
+  // An overlapping optimize on this collection immediately returns
+  // FAILED_PRECONDITION, even while the first call waits for maintenance
+  // or cleans up after cancellation.
   virtual Status optimize(const OptimizeOptions &options = OptimizeOptions{
                               0}) = 0;
 

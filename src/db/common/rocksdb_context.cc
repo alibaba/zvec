@@ -52,7 +52,7 @@ Status RocksdbContext::create(Args args) {
   }
 
   create_opts_.create_if_missing = true;
-  prepare_options(std::move(args.merge_op));
+  prepare_options(std::move(args.merge_op), /*read_only=*/false);
 
   rocksdb::DB *db;
   rocksdb::Status s = rocksdb::DB::Open(create_opts_, args.db_path, &db);
@@ -158,7 +158,7 @@ Status RocksdbContext::open(Args args, bool read_only) {
   }
 
   create_opts_.create_if_missing = false;
-  prepare_options(std::move(args.merge_op));
+  prepare_options(std::move(args.merge_op), read_only);
 
   rocksdb::Status s;
   std::vector<std::string> existing_cf_names{};
@@ -273,7 +273,7 @@ Status RocksdbContext::validate_and_set_db_path(const std::string &db_path,
 
 
 void RocksdbContext::prepare_options(
-    std::shared_ptr<rocksdb::MergeOperator> merge_op) {
+    std::shared_ptr<rocksdb::MergeOperator> merge_op, bool read_only) {
   // Increase parallelism with default thread count (typically 16)
   create_opts_.IncreaseParallelism();
 
@@ -329,11 +329,18 @@ void RocksdbContext::prepare_options(
   // Hash skip list memtable for prefix-based lookups
   if (enable_hash_skiplist_) {
     create_opts_.prefix_extractor.reset(rocksdb::NewCappedPrefixTransform(8));
-    create_opts_.memtable_factory.reset(rocksdb::NewHashSkipListRepFactory(
-        1000000,  // bucket_count
-        4,        // skiplist_height
-        4         // skiplist_branching_factor
-        ));
+    if (read_only) {
+      // RocksDB creates a memtable even on read-only opens. Avoid allocating
+      // a million hash buckets per column family while keeping prefix lookups.
+      create_opts_.memtable_factory =
+          std::make_shared<rocksdb::SkipListFactory>();
+    } else {
+      create_opts_.memtable_factory.reset(rocksdb::NewHashSkipListRepFactory(
+          1000000,  // bucket_count
+          4,        // skiplist_height
+          4         // skiplist_branching_factor
+          ));
+    }
     create_opts_.allow_concurrent_memtable_write = false;
     read_opts_.total_order_seek = true;
   }

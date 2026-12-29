@@ -46,10 +46,11 @@ class DurableFile {
   static Outcome CreateNew(const std::string &destination,
                            std::string_view contents, const Hook &hook = {});
 
+  // Flush pending writes to persistent storage.
+  static Status Sync(ailego::File &file, const std::string &path);
+
  private:
   friend class DurableFileTest;
-
-  static Status Sync(ailego::File &file, const std::string &path);
 
   // Sync the directory entry before a manifest can reference the file.
   // An unsupported directory flush is distinct from a failed write.
