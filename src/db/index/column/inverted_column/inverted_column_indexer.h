@@ -85,7 +85,8 @@ class InvertedColumnIndexer {
    * \brief Search for documents matching the given value and operation
    * \param value The value to compare against (e.g., "5", "10")
    * \param op The comparison operation (e.g., EQ, GT, LT)
-   * \return Pointer to search results containing matching documents
+   * \throws std::bad_alloc if the search reports RESOURCE_EXHAUSTED
+   * \return A possibly empty result, or nullptr on other search errors
    */
   virtual InvertedSearchResult::Ptr search(const std::string &value,
                                            CompareOp op) const;
@@ -95,7 +96,8 @@ class InvertedColumnIndexer {
    * \brief Search for documents matching multiple values
    * \param values List of values to compare against (e.g., {"5", "10", "15"})
    * \param comp_op The comparison operation to apply (e.g., CONTAIN_ANY)
-   * \return Pointer to search results containing matching documents
+   * \throws std::bad_alloc if the search reports RESOURCE_EXHAUSTED
+   * \return A possibly empty result, or nullptr on other search errors
    */
   virtual InvertedSearchResult::Ptr multi_search(
       const std::vector<std::string> &values, CompareOp op) const;
@@ -105,7 +107,8 @@ class InvertedColumnIndexer {
    * \brief Search for documents matching array length
    * \param len The array length value to compare against
    * \param op The comparison operation to apply (e.g., EQ)
-   * \return Pointer to search results containing matching documents
+   * \throws std::bad_alloc if the search reports RESOURCE_EXHAUSTED
+   * \return A possibly empty result, or nullptr on other search errors
    */
   virtual InvertedSearchResult::Ptr search_array_len(uint32_t len,
                                                      CompareOp op) const;
@@ -113,14 +116,16 @@ class InvertedColumnIndexer {
 
   /*!
    * \brief Search for documents that have null values
-   * \return Pointer to search results containing matching documents
+   * \throws std::bad_alloc if the search reports RESOURCE_EXHAUSTED
+   * \return A possibly empty result, or nullptr on other search errors
    */
   virtual InvertedSearchResult::Ptr search_null() const;
 
 
   /*!
    * \brief Search for documents that have non-null values
-   * \return Pointer to search results containing matching documents
+   * \throws std::bad_alloc if the search reports RESOURCE_EXHAUSTED
+   * \return A possibly empty result, or nullptr on other search errors
    */
   virtual InvertedSearchResult::Ptr search_non_null() const;
 
