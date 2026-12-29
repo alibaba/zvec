@@ -55,6 +55,7 @@
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
+#include "db/index/column/inverted_column/inverted_write_memory.h"
 #include "db/index/column/vector_column/vector_column_indexer.h"
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "db/index/common/doc_field_converter.h"
@@ -438,6 +439,8 @@ class SegmentImpl : public Segment,
   Status insert_vector(VectorColumnIndexer::Ptr &indexer, const Doc &doc,
                        const FieldSchema::Ptr &field);
 
+  Status reserve_scalar_write(const Doc &doc,
+                              ailego::MemoryReservation &memory) const;
   Status insert_scalar_indexer(Doc &doc);
   Status insert_fts_indexer(Doc &doc);
   Status insert_vector_indexer(Doc &doc);
@@ -902,39 +905,93 @@ struct IsVector : std::false_type {};
 template <typename T, typename A>
 struct IsVector<std::vector<T, A>> : std::true_type {};
 
+namespace {
+template <typename T>
+size_t NumericArrayBytes(const Doc &doc, const std::string &name) {
+  const auto &values = doc.get_ref<std::vector<T>>(name);
+  return detail::InvertedWriteBytes(values.size(), values.size() * sizeof(T));
+}
+
+size_t ScalarWriteBytes(const Doc &doc, const FieldSchema &field) {
+  const auto &name = field.name();
+  if (!doc.has_value(name)) return 0;
+  switch (field.data_type()) {
+    case DataType::BINARY:
+    case DataType::STRING:
+      return detail::InvertedWriteBytes(1,
+                                        doc.get_ref<std::string>(name).size());
+    case DataType::ARRAY_BINARY:
+    case DataType::ARRAY_STRING: {
+      const auto &values = doc.get_ref<std::vector<std::string>>(name);
+      size_t bytes = 0;
+      for (const auto &value : values) {
+        if (value.size() > std::numeric_limits<size_t>::max() - bytes)
+          throw std::bad_alloc();
+        bytes += value.size();
+      }
+      return detail::InvertedWriteBytes(values.size(), bytes);
+    }
+    case DataType::ARRAY_INT32:
+      return NumericArrayBytes<int32_t>(doc, name);
+    case DataType::ARRAY_INT64:
+      return NumericArrayBytes<int64_t>(doc, name);
+    case DataType::ARRAY_UINT32:
+      return NumericArrayBytes<uint32_t>(doc, name);
+    case DataType::ARRAY_UINT64:
+      return NumericArrayBytes<uint64_t>(doc, name);
+    case DataType::ARRAY_FLOAT:
+      return NumericArrayBytes<float>(doc, name);
+    case DataType::ARRAY_DOUBLE:
+      return NumericArrayBytes<double>(doc, name);
+    default:
+      // Numeric scalars and bool arrays (at most two terms) are fixed size.
+      return 0;
+  }
+}
+}  // namespace
+
+Status SegmentImpl::reserve_scalar_write(
+    const Doc &doc, ailego::MemoryReservation &memory) const try {
+  if (options_.enable_mmap_) return Status::OK();
+  // Indexes are written sequentially. Admit the largest field before the WAL
+  // or ID map is updated, then share that allowance across the row.
+  size_t peak = 0;
+  for (const auto &field : collection_schema_->forward_fields()) {
+    if (field->index_type() == IndexType::INVERT) {
+      peak = std::max(peak, ScalarWriteBytes(doc, *field));
+    }
+  }
+  if (peak) memory.add(peak);
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient inverted write budget");
+}
+
 template <typename ValueType>
 Status SegmentImpl::insert_scalar(InvertedColumnIndexer::Ptr &indexer,
                                   const Doc &doc,
                                   const FieldSchema::Ptr &field) {
-  auto value = doc.get<ValueType>(field->name());
-  auto segment_doc_id = doc_ids_.size();
-  if (value.has_value()) {
-    if constexpr (std::is_same_v<ValueType, std::vector<bool>>) {
-      return indexer->insert(segment_doc_id, value.value());
-    } else if constexpr (std::is_same_v<ValueType, std::vector<std::string>>) {
-      return indexer->insert(segment_doc_id, value.value());
-    } else if constexpr (IsVector<ValueType>::value) {
-      const auto &vec = value.value();
-      std::string value_str(
-          reinterpret_cast<const char *>(vec.data()),
-          vec.size() * sizeof(typename ValueType::value_type));
-      return indexer->insert(segment_doc_id, value_str);
-    } else if constexpr (std::is_same_v<ValueType, std::string>) {
-      const ValueType &val = value.value();
-      return indexer->insert(segment_doc_id, val);
-    } else if constexpr (std::is_same_v<ValueType, bool>) {
-      const ValueType &val = value.value();
-      return indexer->insert(segment_doc_id, val);
-    } else {
-      const ValueType &val = value.value();
-      std::string value_str(reinterpret_cast<const char *>(&val),
-                            sizeof(ValueType));
-      return indexer->insert(segment_doc_id, value_str);
-    }
-  } else {
+  const auto segment_doc_id = doc_ids_.size();
+  if (!doc.has_value(field->name())) {
     return indexer->insert_null(segment_doc_id);
   }
-  return Status::OK();
+  const auto &value = doc.get_ref<ValueType>(field->name());
+  if constexpr (std::is_same_v<ValueType, std::vector<bool>> ||
+                std::is_same_v<ValueType, std::vector<std::string>> ||
+                std::is_same_v<ValueType, std::string> ||
+                std::is_same_v<ValueType, bool>) {
+    return indexer->insert(segment_doc_id, value);
+  } else if constexpr (IsVector<ValueType>::value) {
+    return indexer->insert(
+        segment_doc_id,
+        std::string(reinterpret_cast<const char *>(value.data()),
+                    value.size() * sizeof(typename ValueType::value_type)));
+  } else {
+    return indexer->insert(
+        segment_doc_id,
+        std::string(reinterpret_cast<const char *>(&value), sizeof(ValueType)));
+  }
 }
 
 template <typename ValueType>
@@ -1216,6 +1273,10 @@ Status SegmentImpl::insert(Doc &doc) {
                                  "' already exists");
   }
 
+  ailego::MemoryReservation scalar_memory;
+  if (auto budget = reserve_scalar_write(doc, scalar_memory); !budget.ok())
+    return budget;
+
   doc.set_operator(Operator::INSERT);
 
   // append WAL
@@ -1238,6 +1299,10 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
     }
   }
 
+  ailego::MemoryReservation scalar_memory;
+  if (auto budget = reserve_scalar_write(doc, scalar_memory); !budget.ok())
+    return budget;
+
   doc.set_doc_id(previous_id);
   doc.set_operator(Operator::UPDATE);
 
@@ -1257,6 +1322,10 @@ Status SegmentImpl::upsert(Doc &doc) {
   uint64_t previous_id;
   auto s = id_map_->get(doc.pk_ref(), &previous_id);
   CHECK_RETURN_STATUS(s);
+
+  ailego::MemoryReservation scalar_memory;
+  if (auto budget = reserve_scalar_write(doc, scalar_memory); !budget.ok())
+    return budget;
 
   // The ID map may already contain the new ID when this WAL is replayed.
   const bool replacing = previous_id != INVALID_DOC_ID;
@@ -3084,7 +3153,8 @@ Status SegmentImpl::create_scalar_index(
     }
 
     s = SegmentHelper::ReduceScalarIndex(new_scalar_indexer, batch_value,
-                                         accu_doc_count);
+                                         accu_doc_count,
+                                         !options_.enable_mmap_);
     if (!s.ok()) {
       LOG_ERROR("Reduce Scalar Index failed, err: %s", s.message().c_str());
     }
@@ -3093,7 +3163,7 @@ Status SegmentImpl::create_scalar_index(
     accu_doc_count += batch_value->num_rows();
   }
 
-  s = new_scalar_indexer->seal(field_names);
+  s = new_scalar_indexer->seal(field_names, nullptr, !options_.enable_mmap_);
   CHECK_RETURN_STATUS(s);
 
   BlockMeta block;
@@ -3182,8 +3252,9 @@ Status SegmentImpl::drop_scalar_index(
       unsealed.push_back(name);
     }
   }
-  s = unsealed.empty() ? new_scalar_indexer->flush()
-                       : new_scalar_indexer->seal(unsealed);
+  s = unsealed.empty()
+          ? new_scalar_indexer->flush()
+          : new_scalar_indexer->seal(unsealed, nullptr, !options_.enable_mmap_);
   CHECK_RETURN_STATUS(s);
 
   BlockMeta block;
@@ -3257,7 +3328,7 @@ Status SegmentImpl::dump() {
     CHECK_RETURN_STATUS(s);
 
     if (invert_indexers_) {
-      s = invert_indexers_->seal();
+      s = invert_indexers_->seal({}, nullptr, !options_.enable_mmap_);
       CHECK_RETURN_STATUS(s);
     }
 
@@ -5007,7 +5078,8 @@ Status SegmentImpl::prepare_column_change(
     s = insert_array_to_invert_indexer(new_column_schema, new_column,
                                        &column_indexer);
     CHECK_RETURN_STATUS(s);
-    s = pending.next_indexer->seal({new_column_schema->name()});
+    s = pending.next_indexer->seal({new_column_schema->name()}, nullptr,
+                                   !options_.enable_mmap_);
     CHECK_RETURN_STATUS(s);
 
     pending.next_meta->remove_scalar_index_block();
@@ -5051,7 +5123,8 @@ Status SegmentImpl::prepare_column_change(
         }
       }
       s = unsealed.empty() ? pending.next_indexer->flush()
-                           : pending.next_indexer->seal(unsealed);
+                           : pending.next_indexer->seal(unsealed, nullptr,
+                                                        !options_.enable_mmap_);
       CHECK_RETURN_STATUS(s);
 
       pending.next_meta->add_persisted_block(
@@ -6253,6 +6326,9 @@ Status SegmentImpl::recover() {
       Status status;
       const auto op = doc->get_operator();
       if (op != Operator::DELETE) {
+        ailego::MemoryReservation scalar_memory;
+        status = reserve_scalar_write(*doc, scalar_memory);
+        if (!status.ok()) return recovery_error(record_number, status);
         const auto wal_doc_id = doc->doc_id();
         auto [row, first] = replayed_rows.try_emplace(doc->pk_ref(), 0);
         // A write can reach the WAL and fail before updating the ID map.

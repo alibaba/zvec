@@ -970,6 +970,54 @@ TEST_F(CollectionTest, Feature_Insert_General) {
   }
 }
 
+TEST_F(CollectionTest, InvertedWriteRefusalLeavesWalAndPreviousRowIntact) {
+  options_ = CollectionOptions{false, false, DEFAULT_MAX_BUFFER_SIZE};
+  auto schema = make_schema("inverted_budget");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "tags", DataType::ARRAY_STRING, false,
+                      std::make_shared<InvertIndexParams>()))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  std::vector<Doc> initial{make_doc("existing", 1)};
+  ASSERT_TRUE(initial[0].set<std::vector<std::string>>("tags", {"old"}));
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1));
+  std::vector<Doc> fresh{make_doc("fresh", 2)};
+  std::vector<Doc> updated{make_doc("existing", 3)};
+  const std::vector<std::string> terms(8192, "duplicate");
+  ASSERT_TRUE(fresh[0].set<std::vector<std::string>>("tags", terms));
+  ASSERT_TRUE(updated[0].set<std::vector<std::string>>("tags", terms));
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  for (int i = 0; i < 4; ++i) {
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  }
+  ASSERT_GT(pool.available(), 256u << 10);
+  const size_t pressure = pool.available() - (256u << 10);
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto insert = collection_->insert(fresh);
+  auto update = collection_->update(updated);
+  auto upsert = collection_->upsert(updated);
+  pool.release_external(pressure);
+  for (auto *result : {&insert, &update, &upsert}) {
+    ASSERT_TRUE(*result) << result->error().message();
+    ASSERT_EQ(1u, result->value().size());
+    const auto &status = result->value().front();
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code())
+        << status.message();
+    EXPECT_NE(std::string::npos, status.message().find("inverted write budget"))
+        << status.message();
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_value("existing", 1));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("existing", 1));
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(fresh), 1));
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->update(updated), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  expect_value("fresh", 2);
+  expect_value("existing", 3);
+}
+
 TEST_F(CollectionTest, Feature_Insert_ScalarIndex) {
   auto func = [&](bool nullable, bool enable_optimize, bool doc_nullable) {
     std::cout << "**** TEST INFO: nullable: " << nullable
