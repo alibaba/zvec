@@ -913,16 +913,11 @@ uint64_t SegmentImpl::doc_count_snapshot() const {
 }
 
 uint64_t SegmentImpl::doc_count(const IndexFilter::Ptr filter) {
-  uint64_t doc_count = doc_ids_.size();
-  if (filter) {
-    for (const auto &doc_id : doc_ids_) {
-      if (filter->is_filtered(doc_id)) {
-        doc_count--;
-      }
-    }
+  uint64_t total = doc_ids_.size();
+  if (!filter) {
+    return total;
   }
-
-  return doc_count;
+  return total - filter->count_filtered(doc_ids_.data(), doc_ids_.size());
 }
 
 bool SegmentImpl::has_record() {
@@ -1324,7 +1319,9 @@ Status SegmentImpl::insert(Doc &doc) {
   uint64_t existing_id;
   auto s = id_map_->get(doc.pk_ref(), &existing_id);
   CHECK_RETURN_STATUS(s);
-  if (existing_id != INVALID_DOC_ID) {
+  // Deleting by filter leaves the primary key mapped to a deleted document.
+  if (existing_id != INVALID_DOC_ID &&
+      !delete_store_->is_deleted(existing_id)) {
     return Status::AlreadyExists("doc with id '", doc.pk_ref(),
                                  "' already exists");
   }

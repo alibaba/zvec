@@ -40,9 +40,11 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_mapping.h>
 #include <zvec/core/framework/index_version.h>
+#include "core/framework/index_file_cleanup.h"
 #include "core/framework/index_file_write_lock.h"
 #include "utility/staged_write_segment.h"
 #include "reusable_read_scratch.h"
+#include "temporary_buffer_storage.h"
 #include "utility_params.h"
 
 #if defined(_MSC_VER)
@@ -1029,8 +1031,7 @@ class BufferStorage : public IndexStorage {
     //! Write data into the storage with offset. The shard latch excludes
     //! flush; all handles for this segment share the metadata mutex.
     size_t write(size_t offset, const void *data, size_t len) override {
-      buffer_storage_write_error = IndexError_WriteData;
-      if (!active()) return 0;
+      if (!check_write()) return 0;
       std::shared_lock<std::shared_mutex> latch(
           owner_->mapping_shards_[owner_->mapping_shard_id()].mtx);
       if (!active()) return 0;
@@ -1081,8 +1082,7 @@ class BufferStorage : public IndexStorage {
 
     bool write_batch_staged(const SegmentData *writes, size_t count,
                             const std::function<void()> &on_prepared) override {
-      buffer_storage_write_error = IndexError_WriteData;
-      if (!active()) return false;
+      if (!check_write()) return false;
       if (count == 0) {
         if (on_prepared) on_prepared();
         return true;
@@ -1130,7 +1130,7 @@ class BufferStorage : public IndexStorage {
     int prepare_write_batch(const SegmentData *writes, size_t count,
                             std::unique_ptr<PreparedWrite> *out) override try {
       if (!out || *out || (!writes && count)) return IndexError_InvalidArgument;
-      if (!active()) return IndexError_WriteData;
+      if (!check_write()) return buffer_storage_write_error;
       std::shared_lock<std::shared_mutex> latch(
           owner_->mapping_shards_[owner_->mapping_shard_id()].mtx);
       if (!active() || !owner_->buffer_pool_ ||
@@ -1160,7 +1160,7 @@ class BufferStorage : public IndexStorage {
       if (!active()) return 0;
       std::shared_lock<std::shared_mutex> latch(
           owner_->mapping_shards_[owner_->mapping_shard_id()].mtx);
-      if (!active()) return 0;
+      if (!active() || !owner_->buffer_pool_->writable()) return 0;
       if (ailego_unlikely(owner_->corrupted_.load(std::memory_order_acquire))) {
         LOG_ERROR(
             "WrappedSegment::resize: storage is marked corrupted, refusing "
@@ -1194,7 +1194,7 @@ class BufferStorage : public IndexStorage {
       if (!active()) return;
       std::shared_lock<std::shared_mutex> latch(
           owner_->mapping_shards_[owner_->mapping_shard_id()].mtx);
-      if (!active()) return;
+      if (!active() || !owner_->buffer_pool_->writable()) return;
       if (ailego_unlikely(owner_->corrupted_.load(std::memory_order_acquire))) {
         LOG_ERROR(
             "WrappedSegment::update_data_crc: storage is marked corrupted, "
@@ -1237,6 +1237,16 @@ class BufferStorage : public IndexStorage {
    private:
     bool active() const {
       return generation_->active.load(std::memory_order_acquire);
+    }
+
+    // Ordinary read-only stores retain their legacy no-op write behavior.
+    // Sealed scratch must reject even staged writes before any callback runs.
+    bool check_write() const {
+      buffer_storage_write_error = IndexError_WriteData;
+      if (!active()) return false;
+      if (!owner_->sealed_) return true;
+      buffer_storage_write_error = IndexError_NoReady;
+      return false;
     }
 
     bool check_read(MemoryBlock &block) const {
@@ -1517,9 +1527,9 @@ class BufferStorage : public IndexStorage {
 
   int open_with_options(const std::string &path,
                         const OpenOptions &options) override try {
+    if (sealed_) return IndexError_NoReady;
     BufferStorage candidate;
     candidate.temporary_ = temporary_;
-    candidate.temporary_parent_fd_ = temporary_parent_fd_;
     candidate.segment_meta_capacity_ = segment_meta_capacity_;
     AllShardsExclusiveLatch latch(mapping_shards_);
     if (has_prepared_writes()) return IndexError_Runtime;
@@ -1531,11 +1541,9 @@ class BufferStorage : public IndexStorage {
     ailego::File::Identity created_file;
     bool published = false;
     AILEGO_DEFER([&] {
-      if (!temporary_ && created_file.valid && !published) {
+      if (created_file.valid && !published) {
         candidate.close_index(/*force=*/true);
-        if (!ailego::File::DeleteIfSame(path, created_file)) {
-          LOG_ERROR("Failed to remove incomplete index file %s", path.c_str());
-        }
+        RemoveIncompleteIndexFile(path, created_file);
       }
     });
     ret = candidate.open_unpublished(path, options, &created_file);
@@ -1657,11 +1665,12 @@ class BufferStorage : public IndexStorage {
   }
 
   int open_unpublished(const std::string &path, const OpenOptions &options,
-                       ailego::File::Identity *created_file) {
+                       ailego::File::Identity *created_file,
+                       const ailego::File *owner = nullptr,
+                       int parent_fd = -1) {
     const bool writable = !options.read_only;
     if (temporary_) {
-      // The scratch owner holds an exclusive directory and removes its file.
-      const int ret = init_index(path, created_file);
+      const int ret = init_index(path, created_file, parent_fd);
       if (ret != 0) return ret;
     } else if (!ailego::File::IsExist(path) && options.create_if_missing) {
       ailego::File::Identity private_identity;
@@ -1686,21 +1695,12 @@ class BufferStorage : public IndexStorage {
     }
 
     const auto &io_path = staged_file_ ? staged_file_->path() : path;
-    ailego::File locked_file;
-    bool locked_open = false;
-    if (writable) {
-#if !defined(_WIN32)
-      locked_open = temporary_parent_fd_ >= 0
-                        ? locked_file.open_at(temporary_parent_fd_,
-                                              io_path.c_str(), false, false)
-                        : locked_file.open(io_path.c_str(), false, false);
-#else
-      locked_open = locked_file.open(io_path.c_str(), false, false);
-#endif
-      if (!locked_open) {
-        return IndexError_OpenFile;
-      }
+    // Scratch already has a writable handle. Reuse it for the admission lock.
+    ailego::File opened_file;
+    if (writable && !owner && !opened_file.open(io_path, false)) {
+      return IndexError_OpenFile;
     }
+    const auto &locked_file = owner ? *owner : opened_file;
     IndexFileWriteLock file_lock(locked_file.native_handle());
     if (writable) {
       const int status = file_lock.try_lock();
@@ -1708,7 +1708,7 @@ class BufferStorage : public IndexStorage {
     }
     try {
       auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
-          io_path, writable, staged_file_ != nullptr, temporary_parent_fd_);
+          io_path, writable, temporary_ || staged_file_ != nullptr, parent_fd);
       if (temporary_) candidate_pool->discard_on_close();
       const auto identity = FileIdentity(candidate_pool->file_descriptor());
       if ((created_file->valid && !(identity == *created_file)) ||
@@ -1716,13 +1716,7 @@ class BufferStorage : public IndexStorage {
         LOG_ERROR("Index file was replaced during open %s", path.c_str());
         return IndexError_OpenFile;
       }
-      auto candidate_handle =
-          std::make_shared<ailego::VecBufferPoolHandle>(candidate_pool);
-      auto generation = std::allocate_shared<DirectoryGeneration>(
-          ailego::BudgetedAllocator<DirectoryGeneration>{});
-      buffer_pool_ = std::move(candidate_pool);
-      buffer_pool_handle_ = std::move(candidate_handle);
-      directory_generation_ = std::move(generation);
+      return attach_pool(std::move(candidate_pool));
     } catch (const std::bad_alloc &) {
       LOG_ERROR("Out of memory opening BufferStorage: %s", path.c_str());
       return IndexError_NoMemory;
@@ -1731,6 +1725,16 @@ class BufferStorage : public IndexStorage {
                 error.what());
       return IndexError_OpenFile;
     }
+  }
+
+  int attach_pool(ailego::VecBufferPool::Pointer candidate) {
+    const bool writable = candidate->writable();
+    auto handle = std::make_shared<ailego::VecBufferPoolHandle>(candidate);
+    auto generation = std::allocate_shared<DirectoryGeneration>(
+        ailego::BudgetedAllocator<DirectoryGeneration>{});
+    buffer_pool_ = std::move(candidate);
+    buffer_pool_handle_ = std::move(handle);
+    directory_generation_ = std::move(generation);
     int ret;
     try {
       ret = parse_to_mapping();
@@ -1760,8 +1764,8 @@ class BufferStorage : public IndexStorage {
     const size_t page_count =
         file_size == 0 ? 0 : (file_size - 1) / ailego::kVectorPageSize + 1;
     const size_t metadata_bytes =
-        ailego::VecBufferPool::metadata_bytes_for_page_count(page_count,
-                                                             writable);
+        ailego::VecBufferPool::metadata_bytes_for_page_count(
+            page_count, writable, temporary_);
     auto &pool = ailego::MemoryLimitPool::get_instance();
     const size_t available = pool.available();
     size_t cache_budget = available;
@@ -1803,7 +1807,8 @@ class BufferStorage : public IndexStorage {
       LOG_INFO(
           "Read-only BufferStorage opened in bypass-only mode: file=%s "
           "available=%zu metadata=%zu page_size=%zu",
-          path.c_str(), available, metadata_bytes, ailego::kVectorPageSize);
+          file_name_.c_str(), available, metadata_bytes,
+          ailego::kVectorPageSize);
     }
     LOG_INFO("BufferStorage opened: file=%s, writable=%d, segment_count=%zu",
              file_name_.c_str(), static_cast<int>(writable), segments_.size());
@@ -2035,15 +2040,21 @@ class BufferStorage : public IndexStorage {
     return this->close_index();
   }
 
- private:
-  int open_temporary(const std::string &path, int parent_fd = -1) override {
+  // Rebind the optional segment only after the writer can be retired.
+  int seal_temporary(const ailego::File::TemporaryPath &scratch,
+                     const char *segment_id, Segment::Pointer &segment);
+
+  int open_temporary_file(const ailego::File &file,
+                          const ailego::File::TemporaryPath &scratch) {
+    // This storage is fresh and unpublished. The caller owns rollback even
+    // when mapping or pool admission fails.
     temporary_ = true;
-    temporary_parent_fd_ = parent_fd;
-    AILEGO_DEFER([&] { temporary_parent_fd_ = -1; });
-    return open(path, true);
+    file_name_ = scratch.path;
+    auto owner = scratch.identity;
+    return open_unpublished(scratch.path, OpenOptions{true, false}, &owner,
+                            &file, scratch.parent_fd);
   }
 
- public:
   //! Append a segment into storage
   int append(const std::string &id, size_t size) override {
     return this->append_segment(id, size);
@@ -2110,27 +2121,21 @@ class BufferStorage : public IndexStorage {
   }
 
   //! Create an index compatible with the mmap storage format.
-  int init_index(const std::string &path,
-                 ailego::File::Identity *created_file) {
+  int init_index(const std::string &path, ailego::File::Identity *created_file,
+                 int parent_fd = -1) {
     IndexMapping mapping;
-    int ret = 0;
-#if !defined(_WIN32)
-    if (temporary_parent_fd_ >= 0) {
-      ret = mapping.create_exclusive_at(temporary_parent_fd_, path,
-                                        segment_meta_capacity_);
-    } else
-#endif
-    {
-      ret = mapping.create_exclusive(path, segment_meta_capacity_);
-    }
+    int ret = temporary_
+                  ? mapping.init_temporary(path, segment_meta_capacity_,
+                                           *created_file, parent_fd)
+                  : mapping.create_exclusive(path, segment_meta_capacity_);
     if (ret != 0) {
       LOG_ERROR(
           "BufferStorage failed to create index file: path[%s], errno[%d]",
           path.c_str(), ret);
       return ret;
     }
-    *created_file = mapping.file_identity();
-    AILEGO_DEFER([&] { mapping.close(); });
+    // init_temporary already verified the handle against the owner's identity.
+    if (!temporary_) *created_file = mapping.file_identity();
     ret = this->init_version_segment(mapping);
     if (ret != 0) {
       LOG_ERROR(
@@ -2177,8 +2182,9 @@ class BufferStorage : public IndexStorage {
   }
 
   //! PRECONDITION: caller holds AllShardsExclusiveLatch. Used by explicit
-  //! flush, append and close.
-  int flush_index_locked(bool holds_file_lock = false) try {
+  //! flush, append, close and seal.
+  int flush_index_locked(bool holds_file_lock = false,
+                         bool ensure_data_flush = false) try {
     // No-op on never-opened / already-closed storage: close_index()
     // unconditionally calls us during teardown.
     if (!buffer_pool_ || !buffer_pool_handle_) {
@@ -2197,15 +2203,21 @@ class BufferStorage : public IndexStorage {
       index_dirty_.store(false, std::memory_order_relaxed);
       return 0;
     }
-    uint64_t checkpoint;
+    bool dirty;
+    uint64_t checkpoint = 0;
     {
       std::lock_guard<std::mutex> lock(checkpoint_mutex_);
-      if (!index_dirty_.load(std::memory_order_relaxed)) return 0;
-      refreshed_during_writeback_ = false;
-      checkpoint = std::exchange(pending_checkpoint_, 0);
+      dirty = index_dirty_.load(std::memory_order_relaxed);
+      if (!dirty && !ensure_data_flush) return 0;
+      if (dirty) {
+        refreshed_during_writeback_ = false;
+        checkpoint = std::exchange(pending_checkpoint_, 0);
+      }
     }
     bool persisted = false;
     AILEGO_DEFER([&]() {
+      // A data-only flush must leave concurrent checkpoint requests intact.
+      if (!dirty) return;
       std::lock_guard<std::mutex> lock(checkpoint_mutex_);
       if (persisted) {
         // The shard latch excludes segment mutations. Only refresh can have
@@ -2229,6 +2241,7 @@ class BufferStorage : public IndexStorage {
       LOG_ERROR("flush_all data blocks failed: file[%s]", file_name_.c_str());
       return IndexError_WriteData;
     }
+    if (!dirty) return 0;
     // A short write can leave any chain's table and footer out of sync.
     metadata_writeback_incomplete_ = true;
     for (size_t ci = 0; ci < meta_chains_.size(); ++ci) {
@@ -2871,7 +2884,8 @@ class BufferStorage : public IndexStorage {
   ailego::VecBufferPool::Pointer buffer_pool_{nullptr};
   bool cache_enabled_{false};
   bool temporary_{false};
-  int temporary_parent_fd_{-1};
+  // Set once under exclusive access. Closing the reader never permits reopen.
+  bool sealed_{false};
   ailego::VecBufferPoolHandle::Pointer buffer_pool_handle_{nullptr};
 
   // Segment metadata capacity written by init_index().
@@ -2920,6 +2934,85 @@ class BufferStorage : public IndexStorage {
   };
   ailego::BudgetedVector<MetaChain> meta_chains_{};
 };
+
+int BufferStorage::seal_temporary(const ailego::File::TemporaryPath &scratch,
+                                  const char *segment_id,
+                                  Segment::Pointer &segment) try {
+#if !defined(_WIN32)
+  std::optional<ailego::VecBufferPool::SealedFile> file;
+#endif
+  {
+    AllShardsExclusiveLatch latch(mapping_shards_);
+    if (!temporary_ || !buffer_pool_ || !buffer_pool_->writable())
+      return IndexError_NoReady;
+    // Only the storage and its handle may own the pool. A borrowed page keeps
+    // the handle alive and would delay retirement past read-only admission.
+    if (buffer_pool_.use_count() != 2 || buffer_pool_handle_.use_count() != 1 ||
+        has_prepared_writes())
+      return IndexError_Runtime;
+    const int status = flush_index_locked(/*holds_file_lock=*/false,
+                                          /*ensure_data_flush=*/true);
+    if (status != 0) return status;
+#if !defined(_WIN32)
+    file.emplace(*buffer_pool_);
+#endif
+  }
+  // Drop the writable page table and locks before checking the RO budget.
+  int ret = close();
+  if (ret != 0) return ret;
+  sealed_ = true;
+  segment.reset();
+  bool ready = false;
+  AILEGO_DEFER([&] {
+    if (!ready) close_index(/*force=*/true, /*flush_pending=*/false);
+  });
+  file_name_ = scratch.path;
+#if defined(_WIN32)
+  if (auto hook = TemporaryBufferStorage::before_reopen_hook())
+    hook(scratch.path);
+  // Check the reopened file before parsing its directory.
+  auto reader = std::make_shared<ailego::VecBufferPool>(
+      scratch.path, false, /*share_delete_for_publish=*/true);
+  if (!(FileIdentity(reader->file_descriptor()) == scratch.identity))
+    return IndexError_OpenFile;
+#else
+  auto reader =
+      std::make_shared<ailego::VecBufferPool>(scratch.path, std::move(*file));
+#endif
+  ret = attach_pool(std::move(reader));
+  if (ret != 0) return ret;
+  if (segment_id) {
+    segment = get(segment_id, /*level=*/-1);
+    if (!segment) return IndexError_ReadData;
+  }
+  ready = true;
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::runtime_error &) {
+  return IndexError_OpenFile;
+}
+
+int TemporaryBufferStorage::open_temporary_file() {
+  auto *store = dynamic_cast<BufferStorage *>(storage_.get());
+  if (!store) return IndexError_NoReady;
+  return store->open_temporary_file(temporary_file_, scratch_);
+}
+
+#if defined(_WIN32)
+TemporaryBufferStorage::BeforeReopenHook &
+TemporaryBufferStorage::before_reopen_hook() {
+  static thread_local BeforeReopenHook hook = nullptr;
+  return hook;
+}
+#endif
+
+int TemporaryBufferStorage::seal() {
+  auto *store = dynamic_cast<BufferStorage *>(storage_.get());
+  if (!store) return IndexError_NoReady;
+  return store->seal_temporary(scratch_, size_ ? kWorkspace : nullptr,
+                               segment_);
+}
 
 INDEX_FACTORY_REGISTER_STORAGE(BufferStorage);
 

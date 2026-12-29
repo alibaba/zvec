@@ -15,7 +15,7 @@ on:
       - '.github/workflows/nightly_macos_wheel.yml'
       - '.github/scripts/macos_x64_python_smoke.py'
   schedule:
-    # Daily at 01:17 China Standard Time, before the 03:00 cache warmup.
+    # Daily at 01:17 China Standard Time, before the 03:17 cache warmup.
     - cron: '17 17 * * *'
   workflow_dispatch:
 
@@ -38,3 +38,4 @@ jobs:
       runner: macos-15-intel
       build_identifier: cp311-macosx_x86_64
       publish: false
+      save_cache: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}

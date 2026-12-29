@@ -16,6 +16,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
+#include <vector>
 #include <roaring.hh>
 #include <roaring64map.hh>
 #include <roaring/roaring.h>
@@ -203,10 +204,38 @@ class ConcurrentRoaringBitmap64 {
   bool contains(size_t pos) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     if (is_32bit_) {
+      // A 32-bit bitmap cannot hold an id above UINT32_MAX; truncating the cast
+      // would alias it to a low id (e.g. (1<<32)+7 -> 7) and report a hit.
+      if (pos > std::numeric_limits<uint32_t>::max()) {
+        return false;
+      }
       return bitmap32_->contains(static_cast<uint32_t>(pos));
     } else {
       return bitmap64_->contains(static_cast<uint64_t>(pos));
     }
+  }
+
+
+  //! Count how many of `ids` are present in this bitmap. Acquires the shared
+  //! lock once for the whole batch instead of once per id.
+  size_t count_present(const uint64_t *ids, size_t size) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    size_t count = 0;
+    if (is_32bit_) {
+      for (size_t i = 0; i < size; ++i) {
+        const uint64_t id = ids[i];
+        // Skip ids a 32-bit bitmap can't hold; casting would truncate them to a
+        // low id and produce a false positive.
+        if (id > std::numeric_limits<uint32_t>::max()) {
+          continue;
+        }
+        if (bitmap32_->contains(static_cast<uint32_t>(id))) ++count;
+      }
+    } else {
+      for (size_t i = 0; i < size; ++i)
+        if (bitmap64_->contains(ids[i])) ++count;
+    }
+    return count;
   }
 
 
@@ -230,6 +259,16 @@ class ConcurrentRoaringBitmap64 {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     uint64_t max_rank{0}, min_rank{0};
     if (is_32bit_) {
+      // A 32-bit bitmap only holds ids in [0, UINT32_MAX]. Clamp the query so
+      // rank() on out-of-range bounds (and the implicit truncation it would do)
+      // can't alias high ids to low ones. Ids > UINT32_MAX are simply absent.
+      const uint64_t kMax32 = std::numeric_limits<uint32_t>::max();
+      if (min_doc_id > kMax32) {
+        return 0;
+      }
+      if (max_doc_id > kMax32) {
+        max_doc_id = kMax32;
+      }
       max_rank = bitmap32_->rank(max_doc_id);
       min_rank = min_doc_id <= 0 ? 0 : bitmap32_->rank(min_doc_id - 1);
     } else {

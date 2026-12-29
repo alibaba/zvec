@@ -8,6 +8,16 @@ on:
         required: false
         type: boolean
         default: false
+      save_cache:
+        description: 'Allow saving compiler, Arrow, and pip caches (main warmup only)'
+        required: false
+        type: boolean
+        default: false
+      platform:
+        description: 'Optional single Windows runner to build (empty runs all 3 platforms)'
+        required: false
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       build_only:
@@ -15,6 +25,16 @@ on:
         required: false
         type: boolean
         default: false
+      save_cache:
+        description: 'Allow saving compiler, Arrow, and pip caches (main warmup only)'
+        required: false
+        type: boolean
+        default: false
+      platform:
+        description: 'Optional single Windows runner to build (empty runs all 3 platforms)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -28,29 +48,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows-2022
-            vs_version: '17.0'
-            msvc_arch: x64
-            python_version: '3.10'
-          - platform: windows-2025-vs2026
-            vs_version: '18.0'
-            msvc_arch: x64
-            python_version: '3.10'
-          # Windows ARM64: Python 3.10 has no official ARM64 installer;
-          # 3.11 is the first CPython release with a Windows-on-ARM build.
-          - platform: windows-11-vs2026-arm
-            vs_version: '18.0'
-            msvc_arch: arm64
-            python_version: '3.11'
+        # Windows ARM64 uses Python 3.11 (first CPython release with an official
+        # Windows-on-ARM installer). When inputs.platform is set (e.g. split
+        # warmup under tight cache quota), restrict the matrix to that runner.
+        include: ${{ fromJSON(inputs.platform == 'windows-2022' && '[{"platform":"windows-2022","vs_version":"17.0","msvc_arch":"x64","python_version":"3.10"}]' || inputs.platform == 'windows-2025-vs2026' && '[{"platform":"windows-2025-vs2026","vs_version":"18.0","msvc_arch":"x64","python_version":"3.10"}]' || inputs.platform == 'windows-11-vs2026-arm' && '[{"platform":"windows-11-vs2026-arm","vs_version":"18.0","msvc_arch":"arm64","python_version":"3.11"}]' || '[{"platform":"windows-2022","vs_version":"17.0","msvc_arch":"x64","python_version":"3.10"},{"platform":"windows-2025-vs2026","vs_version":"18.0","msvc_arch":"x64","python_version":"3.10"},{"platform":"windows-11-vs2026-arm","vs_version":"18.0","msvc_arch":"arm64","python_version":"3.11"}]') }}
 
     env:
       # Use a local disk sccache persisted via a single actions/cache archive
       # instead of SCCACHE_GHA_ENABLED (which creates ~2,000 GHA cache entries
       # per Windows job, thrashing the 10 GB repo quota and adding HTTP latency).
+      # Keep 2G locally on read-only builds so restored archives are not evicted
+      # mid-build; enforce the tighter 650M cap only on jobs that upload to main.
       # SCCACHE_DIR is exported to GITHUB_ENV in the setup step below since
       # runner.temp is only available in step contexts.
-      SCCACHE_CACHE_SIZE: "2G"
+      SCCACHE_CACHE_SIZE: ${{ inputs.save_cache && github.ref == 'refs/heads/main' && '650M' || '2G' }}
       SCCACHE_IDLE_TIMEOUT: "3600"
 
     steps:
@@ -93,12 +104,25 @@ jobs:
           disable_annotations: true
 
       - name: Set up Python
+        id: setup_python
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python_version }}
           architecture: ${{ matrix.msvc_arch }}
-          cache: 'pip'
-          cache-dependency-path: 'pyproject.toml'
+
+      - name: Compute pip cache directory
+        id: pip_cache_dir
+        run: |
+          $pipDir = (python -m pip cache dir).Trim()
+          echo "dir=$pipDir" >> $env:GITHUB_OUTPUT
+        shell: powershell
+
+      - name: Restore pip cache
+        id: pip_cache_restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.pip_cache_dir.outputs.dir }}
+          key: pip-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('pyproject.toml') }}
 
       - name: Set up MSVC environment
         # Let vswhere discover VS 2026; v1.13.0 cannot resolve it by version.
@@ -119,6 +143,8 @@ jobs:
 
       - name: Compute Arrow cache key
         id: arrow_rev
+        env:
+          ARROW_PATCH_HASH: ${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}
         run: |
           $sha = (git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD).Trim()
           $msvcVer = $env:VCToolsVersion.Trim()
@@ -126,14 +152,16 @@ jobs:
           echo "msvc_ver=$msvcVer" >> $env:GITHUB_OUTPUT
           $arrowDir = Join-Path $env:RUNNER_TEMP "zvec-arrow-cache"
           echo "ARROW_CACHE_DIR=$arrowDir" >> $env:GITHUB_ENV
+          $arrowKey = "arrow-v2-${{ matrix.platform }}-${{ matrix.msvc_arch }}-vs${{ matrix.vs_version }}-msvc$msvcVer-crt_static-Release-$env:ARROW_PATCH_HASH-$sha"
+          echo "ARROW_CACHE_KEY=$arrowKey" >> $env:GITHUB_ENV
         shell: powershell
 
-      - name: Cache prebuilt Apache Arrow
+      - name: Restore prebuilt Apache Arrow
         id: arrow_cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}\zvec-arrow-cache
-          key: arrow-v2-${{ matrix.platform }}-${{ matrix.msvc_arch }}-vs${{ matrix.vs_version }}-msvc${{ steps.arrow_rev.outputs.msvc_ver }}-crt_static-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: ${{ env.ARROW_CACHE_KEY }}
 
       - name: Set up environment variables
         run: |
@@ -350,13 +378,32 @@ jobs:
       - name: Save local sccache
         if: >-
           success() &&
-          steps.sccache_restore.outputs.cache-hit != 'true' &&
-          (inputs.build_only ||
-           github.ref == 'refs/heads/main' ||
-           github.event_name == 'workflow_dispatch' ||
-           github.event_name == 'schedule' ||
-           steps.sccache_restore.outputs.cache-matched-key == '')
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.sccache_restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}\sccache-cache
           key: sccache-v1-${{ matrix.platform }}-${{ matrix.msvc_arch }}-${{ github.sha }}
+
+      - name: Save prebuilt Apache Arrow cache
+        if: >-
+          success() &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.arrow_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}\zvec-arrow-cache
+          key: ${{ env.ARROW_CACHE_KEY }}
+
+      - name: Save pip cache
+        if: >-
+          success() &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.pip_cache_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.pip_cache_dir.outputs.dir }}
+          key: pip-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('pyproject.toml') }}

@@ -244,6 +244,18 @@ TEST(File, CreateAndOpen) {
   File::Delete(file_path);
 }
 
+TEST(File, EmptyFileMatchRequiresSuccessfulQuery) {
+  const char *path = "file_empty_match_test.dat";
+  File file;
+  ASSERT_TRUE(file.create(path, 0));
+  const auto identity = file.identity();
+  ASSERT_TRUE(file.matches_empty_file(identity));
+
+  file.close();
+  EXPECT_FALSE(file.matches_empty_file(identity));
+  EXPECT_TRUE(File::Delete(path));
+}
+
 TEST(File, ReadAndWrite) {
   const char *file_path = "file_read_testing.tmp";
   size_t file_size = 2u * 1024u * 1024u + 12u * 1024;
