@@ -450,10 +450,14 @@ class SegmentImpl : public Segment,
   Status insert_scalar_indexer(Doc &doc);
   Status insert_fts_indexer(Doc &doc);
   Status insert_vector_indexer(Doc &doc);
-  using PendingForward = MemForwardStore::Pending;
+  using DocIds = ailego::ConditionalBudgetedVector<uint64_t>;
+  struct PendingForward {
+    MemForwardStore::Pending row;
+    std::optional<DocIds> grown_ids;
+  };
   Status prepare_forward(const Doc &doc, PendingForward *prepared);
   Status internal_insert(Doc &doc, uint64_t previous_id,
-                         PendingForward prepared = {});
+                         PendingForward &&prepared = {});
   Status internal_delete(const Doc &doc);
 
   Status recover();
@@ -461,7 +465,7 @@ class SegmentImpl : public Segment,
                                      ailego::MemoryReservation &decoded) const;
   Status append_wal(const Doc &doc, PendingForward *prepared = nullptr);
   Status apply_wal(Doc &doc, uint64_t previous_id = INVALID_DOC_ID,
-                   PendingForward prepared = {});
+                   PendingForward &&prepared = {});
   Status remove_retired_wal();
 
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
@@ -630,7 +634,6 @@ class SegmentImpl : public Segment,
   // doc_ids_mtx_ while acquiring any other lock or awaiting FTS iterators.
   mutable std::shared_mutex doc_ids_mtx_;
   // Maps segment-local doc ID (array index) to global doc ID (stored value)
-  using DocIds = ailego::ConditionalBudgetedVector<uint64_t>;
   DocIds doc_ids_;
 
   // Only valid for a read-only collection; queries never modify this flag.
@@ -1173,13 +1176,12 @@ Status SegmentImpl::prepare_forward(const Doc &doc,
     auto s = init_memory_forward();
     CHECK_RETURN_STATUS(s);
   }
-  // Reserve before WAL append. seg_mtx_ excludes writers, so point lookups
-  // can keep reading the old array while we copy it. Budget admission and
-  // release can take other locks and must stay outside the leaf lock.
+  // seg_mtx_ excludes writers while we copy. Keep the original array live
+  // until WAL append succeeds so a refusal cannot consume flush headroom.
   if (doc_ids_.size() == doc_ids_.capacity()) {
     if (doc_ids_.size() > doc_ids_.max_size() / 2) throw std::bad_alloc();
     const size_t count = std::max<size_t>(1, doc_ids_.size() * 2);
-    DocIds next(doc_ids_.get_allocator());
+    auto &next = prepared->grown_ids.emplace(doc_ids_.get_allocator());
     try {
       next.reserve(count);
     } catch (const std::bad_alloc &) {
@@ -1187,13 +1189,11 @@ Status SegmentImpl::prepare_forward(const Doc &doc,
                     "Insufficient memory to grow segment document IDs");
     }
     next.insert(next.end(), doc_ids_.cbegin(), doc_ids_.cend());
-    std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
-    doc_ids_.swap(next);
   }
   // seg_mtx_ protects the next ID. Keep the predecessor in the UPDATE WAL.
   auto row = memory_store_->prepare_insert(doc, doc_id_allocator_.load());
   if (!row) return row.error();
-  *prepared = std::move(*row);
+  prepared->row = std::move(*row);
   return Status::OK();
 } catch (const std::bad_alloc &) {
   return Status(StatusCode::RESOURCE_EXHAUSTED,
@@ -1201,12 +1201,21 @@ Status SegmentImpl::prepare_forward(const Doc &doc,
 }
 
 Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
-                                    PendingForward prepared) {
+                                    PendingForward &&prepared) {
   if (!options_.enable_mmap_) {
     // Replay has no append step. Admit the row before changing the ID map.
-    if (!prepared) {
+    if (!prepared.row) {
       auto s = prepare_forward(doc, &prepared);
       CHECK_RETURN_STATUS(s);
+    }
+    if (prepared.grown_ids) {
+      {
+        std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
+        doc_ids_.swap(*prepared.grown_ids);
+      }
+      // Returning memory to the pool can take locks. Release outside the
+      // leaf lock and before the index writers need their own workspace.
+      prepared.grown_ids.reset();
     }
     // Admission can leave an empty forward store. Allocate the block IDs
     // and create vector files only when applying the first WAL write.
@@ -1231,8 +1240,8 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id,
   }
 
   // write forward
-  if (prepared) {
-    memory_store_->commit_insert(std::move(prepared));
+  if (prepared.row) {
+    memory_store_->commit_insert(std::move(prepared.row));
   } else {
     s = memory_store_->insert(doc);
     CHECK_RETURN_STATUS(s);
@@ -1288,7 +1297,7 @@ static Status BufferedWalApplyFailure(const Status &status) {
 // Live writes only. Recovery already applies the original WAL privately and
 // does not install the WAL handle until the entire replay succeeds.
 Status SegmentImpl::apply_wal(Doc &doc, uint64_t previous_id,
-                              PendingForward prepared) try {
+                              PendingForward &&prepared) try {
   auto status = doc.get_operator() == Operator::DELETE
                     ? internal_delete(doc)
                     : internal_insert(doc, previous_id, std::move(prepared));
@@ -6574,7 +6583,14 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
     if (prepared && !options_.enable_mmap_) {
       auto s = prepare_forward(doc, prepared);
       CHECK_RETURN_STATUS(s);
-      return memory_store_->check_flush_workspace(prepared->get(), buf.size());
+      size_t released_before_flush = 0;
+      if (prepared->grown_ids &&
+          DocIds::allocator_type::charged(doc_ids_.data())) {
+        released_before_flush =
+            DocIds::allocator_type::charge_bytes(doc_ids_.capacity());
+      }
+      return memory_store_->check_flush_workspace(
+          prepared->row.get(), buf.size(), released_before_flush);
     }
     return Status::OK();
   };
@@ -6586,10 +6602,9 @@ Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
   auto status = stage();
   if (status.code() == StatusCode::RESOURCE_EXHAUSTED && prepared &&
       !options_.enable_mmap_ && memory_store_ && memory_store_->num_rows()) {
-    // Release the staged row (including its exclusive store lock) and WAL
-    // buffer before checkpointing the accepted prefix. Try only once and
-    // never rotate a WAL when external pressure also blocks that checkpoint.
-    prepared->reset();
+    // Drop the row, store lock, replacement IDs and WAL buffer before
+    // checking whether we can checkpoint the accepted prefix. Retry once.
+    *prepared = {};
     std::vector<uint8_t>().swap(buf);
     wal_memory.retain_at_most(0);
     if (!memory_store_->check_flush_workspace().ok()) return status;

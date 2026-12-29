@@ -293,8 +293,9 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
              "Insufficient forward write buffer budget"));
 }
 
-Status MemForwardStore::check_flush_workspace(const PreparedInsert *row,
-                                              size_t wal_bytes) const try {
+Status MemForwardStore::check_flush_workspace(
+    const PreparedInsert *row, size_t wal_bytes,
+    size_t released_before_flush) const try {
   auto &budget = ailego::MemoryLimitPool::get_instance();
   if (!budget.capacity()) return Status::OK();
   // The last Arrow batch stays live through encoding and reader admission.
@@ -332,10 +333,16 @@ Status MemForwardStore::check_flush_workspace(const PreparedInsert *row,
   // rows have their own empty block and must pass the actual encoding below.
   const uint64_t encoding = kEncodingFactor * bounded + Writer::kPageBytes;
   const bool oversized = row && row->oversized;
-  const uint64_t needed =
-      oversized ? wal_bytes
-                : std::max<uint64_t>({retained + std::max(encoding, footer),
-                                      conversion, wal_bytes});
+  // During ID growth both arrays are charged. Discount the old one only
+  // from future flush work, never from WAL or trial encoding headroom.
+  uint64_t needed = wal_bytes;
+  if (!oversized) {
+    const uint64_t workspace =
+        std::max(retained + std::max(encoding, footer), conversion);
+    if (workspace > released_before_flush) {
+      needed = std::max(needed, workspace - released_before_flush);
+    }
+  }
   if (budget.available() < needed) detail::reclaim_parquet_budget(needed);
   if (budget.available() < needed || (oversized && num_rows_)) {
     return Status(StatusCode::RESOURCE_EXHAUSTED,

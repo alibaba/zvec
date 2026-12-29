@@ -2795,6 +2795,69 @@ TEST_P(ParquetReadBudgetTest, AutoFlushRejectsWritesBeforeUnrecoverableWal) {
   EXPECT_EQ(rows->at("second")->get<int32_t>("value"), 43);
 }
 
+TEST_P(ParquetReadBudgetTest, StagedDocIdGrowthPreservesFlushHeadroom) {
+  constexpr int kRows = 32 * 1024;
+  struct Scenario {
+    size_t headroom_kib;
+    bool accepted;
+    bool rotated;
+  };
+  // With a full 256 KiB ID array and a pending 256 KiB string, the next
+  // row needs a 512 KiB replacement. Exercise each side of both watermarks.
+  for (const auto &scenario :
+       {Scenario{1792, false, false}, Scenario{2200, true, true},
+        Scenario{2460, true, false}}) {
+    SCOPED_TRACE(scenario.headroom_kib);
+    auto schema = id_schema();
+    schema.add_field(
+        std::make_shared<FieldSchema>("label", DataType::STRING, true));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+    ASSERT_TRUE(persist_ids(collection_, kRows - 1));
+    Doc last = id_row(kRows - 1);
+    last.set<std::string>("label", std::string(256 << 10, 'x'));
+    ASSERT_NO_FATAL_FAILURE(insert_rows({last}));
+    ASSERT_TRUE(collection_->sync_wal().ok());
+    const auto wal = FileHelper::MakeWalPath(path_, 0, 1);
+    ASSERT_TRUE(FileHelper::FileExists(wal));
+    const auto bytes = std::filesystem::file_size(wal);
+    std::vector<Doc> next{id_row(kRows)};
+    {
+      Pressure pressure(scenario.headroom_kib << 10);
+      ASSERT_TRUE(pressure.active());
+      auto result = collection_->insert(next);
+      ASSERT_TRUE(result.has_value()) << result.error().message();
+      ASSERT_EQ(result->size(), 1u);
+      const auto &status = result->front();
+      ASSERT_EQ(status.ok(), scenario.accepted) << status.message();
+      EXPECT_EQ(FileHelper::FileExists(wal), !scenario.rotated);
+      if (!scenario.accepted) {
+        ASSERT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+        EXPECT_EQ(std::filesystem::file_size(wal), bytes);
+      }
+      // A refusal must leave the prefix flushable under the same pressure.
+      auto flushed = collection_->flush();
+      ASSERT_TRUE(flushed.ok()) << flushed.message();
+    }
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    auto rows = collection_->fetch({last.pk_ref(), next.front().pk_ref()});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    ASSERT_NE(rows->at(last.pk_ref()), nullptr);
+    EXPECT_EQ(rows->at(last.pk_ref())->doc_id(), kRows - 1);
+    EXPECT_EQ(rows->at(last.pk_ref())->get_ref<std::string>("label"),
+              last.get_ref<std::string>("label"));
+    const auto &key = next.front().pk_ref();
+    if (scenario.accepted) {
+      ASSERT_NE(rows->at(key), nullptr);
+      EXPECT_EQ(rows->at(key)->doc_id(), kRows);
+    } else {
+      EXPECT_TRUE(!rows->count(key) || !rows->at(key));
+    }
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+    FileHelper::RemoveDirectory(path_);
+  }
+}
+
 TEST_P(ParquetReadBudgetTest, DocIdBudgetAppliesOnlyToBufferedSegments) {
   constexpr int kRows = 32 * 1024;
   for (bool mmap : {false, true}) {
@@ -2805,6 +2868,18 @@ TEST_P(ParquetReadBudgetTest, DocIdBudgetAppliesOnlyToBufferedSegments) {
     collection_ = std::move(*created);
     ASSERT_TRUE(persist_ids(collection_, kRows));
     std::vector<Doc> next{id_row(kRows)};
+    if (!mmap) {
+      // Fail after admission. The next attempt must still need to grow IDs.
+      const auto wal = FileHelper::MakeWalPath(path_, 0, 1);
+      ASSERT_TRUE(std::filesystem::create_directory(wal));
+      auto failed = collection_->insert(next);
+      ASSERT_TRUE(failed.has_value()) << failed.error().message();
+      ASSERT_EQ(failed->size(), 1u);
+      ASSERT_EQ(failed->front().code(), StatusCode::INTERNAL_ERROR);
+      EXPECT_NE(failed->front().message().find("Failed to create WAL"),
+                std::string::npos);
+      ASSERT_TRUE(std::filesystem::remove(wal));
+    }
     {
       // The 256 KiB array is full. The replacement needs another 512 KiB.
       Pressure pressure(384 << 10);
@@ -2827,6 +2902,10 @@ TEST_P(ParquetReadBudgetTest, DocIdBudgetAppliesOnlyToBufferedSegments) {
       }
     }
     if (!mmap) {
+      // The replacement fits, but keeping both arrays charged against the
+      // future flush estimate would incorrectly reject this small row.
+      Pressure pressure(640 << 10);
+      ASSERT_TRUE(pressure.active());
       ASSERT_NO_FATAL_FAILURE(insert_rows(next));
     }
     ASSERT_TRUE(collection_->flush().ok());
