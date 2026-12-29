@@ -24,6 +24,7 @@
 #include <list>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -1813,21 +1814,63 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
     ASSERT_TRUE(collection_->flush().ok());
   }
 
-  static constexpr size_t kHnswDim = 16384;
+  struct VectorReadCase {
+    const char *name;
+    bool sparse;
+    std::shared_ptr<VectorIndexParams> index;
+  };
+  static std::vector<VectorReadCase> vector_read_cases() {
+    return {{"HNSW", false,
+             std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100)},
+            {"VAMANA", false,
+             std::make_shared<VamanaIndexParams>(MetricType::L2, 8, 32)},
+            {"HNSW_SPARSE", true,
+             std::make_shared<HnswIndexParams>(MetricType::IP, 8, 100)},
+            {"FLAT_SPARSE", true,
+             std::make_shared<FlatIndexParams>(MetricType::IP)}};
+  }
 
-  void create_buffered_hnsw_rows() {
-    CollectionSchema schema("hnsw_read_budget");
+  static constexpr size_t kDenseDim = 16384;
+  using SparseVector = std::pair<std::vector<uint32_t>, std::vector<float>>;
+
+  static SparseVector sparse_vector(int row) {
+    std::vector<uint32_t> indices(8192);
+    std::iota(indices.begin(), indices.end(), 1u);
+    return {std::move(indices), std::vector<float>(8192, row + 1)};
+  }
+
+  static void check_vector(const Doc::Ptr &doc, bool sparse, int row) {
+    ASSERT_TRUE(doc);
+    EXPECT_EQ(doc->pk(), "k" + std::to_string(row));
+    if (sparse) {
+      EXPECT_EQ(doc->get_ref<SparseVector>("vec"), sparse_vector(row));
+    } else {
+      EXPECT_EQ(doc->get_ref<std::vector<float>>("vec"),
+                std::vector<float>(kDenseDim, row));
+    }
+  }
+
+  void create_buffered_vector_rows(const VectorReadCase &param) {
+    collection_.reset();
+    FileHelper::RemoveDirectory(path_);
+    CollectionSchema schema("vector_read_budget");
     schema.add_field(
         std::make_shared<FieldSchema>("payload", DataType::STRING, false));
     schema.add_field(std::make_shared<FieldSchema>(
-        "vec", DataType::VECTOR_FP32, kHnswDim, false,
-        std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100)));
+        "vec",
+        param.sparse ? DataType::SPARSE_VECTOR_FP32 : DataType::VECTOR_FP32,
+        param.sparse ? 0 : kDenseDim, false, param.index));
     ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
     std::vector<Doc> docs(32);
     for (int i = 0; i < 32; ++i) {
       docs[i].set_pk("k" + std::to_string(i));
       docs[i].set<std::string>("payload", std::string(16u << 10, 'a'));
-      docs[i].set<std::vector<float>>("vec", std::vector<float>(kHnswDim, i));
+      if (param.sparse) {
+        docs[i].set<SparseVector>("vec", sparse_vector(i));
+      } else {
+        docs[i].set<std::vector<float>>("vec",
+                                        std::vector<float>(kDenseDim, i));
+      }
     }
     ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
     ASSERT_TRUE(collection_->optimize().ok());
@@ -1928,64 +1971,64 @@ TEST_P(ParquetReadBudgetTest, FlushRetryPreservesDeleteSnapshot) {
   }
 }
 
-TEST_P(ParquetReadBudgetTest, HnswPointFetchPreservesVectorReadOom) {
-  ASSERT_NO_FATAL_FAILURE(create_buffered_hnsw_rows());
-  // Keep the scalar cache pinned. The payload fits but the 64 KiB vector
-  // cannot be read, and a failed read must not turn k0 into a missing key.
-  IteratorOptions options;
-  options.include_vector_ = false;
-  auto warm = collection_->create_iterator(options);
-  ASSERT_TRUE(warm);
-  auto first = (*warm)->next();
-  ASSERT_TRUE(first && *first);
-  {
-    Pressure pressure(32u << 10);
-    ASSERT_TRUE(pressure.active());
-    auto result = collection_->fetch({"k0"});
-    ASSERT_FALSE(result) << (result->at("k0") ? "returned k0" : "missing k0");
-    EXPECT_EQ(result.error().code(), StatusCode::RESOURCE_EXHAUSTED);
-  }
-  auto retried = collection_->fetch({"k0"});
-  ASSERT_TRUE(retried && retried->at("k0"));
-  EXPECT_EQ(retried->at("k0")->get_ref<std::vector<float>>("vec"),
-            std::vector<float>(kHnswDim, 0));
-}
-
-TEST_P(ParquetReadBudgetTest, HnswIteratorStreamsAfterVectorReadOom) {
-  ASSERT_NO_FATAL_FAILURE(create_buffered_hnsw_rows());
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  auto resume_eviction =
-      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
-  for (int i = 0; i < 4; ++i) {
-    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
-  }
-  {
+TEST_P(ParquetReadBudgetTest, PointFetchPreservesVectorReadOom) {
+  for (const auto &param : vector_read_cases()) {
+    SCOPED_TRACE(param.name);
+    ASSERT_NO_FATAL_FAILURE(create_buffered_vector_rows(param));
+    // Keep the scalar cache pinned. The payload fits but the vector
+    // cannot be read, and a failed read must not turn k0 into a missing key.
     IteratorOptions options;
     options.include_vector_ = false;
     auto warm = collection_->create_iterator(options);
     ASSERT_TRUE(warm);
     auto first = (*warm)->next();
     ASSERT_TRUE(first && *first);
+    {
+      Pressure pressure(32u << 10);
+      ASSERT_TRUE(pressure.active());
+      auto result = collection_->fetch({"k0"});
+      EXPECT_FALSE(result) << (result->at("k0") ? "returned k0" : "missing k0");
+      if (!result)
+        EXPECT_EQ(result.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    }
+    auto retried = collection_->fetch({"k0"});
+    ASSERT_TRUE(retried) << retried.error().message();
+    check_vector(retried->at("k0"), param.sparse, 0);
   }
-  auto iterator = collection_->create_iterator();
-  ASSERT_TRUE(iterator);
-  {
-    // Replaying without the warm scalar column frees room for the vector.
-    Pressure pressure(32u << 10, /*evict=*/false);
-    ASSERT_TRUE(pressure.active());
+}
+
+TEST_P(ParquetReadBudgetTest, IteratorStreamsAfterVectorReadOom) {
+  for (const auto &param : vector_read_cases()) {
+    SCOPED_TRACE(param.name);
+    ASSERT_NO_FATAL_FAILURE(create_buffered_vector_rows(param));
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    auto resume_eviction =
+        ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+    for (int i = 0; i < 4; ++i) {
+      ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+    }
+    {
+      IteratorOptions options;
+      options.include_vector_ = false;
+      auto warm = collection_->create_iterator(options);
+      ASSERT_TRUE(warm);
+      auto first = (*warm)->next();
+      ASSERT_TRUE(first && *first);
+    }
+    auto iterator = collection_->create_iterator();
+    ASSERT_TRUE(iterator);
+    {
+      // Replaying without the warm scalar column frees room for the vector.
+      Pressure pressure(32u << 10, /*evict=*/false);
+      ASSERT_TRUE(pressure.active());
+      auto row = (*iterator)->next();
+      EXPECT_TRUE(row) << row.error().message();
+      if (row) check_vector(*row, param.sparse, 0);
+    }
     auto row = (*iterator)->next();
-    ASSERT_TRUE(row) << row.error().message();
-    ASSERT_TRUE(*row);
-    EXPECT_EQ((*row)->pk(), "k0");
-    EXPECT_EQ((*row)->get_ref<std::vector<float>>("vec"),
-              std::vector<float>(kHnswDim, 0));
+    EXPECT_TRUE(row) << row.error().message();
+    if (row) check_vector(*row, param.sparse, 1);
   }
-  auto row = (*iterator)->next();
-  ASSERT_TRUE(row) << row.error().message();
-  ASSERT_TRUE(*row);
-  EXPECT_EQ((*row)->pk(), "k1");
-  EXPECT_EQ((*row)->get_ref<std::vector<float>>("vec"),
-            std::vector<float>(kHnswDim, 1));
 }
 
 TEST_P(ParquetReadBudgetTest, IteratorPreservesMemoryError) {

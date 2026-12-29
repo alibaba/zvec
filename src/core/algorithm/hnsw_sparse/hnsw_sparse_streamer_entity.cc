@@ -232,7 +232,9 @@ int HnswSparseStreamerEntity::get_sparse_data(
   if (ailego_unlikely(ret != len)) {
     LOG_ERROR("Read sparse vector failed, offset=%zu, read size=%u, ret=%zu",
               (size_t)offset, len, ret);
-    return IndexError_ReadData;
+    return sparse_node_chunks_[loc.first]->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   }
   return 0;
 }
@@ -288,7 +290,7 @@ int HnswSparseStreamerEntity::get_sparse_data_from_vector(
     if (ailego_unlikely(ret != 0)) {
       LOG_ERROR("Get nullptr sparse, offset=%zu, len=%u", (size_t)offset,
                 sparse_vector_len);
-      return IndexError_ReadData;
+      return ret == IndexError_NoMemory ? ret : IndexError_ReadData;
     }
     sparse_length = sparse_vector_len;
   }
@@ -1006,7 +1008,8 @@ int HnswSparseStreamerEntity::get_sparse_vector_by_id(
     node_id_t id, uint32_t *sparse_count, std::string *sparse_indices_buffer,
     std::string *sparse_values_buffer) const {
   IndexStorage::MemoryBlock block;
-  get_sparse_data(id, block);
+  const int ret = get_sparse_data(id, block);
+  if (ret == IndexError_NoMemory) return ret;
   const void *sparse_data = block.data();
   if (sparse_data == nullptr) {
     return IndexError_InvalidValue;
