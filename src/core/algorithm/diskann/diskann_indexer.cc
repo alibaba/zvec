@@ -1293,8 +1293,9 @@ int DiskAnnIndexer::cached_beam_search_impl(DiskAnnContext *ctx) {
   });
   auto use_single_code = [&] {
     ctx->release_buffered_sectors();
-    decltype(unvisited)(alloc).swap(unvisited);
-    decltype(distances)(alloc).swap(distances);
+    // Use value types explicitly for these reference captures on MSVC.
+    DiskAnnReadVector<diskann_id_t>{alloc}.swap(unvisited);
+    DiskAnnReadVector<float>{alloc}.swap(distances);
     dc.release_paged_scoring();
     dc.prepare_paged_scoring(1);
     single_code = true;
