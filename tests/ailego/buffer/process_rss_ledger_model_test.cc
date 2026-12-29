@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -10,6 +12,16 @@
 #include <zvec/ailego/buffer/process_rss_budget.h>
 
 namespace zvec::ailego {
+struct ProcessRssBudgetTestPeer {
+  static void freeze_scan_window(ProcessRssBudget &budget) {
+    // Only scheduled events advance this model. Scan expiry is tested in
+    // ResidentSamplePublishTest.ScanWindowPreservesProgressAndBoundsStaleness.
+    std::lock_guard<std::mutex> lock(budget.mutex_);
+    budget.resident_scan_started_ =
+        std::chrono::steady_clock::time_point::max();
+  }
+};
+
 namespace {
 constexpr size_t kUnit = 1UL << 20;
 constexpr size_t kLimit = 160 * kUnit;
@@ -114,6 +126,7 @@ struct LedgerModel {
     size_t credit = owned();
     if (mode == 1) {
       const auto token = budget.begin_resident_sample();
+      ProcessRssBudgetTestPeer::freeze_scan_window(budget);
       const auto sample = ReadOwned();
       // A cancelled OS reservation invalidates that much stale proof, even
       // though it did not become an object or change physical residency.
