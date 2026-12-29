@@ -297,7 +297,11 @@ class SegmentImpl : public Segment,
                           const SegmentMeta::Ptr &segment_meta,
                           const FtsIndexer::Ptr &new_fts_indexer) override;
 
-  Status dump(InvertedIndexer::Ptr *deferred_invert_seal = nullptr) override;
+  Status dump(DumpMode mode) override;
+
+  Status optimize_in_place(std::atomic<bool> *stop_flag) override;
+
+  bool needs_index_rebuild() const override;
 
   void remove_writing_forward_block() override;
 
@@ -3253,7 +3257,7 @@ Status SegmentImpl::reload_scalar_index(
   return Status::OK();
 }
 
-Status SegmentImpl::dump(InvertedIndexer::Ptr *deferred_invert_seal) {
+Status SegmentImpl::dump(DumpMode mode) {
   FtsIndexer::Ptr fts_to_seal;
   {
     // Exclusive: flush() below resets memory_store_ and rewrites
@@ -3269,9 +3273,7 @@ Status SegmentImpl::dump(InvertedIndexer::Ptr *deferred_invert_seal) {
     auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);
 
-    if (deferred_invert_seal) {
-      *deferred_invert_seal = invert_indexers_;
-    } else if (invert_indexers_) {
+    if (mode == DumpMode::kSealAll && invert_indexers_) {
       s = invert_indexers_->seal();
       CHECK_RETURN_STATUS(s);
     }
@@ -3316,6 +3318,39 @@ Status SegmentImpl::dump(InvertedIndexer::Ptr *deferred_invert_seal) {
   }
 
   return Status::OK();
+}
+
+Status SegmentImpl::optimize_in_place(std::atomic<bool> *stop_flag) {
+  InvertedIndexer::Ptr indexer;
+  {
+    std::shared_lock lock(seg_mtx_);
+    if (segment_meta_->has_writing_forward_block()) {
+      return Status::NotSupported("Cannot optimize an active writer");
+    }
+    if (invert_indexers_ && invert_indexers_->can_seal_in_place()) {
+      indexer = invert_indexers_;
+    }
+  }
+
+  // Maintenance excludes DDL and close. Leave seg_mtx_ free for readers
+  // while each column publishes its completed statistics and prefixes.
+  if (indexer) {
+    return indexer->seal({}, stop_flag);
+  }
+  return Status::OK();
+}
+
+bool SegmentImpl::needs_index_rebuild() const {
+  // A persisted segment reopened after an interrupted seal is read-only.
+  // Missing seal markers there require a rebuild even for a single segment.
+  std::shared_lock lock(seg_mtx_);
+  for (const auto &field : collection_schema_->invert_fields()) {
+    auto indexer = get_scalar_indexer(field->name());
+    if (!indexer || !indexer->is_sealed()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void SegmentImpl::remove_writing_forward_block() {

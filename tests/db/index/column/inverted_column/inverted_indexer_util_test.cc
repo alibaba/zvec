@@ -167,8 +167,10 @@ TEST(InvertedIndexerSealTest,
     AILEGO_DEFER([&]() { ctx.db_ = std::move(original); });
     EXPECT_FALSE(index->seal().ok());
     EXPECT_TRUE(column->is_sealed());
+    EXPECT_TRUE(index->can_seal_in_place());
     EXPECT_EQ(pending_merges(), kDocuments);
     ASSERT_TRUE(index->seal().ok());
+    EXPECT_FALSE(index->can_seal_in_place());
     EXPECT_EQ(pending_merges(), 0);
   }
 

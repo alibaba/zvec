@@ -50,7 +50,6 @@
 #include "db/common/unpublished_artifact_guard.h"
 #include "db/common/utils.h"
 #include "db/doc_iterator_internal.h"
-#include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
@@ -224,7 +223,7 @@ class CollectionImpl : public Collection {
   Result<Segment::Ptr> create_writing_segment(uint64_t min_doc_id);
 
   Status switch_to_new_segment_for_writing(
-      InvertedIndexer::Ptr *deferred_invert_seal = nullptr,
+      Segment::DumpMode mode = Segment::DumpMode::kSealAll,
       Segment::Ptr *prepared = nullptr);
 
   bool has_pending_segment_switch() const;
@@ -234,7 +233,7 @@ class CollectionImpl : public Collection {
   Status publish_pending_segment_switch();
 
   Status ensure_writing_segment_sealed_for_maintenance(
-      InvertedIndexer::Ptr *deferred_invert_seal = nullptr,
+      Segment::DumpMode mode = Segment::DumpMode::kSealAll,
       Segment::Ptr *prepared = nullptr);
 
   Status commit_schema_change_with_new_writing_segment(
@@ -1044,7 +1043,6 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
 Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
                                        bool &publishing) {
   std::vector<Segment::Ptr> persist_segments;
-  InvertedIndexer::Ptr deferred_invert_seal;
   IndexFilter::Ptr compact_filter;
 
   // Phase 1: prepare a replacement, then checkpoint and switch writers.
@@ -1078,7 +1076,7 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
       return Status::Cancelled();
     }
     auto s = ensure_writing_segment_sealed_for_maintenance(
-        &deferred_invert_seal, &prepared);
+        Segment::DumpMode::kFreeze, &prepared);
     CHECK_RETURN_STATUS(s);
 
     persist_segments = get_all_persist_segments();
@@ -1106,11 +1104,14 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
   }
   if (persist_segments.empty()) return Status::OK();
 
-  // maintenance_mtx_ keeps the old segment alive and excludes schema changes.
-  if (deferred_invert_seal) {
-    auto s = deferred_invert_seal->seal({}, &optimize_stop_);
+  // Include work interrupted on an earlier optimize. Decide whether each
+  // segment can be reused only after its in-place optimizations finish.
+  for (const auto &segment : persist_segments) {
+    if (optimize_stop_.load(std::memory_order_relaxed)) {
+      return Status::Cancelled();
+    }
+    auto s = segment->optimize_in_place(&optimize_stop_);
     CHECK_RETURN_STATUS(s);
-    deferred_invert_seal.reset();
   }
 
   auto tasks = build_compact_task(schema_, persist_segments,
@@ -1294,20 +1295,9 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
   auto max_doc_count_per_segment = schema->max_doc_count_per_segment();
 
   std::vector<Segment::Ptr> current_group;
-  const auto invert_fields = schema->invert_fields();
-  // A crash after the writer switch can leave a read-only segment without
-  // a seal marker. Rebuild it even if it has no other segments to merge with.
   auto can_reuse_single_segment = [&] {
-    if (current_group.size() != 1 || purge_deleted_docs) {
-      return false;
-    }
-    for (const auto &field : invert_fields) {
-      auto indexer = current_group.front()->get_scalar_indexer(field->name());
-      if (!indexer || !indexer->is_sealed()) {
-        return false;
-      }
-    }
-    return true;
+    return current_group.size() == 1 && !purge_deleted_docs &&
+           !current_group.front()->needs_index_rebuild();
   };
 
   current_physical_doc_count = 0;
@@ -1888,10 +1878,10 @@ Status CollectionImpl::publish_pending_segment_switch() {
 }
 
 Status CollectionImpl::ensure_writing_segment_sealed_for_maintenance(
-    InvertedIndexer::Ptr *deferred_invert_seal, Segment::Ptr *prepared) {
+    Segment::DumpMode mode, Segment::Ptr *prepared) {
   if (writing_segment_->has_record() ||
       writing_segment_->has_sealed_indexer()) {
-    return switch_to_new_segment_for_writing(deferred_invert_seal, prepared);
+    return switch_to_new_segment_for_writing(mode, prepared);
   }
   return commit_pending_segment_switch();
 }
@@ -1906,7 +1896,7 @@ Result<Segment::Ptr> CollectionImpl::create_writing_segment(
 }
 
 Status CollectionImpl::switch_to_new_segment_for_writing(
-    InvertedIndexer::Ptr *deferred_invert_seal, Segment::Ptr *prepared) {
+    Segment::DumpMode mode, Segment::Ptr *prepared) {
   auto s = commit_pending_segment_switch();
   CHECK_RETURN_STATUS(s);
 
@@ -1916,7 +1906,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   }
 
   if (!writing_segment_->is_dumped()) {
-    s = writing_segment_->dump(deferred_invert_seal);
+    s = writing_segment_->dump(mode);
     CHECK_RETURN_STATUS(s);
   }
 

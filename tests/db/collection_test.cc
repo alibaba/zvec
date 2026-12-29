@@ -3619,19 +3619,21 @@ TEST_F(InvertedSealTest, CancelDuringDeferredSeal) {
       [&] { EXPECT_TRUE(collection_->cancel_optimize()); },
       StatusCode::CANCELLED));
 
-  // The switch already committed. Queries must work from the terms while
-  // the next optimize rebuilds the lone segment without a seal marker.
+  // The switch already committed. Queries work from terms, and the same
+  // writable index can finish sealing in place on the next optimize.
   ASSERT_NO_FATAL_FAILURE(check_range({"1998", "1999"}));
   auto before = VersionManager::Recovery(col_path);
   ASSERT_TRUE(before.has_value()) << before.error().message();
   auto old = (*before)->get_current_version().persisted_segment_metas();
   ASSERT_EQ(old.size(), 1u);
-  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(
+      during_optimize("Generated statistical indexes in %s",
+                      [&] { check_range({"1998", "1999"}); }));
   auto after = VersionManager::Recovery(col_path);
   ASSERT_TRUE(after.has_value()) << after.error().message();
-  auto rebuilt = (*after)->get_current_version().persisted_segment_metas();
-  ASSERT_EQ(rebuilt.size(), 1u);
-  EXPECT_NE(old.front()->id(), rebuilt.front()->id());
+  auto reused = (*after)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(reused.size(), 1u);
+  EXPECT_EQ(old.front()->id(), reused.front()->id());
   ASSERT_NO_FATAL_FAILURE(reopen());
   check_range({"1998", "1999"});
 }
@@ -3841,6 +3843,8 @@ TEST_P(InterruptedSealTest, ReopenAfterExitBeforeRangePublication) {
   ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
   auto segments = (*recovered)->get_current_version().persisted_segment_metas();
   ASSERT_EQ(segments.size(), GetParam() ? 2u : 1u);
+  EXPECT_NE(segments.front()->id(),
+            version.persisted_segment_metas().front()->id());
   const auto &blocks = segments.front()->persisted_blocks();
   auto block = std::find_if(blocks.begin(), blocks.end(), [](const auto &b) {
     return b.type() == BlockType::SCALAR_INDEX;

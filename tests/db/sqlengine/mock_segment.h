@@ -586,8 +586,16 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  Status dump(InvertedIndexer::Ptr * = nullptr) override {
+  Status dump(DumpMode = DumpMode::kSealAll) override {
     return Status::OK();
+  }
+
+  Status optimize_in_place(std::atomic<bool> *) override {
+    return Status::OK();
+  }
+
+  bool needs_index_rebuild() const override {
+    return false;
   }
 
   void remove_writing_forward_block() override {}

@@ -168,6 +168,11 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names,
     }
   }
 
+  // Every column can be queryable before the final flush and compaction.
+  // Retry that work on the next optimize even if no column needs sealing.
+  if (field_names.empty()) {
+    full_seal_pending_ = true;
+  }
   auto s = flush();
   if (!s.ok()) {
     LOG_ERROR("Failed to flush %s during sealing", id().c_str());
@@ -176,6 +181,9 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names,
 
   s = rocksdb_context_.compact(column_families, stop_flag);
   if (s.ok()) {
+    if (field_names.empty()) {
+      full_seal_pending_ = false;
+    }
     LOG_INFO("Sealed %s", id().c_str());
   } else {
     LOG_ERROR("Failed to compact %s during sealing", id().c_str());
