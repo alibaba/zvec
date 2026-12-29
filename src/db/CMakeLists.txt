@@ -51,7 +51,6 @@ cc_library(
     Arrow::arrow_static
     Arrow::parquet_static
     Arrow::arrow_compute
-    Arrow::arrow_acero
     utf8proc
   VERSION "${PROXIMA_ZVEC_VERSION}"
 )
