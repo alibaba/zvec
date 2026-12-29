@@ -37,6 +37,16 @@ def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
+def emit(message: str) -> None:
+    sys.stdout.write(message + "\n")
+    sys.stdout.flush()
+
+
+def emit_err(message: str) -> None:
+    sys.stderr.write(message + "\n")
+    sys.stderr.flush()
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -104,7 +114,7 @@ def run_bench_once(
         cmd.append("--rebuild=true")
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"[RUN] {' '.join(cmd)}", flush=True)
+    emit(f"[RUN] {' '.join(cmd)}")
     with log_path.open("w", encoding="utf-8") as log_file:
         proc = subprocess.run(
             cmd, stdout=log_file, stderr=subprocess.STDOUT, check=False
@@ -263,113 +273,104 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-    run_id = (
-        datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        + "-"
-        + uuid.uuid4().hex[:6]
-    )
-    run_dir = args.output_dir.expanduser().resolve() / run_id
-
-    if args.compare is not None:
-        base_json = json.loads(args.compare[0].read_text(encoding="utf-8"))
-        cand_json = json.loads(args.compare[1].read_text(encoding="utf-8"))
-        base_mode = base_json.get("mode", "db")
-        cand_mode = cand_json.get("mode", "db")
-        if base_mode != cand_mode:
-            raise RuntimeError(
-                f"Cannot compare reports with different modes: {base_mode} vs {cand_mode}"
-            )
-        run_dir.mkdir(parents=True, exist_ok=True)
-        meta = {
-            "run_id": run_id,
-            "started_at": utc_now(),
-            "baseline_label": args.baseline_label,
-            "candidate_label": args.candidate_label,
-        }
-        md = render_ab_report(meta, {base_mode: base_json}, {cand_mode: cand_json})
-        report_md = run_dir / "report.md"
-        report_md.write_text(md, encoding="utf-8")
-        print(f"Report written to: {report_md}")
-        problems = check_ab_parity({base_mode: base_json}, {cand_mode: cand_json})
-        if problems:
-            print("WARNING: parity issues detected:", file=sys.stderr)
-            for p in problems:
-                print(f"  - {p}", file=sys.stderr)
-            return 1
+def report_parity_problems(header: str, problems: list[str]) -> int:
+    if not problems:
         return 0
+    emit_err(header)
+    for problem in problems:
+        emit_err(f"  - {problem}")
+    return 1
 
-    if args.list:
-        binary = resolve_binary(args.bin or args.candidate_bin, args.bin_dir)
-        cmd = [str(binary), "--list=true", f"--suite={args.suite}"]
-        if args.filter:
-            cmd.append(f"--filter={args.filter}")
-        return subprocess.call(cmd)
 
-    modes = ("engine", "db") if args.mode == "both" else (args.mode,)
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    # A/B comparison mode across two binaries on the exact same dataset.
-    if args.baseline_bin is not None or args.candidate_bin is not None:
-        if args.baseline_bin is None or args.candidate_bin is None:
-            raise RuntimeError(
-                "Both --baseline-bin and --candidate-bin must be provided for A/B runs"
-            )
-        base_bin = resolve_binary(args.baseline_bin, args.bin_dir)
-        cand_bin = resolve_binary(args.candidate_bin, args.bin_dir)
-
-        meta = {
-            "run_id": run_id,
-            "started_at": utc_now(),
-            "baseline_label": args.baseline_label,
-            "candidate_label": args.candidate_label,
-            "baseline_sha256": sha256_file(base_bin),
-            "candidate_sha256": sha256_file(cand_bin),
-        }
-        baseline_reports: dict[str, dict] = {}
-        candidate_reports: dict[str, dict] = {}
-        first_run = True
-        for mode in modes:
-            baseline_reports[mode] = run_bench_once(
-                base_bin,
-                mode,
-                run_dir / f"baseline_{mode}.json",
-                run_dir / f"baseline_{mode}.log",
-                args,
-                rebuild=(args.rebuild and first_run),
-            )
-            first_run = False
-            candidate_reports[mode] = run_bench_once(
-                cand_bin,
-                mode,
-                run_dir / f"candidate_{mode}.json",
-                run_dir / f"candidate_{mode}.log",
-                args,
-                rebuild=False,
-            )
-
-        summary = {
-            "meta": meta,
-            "baseline": baseline_reports,
-            "candidate": candidate_reports,
-        }
-        (run_dir / "summary.json").write_text(
-            json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+def run_compare(args: argparse.Namespace, run_id: str, run_dir: Path) -> int:
+    base_json = json.loads(args.compare[0].read_text(encoding="utf-8"))
+    cand_json = json.loads(args.compare[1].read_text(encoding="utf-8"))
+    base_mode = base_json.get("mode", "db")
+    cand_mode = cand_json.get("mode", "db")
+    if base_mode != cand_mode:
+        raise RuntimeError(
+            f"Cannot compare reports with different modes: {base_mode} vs {cand_mode}"
         )
-        md = render_ab_report(meta, baseline_reports, candidate_reports)
-        report_md = run_dir / "report.md"
-        report_md.write_text(md, encoding="utf-8")
-        print(f"\nReport written to: {report_md}")
-        problems = check_ab_parity(baseline_reports, candidate_reports)
-        if problems:
-            print("ERROR: A/B result verification failed:", file=sys.stderr)
-            for p in problems:
-                print(f"  - {p}", file=sys.stderr)
-            return 1
-        return 0
+    run_dir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "run_id": run_id,
+        "started_at": utc_now(),
+        "baseline_label": args.baseline_label,
+        "candidate_label": args.candidate_label,
+    }
+    md = render_ab_report(meta, {base_mode: base_json}, {cand_mode: cand_json})
+    report_md = run_dir / "report.md"
+    report_md.write_text(md, encoding="utf-8")
+    emit(f"Report written to: {report_md}")
+    problems = check_ab_parity({base_mode: base_json}, {cand_mode: cand_json})
+    return report_parity_problems("WARNING: parity issues detected:", problems)
 
-    # Single-binary run (engine, db, or both).
+
+def run_ab(
+    args: argparse.Namespace,
+    modes: tuple[str, ...],
+    run_id: str,
+    run_dir: Path,
+) -> int:
+    if args.baseline_bin is None or args.candidate_bin is None:
+        raise RuntimeError(
+            "Both --baseline-bin and --candidate-bin must be provided for A/B runs"
+        )
+    base_bin = resolve_binary(args.baseline_bin, args.bin_dir)
+    cand_bin = resolve_binary(args.candidate_bin, args.bin_dir)
+
+    meta = {
+        "run_id": run_id,
+        "started_at": utc_now(),
+        "baseline_label": args.baseline_label,
+        "candidate_label": args.candidate_label,
+        "baseline_sha256": sha256_file(base_bin),
+        "candidate_sha256": sha256_file(cand_bin),
+    }
+    baseline_reports: dict[str, dict] = {}
+    candidate_reports: dict[str, dict] = {}
+    first_run = True
+    for mode in modes:
+        baseline_reports[mode] = run_bench_once(
+            base_bin,
+            mode,
+            run_dir / f"baseline_{mode}.json",
+            run_dir / f"baseline_{mode}.log",
+            args,
+            rebuild=(args.rebuild and first_run),
+        )
+        first_run = False
+        candidate_reports[mode] = run_bench_once(
+            cand_bin,
+            mode,
+            run_dir / f"candidate_{mode}.json",
+            run_dir / f"candidate_{mode}.log",
+            args,
+            rebuild=False,
+        )
+
+    summary = {
+        "meta": meta,
+        "baseline": baseline_reports,
+        "candidate": candidate_reports,
+    }
+    (run_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+    md = render_ab_report(meta, baseline_reports, candidate_reports)
+    report_md = run_dir / "report.md"
+    report_md.write_text(md, encoding="utf-8")
+    emit(f"\nReport written to: {report_md}")
+    problems = check_ab_parity(baseline_reports, candidate_reports)
+    return report_parity_problems("ERROR: A/B result verification failed:", problems)
+
+
+def run_single(
+    args: argparse.Namespace,
+    modes: tuple[str, ...],
+    run_id: str,
+    run_dir: Path,
+) -> int:
     binary = resolve_binary(args.bin, args.bin_dir)
     meta = {
         "run_id": run_id,
@@ -397,20 +398,44 @@ def main() -> int:
     md = render_single_report(meta, reports)
     report_md = run_dir / "report.md"
     report_md.write_text(md, encoding="utf-8")
-    print(f"\nReport written to: {report_md}")
+    emit(f"\nReport written to: {report_md}")
     if "engine" in reports and "db" in reports:
         problems = check_ab_parity({"mode": reports["engine"]}, {"mode": reports["db"]})
-        if problems:
-            print("ERROR: engine vs db parity check failed:", file=sys.stderr)
-            for p in problems:
-                print(f"  - {p}", file=sys.stderr)
-            return 1
+        return report_parity_problems(
+            "ERROR: engine vs db parity check failed:", problems
+        )
     return 0
+
+
+def main() -> int:
+    args = parse_args()
+    run_id = (
+        datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        + "-"
+        + uuid.uuid4().hex[:6]
+    )
+    run_dir = args.output_dir.expanduser().resolve() / run_id
+
+    if args.compare is not None:
+        return run_compare(args, run_id, run_dir)
+
+    if args.list:
+        binary = resolve_binary(args.bin or args.candidate_bin, args.bin_dir)
+        cmd = [str(binary), "--list=true", f"--suite={args.suite}"]
+        if args.filter:
+            cmd.append(f"--filter={args.filter}")
+        return subprocess.call(cmd)
+
+    modes = ("engine", "db") if args.mode == "both" else (args.mode,)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if args.baseline_bin is not None or args.candidate_bin is not None:
+        return run_ab(args, modes, run_id, run_dir)
+    return run_single(args, modes, run_id, run_dir)
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except RuntimeError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+        emit_err(f"error: {exc}")
+        raise SystemExit(1) from exc

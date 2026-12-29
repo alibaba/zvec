@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2025-present the zvec project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -105,7 +104,9 @@ def _render_datasets(datasets: dict[str, Any]) -> list[str]:
     ]
 
 
-def render_single_report(meta: dict[str, Any], reports_by_mode: dict[str, dict[str, Any]]) -> str:
+def render_single_report(
+    meta: dict[str, Any], reports_by_mode: dict[str, dict[str, Any]]
+) -> str:
     """Render single-revision report (single mode or engine vs db side-by-side)."""
     first = next(iter(reports_by_mode.values()))
     lines = [
@@ -116,12 +117,8 @@ def render_single_report(meta: dict[str, Any], reports_by_mode: dict[str, dict[s
         f"- Revision: `{meta.get('revision', 'unknown')}`",
         f"- Preset: `{first.get('preset', 'default')}`",
         f"- Suite: `{first.get('suite_filter', 'all')}`"
-        + (
-            f" (filter: `{first['case_filter']}`)"
-            if first.get("case_filter")
-            else ""
-        ),
-        f"- Modes: {', '.join(f'`{m}`' for m in reports_by_mode.keys())}",
+        + (f" (filter: `{first['case_filter']}`)" if first.get("case_filter") else ""),
+        f"- Modes: {', '.join(f'`{m}`' for m in reports_by_mode)}",
         "",
     ]
     lines.extend(_render_environment(first.get("environment", {})))
@@ -143,7 +140,11 @@ def render_single_report(meta: dict[str, Any], reports_by_mode: dict[str, dict[s
                 failures += 1
             if ok and not parity:
                 mismatches += 1
-            check = "OK" if parity else ("ERR" if not ok else f"DIFF({ec['rows']}/{dc['rows']})")
+            check = (
+                "OK"
+                if parity
+                else ("ERR" if not ok else f"DIFF({ec['rows']}/{dc['rows']})")
+            )
             rows.append(
                 [
                     f"`{name}`",
@@ -301,11 +302,7 @@ def render_ab_report(
         ),
         f"- Preset: `{first.get('preset', 'default')}`",
         f"- Suite: `{first.get('suite_filter', 'all')}`"
-        + (
-            f" (filter: `{first['case_filter']}`)"
-            if first.get("case_filter")
-            else ""
-        ),
+        + (f" (filter: `{first['case_filter']}`)" if first.get("case_filter") else ""),
         "",
     ]
     lines.extend(_render_environment(first.get("environment", {})))
@@ -329,7 +326,11 @@ def render_ab_report(
                 failures += 1
             if ok and not parity:
                 mismatches += 1
-            check = "OK" if parity else ("ERR" if not ok else f"DIFF({bc['rows']}/{cc['rows']})")
+            check = (
+                "OK"
+                if parity
+                else ("ERR" if not ok else f"DIFF({bc['rows']}/{cc['rows']})")
+            )
             rows.append(
                 [
                     f"`{name}`",
@@ -342,7 +343,9 @@ def render_ab_report(
                     _fmt_lat(bc["p99_us"]) if bc else "N/A",
                     _fmt_lat(cc["p99_us"]),
                     f"{_fmt_qps(bc['qps'])} -> {_fmt_qps(cc['qps'])}" if bc else "N/A",
-                    f"{_fmt_lat(bc['cpu_us'])} -> {_fmt_lat(cc['cpu_us'])}" if bc else "N/A",
+                    f"{_fmt_lat(bc['cpu_us'])} -> {_fmt_lat(cc['cpu_us'])}"
+                    if bc
+                    else "N/A",
                     check,
                 ]
             )
