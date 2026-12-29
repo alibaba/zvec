@@ -42,6 +42,7 @@ cc_binary(
 
 # Keep core index/metric registries and RTTI in the benchmark executable.
 if(MSVC)
+  target_compile_definitions(sqlengine_bench PRIVATE NOMINMAX)
   target_link_options(sqlengine_bench PRIVATE
     "/WHOLEARCHIVE:$<TARGET_FILE:zvec_core>")
 elseif(APPLE)
