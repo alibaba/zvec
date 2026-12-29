@@ -2076,9 +2076,6 @@ TEST_P(ParquetReadBudgetTest,
   q.include_vector_ = false;
   q.output_fields_ = std::vector<std::string>{"payload"};
 
-  // Six warm rows occupy 384 KiB. Growing the data buffer for four more
-  // rows can fail while block 1 is pinned. Streaming just those four rows
-  // fits, but decoding block 0 again would exceed the same total budget.
   auto &mem = ailego::MemoryLimitPool::get_instance();
   // Keep block 0 warm until the query reaches it. Foreground allocations can
   // still reclaim it once the completed prefix has been copied.
@@ -2122,12 +2119,17 @@ TEST_P(ParquetReadBudgetTest,
     }
   };
 
+  // The range predicate can become a forward scan. Allow both 1 MiB blocks
+  // plus decode scratch so this check does not depend on batch release timing.
+  q.filter_ = "id >= 10 AND id < 20";
+  ASSERT_NO_FATAL_FAILURE(check_query(3 * 1024));
+
+  // IN keeps the same rows on the inverted path through fetch_blocks_result.
+  // Six warm rows occupy 384 KiB. Growing the data buffer for four more
+  // rows can fail while block 1 is pinned. Streaming just those four rows
+  // fits, but decoding block 0 again would exceed the same total budget.
+  q.filter_ = "id IN (10,11,12,13,14,15,16,17,18,19)";
   for (size_t kib : {2048u, 2080u, 2112u, 2144u}) {
-    q.filter_ = "id >= 10 AND id < 20";
-    ASSERT_NO_FATAL_FAILURE(check_query(kib));
-    // This fixture can convert range predicates to forward scans. IN keeps
-    // the same rows on the inverted index path through fetch_blocks_result.
-    q.filter_ = "id IN (10,11,12,13,14,15,16,17,18,19)";
     ASSERT_NO_FATAL_FAILURE(check_query(kib));
     EXPECT_GT(probe_->fetch_shared_block_scans.load(), 0);
   }

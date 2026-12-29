@@ -14,9 +14,11 @@
 
 #include <sys/stat.h>
 #include <signal.h>
+#include <algorithm>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <typeinfo>
 #include <ailego/container/bitmap.h>
 #include <ailego/parallel/lock.h>
 #include <zvec/ailego/hash/crc32c.h>
@@ -60,6 +62,46 @@ using namespace zvec::core;
 using namespace zvec::ailego;
 
 
+// Optional query grid for the standard recall and bench tools. All cases
+// share one opened index and the common external refiner, if configured.
+inline bool parse_tool_query_cases(
+    const YAML::Node &config,
+    const core_interface::BaseIndexQueryParam::Pointer &base,
+    std::vector<core_interface::BaseIndexQueryParam::Pointer> &cases) {
+  cases.clear();
+  const auto grid = config["QueryConfig"]["QueryParams"];
+  if (!grid) {
+    cases.push_back(base);
+    return base != nullptr;
+  }
+  if (!grid.IsSequence() || grid.size() == 0 || !base) {
+    LOG_ERROR("QueryConfig.QueryParams must be a nonempty sequence");
+    return false;
+  }
+  const auto *base_param = base.get();
+  for (const auto &entry : grid) {
+    if (!entry.IsScalar()) return false;
+    auto param = core_interface::IndexFactory::QueryParamDeserializeFromJson<
+        core_interface::BaseIndexQueryParam>(entry.as<std::string>());
+    const auto *query_param = param.get();
+    if (!query_param || typeid(*query_param) != typeid(*base_param))
+      return false;
+    param->refiner_param = base->refiner_param;
+    cases.push_back(std::move(param));
+  }
+  return true;
+}
+
+template <typename T>
+bool valid_dense_queries(const std::vector<std::vector<T>> &queries,
+                         size_t dimension) {
+  return !queries.empty() &&
+         (!dimension || std::all_of(queries.begin(), queries.end(),
+                                    [dimension](const auto &query) {
+                                      return query.size() == dimension;
+                                    }));
+}
+
 int parse_and_load_index_param(
     YAML::Node &config_node, string &index_dir,
     core_interface::Index::Pointer &index,
@@ -70,6 +112,15 @@ int parse_and_load_index_param(
     std::cout << "IndexConfig: " << index_config.as<string>() << std::endl;
     auto params = core_interface::IndexFactory::DeserializeIndexParamFromJson(
         index_config.as<string>());
+    if (!params) return -1;
+    if (params->index_type == core_interface::IndexType::kQuantizedGraph) {
+      const auto common = config_node["IndexCommon"];
+      if (common["QueryType"].as<string>("float") != "float" ||
+          common["RetrievalMode"].as<string>("dense") != "dense") {
+        LOG_ERROR("QG requires dense FP32 queries");
+        return -1;
+      }
+    }
     index = core_interface::IndexFactory::CreateAndInitIndex(*params);
     if (!index) {
       LOG_ERROR("Failed to create index");
@@ -119,6 +170,14 @@ int parse_and_load_index_param(
       }
     }
 
+    if (index->get_param()->index_type ==
+            core_interface::IndexType::kQuantizedGraph &&
+        !dynamic_cast<core_interface::QuantizedGraphQueryParam *>(
+            query_param.get())) {
+      LOG_ERROR("Expected kQuantizedGraph query parameters");
+      return -1;
+    }
+
     // QueryConfig.RefinerConfig
     if (auto refiner_config = query_config["RefinerConfig"]; refiner_config) {
       core_interface::Index::Pointer reference_index = nullptr;
@@ -145,6 +204,7 @@ int parse_and_load_index_param(
               core_interface::IndexFactory::DeserializeIndexParamFromJson(
                   reference_index_config_config.as<std::string>());
 
+          if (!params) return -1;
           reference_index =
               core_interface::IndexFactory::CreateAndInitIndex(*params);
         } else {

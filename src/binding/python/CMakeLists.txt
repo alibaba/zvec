@@ -1,3 +1,17 @@
+# Copyright 2025-present the zvec project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 include(${PROJECT_ROOT_DIR}/cmake/option.cmake)
 
@@ -56,6 +70,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
             $<TARGET_FILE:core_knn_vamana_static>
             $<TARGET_FILE:core_knn_cluster_static>
             $<TARGET_FILE:core_knn_diskann_static>
+            $<TARGET_FILE:core_quantized_graph_builder>
             $<TARGET_FILE:core_mix_reducer_static>
             $<TARGET_FILE:core_metric_static>
             $<TARGET_FILE:core_utility_static>
@@ -64,6 +79,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
             -Wl,--no-whole-archive
             zvec
             ${CMAKE_DL_LIBS}
+            core_quantized_graph_builder
     )
     target_link_options(_zvec PRIVATE
             "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map"
@@ -95,6 +111,7 @@ elseif (APPLE)
             core_knn_vamana_static
             core_knn_cluster_static
             core_knn_diskann_static
+            core_quantized_graph_builder
             core_mix_reducer_static
             core_metric_static
             core_utility_static
@@ -128,6 +145,7 @@ elseif (MSVC)
             core_knn_vamana_static
             core_knn_cluster_static
             core_knn_diskann_static
+            core_quantized_graph_builder
             core_mix_reducer_static
             core_metric_static
             core_utility_static

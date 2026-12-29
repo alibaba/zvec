@@ -1,0 +1,141 @@
+// Copyright 2025-present the zvec project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <vector>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
+#include <turbo/quantized_graph/quantized_graph_search.h>
+
+namespace zvec::core {
+
+struct IntegerCenter {
+  using Query = turbo::QuantizedGraphCenterQuery;
+
+  static float next_down(float value) {
+    static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4);
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+
+    const uint32_t magnitude = bits & 0x7fffffffU;
+    if (magnitude > 0x00800000U && magnitude < 0x7f7fffffU) {
+      bits += (bits >> 31) ? 1U : uint32_t(-1);
+      std::memcpy(&value, &bits, sizeof(value));
+      return value;
+    }
+
+    return std::nextafter(value, -std::numeric_limits<float>::infinity());
+  }
+
+  static bool quantize_query(const float *q, const float *mean, size_t n,
+                             Query &out) {
+    return turbo::QuantizedGraphKernels::prepare_center_query(q, mean, n, out);
+  }
+
+  static void compute_norms_and_mean_dot(const float *c, const float *mean,
+                                         const uint8_t *codes, size_t n,
+                                         float offset, float scale,
+                                         float &error, float &residual_norm,
+                                         float &coded_norm, double &mean_dot) {
+    double residual = 0, coded = 0, err = 0;
+    mean_dot = 0;
+    for (size_t j = 0; j < n; ++j) {
+      const double s = double(c[j]) - mean[j];
+      const double v = double(scale) * codes[j] + offset;
+      residual += s * s;
+      coded += v * v;
+      err += (s - v) * (s - v);
+      mean_dot += double(mean[j]) * c[j];
+    }
+
+    error = turbo::quantized_graph_upper_norm(err);
+    residual_norm = turbo::quantized_graph_upper_norm(residual);
+    coded_norm = turbo::quantized_graph_upper_norm(coded);
+  }
+
+  static float distance(const Query &q, const uint8_t *c, size_t n,
+                        float offset, float scale, double center_mean_dot,
+                        double mean_norm2) {
+    const int64_t product =
+        turbo::quantized_graph_search_center_dot(c, q.codes.data(), n);
+    const double residual_dot = double(q.scale) * (double(scale) * product +
+                                                   double(offset) * q.code_sum);
+    return float(1. -
+                 (q.mean_dot + center_mean_dot - mean_norm2 + residual_dot));
+  }
+
+  static float l2_distance(const Query &q, const uint8_t *c, size_t n,
+                           float offset, float scale, float original_norm2,
+                           float coded_norm, double &reconstructed) {
+    const int64_t product =
+        turbo::quantized_graph_search_center_dot(c, q.codes.data(), n);
+    const double inner = double(q.scale) * (double(scale) * product +
+                                            double(offset) * q.code_sum);
+    reconstructed = double(q.coded_norm) * q.coded_norm +
+                    double(coded_norm) * coded_norm - 2. * inner;
+    return float(q.norm * q.norm + original_norm2 - 2. * inner);
+  }
+
+  static float l2_lower_bound(double reconstructed, const Query &q, float error,
+                              float coded_norm, size_t n) {
+    const double norm_sum = double(q.coded_norm) + coded_norm;
+    const double arithmetic =
+        (8. * std::numeric_limits<float>::epsilon() +
+         64. * n * std::numeric_limits<double>::epsilon()) *
+            norm_sum * norm_sum +
+        1e-10 * (1. + norm_sum);
+    const double radius =
+        std::max(0., std::sqrt(std::max(0., reconstructed - arithmetic)) -
+                         q.error - error);
+
+    const double a = (n + 4.) * std::numeric_limits<float>::epsilon();
+    const double lower = radius * radius * (1. - a / (1. - a)) -
+                         4. * (n + 4.) * std::numeric_limits<float>::min();
+    return std::max(0.f, next_down(float(lower)));
+  }
+
+  static double norm_product_bound(double query_norm, float center_norm2) {
+    return (.5 * query_norm * query_norm + .5 * double(center_norm2)) *
+           (1. + 4. * std::numeric_limits<double>::epsilon());
+  }
+
+  static float lower_bound(float approximate, const Query &q, float error,
+                           float residual_norm, float coded_norm,
+                           float original_norm2, double center_mean_dot,
+                           double mean_norm2, size_t n) {
+    const double quantization = std::min(
+        double(q.error) * residual_norm + double(q.coded_norm) * error,
+        double(error) * q.residual_norm + double(coded_norm) * q.error);
+
+    const double a =
+        (2. * n + 16) * (.5 * std::numeric_limits<float>::epsilon());
+    const double norm_product = norm_product_bound(q.norm, original_norm2);
+    const double arithmetic =
+        a / (1 - a) * norm_product +
+        64. * (n + 16) * std::numeric_limits<double>::epsilon() *
+            (1. + norm_product + std::abs(q.mean_dot) +
+             std::abs(center_mean_dot) + std::abs(mean_norm2) +
+             double(q.coded_norm) * coded_norm) +
+        8. * std::numeric_limits<float>::epsilon() *
+            (1. + std::abs(double(approximate)));
+
+    return next_down(float(double(approximate) - quantization - arithmetic));
+  }
+};
+
+}  // namespace zvec::core
