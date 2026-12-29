@@ -305,12 +305,12 @@ read_managed_parquet_footer(
     ailego::MemoryReservation reservation;
     std::shared_ptr<parquet::FileMetaData> metadata;
   };
-  constexpr size_t kOverhead = 8 * 1024;
-  constexpr size_t kExpansion = 4;
-  if (bytes > (std::numeric_limits<size_t>::max() - kOverhead) / kExpansion) {
+  if (bytes > (std::numeric_limits<size_t>::max() - kParquetFooterOverhead) /
+                  kParquetThriftExpansion) {
     return arrow::Status::CapacityError("Parquet footer is too large");
   }
-  const size_t charge = bytes * kExpansion + kOverhead;
+  const size_t charge =
+      bytes * kParquetThriftExpansion + kParquetFooterOverhead;
   reclaim_parquet_budget(charge);
   auto owner = std::make_shared<Footer>();
   properties.set_footer_read_size(bytes + footer.size());

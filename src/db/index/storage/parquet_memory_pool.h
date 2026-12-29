@@ -21,6 +21,10 @@ class FileReader;
 
 namespace zvec::detail {
 
+// Shared by footer admission and the buffered writer's flush estimate.
+inline constexpr size_t kParquetFooterOverhead = 8 << 10;
+inline constexpr size_t kParquetThriftExpansion = 4;
+
 // Arrow buffers can outlive the reader and its cache entry.
 arrow::MemoryPool *parquet_memory_pool();
 

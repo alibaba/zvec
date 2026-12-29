@@ -33,6 +33,10 @@
 
 namespace zvec {
 
+namespace detail {
+class ParquetEncoder;
+}
+
 /// MemForwardStore implements a forward store that keeps data in memory
 /// and can flush data to disk when needed.
 class MemForwardStore : public BaseForwardStore {
@@ -152,7 +156,6 @@ class MemForwardStore : public BaseForwardStore {
   void commit_insert(Pending prepared);
   Status open_writer();
   void reset_writer();
-  struct ParquetEncoder;
   Status drain_replay_batches();
 
   /// Create a RecordBatchBuilder for this store
@@ -256,7 +259,7 @@ class MemForwardStore : public BaseForwardStore {
 
   /// Writer for chunked files
   ChunkedFileWriter::Ptr writer_;
-  std::shared_ptr<ParquetEncoder> encoder_;
+  std::shared_ptr<detail::ParquetEncoder> encoder_;
   bool finalized_{false};
 
 
