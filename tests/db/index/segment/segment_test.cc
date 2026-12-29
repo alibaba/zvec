@@ -668,8 +668,13 @@ TEST_P(SegmentTest, DeletePropagatesIdMapFailureAndRetriesOnReplay) {
 
   // A doc-ID delete has no key to remove. A keyed delete must report the error.
   ASSERT_TRUE(segment->Delete(1).ok());
+  // Live writes and WAL replay add different context to the same IDMap error.
+  const auto remove_error = id_map_->remove("pk_0");
+  ASSERT_EQ(StatusCode::INTERNAL_ERROR, remove_error.code());
   auto status = segment->Delete("pk_0");
-  ASSERT_EQ(StatusCode::INTERNAL_ERROR, status.code());
+  ASSERT_EQ(remove_error.code(), status.code());
+  EXPECT_NE(status.message().find(remove_error.message()), std::string::npos)
+      << status.message();
   EXPECT_FALSE(delete_store_->is_deleted(0));
   uint64_t id;
   ASSERT_TRUE(id_map_->get("pk_0", &id).ok());
@@ -684,7 +689,10 @@ TEST_P(SegmentTest, DeletePropagatesIdMapFailureAndRetriesOnReplay) {
   };
   auto failed = reopen();
   ASSERT_FALSE(failed.has_value());
-  EXPECT_NE(failed.error().message().find(status.message()), std::string::npos);
+  EXPECT_EQ(remove_error.code(), failed.error().code());
+  EXPECT_NE(failed.error().message().find(remove_error.message()),
+            std::string::npos)
+      << failed.error().message();
   ASSERT_TRUE(id_map_->close().ok());
   ASSERT_TRUE(id_map_->open(path, false, false).ok());
   auto recovered = reopen();
