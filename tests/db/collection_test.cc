@@ -37,7 +37,6 @@
 #include <utility>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
-#include <arrow/acero/api.h>
 #include <arrow/compute/initialize.h>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -63,7 +62,6 @@
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/storage/wal/local_wal_file.h"
-#include "db/sqlengine/planner/plan_info.h"
 #include "index/utils/utils.h"
 #include "zvec/ailego/utility/float_helper.h"
 #include "zvec/db/doc.h"
@@ -9258,6 +9256,85 @@ TEST_F(CollectionTest, Feature_NoVectorCollection_FtsLifecycle) {
   FileHelper::RemoveDirectory(col_path);
 }
 
+TEST_F(CollectionTest, FtsMergeUsesPrimaryRowCountAfterAddColumn) {
+  auto check_segment_count = [](uint32_t expected) {
+    auto manager = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(manager.has_value()) << manager.error().message();
+    const auto segments =
+        (*manager)->get_current_version().persisted_segment_metas();
+    ASSERT_EQ(segments.size(), 1u);
+    EXPECT_EQ(segments.front()->doc_count(), expected);
+  };
+  CollectionSchema schema("fts_add_column");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "content", DataType::STRING, false,
+                      std::make_shared<FtsIndexParams>()))
+                  .ok());
+  auto doc = [](const std::string &pk, const std::string &term) {
+    Doc d;
+    d.set_pk(pk);
+    d.set<std::string>("content", term);
+    return d;
+  };
+  for (bool mmap : {true, false}) {
+    SCOPED_TRACE(mmap);
+    for (bool purge : {false, true}) {
+      SCOPED_TRACE(purge);
+      options_.enable_mmap_ = mmap;
+      ASSERT_NO_FATAL_FAILURE(create(schema));
+      std::vector<Doc> head{doc("0", "head"), doc("1", "head"),
+                            doc("2", "head"), doc("3", "head")};
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(head), 4));
+      // add_column seals the first segment and writes four more column
+      // values for the same four rows.
+      auto extra =
+          std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+      ASSERT_TRUE(collection_->add_column(extra, "", AddColumnOptions()).ok());
+      ASSERT_NO_FATAL_FAILURE(check_segment_count(4u));
+      std::vector<Doc> tail{doc("4", "tail"), doc("5", "tail")};
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(tail), 2));
+      if (purge) {
+        // Two of six rows exceed the 30% purge threshold.
+        ASSERT_NO_FATAL_FAILURE(
+            expect_write(collection_->delete_({"0", "2"}), 2));
+      }
+
+      auto check_hits = [&](const std::string &term,
+                            const std::set<std::string> &expected) {
+        SearchQuery query;
+        query.target_.field_name_ = "content";
+        FtsClause fts;
+        fts.query_string_ = term;
+        query.target_.clause_ = fts;
+        query.topk_ = 6;
+        auto result = collection_->query(query);
+        ASSERT_TRUE(result.has_value()) << result.error().message();
+        ASSERT_EQ(result->size(), expected.size());
+        std::set<std::string> hits;
+        for (const auto &hit : *result) hits.insert(hit->pk());
+        EXPECT_EQ(hits, expected);
+      };
+      auto check_results = [&] {
+        if (purge) {
+          ASSERT_NO_FATAL_FAILURE(check_hits("head", {"1", "3"}));
+        } else {
+          ASSERT_NO_FATAL_FAILURE(check_hits("head", {"0", "1", "2", "3"}));
+        }
+        ASSERT_NO_FATAL_FAILURE(check_hits("tail", {"4", "5"}));
+      };
+      ASSERT_NO_FATAL_FAILURE(check_results());
+      ASSERT_TRUE(collection_->optimize().ok());
+      ASSERT_NO_FATAL_FAILURE(check_segment_count(purge ? 4u : 6u));
+      ASSERT_NO_FATAL_FAILURE(check_results());
+      ASSERT_NO_FATAL_FAILURE(reopen());
+      ASSERT_NO_FATAL_FAILURE(check_results());
+      ASSERT_TRUE(collection_->destroy().ok());
+      collection_.reset();
+    }
+  }
+}
+
 TEST_F(CollectionTest, Feature_FtsOptimizeAcceptsGlobalDocIdGaps) {
   FileHelper::RemoveDirectory(col_path);
 
@@ -9319,56 +9396,6 @@ TEST_F(CollectionTest, Feature_FtsOptimizeAcceptsGlobalDocIdGaps) {
   ASSERT_EQ(result.value().size(), 10u);
 
   ASSERT_TRUE(col->destroy().ok());
-}
-
-TEST(ArrowExecutionLifetimeTest, ConcurrentCompletionCancellationAndError) {
-  ASSERT_TRUE(arrow::compute::Initialize().ok());
-  arrow::Int64Builder values;
-  ASSERT_TRUE(values.Append(42).ok());
-  auto array = values.Finish().ValueOrDie();
-  auto schema = arrow::schema({arrow::field("key", arrow::int64())});
-  auto table = arrow::Table::Make(schema, {array});
-  std::atomic<bool> correct{true};
-  std::vector<std::thread> workers;
-  for (int worker = 0; worker < 4; ++worker)
-    workers.emplace_back([&] {
-      for (int iteration = 0; iteration < 192; ++iteration) {
-        const bool error = iteration % 3 == 2;
-        arrow::acero::Declaration node{
-            "table_source", arrow::acero::TableSourceNodeOptions{table}};
-        if (error) {
-          node = arrow::acero::Declaration{
-              "source", arrow::acero::SourceNodeOptions{
-                            schema, [] {
-                              return arrow::Future<
-                                  std::optional<arrow::compute::ExecBatch>>::
-                                  MakeFinished(arrow::Status::Invalid(
-                                      "expected source error"));
-                            }}};
-        }
-        zvec::sqlengine::PlanInfo plan(std::move(node), schema);
-        auto result = plan.execute_to_reader();
-        if (!result.has_value()) {
-          correct = false;
-          continue;
-        }
-        auto reader = std::move(result.value());
-        std::shared_ptr<arrow::RecordBatch> batch;
-        auto status = reader->ReadNext(&batch);
-        if (error) {
-          if (status.ok() || status.ToString().find("expected source error") ==
-                                 std::string::npos)
-            correct = false;
-        } else if (!status.ok() || !batch || batch->num_rows() != 1) {
-          correct = false;
-        } else if (iteration % 3 == 0) {
-          if (!reader->ReadNext(&batch).ok() || batch) correct = false;
-        }
-        // Other iterations abandon the reader after its first batch or error.
-      }
-    });
-  for (auto &worker : workers) worker.join();
-  EXPECT_TRUE(correct.load());
 }
 
 TEST_F(CollectionTest, FtsFilterKeepsMergeSchemaAcrossSegmentOptimizations) {

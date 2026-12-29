@@ -16,6 +16,7 @@
 #pragma once
 
 
+#include <optional>
 #include <roaring/roaring.h>
 #include "db/common/constants.h"
 #include "db/index/column/common/index_results.h"
@@ -84,6 +85,15 @@ class InvertedSearchResult
     }
   }
 
+  // Returns the maximum row ID in this result, or std::nullopt when empty (or
+  // when a non-roaring implementation does not expose an O(1) upper bound).
+  virtual std::optional<uint64_t> max_id() const {
+    if (!bitmap_ || roaring_bitmap_is_empty(bitmap_)) {
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(roaring_bitmap_maximum(bitmap_));
+  }
+
 
   class InvertedIndexIterator : public Iterator {
    public:
@@ -136,6 +146,28 @@ class InvertedSearchResult
     return std::make_unique<InvertedIndexIterator>(shared_from_this());
   }
 
+
+  const roaring_bitmap_t *roaring_bitmap() const {
+    return bitmap_;
+  }
+
+  // Calls fn(uint32_t id) for every set ID in ascending order while fn returns
+  // true. Returns false if stopped early by fn.
+  template <typename Fn>
+  bool visit_bitmap_ids(Fn &&fn) const {
+    if (!bitmap_) {
+      return true;
+    }
+    roaring_uint32_iterator_t iter;
+    roaring_init_iterator(bitmap_, &iter);
+    while (iter.has_value) {
+      if (!fn(iter.current_value)) {
+        return false;
+      }
+      roaring_advance_uint32_iterator(&iter);
+    }
+    return true;
+  }
 
   void extract_ids(std::vector<uint32_t> *ids) const {
     if (!ids) {

@@ -18,7 +18,6 @@
 #include <limits>
 #include <type_traits>
 #include <variant>
-#include <arrow/acero/exec_plan.h>
 #include <arrow/compute/api.h>
 #include <arrow/filesystem/api.h>
 #include <arrow/ipc/reader.h>
@@ -30,6 +29,7 @@
 #include <parquet/arrow/reader.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/doc.h>
+#include "db/index/common/doc_field_converter.h"
 #include "db/index/storage/store_helper.h"
 #include "lazy_record_batch_reader.h"
 #include "parquet_buffer_pool.h"
@@ -48,7 +48,8 @@ bool ShouldSplitScanBatch(const arrow::Table &table, bool with_cache) {
   // Avoid walking buffers or consulting the shared executor for small groups.
   if (!with_cache || table.num_rows() <= 4096) return false;
   // A decoded row group can be much larger than an IPC batch. Bounded
-  // zero-copy slices let Acero overlap source and filter work on warm scans.
+  // zero-copy slices keep per-batch scan and filter memory bounded on warm
+  // scans.
   if (arrow::util::TotalBufferSize(table) > 4 * 1024 * 1024) return true;
   // Short strings can have expensive predicates despite small buffers.
   // Overlap their work when the executor is nearly idle. Concurrent scans
@@ -468,16 +469,10 @@ bool ReadListDocField(const arrow::ListArray &array, int64_t row,
   return DispatchDirectScalarType(child.type_id(), [&](auto traits) {
     using Traits = decltype(traits);
     const auto &values = static_cast<const typename Traits::Array &>(child);
-    std::vector<typename Traits::Value> owned;
-    owned.reserve(length);
-    for (int64_t i = offset; i < offset + length; ++i) {
-      if constexpr (Traits::kIsBytes) {
-        owned.emplace_back(values.GetView(i));
-      } else {
-        owned.emplace_back(values.Value(i));
-      }
-    }
-    doc.set(name, std::move(owned));
+    doc.set(
+        name,
+        ExtractTypedArraySlice<typename Traits::Array, typename Traits::Value>(
+            &values, offset, length));
   });
 }
 

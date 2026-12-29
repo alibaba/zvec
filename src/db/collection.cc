@@ -2864,11 +2864,11 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
   // collection state: hold write_mtx_ shared across the scan to exclude
   // concurrent write batches. Plain queries tolerate a mid-write view and skip
   // this; delete needs the stronger guarantee.
-  auto ret = [&]() -> Result<DocPtrList> {
+  auto ret = [&]() -> Result<std::vector<uint64_t>> {
     std::shared_lock write_lock(write_mtx_);
     CHECK_RETURN_STATUS_EXPECTED(check_write_state());
-    return sql_engine_->execute(schema_, std::move(query),
-                                get_all_segments_unsafe());
+    return sql_engine_->execute_doc_ids(schema_, std::move(query),
+                                        get_all_segments_unsafe());
   }();
   if (!ret.has_value()) {
     return ret.error();
@@ -2881,10 +2881,10 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
     auto s = publish_pending_segment_switch();
     CHECK_RETURN_STATUS(s);
   }
-  for (auto &doc : ret.value()) {
-    Status s = writing_segment_->Delete(doc->doc_id());
+  for (uint64_t doc_id : ret.value()) {
+    Status s = writing_segment_->Delete(doc_id);
     if (!s.ok()) {
-      LOG_ERROR("Delete doc_id: %zu failed", (size_t)doc->doc_id());
+      LOG_ERROR("Delete doc_id: %zu failed", (size_t)doc_id);
       return s;
     }
   }
