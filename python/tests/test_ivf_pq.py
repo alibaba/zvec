@@ -199,26 +199,6 @@ def test_pq_collection_reopen_and_refine(
         coll.close()
 
 
-def test_legacy_hnsw_pickle():
-    for state in [
-        (zvec.MetricType.L2, 16, 100, zvec.QuantizeType.INT8, False),
-        (
-            zvec.MetricType.L2,
-            16,
-            100,
-            zvec.QuantizeType.INT8,
-            False,
-            True,
-            True,
-            zvec.DataType.VECTOR_FP16,
-        ),
-    ]:
-        param = zvec.HnswIndexParam.__new__(zvec.HnswIndexParam)
-        param.__setstate__(state)
-        assert param.quantizer_param.enable_rotate == (len(state) == 8)
-        assert param.quantizer_param.num_bits == 8
-
-
 @pytest.mark.parametrize("bits", [4, 8])
 @pytest.mark.parametrize("enable_mmap", [False, True])
 def test_hnsw_pq_incremental_writes_and_retraining(tmp_path, bits, enable_mmap):
@@ -232,13 +212,12 @@ def test_hnsw_pq_incremental_writes_and_retraining(tmp_path, bits, enable_mmap):
         ef_construction=100,
         quantize_type=zvec.QuantizeType.PQ,
         quantizer_param=qp,
-        flat_data_type=zvec.DataType.VECTOR_FP16,
     )
     schema = zvec.CollectionSchema(
         name="pq_writes",
         vectors=[
             zvec.VectorSchema(
-                "vector", zvec.DataType.VECTOR_FP32, 16, index_param=param
+                "vector", zvec.DataType.VECTOR_FP16, 16, index_param=param
             )
         ],
     )

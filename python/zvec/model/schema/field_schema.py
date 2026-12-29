@@ -208,8 +208,12 @@ class VectorSchema:
         index_param (Union[HnswIndexParam, HnswRabitqIndexParam, IvfRabitqIndexParam, IVFIndexParam, FlatIndexParam], optional):
             Index configuration for this vector field. Defaults to
             ``FlatIndexParam()``.
-        flat_contiguous_memory (bool, optional): Use contiguous memory for
-            the field's unquantized Flat storage. Defaults to False.
+        flat_contiguous_memory (bool, optional): Request contiguous memory for
+            unquantized Flat vectors used for writes, retrieval and refinement.
+            An unquantized Flat index searches those same vectors, so either
+            this flag or ``FlatIndexParam.use_contiguous_memory`` enables the
+            request. With quantization, the index flag controls only the
+            quantized search data. Defaults to False.
 
     Examples:
         >>> from zvec.typing import DataType, MetricType, QuantizeType
@@ -281,6 +285,9 @@ class VectorSchema:
 
     def _get_object(self) -> _FieldSchema:
         return self._cpp_obj
+
+    def __reduce__(self):
+        return type(self)._from_core, (self._cpp_obj,)
 
     @property
     def name(self) -> str:

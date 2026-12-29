@@ -14,8 +14,6 @@
 
 from __future__ import annotations
 
-import gc
-
 import numpy as np
 import pytest
 
@@ -44,7 +42,7 @@ from zvec.typing import DataType, MetricType, QuantizeType
 def test_non_training_quantizer_uses_insert_time_vectors(
     tmp_path, quantize_type, index_kind
 ):
-    """Final Flat precision must not change insert-time quantized payloads."""
+    """Contiguous Flat storage must preserve insert-time quantized scores."""
     dimension = 64
     doc_count = 96
     vectors = np.asarray(
@@ -62,15 +60,13 @@ def test_non_training_quantizer_uses_insert_time_vectors(
         dtype=np.float32,
     )
 
-    def build_and_search(label, flat_data_type):
+    def build_and_search(label, contiguous):
         if index_kind == "hnsw":
             index_param = HnswIndexParam(
                 metric_type=MetricType.L2,
                 m=16,
                 ef_construction=64,
                 quantize_type=quantize_type,
-                use_flat_contiguous_memory=True,
-                flat_data_type=flat_data_type,
             )
             query_param = HnswQueryParam(ef=doc_count, is_linear=True)
         else:
@@ -80,8 +76,6 @@ def test_non_training_quantizer_uses_insert_time_vectors(
                 search_list_size=64,
                 quantize_type=quantize_type,
                 use_contiguous_memory=True,
-                use_flat_contiguous_memory=True,
-                flat_data_type=flat_data_type,
             )
             query_param = VamanaQueryParam(
                 ef_search=doc_count,
@@ -95,6 +89,7 @@ def test_non_training_quantizer_uses_insert_time_vectors(
                     DataType.VECTOR_FP32,
                     dimension=dimension,
                     index_param=index_param,
+                    flat_contiguous_memory=contiguous,
                 )
             ],
         )
@@ -109,8 +104,7 @@ def test_non_training_quantizer_uses_insert_time_vectors(
                 for i, vector in enumerate(vectors)
             ]
             assert all(status.ok() for status in collection.insert(docs))
-            collection = None
-            gc.collect()
+            collection.close()
             collection = zvec.open(
                 path=str(tmp_path / label),
                 option=CollectionOption(read_only=False, enable_mmap=True),
@@ -131,29 +125,15 @@ def test_non_training_quantizer_uses_insert_time_vectors(
             if collection is not None:
                 collection.destroy()
 
-    name = quantize_type.name.lower()
-    fp16_ids, fp16_scores = build_and_search(
-        f"{index_kind}_{name}_flat_fp16", DataType.VECTOR_FP16
-    )
-    fp32_ids, fp32_scores = build_and_search(
-        f"{index_kind}_{name}_flat_fp32", DataType.VECTOR_FP32
-    )
-
-    assert fp16_ids == fp32_ids
-    np.testing.assert_array_equal(fp16_scores, fp32_scores)
+    contiguous_ids, contiguous_scores = build_and_search("contiguous", True)
+    regular_ids, regular_scores = build_and_search("regular", False)
+    assert contiguous_ids == regular_ids
+    np.testing.assert_array_equal(contiguous_scores, regular_scores)
 
 
-@pytest.mark.parametrize(
-    ("configured_flat_data_type", "effective_flat_data_type"),
-    [
-        (None, DataType.VECTOR_FP32),
-        (DataType.VECTOR_FP16, DataType.VECTOR_FP16),
-        (DataType.VECTOR_UINT8, DataType.VECTOR_UINT8),
-    ],
-    ids=["default_fp32", "fp16", "uint8"],
-)
+@pytest.mark.parametrize("data_type", [DataType.VECTOR_FP32, DataType.VECTOR_FP16])
 @pytest.mark.parametrize("index_kind", ["hnsw", "vamana"])
-@pytest.mark.parametrize("use_flat_contiguous_memory", [False, True])
+@pytest.mark.parametrize("flat_contiguous_memory", [False, True])
 @pytest.mark.parametrize(
     "quantize_type",
     [
@@ -166,23 +146,17 @@ def test_non_training_quantizer_uses_insert_time_vectors(
 )
 def test_refine_flat_native_storage_roundtrip(
     tmp_path,
-    configured_flat_data_type,
-    effective_flat_data_type,
+    data_type,
     index_kind,
-    use_flat_contiguous_memory,
+    flat_contiguous_memory,
     quantize_type,
 ):
     dimension = 17
     initial_doc_count = 96
     doc_count = 112
     collection_path = tmp_path / (
-        f"refine_{index_kind}_{effective_flat_data_type.name.lower()}_"
-        f"contiguous_{use_flat_contiguous_memory}"
-    )
-    flat_data_type_option = (
-        {}
-        if configured_flat_data_type is None
-        else {"flat_data_type": configured_flat_data_type}
+        f"refine_{index_kind}_{data_type.name.lower()}_"
+        f"contiguous_{flat_contiguous_memory}"
     )
     if index_kind == "hnsw":
         index_param = HnswIndexParam(
@@ -190,8 +164,6 @@ def test_refine_flat_native_storage_roundtrip(
             m=16,
             ef_construction=100,
             quantize_type=quantize_type,
-            use_flat_contiguous_memory=use_flat_contiguous_memory,
-            **flat_data_type_option,
         )
     else:
         index_param = VamanaIndexParam(
@@ -199,8 +171,6 @@ def test_refine_flat_native_storage_roundtrip(
             max_degree=16,
             search_list_size=64,
             quantize_type=quantize_type,
-            use_flat_contiguous_memory=use_flat_contiguous_memory,
-            **flat_data_type_option,
         )
     schema = CollectionSchema(
         name="refine_flat_native_storage",
@@ -215,9 +185,10 @@ def test_refine_flat_native_storage_roundtrip(
         vectors=[
             VectorSchema(
                 "dense",
-                DataType.VECTOR_FP32,
+                data_type,
                 dimension=dimension,
                 index_param=index_param,
+                flat_contiguous_memory=flat_contiguous_memory,
             )
         ],
     )
@@ -255,10 +226,8 @@ def test_refine_flat_native_storage_roundtrip(
 
     def native_vector(values):
         vector = np.asarray(values, dtype=np.float32)
-        if effective_flat_data_type == DataType.VECTOR_FP16:
+        if data_type == DataType.VECTOR_FP16:
             return vector.astype(np.float16).astype(np.float32)
-        if effective_flat_data_type == DataType.VECTOR_UINT8:
-            return vector.astype(np.uint8).astype(np.float32)
         return vector
 
     def assert_native_fetch(collection, doc_index):
@@ -271,18 +240,11 @@ def test_refine_flat_native_storage_roundtrip(
     def assert_native_refine_scores(collection, doc_index):
         query = np.asarray(docs[doc_index].vector("dense"), dtype=np.float32)
         hits = refined_query(collection, doc_index, include_vector=True)
+        query_native = native_vector(query)
         observed_native_difference = False
         for hit in hits:
             stored = np.asarray(docs[int(hit.id)].vector("dense"), dtype=np.float32)
-            if effective_flat_data_type == DataType.VECTOR_FP16:
-                query_native = query.astype(np.float16).astype(np.float32)
-                stored_native = stored.astype(np.float16).astype(np.float32)
-            elif effective_flat_data_type == DataType.VECTOR_UINT8:
-                query_native = query.astype(np.uint8).astype(np.int32)
-                stored_native = stored.astype(np.uint8).astype(np.int32)
-            else:
-                query_native = query
-                stored_native = stored
+            stored_native = native_vector(stored)
             expected = float(np.sum((stored_native - query_native) ** 2))
             fp32_expected = float(np.sum((stored - query) ** 2))
             observed_native_difference |= not np.isclose(
@@ -291,11 +253,9 @@ def test_refine_flat_native_storage_roundtrip(
             assert hit.score == pytest.approx(expected, rel=1e-5, abs=1e-5)
             np.testing.assert_array_equal(
                 np.asarray(hit.vector("dense"), dtype=np.float32),
-                native_vector(stored),
+                stored_native,
             )
-        assert observed_native_difference is (
-            effective_flat_data_type != DataType.VECTOR_FP32
-        )
+        assert observed_native_difference == (data_type == DataType.VECTOR_FP16)
         assert_native_fetch(collection, doc_index)
         return hits
 
@@ -311,9 +271,9 @@ def test_refine_flat_native_storage_roundtrip(
 
         collection.optimize()
         assert_native_refine_scores(collection, 23)
-        restored_param = collection.schema.vectors[0].index_param
-        assert restored_param.use_flat_contiguous_memory is use_flat_contiguous_memory
-        assert restored_param.flat_data_type == effective_flat_data_type
+        field = collection.schema.vectors[0]
+        assert field.flat_contiguous_memory is flat_contiguous_memory
+        assert field.data_type == data_type
 
         for status in collection.insert(docs[initial_doc_count:]):
             assert status.ok()
@@ -321,12 +281,11 @@ def test_refine_flat_native_storage_roundtrip(
         collection.optimize()
         assert_native_refine_scores(collection, 103)
 
-        collection = None
-        gc.collect()
+        collection.close()
         reopened = zvec.open(path=str(collection_path), option=option)
-        restored_param = reopened.schema.vectors[0].index_param
-        assert restored_param.use_flat_contiguous_memory is use_flat_contiguous_memory
-        assert restored_param.flat_data_type == effective_flat_data_type
+        field = reopened.schema.vectors[0]
+        assert field.flat_contiguous_memory is flat_contiguous_memory
+        assert field.data_type == data_type
         assert_native_refine_scores(reopened, 23)
         assert_native_refine_scores(reopened, 103)
     finally:
@@ -432,8 +391,6 @@ def test_fp16_cosine_refine_uses_native_flat_pipeline(tmp_path, index_kind):
             m=16,
             ef_construction=100,
             quantize_type=QuantizeType.INT8,
-            flat_data_type=DataType.VECTOR_FP16,
-            use_flat_contiguous_memory=True,
         )
         query_param = HnswQueryParam(ef=128, is_using_refiner=True)
     else:
@@ -442,8 +399,6 @@ def test_fp16_cosine_refine_uses_native_flat_pipeline(tmp_path, index_kind):
             max_degree=16,
             search_list_size=64,
             quantize_type=QuantizeType.INT8,
-            flat_data_type=DataType.VECTOR_FP16,
-            use_flat_contiguous_memory=True,
         )
         query_param = VamanaQueryParam(ef_search=128, is_using_refiner=True)
 
@@ -452,9 +407,10 @@ def test_fp16_cosine_refine_uses_native_flat_pipeline(tmp_path, index_kind):
         vectors=[
             VectorSchema(
                 "dense",
-                DataType.VECTOR_FP32,
+                DataType.VECTOR_FP16,
                 dimension=dimension,
                 index_param=index_param,
+                flat_contiguous_memory=True,
             )
         ],
     )

@@ -68,7 +68,7 @@ void ZVecPySchemas::bind_field_schema(py::module_ &m) {
                                   self.flat_contiguous_memory());
           },
           [](py::tuple t) {
-            if (t.size() != 5 && t.size() != 6) {
+            if (t.size() != 6) {
               throw std::runtime_error(
                   "Invalid tuple size for FieldSchema pickle");
             }
@@ -82,10 +82,8 @@ void ZVecPySchemas::bind_field_schema(py::module_ &m) {
               idx_params = t[4].cast<IndexParams::Ptr>();
             }
 
-            const bool flat_contiguous_memory =
-                t.size() == 6 && t[5].cast<bool>();
-            return std::make_shared<FieldSchema>(
-                name, dtype, dim, nullable, idx_params, flat_contiguous_memory);
+            return std::make_shared<FieldSchema>(name, dtype, dim, nullable,
+                                                 idx_params, t[5].cast<bool>());
           }));
 }
 

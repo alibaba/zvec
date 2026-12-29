@@ -126,8 +126,6 @@ class TestHnswIndexParam:
         assert param.m == 50
         assert param.ef_construction == 500
         assert param.quantize_type == QuantizeType.UNDEFINED
-        assert param.use_flat_contiguous_memory is False
-        assert param.flat_data_type == DataType.VECTOR_FP32
         assert param.type == IndexType.HNSW
 
     def test_custom(self):
@@ -136,15 +134,11 @@ class TestHnswIndexParam:
             m=10,
             ef_construction=1000,
             quantize_type=QuantizeType.FP16,
-            use_flat_contiguous_memory=True,
-            flat_data_type=DataType.VECTOR_FP16,
         )
         assert param.metric_type == MetricType.L2
         assert param.m == 10
         assert param.ef_construction == 1000
         assert param.quantize_type == QuantizeType.FP16
-        assert param.use_flat_contiguous_memory is True
-        assert param.flat_data_type == DataType.VECTOR_FP16
 
     @pytest.mark.parametrize(
         "attr",
@@ -153,8 +147,6 @@ class TestHnswIndexParam:
             "m",
             "ef_construction",
             "quantize_type",
-            "use_flat_contiguous_memory",
-            "flat_data_type",
         ],
     )
     def test_readonly_attributes(self, attr):

@@ -817,8 +817,6 @@ def test_uniform_raw_fallback(tmp_path, index_kind, quantizer):
     options = dict(
         metric_type=zvec.MetricType.L2,
         quantize_type=quantizer,
-        flat_data_type=zvec.DataType.VECTOR_FP16,
-        use_flat_contiguous_memory=True,
     )
     if index_kind == "vamana":
         index = zvec.VamanaIndexParam(max_degree=16, search_list_size=64, **options)
@@ -830,7 +828,11 @@ def test_uniform_raw_fallback(tmp_path, index_kind, quantizer):
         name="uniform_fallback",
         vectors=[
             zvec.VectorSchema(
-                "vector", zvec.DataType.VECTOR_FP32, 32, index_param=index
+                "vector",
+                zvec.DataType.VECTOR_FP16,
+                32,
+                index_param=index,
+                flat_contiguous_memory=True,
             )
         ],
     )

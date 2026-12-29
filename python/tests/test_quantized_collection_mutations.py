@@ -54,8 +54,6 @@ def test_quantized_mutations_remain_searchable(
         quantize_type=quantize_type,
     )
     native_fp16 = data_type == DataType.VECTOR_FP16
-    if not native_fp16:
-        index_options["flat_data_type"] = DataType.VECTOR_FP16
     if index_kind == "hnsw":
         index_param = HnswIndexParam(m=16, ef_construction=64, **index_options)
 
@@ -98,7 +96,9 @@ def test_quantized_mutations_remain_searchable(
             id=doc_id, fields={"ordinal": ordinal}, vectors={"dense": vector.tolist()}
         )
         assert method(doc).ok()
-        vectors[doc_id] = vector.astype(np.float16).astype(np.float32)
+        vectors[doc_id] = (
+            vector.astype(np.float16).astype(np.float32) if native_fp16 else vector
+        )
         ordinals[doc_id] = ordinal
 
     def check(nearest_id="0"):

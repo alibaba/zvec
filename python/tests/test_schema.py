@@ -13,6 +13,8 @@
 # limitations under the License.
 from __future__ import annotations
 
+import pickle
+
 import pytest
 from zvec import (
     CollectionSchema,
@@ -92,6 +94,20 @@ class TestVectorSchema:
         assert field.index_param is not None
         assert field.index_param.type == IndexType.FLAT
         assert field.index_param.metric_type == MetricType.IP
+        assert not field.flat_contiguous_memory
+
+    def test_pickle_flat_storage(self):
+        field = VectorSchema(
+            "vector",
+            DataType.VECTOR_FP16,
+            128,
+            index_param=HnswIndexParam(use_contiguous_memory=False),
+            flat_contiguous_memory=True,
+        )
+        restored = pickle.loads(pickle.dumps(field))
+        assert restored == field
+        assert restored.flat_contiguous_memory
+        assert not restored.index_param.use_contiguous_memory
 
     def test_custom(self):
         field = VectorSchema(

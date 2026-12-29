@@ -31,12 +31,12 @@ def _query_internal_ids(
     ],
 )
 @pytest.mark.parametrize(
-    "flat_type",
-    [zvec.DataType.VECTOR_FP32, zvec.DataType.VECTOR_FP16, zvec.DataType.VECTOR_UINT8],
+    "data_type",
+    [zvec.DataType.VECTOR_FP32, zvec.DataType.VECTOR_FP16],
 )
 @pytest.mark.parametrize("enable_mmap", [False, True])
 def test_untrained_and_mixed_uniform_segments(
-    tmp_path, index_kind, quantizer, flat_type, enable_mmap
+    tmp_path, index_kind, quantizer, data_type, enable_mmap
 ):
     zvec.init()
     vectors = np.random.default_rng(754).uniform(1, 240, (65, 17)).astype(np.float32)
@@ -50,13 +50,12 @@ def test_untrained_and_mixed_uniform_segments(
         vectors=[
             zvec.VectorSchema(
                 "vector",
-                zvec.DataType.VECTOR_FP32,
+                data_type,
                 17,
+                flat_contiguous_memory=True,
                 index_param=index_type(
                     metric_type=zvec.MetricType.L2,
                     quantize_type=quantizer,
-                    flat_data_type=flat_type,
-                    use_flat_contiguous_memory=True,
                 ),
             )
         ],

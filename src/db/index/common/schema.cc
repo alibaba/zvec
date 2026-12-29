@@ -175,15 +175,6 @@ Status FieldSchema::validate() const {
       auto params_status = validate_index_params(*this);
       CHECK_RETURN_STATUS(params_status);
 
-      const auto flat_data_type = vector_index_params->flat_data_type();
-      if (is_sparse && flat_data_type != DataType::UNDEFINED &&
-          flat_data_type != DataType::VECTOR_FP32) {
-        return Status::InvalidArgument(
-            "Invalid schema for field[", name_,
-            "]: sparse vectors require VECTOR_FP32 flat_data_type; got ",
-            DataTypeCodeBook::AsString(flat_data_type));
-      }
-
       if (vector_index_params->quantize_type() != QuantizeType::UNDEFINED) {
         const auto quantize_type = vector_index_params->quantize_type();
         if (data_type_ == DataType::VECTOR_FP16 &&

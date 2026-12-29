@@ -96,21 +96,6 @@ static std::string quantize_type_to_string(const QuantizeType type) {
   }
 }
 
-static std::string data_type_to_string(const DataType type) {
-  switch (type) {
-    case DataType::VECTOR_FP16:
-      return "VECTOR_FP16";
-    case DataType::VECTOR_FP32:
-      return "VECTOR_FP32";
-    case DataType::VECTOR_UINT8:
-      return "VECTOR_UINT8";
-    case DataType::UNDEFINED:
-      return "UNDEFINED";
-    default:
-      return "UNSUPPORTED";
-  }
-}
-
 template <typename T>
 T checked_cast(const py::handle &h, const std::string &vector_field,
                const std::string &expected_type) {
@@ -611,10 +596,6 @@ Attributes:
     quantize_type (QuantizeType): Optional quantization type for vector
         compression (FP16, INT8, INT4, or PQ). Default is `QuantizeType.UNDEFINED` to
         disable quantization.
-    use_flat_contiguous_memory (bool): Legacy option. Configure new fields
-        with ``VectorSchema.flat_contiguous_memory``.
-    flat_data_type (DataType): Legacy storage override. Set the precision
-        of new fields with ``VectorSchema.data_type``.
 
 PQ learns its codebook during Collection.optimize(). Before optimization,
 writes remain searchable through Flat. Configure PQ4/PQ8 and optional OPQ
@@ -633,24 +614,13 @@ Examples:
     {'metric_type': 'IP', 'm': 16, 'ef_construction': 200, 'quantize_type': 'INT8', 'use_contiguous_memory': True}
 )pbdoc");
   hnsw_params
-      .def(py::init([](MetricType metric_type, int m, int ef_construction,
-                       QuantizeType quantize_type, bool use_contiguous_memory,
-                       QuantizerParam quantizer_param,
-                       bool use_flat_contiguous_memory,
-                       DataType flat_data_type) {
-             return std::make_shared<HnswIndexParams>(
-                 metric_type, m, ef_construction, quantize_type,
-                 use_contiguous_memory, quantizer_param,
-                 use_flat_contiguous_memory, flat_data_type);
-           }),
+      .def(py::init<MetricType, int, int, QuantizeType, bool, QuantizerParam>(),
            py::arg("metric_type") = MetricType::IP,
            py::arg("m") = hnsw_defaults.m(),
            py::arg("ef_construction") = hnsw_defaults.ef_construction(),
            py::arg("quantize_type") = QuantizeType::UNDEFINED,
            py::arg("use_contiguous_memory") = false,
-           py::arg("quantizer_param") = QuantizerParam(),
-           py::arg("use_flat_contiguous_memory") = false,
-           py::arg("flat_data_type") = DataType::VECTOR_FP32)
+           py::arg("quantizer_param") = QuantizerParam())
       .def_property_readonly(
           "m", &HnswIndexParams::m,
           "int: Maximum number of neighbors per node in upper layers.")
@@ -662,13 +632,6 @@ Examples:
           "bool: Whether to allocate a single contiguous memory arena for "
           "all HNSW graph nodes. Improves cache locality and search "
           "throughput at the cost of peak memory usage. Defaults to False.")
-      .def_property_readonly(
-          "use_flat_contiguous_memory",
-          &HnswIndexParams::use_flat_contiguous_memory,
-          "bool: Legacy option. Use VectorSchema.flat_contiguous_memory.")
-      .def_property_readonly(
-          "flat_data_type", &HnswIndexParams::flat_data_type,
-          "DataType: Legacy storage override for FP32 fields.")
       .def(
           "to_dict",
           [](const HnswIndexParams &self) -> py::dict {
@@ -680,13 +643,6 @@ Examples:
             dict["quantize_type"] =
                 quantize_type_to_string(self.quantize_type());
             dict["use_contiguous_memory"] = self.use_contiguous_memory();
-            if (self.use_flat_contiguous_memory() ||
-                self.flat_data_type() != DataType::VECTOR_FP32) {
-              dict["use_flat_contiguous_memory"] =
-                  self.use_flat_contiguous_memory();
-              dict["flat_data_type"] =
-                  data_type_to_string(self.flat_data_type());
-            }
             dict["quantizer_param"] =
                 quantizer_param_to_dict(self.quantizer_param());
             return dict;
@@ -694,50 +650,35 @@ Examples:
           "Convert to dictionary with all fields")
       .def("__repr__",
            [](const HnswIndexParams &self) -> std::string {
-             std::string repr =
-                 "{"
-                 "\"metric_type\":" +
-                 metric_type_to_string(self.metric_type()) +
-                 ", \"m\":" + std::to_string(self.m()) +
-                 ", \"ef_construction\":" +
-                 std::to_string(self.ef_construction()) +
-                 ", \"quantize_type\":" +
-                 quantize_type_to_string(self.quantize_type()) +
-                 ", \"use_contiguous_memory\":" +
-                 (self.use_contiguous_memory() ? "true" : "false");
-             if (self.use_flat_contiguous_memory() ||
-                 self.flat_data_type() != DataType::VECTOR_FP32) {
-               repr += ", \"use_flat_contiguous_memory\":";
-               repr += self.use_flat_contiguous_memory() ? "true" : "false";
-               repr += ", \"flat_data_type\":\"" +
-                       data_type_to_string(self.flat_data_type()) + "\"";
-             }
-             return repr + ", \"quantizer_param\":" +
+             return "{"
+                    "\"metric_type\":" +
+                    metric_type_to_string(self.metric_type()) +
+                    ", \"m\":" + std::to_string(self.m()) +
+                    ", \"ef_construction\":" +
+                    std::to_string(self.ef_construction()) +
+                    ", \"quantize_type\":" +
+                    quantize_type_to_string(self.quantize_type()) +
+                    ", \"use_contiguous_memory\":" +
+                    (self.use_contiguous_memory() ? "true" : "false") +
+                    ", \"quantizer_param\":" +
                     py::str(py::cast(self.quantizer_param()))
                         .cast<std::string>() +
                     "}";
            })
       .def(py::pickle(
           [](const HnswIndexParams &self) {
-            return py::make_tuple(
-                self.metric_type(), self.m(), self.ef_construction(),
-                self.quantize_type(), self.use_contiguous_memory(),
-                self.quantizer_param().enable_rotate(),
-                self.use_flat_contiguous_memory(), self.flat_data_type(),
-                self.quantizer_param());
+            return py::make_tuple(self.metric_type(), self.m(),
+                                  self.ef_construction(), self.quantize_type(),
+                                  self.use_contiguous_memory(),
+                                  self.quantizer_param());
           },
           [](py::tuple t) {
-            if (t.size() < 5 || t.size() > 9)
+            if (t.size() != 6)
               throw std::runtime_error("Invalid state for HnswIndexParams");
-            QuantizerParam qp =
-                t.size() == 9
-                    ? t[8].cast<QuantizerParam>()
-                    : QuantizerParam(t.size() >= 6 ? t[5].cast<bool>() : false);
             return std::make_shared<HnswIndexParams>(
                 t[0].cast<MetricType>(), t[1].cast<int>(), t[2].cast<int>(),
-                t[3].cast<QuantizeType>(), t[4].cast<bool>(), qp,
-                t.size() >= 7 ? t[6].cast<bool>() : false,
-                t.size() >= 8 ? t[7].cast<DataType>() : DataType::VECTOR_FP32);
+                t[3].cast<QuantizeType>(), t[4].cast<bool>(),
+                t[5].cast<QuantizerParam>());
           }));
 
   // binding hnsw rabitq index params
@@ -966,10 +907,6 @@ Attributes:
     two_pass_build (bool): If True, build the initial graph with alpha=1.0,
         then run one full-graph pass with the configured alpha. Default is
         True.
-    use_flat_contiguous_memory (bool): Legacy option. Configure new fields
-        with ``VectorSchema.flat_contiguous_memory``.
-    flat_data_type (DataType): Legacy storage override. Set the precision
-        of new fields with ``VectorSchema.data_type``.
 
 Examples:
     >>> from zvec.typing import MetricType, QuantizeType
@@ -982,18 +919,8 @@ Examples:
     ... )
 )pbdoc");
   vamana_params
-      .def(py::init(
-               [](MetricType metric_type, int max_degree, int search_list_size,
-                  float alpha, bool saturate_graph, bool use_contiguous_memory,
-                  bool use_id_map, QuantizeType quantize_type,
-                  QuantizerParam quantizer_param, bool two_pass_build,
-                  bool use_flat_contiguous_memory, DataType flat_data_type) {
-                 return std::make_shared<VamanaIndexParams>(
-                     metric_type, max_degree, search_list_size, alpha,
-                     saturate_graph, use_contiguous_memory, use_id_map,
-                     quantize_type, quantizer_param, two_pass_build,
-                     use_flat_contiguous_memory, flat_data_type);
-               }),
+      .def(py::init<MetricType, int, int, float, bool, bool, bool, QuantizeType,
+                    QuantizerParam, bool>(),
            py::arg("metric_type") = MetricType::IP,
            py::arg("max_degree") = vamana_defaults.max_degree(),
            py::arg("search_list_size") = vamana_defaults.search_list_size(),
@@ -1003,9 +930,7 @@ Examples:
            py::arg("use_id_map") = false,
            py::arg("quantize_type") = QuantizeType::UNDEFINED,
            py::arg("quantizer_param") = QuantizerParam(),
-           py::arg("two_pass_build") = vamana_defaults.two_pass_build(),
-           py::arg("use_flat_contiguous_memory") = false,
-           py::arg("flat_data_type") = DataType::VECTOR_FP32)
+           py::arg("two_pass_build") = vamana_defaults.two_pass_build())
       .def_property_readonly(
           "max_degree", &VamanaIndexParams::max_degree,
           "int: Maximum out-degree (R) of every node in the Vamana graph.")
@@ -1031,13 +956,6 @@ Examples:
           "two_pass_build", &VamanaIndexParams::two_pass_build,
           "bool: Whether to run the full-graph second Vamana construction "
           "pass.")
-      .def_property_readonly(
-          "use_flat_contiguous_memory",
-          &VamanaIndexParams::use_flat_contiguous_memory,
-          "bool: Legacy option. Use VectorSchema.flat_contiguous_memory.")
-      .def_property_readonly(
-          "flat_data_type", &VamanaIndexParams::flat_data_type,
-          "DataType: Legacy storage override for FP32 fields.")
       .def(
           "to_dict",
           [](const VamanaIndexParams &self) -> py::dict {
@@ -1051,13 +969,6 @@ Examples:
             dict["use_contiguous_memory"] = self.use_contiguous_memory();
             dict["use_id_map"] = self.use_id_map();
             dict["two_pass_build"] = self.two_pass_build();
-            if (self.use_flat_contiguous_memory() ||
-                self.flat_data_type() != DataType::VECTOR_FP32) {
-              dict["use_flat_contiguous_memory"] =
-                  self.use_flat_contiguous_memory();
-              dict["flat_data_type"] =
-                  data_type_to_string(self.flat_data_type());
-            }
             dict["quantize_type"] =
                 quantize_type_to_string(self.quantize_type());
             dict["quantizer_param"] =
@@ -1068,31 +979,25 @@ Examples:
       .def(
           "__repr__",
           [](const VamanaIndexParams &self) -> std::string {
-            std::string repr =
-                "{"
-                "\"type\":\"" +
-                index_type_to_string(self.type()) + "\", \"metric_type\":\"" +
-                metric_type_to_string(self.metric_type()) +
-                "\", \"max_degree\":" + std::to_string(self.max_degree()) +
-                ", \"search_list_size\":" +
-                std::to_string(self.search_list_size()) +
-                ", \"alpha\":" + std::to_string(self.alpha()) +
-                ", \"saturate_graph\":" +
-                std::string(self.saturate_graph() ? "true" : "false") +
-                ", \"use_contiguous_memory\":" +
-                std::string(self.use_contiguous_memory() ? "true" : "false") +
-                ", \"use_id_map\":" +
-                std::string(self.use_id_map() ? "true" : "false") +
-                ", \"two_pass_build\":" +
-                std::string(self.two_pass_build() ? "true" : "false");
-            if (self.use_flat_contiguous_memory() ||
-                self.flat_data_type() != DataType::VECTOR_FP32) {
-              repr += ", \"use_flat_contiguous_memory\":";
-              repr += self.use_flat_contiguous_memory() ? "true" : "false";
-              repr += ", \"flat_data_type\":\"" +
-                      data_type_to_string(self.flat_data_type()) + "\"";
-            }
-            return repr + ", \"quantize_type\":\"" +
+            return "{"
+                   "\"type\":\"" +
+                   index_type_to_string(self.type()) +
+                   "\", \"metric_type\":\"" +
+                   metric_type_to_string(self.metric_type()) +
+                   "\", \"max_degree\":" + std::to_string(self.max_degree()) +
+                   ", \"search_list_size\":" +
+                   std::to_string(self.search_list_size()) +
+                   ", \"alpha\":" + std::to_string(self.alpha()) +
+                   ", \"saturate_graph\":" +
+                   std::string(self.saturate_graph() ? "true" : "false") +
+                   ", \"use_contiguous_memory\":" +
+                   std::string(self.use_contiguous_memory() ? "true"
+                                                            : "false") +
+                   ", \"use_id_map\":" +
+                   std::string(self.use_id_map() ? "true" : "false") +
+                   ", \"two_pass_build\":" +
+                   std::string(self.two_pass_build() ? "true" : "false") +
+                   ", \"quantize_type\":\"" +
                    quantize_type_to_string(self.quantize_type()) +
                    "\", \"quantizer_param\":{" + "\"enable_rotate\":" +
                    (self.quantizer_param().enable_rotate() ? "true" : "false") +
@@ -1104,23 +1009,17 @@ Examples:
                 self.metric_type(), self.max_degree(), self.search_list_size(),
                 self.alpha(), self.saturate_graph(),
                 self.use_contiguous_memory(), self.use_id_map(),
-                self.quantize_type(), self.quantizer_param().enable_rotate(),
-                self.two_pass_build(), self.use_flat_contiguous_memory(),
-                self.flat_data_type());
+                self.quantize_type(), self.quantizer_param(),
+                self.two_pass_build());
           },
           [](py::tuple t) {
-            if (t.size() < 8 || t.size() > 12)
+            if (t.size() != 10)
               throw std::runtime_error("Invalid state for VamanaIndexParams");
-            QuantizerParam qp(t.size() >= 9 ? t[8].cast<bool>() : false);
-            // Legacy pickles without this flag used one-pass construction.
-            bool two_pass_build = t.size() >= 10 ? t[9].cast<bool>() : false;
             return std::make_shared<VamanaIndexParams>(
                 t[0].cast<MetricType>(), t[1].cast<int>(), t[2].cast<int>(),
                 t[3].cast<float>(), t[4].cast<bool>(), t[5].cast<bool>(),
-                t[6].cast<bool>(), t[7].cast<QuantizeType>(), qp,
-                two_pass_build, t.size() >= 11 ? t[10].cast<bool>() : false,
-                t.size() >= 12 ? t[11].cast<DataType>()
-                               : DataType::VECTOR_FP32);
+                t[6].cast<bool>(), t[7].cast<QuantizeType>(),
+                t[8].cast<QuantizerParam>(), t[9].cast<bool>());
           }));
 
   // FlatIndexParams

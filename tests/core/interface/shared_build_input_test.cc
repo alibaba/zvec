@@ -223,11 +223,16 @@ TEST_F(SharedBuildInputTest, IvfInt8BuildsFromBufferedFp16Input) {
 
   ASSERT_EQ(0, index->train());
   SearchResult hits;
-  auto search_param =
-      IVFQueryParamBuilder().with_nprobe(1).with_topk(1).build();
+  auto search_param = IVFQueryParamBuilder()
+                          .with_nprobe(1)
+                          .with_topk(1)
+                          .with_fetch_vector(true)
+                          .build();
   ASSERT_EQ(0, index->search(query, search_param, &hits));
   ASSERT_EQ(1u, hits.doc_list_.size());
   EXPECT_EQ(0u, hits.doc_list_[0].key());
+  ASSERT_EQ(1u, hits.reverted_vector_list_.size());
+  EXPECT_EQ(sizeof(first), hits.reverted_vector_list_[0].size());
   EXPECT_EQ(0, index->close());
 }
 

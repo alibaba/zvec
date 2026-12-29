@@ -239,7 +239,7 @@ def test_query_entries_validate_refinement_target(tmp_path, entry_point):
 
 
 @pytest.mark.parametrize(
-    "index_kind,quantizer,flat_type,native_dtype",
+    "index_kind,quantizer,data_type,native_dtype",
     [
         pytest.param(kind, quantizer, flat, dtype, id=f"{kind}-{label}")
         for kind in ("hnsw", "vamana")
@@ -252,8 +252,8 @@ def test_query_entries_validate_refinement_target(tmp_path, entry_point):
             ),
             (
                 zvec.QuantizeType.UNIFORM_UINT4,
-                zvec.DataType.VECTOR_UINT8,
-                np.uint8,
+                zvec.DataType.VECTOR_FP32,
+                np.float32,
                 "uniform_uint4",
             ),
         )
@@ -276,21 +276,16 @@ def test_query_entries_validate_refinement_target(tmp_path, entry_point):
     ],
 )
 def test_query_refine_scale_controls_candidates(
-    tmp_path, index_kind, quantizer, flat_type, native_dtype
+    tmp_path, index_kind, quantizer, data_type, native_dtype
 ):
     """Compare ordinary query refinement with exact distances on coarse hits."""
     rng = np.random.default_rng(20260915)
     vectors = rng.random((1400, 128), dtype=np.float32)
     queries = rng.random((16, 128), dtype=np.float32)
-    if native_dtype == np.uint8:
-        vectors = np.floor(vectors * 128)
-        queries = np.floor(queries * 128)
     index_settings = dict(
         metric_type=zvec.MetricType.L2,
         quantize_type=quantizer,
         use_contiguous_memory=True,
-        use_flat_contiguous_memory=True,
-        flat_data_type=flat_type,
     )
     if index_kind == "hnsw":
         index = zvec.HnswIndexParam(m=32, ef_construction=100, **index_settings)
@@ -317,7 +312,11 @@ def test_query_refine_scale_controls_candidates(
         name="query_refine_scale",
         vectors=[
             zvec.VectorSchema(
-                "vector", zvec.DataType.VECTOR_FP32, dimension=128, index_param=index
+                "vector",
+                data_type,
+                dimension=128,
+                index_param=index,
+                flat_contiguous_memory=True,
             )
         ],
     )

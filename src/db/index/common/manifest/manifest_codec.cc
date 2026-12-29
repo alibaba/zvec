@@ -55,8 +55,6 @@ constexpr uint32_t kBase = 1;
 constexpr uint32_t kM = 2;
 constexpr uint32_t kEfConstruction = 3;
 constexpr uint32_t kUseContiguousMemory = 4;
-constexpr uint32_t kUseFlatContiguousMemory = 5;
-constexpr uint32_t kFlatDataType = 6;
 }  // namespace f_hnsw
 namespace f_hnsw_rabitq {
 constexpr uint32_t kBase = 1;
@@ -75,7 +73,6 @@ constexpr uint32_t kSampleCount = 4;
 namespace f_flat {
 constexpr uint32_t kBase = 1;
 constexpr uint32_t kUseContiguousMemory = 2;
-constexpr uint32_t kStorageDataType = 3;
 }  // namespace f_flat
 namespace f_ivf {
 constexpr uint32_t kBase = 1;
@@ -98,8 +95,6 @@ constexpr uint32_t kSaturateGraph = 5;
 constexpr uint32_t kUseContiguousMemory = 6;
 constexpr uint32_t kUseIdMap = 7;
 constexpr uint32_t kTwoPassBuild = 8;
-constexpr uint32_t kUseFlatContiguousMemory = 9;
-constexpr uint32_t kFlatDataType = 10;
 }  // namespace f_vamana
 namespace f_fts {
 constexpr uint32_t kTokenizerName = 1;
@@ -265,13 +260,6 @@ void EncodeHnsw(const HnswIndexParams *params, std::string *out) {
   w.put_varint(f_hnsw::kEfConstruction,
                static_cast<uint64_t>(params->ef_construction()));
   w.put_bool(f_hnsw::kUseContiguousMemory, params->use_contiguous_memory());
-  w.put_bool(f_hnsw::kUseFlatContiguousMemory,
-             params->use_flat_contiguous_memory());
-  if (params->flat_data_type() != DataType::VECTOR_FP32) {
-    w.put_varint(f_hnsw::kFlatDataType,
-                 static_cast<uint64_t>(wire::ToNumber(
-                     DataTypeCodeBook::Get(params->flat_data_type()))));
-  }
 }
 
 HnswIndexParams::OPtr DecodeHnsw(std::string_view buf) {
@@ -279,8 +267,6 @@ HnswIndexParams::OPtr DecodeHnsw(std::string_view buf) {
   int32_t m = 0;
   int32_t ef_construction = 0;
   bool use_contiguous_memory = false;
-  bool use_flat_contiguous_memory = false;
-  DataType flat_data_type = DataType::VECTOR_FP32;
   Reader r(buf);
   while (r.next()) {
     switch (r.field()) {
@@ -296,21 +282,13 @@ HnswIndexParams::OPtr DecodeHnsw(std::string_view buf) {
       case f_hnsw::kUseContiguousMemory:
         use_contiguous_memory = r.bool_value();
         break;
-      case f_hnsw::kUseFlatContiguousMemory:
-        use_flat_contiguous_memory = r.bool_value();
-        break;
-      case f_hnsw::kFlatDataType:
-        flat_data_type = DataTypeCodeBook::Get(
-            wire::FromNumber<wire::DataType>(r.int32_value()));
-        break;
       default:
         break;
     }
   }
   return std::make_shared<HnswIndexParams>(
       base.metric_type, m, ef_construction, base.quantize_type,
-      use_contiguous_memory, base.quantizer_param, use_flat_contiguous_memory,
-      flat_data_type);
+      use_contiguous_memory, base.quantizer_param);
 }
 
 void EncodeHnswRabitq(const HnswRabitqIndexParams *params, std::string *out) {
@@ -426,17 +404,11 @@ void EncodeFlat(const FlatIndexParams *params, std::string *out) {
   Writer w(out);
   w.put_message(f_flat::kBase, base);
   w.put_bool(f_flat::kUseContiguousMemory, params->use_contiguous_memory());
-  if (params->storage_data_type() != DataType::UNDEFINED) {
-    w.put_varint(f_flat::kStorageDataType,
-                 static_cast<uint64_t>(wire::ToNumber(
-                     DataTypeCodeBook::Get(params->storage_data_type()))));
-  }
 }
 
 FlatIndexParams::OPtr DecodeFlat(std::string_view buf) {
   BaseParams base;
   bool use_contiguous_memory = false;
-  DataType storage_data_type = DataType::UNDEFINED;
   Reader r(buf);
   while (r.next()) {
     switch (r.field()) {
@@ -446,17 +418,13 @@ FlatIndexParams::OPtr DecodeFlat(std::string_view buf) {
       case f_flat::kUseContiguousMemory:
         use_contiguous_memory = r.bool_value();
         break;
-      case f_flat::kStorageDataType:
-        storage_data_type = DataTypeCodeBook::Get(
-            wire::FromNumber<wire::DataType>(r.int32_value()));
-        break;
       default:
         break;
     }
   }
-  return std::make_shared<FlatIndexParams>(
-      base.metric_type, base.quantize_type, base.quantizer_param,
-      use_contiguous_memory, storage_data_type);
+  return std::make_shared<FlatIndexParams>(base.metric_type, base.quantize_type,
+                                           base.quantizer_param,
+                                           use_contiguous_memory);
 }
 
 void EncodeIvf(const IVFIndexParams *params, std::string *out) {
@@ -554,13 +522,6 @@ void EncodeVamana(const VamanaIndexParams *params, std::string *out) {
   w.put_bool(f_vamana::kUseContiguousMemory, params->use_contiguous_memory());
   w.put_bool(f_vamana::kUseIdMap, params->use_id_map());
   w.put_bool(f_vamana::kTwoPassBuild, params->two_pass_build());
-  w.put_bool(f_vamana::kUseFlatContiguousMemory,
-             params->use_flat_contiguous_memory());
-  if (params->flat_data_type() != DataType::VECTOR_FP32) {
-    w.put_varint(f_vamana::kFlatDataType,
-                 static_cast<uint64_t>(wire::ToNumber(
-                     DataTypeCodeBook::Get(params->flat_data_type()))));
-  }
 }
 
 VamanaIndexParams::OPtr DecodeVamana(std::string_view buf) {
@@ -572,8 +533,6 @@ VamanaIndexParams::OPtr DecodeVamana(std::string_view buf) {
   bool use_contiguous_memory = false;
   bool use_id_map = false;
   bool two_pass_build = false;
-  bool use_flat_contiguous_memory = false;
-  DataType flat_data_type = DataType::VECTOR_FP32;
   Reader r(buf);
   while (r.next()) {
     switch (r.field()) {
@@ -601,13 +560,6 @@ VamanaIndexParams::OPtr DecodeVamana(std::string_view buf) {
       case f_vamana::kTwoPassBuild:
         two_pass_build = r.bool_value();
         break;
-      case f_vamana::kUseFlatContiguousMemory:
-        use_flat_contiguous_memory = r.bool_value();
-        break;
-      case f_vamana::kFlatDataType:
-        flat_data_type = DataTypeCodeBook::Get(
-            wire::FromNumber<wire::DataType>(r.int32_value()));
-        break;
       default:
         break;
     }
@@ -615,8 +567,7 @@ VamanaIndexParams::OPtr DecodeVamana(std::string_view buf) {
   return std::make_shared<VamanaIndexParams>(
       base.metric_type, max_degree, search_list_size, alpha, saturate_graph,
       use_contiguous_memory, use_id_map, base.quantize_type,
-      base.quantizer_param, two_pass_build, use_flat_contiguous_memory,
-      flat_data_type);
+      base.quantizer_param, two_pass_build);
 }
 
 void EncodeInvert(const InvertIndexParams *params, std::string *out) {
