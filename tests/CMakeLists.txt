@@ -22,6 +22,9 @@ set(ZVEC_TEST_COST_flat_streamer_buffer_time_test 90)
 set(ZVEC_TEST_COST_buffer_storage_write_test 90)
 set(ZVEC_TEST_COST_forward_filter_collection_test 80)
 set(ZVEC_TEST_COST_flat_sparse_searcher_test 80)
+set(ZVEC_TEST_COST_flat_streamer_buffer_test 75)
+set(ZVEC_TEST_COST_ivf_turbo_index_test 70)
+set(ZVEC_TEST_COST_index_interface_test 65)
 
 if(IOS)
     # Compile once per SDK and link the constructor directly into each test.
