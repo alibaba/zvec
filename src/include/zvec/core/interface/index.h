@@ -119,7 +119,7 @@ struct SearchResult {
 
 class ZVEC_CORE_API Index {
  public:
-  typedef std::shared_ptr<Index> Pointer;
+  using Pointer = IndexPtr;
   virtual ~Index();
 
   // Open an index file. On index types that support reopening an active

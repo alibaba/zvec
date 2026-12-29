@@ -121,8 +121,8 @@ class ProximaEngineHelper {
       core_interface::RefinerParam refiner;
       if (reference_indexer) {
         refiner.scale_factor_ = query_params->scale_factor();
-        refiner.reference_index = core_interface::Index::Pointer(
-            core_interface::Index::Pointer{}, reference_indexer->index.get());
+        refiner.reference_index = core_interface::IndexPtr(
+            core_interface::IndexPtr{}, reference_indexer->index.get());
         engine_query_param.refiner_param =
             std::shared_ptr<core_interface::RefinerParam>(
                 std::shared_ptr<core_interface::RefinerParam>{}, &refiner);

@@ -112,7 +112,7 @@ class VectorColumnIndexer {
 
   //! Debug-only accessor for the underlying core_interface Index.
   //! Intended for introspection/testing; not part of the stable API.
-  std::shared_ptr<core_interface::Index> debug_get_index() const {
+  core_interface::IndexPtr debug_get_index() const {
     return index;
   }
 
@@ -131,7 +131,7 @@ class VectorColumnIndexer {
 
  protected:
   friend ProximaEngineHelper;
-  std::shared_ptr<core_interface::Index> index;
+  core_interface::IndexPtr index;
   FieldSchema field_schema_{};
   std::string index_file_path_{};
 

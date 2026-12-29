@@ -113,7 +113,7 @@ Status VectorColumnIndexer::merge(
     return Status::OK();
   }
 
-  auto engine_indexers = std::vector<core_interface::Index::Pointer>();
+  auto engine_indexers = std::vector<core_interface::IndexPtr>();
 
   for (auto &indexer : indexers) {
     if (indexer->index_file_path() == this->index_file_path()) {

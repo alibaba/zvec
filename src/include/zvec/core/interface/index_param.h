@@ -36,6 +36,8 @@ class ZVEC_CORE_API Index;
 class ZVEC_CORE_API BaseIndexParam;
 class ZVEC_CORE_API BaseIndexQueryParam;
 
+using IndexPtr = std::shared_ptr<Index>;
+
 struct StorageOptions {
   enum class StorageType { kNone, kMMAP, kMemory, kBufferPool };
 
@@ -211,7 +213,7 @@ struct RefinerParam {
   using Pointer = std::shared_ptr<RefinerParam>;
 
   float scale_factor_{0};
-  std::shared_ptr<Index> reference_index = nullptr;
+  IndexPtr reference_index = nullptr;
 };
 
 // --- GroupBy Parameters ---
