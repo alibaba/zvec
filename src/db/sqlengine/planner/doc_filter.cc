@@ -288,7 +288,7 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
     }
   }
 
-  surviving->reserve(ids.size());
+  surviving->reserve(std::min(ids.size(), kMaxBfFetchBatchRows));
   if (interpreted_predicate_) {
     match_ids_with_compiled_predicate(
         *interpreted_predicate_,
@@ -321,19 +321,40 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
       }
     }
   } else {
-    // Writing / Parquet fallback: batch-fetch candidate rows instead of
-    // single-row fetches to avoid repeated Parquet concatenations.
-    std::vector<int> int_ids(ids.begin(), ids.end());
-    std::vector<int> matched_ids;
-    matched_ids.reserve(ids.size());
-    auto bs = filter_candidates_via_arrow_fetch(
-        *segment_, query_info_->get_forward_filter_field_names(),
-        *forward_filter_expr_, int_ids, int_ids.size(), kMaxBfFetchBatchRows,
-        nullptr, nullptr, &matched_ids);
-    if (!bs.ok()) {
-      return bs;
+    // Writing / Parquet fallback: convert and batch-fetch candidate rows in
+    // chunks bounded by kMaxBfFetchBatchRows while reusing Arrow expression
+    // binding and adaptive byte-budget / retry state across batches.
+    const auto &filter_cols = query_info_->get_forward_filter_field_names();
+    const size_t initial_cap = std::min(ids.size(), kMaxBfFetchBatchRows);
+    std::vector<int> batch_ids;
+    batch_ids.reserve(initial_cap);
+    std::vector<int> batch_matched;
+    batch_matched.reserve(initial_cap);
+    size_t byte_budget_row_cap = kMaxBfFetchBatchRows;
+    ArrowFilterBindState arrow_bind_state;
+
+    for (size_t off = 0; off < ids.size();) {
+      const size_t chunk = std::min<size_t>(
+          ids.size() - off,
+          std::max<size_t>(
+              1, std::min(byte_budget_row_cap, kMaxBfFetchBatchRows)));
+      batch_ids.resize(chunk);
+      for (size_t i = 0; i < chunk; ++i) {
+        batch_ids[i] = static_cast<int>(ids[off + i]);
+      }
+      batch_matched.clear();
+      auto bs = filter_candidates_via_arrow_fetch(
+          *segment_, filter_cols, *forward_filter_expr_, batch_ids, chunk,
+          kMaxBfFetchBatchRows, &byte_budget_row_cap, &arrow_bind_state,
+          &batch_matched);
+      if (!bs.ok()) {
+        return bs;
+      }
+      for (int row : batch_matched) {
+        surviving->push_back(static_cast<uint64_t>(row));
+      }
+      off += chunk;
     }
-    surviving->assign(matched_ids.begin(), matched_ids.end());
   }
 
   // Release temporary per-candidate forward state once BF candidates have been

@@ -433,6 +433,143 @@ Status validate_invert_max_id(const InvertedSearchResult &inv,
   return Status::OK();
 }
 
+bool is_heavy_filter_type(arrow::Type::type id) noexcept {
+  switch (id) {
+    case arrow::Type::STRING:
+    case arrow::Type::LARGE_STRING:
+    case arrow::Type::BINARY:
+    case arrow::Type::LARGE_BINARY:
+    case arrow::Type::LIST:
+    case arrow::Type::LARGE_LIST:
+    case arrow::Type::FIXED_SIZE_LIST:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Marks columns referenced by `bound_expr` in `referenced` and returns true
+// when at least one referenced column is a variable-length or nested type
+// (e.g., STRING/BINARY/LIST for LIKE or CONTAIN_*).
+bool batch_has_heavy_filter_column(const arrow::RecordBatch &batch,
+                                   const cp::Expression &bound_expr,
+                                   std::vector<uint8_t> *referenced) {
+  const auto &schema = *batch.schema();
+  referenced->assign(static_cast<size_t>(batch.num_columns()), 0);
+  bool has_heavy = false;
+  for (const auto &ref : cp::FieldsInExpression(bound_expr)) {
+    auto found = ref.FindOne(schema);
+    if (!found.ok() || found->empty()) {
+      return false;
+    }
+    const int col_idx = found->indices()[0];
+    if (col_idx < 0 || col_idx >= batch.num_columns()) {
+      return false;
+    }
+    (*referenced)[static_cast<size_t>(col_idx)] = 1;
+    if (const auto &field = schema.field(col_idx);
+        field && field->type() && is_heavy_filter_type(field->type()->id())) {
+      has_heavy = true;
+    }
+  }
+  return has_heavy;
+}
+
+// Evaluates `bound_expr` only on the surviving live rows of `batch` when a
+// batch has a heavy variable-length/nested filter column and high deletion
+// ratio (>= 75% deleted). Returns std::nullopt when pre-filtering is skipped
+// (e.g., < 75% deleted or gathered live rows exceed the 64 MiB Take budget),
+// letting the caller fall back to direct full-batch evaluation.
+std::optional<Status> try_eval_high_deletion_heavy_batch(
+    const arrow::RecordBatch &batch, uint64_t base_row,
+    const cp::Expression &bound_expr, cp::ExecContext *exec_ctx,
+    const IndexFilter &live_del, size_t max_take,
+    std::vector<uint32_t> *out_offsets) {
+  std::vector<uint8_t> referenced;
+  if (!batch_has_heavy_filter_column(batch, bound_expr, &referenced)) {
+    return std::nullopt;
+  }
+  const size_t num_rows = static_cast<size_t>(batch.num_rows());
+  const size_t max_live = num_rows / 4;
+  std::vector<uint32_t> live_offsets;
+  if (!live_del.collect_unfiltered_offsets_bounded(base_row, num_rows, max_live,
+                                                   &live_offsets)) {
+    return std::nullopt;
+  }
+  if (live_offsets.empty()) {
+    return Status::OK();
+  }
+
+  std::vector<int64_t> live_i64(live_offsets.size());
+  for (size_t i = 0; i < live_offsets.size(); ++i) {
+    live_i64[i] = static_cast<int64_t>(live_offsets[i]);
+  }
+  uint64_t est_bytes = 0;
+  for (int c = 0; c < batch.num_columns(); ++c) {
+    if (!referenced[static_cast<size_t>(c)]) continue;
+    if (!estimate_selected_rows_within_budget(
+            *batch.column(c), live_i64, kMaxGatherBatchBytes, &est_bytes)) {
+      return std::nullopt;
+    }
+  }
+
+  auto idx_buf = arrow::Buffer::Wrap(live_i64.data(),
+                                     static_cast<int64_t>(live_i64.size()));
+  arrow::Int64Array idx_arr(static_cast<int64_t>(live_i64.size()),
+                            std::move(idx_buf));
+  const auto take_opts = cp::TakeOptions::NoBoundsCheck();
+
+  std::vector<arrow::Datum> values(static_cast<size_t>(batch.num_columns()));
+  for (int c = 0; c < batch.num_columns(); ++c) {
+    if (!referenced[static_cast<size_t>(c)]) {
+      // Unreferenced columns (e.g. output-only columns in single-pass scans)
+      // need only matching type and length without copying data.
+      values[static_cast<size_t>(c)] =
+          batch.column(c)->Slice(0, static_cast<int64_t>(live_offsets.size()));
+      continue;
+    }
+    auto taken = cp::Take(*batch.column(c), idx_arr, take_opts, exec_ctx);
+    if (!taken.ok()) {
+      if (taken.status().IsOutOfMemory()) {
+        return status_from_arrow(taken.status(),
+                                 "Compact live filter rows failed: ");
+      }
+      return std::nullopt;
+    }
+    values[static_cast<size_t>(c)] = taken.MoveValueUnsafe();
+  }
+
+  cp::ExecBatch compact_batch(std::move(values),
+                              static_cast<int64_t>(live_offsets.size()));
+  auto eval_res =
+      cp::ExecuteScalarExpression(bound_expr, compact_batch, exec_ctx);
+  if (!eval_res.ok()) {
+    return status_from_arrow(eval_res.status(),
+                             "Execute forward filter expression failed: ");
+  }
+
+  std::vector<uint32_t> compact_offsets;
+  auto st = extract_offsets_from_bool_datum(
+      eval_res.MoveValueUnsafe(), live_offsets.size(), 0, nullptr,
+      live_offsets.size(), &compact_offsets);
+  if (!st.ok()) {
+    return st;
+  }
+  out_offsets->reserve(std::min(max_take, compact_offsets.size()));
+  for (uint32_t co : compact_offsets) {
+    const uint32_t orig_off = live_offsets[co];
+    // Re-check winners against live deletions so deletes arriving mid-batch
+    // remain visible while skipping per-row checks on non-matching rows.
+    if (!live_del.is_filtered(base_row + orig_off)) {
+      out_offsets->push_back(orig_off);
+      if (out_offsets->size() >= max_take) {
+        break;
+      }
+    }
+  }
+  return Status::OK();
+}
+
 Status extract_batch_selected_offsets(const arrow::RecordBatch &batch,
                                       uint64_t base_row,
                                       const cp::Expression *bound_expr,
@@ -449,6 +586,13 @@ Status extract_batch_selected_offsets(const arrow::RecordBatch &batch,
     append_all_non_deleted(static_cast<size_t>(num_rows), base_row, live_del,
                            max_take, out_offsets);
     return Status::OK();
+  }
+  if (live_del != nullptr) {
+    if (auto status = try_eval_high_deletion_heavy_batch(
+            batch, base_row, *bound_expr, exec_ctx, *live_del, max_take,
+            out_offsets)) {
+      return *status;
+    }
   }
   cp::ExecBatch exec_batch(batch);
   auto eval_res =

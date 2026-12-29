@@ -259,17 +259,17 @@ class QueryInfo {
     return all_fetched_schema_schemas_.count(field) > 0;
   }
 
-  const std::vector<std::string> &get_selected_scalar_field_names() {
+  const std::vector<std::string> &get_selected_scalar_field_names() const {
     return selectd_scalar_field_names_;
   }
 
-  const std::vector<std::string> &get_all_fetched_scalar_field_names() {
+  const std::vector<std::string> &get_all_fetched_scalar_field_names() const {
     return all_fetched_scalar_field_names_;
   }
 
-  const std::vector<std::string> &get_forward_filter_field_names() {
+  const std::vector<std::string> &get_forward_filter_field_names() const {
     return forward_filter_field_names_;
-  };
+  }
 
 
   bool exists_in_query_fields(const std::string &field_name) {

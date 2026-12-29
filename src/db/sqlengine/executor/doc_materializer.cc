@@ -340,8 +340,7 @@ Status materialize_scalars_from_view(const ForwardReadView &view,
                                      const QueryInfo &query_info,
                                      const std::vector<int> &rows,
                                      const std::vector<Doc *> &docs) {
-  const auto &selected_cols =
-      const_cast<QueryInfo &>(query_info).get_selected_scalar_field_names();
+  const auto &selected_cols = query_info.get_selected_scalar_field_names();
   if (static_cast<size_t>(view.num_columns()) != selected_cols.size()) {
     return Status::InternalError("ForwardReadView column count mismatch");
   }
@@ -699,7 +698,7 @@ Status materialize_segment_rows(const Segment &segment,
   }
 
   const auto &selected_scalar_cols =
-      const_cast<QueryInfo &>(query_info).get_selected_scalar_field_names();
+      query_info.get_selected_scalar_field_names();
   // Try zero-copy sealed IPC ForwardReadView first (no segment lock or Table).
   auto &mutable_seg = const_cast<Segment &>(segment);
   auto prepared = mutable_seg.prepare_forward_read(selected_scalar_cols, false);

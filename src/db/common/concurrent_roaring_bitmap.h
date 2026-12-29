@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <limits>
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
@@ -206,6 +207,23 @@ class ConcurrentRoaringBitmap64 {
       return bitmap32_->contains(static_cast<uint32_t>(pos));
     } else {
       return bitmap64_->contains(static_cast<uint64_t>(pos));
+    }
+  }
+
+  // Invokes `fn(contains_fn)` under a single shared lock so batch callers avoid
+  // acquiring `mutex_` once per row.
+  template <typename Fn>
+  void with_read_lock(Fn &&fn) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    if (is_32bit_) {
+      const auto &bm = *bitmap32_;
+      fn([&bm](uint64_t pos) {
+        return pos <= std::numeric_limits<uint32_t>::max() &&
+               bm.contains(static_cast<uint32_t>(pos));
+      });
+    } else {
+      const auto &bm = *bitmap64_;
+      fn([&bm](uint64_t pos) { return bm.contains(pos); });
     }
   }
 

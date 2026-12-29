@@ -18,6 +18,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <utility>
 #include "db/common/concurrent_roaring_bitmap.h"
 #include "index_filter.h"
 
@@ -116,6 +117,12 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
 
   bool is_deleted(uint64_t doc_id) const {
     return bitmap_.contains(doc_id);
+  }
+
+  // Evaluates `fn(is_deleted_fn)` under a single shared bitmap lock.
+  template <typename Fn>
+  void with_read_lock(Fn &&fn) const {
+    bitmap_.with_read_lock(std::forward<Fn>(fn));
   }
 
   std::shared_ptr<IndexFilter> make_filter() const {

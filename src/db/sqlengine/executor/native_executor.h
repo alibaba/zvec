@@ -29,13 +29,15 @@
 
 namespace zvec::sqlengine {
 
-// Unified Acero-free native query executor for all zvec query shapes:
-//   - Ranked Vector (single-segment inline, multi-segment bounded window)
-//   - Ranked FTS (single-segment inline, multi-segment bounded window)
-//   - Ranked GroupBy Vector (lock-free GroupKeyReader + winner-only
-//   materialize)
-//   - Scalar InvertScan / ForwardScan (lazy reverse per-segment quota stop)
-//   - Internal ID-only scan for delete_by_filter
+// Executes analyzed queries across collection segments.
+//
+//   - Vector and full-text search perform per-segment recall, merge
+//     ranked candidates, and materialize the winning documents.
+//   - Grouped vector search ranks groups and enforces per-group limits.
+//   - Scalar scans collect results in reverse segment order up to
+//     the requested limit.
+//   - ID-only scans return matching global document IDs
+//     without materializing documents.
 class NativeExecutor {
  public:
   using RecallTask = std::function<Result<IndexResults::Ptr>()>;
@@ -53,7 +55,18 @@ class NativeExecutor {
       const CollectionSchema &schema, const std::vector<Segment::Ptr> &segments,
       QueryInfo::Ptr query_info, ailego::ThreadPool *pool = nullptr);
 
-  // Synchronous per-segment recall helpers.
+  // Bounded-window multi-segment ranked merge + direct Doc materialization.
+  // Exposed for direct unit testing of window scheduling, tie-breaking, and
+  // failure draining.
+  static Result<DocPtrList> execute_ranked_tasks(
+      std::vector<RecallTask> tasks, const std::vector<Segment::Ptr> &segments,
+      const QueryInfo &output_info, bool descending, ailego::ThreadPool *pool);
+
+ private:
+  static Result<std::vector<RecallTask>> build_ranked_recall_tasks(
+      const CollectionSchema &schema, const std::vector<Segment::Ptr> &segments,
+      const QueryInfo::Ptr &base_query_info, bool is_vector);
+
   static Result<IndexResults::Ptr> recall_vector(
       const Segment::Ptr &segment, const QueryInfo::Ptr &query_info,
       const DocFilter::Ptr &doc_filter);
@@ -61,13 +74,6 @@ class NativeExecutor {
   static Result<IndexResults::Ptr> recall_fts(const Segment::Ptr &segment,
                                               const QueryInfo::Ptr &query_info,
                                               const DocFilter::Ptr &doc_filter);
-
-  // Bounded-window multi-segment ranked merge + direct Doc materialization.
-  // Exposed for direct unit testing of window scheduling, tie-breaking, and
-  // failure draining.
-  static Result<DocPtrList> execute_ranked_tasks(
-      std::vector<RecallTask> tasks, const std::vector<Segment::Ptr> &segments,
-      const QueryInfo &output_info, bool descending, ailego::ThreadPool *pool);
 };
 
 }  // namespace zvec::sqlengine

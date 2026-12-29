@@ -597,35 +597,85 @@ TEST(PlanLifetimeTest, ConcurrentFirstDeleteObservedByDocFilterAndUnfiltered) {
                                           arrow::compute::literal(int32_t{0}))),
         ForwardFilterMode::kPrecomputed);
 
-    // Prepare an unfiltered vector QueryInfo BEFORE any deletion exists, then
-    // trigger the first delete before recall_vector() executes.
+    // Inject the first delete right after planning observes get_filter() ==
+    // nullptr (leaving doc_filter == nullptr) and before recall executes,
+    // exercising the unfiltered concurrent-first-delete check through the
+    // public SQLEngine/NativeExecutor::execute() entry point.
+    class FirstDeleteAfterPlanningSegment final : public MockSegment {
+     public:
+      FirstDeleteAfterPlanningSegment(Segment::Ptr inner,
+                                      DeleteStore::Ptr deletes)
+          : inner_(std::move(inner)), deletes_(std::move(deletes)) {}
+
+      SegmentID id() const override {
+        return inner_->id();
+      }
+      SegmentMeta::Ptr meta() const override {
+        return inner_->meta();
+      }
+      uint64_t doc_count_snapshot() const override {
+        return inner_->doc_count_snapshot();
+      }
+      const IndexFilter::Ptr get_filter() override {
+        if (++get_filter_calls_ == 1) {
+          auto filter = inner_->get_filter();
+          EXPECT_EQ(filter, nullptr);
+          deletes_->mark_deleted(3);
+          return nullptr;
+        }
+        return inner_->get_filter();
+      }
+      CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
+          const std::string &field_name) const override {
+        return inner_->get_combined_vector_indexer(field_name);
+      }
+      arrow::Result<ForwardReadState> prepare_forward_read(
+          const std::vector<std::string> &columns,
+          bool with_deletion) override {
+        return inner_->prepare_forward_read(columns, with_deletion);
+      }
+      arrow::Result<TablePtr> fetch(
+          const std::vector<std::string> &columns,
+          const std::vector<int> &indices) const override {
+        return inner_->fetch(columns, indices);
+      }
+      arrow::Result<ExecBatchPtr> fetch(const std::vector<std::string> &columns,
+                                        int segment_doc_id) const override {
+        return inner_->fetch(columns, segment_doc_id);
+      }
+
+      size_t get_filter_calls_{0};
+
+     private:
+      Segment::Ptr inner_;
+      DeleteStore::Ptr deletes_;
+    };
+
+    auto wrapped_seg =
+        std::make_shared<FirstDeleteAfterPlanningSegment>(seg, deletes);
     const std::vector<float> qv = {3.0f, 0.0f};
     std::string raw_qv(qv.size() * sizeof(float), '\0');
     std::memcpy(raw_qv.data(), qv.data(), raw_qv.size());
-    auto vec_qinfo = std::make_shared<QueryInfo>();
-    vec_qinfo->set_query_topn(10);
-    auto vec_cond = std::make_shared<QueryInfo::QueryVectorCondInfo>(
-        schema.get_field("vec"), std::string_view(raw_qv),
-        core::IndexMeta::DataType::DT_FP32, 2, std::string_view{},
-        std::string_view{}, nullptr);
-    vec_qinfo->set_vector_cond_info(vec_cond);
+    SearchQuery vec_query;
+    vec_query.topk_ = 10;
+    vec_query.output_fields_ = std::vector<std::string>{"age"};
+    vec_query.target_.field_name_ = "vec";
+    vec_query.target_.set_vector(raw_qv);
 
-    // First delete arrives AFTER DocFilter construction, BEFORE compute_filter
-    // and unfiltered vector recall.
-    deletes->mark_deleted(3);
+    auto engine = SQLEngine::create(std::make_shared<Profiler>());
+    auto vec_res = engine->execute(std::make_shared<CollectionSchema>(schema),
+                                   vec_query, {wrapped_seg});
+    ASSERT_TRUE(vec_res.has_value()) << vec_res.error().message();
+    EXPECT_GE(wrapped_seg->get_filter_calls_, 2u);
+    ASSERT_EQ(vec_res.value().size(), 9u);
+    for (const auto &doc : vec_res.value()) {
+      EXPECT_NE(doc->pk(), "pk_3");
+    }
+
+    // DocFilter constructed before the first delete must also observe it.
     ASSERT_TRUE(df.compute_filter().ok());
     EXPECT_TRUE(df.is_filtered(3));
     EXPECT_FALSE(df.is_filtered(2));
-
-    auto vec_res = NativeExecutor::recall_vector(seg, vec_qinfo, nullptr);
-    ASSERT_TRUE(vec_res.has_value()) << vec_res.error().message();
-    auto it = vec_res.value()->create_iterator();
-    size_t vec_count = 0;
-    for (; it && it->valid(); it->next()) {
-      EXPECT_NE(it->doc_id(), 3u);
-      ++vec_count;
-    }
-    EXPECT_EQ(vec_count, 9u);
   }
 }
 
@@ -5755,6 +5805,335 @@ TEST(PlanLifetimeTest, DocFilterOutOfBitmapAndInvertedMaxId) {
     EXPECT_EQ(df.callback_error().code(), StatusCode::INTERNAL_ERROR);
     EXPECT_NE(df.callback_error().message().find("Row outside forward bitmap"),
               std::string::npos);
+  }
+}
+
+TEST(PlanLifetimeTest, BfArrowFallbackBoundsBuffersAndReusesStateAcrossChunks) {
+  constexpr size_t kTotalRows = 10000;
+  constexpr size_t kBfCandidates = 9000;
+  constexpr size_t kOomThreshold = 1024;
+
+  class ChunkedFallbackSegment : public MockSegment {
+   public:
+    ChunkedFallbackSegment(size_t total_rows, InvertedColumnIndexer::Ptr inv)
+        : total_rows_(total_rows), inv_(std::move(inv)) {}
+
+    uint64_t doc_count_snapshot() const override {
+      return total_rows_;
+    }
+
+    InvertedColumnIndexer::Ptr get_scalar_indexer(
+        const std::string &) const override {
+      return inv_;
+    }
+
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &columns, bool) override {
+      ForwardReadState st;
+      st.num_rows = total_rows_;
+      std::vector<std::shared_ptr<arrow::Field>> fields;
+      for (const auto &c : columns) {
+        fields.push_back(arrow::field(c, arrow::int32()));
+      }
+      st.schema = arrow::schema(std::move(fields));
+      return st;  // view == nullptr forces Arrow-fetch fallback.
+    }
+
+    arrow::Result<TablePtr> fetch(
+        const std::vector<std::string> &columns,
+        const std::vector<int> &indices) const override {
+      fetch_sizes_.push_back(indices.size());
+      if (indices.size() > kOomThreshold) {
+        ++oom_count_;
+        return arrow::Status::OutOfMemory("simulated multirow pool refusal");
+      }
+      std::vector<std::shared_ptr<arrow::Field>> fields;
+      std::vector<std::shared_ptr<arrow::Array>> arrays;
+      for (const auto &c : columns) {
+        fields.push_back(arrow::field(c, arrow::int32()));
+        arrow::Int32Builder b;
+        ARROW_RETURN_NOT_OK(b.Reserve(static_cast<int64_t>(indices.size())));
+        for (int idx : indices) {
+          ARROW_RETURN_NOT_OK(b.Append(idx % 3 == 0 ? 1 : 0));
+        }
+        ARROW_ASSIGN_OR_RAISE(auto arr, b.Finish());
+        arrays.push_back(std::move(arr));
+      }
+      return arrow::Table::Make(arrow::schema(std::move(fields)),
+                                std::move(arrays));
+    }
+
+    mutable std::vector<size_t> fetch_sizes_;
+    mutable size_t oom_count_{0};
+
+   private:
+    size_t total_rows_;
+    InvertedColumnIndexer::Ptr inv_;
+  };
+
+  class RangeRoaringIndexer : public InvertedColumnIndexer {
+   public:
+    explicit RangeRoaringIndexer(uint32_t count)
+        : InvertedColumnIndexer(ctx_), count_(count) {}
+
+    InvertedSearchResult::Ptr search(const std::string &,
+                                     CompareOp) const override {
+      roaring_bitmap_t *rb = roaring_bitmap_create();
+      roaring_bitmap_add_range(rb, 0, count_);
+      return std::make_shared<InvertedSearchResult>(rb);
+    }
+
+   private:
+    RocksdbContext ctx_;
+    uint32_t count_;
+  };
+
+  auto inv = std::make_shared<RangeRoaringIndexer>(kBfCandidates);
+  auto seg = std::make_shared<ChunkedFallbackSegment>(kTotalRows, inv);
+  auto qinfo = std::make_shared<QueryInfo>();
+  auto inv_cond = std::make_shared<QueryRelNode>();
+  inv_cond->set_op(QueryNodeOp::Q_EQ);
+  auto lhs = std::make_shared<QueryIDNode>("tag");
+  lhs->set_op(QueryNodeOp::Q_ID);
+  auto rhs = std::make_shared<QueryConstantNode>("1");
+  rhs->set_op(QueryNodeOp::Q_INT_VALUE);
+  inv_cond->set_left(lhs);
+  inv_cond->set_right(rhs);
+  qinfo->set_invert_cond(inv_cond);
+  static const FieldSchema age_schema("age", DataType::INT32, false);
+  qinfo->add_forward_filter_schema_ptr("age", &age_schema);
+
+  auto expr =
+      std::make_unique<arrow::compute::Expression>(arrow::compute::greater(
+          arrow::compute::field_ref("age"), arrow::compute::literal(0)));
+  DocFilter df(seg, qinfo, std::move(expr), ForwardFilterMode::kPrecomputed);
+  ASSERT_TRUE(df.compute_filter(1.0f).ok());
+
+  auto bf_keys = df.get_bf_by_keys_and_update(1.0f);
+  ASSERT_TRUE(bf_keys.has_value());
+  ASSERT_EQ(bf_keys->size(), kBfCandidates / 3);
+  for (size_t i = 0; i < bf_keys->size(); ++i) {
+    EXPECT_EQ((*bf_keys)[i], i * 3);
+  }
+
+  // First outer chunk backs off 4096 -> 2048 -> 1024 (2 OOMs total); all
+  // subsequent outer chunks reuse the tightened 1024 cap without retrying.
+  ASSERT_FALSE(seg->fetch_sizes_.empty());
+  for (size_t sz : seg->fetch_sizes_) {
+    EXPECT_LE(sz, kMaxBfFetchBatchRows);
+  }
+  EXPECT_EQ(seg->oom_count_, 2u);
+  for (size_t i = 2; i < seg->fetch_sizes_.size(); ++i) {
+    EXPECT_LE(seg->fetch_sizes_[i], kOomThreshold);
+  }
+}
+
+TEST(PlanLifetimeTest, HighDeletionHeavyBatchPreFiltersLiveRows) {
+  // 1. Direct unit tests on extract_batch_selected_offsets():
+  //    verify 100%-deleted skip, 95%-deleted compaction with unreferenced
+  //    columns, 50%-deleted fallback, and fixed-width numeric bypass.
+  class CountingDelFilter final : public IndexFilter {
+   public:
+    explicit CountingDelFilter(std::function<bool(uint64_t)> pred)
+        : pred_(std::move(pred)) {}
+
+    bool is_filtered(uint64_t id) const override {
+      return pred_(id);
+    }
+
+    bool collect_unfiltered_offsets_bounded(
+        uint64_t base_row, size_t count, size_t max_live,
+        std::vector<uint32_t> *out_offsets) const override {
+      ++collect_calls_;
+      return IndexFilter::collect_unfiltered_offsets_bounded(
+          base_row, count, max_live, out_offsets);
+    }
+
+    mutable size_t collect_calls_{0};
+
+   private:
+    std::function<bool(uint64_t)> pred_;
+  };
+
+  constexpr int64_t kRows = 200;
+  arrow::StringBuilder text_b;
+  arrow::StringBuilder extra_b;
+  arrow::Int32Builder num_b;
+  for (int64_t i = 0; i < kRows; ++i) {
+    ASSERT_TRUE(
+        text_b.Append(i % 2 == 0 ? "prefix_needle_suffix" : "prefix_other")
+            .ok());
+    ASSERT_TRUE(extra_b.Append(std::string(256, 'z')).ok());
+    ASSERT_TRUE(num_b.Append(static_cast<int32_t>(i)).ok());
+  }
+  auto text_arr = text_b.Finish().ValueOrDie();
+  auto extra_arr = extra_b.Finish().ValueOrDie();
+  auto num_arr = num_b.Finish().ValueOrDie();
+  auto schema = arrow::schema({arrow::field("text", arrow::utf8()),
+                               arrow::field("extra", arrow::utf8()),
+                               arrow::field("num", arrow::int32())});
+  auto batch =
+      arrow::RecordBatch::Make(schema, kRows, {text_arr, extra_arr, num_arr});
+
+  auto like_unbound =
+      arrow::compute::call("match_like", {arrow::compute::field_ref("text")},
+                           arrow::compute::MatchSubstringOptions("%needle%"));
+  auto like_bound = bind_bool_filter_expr(like_unbound, *schema).value();
+  auto num_unbound = arrow::compute::greater_equal(
+      arrow::compute::field_ref("num"), arrow::compute::literal(100));
+  auto num_bound = bind_bool_filter_expr(num_unbound, *schema).value();
+
+  arrow::compute::ExecContext exec_ctx(arrow::default_memory_pool());
+  std::vector<uint32_t> offsets;
+
+  // 100% deleted heavy STRING batch -> skipped cleanly via pre-filter.
+  {
+    CountingDelFilter del([](uint64_t) { return true; });
+    ASSERT_TRUE(extract_batch_selected_offsets(*batch, 0, &like_bound,
+                                               &exec_ctx, &del, 100, &offsets)
+                    .ok());
+    EXPECT_EQ(del.collect_calls_, 1u);
+    EXPECT_TRUE(offsets.empty());
+  }
+
+  // 95% deleted heavy STRING batch (only multiples of 20 live: 0,20,...,180,
+  // all even so all match "%needle%"); verify max_take=4 and exact offsets.
+  {
+    CountingDelFilter del([](uint64_t id) { return (id % 20) != 0; });
+    ASSERT_TRUE(extract_batch_selected_offsets(*batch, 0, &like_bound,
+                                               &exec_ctx, &del, 4, &offsets)
+                    .ok());
+    EXPECT_EQ(del.collect_calls_, 1u);
+    EXPECT_EQ(offsets, (std::vector<uint32_t>{0, 20, 40, 60}));
+  }
+
+  // 50% deleted heavy STRING batch -> bounded collect aborts early & falls
+  // back to full-batch evaluation with exact results.
+  {
+    CountingDelFilter del([](uint64_t id) { return (id % 2) == 1; });
+    ASSERT_TRUE(extract_batch_selected_offsets(*batch, 0, &like_bound,
+                                               &exec_ctx, &del, 5, &offsets)
+                    .ok());
+    EXPECT_EQ(del.collect_calls_, 1u);
+    EXPECT_EQ(offsets, (std::vector<uint32_t>{0, 2, 4, 6, 8}));
+  }
+
+  // 95% deleted pure INT32 batch -> skips heavy-column pre-filter entirely.
+  {
+    CountingDelFilter del([](uint64_t id) { return (id % 20) != 0; });
+    ASSERT_TRUE(extract_batch_selected_offsets(*batch, 0, &num_bound, &exec_ctx,
+                                               &del, 10, &offsets)
+                    .ok());
+    EXPECT_EQ(del.collect_calls_, 0u);
+    EXPECT_EQ(offsets, (std::vector<uint32_t>{100, 120, 140, 160, 180}));
+  }
+
+  // 2. End-to-end real Collection verification on BOTH sealed IPC
+  //    (SealedDeletionFilter) and Parquet (SegmentIndexFilter) with 98% and
+  //    100% deletions.
+  for (bool enable_mmap : {true, false}) {
+    ScopedTempDir tmp(enable_mmap ? "high_del_ipc" : "high_del_parquet");
+    ASSERT_TRUE(tmp.ok());
+    const std::string col_path = tmp.path() + "/col";
+
+    CollectionSchema col_schema(
+        "high_del_col",
+        {
+            std::make_shared<FieldSchema>("keep", DataType::INT32, false),
+            std::make_shared<FieldSchema>("text", DataType::STRING, false),
+            std::make_shared<FieldSchema>("tags", DataType::ARRAY_INT32, false),
+        });
+    col_schema.set_max_doc_count_per_segment(5000);
+    auto created = Collection::CreateAndOpen(
+        col_path, col_schema,
+        CollectionOptions{false, enable_mmap, 64 * 1024 * 1024, 0});
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    auto col = created.value();
+
+    constexpr int kSealedDocs = 1500;
+    constexpr int kWritingDocs = 500;
+    const std::string pad(512, 'x');
+    auto make_docs = [&](int begin, int end) {
+      std::vector<Doc> docs;
+      docs.reserve(static_cast<size_t>(end - begin));
+      for (int i = begin; i < end; ++i) {
+        Doc d;
+        d.set_pk("pk_" + std::to_string(i));
+        const bool live = (i % 50 == 0);  // 2% live (98% deleted).
+        d.set<int32_t>("keep", live ? 1 : 0);
+        d.set<std::string>("text",
+                           pad + (live ? "_live_hit_end" : "_dead_end"));
+        d.set<std::vector<int32_t>>("tags",
+                                    live ? std::vector<int32_t>{10, 20, 30}
+                                         : std::vector<int32_t>{10, 20, 99});
+        docs.push_back(std::move(d));
+      }
+      return docs;
+    };
+    auto insert_range = [&](int begin, int end) {
+      constexpr int kBatch = 500;
+      for (int pos = begin; pos < end; pos += kBatch) {
+        auto chunk = make_docs(pos, std::min(end, pos + kBatch));
+        auto ins = col->insert(chunk);
+        ASSERT_TRUE(ins.has_value()) << ins.error().message();
+      }
+    };
+    // First segment sealed via optimize() (exercises SealedDeletionFilter on
+    // IPC and sealed Parquet path); second segment left unsealed (exercises
+    // SegmentIndexFilter).
+    insert_range(0, kSealedDocs);
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->optimize().ok());
+    insert_range(kSealedDocs, kSealedDocs + kWritingDocs);
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->delete_by_filter("keep = 0").ok());
+    ASSERT_TRUE(col->flush().ok());
+    ASSERT_TRUE(col->close().ok());
+
+    auto reopened =
+        Collection::Open(col_path, CollectionOptions{true, enable_mmap});
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    auto rcol = reopened.value();
+
+    auto run_q = [&](const std::string &filter, int topk) {
+      SearchQuery q;
+      q.topk_ = topk;
+      q.filter_ = filter;
+      q.output_fields_ = std::vector<std::string>{"keep"};
+      return rcol->query(q);
+    };
+
+    auto r0 = run_q("text like '%dead_end%'", 10);
+    ASSERT_TRUE(r0.has_value()) << r0.error().message();
+    EXPECT_EQ(r0->size(), 0u);
+
+    auto r1 = run_q("text like '%live_hit%'", 15);
+    ASSERT_TRUE(r1.has_value()) << r1.error().message();
+    EXPECT_EQ(r1->size(), 15u);
+
+    auto r2 = run_q("tags contain_all (10, 20, 30)", 100);
+    ASSERT_TRUE(r2.has_value()) << r2.error().message();
+    EXPECT_EQ(r2->size(), 40u);
+
+    auto r3 = run_q("tags contain_any (99)", 100);
+    ASSERT_TRUE(r3.has_value()) << r3.error().message();
+    EXPECT_EQ(r3->size(), 0u);
+
+    ASSERT_TRUE(rcol->close().ok());
+
+    // Delete remaining 2% (100% deleted) and verify clean 0-row return.
+    auto rw = Collection::Open(col_path, CollectionOptions{false, enable_mmap});
+    ASSERT_TRUE(rw.has_value()) << rw.error().message();
+    ASSERT_TRUE(rw.value()->delete_by_filter("keep = 1").ok());
+    ASSERT_TRUE(rw.value()->flush().ok());
+    SearchQuery q_all;
+    q_all.topk_ = 10;
+    q_all.filter_ = "text like '%live_hit%'";
+    q_all.output_fields_ = std::vector<std::string>{"keep"};
+    auto r_empty = rw.value()->query(q_all);
+    ASSERT_TRUE(r_empty.has_value()) << r_empty.error().message();
+    EXPECT_EQ(r_empty->size(), 0u);
+    ASSERT_TRUE(rw.value()->close().ok());
   }
 }
 

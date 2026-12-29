@@ -143,9 +143,12 @@ Status run_bounded_recall_windows(
   return Status::OK();
 }
 
+}  // namespace
+
 // Builds per-segment recall tasks for Vector or FTS queries via the shared
 // query-scoped SegmentPlanner.
-Result<std::vector<NativeExecutor::RecallTask>> build_ranked_recall_tasks(
+Result<std::vector<NativeExecutor::RecallTask>>
+NativeExecutor::build_ranked_recall_tasks(
     const CollectionSchema &schema, const std::vector<Segment::Ptr> &segments,
     const QueryInfo::Ptr &base_query_info, bool is_vector) {
   SegmentPlanner planner(schema, base_query_info, segments.size());
@@ -184,8 +187,6 @@ Result<std::vector<NativeExecutor::RecallTask>> build_ranked_recall_tasks(
   }
   return tasks;
 }
-
-}  // namespace
 
 Result<IndexResults::Ptr> NativeExecutor::recall_vector(
     const Segment::Ptr &segment, const QueryInfo::Ptr &query_info,

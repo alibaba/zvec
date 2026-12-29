@@ -98,6 +98,9 @@ class SegmentImpl : public Segment,
         : delete_store_(delete_store), impl_(impl) {}
 
     bool is_filtered(uint64_t id) const override;
+    bool collect_unfiltered_offsets_bounded(
+        uint64_t base_row, size_t count, size_t max_live,
+        std::vector<uint32_t> *out_offsets) const override;
 
    private:
     DeleteStore::Ptr delete_store_;
@@ -718,6 +721,57 @@ bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
     return true;
   }
   return false;
+}
+
+bool SegmentImpl::SegmentIndexFilter::collect_unfiltered_offsets_bounded(
+    uint64_t base_row, size_t count, size_t max_live,
+    std::vector<uint32_t> *out_offsets) const {
+  out_offsets->clear();
+  auto impl = impl_.lock();
+  if (!impl || !delete_store_ || delete_store_->empty()) {
+    if (count > max_live) return false;
+    out_offsets->resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      (*out_offsets)[i] = static_cast<uint32_t>(i);
+    }
+    return true;
+  }
+
+  // Copy local->global doc IDs in small stack chunks under the leaf
+  // `doc_ids_mtx_` lock (never nested with DeleteStore's lock), then test the
+  // chunk under a single shared DeleteStore lock.
+  constexpr size_t kChunk = 256;
+  uint64_t gids[kChunk];
+  bool valid[kChunk];
+  bool within_bound = true;
+  for (size_t pos = 0; pos < count && within_bound; pos += kChunk) {
+    const size_t n = std::min(kChunk, count - pos);
+    {
+      std::shared_lock<std::shared_mutex> lock(impl->doc_ids_mtx_);
+      const size_t total = impl->doc_ids_.size();
+      for (size_t i = 0; i < n; ++i) {
+        const uint64_t row = base_row + static_cast<uint64_t>(pos + i);
+        if (row < total) {
+          gids[i] = impl->doc_ids_[static_cast<size_t>(row)];
+          valid[i] = true;
+        } else {
+          valid[i] = false;
+        }
+      }
+    }
+    delete_store_->with_read_lock([&](const auto &is_deleted) {
+      for (size_t i = 0; i < n; ++i) {
+        if (!valid[i] || !is_deleted(gids[i])) {
+          if (out_offsets->size() >= max_live) {
+            within_bound = false;
+            return;
+          }
+          out_offsets->push_back(static_cast<uint32_t>(pos + i));
+        }
+      }
+    });
+  }
+  return within_bound;
 }
 
 Status SegmentImpl::Open(const SegmentOptions &options) {
@@ -4366,6 +4420,61 @@ class SealedDeletionFilter final : public IndexFilter {
     const auto doc_id = reinterpret_cast<const uint64_t *>(
         span.values)[span.offset + location->offset];
     return delete_store_->is_deleted(doc_id);
+  }
+
+  bool collect_unfiltered_offsets_bounded(
+      uint64_t base_row, size_t count, size_t max_live,
+      std::vector<uint32_t> *out_offsets) const override {
+    out_offsets->clear();
+    if (!delete_store_ || delete_store_->empty()) {
+      if (count > max_live) return false;
+      out_offsets->resize(count);
+      for (size_t i = 0; i < count; ++i) {
+        (*out_offsets)[i] = static_cast<uint32_t>(i);
+      }
+      return true;
+    }
+
+    bool within_bound = true;
+    delete_store_->with_read_lock([&](const auto &is_deleted) {
+      const auto &spans = doc_ids_->spans();
+      const auto &arrays = doc_ids_->arrays();
+      size_t pos = 0;
+      while (pos < count) {
+        const auto loc =
+            doc_ids_->locate(base_row + static_cast<uint64_t>(pos));
+        if (!loc) {
+          // Unknown rows are not filtered, matching is_filtered().
+          const size_t remaining = count - pos;
+          if (out_offsets->size() + remaining > max_live) {
+            within_bound = false;
+            return;
+          }
+          for (; pos < count; ++pos) {
+            out_offsets->push_back(static_cast<uint32_t>(pos));
+          }
+          return;
+        }
+        const auto &span = spans[static_cast<size_t>(loc->chunk_index)];
+        const int64_t chunk_len =
+            arrays[static_cast<size_t>(loc->chunk_index)]->length();
+        const size_t avail = static_cast<size_t>(chunk_len - loc->offset);
+        const size_t take = std::min(count - pos, avail);
+        const auto *ids = reinterpret_cast<const uint64_t *>(span.values) +
+                          span.offset + loc->offset;
+        for (size_t j = 0; j < take; ++j) {
+          if (!is_deleted(ids[j])) {
+            if (out_offsets->size() >= max_live) {
+              within_bound = false;
+              return;
+            }
+            out_offsets->push_back(static_cast<uint32_t>(pos + j));
+          }
+        }
+        pos += take;
+      }
+    });
+    return within_bound;
   }
 
  private:
