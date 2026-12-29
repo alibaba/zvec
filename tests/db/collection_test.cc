@@ -38,7 +38,9 @@
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <arrow/acero/api.h>
+#include <arrow/array/builder_primitive.h>
 #include <arrow/compute/initialize.h>
+#include <arrow/table.h>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -3537,7 +3539,8 @@ TEST_F(CollectionTest, Feature_Optimize_Cancel) {
     // neither queue a replacement build nor disarm cancellation.
     auto duplicate = collection_->optimize();
     ASSERT_EQ(duplicate.code(), StatusCode::FAILED_PRECONDITION);
-    EXPECT_NE(duplicate.message().find("already in progress"), std::string::npos);
+    EXPECT_NE(duplicate.message().find("already in progress"),
+              std::string::npos);
     ASSERT_NO_FATAL_FAILURE(check_search());
     if (merge) {
       ASSERT_NO_FATAL_FAILURE(

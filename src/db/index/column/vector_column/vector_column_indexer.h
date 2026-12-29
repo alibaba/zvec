@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
+#include <memory>
 #include <string>
 #include <utility>
 #include <variant>
 #include <ailego/parallel/lock.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/ailego/utility/string_helper.h>
-#include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_param.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
@@ -97,9 +97,7 @@ class VectorColumnIndexer {
   // Result<VectorDataset> BatchFetch(const std::vector<uint32_t> &doc_ids)
   // const;
 
-  core::IndexProvider::Pointer create_index_provider() const {
-    return index->create_index_provider();
-  }
+  core::IndexProvider::Pointer create_index_provider() const;
 
  public:
   std::string index_file_path() const {
@@ -110,16 +108,11 @@ class VectorColumnIndexer {
     return field_schema_;
   }
 
-  size_t doc_count() const {
-    if (index == nullptr) {
-      return -1;
-    }
-    return index->get_doc_count();
-  }
+  size_t doc_count() const;
 
   //! Debug-only accessor for the underlying core_interface Index.
   //! Intended for introspection/testing; not part of the stable API.
-  core_interface::Index::Pointer debug_get_index() const {
+  std::shared_ptr<core_interface::Index> debug_get_index() const {
     return index;
   }
 
@@ -138,7 +131,7 @@ class VectorColumnIndexer {
 
  protected:
   friend ProximaEngineHelper;
-  core_interface::Index::Pointer index;
+  std::shared_ptr<core_interface::Index> index;
   FieldSchema field_schema_{};
   std::string index_file_path_{};
 

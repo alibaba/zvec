@@ -14,9 +14,15 @@
 
 #include "utils.h"
 #include <cstdint>
+#include <iostream>
 #include <memory>
 #include <vector>
+#include <arrow/api.h>
+#include <arrow/io/file.h>
+#include <arrow/ipc/writer.h>
+#include <parquet/arrow/writer.h>
 #include <zvec/ailego/logger/logger.h>
+#include "db/index/segment/segment.h"
 #include "zvec/db/collection.h"
 #include "zvec/db/doc.h"
 #include "zvec/db/index_params.h"

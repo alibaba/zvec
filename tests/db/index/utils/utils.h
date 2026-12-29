@@ -13,28 +13,30 @@
 // limitations under the License.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
-#include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
-#include <arrow/array/array_binary.h>
-#include <arrow/io/file.h>
-#include <arrow/ipc/reader.h>
-#include <arrow/ipc/writer.h>
-#include <arrow/pretty_print.h>
-#include <arrow/result.h>
-#include <arrow/table.h>
-#include <gtest/gtest.h>
-#include <parquet/arrow/writer.h>
+#include <utility>
+#include <vector>
+#include <arrow/status.h>
 #include "db/common/constants.h"
 #include "db/common/typedef.h"
 #include "db/index/common/meta.h"
-#include "db/index/segment/segment.h"
-#include "db/index/storage/store_helper.h"
 #include "zvec/db/collection.h"
 #include "zvec/db/doc.h"
+#include "zvec/db/options.h"
 #include "zvec/db/schema.h"
 #include "zvec/db/type.h"
+
+namespace zvec {
+class DeleteStore;
+class IDMap;
+class Segment;
+class VersionManager;
+}  // namespace zvec
 
 namespace zvec::test {
 
@@ -176,7 +178,7 @@ class TestHelper {
   static Doc CreateDocNull(const uint64_t doc_id,
                            const CollectionSchema &schema, std::string pk = "");
 
-  static Status SegmentInsertDoc(const Segment::Ptr &segment,
+  static Status SegmentInsertDoc(const std::shared_ptr<Segment> &segment,
                                  const CollectionSchema &schema,
                                  const uint64_t start_doc_id,
                                  const uint64_t end_doc_id,
@@ -194,13 +196,14 @@ class TestHelper {
                                     const uint64_t end_doc_id,
                                     bool nullable = false, bool batch = false);
 
-  static Segment::Ptr CreateSegmentWithDoc(
+  static std::shared_ptr<Segment> CreateSegmentWithDoc(
       const std::string &col_path, const CollectionSchema &schema,
-      SegmentID segment_id, uint64_t min_doc_id, const IDMap::Ptr &id_map,
-      const DeleteStore::Ptr &delete_store,
-      const VersionManager::Ptr &version_manager, const SegmentOptions &options,
-      uint64_t start_doc_id, uint32_t doc_count, bool nullable = false,
-      bool upsert = false);
+      SegmentID segment_id, uint64_t min_doc_id,
+      const std::shared_ptr<IDMap> &id_map,
+      const std::shared_ptr<DeleteStore> &delete_store,
+      const std::shared_ptr<VersionManager> &version_manager,
+      const SegmentOptions &options, uint64_t start_doc_id, uint32_t doc_count,
+      bool nullable = false, bool upsert = false);
 
   static Collection::Ptr CreateCollectionWithDoc(
       const std::string &path, const CollectionSchema &schema,

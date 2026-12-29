@@ -44,6 +44,7 @@
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_meta.h"
 #include "zvec/core/framework/index_reformer.h"
+#include "zvec/core/interface/index.h"
 
 namespace zvec {
 

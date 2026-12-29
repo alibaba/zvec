@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "vector_column_indexer.h"
 #include <zvec/ailego/pattern/expected.hpp>
+#include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/db/status.h>
 #include "engine_helper.hpp"
@@ -231,6 +232,18 @@ Status VectorColumnIndexer::search_internal_ids(
       *this, engine_vector_data.value(), query_params.query_params,
       query_params.topk, query_params.filter, reference_indexer, output_ids,
       output_scores);
+}
+
+core::IndexProvider::Pointer VectorColumnIndexer::create_index_provider()
+    const {
+  return index->create_index_provider();
+}
+
+size_t VectorColumnIndexer::doc_count() const {
+  if (index == nullptr) {
+    return -1;
+  }
+  return index->get_doc_count();
 }
 
 }  // namespace zvec

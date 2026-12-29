@@ -15,14 +15,15 @@
 
 #include "db/index/segment/sql_expr_parser.h"
 #include <arrow/array.h>
+#include <arrow/builder.h>
 #include <arrow/compute/api.h>
+#include <arrow/compute/initialize.h>
 #include <arrow/memory_pool.h>
 #include <arrow/record_batch.h>
 #include <arrow/result.h>
 #include <arrow/table.h>
 #include <arrow/testing/gtest_util.h>
 #include <gtest/gtest.h>
-#include "utils/utils.h"
 
 using namespace arrow;
 using namespace zvec;

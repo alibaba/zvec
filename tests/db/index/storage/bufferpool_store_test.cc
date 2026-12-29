@@ -35,12 +35,14 @@
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
 #include <zvec/db/doc.h>
+#include "db/common/file_helper.h"
 #include "db/index/segment/column_merging_reader.h"
 #include "db/index/storage/bufferpool_forward_store.h"
 #include "db/index/storage/lazy_record_batch_reader.h"
 #include "db/index/storage/parquet_buffer_pool.h"
 #include "db/index/storage/parquet_memory_pool.h"
 #include "db/index/storage/selected_rows_plan.h"
+#include "db/index/storage/store_helper.h"
 #include "utils/utils.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 

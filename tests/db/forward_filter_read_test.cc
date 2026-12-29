@@ -27,9 +27,13 @@
 #include <thread>
 #include <vector>
 #include <arrow/compute/api.h>
+#include <arrow/io/file.h>
+#include <arrow/ipc/writer.h>
 #include <gtest/gtest.h>
+#include <parquet/arrow/writer.h>
 #include <zvec/db/config.h>
 #include "db/common/file_helper.h"
+#include "db/index/segment/segment.h"
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/doc_filter.h"
 #include "db/sqlengine/planner/ops/contain_op.h"
