@@ -970,6 +970,52 @@ TEST_F(CollectionTest, Feature_Insert_General) {
   }
 }
 
+TEST_F(CollectionTest, OptimizeBudgetsNullBitmapBeforeFirstFlush) {
+  options_ = CollectionOptions{false, false, DEFAULT_MAX_BUFFER_SIZE};
+  auto schema = make_schema("inverted_null_budget");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "tag", DataType::INT32, true,
+                      std::make_shared<InvertIndexParams>(false)))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < 1024; ++i) {
+    docs.push_back(make_doc(std::to_string(i), i));
+    if (i % 2) {
+      ASSERT_TRUE(docs.back().set<int32_t>("tag", i));
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), docs.size()));
+
+  // The first flush serializes 512 alternating NULLs before seal() runs.
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  for (int i = 0; i < 4; ++i) {
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  }
+  ASSERT_GT(pool.available(), 512u);
+  const auto pressure = pool.available() - 512;
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto refused = collection_->optimize();
+  pool.release_external(pressure);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, refused.code())
+      << refused.message();
+  EXPECT_NE(std::string::npos, refused.message().find("inverted null bitmap"))
+      << refused.message();
+
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  SearchQuery query;
+  query.filter_ = "tag IS NULL";
+  query.topk_ = 1024;
+  auto result = collection_->query(query);
+  ASSERT_TRUE(result) << result.error().message();
+  ASSERT_EQ(512u, result->size());
+  for (const auto &doc : *result) {
+    EXPECT_EQ(0, doc->get_ref<int32_t>("value") % 2);
+  }
+}
+
 TEST_F(CollectionTest, InvertedWriteRefusalLeavesWalAndPreviousRowIntact) {
   options_ = CollectionOptions{false, false, DEFAULT_MAX_BUFFER_SIZE};
   auto schema = make_schema("inverted_budget");

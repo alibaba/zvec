@@ -144,6 +144,30 @@ class InvertedBuildBudgetTest : public testing::Test {
   InvertedIndexer::Ptr index;
 };
 
+TEST_F(InvertedBuildBudgetTest, NullBitmapFlushReleasesBudgetBeforeSeal) {
+  auto column = (*index)["tags"];
+  for (uint32_t id = 0; id < 4096; id += 2) {
+    ASSERT_TRUE(column->insert_null(id).ok());
+  }
+  ailego::MemoryReservation pressure;
+  pressure.add(pool.available() - 1024);
+  const auto before = pool.external_used();
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, index->flush(true).code());
+  EXPECT_EQ(before, pool.external_used());
+  EXPECT_FALSE(column->is_sealed());
+  ASSERT_TRUE(index->flush(false).ok());
+  EXPECT_EQ(before, pool.external_used());
+
+  // 9 KiB fits the seal reservation, but not a second copy of the NULL bitmap.
+  pressure.retain_at_most(pressure.bytes() - 8192);
+  const auto remaining = pool.external_used();
+  ASSERT_TRUE(index->flush(true).ok());
+  EXPECT_EQ(remaining, pool.external_used());
+  ASSERT_TRUE(index->seal({"tags"}, nullptr, true).ok());
+  EXPECT_EQ(remaining, pool.external_used());
+  EXPECT_EQ(2048u, column->search_null()->count());
+}
+
 TEST_F(InvertedBuildBudgetTest, SealPressureKeepsEveryColumnWritable) {
   auto column = (*index)["tags"];
   auto price = (*index)["price"];

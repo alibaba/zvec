@@ -323,7 +323,7 @@ Status SegmentHelper::ReduceScalar(
   output_block_metas->push_back(forward_meta);
 
   if (invert_indexer) {
-    auto s = invert_indexer->flush();
+    auto s = invert_indexer->flush(forward_use_parquet);
     CHECK_RETURN_STATUS(s);
 
     s = invert_indexer->seal({}, stop_flag, forward_use_parquet);

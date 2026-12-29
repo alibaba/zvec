@@ -190,7 +190,7 @@ class InvertedColumnIndexer {
    * \brief Serialize special values, e.g., null-value bitmap and max doc id
    * \return Status indicating success or failure of the serialization
    */
-  Status flush_special_values();
+  Status flush_special_values(bool budgeted = false);
 
 
   /*!

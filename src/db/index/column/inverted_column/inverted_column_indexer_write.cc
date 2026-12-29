@@ -14,6 +14,7 @@
 
 
 #include <ailego/pattern/defer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/encoding/json.h>
 #include "inverted_codec.h"
 #include "inverted_column_indexer.h"
@@ -196,13 +197,23 @@ Status InvertedColumnIndexer::insert_null(uint32_t id) {
 }
 
 
-Status InvertedColumnIndexer::flush_special_values() {
+Status InvertedColumnIndexer::flush_special_values(bool budgeted) {
   if (read_only_) {
     return Status::PermissionDenied();
   }
 
+  ailego::MemoryReservation workspace;
   std::string value;
   if (null_bitmap_.cardinality() != 0) {
+    // A standalone flush can precede seal(), which has its own reservation.
+    if (budgeted) {
+      try {
+        workspace.add(null_bitmap_.storage_size_in_bytes());
+      } catch (const std::bad_alloc &) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "Insufficient inverted null bitmap budget");
+      }
+    }
     if (!null_bitmap_.serialize(&value).ok()) {
       LOG_ERROR("Failed to serialize null bitmap");
       return Status::InternalError();

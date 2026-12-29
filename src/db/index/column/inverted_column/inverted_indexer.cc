@@ -91,12 +91,12 @@ Status InvertedIndexer::open(bool create_dir_if_missing, bool read_only) {
 }
 
 
-Status InvertedIndexer::flush() {
+Status InvertedIndexer::flush(bool budgeted) {
   for (auto &[_, indexer] : indexers_) {
     if (indexer->is_sealed()) {
       continue;
     }
-    if (auto status = indexer->flush_special_values(); !status.ok()) {
+    if (auto status = indexer->flush_special_values(budgeted); !status.ok()) {
       LOG_ERROR("Failed to flush %s", indexer->id().c_str());
       return status;
     }

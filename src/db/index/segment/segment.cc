@@ -3434,7 +3434,7 @@ Status SegmentImpl::flush_unsafe() {
 
   // flush scalar indexer
   if (invert_indexers_) {
-    s = invert_indexers_->flush();
+    s = invert_indexers_->flush(!options_.enable_mmap_);
     CHECK_RETURN_STATUS(s);
   }
 

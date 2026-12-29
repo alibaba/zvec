@@ -73,7 +73,7 @@ class InvertedIndexer {
   }
 
 
-  Status flush();
+  Status flush(bool budgeted = false);
 
   Status create_snapshot(const std::string &snapshot_dir);
 
