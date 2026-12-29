@@ -29,6 +29,7 @@
 #include <zvec/db/status.h>
 #include "base_forward_store.h"
 #include "chunked_file_writer.h"
+#include "forward_write_buffer.h"
 #include "store_helper.h"
 
 namespace zvec {
@@ -140,8 +141,8 @@ class MemForwardStore : public BaseForwardStore {
     // Hold the store lock through publication. Destroy buffers before unlock.
     std::unique_lock<std::shared_mutex> lock;
     ailego::MemoryReservation memory;
-    Doc doc;
-    RecordBatchPtr batch;
+    detail::ForwardWriteBuffer<Doc>::PendingPush doc;
+    detail::ForwardWriteBuffer<RecordBatchPtr>::PendingPush batch;
     size_t cache_bytes{0};
     size_t batch_bytes{0};
     size_t group_bound{0};
@@ -222,10 +223,10 @@ class MemForwardStore : public BaseForwardStore {
 
   /// Cache of documents waiting to be flushed
   ailego::MemoryReservation cache_memory_;
-  ailego::ConditionalBudgetedVector<Doc> cache_;
+  detail::ForwardWriteBuffer<Doc> cache_;
 
   /// Batches of data that have been flushed
-  ailego::ConditionalBudgetedVector<RecordBatchPtr> batches_;
+  detail::ForwardWriteBuffer<RecordBatchPtr> batches_;
 
   /// Collection schema
   std::shared_ptr<CollectionSchema> schema_;

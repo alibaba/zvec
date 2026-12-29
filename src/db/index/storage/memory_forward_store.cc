@@ -54,10 +54,8 @@ MemForwardStore::MemForwardStore(
     const std::shared_ptr<CollectionSchema> &collection_schema,
     const std::string &path, const FileFormat format,
     const uint32_t max_buffer_size)
-    : cache_(ailego::ConditionalBudgetedAllocator<Doc>(format ==
-                                                       FileFormat::PARQUET)),
-      batches_(ailego::ConditionalBudgetedAllocator<RecordBatchPtr>(
-          format == FileFormat::PARQUET)),
+    : cache_(format == FileFormat::PARQUET),
+      batches_(format == FileFormat::PARQUET),
       schema_(collection_schema),
       path_(path),
       format_(format),
@@ -66,9 +64,7 @@ MemForwardStore::MemForwardStore(
               ? std::min<size_t>(max_buffer_size / 100,
                                  detail::ParquetWriteOptions::target_bytes())
               : max_buffer_size / 100),
-      max_buffer_size_(max_buffer_size) {
-  if (format_ == FileFormat::IPC) cache_.reserve(128);
-}
+      max_buffer_size_(max_buffer_size) {}
 
 Status MemForwardStore::open() {
   arrow::FieldVector fields;
@@ -79,6 +75,12 @@ Status MemForwardStore::open() {
   }
   physic_schema_ = arrow::schema(fields);
   if (format_ == FileFormat::PARQUET) {
+    try {
+      cache_.reserve_directory(detail::ParquetWriteOptions::kMaxRows);
+    } catch (const std::bad_alloc &) {
+      return Status(StatusCode::RESOURCE_EXHAUSTED,
+                    "Insufficient memory for forward cache directory");
+    }
     row_width_ = variable_columns_ = group_footer_bytes_ = 0;
     for (const auto &field : fields) {
       // The wire size covers variable payloads, but a missing field still
@@ -233,6 +235,7 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
   if (prepared->cache_bytes < max_cache_size_ &&
       (format_ != FileFormat::PARQUET ||
        cache_.size() + 1 < detail::ParquetWriteOptions::kMaxRows)) {
+    auto &cached = cache_.prepare_push(prepared->doc);
     if (format_ == FileFormat::PARQUET) {
       // The vector allocator charges the Doc slots. Charge the projected
       // fields separately, including nodes omitted by memory_usage().
@@ -244,25 +247,22 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
       const size_t payload = payload_bytes(doc);
       detail::reclaim_parquet_budget(payload);
       prepared->memory.add_for_allocation<false>(payload, [&] {
-        prepared->doc.set_pk(doc.pk_ref());
-        prepared->doc.set_score(doc.score());
-        prepared->doc.set_operator(doc.get_operator());
+        cached.set_pk(doc.pk_ref());
+        cached.set_score(doc.score());
+        cached.set_operator(doc.get_operator());
         for (size_t i = 2; i < fields.size(); ++i) {
           const auto it = doc.fields_.find(fields[i]->name());
-          if (it != doc.fields_.end()) prepared->doc.fields_.insert(*it);
+          if (it != doc.fields_.end()) cached.fields_.insert(*it);
         }
       });
-      prepared->memory.retain_at_most(payload_bytes(prepared->doc));
+      prepared->memory.retain_at_most(payload_bytes(cached));
     } else {
-      prepared->doc = doc;
+      cached = doc;
     }
-    prepared->doc.set_doc_id(doc_id);
-    if (cache_.size() == cache_.capacity())
-      cache_.reserve(std::max(cache_.size() + 1, cache_.capacity() * 2));
+    cached.set_doc_id(doc_id);
     return prepared;
   }
-  if (batches_.size() == batches_.capacity())
-    batches_.reserve(std::max(batches_.size() + 1, batches_.capacity() * 2));
+  auto &batch = batches_.prepare_push(prepared->batch);
   auto rb_builder = create_builder(/*writing=*/true);
   auto status = convert_to_builder(rb_builder, &doc, /*writing=*/true);
   if (status.ok()) status = append_doc_to_builder(doc, rb_builder, doc_id);
@@ -270,9 +270,9 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
   auto result = rb_builder->Flush(false);
   if (!result.ok())
     return tl::make_unexpected(ForwardWriteFailure(result.status()));
-  prepared->batch = std::move(result).ValueOrDie();
+  batch = std::move(result).ValueOrDie();
   if (format_ == FileFormat::PARQUET) {
-    auto groups = detail::ParquetEncoder::group_bound(prepared->batch);
+    auto groups = detail::ParquetEncoder::group_bound(batch);
     if (!groups.ok())
       return tl::make_unexpected(ForwardWriteFailure(groups.status()));
     prepared->group_bound = *groups;
@@ -281,8 +281,8 @@ Result<MemForwardStore::Pending> MemForwardStore::prepare_insert(
       format_ == FileFormat::PARQUET &&
       bytes + row_width_ > detail::ParquetWriteOptions::target_bytes();
   prepared->batch_bytes = format_ == FileFormat::PARQUET
-                              ? arrow::util::TotalBufferSize(*prepared->batch)
-                              : MemorySize(*prepared->batch);
+                              ? arrow::util::TotalBufferSize(*batch)
+                              : MemorySize(*batch);
   if (prepared->batch_bytes >
       std::numeric_limits<size_t>::max() - total_rb_bytes_)
     throw std::bad_alloc();
@@ -356,7 +356,7 @@ Status MemForwardStore::check_flush_workspace(
   detail::ParquetEncoder trial;
   auto status = trial.open(std::make_shared<arrow::io::MockOutputStream>(),
                            *physic_schema_);
-  if (status.ok()) status = trial.write(row->batch);
+  if (status.ok()) status = trial.write(row->batch.value());
   if (status.ok()) status = trial.check_close();
   return status.ok() ? Status::OK() : ForwardWriteFailure(status);
 } catch (const std::bad_alloc &) {
@@ -369,12 +369,12 @@ void MemForwardStore::commit_insert(Pending prepared) {
     oversized_ |= prepared->oversized;
     group_bound_ += prepared->group_bound;
     total_rb_bytes_ += prepared->batch_bytes;
-    batches_.push_back(std::move(prepared->batch));
+    batches_.commit_push(prepared->batch);
     cache_.clear();
     cache_memory_.retain_at_most(0);
     total_cache_bytes_ = 0;
   } else {
-    cache_.emplace_back(std::move(prepared->doc));
+    cache_.commit_push(prepared->doc);
     cache_memory_.absorb(std::move(prepared->memory));
     total_cache_bytes_ = prepared->cache_bytes;
   }

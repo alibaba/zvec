@@ -2329,6 +2329,45 @@ TEST_P(ParquetReadBudgetTest, RejectedFirstRowAllowsDeleteOnlyFlushAndDdl) {
   EXPECT_EQ(rows->at("second")->get<int32_t>("extra"), 8);
 }
 
+TEST_P(ParquetReadBudgetTest, BatchGrowthCanFailOrBeCancelledBeforeCommit) {
+  GlobalResource::Instance().initialize();
+  using Buffer = detail::ForwardWriteBuffer<RecordBatchPtr>;
+  Buffer batches(/*budgeted=*/true);
+  auto batch = arrow::RecordBatch::Make(arrow::schema(arrow::FieldVector{}), 0,
+                                        arrow::ArrayVector{});
+  for (int i = 0; i < 64; ++i) batches.push_back(batch);
+  const auto *first = &batches[0];
+  {
+    Buffer::PendingPush cancelled;
+    batches.prepare_push(cancelled) = batch;
+    EXPECT_EQ(batches.size(), 64u);
+    EXPECT_EQ(&batches[0], first);
+  }
+  // A cancelled append must restore the old directory. The next attempt
+  // can afford the chunk alone, so allocating the new directory must fail.
+  {
+    Pressure pressure(
+        ailego::BudgetedAllocator<RecordBatchPtr>::charge_bytes(64));
+    ASSERT_TRUE(pressure.active());
+    EXPECT_THROW(batches.push_back(std::move(batch)), std::bad_alloc);
+  }
+  ASSERT_NE(batch, nullptr);
+  ASSERT_EQ(batches.size(), 64u);
+  EXPECT_EQ(batches[0], batch);
+  Buffer::PendingPush pending;
+  batches.prepare_push(pending) = batch;
+  {
+    Pressure pressure(0);
+    ASSERT_TRUE(pressure.active());
+    batches.commit_push(pending);
+  }
+  ASSERT_EQ(batches.size(), 65u);
+  EXPECT_EQ(&batches[0], first);
+  EXPECT_EQ(batches[64], batch);
+  batches.clear();
+  EXPECT_EQ(batch.use_count(), 1);
+}
+
 TEST_P(ParquetReadBudgetTest, RetainedBatchesSurviveInterruptedEncoding) {
   auto schema = std::make_shared<CollectionSchema>(write_schema());
   const auto file = path_ + ".parquet";
@@ -2793,6 +2832,55 @@ TEST_P(ParquetReadBudgetTest, AutoFlushRejectsWritesBeforeUnrecoverableWal) {
   ASSERT_TRUE(rows.has_value()) << rows.error().message();
   ASSERT_NE(rows->at("second"), nullptr);
   EXPECT_EQ(rows->at("second")->get<int32_t>("value"), 43);
+}
+
+TEST_P(ParquetReadBudgetTest, RejectedCacheGrowthKeepsPrefixFlushable) {
+  constexpr int kRows = 1024;
+  for (bool attempt : {false, true}) {
+    SCOPED_TRACE(attempt);
+    ASSERT_NO_FATAL_FAILURE(open_buffered(write_schema()));
+    std::vector<Doc> docs(kRows);
+    for (int i = 0; i < kRows; ++i) {
+      docs[i].set_pk("row" + std::to_string(i));
+      docs[i].set<std::string>("label", std::string(192, 'X'));
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    ASSERT_TRUE(collection_->sync_wal().ok());
+    const auto wal = FileHelper::MakeWalPath(path_, 0, 0);
+    const auto bytes = std::filesystem::file_size(wal);
+    {
+      // Enough to flush this prefix unless a rejected append retains
+      // another 1024 Doc slots in the live store.
+      Pressure pressure(272 << 10);
+      ASSERT_TRUE(pressure.active());
+      if (attempt) {
+        std::vector<Doc> next(1);
+        next.front().set_pk("next");
+        next.front().set<std::string>("label", "new");
+        auto result = collection_->insert(next);
+        ASSERT_TRUE(result.has_value()) << result.error().message();
+        ASSERT_EQ(result->size(), 1u);
+        ASSERT_EQ(result->front().code(), StatusCode::RESOURCE_EXHAUSTED);
+        EXPECT_EQ(std::filesystem::file_size(wal), bytes);
+      }
+      auto flushed = collection_->flush();
+      ASSERT_TRUE(flushed.ok()) << flushed.message();
+    }
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    auto rows =
+        collection_->fetch({"row0", "row63", "row64", "row1023", "next"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    for (int i : {0, 63, 64, 1023}) {
+      const auto &row = rows->at("row" + std::to_string(i));
+      ASSERT_NE(row, nullptr);
+      EXPECT_EQ(row->doc_id(), i);
+      EXPECT_EQ(row->get_ref<std::string>("label"), std::string(192, 'X'));
+    }
+    EXPECT_TRUE(!rows->count("next") || !rows->at("next"));
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+    FileHelper::RemoveDirectory(path_);
+  }
 }
 
 TEST_P(ParquetReadBudgetTest, StagedDocIdGrowthPreservesFlushHeadroom) {
