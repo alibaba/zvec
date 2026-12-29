@@ -141,6 +141,67 @@ TEST_F(InvertedReadBudgetTest, PressurePropagatesAndRetrySucceeds) {
   EXPECT_TRUE((*retry)->contains(0));
 }
 
+TEST_F(InvertedReadBudgetTest, LongStringLookupsBudgetTemporaryKeys) {
+  const FieldSchema field{"name", DataType::STRING, false,
+                          std::make_shared<InvertIndexParams>(false, true)};
+  ASSERT_TRUE(segment->index->create_column_indexer(field).ok());
+  constexpr size_t length = 1u << 20;
+  const std::string key(length, 'x');
+  ASSERT_TRUE((*segment->index)["name"]->insert(0, key).ok());
+  InvertSearch search(segment.get());
+  // EQ holds text and key. IN holds two inputs and one key. Suffix LIKE
+  // also materializes a substring and its reversal.
+  struct Lookup {
+    QueryNodeOp op;
+    size_t peak;
+  };
+  for (auto [op, peak] : {Lookup{QueryNodeOp::Q_EQ, 2 * length},
+                          Lookup{QueryNodeOp::Q_IN, 3 * length},
+                          Lookup{QueryNodeOp::Q_LIKE, 4 * length}}) {
+    auto cond = std::make_shared<QueryRelNode>();
+    cond->set_op(op);
+    SCOPED_TRACE(cond->op_name());
+    auto id = std::make_shared<QueryIDNode>("name");
+    id->set_op(QueryNodeOp::Q_ID);
+    cond->set_left(id);
+    auto value = std::make_shared<QueryConstantNode>(
+        op == QueryNodeOp::Q_LIKE ? "%" + key : key);
+    if (op != QueryNodeOp::Q_IN) {
+      cond->set_right(value);
+    } else {
+      auto list = std::make_shared<QueryListNode>();
+      list->add_value_expr(value);
+      list->add_value_expr(
+          std::make_shared<QueryConstantNode>(std::string(length, 'y')));
+      cond->set_right(list);
+    }
+
+    // Leave the lookup half a key short of its peak.
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.available() - (peak - length / 2));
+    const auto before = pool.external_used();
+    {
+      auto result = search.exec_invert_cond_tree(cond.get());
+      ASSERT_FALSE(result);
+      EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, result.error().code());
+    }
+    EXPECT_EQ(before, pool.external_used());
+    segment->buffered = false;
+    auto mmap = search.exec_invert_cond_tree(cond.get());
+    ASSERT_TRUE(mmap);
+    EXPECT_TRUE((*mmap)->contains(0));
+    EXPECT_EQ(before, pool.external_used());
+    segment->buffered = true;
+
+    // IN streams lookups, so one additional key must suffice for both terms.
+    pressure.retain_at_most(pressure.bytes() - length);
+    auto retry = search.exec_invert_cond_tree(cond.get());
+    ASSERT_TRUE(retry);
+    EXPECT_EQ(1u, (*retry)->count());
+    EXPECT_TRUE((*retry)->contains(0));
+  }
+}
+
 TEST_F(InvertedReadBudgetTest, CompoundConditionReleasesBothSidesOnFailure) {
   InvertSearch search(segment.get());
   auto left = condition(QueryNodeOp::Q_CONTAIN_ANY, {"b"});
