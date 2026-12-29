@@ -165,6 +165,18 @@ void release_window(DocIterator::Impl *impl) {
   impl->current_row = 0;
 }
 
+// A reader can consume input or hold a column needed for its own output.
+// Drop all leases before replaying accepted live rows, at most once per
+// segment. A failed streaming attempt can still be retried by the caller.
+bool retry_streaming(DocIterator::Impl *impl) {
+  release_window(impl);
+  impl->current_batch.reset();
+  impl->current_reader.reset();
+  if (impl->force_streaming) return false;
+  impl->force_streaming = true;
+  return true;
+}
+
 }  // namespace
 
 DocIterator::DocIterator(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -236,10 +248,7 @@ Result<Doc::Ptr> DocIterator::next() try {
         auto status = impl_->current_reader->ReadNext(&batch);
         if (!status.ok()) {
           if (impl_->buffered && status.IsOutOfMemory()) {
-            // A decoder or filter may have consumed input before refusing.
-            // Reopen the same snapshot on retry, skipping only accepted rows.
-            impl_->current_reader.reset();
-            release_window(impl_.get());
+            if (retry_streaming(impl_.get())) continue;
             return tl::make_unexpected(
                 Status(StatusCode::RESOURCE_EXHAUSTED, status.message()));
           }
@@ -290,20 +299,15 @@ Result<Doc::Ptr> DocIterator::next() try {
       if (ms.ok()) break;
       if (!impl_->buffered || ms.code() != StatusCode::RESOURCE_EXHAUSTED)
         return fail(std::move(ms));
+      if (end - begin == 1) {
+        if (retry_streaming(impl_.get())) break;
+        return tl::make_unexpected(std::move(ms));
+      }
       // No row from a refused window has escaped. Retry a smaller slice
       // without advancing the cursor or pinning the larger slot array.
       release_window(impl_.get());
       impl_->successful_windows = 0;
       impl_->window_limit = std::max<int64_t>(1, (end - begin) / 2);
-      if (end - begin == 1) {
-        // Both the batch and its reader can lease the column we need to
-        // evict. Replay once without the column cache, in live-row order.
-        impl_->current_batch.reset();
-        impl_->current_reader.reset();
-        if (impl_->force_streaming) return tl::make_unexpected(std::move(ms));
-        impl_->force_streaming = true;
-        break;
-      }
       end = begin + impl_->window_limit;
     }
     if (!impl_->current_batch) continue;

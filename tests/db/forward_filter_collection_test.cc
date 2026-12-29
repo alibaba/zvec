@@ -1799,6 +1799,20 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
     ASSERT_NO_FATAL_FAILURE(reopen());
   }
 
+  void create_wide_iterator_rows() {
+    CollectionSchema schema("iterator_warm");
+    schema.add_field(
+        std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+    std::vector<Doc> docs(32);
+    for (int i = 0; i < 32; ++i) {
+      docs[i].set_pk("k" + std::to_string(i));
+      docs[i].set<std::string>("payload", std::string(64u << 10, 'a' + i % 4));
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+
   void create_one_row() {
     CollectionSchema schema("one_row");
     schema.add_field(
@@ -2030,17 +2044,7 @@ TEST_P(ParquetReadBudgetTest, IteratorShrinksWindowAndTransfersRows) {
 }
 
 TEST_P(ParquetReadBudgetTest, IteratorStreamsWhenWarmColumnBlocksOneRow) {
-  CollectionSchema schema("iterator_warm");
-  schema.add_field(
-      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
-  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
-  std::vector<Doc> docs(32);
-  for (int i = 0; i < 32; ++i) {
-    docs[i].set_pk("k" + std::to_string(i));
-    docs[i].set<std::string>("payload", std::string(64u << 10, 'a' + i % 4));
-  }
-  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
-  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(create_wide_iterator_rows());
   ASSERT_NO_FATAL_FAILURE(reopen());
 
   auto &pool = ailego::MemoryLimitPool::get_instance();
@@ -2077,6 +2081,45 @@ TEST_P(ParquetReadBudgetTest, IteratorStreamsWhenWarmColumnBlocksOneRow) {
     ASSERT_TRUE(end && !*end);
     EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
   }
+}
+
+TEST_P(ParquetReadBudgetTest,
+       IteratorStreamsWhenFilteringWarmBatchExceedsBudget) {
+  ASSERT_NO_FATAL_FAILURE(create_wide_iterator_rows());
+  auto removed = collection_->delete_({"k1"});
+  ASSERT_TRUE(removed) << removed.error().message();
+  ASSERT_EQ(removed->size(), 1u);
+  ASSERT_TRUE(removed->front().ok()) << removed->front().message();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  auto resume_eviction =
+      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+  {
+    auto warm = collection_->create_iterator();
+    ASSERT_TRUE(warm);
+    auto first = (*warm)->next();
+    ASSERT_TRUE(first && *first);
+  }
+  auto iterator = collection_->create_iterator();
+  ASSERT_TRUE(iterator);
+  // Filtering must copy the 31 live values while the source is still pinned.
+  // The first next() must retry without requiring the caller to free memory.
+  Pressure pressure(16u << 10, /*evict=*/false);
+  ASSERT_TRUE(pressure.active());
+  const auto timeouts = pool.stats().capacity_wait_timeouts;
+  for (int i = 0; i < 32; ++i) {
+    if (i == 1) continue;
+    auto row = (*iterator)->next();
+    ASSERT_TRUE(row) << i << ": " << row.error().message();
+    ASSERT_TRUE(*row);
+    EXPECT_EQ((*row)->pk(), "k" + std::to_string(i));
+    EXPECT_EQ((*row)->get_ref<std::string>("payload"),
+              std::string(64u << 10, 'a' + i % 4));
+  }
+  auto end = (*iterator)->next();
+  ASSERT_TRUE(end && !*end);
+  EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
 }
 
 TEST_P(ParquetReadBudgetTest, IteratorSnapshotRefusalLeavesNoActiveSlot) {
