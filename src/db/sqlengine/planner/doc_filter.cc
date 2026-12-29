@@ -82,6 +82,9 @@ Status DocFilter::compute_filter() {
     InvertSearch search(segment_.get());
     auto invert_res = search.exec_invert_cond_tree(invert_cond_.get());
     if (!invert_res) {
+      if (invert_res.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+        return invert_res.error();
+      }
       return Status::InternalError("Execute invert search failed: ",
                                    invert_res.error().message());
     }

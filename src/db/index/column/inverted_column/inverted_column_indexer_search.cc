@@ -15,8 +15,11 @@
 
 #include <algorithm>
 #include <memory>
+#include <new>
 #include <optional>
+#include <utility>
 #include <ailego/pattern/defer.h>
+#include <rocksdb/snapshot.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include "inverted_codec.h"
 #include "inverted_column_indexer.h"
@@ -25,7 +28,43 @@
 
 
 namespace zvec {
+namespace {
 
+InvertedSearchResult::Ptr FinishSearch(InvertedSearchResult::Ptr result,
+                                       const Result<roaring_bitmap_t *> &bitmap,
+                                       const InvertedColumnIndexer &indexer) {
+  if (bitmap) {
+    result->set_and_own_bitmap(bitmap.value());
+    return result;
+  }
+  if (bitmap.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+    // The scalar search interface returns a pointer. The query engine
+    // translates this allocation failure to RESOURCE_EXHAUSTED.
+    throw std::bad_alloc();
+  }
+  LOG_ERROR("%s: failed to search, code[%d]", indexer.id().c_str(),
+            static_cast<int>(bitmap.error().code()));
+  return nullptr;
+}
+
+Status ReadFailure(const rocksdb::Status &status) {
+  return Status(status.IsMemoryLimit() ? StatusCode::RESOURCE_EXHAUSTED
+                                       : StatusCode::INTERNAL_ERROR,
+                status.ToString());
+}
+
+Result<roaring_bitmap_t *> FinishPostingScan(const rocksdb::Iterator &iterator,
+                                             roaring_bitmap_t *bitmap) {
+  const auto status = iterator.status();
+  if (!status.ok()) {
+    roaring_bitmap_free(bitmap);
+    return tl::make_unexpected(ReadFailure(status));
+  }
+  roaring_bitmap_repair_after_lazy(bitmap);
+  return bitmap;
+}
+
+}  // namespace
 
 Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_eq(
     const std::string &term) const {
@@ -38,7 +77,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_eq(
     LOG_ERROR(
         "Failed to retrieve data for term[%s] from %s, code[%d], reason[%s]",
         term.c_str(), id().c_str(), s.code(), s.ToString().c_str());
-    return tl::make_unexpected(Status::InternalError());
+    return tl::make_unexpected(ReadFailure(s));
   }
 
   roaring_bitmap_t *bitmap{nullptr};
@@ -62,73 +101,43 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_contain(
     return tl::make_unexpected(Status::InvalidArgument());
   }
 
-  // Shall we sort the terms here? Does it make any difference in performance?
-  std::vector<Slice> slice_terms(terms.begin(), terms.end());
-  std::vector<PinnableSlice> bitmap_slices;
-  bitmap_slices.resize(terms.size());
-  std::vector<rocksdb::Status> statuses;
-  statuses.resize(terms.size());
-  ctx_.db_->MultiGet(ctx_.read_opts_, cf_terms_, slice_terms.size(),
-                     slice_terms.data(), bitmap_slices.data(), statuses.data(),
-                     false);
+  // Keep the single read view of MultiGet while pinning just one posting.
+  auto options = ctx_.read_opts_;
+  std::optional<rocksdb::ManagedSnapshot> snapshot;
+  if (terms.size() > 1 && !options.snapshot) {
+    snapshot.emplace(ctx_.db_.get());
+    options.snapshot = snapshot->snapshot();
+    if (!options.snapshot) {
+      return tl::make_unexpected(Status::InternalError(
+          "Failed to acquire a snapshot for inverted postings"));
+    }
+  }
 
-  roaring_bitmap_t *bitmap{nullptr};
-  Status s = Status::OK();
+  roaring_bitmap_t *bitmap = nullptr;
   AILEGO_DEFER([&]() {
-    if (!s.ok() && bitmap) {
-      roaring_bitmap_free(bitmap);
-    }
+    if (bitmap) roaring_bitmap_free(bitmap);
   });
-
-  auto init_or_merge_at_i = [&](size_t i) {
-    if (bitmap == nullptr) {
-      s = InvertedIndexCodec::Deserialize(bitmap_slices[i].data(),
-                                          bitmap_slices[i].size(), &bitmap);
-      if (!s.ok()) {
-        LOG_ERROR("Failed to deserialize bitmap for term[%s] from %s",
-                  terms[i].c_str(), id().c_str());
-      }
-      return;
+  for (const auto &value : terms) {
+    PinnableSlice raw;
+    const auto status = ctx_.db_->Get(options, cf_terms_, encode(value), &raw);
+    if (status.IsNotFound()) {
+      if (!is_any) return nullptr;
+      continue;
     }
+    if (!status.ok()) return tl::make_unexpected(ReadFailure(status));
 
-    if (is_any) {
-      s = InvertedIndexCodec::merge_or(bitmap_slices[i].data(),
-                                       bitmap_slices[i].size(), true, bitmap);
+    Status s;
+    if (!bitmap) {
+      s = InvertedIndexCodec::Deserialize(raw.data(), raw.size(), &bitmap);
+    } else if (is_any) {
+      s = InvertedIndexCodec::merge_or(raw.data(), raw.size(), true, bitmap);
     } else {
-      s = InvertedIndexCodec::merge_and(bitmap_slices[i].data(),
-                                        bitmap_slices[i].size(), bitmap);
+      s = InvertedIndexCodec::merge_and(raw.data(), raw.size(), bitmap);
     }
-    if (!s.ok()) {
-      LOG_ERROR("Failed to merge bitmap for term[%s] from %s", terms[i].c_str(),
-                id().c_str());
-    }
-  };
-
-  for (size_t i = 0; i < terms.size(); i++) {
-    if (statuses[i].ok()) {
-      init_or_merge_at_i(i);
-      if (!s.ok()) {
-        return tl::make_unexpected(s);
-      }
-    } else if (statuses[i].code() == rocksdb::Status::kNotFound) {
-      if (!is_any) {  // For contain_all, if any term is not found, return empty
-        s = Status::NotFound();
-        return nullptr;
-      }
-    } else {
-      LOG_ERROR(
-          "Failed to retrieve data for term[%s] from %s, code[%d], reason[%s]",
-          terms[i].c_str(), id().c_str(), statuses[i].code(),
-          statuses[i].ToString().c_str());
-      s = Status::InternalError();
-      return tl::make_unexpected(s);
-    }
+    if (!s.ok()) return tl::make_unexpected(s);
   }
-
-  if (is_any && bitmap) {
-    roaring_bitmap_repair_after_lazy(bitmap);
-  }
-  return bitmap;
+  if (is_any && bitmap) roaring_bitmap_repair_after_lazy(bitmap);
+  return std::exchange(bitmap, nullptr);
 }
 
 
@@ -168,8 +177,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_ne(
         return tl::make_unexpected(s);
       }
     }
-    roaring_bitmap_repair_after_lazy(bitmap);
-    return bitmap;
+    return FinishPostingScan(*iter, bitmap);
   }
 }
 
@@ -512,6 +520,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
     for (size_t i = plan.range_begin; i < plan.range_end; ++i) {
       if (!ranges->Valid() || ranges->key() != index->buckets[i].key) {
         const auto read_status = ranges->status();
+        if (read_status.IsMemoryLimit())
+          return tl::make_unexpected(ReadFailure(read_status));
         return tl::make_unexpected(
             Status::InternalError("Failed to find expected range bucket: ",
                                   read_status.ok() ? "unexpected end or key"
@@ -525,6 +535,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
       ranges->Next();
     }
     if (auto read_status = ranges->status(); !read_status.ok()) {
+      if (read_status.IsMemoryLimit())
+        return tl::make_unexpected(ReadFailure(read_status));
       return tl::make_unexpected(Status::InternalError(
           "Failed to read range buckets: ", read_status.ToString()));
     }
@@ -542,6 +554,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
       const auto read_status =
           ctx_.db_->Get(ctx_.read_opts_, cf_terms_, term, &value);
       if (!read_status.ok()) {
+        if (read_status.IsMemoryLimit())
+          return tl::make_unexpected(ReadFailure(read_status));
         return tl::make_unexpected(Status::InternalError(
             "Failed to read range boundary term: ", read_status.ToString()));
       }
@@ -575,6 +589,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
         terms->Next();
       }
       if (auto read_status = terms->status(); !read_status.ok()) {
+        if (read_status.IsMemoryLimit())
+          return tl::make_unexpected(ReadFailure(read_status));
         return tl::make_unexpected(Status::InternalError(
             "Failed to read range boundary terms: ", read_status.ToString()));
       }
@@ -615,11 +631,9 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
 
   rocksdb::Iterator *iter_point, *iter_range;
   iter_point = ctx_.db_->NewIterator(ctx_.read_opts_, cf_terms_);
-  iter_point->SeekToFirst();
   AILEGO_DEFER([&]() { delete iter_point; });
   if (auto read_status = iter_point->status(); !read_status.ok()) {
-    s = Status::InternalError("Failed to seek to the first term: ",
-                              read_status.ToString());
+    s = ReadFailure(read_status);
     return tl::make_unexpected(s);
   }
   if (is_sealed() && cf_ranges_) {
@@ -638,6 +652,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
 
   // Process pre-aggregated range entries and merge matching bitmaps
   if (iter_range) {
+    const auto range_status = iter_range->status();
+    if (!range_status.ok()) {
+      s = ReadFailure(range_status);
+      return tl::make_unexpected(s);
+    }
     const bool has_ranges = iter_range->Valid();
     std::optional<std::string> point_seek_start_pos;
     // 1. Merge ranges where the end boundary is less than the search term
@@ -661,9 +680,9 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
       }
       iter_range->Next();
     }
-    if (auto read_status = iter_range->status(); !read_status.ok()) {
-      s = Status::InternalError("Failed to read range buckets: ",
-                                read_status.ToString());
+    const auto read_status = iter_range->status();
+    if (!read_status.ok()) {
+      s = ReadFailure(read_status);
       return tl::make_unexpected(s);
     }
     // 2. Change the start position of the point iterator
@@ -680,7 +699,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
       }
     } else if (has_ranges) {
       iter_point->SeekToLast();
+    } else {
+      iter_point->SeekToFirst();
     }
+  } else {
+    iter_point->SeekToFirst();
   }
 
   // Process individual point entries
@@ -699,13 +722,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
     iter_point->Next();
   }
 
-  if (auto read_status = iter_point->status(); !read_status.ok()) {
-    s = Status::InternalError("Failed to read range terms: ",
-                              read_status.ToString());
-    return tl::make_unexpected(s);
-  }
-  roaring_bitmap_repair_after_lazy(bitmap);
-  return bitmap;
+  return FinishPostingScan(*iter_point, bitmap);
 }
 
 
@@ -774,9 +791,9 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
       }
       iter_range->Next();
     }
-    if (auto read_status = iter_range->status(); !read_status.ok()) {
-      s = Status::InternalError("Failed to read range buckets: ",
-                                read_status.ToString());
+    const auto range_status = iter_range->status();
+    if (!range_status.ok()) {
+      s = ReadFailure(range_status);
       return tl::make_unexpected(s);
     }
   }
@@ -803,13 +820,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
     iter_point->Next();
   }
 
-  if (auto read_status = iter_point->status(); !read_status.ok()) {
-    s = Status::InternalError("Failed to read range terms: ",
-                              read_status.ToString());
-    return tl::make_unexpected(s);
-  }
-  roaring_bitmap_repair_after_lazy(bitmap);
-  return bitmap;
+  return FinishPostingScan(*iter_point, bitmap);
 }
 
 
@@ -828,7 +839,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_array_len_eq(
     LOG_ERROR(
         "Failed to retrieve data for len[%u] from %s, code[%d], reason[%s]",
         len, id().c_str(), rs.code(), rs.ToString().c_str());
-    return tl::make_unexpected(Status::InternalError());
+    return tl::make_unexpected(ReadFailure(rs));
   }
 
   roaring_bitmap_t *bitmap{nullptr};
@@ -874,8 +885,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_array_len_ne(
       return tl::make_unexpected(s);
     }
   }
-  roaring_bitmap_repair_after_lazy(bitmap);
-  return bitmap;
+  return FinishPostingScan(*iter, bitmap);
 }
 
 
@@ -909,8 +919,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_array_len_lt(
       return tl::make_unexpected(s);
     }
   }
-  roaring_bitmap_repair_after_lazy(bitmap);
-  return bitmap;
+  return FinishPostingScan(*iter, bitmap);
 }
 
 
@@ -944,8 +953,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_array_len_gt(
       return tl::make_unexpected(s);
     }
   }
-  roaring_bitmap_repair_after_lazy(bitmap);
-  return bitmap;
+  return FinishPostingScan(*iter, bitmap);
 }
 
 
@@ -1029,8 +1037,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_prefix(
     iter->Next();
   }
 
-  roaring_bitmap_repair_after_lazy(bitmap);
-  return bitmap;
+  return FinishPostingScan(*iter, bitmap);
 }
 
 
@@ -1068,8 +1075,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_suffix(
     iter->Next();
   }
 
-  roaring_bitmap_repair_after_lazy(bitmap);
-  return bitmap;
+  return FinishPostingScan(*iter, bitmap);
 }
 
 
@@ -1106,8 +1112,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_non_null() const {
         return tl::make_unexpected(s);
       }
     }
-    roaring_bitmap_repair_after_lazy(bitmap);
-    return bitmap;
+    return FinishPostingScan(*iter, bitmap);
   }
 }
 
@@ -1158,38 +1163,30 @@ InvertedSearchResult::Ptr InvertedColumnIndexer::search(
       return nullptr;
   }
 
-  if (bitmap_res) {
-    search_res->set_and_own_bitmap(bitmap_res.value());
-    return search_res;
-  } else {
-    LOG_ERROR("%s: failed to search, code[%d]", id().c_str(),
-              static_cast<int>(bitmap_res.error().code()));
-    return nullptr;
-  }
+  return FinishSearch(std::move(search_res), bitmap_res, *this);
 }
 
 
 InvertedSearchResult::Ptr InvertedColumnIndexer::multi_search(
     const std::vector<std::string> &values, CompareOp op) const {
-  auto encoded_values = encode(values);
   auto search_res = std::make_shared<InvertedSearchResult>();
   Result<roaring_bitmap_t *> bitmap_res;
 
   switch (op) {
     case CompareOp::CONTAIN_ANY: {
-      bitmap_res = get_bitmap_contain(encoded_values, true);
+      bitmap_res = get_bitmap_contain(values, true);
       break;
     }
     case CompareOp::CONTAIN_ALL: {
-      bitmap_res = get_bitmap_contain(encoded_values, false);
+      bitmap_res = get_bitmap_contain(values, false);
       break;
     }
     case CompareOp::NOT_CONTAIN_ANY: {
-      bitmap_res = get_bitmap_not_contain(encoded_values, true);
+      bitmap_res = get_bitmap_not_contain(values, true);
       break;
     }
     case CompareOp::NOT_CONTAIN_ALL: {
-      bitmap_res = get_bitmap_not_contain(encoded_values, false);
+      bitmap_res = get_bitmap_not_contain(values, false);
       break;
     }
     default:
@@ -1198,14 +1195,7 @@ InvertedSearchResult::Ptr InvertedColumnIndexer::multi_search(
       return nullptr;
   }
 
-  if (bitmap_res) {
-    search_res->set_and_own_bitmap(bitmap_res.value());
-    return search_res;
-  } else {
-    LOG_ERROR("%s: failed to search, code[%d]", id().c_str(),
-              static_cast<int>(bitmap_res.error().code()));
-    return nullptr;
-  }
+  return FinishSearch(std::move(search_res), bitmap_res, *this);
 }
 
 
@@ -1250,42 +1240,21 @@ InvertedSearchResult::Ptr InvertedColumnIndexer::search_array_len(
       return nullptr;
   }
 
-  if (bitmap_res) {
-    search_res->set_and_own_bitmap(bitmap_res.value());
-    return search_res;
-  } else {
-    LOG_ERROR("%s: failed to search, code[%d]", id().c_str(),
-              static_cast<int>(bitmap_res.error().code()));
-    return nullptr;
-  }
+  return FinishSearch(std::move(search_res), bitmap_res, *this);
 }
 
 
 InvertedSearchResult::Ptr InvertedColumnIndexer::search_null() const {
   auto search_res = std::make_shared<InvertedSearchResult>();
   auto bitmap_res = get_bitmap_null();
-  if (bitmap_res) {
-    search_res->set_and_own_bitmap(bitmap_res.value());
-    return search_res;
-  } else {
-    LOG_ERROR("%s: failed to search, code[%d]", id().c_str(),
-              static_cast<int>(bitmap_res.error().code()));
-    return nullptr;
-  }
+  return FinishSearch(std::move(search_res), bitmap_res, *this);
 }
 
 
 InvertedSearchResult::Ptr InvertedColumnIndexer::search_non_null() const {
   auto search_res = std::make_shared<InvertedSearchResult>();
   auto bitmap_res = get_bitmap_non_null();
-  if (bitmap_res) {
-    search_res->set_and_own_bitmap(bitmap_res.value());
-    return search_res;
-  } else {
-    LOG_ERROR("%s: failed to search, code[%d]", id().c_str(),
-              static_cast<int>(bitmap_res.error().code()));
-    return nullptr;
-  }
+  return FinishSearch(std::move(search_res), bitmap_res, *this);
 }
 
 

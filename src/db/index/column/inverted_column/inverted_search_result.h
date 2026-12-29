@@ -17,6 +17,7 @@
 
 
 #include <roaring/roaring.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include "db/common/constants.h"
 #include "db/index/column/common/index_results.h"
 
@@ -66,6 +67,11 @@ class InvertedSearchResult
   InvertedSearchResult &operator=(const InvertedSearchResult &) = delete;
   InvertedSearchResult &operator=(InvertedSearchResult &&) = delete;
 
+
+  // Filters and iterators retain the result after the planner returns.
+  void keep_memory(ailego::MemoryReservation memory) {
+    memory_ = std::move(memory);
+  }
 
   bool contains(uint32_t id) const {
     if (bitmap_) {
@@ -196,6 +202,7 @@ class InvertedSearchResult
 
 
  private:
+  ailego::MemoryReservation memory_;
   roaring_bitmap_t *bitmap_{nullptr};
 };
 
