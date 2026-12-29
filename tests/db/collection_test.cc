@@ -819,6 +819,24 @@ TEST_F(CollectionTest, OptimizeCountsOnlyDeletesRemovedByItsSnapshot) {
       deletes->mark_deleted(5);
       EXPECT_FALSE(filter->range_is_clean());
       EXPECT_TRUE(filter->is_filtered(2));
+
+      // A damaged snapshot is missing the tombstone for ID 4. A later
+      // deletion of ID 5 restores the count but must not enable skipping.
+      auto incomplete = std::make_shared<DeleteStore>(version.schema().name());
+      incomplete->mark_deleted(2);
+      auto recovered =
+          Segment::Open(col_path, version.schema(), meta, nullptr, incomplete,
+                        *manager, SegmentOptions{true, true});
+      ASSERT_TRUE(recovered) << recovered.error().message();
+      incomplete->mark_deleted(5);
+      ASSERT_EQ(incomplete->count(), compacted);
+      auto read = (*recovered)->prepare_forward_read({}, true);
+      ASSERT_TRUE(read.ok()) << read.status().ToString();
+      ASSERT_NE(read->deletion_filter, nullptr);
+      EXPECT_FALSE(read->deletion_filter->range_is_clean());
+      auto snapshot = (*recovered)->get_snapshot_filter();
+      ASSERT_NE(snapshot, nullptr);
+      EXPECT_TRUE(snapshot->is_filtered(2));
     }
   };
 

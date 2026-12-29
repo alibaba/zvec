@@ -22,6 +22,7 @@
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/db/collection.h>
 #include "db/common/file_helper.h"
+#include "db/index/common/version_manager.h"
 #include "../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec;
@@ -323,6 +324,21 @@ TEST(QueryInternalIdsTest, PreservesOrdinalsAfterReopenAndCompaction) {
   ASSERT_NO_FATAL_FAILURE(reopen_writer());
   ASSERT_NO_FATAL_FAILURE(erase({"4"}));
   ASSERT_NO_FATAL_FAILURE(insert_range(16, 19));
+  ASSERT_NO_FATAL_FAILURE(check_reader(12, 6, 18));
+
+  // A stale count equal to all seven tombstones must not hide the live
+  // deletion of ID 4. The compacted segment has only six physical holes.
+  {
+    auto manager = VersionManager::Recovery(path);
+    ASSERT_TRUE(manager) << manager.error().message();
+    auto version = (*manager)->get_current_version();
+    auto metas = version.persisted_segment_metas();
+    ASSERT_FALSE(metas.empty());
+    ASSERT_EQ(metas.front()->compacted_deletes(), 6u);
+    metas.front()->set_compacted_deletes(7);
+    ASSERT_TRUE((*manager)->commit(std::move(version)).ok());
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen_writer());
   ASSERT_NO_FATAL_FAILURE(check_reader(12, 6, 18));
   FileHelper::RemoveDirectory(path);
 }

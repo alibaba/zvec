@@ -1105,6 +1105,16 @@ TEST(ManifestCodecGolden, CompactedDeletesAreOptionalAnd64Bit) {
   EXPECT_EQ(*decoded, *meta);
 }
 
+TEST(ManifestCodecGolden, CompactedDeletesIgnoreWrongWireType) {
+  // Segment ID 1 followed by an empty length-delimited field 5. The previous
+  // varint must never become a count of physically removed rows.
+  auto meta =
+      ManifestCodec::DecodeSegmentMeta(std::string("\x08\x01\x2a\x00", 4));
+  ASSERT_NE(meta, nullptr);
+  EXPECT_EQ(meta->id(), 1u);
+  EXPECT_EQ(meta->compacted_deletes(), 0u);
+}
+
 TEST(ManifestCodecGolden, UnknownFieldsAreIgnored) {
   // Forward compatibility: a manifest written by a newer zvec may carry fields
   // this build does not know about. They must be skipped silently.

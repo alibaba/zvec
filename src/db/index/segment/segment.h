@@ -320,6 +320,12 @@ class Segment {
   // local row ID to a global doc ID before consulting the delete store.
   virtual const IndexFilter::Ptr get_filter() = 0;
 
+  // Only for a read-only collection after WAL recovery. The bitmap and
+  // segment rows must remain fixed for the lifetime of the returned filter.
+  virtual IndexFilter::Ptr get_snapshot_filter() {
+    return get_filter();
+  }
+
   // ---- Persistence and lifecycle -----------------------------------------
   virtual Status flush() = 0;
   virtual Status sync_wal() = 0;

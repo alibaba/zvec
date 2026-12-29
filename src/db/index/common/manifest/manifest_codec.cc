@@ -950,7 +950,9 @@ SegmentMeta::Ptr ManifestCodec::DecodeSegmentMeta(std::string_view buf) {
         meta->add_indexed_vector_field(r.string_value());
         break;
       case f_segment::kCompactedDeletes:
-        meta->set_compacted_deletes(r.varint());
+        if (r.wire_type() == pbwire::kVarint) {
+          meta->set_compacted_deletes(r.varint());
+        }
         break;
       default:
         break;

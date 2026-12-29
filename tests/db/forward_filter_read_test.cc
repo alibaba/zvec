@@ -379,6 +379,30 @@ TEST_P(IpcForwardFilterReadTest, ConstantPredicateView) {
   EXPECT_EQ(constant->read_row(0)->values.size(), 0u);
 }
 
+TEST_P(IpcForwardFilterReadTest, InvalidDeleteMetadataKeepsLiveFilter) {
+  ASSERT_NO_FATAL_FAILURE(create(24));
+  ASSERT_NO_FATAL_FAILURE(reopen_persisted());
+  deletes_->mark_deleted(10023);
+  auto check = [&] {
+    ASSERT_NO_FATAL_FAILURE(reopen_persisted(false));
+    auto state = segment_->prepare_forward_read({}, true);
+    ASSERT_TRUE(state.ok()) << state.status().ToString();
+    ASSERT_NE(state->deletion_filter, nullptr);
+    EXPECT_FALSE(state->deletion_filter->range_is_clean());
+    EXPECT_TRUE(state->deletion_filter->is_filtered(23));
+  };
+
+  // There is no hole in the physical IDs that could explain this tombstone.
+  segment_->meta()->set_compacted_deletes(1);
+  ASSERT_NO_FATAL_FAILURE(check());
+  // A narrower manifest range would miss the deleted last row entirely.
+  segment_->meta()->set_compacted_deletes(0);
+  for (auto &block : segment_->meta()->persisted_blocks()) {
+    if (block.type() == BlockType::SCALAR) block.set_max_doc_id(10022);
+  }
+  ASSERT_NO_FATAL_FAILURE(check());
+}
+
 TEST_P(IpcForwardFilterReadTest, SealedViewIsReusedAcrossQueriesAndDeletes) {
   ASSERT_NO_FATAL_FAILURE(create(24));
   // Activate the existing live deletion filter before preparing queries.

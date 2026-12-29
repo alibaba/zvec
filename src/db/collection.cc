@@ -2045,16 +2045,9 @@ void CollectionImpl::prepare_query_internal_ids() {
     if (read_only_filters_.empty()) {
       // The read-only snapshot fixes both the segment bounds and the bitmap.
       // Resolve once for all dense fields without scanning physical row IDs.
-      const bool has_deletes = !delete_store_->empty();
       read_only_filters_.reserve(read_only_segments_.size());
       for (const auto &segment : read_only_segments_) {
-        const auto meta = segment->meta();
-        const bool needs_filter =
-            has_deletes && !delete_store_->range_is_clean(
-                               meta->min_doc_id(), meta->max_doc_id(),
-                               meta->compacted_deletes());
-        read_only_filters_.push_back(needs_filter ? segment->get_filter()
-                                                  : nullptr);
+        read_only_filters_.push_back(segment->get_snapshot_filter());
       }
     }
     const auto *index_params =
