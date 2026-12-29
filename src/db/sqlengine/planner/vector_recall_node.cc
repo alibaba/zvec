@@ -14,6 +14,9 @@
 
 #include "db/sqlengine/planner/vector_recall_node.h"
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
 #include <arrow/array/builder_binary.h>
@@ -96,6 +99,27 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
   };
 }
 
+namespace {
+
+// Shortest "%g" text that parses back to the same value, so distinct
+// floating-point values never share a group key (std::to_string uses "%f",
+// which keeps only 6 decimals and maps e.g. 1e-7 and 4e-7 to "0.000000").
+template <typename T>
+std::string float_group_key(T value) {
+  char buf[64];
+  for (int precision = std::numeric_limits<T>::digits10;
+       precision <= std::numeric_limits<T>::max_digits10; ++precision) {
+    std::snprintf(buf, sizeof(buf), "%.*g", precision,
+                  static_cast<double>(value));
+    if (static_cast<T>(std::strtod(buf, nullptr)) == value) {
+      break;
+    }
+  }
+  return buf;
+}
+
+}  // namespace
+
 std::string decode_group_id_from_forward(const FieldSchema *schema,
                                          const arrow::Array &array) {
   if (array.IsNull(0)) {
@@ -117,10 +141,10 @@ std::string decode_group_id_from_forward(const FieldSchema *schema,
     case DataType::STRING:
       return static_cast<const arrow::StringArray &>(array).GetString(0);
     case DataType::FLOAT:
-      return std::to_string(
+      return float_group_key(
           static_cast<const arrow::FloatArray &>(array).Value(0));
     case DataType::DOUBLE:
-      return std::to_string(
+      return float_group_key(
           static_cast<const arrow::DoubleArray &>(array).Value(0));
     case DataType::BOOL:
       return static_cast<const arrow::BooleanArray &>(array).Value(0) ? "true"
