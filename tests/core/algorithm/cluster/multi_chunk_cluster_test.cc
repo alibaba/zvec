@@ -19,10 +19,48 @@
 #include <turbo/algorithm/kmeans.h>
 #include <zvec/ailego/container/params.h>
 #include "zvec/core/framework/index_framework.h"
+#include "../../../lloyd_allocation_probe.h"
 
 using namespace zvec::core;
 using namespace zvec::ailego;
 using namespace zvec::ailego;
+TEST(MultiChunkCluster, FailedLaneDoesNotPublishAndCanRetry) {
+  constexpr uint32_t width = 43, dim = width * 2;
+  for (bool ip : {false, true}) {
+    SCOPED_TRACE(ip);
+    MultiChunkClusterAlgorithm::Pointer algorithm;
+    if (ip)
+      algorithm =
+          std::make_shared<MultiChunkNumericalInnerProductAlgorithm<float>>();
+    else
+      algorithm = std::make_shared<MultiChunkNumericalAlgorithm<float>>();
+    IndexMeta meta(IndexMeta::DT_FP32, dim);
+    meta.set_metric(ip ? "InnerProduct" : "SquaredEuclidean", 0, Params());
+    Params params;
+    params.set(MULTI_CHUNK_CLUSTER_COUNT, uint32_t{3});
+    params.set(MULTI_CHUNK_CLUSTER_CHUNK_COUNT, uint32_t{2});
+    params.set(MULTI_CHUNK_CLUSTER_MAX_ITERATIONS, uint32_t{2});
+    ASSERT_EQ(0, algorithm->init(meta, params));
+    auto features = std::make_shared<CompactIndexFeatures>(meta);
+    std::vector<float> row(dim);
+    for (size_t i = 0; i < 65; ++i) {
+      row[i % dim] = 1;
+      features->emplace(row.data());
+    }
+    ASSERT_EQ(0, algorithm->mount(features));
+    auto threads = std::make_shared<SingleQueueIndexThreads>(2, false);
+    IndexCluster::CentroidList cents(1);
+    auto fault = AllocationProbe::LloydBatch(width * sizeof(float), true);
+    EXPECT_EQ(IndexError_NoMemory,
+              fault.run([&] { return algorithm->cluster(threads, cents); }));
+    EXPECT_GT(fault.hits.load(), 0);
+    EXPECT_GT(fault.outer_hits.load(), 0);
+    EXPECT_EQ(1u, cents.size());
+    ASSERT_EQ(0, algorithm->cluster(threads, cents));
+    EXPECT_EQ(6u, cents.size());
+  }
+}
+
 TEST(MultiChunkCluster, General) {
   const uint32_t count = 10000u;
   const uint32_t dimension = 960u;

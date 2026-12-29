@@ -6,6 +6,7 @@
     zvec_clear_error;
     zvec_collection_add_column;
     zvec_collection_alter_column;
+    zvec_collection_cancel_optimize;
     zvec_collection_close;
     zvec_collection_create_and_open;
     zvec_collection_create_index;

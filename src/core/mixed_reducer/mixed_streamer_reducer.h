@@ -67,6 +67,10 @@ class MixedStreamerReducer : public IndexStreamerReducer,
       const std::shared_ptr<const std::atomic<bool>> &session_active) override;
 
  private:
+  bool cancelled() const {
+    return stop_flag_ && stop_flag_->load(std::memory_order_relaxed);
+  }
+
   int reduce_with_builder(const IndexFilter &filter);
   int read_vec(size_t source_streamer_index,
                const IndexProvider::Pointer &provider,

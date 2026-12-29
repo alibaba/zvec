@@ -14,6 +14,7 @@
 
 #include "db/index/common/meta.h"
 #include <gtest/gtest.h>
+#include "db/common/constants.h"
 
 using namespace zvec;
 
@@ -165,6 +166,36 @@ TEST(SegmentMetaTest, DocCountCalculation) {
   segment_meta.set_writing_forward_block(writing_block);
 
   EXPECT_EQ(segment_meta.doc_count(), 75);
+}
+
+TEST(SegmentMetaTest, DocCountIgnoresColumnOnlyBlocks) {
+  SegmentMeta meta(1);
+  meta.add_persisted_block({1, BlockType::SCALAR, 0, 3, 4, {"extra"}});
+  meta.add_persisted_block(
+      {2, BlockType::SCALAR, 0, 3, 4, {USER_ID, GLOBAL_DOC_ID, "x"}});
+  meta.add_persisted_block(
+      {3, BlockType::SCALAR, 4, 5, 2, {GLOBAL_DOC_ID, USER_ID, "x"}});
+  meta.add_persisted_block({4, BlockType::SCALAR, 4, 5, 2, {"extra"}});
+  meta.add_persisted_block({5, BlockType::SCALAR, 0, 5, 6, {"another"}});
+  meta.set_writing_forward_block(
+      {6, BlockType::SCALAR, 6, 6, 1, {GLOBAL_DOC_ID}});
+
+  EXPECT_EQ(meta.doc_count(), 7u);
+}
+
+TEST(SegmentMetaTest, DocCountFallsBackOnlyWithoutPersistedPrimaryBlocks) {
+  SegmentMeta meta(1);
+  meta.add_persisted_block({1, BlockType::SCALAR, 0, 3, 4, {}});
+  meta.add_persisted_block({2, BlockType::SCALAR, 4, 5, 2, {}});
+  meta.add_persisted_block(
+      {3, BlockType::VECTOR_INDEX, 0, 5, 6, {GLOBAL_DOC_ID}});
+  meta.set_writing_forward_block(
+      {4, BlockType::SCALAR, 6, 6, 1, {GLOBAL_DOC_ID}});
+  EXPECT_EQ(meta.doc_count(), 7u);
+
+  // A zero-row primary block still identifies the persisted row layout.
+  meta.add_persisted_block({5, BlockType::SCALAR, 0, 0, 0, {GLOBAL_DOC_ID}});
+  EXPECT_EQ(meta.doc_count(), 1u);
 }
 
 TEST(SegmentMetaTest, IndexedVectorFieldsOperations) {

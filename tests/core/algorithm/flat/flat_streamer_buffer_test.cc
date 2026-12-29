@@ -6,7 +6,6 @@
 #include <ailego/utility/math_helper.h>
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
-#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
@@ -637,10 +636,14 @@ namespace {
 template <typename Fn>
 void WithHeadroom(size_t headroom, Fn &&fn) {
   auto &budget = PoolPayloadBudget::get_instance();
-  auto &queue = BlockEvictionQueue::get_instance();
-  for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(budget.capacity());
+  // A page can leave the eviction queue before its charge is released.
+  // Include reclaimable pages in the reservation and let add() wait for them.
+  const auto stats = budget.stats();
+  const size_t fixed = stats.metadata_used + stats.external_used;
+  ASSERT_LE(fixed + headroom, stats.pool_size);
   MemoryReservation hold;
-  if (budget.available() > headroom) hold.add(budget.available() - headroom);
+  hold.add(stats.pool_size - fixed - headroom);
+  ASSERT_LE(budget.available(), headroom);
   fn();
 }
 
@@ -680,16 +683,18 @@ TEST_F(FlatStreamerTest, CrossPageOverwriteAndDumpBudgetAtomicity) {
               streamer->add_with_id_impl(0u, new_v0.data(), wide_qmeta, ctx));
   });
   EXPECT_EQ(revision, streamer->stats().revision_id());
+  // Keep each cross-page copy leased through the next zero-headroom check.
+  // Releasing it early makes its scratch buffer reclaimable under pressure.
   IndexStorage::MemoryBlock blk;
   ASSERT_EQ(0, streamer->create_provider()->get_vector(0u, blk));
   EXPECT_EQ(0, std::memcmp(old_v0.data(), blk.data(), wide_bytes));
-  blk.reset();
 
   ASSERT_EQ(0, streamer->add_with_id_impl(0u, new_v0.data(), wide_qmeta, ctx));
   // Flush storage pages so the metadata page can be evicted while the
   // streamer's updated metadata is still pending. Retry after restoring space.
   ASSERT_EQ(0, storage->flush());
   WithHeadroom(0, [&] { EXPECT_EQ(IndexError_NoMemory, streamer->flush(0)); });
+  blk.reset();
   ASSERT_EQ(0, streamer->flush(0));
   ctx.reset();
   ASSERT_EQ(0, streamer->close());
@@ -703,7 +708,6 @@ TEST_F(FlatStreamerTest, CrossPageOverwriteAndDumpBudgetAtomicity) {
   auto prov = streamer->create_provider();
   ASSERT_EQ(0, prov->get_vector(0u, blk));
   EXPECT_EQ(0, std::memcmp(new_v0.data(), blk.data(), wide_bytes));
-  blk.reset();
 
   WithHeadroom(0, [&] {
     auto iter = prov->create_iterator();
@@ -713,6 +717,7 @@ TEST_F(FlatStreamerTest, CrossPageOverwriteAndDumpBudgetAtomicity) {
     ASSERT_EQ(0, oom_dumper->create(path + "-oom"));
     EXPECT_EQ(IndexError_NoMemory, streamer->dump(oom_dumper));
   });
+  blk.reset();
   auto ok_dumper = IndexFactory::CreateDumper("FileDumper");
   ASSERT_EQ(0, ok_dumper->create(path + "-ok"));
   ASSERT_EQ(0, streamer->dump(ok_dumper));

@@ -16,7 +16,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <filesystem>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -24,7 +23,6 @@
 #include <vector>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
-#include <zvec/ailego/utility/file_helper.h>
 #include "utility/temporary_buffer_storage.h"
 
 namespace zvec::core_interface {
@@ -110,19 +108,9 @@ int BufferedInput::add(uint32_t key, const void *data) {
   std::lock_guard<std::mutex> lock(s.mutex);
   try {
     if (!s.file) {
-      bool directory_unwritable = false;
-      int ret = core::TemporaryBufferStorage::CreateEmpty(
-          s.prefix, &s.file, &directory_unwritable);
-      if (ret == core::IndexError_OpenFile && directory_unwritable) {
-        // An existing output file may be writable in a read-only directory.
-        std::error_code error;
-        const auto directory = std::filesystem::temp_directory_path(error);
-        if (!error) {
-          ret = core::TemporaryBufferStorage::CreateEmpty(
-              ailego::FileHelper::PathToUtf8(directory / "zvec-build-input"),
-              &s.file);
-        }
-      }
+      if (s.prefix.empty()) return core::IndexError_InvalidArgument;
+      int ret = core::TemporaryBufferStorage::CreateEmptyWithDefault(
+          s.prefix, "zvec-build-input", &s.file, /*allow_current_dir=*/false);
       if (ret != 0) return ret;
     }
     const size_t slot = s.spare != std::numeric_limits<size_t>::max()
@@ -298,12 +286,12 @@ class BufferedInput::Reader : public core::OrdinalAccessHolder::Reader {
       row_.resize_or_throw(owner_->element_size());
       const auto &entry = s.ordinals[ordinal];
       int ret = s.read(entry.second, row_.data());
-      if (ret != 0) return s.fail_read(ret);
+      if (ret != 0) return fail(ret);
       *key = entry.first;
       *data = row_.data();
       return 0;
     } catch (const std::bad_alloc &) {
-      return s.fail_read(core::IndexError_NoMemory);
+      return fail(core::IndexError_NoMemory);
     } catch (const std::exception &) {
       return s.fail_read(core::IndexError_ReadData);
     }
@@ -313,6 +301,13 @@ class BufferedInput::Reader : public core::OrdinalAccessHolder::Reader {
   }
 
  private:
+  // Ordinal reads return their own status. A transient allocation failure
+  // can be recovered by dropping a worker and retrying the same ordinal.
+  int fail(int error) const {
+    if (error == core::IndexError_NoMemory) return error;
+    return owner_->state_->fail_read(error);
+  }
+
   std::shared_ptr<BufferedInput> owner_;
   ailego::BudgetedMappedBuffer row_;
 };
@@ -325,7 +320,12 @@ class BufferedInput::Iterator : public core::IndexHolder::Iterator {
     if (status_ != 0 || ordinal_ >= owner_->count()) return false;
     // Builders may consume data immediately after is_valid(). Expose an
     // ordinal only once its bytes are available, including on I/O failure.
-    if (!data_) status_ = reader_.read(ordinal_, &key_, &data_);
+    if (!data_) {
+      status_ = reader_.read(ordinal_, &key_, &data_);
+      // A sequential pass can mistake an allocation failure for EOF.
+      if (status_ == core::IndexError_NoMemory)
+        owner_->state_->fail_read(status_);
+    }
     return status_ == 0;
   }
   int status() const override {

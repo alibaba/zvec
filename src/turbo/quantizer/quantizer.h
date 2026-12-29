@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <turbo/preprocessor/preprocessor.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_meta.h>
@@ -90,6 +91,21 @@ class Quantizer {
   typedef std::shared_ptr<Quantizer> Pointer;
 
   virtual ~Quantizer() = default;
+
+  // Runtime policy supplied by the owning index before init(). Never persist
+  // the storage backend in a codebook or infer it from a process-wide limit.
+  void set_memory_policy(ailego::AllocationBudget budget) {
+    budget_ = budget;
+  }
+
+  ailego::AllocationBudget memory_policy() const {
+    return budget_;
+  }
+
+  // Validate the descriptor without constructing a disposable PQ model.
+  virtual int configure(const IndexMeta &meta, const ailego::Params &params) {
+    return init(meta, params);
+  }
 
   //! Initialize quantizer with index metadata and parameters
   virtual int init(const IndexMeta &meta, const ailego::Params &params) = 0;
@@ -220,6 +236,12 @@ class Quantizer {
     return DistanceImpl{};
   }
 
+  // Bind an already-owned LUT without copying its bytes.
+  virtual DistanceImpl distance_owned(DistanceImpl::Query query,
+                                      const IndexQueryMeta &qmeta) const {
+    return distance(query->data(), qmeta);
+  }
+
   //! Optional many-to-many kernel for the same encoded layout and arithmetic
   //! as distance(). Keep the dispatch with the quantizer: function addresses
   //! cannot identify a kernel family across independently linked libraries.
@@ -243,6 +265,14 @@ class Quantizer {
   //! Serialize quantizer parameters
   virtual int serialize(std::string * /*out*/) const {
     return 0;
+  }
+
+  // A non-zero size advertises streaming support for the current model.
+  virtual size_t serialized_size() const {
+    return 0;
+  }
+  virtual int serialize_to(const SerializationSink &) const {
+    return kErrUnsupported;
   }
 
   //! Deserialize quantizer parameters
@@ -286,6 +316,7 @@ class Quantizer {
     return MetricType::kUnknown;
   }
 
+  ailego::AllocationBudget budget_{ailego::AllocationBudget::kHeap};
   QuantizeType type_;
   uint32_t extra_meta_size_{0};
 };

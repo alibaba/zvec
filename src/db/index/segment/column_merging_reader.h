@@ -45,6 +45,7 @@ class ColumnMergingReader : public arrow::RecordBatchReader {
 
   std::vector<std::shared_ptr<arrow::RecordBatch>> current_batches_;
   std::vector<int64_t> current_batch_offsets_;
+  int64_t emitted_rows_ = 0;
   bool has_more_ = true;
 };
 

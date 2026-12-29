@@ -1,4 +1,4 @@
-set(RABITQ_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/RaBitQ-Library-0.7.0)
+set(RABITQ_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/RaBitQ-Library-0.10.1)
 
 add_library(rabitqlib INTERFACE)
 target_include_directories(rabitqlib SYSTEM INTERFACE "${RABITQ_SOURCE_DIR}/include")
@@ -15,8 +15,9 @@ if(RABITQ_SUPPORTED)
   target_link_libraries(rabitqlib INTERFACE rabitqlib::fastscan)
 
   # Share Turbo's optimized rotation while retaining RaBitQ's runtime dispatch,
-  # fallback and source-specific ISA flags. The fallback skips memcpy for
-  # in-place calls. Patch only the build-tree copies used by the AVX-512 TU.
+  # fallback and source-specific ISA flags. Patch only the build-tree copy of
+  # the source. Its header is copied as is, which also replaces the copy that an
+  # earlier version left in an existing build tree.
   set(rotator_source src/simd/rotator_avx512.cpp)
   set(rotator_kernels src/simd/rotator_kernels.hpp)
   get_target_property(core_sources rabitq_core SOURCES)

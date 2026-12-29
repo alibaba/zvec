@@ -1,6 +1,6 @@
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 
-file(GLOB_RECURSE ALL_TEST_SRCS *_test.cc)
+file(GLOB_RECURSE ALL_TEST_SRCS CONFIGURE_DEPENDS *_test.cc)
 
 # The full DiskAnn suite repeatedly builds 10k-vector indexes and is intended
 # for desktop CI. Mobile CI runs a focused compatibility test that covers the

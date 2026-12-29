@@ -31,19 +31,19 @@ class QueryPlanner {
  public:
   QueryPlanner(CollectionSchema *schema);
 
-  Result<PlanInfo::Ptr> make_plan(
-      const std::vector<Segment::Ptr> &segments, const std::string &trace_id,
-      std::vector<sqlengine::QueryInfo::Ptr> *query_infos);
+  Result<PlanInfo::Ptr> make_plan(const std::vector<Segment::Ptr> &segments,
+                                  const std::string &trace_id,
+                                  sqlengine::QueryInfo::Ptr query_info);
 
 
  private:
   Result<PlanInfo::Ptr> make_physical_plan(
       const std::vector<Segment::Ptr> &segments, const std::string &trace_id,
-      std::vector<sqlengine::QueryInfo::Ptr> *query_infos);
+      sqlengine::QueryInfo::Ptr query_info);
 
   Result<PlanInfo::Ptr> make_group_by_physical_plan(
       const std::vector<Segment::Ptr> &segments, const std::string &trace_id,
-      std::vector<sqlengine::QueryInfo::Ptr> *query_infos);
+      sqlengine::QueryInfo::Ptr query_info);
 
  private:
   Result<cp::Expression> parse_filter(const QueryNode *node);
@@ -65,7 +65,7 @@ class QueryPlanner {
       std::unique_ptr<arrow::compute::Expression> forward_filter,
       bool single_stage_search);
 
-  static DocFilter::Ptr build_doc_filter(
+  static Result<DocFilter::Ptr> build_doc_filter(
       const Segment::Ptr &seg, const QueryInfo::Ptr &query_info,
       std::unique_ptr<arrow::compute::Expression> &forward_filter,
       bool single_stage_search);

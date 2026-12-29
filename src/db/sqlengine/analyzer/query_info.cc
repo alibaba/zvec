@@ -119,4 +119,16 @@ bool QueryInfo::is_filter_unsatisfiable() const {
   return false;
 }
 
+QueryInfo::Ptr QueryInfo::clone() const {
+  auto copy = std::make_shared<QueryInfo>(*this);
+  copy->search_cond_ = search_cond_ ? search_cond_->clone() : nullptr;
+  copy->invert_cond_ = invert_cond_ ? invert_cond_->clone() : nullptr;
+  copy->filter_cond_ = filter_cond_ ? filter_cond_->clone() : nullptr;
+  copy->post_invert_cond_ =
+      post_invert_cond_ ? post_invert_cond_->clone() : nullptr;
+  copy->post_filter_cond_ =
+      post_filter_cond_ ? post_filter_cond_->clone() : nullptr;
+  return copy;
+}
+
 }  // namespace zvec::sqlengine

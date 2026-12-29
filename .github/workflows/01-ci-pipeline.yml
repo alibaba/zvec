@@ -38,7 +38,7 @@ permissions:
   contents: read
 
 jobs:
-  # Code quality checks (fast, run first)
+  # Lint checks (fast, run first)
   lint:
     if: >-
       github.event_name != 'pull_request' ||

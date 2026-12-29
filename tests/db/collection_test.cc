@@ -17,20 +17,26 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <set>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <arrow/acero/api.h>
 #include <arrow/compute/initialize.h>
 #ifdef _WIN32
@@ -609,6 +615,37 @@ TEST_F(CollectionTest, Feature_CreateAndOpen_MultiThread) {
   ASSERT_FALSE(has_error.load());
 }
 
+TEST_F(CollectionTest, FailedDeleteSnapshotPublicationCanBeRetried) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial{make_doc("existing", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+  std::vector<Doc> updates{make_doc("existing", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->upsert(updates), 1));
+
+  auto manifest = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manifest.has_value()) << manifest.error().message();
+  auto current = manifest.value()->delete_snapshot_path_suffix();
+  auto next =
+      FileHelper::MakeFilePath(col_path, FileID::DELETE_FILE, current + 1);
+  // Block the temporary write without changing permissions or the live file.
+  ASSERT_TRUE(FileHelper::CreateDirectory(next + ".pending"));
+  EXPECT_FALSE(collection_->flush().ok());
+  EXPECT_FALSE(FileHelper::FileExists(next));
+  auto after_failure = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(after_failure.has_value()) << after_failure.error().message();
+  EXPECT_EQ(after_failure.value()->delete_snapshot_path_suffix(), current);
+  EXPECT_TRUE(FileHelper::FileExists(
+      FileHelper::MakeFilePath(col_path, FileID::DELETE_FILE, current)));
+
+  ASSERT_TRUE(FileHelper::RemoveDirectory(next + ".pending"));
+  ASSERT_TRUE(collection_->flush().ok());
+  EXPECT_TRUE(FileHelper::FileExists(next));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("existing", 2));
+  EXPECT_EQ(collection_->stats().value().doc_count, 1u);
+}
+
 TEST_F(CollectionTest, UpsertsRecoverWhenIdMapIsAheadOfManifest) {
   ASSERT_NO_FATAL_FAILURE(create(make_schema()));
   std::vector<Doc> initial{make_doc("existing", 1)};
@@ -642,6 +679,88 @@ TEST_F(CollectionTest, UpsertsRecoverWhenIdMapIsAheadOfManifest) {
   auto stale = collection_->query(query);
   ASSERT_TRUE(stale.has_value()) << stale.error().message();
   EXPECT_TRUE(stale.value().empty());
+}
+
+TEST_F(CollectionTest, OptimizeKeepsReplayBlockAfterFailedUpsertFlush) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial{make_doc("existing", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1));
+  ASSERT_TRUE(collection_->optimize().ok());
+  std::vector<Doc> second{make_doc("other", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(second), 1));
+
+  // Pause the second optimize after it has compacted both input segments,
+  // while concurrent writes are allowed and before it publishes its version.
+  struct CompactBarrier final : ailego::Logger {
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (std::string_view(format) == "Compacted scalar and scalar index") {
+        compacted.set_value();
+        EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(30)),
+                  std::future_status::ready);
+      }
+    }
+    std::promise<void> compacted;
+    std::promise<void> resume;
+  };
+  auto barrier = std::make_shared<CompactBarrier>();
+  auto previous = ailego::LoggerBroker::Register(barrier);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  auto optimizer =
+      std::async(std::launch::async, [&] { return collection_->optimize(); });
+  uint32_t manifest_id = 0;
+  auto manifest_path = [&] {
+    return FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE,
+                                    manifest_id);
+  };
+  {
+    auto release = ailego::ScopeGuard::Make([&] {
+      barrier->resume.set_value();
+      auto status = optimizer.get();
+      ailego::LoggerBroker::Register(previous);
+      ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
+      EXPECT_TRUE(status.ok()) << status.message();
+    });
+    ASSERT_EQ(
+        barrier->compacted.get_future().wait_for(std::chrono::seconds(10)),
+        std::future_status::ready);
+    for (const auto &entry : std::filesystem::directory_iterator(col_path)) {
+      if (entry.path().stem() == GetFileName(FileID::MANIFEST_FILE)) {
+        manifest_id =
+            std::stoul(entry.path().extension().string().substr(1)) + 1;
+      }
+    }
+    ASSERT_GT(manifest_id, 0u);
+    std::vector<Doc> updates{make_doc("existing", 3)};
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->upsert(updates), 1));
+    ASSERT_TRUE(FileHelper::CreateDirectory(manifest_path()));
+    auto status = collection_->flush();
+    ASSERT_FALSE(status.ok());
+    ASSERT_NE(status.message().find(manifest_path()), std::string::npos);
+    ASSERT_TRUE(FileHelper::RemoveDirectory(manifest_path()));
+  }
+
+  // Block the close-time retry to reopen with exactly the manifest that
+  // optimize published and the WAL left by the failed flush.
+  ASSERT_TRUE(FileHelper::FileExists(manifest_path()));
+  ++manifest_id;
+  ASSERT_TRUE(FileHelper::CreateDirectory(manifest_path()));
+  ASSERT_FALSE(collection_->close().ok());
+  ASSERT_TRUE(FileHelper::RemoveDirectory(manifest_path()));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("existing", 3));
+  ASSERT_NO_FATAL_FAILURE(expect_value("other", 2));
+  SearchQuery query;
+  query.topk_ = 10;
+  query.filter_ = "value = 1";
+  auto stale = collection_->query(query);
+  ASSERT_TRUE(stale.has_value()) << stale.error().message();
+  EXPECT_TRUE(stale->empty());
 }
 
 TEST_F(CollectionTest, Feature_Write_InvalidIdRejectsWholeBatch) {
@@ -1834,6 +1953,55 @@ TEST_F(CollectionTest, Feature_Update_Empty) {
   }
 }
 
+TEST_F(CollectionTest, ParquetReaderRefusalDuringFlushKeepsPendingRows) {
+  options_ = CollectionOptions{false, false, DEFAULT_MAX_BUFFER_SIZE};
+  ASSERT_NO_FATAL_FAILURE(create(make_schema("reader_budget")));
+  std::vector<Doc> docs{make_doc("first", 42)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  for (int i = 0; i < 4; ++i) {
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  }
+  ASSERT_GT(pool.available(), 4096u);
+  const auto pressure = pool.available() - 4096;
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto flush = collection_->flush();
+  pool.release_external(pressure);
+  ASSERT_EQ(flush.code(), StatusCode::RESOURCE_EXHAUSTED) << flush.message();
+  ASSERT_NO_FATAL_FAILURE(expect_value("first", 42));
+  std::vector<Doc> more{make_doc("next", 7)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(more), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  expect_value("next", 7);
+  expect_value("first", 42);
+}
+
+TEST_F(CollectionTest, ParquetReaderRefusalDoesNotLookLikeAMissingKey) {
+  options_ = CollectionOptions{false, false, DEFAULT_MAX_BUFFER_SIZE};
+  ASSERT_NO_FATAL_FAILURE(create(make_schema("reader_budget")));
+  std::vector<Doc> docs{make_doc("first", 42), make_doc("second", 7)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 2));
+  ASSERT_TRUE(collection_->flush().ok());
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  // Free previous tests' idle cache entries before fixing the headroom.
+  for (int i = 0; i < 4; ++i) {
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  }
+  ASSERT_GT(pool.available(), 1024u);
+  const auto pressure = pool.available() - 1024;
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto single = collection_->fetch({"first"});
+  auto batch = collection_->fetch({"second", "first"}, std::nullopt, false);
+  pool.release_external(pressure);
+  ASSERT_FALSE(single.has_value());
+  EXPECT_EQ(single.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  ASSERT_FALSE(batch.has_value());
+  EXPECT_EQ(batch.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  expect_value("first", 42);
+  expect_value("second", 7);
+}
+
 TEST_F(CollectionTest, Feature_FetchAndDelete_InvalidIdsRemainMissing) {
   ASSERT_NO_FATAL_FAILURE(create(make_schema()));
   // These are invalid for a new document, but lookup must retain its existing
@@ -1995,6 +2163,26 @@ TEST_F(CollectionTest, Feature_Delete_Repeated) {
 
   func(1);
   func(100);
+}
+
+TEST_F(CollectionTest, DeleteByFilterAllowsReinsertingDeletedKey) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial{make_doc("target", 1), make_doc("other", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 2));
+  auto status = collection_->delete_by_filter("value = 1");
+  ASSERT_TRUE(status.ok()) << status.message();
+
+  std::vector<Doc> batch{make_doc("target", 3), make_doc("other", 4)};
+  auto result = collection_->insert(batch);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  ASSERT_EQ(result->size(), 2u);
+  EXPECT_TRUE((*result)[0].ok()) << (*result)[0].message();
+  EXPECT_EQ((*result)[1].code(), StatusCode::ALREADY_EXISTS);
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_EQ(collection_->stats().value().doc_count, 2u);
+  ASSERT_NO_FATAL_FAILURE(expect_value("target", 3));
+  ASSERT_NO_FATAL_FAILURE(expect_value("other", 2));
 }
 
 TEST_F(CollectionTest, Feature_DeleteByFilter_General) {
@@ -2544,10 +2732,6 @@ TEST_F(CollectionTest, Feature_CreateIndex_Vector) {
 }
 
 TEST_F(CollectionTest, Feature_CreateIndex_Scalar) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   auto func = [&](std::string field_name, bool enable_optimize,
                   IndexParams::Ptr scalar_index_params = nullptr) {
     FileHelper::RemoveDirectory(col_path);
@@ -2881,10 +3065,6 @@ TEST_F(CollectionTest, DroppedQuantizedIndexReopensWithBothVectorColumns) {
 }
 
 TEST_F(CollectionTest, Feature_DropIndex_Scalar) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   auto func = [&](std::string field_name, bool enable_optimize) {
     FileHelper::RemoveDirectory(col_path);
 
@@ -3006,10 +3186,6 @@ TEST_F(CollectionTest, Feature_DropIndex_Scalar) {
 
 TEST_F(CollectionTest,
        Feature_DropIndex_Scalar_FailureKeepsPersistedOldSchema) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   FileHelper::RemoveDirectory(col_path);
 
   int doc_count = 1;
@@ -3251,6 +3427,281 @@ TEST_F(CollectionTest, Feature_Optimize_General) {
     func(enable_mmap, 0);
     func(enable_mmap, 4);
   }
+}
+
+TEST_F(CollectionTest, Feature_Optimize_Cancel) {
+  namespace fs = std::filesystem;
+  constexpr int kRows = 8192;
+  constexpr int kDim = 62;
+  CollectionSchema schema("scalar_filter_workload");
+  auto inverted = std::make_shared<InvertIndexParams>(true);
+  for (const auto *name : {"dataTime", "pid"}) {
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        name, DataType::INT32, true, inverted))
+                    .ok());
+  }
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "mail", DataType::STRING, false))
+                  .ok());
+  auto hnsw = std::make_shared<HnswIndexParams>(MetricType::COSINE, 16, 200,
+                                                QuantizeType::INT8);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, kDim, false, hnsw))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  EXPECT_FALSE(collection_->cancel_optimize());
+
+  std::mt19937 rng(868);
+  std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+  std::vector<Doc> docs(kRows + 1);
+  std::vector<std::string> ids;
+  for (int i = 0; i <= kRows; ++i) {
+    std::vector<float> vec(kDim);
+    for (float &v : vec) v = uniform(rng);
+    auto norm =
+        std::sqrt(std::inner_product(vec.begin(), vec.end(), vec.begin(), 0.0));
+    for (float &v : vec) v /= norm;
+    ids.push_back(std::to_string(i));
+    docs[i].set_pk(ids.back());
+    docs[i].set("vec", std::move(vec));
+    docs[i].set<int32_t>("pid", i);
+    docs[i].set<int32_t>("dataTime", rng() & 0x7fffffff);
+    docs[i].set("mail", "user" + ids.back() + "@example.test");
+  }
+
+  // Multiple flat blocks force optimize to stage a new raw index before
+  // building the quantized HNSW graph, even in the single-segment case.
+  constexpr int kBatch = 1024;
+  for (int begin = 0; begin < kRows; begin += kBatch) {
+    std::vector<Doc> batch(docs.begin() + begin, docs.begin() + begin + kBatch);
+    ASSERT_NO_FATAL_FAILURE(
+        expect_write(collection_->insert(batch), batch.size()));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  SearchQuery query;
+  query.topk_ = 21;
+  query.filter_ = "dataTime > 536870911";
+  query.target_.field_name_ = "vec";
+  query.target_.query_params_ = std::make_shared<HnswQueryParams>(300);
+  const auto &vec = docs.front().get_ref<std::vector<float>>("vec");
+  query.target_.set_vector(std::string(
+      reinterpret_cast<const char *>(vec.data()), vec.size() * sizeof(float)));
+  auto check_search = [&] {
+    auto result = collection_->query(query);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(result->size(), 21u);
+    for (const auto &hit : *result) {
+      ASSERT_GT(hit->get_ref<int32_t>("dataTime"), 536870911);
+    }
+  };
+
+  for (bool merge : {false, true}) {
+    SCOPED_TRACE(merge ? "compact segments" : "rebuild segment index");
+    // A short-lived iterator seals the input so that newly created vector
+    // files below belong to optimize alone.
+    ASSERT_TRUE(collection_->create_iterator().has_value());
+    auto version = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(version.has_value());
+    auto writing_dir = fs::path(FileHelper::MakeSegmentPath(
+        col_path,
+        version.value()->get_current_version().writing_segment_meta()->id()));
+    auto index_files = [&] {
+      std::set<fs::path> paths;
+      for (const auto &dir : fs::directory_iterator(col_path)) {
+        const auto name = dir.path().filename().string();
+        if (!std::isdigit(static_cast<unsigned char>(name.front())) ||
+            dir.path() == writing_dir || !dir.is_directory())
+          continue;
+        for (const auto &entry : fs::directory_iterator(dir.path())) {
+          if (entry.path().filename().string().rfind("vec.", 0) == 0)
+            paths.insert(entry.path());
+        }
+      }
+      return paths;
+    };
+    auto old_files = index_files();
+    auto optimizer = std::async(std::launch::async, [&] {
+      return collection_->optimize(OptimizeOptions{1});
+    });
+    // Synchronize on a staged output instead of sleeping for an estimate
+    // of the build duration.
+    while (index_files() == old_files) {
+      ASSERT_NE(optimizer.wait_for(std::chrono::milliseconds(1)),
+                std::future_status::ready)
+          << "optimize finished without staging an index";
+    }
+    // A duplicate must return before we cancel the original build. It must
+    // neither queue a replacement build nor disarm cancellation.
+    auto duplicate = collection_->optimize();
+    ASSERT_EQ(duplicate.code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_NE(duplicate.message().find("already in progress"), std::string::npos);
+    ASSERT_NO_FATAL_FAILURE(check_search());
+    if (merge) {
+      ASSERT_NO_FATAL_FAILURE(
+          expect_write(collection_->delete_({ids.front()}), 1));
+    } else {
+      std::vector<Doc> late{docs.back()};
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(late), 1));
+    }
+    ASSERT_TRUE(collection_->cancel_optimize());
+    ASSERT_EQ(optimizer.wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
+    ASSERT_EQ(optimizer.get().code(), StatusCode::CANCELLED);
+    EXPECT_FALSE(collection_->cancel_optimize());
+    EXPECT_EQ(index_files(), old_files);
+    for (const auto &dir : fs::directory_iterator(col_path)) {
+      EXPECT_NE(dir.path().extension(), ".tmp") << dir.path();
+    }
+    ASSERT_EQ(collection_->stats().value().index_completeness.at("vec"), 0.0f);
+  }
+
+  auto check_data = [&] {
+    ASSERT_EQ(collection_->stats().value().doc_count, kRows);
+    auto result = collection_->fetch(ids);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    EXPECT_EQ(result->at(ids.front()), nullptr);
+    for (int i = 1; i <= kRows; ++i) {
+      ASSERT_NE(result->at(ids[i]), nullptr) << i;
+      ASSERT_EQ(*result->at(ids[i]), docs[i]) << i;
+    }
+    ASSERT_NO_FATAL_FAILURE(check_search());
+  };
+  ASSERT_NO_FATAL_FAILURE(check_data());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_data());
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  ASSERT_EQ(collection_->stats().value().index_completeness.at("vec"), 1.0f);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_data());
+}
+
+TEST_F(CollectionTest, Feature_Optimize_CancelHnswBulkBuild) {
+  namespace fs = std::filesystem;
+  using Clock = std::chrono::steady_clock;
+  constexpr int kRows = 8192;
+  constexpr int kDim = 64;
+  CollectionSchema schema("bulk_build_cancel");
+  // FP32 HNSW on mmap storage packs a new graph with HnswBulkBuilder instead
+  // of the streaming merge exercised by Feature_Optimize_Cancel.
+  auto hnsw = std::make_shared<HnswIndexParams>(MetricType::L2, 16, 200);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, kDim, false, hnsw))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  std::mt19937 rng(1009);
+  std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+  std::vector<Doc> docs(kRows);
+  std::vector<std::string> ids;
+  for (int i = 0; i < kRows; ++i) {
+    std::vector<float> vec(kDim);
+    for (float &v : vec) v = uniform(rng);
+    ids.push_back(std::to_string(i));
+    docs[i].set_pk(ids.back());
+    docs[i].set("vec", std::move(vec));
+  }
+  for (int begin = 0; begin < kRows; begin += kMaxWriteBatchSize) {
+    std::vector<Doc> batch(docs.begin() + begin,
+                           docs.begin() + begin + kMaxWriteBatchSize);
+    ASSERT_NO_FATAL_FAILURE(
+        expect_write(collection_->insert(batch), batch.size()));
+  }
+  // A short-lived iterator seals the input for a single-segment rebuild.
+  ASSERT_TRUE(collection_->create_iterator().has_value());
+
+  // Optimize can remove files while the directory is being listed.
+  auto files = [&](auto &&match) {
+    std::set<fs::path> paths;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(col_path, ec), end;
+         !ec && it != end; it.increment(ec)) {
+      std::error_code type_ec;
+      if (it->is_regular_file(type_ec) &&
+          match(it->path().filename().string())) {
+        paths.insert(it->path());
+      }
+    }
+    return paths;
+  };
+  auto vector_files = [&] {
+    return files([](const std::string &name) {
+      return name.rfind("vec.", 0) == 0 && name.find(".hnsw-") == name.npos;
+    });
+  };
+  auto build_scratch = [&] {
+    return files([](const std::string &name) {
+      return name.find(".hnsw-build.") != name.npos ||
+             name.find(".hnsw-pack.") != name.npos;
+    });
+  };
+  SearchQuery query;
+  query.topk_ = 10;
+  query.target_.field_name_ = "vec";
+  query.target_.query_params_ = std::make_shared<HnswQueryParams>(300);
+  const auto &first = docs.front().get_ref<std::vector<float>>("vec");
+  query.target_.set_vector(
+      std::string(reinterpret_cast<const char *>(first.data()),
+                  first.size() * sizeof(float)));
+  auto check_data = [&] {
+    ASSERT_EQ(collection_->stats().value().doc_count, kRows);
+    auto result = collection_->fetch(ids);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    for (int i = 0; i < kRows; ++i) {
+      ASSERT_NE(result->at(ids[i]), nullptr) << i;
+      ASSERT_EQ(*result->at(ids[i]), docs[i]) << i;
+    }
+    auto hits = collection_->query(query);
+    ASSERT_TRUE(hits.has_value()) << hits.error().message();
+    ASSERT_EQ(hits->size(), 10u);
+    EXPECT_EQ(hits->front()->pk(), ids.front());
+  };
+
+  const auto old_files = vector_files();
+  auto optimizer = std::async(std::launch::async, [&] {
+    return collection_->optimize(OptimizeOptions{1});
+  });
+  // The scratch graph exists only while HnswBulkBuilder inserts vectors and
+  // packs the result, so cancellation lands inside the bulk build.
+  while (build_scratch().empty()) {
+    ASSERT_NE(optimizer.wait_for(std::chrono::milliseconds(1)),
+              std::future_status::ready)
+        << "optimize finished without a bulk HNSW build";
+  }
+  const auto requested = Clock::now();
+  ASSERT_TRUE(collection_->cancel_optimize());
+  ASSERT_EQ(optimizer.wait_for(std::chrono::seconds(30)),
+            std::future_status::ready);
+  const auto cancel_latency = Clock::now() - requested;
+  ASSERT_EQ(optimizer.get().code(), StatusCode::CANCELLED);
+  EXPECT_FALSE(collection_->cancel_optimize());
+  EXPECT_TRUE(build_scratch().empty());
+  EXPECT_EQ(vector_files(), old_files);
+  ASSERT_EQ(collection_->stats().value().index_completeness.at("vec"), 0.0f);
+  ASSERT_NO_FATAL_FAILURE(check_data());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_data());
+
+  // The same single-worker build, run to completion, sets the time scale.
+  // Had the workers ignored the request, cancellation would have waited for
+  // nearly all of it.
+  const auto started = Clock::now();
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  const auto full_build = Clock::now() - started;
+  EXPECT_LT(cancel_latency * 4, full_build)
+      << "cancel took "
+      << std::chrono::duration_cast<std::chrono::milliseconds>(cancel_latency)
+             .count()
+      << " ms, a full build "
+      << std::chrono::duration_cast<std::chrono::milliseconds>(full_build)
+             .count()
+      << " ms";
+  EXPECT_TRUE(build_scratch().empty());
+  ASSERT_EQ(collection_->stats().value().index_completeness.at("vec"), 1.0f);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_data());
 }
 
 TEST_F(CollectionTest, Feature_Optimize_Concurrent_ReadWrite_NonBlocking) {
@@ -4051,6 +4502,66 @@ TEST_F(CollectionTest, Feature_Optimize_Superseded_Index_File_Removed) {
   }
 }
 
+TEST_F(CollectionTest, IncompleteManifestDoesNotRemoveSegments) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> docs{make_doc("saved", 42)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_TRUE(collection_->close().ok());
+
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value());
+  auto version = manager.value()->get_current_version();
+  ASSERT_NE(version.writing_segment_meta(), nullptr);
+  const auto writing_id = version.writing_segment_meta()->id();
+  const auto next_id = version.next_segment_id();
+  const auto segment = FileHelper::MakeSegmentPath(col_path, writing_id);
+  const auto orphan = FileHelper::MakeTempSegmentPath(col_path, next_id);
+  ASSERT_TRUE(std::filesystem::create_directory(orphan));
+
+  // Keep the previous manifest to catch silent rollback.
+  const auto path =
+      FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, 2);
+  ASSERT_FALSE(std::filesystem::exists(path));
+  auto expect_rejected = [&] {
+    auto opened = Collection::Open(col_path, options_);
+    ASSERT_FALSE(opened.has_value());
+    EXPECT_EQ(opened.error().code(), StatusCode::INTERNAL_ERROR);
+    EXPECT_NE(opened.error().message().find("manifest"), std::string::npos);
+    EXPECT_TRUE(std::filesystem::is_directory(segment));
+    EXPECT_TRUE(std::filesystem::is_directory(orphan));
+  };
+
+  std::ofstream(path, std::ios::binary).close();
+  ASSERT_FALSE(VersionManager::Recovery(col_path).has_value());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+
+  for (const auto id : {writing_id, next_id, next_id + 1}) {
+    SCOPED_TRACE(id);
+    auto invalid = version;
+    const auto meta = std::make_shared<SegmentMeta>(id);
+    ASSERT_TRUE(invalid.add_persisted_segment_meta(meta).ok());
+    ASSERT_TRUE(Version::Save(path, invalid).ok());
+    ASSERT_NO_FATAL_FAILURE(expect_rejected());
+  }
+
+  version.set_next_segment_id(0);
+  ASSERT_TRUE(Version::Save(path, version).ok());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+  version.set_next_segment_id(next_id);
+  version.writing_segment_meta()->remove_writing_forward_block();
+  ASSERT_TRUE(Version::Save(path, version).ok());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+  version.reset_writing_segment_meta(nullptr);
+  ASSERT_TRUE(Version::Save(path, version).ok());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+
+  ASSERT_TRUE(FileHelper::RemoveFile(path));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_FALSE(std::filesystem::exists(orphan));
+  ASSERT_NO_FATAL_FAILURE(expect_value("saved", 42));
+}
+
 TEST_F(CollectionTest, Feature_Recovery_Orphan_Segment_Dirs_Removed) {
   namespace fs = std::filesystem;
   int doc_count = 1000;
@@ -4150,6 +4661,178 @@ TEST_F(CollectionTest, Feature_Recovery_Orphan_Segment_Dirs_Removed) {
       std::make_shared<FieldSchema>("add_int32", DataType::INT32, false);
   ASSERT_TRUE(
       collection->add_column(field_schema, "int32", AddColumnOptions()).ok());
+}
+
+TEST_F(CollectionTest, OptimizeRetriesOnlyItsOwnFailedIndexUnlinks) {
+  namespace fs = std::filesystem;
+  auto schema = make_schema();
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 32, false,
+                      std::make_shared<HnswIndexParams>(MetricType::IP, 16, 200,
+                                                        QuantizeType::INT8)))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  {
+    DirectoryWriteBlockerForTest probe(col_path);
+    if (!probe.enabled()) GTEST_SKIP() << probe.skip_reason();
+  }
+  // Multiple input blocks require both a merged raw block and a quantized
+  // graph.
+  for (int start = 0; start < 4096; start += 1024) {
+    ASSERT_TRUE(TestHelper::CollectionInsertDoc(
+                    collection_, start, start + 1024, false, false, true)
+                    .ok());
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  ASSERT_TRUE(collection_->create_iterator().has_value());
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  const auto segments =
+      manager.value()->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(segments.size(), 1u);
+  const fs::path dir = FileHelper::MakeSegmentPath(col_path, segments[0]->id());
+  const auto unrelated = dir / "vec.index.999999.proxima";
+  ASSERT_TRUE(std::ofstream(unrelated) << "sentinel");
+  auto index_files = [&] {
+    std::set<fs::path> files;
+    for (const auto &entry : fs::directory_iterator(dir)) {
+      if (entry.path().extension() == ".proxima") files.insert(entry.path());
+    }
+    return files;
+  };
+  const auto original = index_files();
+  auto job = std::async(std::launch::async, [&] {
+    return collection_->optimize(OptimizeOptions{1});
+  });
+  // The second new file is the quantized graph, after the raw merge succeeded.
+  std::set<fs::path> staged;
+  while (staged.size() < 2) {
+    for (const auto &path : index_files()) {
+      if (!original.count(path)) staged.insert(path);
+    }
+    if (staged.size() < 2) {
+      ASSERT_NE(job.wait_for(std::chrono::milliseconds(1)),
+                std::future_status::ready);
+    }
+  }
+  DirectoryWriteBlockerForTest blocker(dir.string());
+  ASSERT_TRUE(blocker.enabled()) << blocker.skip_reason();
+  ASSERT_TRUE(collection_->cancel_optimize());
+  ASSERT_EQ(job.get().code(), StatusCode::CANCELLED);
+  ASSERT_EQ(staged.size(), 2u);
+  for (const auto &path : staged)
+    ASSERT_TRUE(fs::is_regular_file(path)) << path;
+
+  blocker.restore();
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  for (const auto &path : staged) EXPECT_FALSE(fs::exists(path)) << path;
+  std::string contents;
+  ASSERT_TRUE(std::ifstream(unrelated) >> contents);
+  EXPECT_EQ(contents, "sentinel");
+  EXPECT_EQ(collection_->stats().value().index_completeness.at("vec"), 1.0f);
+}
+
+TEST_F(CollectionTest, WritableRecoveryRemovesUnpublishedVectorIndexes) {
+  namespace fs = std::filesystem;
+  auto schema = make_schema();
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 8, false,
+                      std::make_shared<HnswIndexParams>(MetricType::IP, 8, 50,
+                                                        QuantizeType::INT8)))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  constexpr int kRows = 64;
+  std::vector<Doc> docs;
+  std::vector<std::string> keys;
+  for (int i = 0; i < kRows; ++i) {
+    docs.push_back(TestHelper::CreateDoc(i, schema));
+    keys.push_back(docs.back().pk());
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), kRows));
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  const auto version = manager.value()->get_current_version();
+  ASSERT_EQ(version.persisted_segment_metas().size(), 1u);
+  const fs::path sealed = FileHelper::MakeSegmentPath(
+      col_path, version.persisted_segment_metas().front()->id());
+  const fs::path writing = FileHelper::MakeSegmentPath(
+      col_path, version.writing_segment_meta()->id());
+  std::vector<fs::path> published;
+  for (const auto &entry : fs::directory_iterator(sealed)) {
+    if (entry.path().extension() == ".proxima")
+      published.push_back(entry.path());
+  }
+  ASSERT_EQ(published.size(), 2u);
+
+  // Unlink failed after the build, leaving both outputs beside live blocks.
+  const std::vector<fs::path> orphans{sealed / "vec.index.4294967295.proxima",
+                                      sealed / "vec.qindex.124.proxima"};
+  const std::vector<fs::path> keep{sealed / "vec.index.0123.proxima",
+                                   sealed / "vec.index.4294967296.proxima",
+                                   sealed / "vec.index.123.proxima.saved",
+                                   sealed / "other.index.123.proxima",
+                                   writing / "vec.index.123.proxima"};
+  for (const auto &path : orphans) {
+    ASSERT_FALSE(fs::exists(path));
+    ASSERT_TRUE(std::ofstream(path) << "unpublished");
+  }
+  for (const auto &path : keep) {
+    ASSERT_FALSE(fs::exists(path));
+    ASSERT_TRUE(std::ofstream(path) << "sentinel");
+  }
+  const auto similarly_named_dir = sealed / "vec.qindex.125.proxima";
+  ASSERT_TRUE(fs::create_directory(similarly_named_dir));
+  const auto link = sealed / "vec.index.126.proxima";
+  const auto target = sealed / "user-note.txt";
+  ASSERT_TRUE(std::ofstream(target) << "sentinel");
+  std::error_code link_error;
+  fs::create_symlink(target.filename(), link, link_error);
+#ifdef _WIN32
+  // Creating a symlink can require a privilege unavailable to the test user.
+  ASSERT_TRUE(!link_error || link_error.value() == ERROR_PRIVILEGE_NOT_HELD ||
+              link_error == std::errc::permission_denied)
+      << link_error;
+#else
+  ASSERT_FALSE(link_error) << link_error;
+#endif
+
+  options_.read_only_ = true;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  for (const auto &path : orphans) EXPECT_TRUE(fs::exists(path)) << path;
+  options_.read_only_ = false;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  for (const auto &path : orphans) EXPECT_FALSE(fs::exists(path)) << path;
+  for (const auto &path : keep) EXPECT_TRUE(fs::is_regular_file(path)) << path;
+  for (const auto &path : published)
+    EXPECT_TRUE(fs::is_regular_file(path)) << path;
+  EXPECT_TRUE(fs::is_directory(similarly_named_dir));
+  if (!link_error) {
+    ASSERT_TRUE(fs::is_symlink(fs::symlink_status(link)));
+    EXPECT_EQ(fs::read_symlink(link), target.filename());
+  }
+  std::string contents;
+  ASSERT_TRUE(std::ifstream(target) >> contents);
+  EXPECT_EQ(contents, "sentinel");
+  auto fetched = collection_->fetch(keys);
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  for (const auto &doc : docs) {
+    ASSERT_NE(fetched->at(doc.pk()), nullptr);
+    EXPECT_EQ(*fetched->at(doc.pk()), doc);
+  }
+  // Reclaim the last block ID for DDL on this open, without a second reopen.
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  auto added = collection_->add_column(extra, "");
+  ASSERT_TRUE(added.ok()) << added.message();
+  std::vector<Doc> next{TestHelper::CreateDoc(kRows, schema)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(next), 1));
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  EXPECT_EQ(collection_->stats().value().index_completeness.at("vec"), 1.0f);
 }
 
 TEST_F(CollectionTest, Feature_Optimize_Compacted_Segment_Directories_Removed) {
@@ -5388,10 +6071,6 @@ TEST_F(CollectionTest, Feature_Query_Validate) {
 }
 
 TEST_F(CollectionTest, Feature_Query_MaximumLengthFieldNames) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   auto check = [&](bool enable_mmap) {
     SCOPED_TRACE(enable_mmap);
     options_.enable_mmap_ = enable_mmap;
@@ -8230,6 +8909,85 @@ TEST_F(CollectionTest, Feature_NoVectorCollection_FtsLifecycle) {
   FileHelper::RemoveDirectory(col_path);
 }
 
+TEST_F(CollectionTest, FtsMergeUsesPrimaryRowCountAfterAddColumn) {
+  auto check_segment_count = [](uint32_t expected) {
+    auto manager = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(manager.has_value()) << manager.error().message();
+    const auto segments =
+        (*manager)->get_current_version().persisted_segment_metas();
+    ASSERT_EQ(segments.size(), 1u);
+    EXPECT_EQ(segments.front()->doc_count(), expected);
+  };
+  CollectionSchema schema("fts_add_column");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "content", DataType::STRING, false,
+                      std::make_shared<FtsIndexParams>()))
+                  .ok());
+  auto doc = [](const std::string &pk, const std::string &term) {
+    Doc d;
+    d.set_pk(pk);
+    d.set<std::string>("content", term);
+    return d;
+  };
+  for (bool mmap : {true, false}) {
+    SCOPED_TRACE(mmap);
+    for (bool purge : {false, true}) {
+      SCOPED_TRACE(purge);
+      options_.enable_mmap_ = mmap;
+      ASSERT_NO_FATAL_FAILURE(create(schema));
+      std::vector<Doc> head{doc("0", "head"), doc("1", "head"),
+                            doc("2", "head"), doc("3", "head")};
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(head), 4));
+      // add_column seals the first segment and writes four more column
+      // values for the same four rows.
+      auto extra =
+          std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+      ASSERT_TRUE(collection_->add_column(extra, "", AddColumnOptions()).ok());
+      ASSERT_NO_FATAL_FAILURE(check_segment_count(4u));
+      std::vector<Doc> tail{doc("4", "tail"), doc("5", "tail")};
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(tail), 2));
+      if (purge) {
+        // Two of six rows exceed the 30% purge threshold.
+        ASSERT_NO_FATAL_FAILURE(
+            expect_write(collection_->delete_({"0", "2"}), 2));
+      }
+
+      auto check_hits = [&](const std::string &term,
+                            const std::set<std::string> &expected) {
+        SearchQuery query;
+        query.target_.field_name_ = "content";
+        FtsClause fts;
+        fts.query_string_ = term;
+        query.target_.clause_ = fts;
+        query.topk_ = 6;
+        auto result = collection_->query(query);
+        ASSERT_TRUE(result.has_value()) << result.error().message();
+        ASSERT_EQ(result->size(), expected.size());
+        std::set<std::string> hits;
+        for (const auto &hit : *result) hits.insert(hit->pk());
+        EXPECT_EQ(hits, expected);
+      };
+      auto check_results = [&] {
+        if (purge) {
+          ASSERT_NO_FATAL_FAILURE(check_hits("head", {"1", "3"}));
+        } else {
+          ASSERT_NO_FATAL_FAILURE(check_hits("head", {"0", "1", "2", "3"}));
+        }
+        ASSERT_NO_FATAL_FAILURE(check_hits("tail", {"4", "5"}));
+      };
+      ASSERT_NO_FATAL_FAILURE(check_results());
+      ASSERT_TRUE(collection_->optimize().ok());
+      ASSERT_NO_FATAL_FAILURE(check_segment_count(purge ? 4u : 6u));
+      ASSERT_NO_FATAL_FAILURE(check_results());
+      ASSERT_NO_FATAL_FAILURE(reopen());
+      ASSERT_NO_FATAL_FAILURE(check_results());
+      ASSERT_TRUE(collection_->destroy().ok());
+      collection_.reset();
+    }
+  }
+}
+
 TEST_F(CollectionTest, Feature_FtsOptimizeAcceptsGlobalDocIdGaps) {
   FileHelper::RemoveDirectory(col_path);
 
@@ -8571,10 +9329,6 @@ TEST_F(CollectionTest, Feature_NoVectorCollection_FtsReopenThenInsert) {
 // Force the persisted segment FTS snapshot task to fail before schema commit,
 // then verify reopen still sees the old schema and data.
 TEST_F(CollectionTest, Feature_DropFtsIndex_FailureKeepsPersistedOldSchema) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   FileHelper::RemoveDirectory(col_path);
 
   auto schema = std::make_shared<CollectionSchema>("fts_drop_reopen");
@@ -8640,10 +9394,6 @@ TEST_F(CollectionTest, Feature_DropFtsIndex_FailureKeepsPersistedOldSchema) {
 // that already has data, verify queries hit, then drop the index and verify FTS
 // is no longer available. Also covers reopen persistence.
 TEST_F(CollectionTest, Feature_CreateOrDropFtsIndex) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   auto build_schema = [](bool with_fts) {
     auto schema = std::make_shared<CollectionSchema>("fts_dyn");
     schema->add_field(std::make_shared<FieldSchema>("title", DataType::STRING));
@@ -8972,10 +9722,6 @@ TEST_F(CollectionTest, Feature_CreateOrDropFtsIndex) {
 }
 
 TEST_F(CollectionTest, Feature_DropAndRecreateScalarIndex) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   int doc_count = 100;
 
   auto schema = TestHelper::CreateNormalSchema(false, "demo");
@@ -9025,10 +9771,6 @@ TEST_F(CollectionTest, Feature_DropAndRecreateScalarIndex) {
 }
 
 TEST_F(CollectionTest, Feature_DropAndRecreateScalarIndex_MultipleFields) {
-#ifdef __ANDROID__
-  GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
-                  "support (needed by RocksDB checkpoint)";
-#endif
   int doc_count = 100;
 
   auto schema = TestHelper::CreateNormalSchema(false, "demo");

@@ -8,10 +8,20 @@ on:
         required: false
         type: boolean
         default: false
+      save_cache:
+        description: 'Allow saving compiler and Arrow caches (main warmup only)'
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       build_only:
         description: 'Only cross-compile libraries and tests to warm caches (skip simulator tests)'
+        required: false
+        type: boolean
+        default: false
+      save_cache:
+        description: 'Allow saving compiler and Arrow caches (main warmup only)'
         required: false
         type: boolean
         default: false
@@ -37,6 +47,8 @@ jobs:
 
       - name: Compute Arrow cache keys
         id: arrow_rev
+        env:
+          ARROW_PATCH_HASH: ${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}
         run: |
           ARROW_SHA=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)
           COMPILER_VER=$(clang++ -dumpfullversion -dumpversion 2>/dev/null || clang++ -dumpversion)
@@ -48,22 +60,26 @@ jobs:
             echo "device_sdk=$DEVICE_SDK"
             echo "simulator_sdk=$SIMULATOR_SDK"
           } >> "$GITHUB_OUTPUT"
+          {
+            echo "DEVICE_ARROW_CACHE_KEY=arrow-v3-ios-OS-arm64-${COMPILER_VER}-sdk${DEVICE_SDK}-ios13.0-Release-${ARROW_PATCH_HASH}-${ARROW_SHA}"
+            echo "SIMULATOR_ARROW_CACHE_KEY=arrow-v2-ios-SIMULATORARM64-arm64-${COMPILER_VER}-sdk${SIMULATOR_SDK}-ios13.0-Release-${ARROW_PATCH_HASH}-${ARROW_SHA}"
+          } >> "$GITHUB_ENV"
         shell: bash
 
-      - name: Cache prebuilt Apache Arrow (device)
+      - name: Restore prebuilt Apache Arrow (device)
         id: device_arrow
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: &device-arrow-dir ${{ runner.temp }}/zvec-arrow-cache-iphoneos
-          key: arrow-v3-ios-OS-arm64-${{ steps.arrow_rev.outputs.compiler_ver }}-sdk${{ steps.arrow_rev.outputs.device_sdk }}-ios13.0-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: ${{ env.DEVICE_ARROW_CACHE_KEY }}
 
       # Keep both the original key and path to reuse existing simulator caches.
-      - name: Cache prebuilt Apache Arrow (simulator)
+      - name: Restore prebuilt Apache Arrow (simulator)
         id: simulator_arrow
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: &simulator-arrow-dir ${{ runner.temp }}/zvec-arrow-cache
-          key: arrow-v2-ios-SIMULATORARM64-arm64-${{ steps.arrow_rev.outputs.compiler_ver }}-sdk${{ steps.arrow_rev.outputs.simulator_sdk }}-ios13.0-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: ${{ env.SIMULATOR_ARROW_CACHE_KEY }}
 
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
@@ -72,8 +88,8 @@ jobs:
           install: binary
           # Seed the shared device and simulator cache from the existing simulator key.
           key: ios-SIMULATORARM64
-          max-size: 600M
-          save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+          max-size: ${{ inputs.save_cache && github.ref == 'refs/heads/main' && '450M' || '2G' }}
+          save: ${{ inputs.save_cache && github.ref == 'refs/heads/main' }}
 
       - name: Pin CMake and Ninja
         run: |
@@ -158,6 +174,35 @@ jobs:
           # overhead while keeping all strict test summary assertions intact.
           python3 "$GITHUB_WORKSPACE/.github/scripts/run_ios_tests.py" \
             "$DEVICE_ID" "$BUILD_DIR" "$RUNNER_TEMP" "$NPROC"
+
+      - name: Trim ccache before upload
+        if: ${{ success() && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
+
+      - name: Save prebuilt Apache Arrow cache (device)
+        if: >-
+          success() &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.device_arrow.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: *device-arrow-dir
+          key: ${{ env.DEVICE_ARROW_CACHE_KEY }}
+
+      - name: Save prebuilt Apache Arrow cache (simulator)
+        if: >-
+          success() &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.simulator_arrow.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: *simulator-arrow-dir
+          key: ${{ env.SIMULATOR_ARROW_CACHE_KEY }}
 
       - name: Shutdown Simulator
         if: always() && !inputs.build_only

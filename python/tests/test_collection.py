@@ -448,7 +448,9 @@ class TestCollectionColumnDDL:
 @pytest.mark.usefixtures("test_collection")
 class TestCollectionOptimize:
     def test_collection_optimize(self, test_collection: Collection):
+        assert test_collection.cancel_optimize() is False
         test_collection.optimize(option=OptimizeOption())
+        assert test_collection.cancel_optimize() is False
 
 
 # ----------------------------

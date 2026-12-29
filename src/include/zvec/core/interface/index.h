@@ -276,6 +276,7 @@ class ZVEC_CORE_API Index {
   }
 
  protected:
+  void reset_query_contexts(bool enabled);
   bool init_context();
   core::IndexContext::Pointer &acquire_context();
 
@@ -298,8 +299,8 @@ class ZVEC_CORE_API Index {
 
    private:
     Index &index_;
-    core::IndexContext::Pointer diskann_;
-    core::IndexContext::Pointer *context_{&diskann_};
+    core::IndexContext::Pointer owned_;
+    core::IndexContext::Pointer *context_{&owned_};
     int status_{core::IndexError_Runtime};
     bool reusable_{false};
   };
@@ -307,10 +308,14 @@ class ZVEC_CORE_API Index {
  private:
   bool restore_before_open_{false};
 
-  struct DiskAnnContextRegistry;
-  struct ThreadDiskAnnContexts;
-  static ThreadDiskAnnContexts &thread_diskann_contexts();
-  std::shared_ptr<DiskAnnContextRegistry> diskann_contexts_;
+  bool is_diskann() const {
+    return param_.index_type == IndexType::kDiskAnn;
+  }
+
+  struct QueryContextRegistry;
+  struct ThreadQueryContexts;
+  static ThreadQueryContexts &thread_query_contexts();
+  std::shared_ptr<QueryContextRegistry> query_contexts_;
 
  protected:
   int reset_build_pipeline(const BaseIndexParam &param);
@@ -399,7 +404,7 @@ class ZVEC_CORE_API Index {
   // kernels. When set, converter_/reformer_/metric_ stay null.
   std::shared_ptr<turbo::Quantizer> turbo_quantizer_{};
 
-  size_t context_index_{std::numeric_limits<size_t>::max()};
+  std::atomic<size_t> context_index_{std::numeric_limits<size_t>::max()};
   core::IndexStorage::Pointer storage_{};
   // Active for the lifetime of one open() session; invalidated on explicit
   // close() or a successful open() switch so deferred merge dumps reject stale

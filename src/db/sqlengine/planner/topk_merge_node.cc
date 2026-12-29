@@ -25,12 +25,16 @@ Result<std::unique_ptr<TopKMergeNode>> TopKMergeNode::Create(
   }
   auto table = segments.front()->fetch(
       output->get_selected_scalar_field_names(), std::vector<int>{});
-  if (!table) {
+  if (!table.ok()) {
+    if (table.status().IsOutOfMemory()) {
+      return tl::make_unexpected(
+          Status(StatusCode::RESOURCE_EXHAUSTED, table.status().message()));
+    }
     return tl::make_unexpected(
         Status::InternalError("Cannot build topK result schema"));
   }
   auto schema =
-      Util::append_field(*table->schema(), FIELD_SCORE, arrow::float32());
+      Util::append_field(*(*table)->schema(), FIELD_SCORE, arrow::float32());
   schema = FetchVectorOp::append_vector_schema(*output, std::move(schema));
   const auto topn = output->query_topn();
   return std::make_unique<TopKMergeNode>(
@@ -102,6 +106,9 @@ arrow::Status TopKMergeNode::prepare() {
       if (exceptions[i]) std::rethrow_exception(exceptions[i]);
       const size_t segment = end - 1 - i;
       if (!results[i]) {
+        if (results[i].error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+          return arrow::Status::OutOfMemory(results[i].error().message());
+        }
         return arrow::Status::ExecutionError(results[i].error().message());
       }
       if (!*results[i]) return arrow::Status::Invalid("Missing topK results");
@@ -118,10 +125,9 @@ arrow::Status TopKMergeNode::prepare() {
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> TopKMergeNode::fetch(
     size_t segment, const std::vector<int> &rows,
     std::shared_ptr<arrow::Array> scores) const {
-  auto table = segments_[segment]->fetch(
-      output_->get_selected_scalar_field_names(), rows);
-  if (!table) return arrow::Status::ExecutionError("Cannot fetch topK winners");
-  ARROW_ASSIGN_OR_RAISE(auto batch, table->CombineChunksToBatch());
+  ARROW_ASSIGN_OR_RAISE(auto batch,
+                        segments_[segment]->fetch_record_batch(
+                            output_->get_selected_scalar_field_names(), rows));
   ARROW_ASSIGN_OR_RAISE(
       batch,
       batch->AddColumn(batch->num_columns(), FIELD_SCORE, std::move(scores)));

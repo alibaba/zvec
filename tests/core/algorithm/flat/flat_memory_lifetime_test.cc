@@ -24,6 +24,7 @@
 #include "ailego/pattern/scope_guard.h"
 #include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
+#include "utility/budgeted_input_policy.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec::core;
@@ -225,6 +226,48 @@ class FlatSearcherBudgetTest : public testing::Test {
     ASSERT_EQ(0, d->close());
   }
 };
+
+TEST_F(FlatSearcherBudgetTest, DumpChargesKeysAndMappingTogether) {
+  struct Holder : MultiPassIndexHolder<IndexMeta::DT_FP32>,
+                  BudgetedInputPolicy {
+    explicit Holder(size_t dim) : MultiPassIndexHolder(dim) {}
+    bool budget_workspace() const override {
+      return budgeted;
+    }
+    bool budgeted{true};
+  };
+  constexpr size_t kRows = 4096, kDim = 4;
+  auto holder = std::make_shared<Holder>(kDim);
+  NumericalVector<float> row(kDim, 1.f);
+  for (size_t i = 0; i < kRows; ++i) {
+    ASSERT_TRUE(holder->emplace(kRows - i, row));
+  }
+
+  auto &pool = PoolPayloadBudget::get_instance();
+  for (bool col : {false, true}) {
+    SCOPED_TRACE(col);
+    IndexMeta meta(IndexMeta::DT_FP32, kDim);
+    meta.set_metric("SquaredEuclidean", 0, Params());
+    meta.set_major_order(col ? IndexMeta::MO_COLUMN : IndexMeta::MO_ROW);
+    auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+    ASSERT_NE(nullptr, builder);
+    ASSERT_EQ(0, builder->init(meta, Params()));
+    holder->budgeted = true;
+    ASSERT_EQ(0, builder->build(holder));
+    // Either array fits alone, but mapping needs the keys for sorting.
+    with_headroom(kRows * 10, [&] {
+      auto dumper = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_NE(nullptr, dumper);
+      ASSERT_EQ(0, dumper->create(path_));
+      const size_t baseline = pool.external_used();
+      EXPECT_EQ(IndexError_NoMemory, builder->dump(dumper));
+      EXPECT_EQ(baseline, pool.external_used());
+    });
+    with_headroom(kRows * 13, [&] { build_flat(path_, kDim, col, holder); });
+    holder->budgeted = false;
+    with_headroom(0, [&] { build_flat(path_, kDim, col, holder); });
+  }
+}
 
 TEST_F(FlatSearcherBudgetTest, GroupByDuplicateKeysAndColumnMMapZeroBudget) {
   constexpr size_t kDim = 8;

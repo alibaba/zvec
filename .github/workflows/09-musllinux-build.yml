@@ -10,10 +10,20 @@ on:
         required: false
         type: boolean
         default: false
+      save_cache:
+        description: 'Allow saving compiler and Arrow caches (main warmup only)'
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       build_only:
         description: 'Only compile libraries and tests to warm caches (skip test/example execution)'
+        required: false
+        type: boolean
+        default: false
+      save_cache:
+        description: 'Allow saving compiler and Arrow caches (main warmup only)'
         required: false
         type: boolean
         default: false
@@ -61,19 +71,23 @@ jobs:
 
       - name: Compute Arrow cache key
         id: arrow_rev
+        env:
+          ARROW_PATCH_HASH: ${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}
         run: |
-          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          ARROW_SHA=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)
+          echo "sha=${ARROW_SHA}" >> "$GITHUB_OUTPUT"
           COMPILER_VER=$(g++ -dumpfullversion -dumpversion 2>/dev/null || g++ -dumpversion)
           echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
           echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+          echo "ARROW_CACHE_KEY=arrow-v2-musllinux-x64-${{ env.MUSL_IMAGE_TAG }}-gcc${COMPILER_VER}-Release-${ARROW_PATCH_HASH}-${ARROW_SHA}" >> "$GITHUB_ENV"
         shell: sh
 
-      - name: Cache prebuilt Apache Arrow
+      - name: Restore prebuilt Apache Arrow
         id: arrow_cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/zvec-arrow-cache
-          key: arrow-v2-musllinux-x64-${{ env.MUSL_IMAGE_TAG }}-gcc${{ steps.arrow_rev.outputs.compiler_ver }}-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: ${{ env.ARROW_CACHE_KEY }}
 
       - name: Restore ccache
         id: ccache_restore
@@ -92,7 +106,7 @@ jobs:
         run: |
           echo "NPROC=$(nproc 2>/dev/null || echo 2)" >> $GITHUB_ENV
           echo "$PY_PREFIX/bin" >> $GITHUB_PATH
-          ccache --set-config max_size=600M
+          ccache --set-config max_size=${{ inputs.save_cache && github.ref == 'refs/heads/main' && '300M' || '2G' }}
           ccache --set-config compiler_check=content
         shell: sh
 
@@ -237,20 +251,33 @@ jobs:
           python -m pytest python/tests/test_hnsw_contiguous_memory.py -v
         shell: sh
 
+      - name: Trim ccache before upload
+        if: ${{ success() && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        run: ccache --cleanup
+        shell: sh
+
       - name: Show ccache stats
         if: always()
         run: ccache -s || true
         shell: sh
 
+      - name: Save prebuilt Apache Arrow cache
+        if: >-
+          success() &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.arrow_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: ${{ env.ARROW_CACHE_KEY }}
+
       - name: Save ccache
         if: >-
           success() &&
-          steps.ccache_restore.outputs.cache-hit != 'true' &&
-          (inputs.build_only ||
-           github.ref == 'refs/heads/main' ||
-           github.event_name == 'workflow_dispatch' ||
-           github.event_name == 'schedule' ||
-           steps.ccache_restore.outputs.cache-matched-key == '')
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.ccache_restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: /root/.cache/ccache
@@ -312,7 +339,7 @@ jobs:
             -w /work \
             -e PATH="$MUSL_PATH" \
             -e CCACHE_DIR=/work/.ccache \
-            -e CCACHE_MAXSIZE=600M \
+            -e CCACHE_MAXSIZE=${{ inputs.save_cache && github.ref == 'refs/heads/main' && '300M' || '2G' }} \
             -e CCACHE_COMPILERCHECK=content \
             "$MUSL_IMAGE" sleep infinity
         shell: bash
@@ -414,6 +441,11 @@ jobs:
           "
         shell: bash
 
+      - name: Trim ccache before upload
+        if: ${{ success() && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        run: docker exec "$MUSL_CONTAINER" ccache --cleanup
+        shell: bash
+
       # The container writes as root; hand the cache dirs back to the runner
       # user so actions/cache can archive them, then drop the container.
       - name: Tear down musllinux container
@@ -426,7 +458,11 @@ jobs:
         shell: bash
 
       - name: Save prebuilt Apache Arrow cache
-        if: success() && steps.arrow_restore.outputs.cache-hit != 'true'
+        if: >-
+          success() &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.arrow_restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.arrow-cache
@@ -435,12 +471,9 @@ jobs:
       - name: Save ccache
         if: >-
           success() &&
-          steps.ccache_restore.outputs.cache-hit != 'true' &&
-          (inputs.build_only ||
-           github.ref == 'refs/heads/main' ||
-           github.event_name == 'workflow_dispatch' ||
-           github.event_name == 'schedule' ||
-           steps.ccache_restore.outputs.cache-matched-key == '')
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.ccache_restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.ccache

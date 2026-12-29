@@ -33,7 +33,7 @@ class VamanaStreamer : public IndexStreamer {
   VamanaStreamer &operator=(const VamanaStreamer &) = delete;
 
   //! Run the configured-alpha second graph pass exactly once.
-  int finalize_build();
+  int finalize_build(const std::atomic<bool> *stop_flag = nullptr);
 
   void merge_trained_meta(const IndexMeta &meta) override;
 
@@ -136,7 +136,7 @@ class VamanaStreamer : public IndexStreamer {
 
   int setup_entity();
   int update_context(VamanaContext *ctx) const;
-  int finalize_build_locked();
+  int finalize_build_locked(const std::atomic<bool> *stop_flag = nullptr);
   void update_entry_point_to_medoid();
 
  private:

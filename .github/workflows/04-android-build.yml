@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: false
+      save_cache:
+        description: 'Allow saving compiler and Arrow caches (main warmup only)'
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       api:
@@ -17,6 +22,11 @@ on:
         type: string
       build_only:
         description: 'Only cross-compile libraries and tests to warm caches (skip emulator tests)'
+        required: false
+        type: boolean
+        default: false
+      save_cache:
+        description: 'Allow saving compiler and Arrow caches (main warmup only)'
         required: false
         type: boolean
         default: false
@@ -69,17 +79,21 @@ jobs:
 
       - name: Compute Arrow cache key
         id: arrow_rev
+        env:
+          ARROW_PATCH_HASH: ${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}
         run: |
-          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          ARROW_SHA=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)
+          echo "sha=${ARROW_SHA}" >> "$GITHUB_OUTPUT"
           echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+          echo "ARROW_CACHE_KEY=arrow-v2-android-${{ matrix.abi }}-api${{ matrix.api }}-ndk${{ env.NDK_VERSION }}-stl_static-Release-${ARROW_PATCH_HASH}-${ARROW_SHA}" >> "$GITHUB_ENV"
         shell: bash
 
-      - name: Cache prebuilt Apache Arrow
+      - name: Restore prebuilt Apache Arrow
         id: arrow_cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/zvec-arrow-cache
-          key: arrow-v2-android-${{ matrix.abi }}-api${{ matrix.api }}-ndk${{ env.NDK_VERSION }}-stl_static-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: ${{ env.ARROW_CACHE_KEY }}
 
       - name: Install dependencies
         run: |
@@ -92,8 +106,8 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: android-${{ matrix.abi }}
-          max-size: 600M
-          save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+          max-size: ${{ !(inputs.save_cache && github.ref == 'refs/heads/main') && '2G' || matrix.abi == 'x86_64' && '550M' || '450M' }}
+          save: ${{ inputs.save_cache && github.ref == 'refs/heads/main' }}
 
       - name: Setup Java 17
         uses: actions/setup-java@v6.3.0
@@ -516,6 +530,24 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Trim ccache before upload
+        if: ${{ success() && inputs.save_cache && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          ccache --cleanup
+          ccache --show-stats
+
+      - name: Save prebuilt Apache Arrow cache
+        if: >-
+          success() &&
+          inputs.save_cache &&
+          github.ref == 'refs/heads/main' &&
+          steps.arrow_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: ${{ env.ARROW_CACHE_KEY }}
 
       # ── Cleanup ────────────────────────────────────────────────────────
       - name: Stop emulator

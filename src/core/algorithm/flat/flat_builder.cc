@@ -131,7 +131,13 @@ int FlatBuilder<BATCH_SIZE>::dump(const IndexDumper::Pointer &dumper) try {
     return IndexError_NoReady;
   }
 
-  std::vector<uint64_t> keys;
+  const bool budgeted = ShouldBudgetWorkspace(holder_.get());
+  Keys keys{ailego::ConditionalBudgetedAllocator<uint64_t>{budgeted}};
+  const size_t count = stats_.built_count();
+  if (budgeted && count != SIZE_MAX) {
+    if (count > keys.max_size()) return IndexError_Overflow;
+    keys.reserve(count);
+  }
   if (meta_.major_order() == IndexMeta::MO_COLUMN) {
     int error_code = this->write_column_index(dumper.get(), &keys);
     if (error_code != 0) {
@@ -167,8 +173,7 @@ int FlatBuilder<BATCH_SIZE>::dump(const IndexDumper::Pointer &dumper) try {
 }
 
 template <size_t BATCH_SIZE>
-int FlatBuilder<BATCH_SIZE>::write_keys(const std::vector<uint64_t> &keys,
-                                        IndexDumper *dumper) {
+int FlatBuilder<BATCH_SIZE>::write_keys(const Keys &keys, IndexDumper *dumper) {
   size_t keys_size = keys.size() * sizeof(uint64_t);
   size_t keys_padding_size = ailego_align(keys_size, 32) - keys_size;
   if (dumper->write(keys.data(), keys_size) != keys_size) {
@@ -189,9 +194,10 @@ int FlatBuilder<BATCH_SIZE>::write_keys(const std::vector<uint64_t> &keys,
 }
 
 template <size_t BATCH_SIZE>
-int FlatBuilder<BATCH_SIZE>::write_mapping(const std::vector<uint64_t> &keys,
+int FlatBuilder<BATCH_SIZE>::write_mapping(const Keys &keys,
                                            IndexDumper *dumper) {
-  std::vector<uint32_t> mapping(keys.size());
+  ailego::ConditionalBudgetedVector<uint32_t> mapping(keys.size(),
+                                                      keys.get_allocator());
   std::iota(mapping.begin(), mapping.end(), 0);
   std::sort(
       mapping.begin(), mapping.end(),
@@ -219,7 +225,7 @@ int FlatBuilder<BATCH_SIZE>::write_mapping(const std::vector<uint64_t> &keys,
 template <size_t BATCH_SIZE>
 template <typename T>
 int FlatBuilder<BATCH_SIZE>::write_column_index(IndexDumper *dumper,
-                                                std::vector<uint64_t> *keys) {
+                                                Keys *keys) {
   IndexHolder::Iterator::Pointer iter;
   if (const int iter_ret = CreateHolderIterator(holder_.get(), &iter);
       iter_ret != 0) {
@@ -231,7 +237,7 @@ int FlatBuilder<BATCH_SIZE>::write_column_index(IndexDumper *dumper,
   // Write features
   size_t element_size = holder_->element_size();
   size_t block_size = element_size * BATCH_SIZE;
-  const bool budget_workspace = ShouldBudgetWorkspace(holder_.get());
+  const bool budget_workspace = keys->get_allocator().enabled();
   ailego::ConditionalBudgetedString block1{
       ailego::ConditionalBudgetedAllocator<char>{budget_workspace}};
   ailego::ConditionalBudgetedString block2{
@@ -287,8 +293,7 @@ int FlatBuilder<BATCH_SIZE>::write_column_index(IndexDumper *dumper,
 }
 
 template <size_t BATCH_SIZE>
-int FlatBuilder<BATCH_SIZE>::write_row_index(IndexDumper *dumper,
-                                             std::vector<uint64_t> *keys) {
+int FlatBuilder<BATCH_SIZE>::write_row_index(IndexDumper *dumper, Keys *keys) {
   IndexHolder::Iterator::Pointer iter;
   if (const int iter_ret = CreateHolderIterator(holder_.get(), &iter);
       iter_ret != 0) {

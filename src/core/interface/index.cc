@@ -115,23 +115,21 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
     }
 
     bool is_valid() const override {
-      if (owner_->error_ != 0 || !source_iter_) {
+      if (owner_->error() != 0 || !source_iter_) {
         return false;
       }
       const bool valid = source_iter_->is_valid();
-      owner_->error_ = source_iter_->status();
-      return owner_->error_ == 0 && valid;
+      owner_->set_error(source_iter_->status());
+      return owner_->error() == 0 && valid;
     }
 
     int status() const override {
-      return owner_->error_;
+      return owner_->error();
     }
 
     uint64_t key() const override {
       const uint64_t result = source_iter_->key();
-      if (owner_->error_ == 0) {
-        owner_->error_ = source_iter_->status();
-      }
+      owner_->set_error(source_iter_->status());
       return result;
     }
 
@@ -143,10 +141,15 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
    private:
     void advance_to_valid_source() {
       data_ = nullptr;
-      if (owner_->error_ != 0) return;
+      if (owner_->stop_flag_ &&
+          owner_->stop_flag_->load(std::memory_order_relaxed)) {
+        owner_->set_error(core::IndexError_Canceled);
+        return;
+      }
+      if (owner_->error() != 0) return;
       while (!source_iter_ || !source_iter_->is_valid()) {
         if (source_iter_ && source_iter_->status() != 0) {
-          owner_->error_ = source_iter_->status();
+          owner_->set_error(source_iter_->status());
           return;
         }
         source_iter_.reset();
@@ -155,22 +158,22 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
         const int iter_ret = core::CreateHolderIterator(
             source_->holder.get(), &source_iter_, core::IndexError_ReadData);
         if (iter_ret != 0) {
-          owner_->error_ = iter_ret;
+          owner_->set_error(iter_ret);
           return;
         }
       }
       if (source_iter_->status() != 0) {
-        owner_->error_ = source_iter_->status();
+        owner_->set_error(source_iter_->status());
         return;
       }
       data_ = source_iter_->data();
       if (source_iter_->status() != 0) {
-        owner_->error_ = source_iter_->status();
+        owner_->set_error(source_iter_->status());
         data_ = nullptr;
         return;
       }
       if (!data_) {
-        owner_->error_ = core::IndexError_ReadData;
+        owner_->set_error(core::IndexError_ReadData);
         return;
       }
       if (source_->quantizer || source_->reformer) {
@@ -180,11 +183,11 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
                             : source_->reformer->revert(
                                   data_, source_->stored_meta, &decoded_);
         if (ret != 0) {
-          owner_->error_ = ret;
+          owner_->set_error(ret);
           return;
         }
         if (decoded_.size() != owner_->element_size()) {
-          owner_->error_ = core::IndexError_Mismatch;
+          owner_->set_error(core::IndexError_Mismatch);
           return;
         }
         data_ = decoded_.data();
@@ -200,8 +203,11 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
   };
 
   MergeSourceIndexHolder(std::vector<Source> sources,
-                         core::IndexQueryMeta source_meta)
-      : sources_(std::move(sources)), source_meta_(std::move(source_meta)) {
+                         core::IndexQueryMeta source_meta,
+                         const std::atomic<bool> *stop_flag)
+      : sources_(std::move(sources)),
+        source_meta_(std::move(source_meta)),
+        stop_flag_(stop_flag) {
     for (const auto &source : sources_) {
       if (source.holder->count() >
           (std::numeric_limits<size_t>::max)() - count_) {
@@ -230,15 +236,27 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
   core::IndexHolder::Iterator::Pointer create_iterator() override {
     return std::make_unique<Iterator>(this);
   }
+  void clear_stop_flag() {
+    stop_flag_ = nullptr;
+  }
   int error() const {
-    return error_;
+    return error_.load(std::memory_order_relaxed);
   }
 
  private:
+  void set_error(int status) {
+    if (status != 0) {
+      int expected = 0;
+      error_.compare_exchange_strong(expected, status,
+                                     std::memory_order_relaxed);
+    }
+  }
+
   std::vector<Source> sources_;
   core::IndexQueryMeta source_meta_;
+  const std::atomic<bool> *stop_flag_;
   size_t count_{0};
-  int error_{0};
+  std::atomic<int> error_{0};
 };
 
 int CreateReformerFromConverterMeta(
@@ -272,56 +290,62 @@ thread_local static std::array<core::IndexContext::Pointer,
 
 
 bool Index::init_context() {
-  context_index_ = (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
-                   static_cast<size_t>(is_sparse_);
-  if (context_list[context_index_] == nullptr) {
-    if ((context_list[context_index_] = streamer_->create_context()) ==
-        nullptr) {
-      LOG_ERROR("Failed to create context");
-      return false;
-    }
-  }
-  return true;
+  return acquire_context() != nullptr;
 }
 
 core::IndexContext::Pointer &Index::acquire_context() {
-  init_context();
-  return context_list[context_index_];
+  const size_t slot = (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
+                      static_cast<size_t>(is_sparse_);
+  // Mark the slot on first use, not when a reader opens. A shared refine
+  // index can be queried concurrently, but its slot is constant.
+  if (context_index_.load(std::memory_order_relaxed) != slot)
+    context_index_.store(slot, std::memory_order_relaxed);
+  auto &context = context_list[slot];
+  if (!context) {
+    context = streamer_->create_context();
+    if (!context) LOG_ERROR("Failed to create context");
+  }
+  return context;
 }
 
-// An idle DiskANN context belongs to its index and thread. Active contexts
+// An idle context belongs to its index and thread. Active contexts
 // are owned by individual calls, including calls made from a query callback.
-struct Index::DiskAnnContextRegistry {
+struct Index::QueryContextRegistry {
   std::mutex mutex;
   std::map<std::thread::id, core::IndexContext::Pointer> idle;
 };
 
-struct Index::ThreadDiskAnnContexts {
-  std::weak_ptr<DiskAnnContextRegistry> latest;
+void Index::reset_query_contexts(bool enabled) {
+  query_contexts_ =
+      enabled ? std::make_shared<QueryContextRegistry>() : nullptr;
+}
 
-  void release(const std::shared_ptr<DiskAnnContextRegistry> &registry) {
+struct Index::ThreadQueryContexts {
+  std::weak_ptr<QueryContextRegistry> latest;
+
+  void release(const std::shared_ptr<QueryContextRegistry> &registry) {
     std::lock_guard<std::mutex> lock(registry->mutex);
     registry->idle.erase(std::this_thread::get_id());
   }
 
-  ~ThreadDiskAnnContexts() {
+  ~ThreadQueryContexts() {
     if (auto owner = latest.lock()) release(owner);
   }
 };
 
-Index::ThreadDiskAnnContexts &Index::thread_diskann_contexts() {
-  thread_local ThreadDiskAnnContexts cache;
+Index::ThreadQueryContexts &Index::thread_query_contexts() {
+  thread_local ThreadQueryContexts cache;
   return cache;
 }
 
 Index::QueryContext::QueryContext(Index &index) : index_(index) {
-  const auto &registry = index_.diskann_contexts_;
+  const auto &registry = index_.query_contexts_;
   if (!registry) {
     context_ = &index_.acquire_context();
     status_ = *context_ ? 0 : core::IndexError_Runtime;
     return;
   }
-  auto &cache = Index::thread_diskann_contexts();
+  auto &cache = Index::thread_query_contexts();
   if (auto previous = cache.latest.lock(); previous && previous != registry) {
     cache.release(previous);
   }
@@ -329,21 +353,24 @@ Index::QueryContext::QueryContext(Index &index) : index_(index) {
   {
     std::lock_guard<std::mutex> lock(registry->mutex);
     auto slot = registry->idle.find(std::this_thread::get_id());
-    if (slot != registry->idle.end()) diskann_ = std::move(slot->second);
+    if (slot != registry->idle.end()) owned_ = std::move(slot->second);
   }
-  status_ =
-      diskann_ ? 0 : index_.streamer_->create_context_with_status(diskann_);
+  try {
+    status_ = owned_ ? 0 : index_.streamer_->create_context_with_status(owned_);
+  } catch (const std::bad_alloc &) {
+    status_ = core::IndexError_NoMemory;
+  }
 }
 
 Index::QueryContext::~QueryContext() {
-  const auto &registry = index_.diskann_contexts_;
-  if (!reusable_ || !diskann_ || !registry ||
-      Index::thread_diskann_contexts().latest.lock() != registry)
+  const auto &registry = index_.query_contexts_;
+  if (!reusable_ || !owned_ || !registry ||
+      Index::thread_query_contexts().latest.lock() != registry)
     return;
   try {
     std::lock_guard<std::mutex> lock(registry->mutex);
     auto &slot = registry->idle[std::this_thread::get_id()];
-    if (!slot) slot = std::move(diskann_);
+    if (!slot) slot = std::move(owned_);
   } catch (const std::bad_alloc &) {
     // Reuse is optional. The result has already succeeded.
   }
@@ -581,8 +608,10 @@ int Index::init_pq_quantizer(const QuantizerParam &param,
   params.set("opq_pq_iter", pq->opq_pq_iter);
   proxima_index_meta_.set_quantizer(name, 0, params);
   *quantizer = core::IndexFactory::CreateQuantizer(name);
-  return *quantizer ? (*quantizer)->init(proxima_index_meta_, params)
-                    : core::IndexError_NoExist;
+  if (!*quantizer) return core::IndexError_NoExist;
+  if (index_param.index_type == IndexType::kIVF)
+    return (*quantizer)->configure(proxima_index_meta_, params);
+  return (*quantizer)->init(proxima_index_meta_, params);
 }
 
 int Index::init_converter_reformer(const std::string &converter_name,
@@ -616,9 +645,9 @@ int Index::init_converter_reformer(const std::string &converter_name,
 
 int Index::init(const BaseIndexParam &param) {
   param_ = param;  // will lose the original type info
-  if (param.index_type == IndexType::kDiskAnn && !diskann_contexts_) {
+  if (is_diskann() && !query_contexts_) {
     try {
-      diskann_contexts_ = std::make_shared<DiskAnnContextRegistry>();
+      reset_query_contexts(true);
     } catch (const std::bad_alloc &) {
       return core::IndexError_NoMemory;
     }
@@ -1007,9 +1036,9 @@ int Index::close() {
     context_list[context_index_].reset();
     context_index_ = std::numeric_limits<size_t>::max();
   }
-  if (diskann_contexts_) {
-    std::lock_guard<std::mutex> lock(diskann_contexts_->mutex);
-    diskann_contexts_->idle.clear();
+  if (query_contexts_) {
+    std::lock_guard<std::mutex> lock(query_contexts_->mutex);
+    query_contexts_->idle.clear();
   }
   if (storage_) {
     if (const int ret = storage_->close(); ailego_unlikely(ret != 0)) {
@@ -1046,6 +1075,8 @@ int Index::flush() {
     return core::IndexError_Runtime;
   }
   if (buffered_input_ && !is_trained_) return buffered_input_->flush();
+  // A published IVF build may still be waiting for reader admission.
+  if (!streamer_) return core::IndexError_NoReady;
   if (const int ret = streamer_->flush(0); ailego_unlikely(ret != 0)) {
     LOG_ERROR("Failed to flush streamer");
     return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
@@ -1151,9 +1182,9 @@ int Index::search(const VectorData &vector_data,
   QueryContext acquired(*this);
   auto &context = acquired.get();
   if (acquired.status() != 0 || !context) return acquired.status();
-  SearchResult diskann_result;
+  SearchResult pending;
   SearchResult *output = result;
-  if (diskann_contexts_) result = &diskann_result;
+  if (is_diskann()) result = &pending;
 
   int prepare_ret = _prepare_for_search(vector_data, search_param, context);
   if (prepare_ret != 0) {
@@ -1216,7 +1247,7 @@ int Index::search(const VectorData &vector_data,
         if (context) context->reset();
         return normalize_read_status(ret);
       }
-      result->reverted_vector_list_.clear();
+      result = &pending;
       ret = reference_index->_refine_dense_candidates(vector_data, search_param,
                                                       keys, result);
     } catch (const std::bad_alloc &) {
@@ -1234,11 +1265,12 @@ int Index::search(const VectorData &vector_data,
   if (context) {
     context->reset();
   }
-  if (diskann_contexts_ && ret == 0) *output = std::move(diskann_result);
+  if (ret == 0 && result == &pending) *output = std::move(pending);
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
-  if (!diskann_contexts_) throw;
+  // Buffered IVF PQ can also exhaust the budget while collecting vectors.
+  if (!query_contexts_) throw;
   return core::IndexError_NoMemory;
 }
 
@@ -1516,8 +1548,9 @@ int Index::_refine_dense_candidates(
     }
   }
 
-  auto &context = acquire_context();
-  if (!context) return core::IndexError_Runtime;
+  QueryContext acquired(*this);
+  auto &context = acquired.get();
+  if (acquired.status() != 0 || !context) return acquired.status();
   context->set_topk(search_param->topk);
   context->set_fetch_vector(search_param->fetch_vector);
   if (search_param->filter && search_param->filter->is_valid()) {
@@ -1552,6 +1585,7 @@ int Index::_refine_dense_candidates(
   if (context) {
     context->reset();
   }
+  acquired.keep_on_success(ret);
   return ret;
 }
 
@@ -1879,6 +1913,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
       return core::IndexError_Unsupported;
     }
   }
+  if (options.stop_flag && options.stop_flag->load(std::memory_order_relaxed))
+    return core::IndexError_Canceled;
   // ivf need builder
   auto reducer =
       core::IndexFactory::CreateStreamerReducer("MixedStreamerReducer");
@@ -1906,6 +1942,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         static_cast<uint32_t>(local_thread_pool->count());
   }
 
+  reducer->set_stop_flag(options.stop_flag);
   const bool allow_deferred_dump = allow_deferred_dump_reads();
   const bool is_buffer_pool_storage =
       storage_ && (storage_->name() == "BufferStorage" ||
@@ -1983,8 +2020,9 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
       sources.push_back({std::move(provider), std::move(reformer),
                          index->turbo_quantizer_, std::move(stored_meta)});
     }
-    auto holder = std::make_shared<MergeSourceIndexHolder>(std::move(sources),
-                                                           input_vector_meta_);
+    auto holder = std::make_shared<MergeSourceIndexHolder>(
+        std::move(sources), input_vector_meta_, options.stop_flag);
+    AILEGO_DEFER([&] { holder->clear_stop_flag(); });
     if (holder->error() != 0) return holder->error();
     if (holder->count() == 0) {
       LOG_ERROR("No vectors available to train quantization");
@@ -2041,7 +2079,10 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
       return core::IndexError_Runtime;
     }
   }
-  if (const int ret = reducer->reduce(filter); ret != 0) {
+  const int ret = reducer->reduce(filter);
+  if (options.stop_flag && options.stop_flag->load(std::memory_order_relaxed))
+    return core::IndexError_Canceled;
+  if (ret != 0) {
     LOG_ERROR("Failed to reduce, ret=%d: %s", ret, core::IndexError::What(ret));
     return ret;
   }

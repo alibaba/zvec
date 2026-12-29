@@ -112,6 +112,8 @@ class QueryNode : public GenericNode<QueryNodeOp, QueryNode> {
   }
   ~QueryNode() override = default;
 
+  virtual Ptr clone() const;
+
   std::string left_text() const {
     if (left_ == nullptr) {
       return "nullptr";
@@ -183,6 +185,7 @@ class QueryNode : public GenericNode<QueryNodeOp, QueryNode> {
 
  protected:
   void set_type_by_op();
+  void clone_base_to(QueryNode *dst) const;
 
  protected:
   QueryNodeType type_{QueryNodeType::NO_TYPE};
@@ -202,6 +205,7 @@ class QueryVectorMatrixNode : public QueryNode {
       : node_(std::move(node)) {}
 
   std::string text() const override;
+  QueryNode::Ptr clone() const override;
 
   std::string_view matrix() const {
     return node_->matrix();
@@ -238,6 +242,7 @@ class QueryConstantNode : public QueryNode {
     return value_;
   }
   std::string text() const override;
+  QueryNode::Ptr clone() const override;
 
   void set_text(std::string new_val) override;
 
@@ -255,6 +260,7 @@ class QueryIDNode : public QueryNode {
 
   std::string value();
   std::string text() const override;
+  QueryNode::Ptr clone() const override;
 
   bool is_matched(const QueryNode &other) const override;
 
@@ -282,6 +288,7 @@ class QueryFuncNode : public QueryNode {
   const std::vector<QueryNode::Ptr> &arguments() const;
 
   std::string text() const override;
+  QueryNode::Ptr clone() const override;
   bool is_feature_func() {
     return func_type_ == QueryFuncType::FEATURE;
   }
@@ -326,6 +333,7 @@ class QueryRelNode : public QueryNode {
   RelType rel_type();
 
   std::string text() const override;
+  QueryNode::Ptr clone() const override;
 
   bool rule_result() {
     return rule_result_;
@@ -366,6 +374,7 @@ class QueryListNode : public QueryNode {
   }
 
   std::string text() const override;
+  QueryNode::Ptr clone() const override;
 
   std::vector<std::string> to_value_list();
 

@@ -226,12 +226,17 @@ void RunBuildSearchAndReopen(const IndexMeta &meta,
   }
 }
 
+struct TestCentroids {
+  std::vector<float> rotated;
+  std::vector<float> original;
+};
+
 void BuildLoadedReformer(const IndexMeta &rabitq_meta,
                          const std::string &metric_name,
                          const IndexHolder::Pointer &holder,
                          const std::string &file_id,
                          std::shared_ptr<IvfRabitqReformer> *out_reformer,
-                         std::vector<float> *rotated_centroids = nullptr,
+                         TestCentroids *centroids = nullptr,
                          uint32_t num_clusters = 16U) {
   ASSERT_NE(nullptr, out_reformer);
 
@@ -255,7 +260,7 @@ void BuildLoadedReformer(const IndexMeta &rabitq_meta,
   ASSERT_NE(nullptr, memory_storage);
   ASSERT_EQ(0, memory_storage->open(file_id, false));
   ASSERT_EQ(0, reformer->load(memory_storage));
-  if (rotated_centroids) {
+  if (centroids) {
     auto segment = memory_storage->get(RABITQ_CONVERTER_SEG_ID);
     ASSERT_NE(nullptr, segment);
     IndexStorage::MemoryBlock header_data;
@@ -263,14 +268,17 @@ void BuildLoadedReformer(const IndexMeta &rabitq_meta,
               segment->read(0, header_data, sizeof(RabitqConverterHeader)));
     const auto *header =
         static_cast<const RabitqConverterHeader *>(header_data.data());
-    const size_t centroid_count =
+    const size_t rotated_count =
         static_cast<size_t>(header->num_clusters) * header->padded_dim;
+    const size_t total_count =
+        rotated_count + static_cast<size_t>(header->num_clusters) * header->dim;
     IndexStorage::MemoryBlock centroid_data;
-    ASSERT_EQ(centroid_count * sizeof(float),
+    ASSERT_EQ(total_count * sizeof(float),
               segment->read(sizeof(RabitqConverterHeader), centroid_data,
-                            centroid_count * sizeof(float)));
-    const auto *centroids = static_cast<const float *>(centroid_data.data());
-    rotated_centroids->assign(centroids, centroids + centroid_count);
+                            total_count * sizeof(float)));
+    const auto *values = static_cast<const float *>(centroid_data.data());
+    centroids->rotated.assign(values, values + rotated_count);
+    centroids->original.assign(values + rotated_count, values + total_count);
   }
   IndexMemory::Instance()->remove(file_id);
 
@@ -630,7 +638,7 @@ TEST_F(IvfRabitqStreamerTest, TestQueryPreparationReusesScratch) {
       EXPECT_EQ(0, reused->g_add());
       EXPECT_EQ(0, reused->g_error());
       EXPECT_EQ(fresh->delta(), reused->delta());
-      EXPECT_EQ(fresh->kbxsumq(), reused->kbxsumq());
+      EXPECT_EQ(fresh->g_kbxsumq(), reused->g_kbxsumq());
       EXPECT_TRUE(std::equal(fresh->lut(),
                              fresh->lut() + reformer->padded_dim() * 8,
                              reused->lut()));
@@ -639,6 +647,34 @@ TEST_F(IvfRabitqStreamerTest, TestQueryPreparationReusesScratch) {
       EXPECT_EQ(fresh->g_add(), reused->g_add());
       EXPECT_EQ(fresh->g_error(), reused->g_error());
     }
+  }
+}
+
+TEST_F(IvfRabitqStreamerTest, TestNonFiniteQueryIsRejected) {
+  auto holder = BuildDirectionalHolder(kDim, 1000UL);
+  for (const std::string metric : {"SquaredEuclidean", "InnerProduct"}) {
+    IndexMeta meta(IndexMeta::DataType::DT_FP32, kDim);
+    meta.set_metric(metric, 0, ailego::Params());
+    std::shared_ptr<IvfRabitqReformer> reformer;
+    BuildLoadedReformer(meta, metric, holder, dir_ + "/NonFinite" + metric,
+                        &reformer);
+    ASSERT_NE(nullptr, reformer);
+
+    IvfRabitqQueryState state;
+    std::vector<float> query(kDim, 1.0f);
+    for (float value : {std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::infinity()}) {
+      query[3] = value;
+      EXPECT_EQ(IndexError_InvalidArgument,
+                reformer->create_query_state(query.data(), &state));
+    }
+    // Finite input that overflows during rotation.
+    query.assign(kDim, std::numeric_limits<float>::max());
+    EXPECT_EQ(IndexError_InvalidArgument,
+              reformer->create_query_state(query.data(), &state));
+    // The state stays usable.
+    query.assign(kDim, 1.0f);
+    EXPECT_EQ(0, reformer->create_query_state(query.data(), &state));
   }
 }
 
@@ -722,12 +758,13 @@ TEST_F(IvfRabitqStreamerTest,
   auto holder = BuildDirectionalHolder(kDim, 1000UL);
 
   std::shared_ptr<IvfRabitqReformer> reformer;
-  std::vector<float> rotated_centroids;
+  TestCentroids centroids;
   BuildLoadedReformer(
       meta, "InnerProduct", holder,
       dir_ + "/TestInnerProductProbeReusesCoarseScoreForCentroidPreparation",
-      &reformer, &rotated_centroids, 4U);
+      &reformer, &centroids, 4U);
   ASSERT_NE(nullptr, reformer);
+  const auto &rotated_centroids = centroids.rotated;
 
   NumericalVector<float> query(kDim);
   FillTestVector(97, &query);
@@ -820,10 +857,10 @@ TEST_F(IvfRabitqStreamerTest, TestL2ProbeCarriesCoarseResidualNorm) {
   auto holder = BuildDirectionalHolder(kDim, 1000UL);
 
   std::shared_ptr<IvfRabitqReformer> reformer;
-  std::vector<float> rotated_centroids;
+  TestCentroids centroids;
   BuildLoadedReformer(meta, "SquaredEuclidean", holder,
                       dir_ + "/TestL2ProbeCarriesCoarseResidualNorm", &reformer,
-                      &rotated_centroids);
+                      &centroids);
   ASSERT_NE(nullptr, reformer);
 
   NumericalVector<float> query(kDim);
@@ -835,24 +872,29 @@ TEST_F(IvfRabitqStreamerTest, TestL2ProbeCarriesCoarseResidualNorm) {
   ASSERT_EQ(0,
             reformer->select_probe_centroids(query.data(), 4, &state, &probes));
   ASSERT_EQ(4UL, probes.size());
+  // Rank with the assignment metric in the original space. Rounding during
+  // rotation and accumulation can reverse the order of nearly equal scores.
+  auto metric = IndexFactory::CreateMetric(meta.metric_name());
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(meta, meta.metric_params()));
+  const auto distance = metric->distance_matrix(1, 1);
+  ASSERT_TRUE(distance);
   std::vector<std::pair<float, uint32_t>> expected;
-  const size_t centroid_count =
-      rotated_centroids.size() / reformer->padded_dim();
+  const size_t centroid_count = centroids.original.size() / kDim;
+  ASSERT_GE(centroid_count, probes.size());
+  ASSERT_EQ(centroid_count * reformer->padded_dim(), centroids.rotated.size());
   expected.reserve(centroid_count);
   for (size_t id = 0; id < centroid_count; ++id) {
-    const float *centroid =
-        rotated_centroids.data() + id * reformer->padded_dim();
-    float direct_dist_sq = 0.0f;
-    for (size_t i = 0; i < reformer->padded_dim(); ++i) {
-      const float diff = state.rotated_query[i] - centroid[i];
-      direct_dist_sq += diff * diff;
-    }
-    expected.emplace_back(direct_dist_sq, static_cast<uint32_t>(id));
+    float score = 0.0f;
+    distance(centroids.original.data() + id * kDim, query.data(), kDim, &score);
+    expected.emplace_back(score, static_cast<uint32_t>(id));
   }
   std::sort(expected.begin(), expected.end());
-  for (const auto &probe : probes) {
+  for (size_t rank = 0; rank < probes.size(); ++rank) {
+    const auto &probe = probes[rank];
+    ASSERT_EQ(expected[rank].second, probe.id);
     const float *centroid =
-        rotated_centroids.data() + probe.id * reformer->padded_dim();
+        centroids.rotated.data() + probe.id * reformer->padded_dim();
     float direct_dist_sq = 0.0f;
     for (size_t i = 0; i < reformer->padded_dim(); ++i) {
       const float diff = state.rotated_query[i] - centroid[i];
@@ -861,9 +903,6 @@ TEST_F(IvfRabitqStreamerTest, TestL2ProbeCarriesCoarseResidualNorm) {
     EXPECT_NEAR(std::sqrt(direct_dist_sq), probe.residual_norm, 1e-4f);
     EXPECT_FLOAT_EQ(0.0f, probe.inner_product);
     EXPECT_EQ(0, reformer->prepare_for_cluster(probe, &state));
-  }
-  for (size_t i = 0; i < probes.size(); ++i) {
-    EXPECT_EQ(expected[i].second, probes[i].id);
   }
 }
 

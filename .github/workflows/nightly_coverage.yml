@@ -28,11 +28,22 @@ jobs:
           submodules: recursive
 
       - name: Set up Python
+        id: setup_python
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-          cache: 'pip'
-          cache-dependency-path: 'pyproject.toml'
+
+      - name: Compute pip cache directory
+        id: pip_cache_dir
+        run: echo "dir=$(python -m pip cache dir)" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Restore pip cache
+        id: pip_cache_restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.pip_cache_dir.outputs.dir }}
+          key: pip-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('pyproject.toml') }}
 
       - name: Set up environment variables
         run: |
@@ -100,3 +111,13 @@ jobs:
           flags: python,cpp,nightly
           name: nightly-linux-py${{ matrix.python-version }}
           token: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Save pip cache
+        if: >-
+          success() &&
+          github.ref == 'refs/heads/main' &&
+          steps.pip_cache_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.pip_cache_dir.outputs.dir }}
+          key: pip-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.setup_python.outputs.python-version }}-${{ hashFiles('pyproject.toml') }}

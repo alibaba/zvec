@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <vector>
@@ -42,7 +43,8 @@ class VamanaAlgorithmBase {
   virtual int search(VamanaContext *ctx) const = 0;
 
   // Revisit every node after the initial alpha=1.0 graph pass.
-  virtual int refine_graph(VamanaContext *ctx, float alpha) = 0;
+  virtual int refine_graph(VamanaContext *ctx, float alpha,
+                           const std::atomic<bool> *stop_flag) = 0;
 
   virtual int init() = 0;
 };
@@ -80,7 +82,8 @@ class VamanaAlgorithm : public VamanaAlgorithmBase {
   int search(VamanaContext *ctx) const override;
 
   // Full-graph second construction pass.
-  int refine_graph(VamanaContext *ctx, float alpha) override;
+  int refine_graph(VamanaContext *ctx, float alpha,
+                   const std::atomic<bool> *stop_flag) override;
 
  private:
   // GreedySearch: starting from entry_point, greedily expand the closest

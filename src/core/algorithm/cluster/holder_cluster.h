@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_holder.h>
 
@@ -28,9 +29,17 @@ class HolderCluster {
  public:
   virtual ~HolderCluster() = default;
 
+  int cluster_holder(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
+                     IndexCluster::CentroidList &cents) {
+    ailego::MemoryReservation memory;
+    return cluster_holder(std::move(threads), std::move(holder), cents, memory);
+  }
+
+  // The trainer keeps the reservation for as long as it owns the result.
   virtual int cluster_holder(IndexThreads::Pointer threads,
                              IndexHolder::Pointer holder,
-                             IndexCluster::CentroidList &cents) = 0;
+                             IndexCluster::CentroidList &cents,
+                             ailego::MemoryReservation &memory) = 0;
 };
 
 }  // namespace core

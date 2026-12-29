@@ -18,6 +18,7 @@
 #include <vector>
 #include <arrow/compute/api.h>
 #include <arrow/datum.h>
+#include <arrow/result.h>
 #include <arrow/table_builder.h>
 #include <arrow/util/async_generator.h>
 #include <zvec/db/status.h>
@@ -47,6 +48,27 @@ class BaseForwardStore {
 
   virtual ExecBatchPtr fetch(const std::vector<std::string> &columns,
                              int index) = 0;
+
+  // Explicit-status overloads so buffered stores can report budget exhaustion
+  // without relying on exception propagation or modifying other stores.
+  virtual arrow::Result<TablePtr> fetch_result(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &indices) {
+    auto table = fetch(columns, indices);
+    if (!table) {
+      return arrow::Status::ExecutionError("Failed to fetch forward rows");
+    }
+    return table;
+  }
+
+  virtual arrow::Result<ExecBatchPtr> fetch_result(
+      const std::vector<std::string> &columns, int index) {
+    auto batch = fetch(columns, index);
+    if (!batch) {
+      return arrow::Status::ExecutionError("Failed to fetch forward row");
+    }
+    return batch;
+  }
 
   virtual RecordBatchReaderPtr scan(
       const std::vector<std::string> &columns) = 0;

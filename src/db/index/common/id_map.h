@@ -60,7 +60,7 @@ class IDMap {
 
   Status upsert(const std::string &key, uint64_t doc_id);
 
-  void remove(const std::string &key);
+  Status remove(const std::string &key);
 
   // A missing key yields INVALID_DOC_ID. Other read failures return an error.
   Status get(const std::string &key, uint64_t *doc_id) const;

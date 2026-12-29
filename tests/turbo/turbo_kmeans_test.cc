@@ -12,9 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <cstring>
+#include <limits>
+#include <list>
 #include <random>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 
@@ -32,6 +39,520 @@ using SmallInnerProductKmeans =
                          ailego::NumericalVectorArray<float>>;
 using SmallInnerProductKmc2Generator =
     turbo::Kmc2CentroidsGenerator<SmallInnerProductKmeans, ailego::ThreadPool>;
+
+namespace {
+
+using Status = ailego::LloydStatus;
+struct LloydPoolScope {
+  ailego::MemoryLimitPool &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ~LloydPoolScope() {
+    EXPECT_EQ(0, pool.init(previous));
+  }
+};
+
+TEST(KmeansContext, ResetsWithinSingleRoundBudget) {
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  ailego::MemoryReservation filler;
+  ASSERT_GT(pool.available(), 192UL << 10);
+  filler.add(pool.available() - (192UL << 10));
+  const size_t baseline = pool.external_used();
+
+  auto check = [&](auto context) {
+    // One set of double accumulators needs 128 KiB. Two cannot coexist.
+    constexpr size_t kDim = 2048;
+    constexpr size_t kClusters = 8;
+    using Store = typename decltype(context)::StoreType;
+    std::array<Store, kDim> row{};
+    row.fill(1);
+    ASSERT_NO_THROW(context.reset(kClusters, kDim));
+    const size_t used = pool.external_used();
+    ASSERT_GE(used - baseline, kClusters * kDim * sizeof(double));
+    for (size_t round = 0; round < 3; ++round) {
+      context[0].append(row.data(), kDim, 3.0f);
+      ASSERT_NO_THROW(context.reset(kClusters, kDim));
+      EXPECT_EQ(used, pool.external_used());
+      EXPECT_EQ(0u, context[0].count());
+      EXPECT_DOUBLE_EQ(0.0, context[0].cost());
+      std::array<Store, kDim> zero{};
+      context[0].append(zero.data(), kDim, 0.0f);
+      context[0].centroid(zero.data(), kDim);
+      EXPECT_EQ(Store{}, zero[0]);
+    }
+  };
+  check(turbo::NumericalKmeansContext<float>::BudgetedContext{});
+  check(turbo::NumericalInnerProductKmeansContext<float>::BudgetedContext{});
+  check(turbo::NibbleKmeansContext<int32_t>::BudgetedContext{});
+  check(turbo::NibbleInnerProductKmeansContext<int32_t>::BudgetedContext{});
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+
+class TestLloydMatrix : public ailego::LloydClusterMatrixStorage {
+ public:
+  int write(size_t offset, const void *data, size_t bytes) override {
+    if (error) return error;
+    write_usage = ailego::MemoryLimitPool::get_instance().external_used();
+    contents.resize(offset + bytes);
+    std::memcpy(contents.data() + offset, data, bytes);
+    return 0;
+  }
+  int read(size_t offset, void *out, size_t bytes) const override {
+    if (error) return error;
+    ++reads;
+    read_usage = ailego::MemoryLimitPool::get_instance().external_used();
+    if (offset > contents.size() || bytes > contents.size() - offset) return -1;
+    std::memcpy(out, contents.data() + offset, bytes);
+    return 0;
+  }
+  int error{0};
+  size_t write_usage{0};
+  mutable std::atomic<size_t> reads{0};
+  mutable std::atomic<size_t> read_usage{0};
+  std::vector<char> contents;
+};
+
+TEST(LloydMatrix, ChargesOnlyLiveBatchesAndPreservesLayout) {
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  ailego::ThreadPool threads(1, false);
+  constexpr size_t dim = 256;
+  const size_t baseline = pool.external_used();
+  auto check = [&](auto &algorithm, size_t row_bytes, bool budgeted) {
+    using Algorithm = std::decay_t<decltype(algorithm)>;
+    using Store = typename Algorithm::StoreType;
+    const size_t batch = Algorithm::BatchCount * row_bytes;
+    auto matrix = std::make_shared<TestLloydMatrix>();
+    EXPECT_EQ(budgeted, Algorithm::kBudgeted);
+    algorithm.prepare_features(2 * Algorithm::BatchCount, matrix);
+    std::vector<Store> row(row_bytes / sizeof(Store));
+    for (size_t i = 0; i < row.size(); ++i) row[i] = static_cast<Store>(i % 7);
+    for (size_t i = 0; i < 2 * Algorithm::BatchCount; ++i) {
+      algorithm.append(row.data(), dim);
+    }
+    ASSERT_EQ(0, algorithm.matrix_status());
+    ASSERT_EQ(2 * batch, matrix->contents.size());
+    const size_t write = matrix->write_usage - baseline;
+    if (budgeted) {
+      // Both feature_cache_ and writer_ are live during flush.
+      EXPECT_GE(write, 2 * batch);
+      EXPECT_LT(write, 3 * batch);
+    } else {
+      EXPECT_EQ(0u, write);
+    }
+
+    ASSERT_EQ(Status::kOk, algorithm.init_centroids(threads));
+    ASSERT_EQ(0, algorithm.matrix_status());
+    // Only the resident centroid remains charged after initialization.
+    const size_t resident_after_init = pool.external_used() - baseline;
+    if (budgeted) {
+      EXPECT_GE(resident_after_init, row_bytes);
+      EXPECT_LT(resident_after_init, batch);
+      const size_t first_read = matrix->read_usage.load() - baseline;
+      EXPECT_GE(first_read, batch);
+      EXPECT_LT(first_read, 2 * batch);
+    } else {
+      EXPECT_EQ(0u, resident_after_init);
+      EXPECT_EQ(0u, matrix->read_usage.load() - baseline);
+    }
+    // More than one batch of samples forces both blocks to be read. Each
+    // block is read once even when many of its rows are sampled.
+    using Generator =
+        turbo::Kmc2CentroidsGenerator<Algorithm, ailego::ThreadPool>;
+    {
+      typename Algorithm::ContainerType benches(dim);
+      matrix->reads = 0;
+      ASSERT_TRUE(Generator::RandomSelectBenches(
+          &algorithm, Algorithm::BatchCount + 1, &benches));
+      EXPECT_EQ(2u, matrix->reads.load());
+      EXPECT_EQ(Algorithm::BatchCount + 1, benches.count());
+      const size_t second_read = matrix->read_usage.load() - baseline;
+      if (budgeted) {
+        EXPECT_GE(second_read, resident_after_init + 3 * batch);
+        EXPECT_LT(second_read, resident_after_init + 4 * batch);
+      } else {
+        EXPECT_EQ(0u, second_read);
+      }
+    }
+    // Temporary benches and read scratch are released; resident centroid stays.
+    EXPECT_EQ(baseline + resident_after_init, pool.external_used());
+    ASSERT_EQ(1u, algorithm.centroids().count());
+    EXPECT_EQ(0, std::memcmp(algorithm.centroids()[0], row.data(), row_bytes));
+    double cost = -1;
+    ASSERT_EQ(Status::kOk, algorithm.cluster_once(threads, &cost));
+    EXPECT_DOUBLE_EQ(0.0, cost);
+    EXPECT_EQ(2 * Algorithm::BatchCount, algorithm.context()[0].count());
+    if (budgeted) {
+      EXPECT_GE(pool.external_used() - baseline,
+                2 * row_bytes + dim * sizeof(double));
+    } else {
+      EXPECT_EQ(baseline, pool.external_used());
+    }
+  };
+  using Dense = turbo::NumericalKmeans<float, ailego::ThreadPool>;
+  using Packed = turbo::NibbleKmeans<int32_t, ailego::ThreadPool>;
+  {
+    Dense dense(1, dim);
+    Packed packed(1, dim);
+    check(dense, dim * sizeof(float), false);
+    check(packed, dim / 2, false);
+  }
+  {
+    Dense::BudgetedCluster dense(1, dim);
+    check(dense, dim * sizeof(float), true);
+  }
+  {
+    Packed::BudgetedCluster packed(1, dim);
+    check(packed, dim / 2, true);
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+TEST(LloydMatrix, PreservesStorageErrorsUntilReset) {
+  using Algorithm =
+      turbo::NumericalKmeans<float, ailego::ThreadPool>::BudgetedCluster;
+  ailego::ThreadPool threads(1, false);
+  std::array<float, 32> row{};
+  Algorithm algorithm(1, row.size());
+  auto matrix = std::make_shared<TestLloydMatrix>();
+  constexpr int write_error = -101, init_error = -102, worker_error = -103;
+  for (int error : {write_error, init_error, worker_error, 0}) {
+    SCOPED_TRACE(error);
+    algorithm.reset(1, row.size());
+    algorithm.prepare_features(Algorithm::BatchCount, matrix);
+    matrix->error = error == write_error ? error : 0;
+    for (size_t i = 0; i < Algorithm::BatchCount; ++i)
+      algorithm.append(row.data(), row.size());
+    EXPECT_EQ(matrix->error, algorithm.matrix_status());
+    EXPECT_EQ(matrix->error ? 0u : Algorithm::BatchCount,
+              algorithm.feature_matrix_count());
+    matrix->error = error == init_error ? error : 0;
+    EXPECT_EQ((error == 0 || error == worker_error) ? Status::kOk
+                                                    : Status::kStorageError,
+              algorithm.init_centroids(threads));
+    EXPECT_EQ(error == worker_error ? 0 : error, algorithm.matrix_status());
+    matrix->error = error == worker_error ? error : 0;
+    double cost = 0.0;
+    EXPECT_EQ(error == 0 ? Status::kOk : Status::kStorageError,
+              algorithm.cluster_once(threads, &cost));
+    EXPECT_EQ(error, algorithm.matrix_status());
+  }
+}
+
+TEST(LloydBudget, ChargesCentroidsTransposeAndKmc2Benches) {
+  using Algorithm =
+      turbo::NumericalKmeans<float, ailego::ThreadPool>::BudgetedCluster;
+  using Generator =
+      turbo::Kmc2CentroidsGenerator<Algorithm, ailego::ThreadPool>;
+  constexpr size_t kCentroids = 64;
+  constexpr size_t kDim = 256;
+  constexpr size_t kChainLen = 32;
+  constexpr size_t kCentroidsBytes = kCentroids * kDim * sizeof(float);
+  constexpr size_t kBenchesBytes = kChainLen * kDim * sizeof(float);
+
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  ailego::ThreadPool threads(2, false);
+  const size_t baseline = pool.external_used();
+
+  std::vector<float> row(kDim, 1.0f);
+  {
+    Algorithm algorithm(kCentroids, kDim);
+    auto matrix = std::make_shared<TestLloydMatrix>();
+    algorithm.prepare_features(2 * Algorithm::BatchCount, matrix);
+    for (size_t i = 0; i < 2 * Algorithm::BatchCount; ++i) {
+      row[0] = static_cast<float>(i);
+      algorithm.append(row.data(), kDim);
+    }
+    ASSERT_EQ(0, algorithm.matrix_status());
+
+    // Both K-MC2 generators release temporary benches and scores on failure.
+    for (bool assumption_free : {false, true}) {
+      SCOPED_TRACE(assumption_free);
+      Algorithm small(kCentroids, kDim);
+      auto small_matrix = std::make_shared<TestLloydMatrix>();
+      small.prepare_features(Algorithm::BatchCount, small_matrix);
+      for (size_t i = 0; i < Algorithm::BatchCount; ++i) {
+        row[0] = static_cast<float>(i);
+        small.append(row.data(), kDim);
+      }
+      // Include actual string capacity and allocator overhead in the baseline.
+      small.mutable_centroids()->reserve(kCentroids);
+      const size_t before_init = pool.external_used();
+      {
+        ailego::MemoryReservation filler;
+        // Allow the first read + reverse transpose and half a bench.
+        constexpr size_t batch = Algorithm::BatchCount * kDim * sizeof(float);
+        constexpr size_t remaining = 2 * batch + kBenchesBytes / 2;
+        ASSERT_GT(pool.available(), remaining);
+        filler.add(pool.available() - remaining);
+        Generator gen;
+        gen.set_chain_length(kChainLen);
+        gen.set_assumption_free(assumption_free);
+        EXPECT_EQ(Status::kNoMemory, small.init_centroids(threads, gen));
+        EXPECT_EQ(0u, small.centroids().count());
+        // The first center, optional AF scoring and the bench read all ran.
+        EXPECT_EQ(assumption_free ? 3u : 2u, small_matrix->reads.load());
+      }
+      // All temporary benches, scores and probabilities were released.
+      EXPECT_EQ(before_init, pool.external_used());
+    }
+    EXPECT_GE(pool.external_used(), baseline);
+
+    // Successful KMC2 init charges centroids_ while releasing benches.
+    Generator gen;
+    gen.set_chain_length(kChainLen);
+    gen.set_assumption_free(false);
+    ASSERT_EQ(Status::kOk, algorithm.init_centroids(threads, gen));
+    ASSERT_EQ(kCentroids, algorithm.centroids().count());
+    const size_t after_init_used = pool.external_used() - baseline;
+    EXPECT_GE(after_init_used, kCentroidsBytes);
+
+    // Insufficient headroom for centroids_matrix_ + context_ rejects
+    // cluster_once() with kNoMemory and leaves no leaked temporary memory.
+    const size_t before_oom_cluster = pool.external_used();
+    {
+      ailego::MemoryReservation filler;
+      ASSERT_GT(pool.available(), kCentroidsBytes / 2);
+      filler.add(pool.available() - kCentroidsBytes / 2);
+      double cost = 0.0;
+      EXPECT_EQ(Status::kNoMemory, algorithm.cluster_once(threads, &cost));
+    }
+    EXPECT_LE(pool.external_used(), before_oom_cluster + kCentroidsBytes);
+
+    // Sufficient headroom completes cluster_once() and keeps centroids_,
+    // centroids_matrix_, and double accumulators charged while alive.
+    double cost = 0.0;
+    ASSERT_EQ(Status::kOk, algorithm.cluster_once(threads, &cost));
+    const size_t expected_resident =
+        2 * kCentroidsBytes + kCentroids * kDim * sizeof(double);
+    EXPECT_GE(pool.external_used() - baseline, expected_resident);
+  }
+  // Destruction releases all budgeted containers back to baseline.
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+TEST(NumericalKmeans, MatrixAssignmentsMatchScalarWithNanAndTies) {
+  using Context = turbo::NumericalKmeansContext<float, 4>;
+  using Algorithm = ailego::LloydCluster<float, ailego::ThreadPool, Context,
+                                         ailego::NumericalVectorArray<float>>;
+  ailego::ThreadPool pool(1, false);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  // Duplicate centers occur within and across centroid blocks. The final
+  // center also exercises the non-transposed trailing-center path.
+  const float centers[] = {nan, 0.0f, 0.0f, 2.0f, nan, 2.0f, 4.0f, nan, 8.0f};
+  const float features[] = {
+      0.0f, 1.0f, nan,  3.0f, -0.0f, 2.0f,
+      5.0f, 8.0f, 9.0f, inf,  -inf,  std::numeric_limits<float>::max(),
+      0.0f};
+  std::array<size_t, 9> expected{};
+  double expected_cost = 0.0;
+  for (float feature : features) {
+    Algorithm scalar(9, 1);
+    for (float center : centers) scalar.mutable_centroids()->append(&center, 1);
+    scalar.append(&feature, 1);
+    double cost = 0.0;
+    ASSERT_EQ(Status::kOk, scalar.cluster_once(pool, &cost));
+    expected_cost += cost;
+    for (size_t i = 0; i < expected.size(); ++i)
+      expected[i] += scalar.context()[i].count();
+  }
+  EXPECT_EQ((std::array<size_t, 9>{4, 4, 0, 2, 0, 0, 1, 0, 2}), expected);
+  Algorithm matrix(9, 1);
+  for (float center : centers) matrix.mutable_centroids()->append(&center, 1);
+  for (float feature : features) matrix.append(&feature, 1);
+  double cost = 0.0;
+  ASSERT_EQ(Status::kOk, matrix.cluster_once(pool, &cost));
+  EXPECT_DOUBLE_EQ(expected_cost, cost);
+  for (size_t i = 0; i < expected.size(); ++i)
+    EXPECT_EQ(expected[i], matrix.context()[i].count()) << "centroid=" << i;
+}
+
+TEST(LloydBudget, ImportRetiresStagingBeforeTail) {
+  using Algorithm =
+      turbo::NumericalKmeans<float, ailego::ThreadPool>::BudgetedCluster;
+  constexpr size_t dim = 1024, batch = Algorithm::BatchCount;
+  constexpr size_t row_bytes = dim * sizeof(float);
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  const size_t baseline = pool.external_used();
+  std::vector<float> row(dim);
+  for (bool paged : {false, true}) {
+    const size_t full = batch;
+    const size_t resident = paged ? 0 : full * row_bytes;
+    for (size_t tail : {size_t{0}, size_t{1}, batch - 1}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "paged=" << paged << " tail=" << tail);
+      const size_t room =
+          resident + (paged ? 2 : 1) * batch * row_bytes + row_bytes / 2;
+      ailego::MemoryReservation filler;
+      ASSERT_GT(pool.available(), room);
+      filler.add(pool.available() - room);
+      const size_t before = pool.external_used();
+      Algorithm algorithm(1, dim);
+      auto matrix = paged ? std::make_shared<TestLloydMatrix>() : nullptr;
+      algorithm.prepare_features(full + tail, matrix);
+      for (size_t i = 0; i < full + tail; ++i) {
+        row[0] = static_cast<float>(i);
+        algorithm.append(row.data(), dim);
+      }
+      ASSERT_EQ(0, algorithm.matrix_status());
+      EXPECT_EQ(full, algorithm.feature_matrix_count());
+      if (paged) EXPECT_EQ(full * row_bytes, matrix->contents.size());
+      ASSERT_EQ(tail, algorithm.feature_cache().count());
+      algorithm.release_training_matrices();
+      EXPECT_EQ(before, pool.external_used());
+    }
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+TEST(LloydBudget, ResidentExtraLanesDoNotWaitOnTightBudget) {
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  const size_t baseline = pool.external_used();
+  using Algorithm =
+      turbo::NumericalKmeans<float, ailego::ThreadPool>::BudgetedCluster;
+  constexpr size_t dim = 1024, rows = 256,
+                   batch = Algorithm::BatchCount * dim * sizeof(float);
+  ailego::ThreadPool threads(4, false);
+  {
+    Algorithm algorithm(1, dim);
+    algorithm.prepare_features(rows);
+    std::vector<float> row(dim, 1.0f);
+    for (size_t i = 0; i < rows; ++i) algorithm.append(row.data(), dim);
+    turbo::Kmc2CentroidsGenerator<Algorithm, ailego::ThreadPool> gen;
+    gen.set_chain_length(0);
+    ASSERT_EQ(Status::kOk, algorithm.init_centroids(threads, gen));
+
+    double cost = 0.0;
+    ASSERT_EQ(Status::kOk, algorithm.cluster_once(threads, &cost));
+    size_t primary_charge = 0;
+    {
+      const size_t before = pool.external_used();
+      Algorithm::Batch probe(dim);
+      probe.rows.resize(Algorithm::BatchCount);
+      primary_charge = pool.external_used() - before;
+    }
+
+    for (const size_t extra : {size_t{0}, size_t{64}, batch, batch + 128}) {
+      SCOPED_TRACE(extra);
+      ailego::MemoryReservation filler;
+      ASSERT_GT(pool.available(), primary_charge + extra);
+      filler.add(pool.available() - (primary_charge + extra));
+      const auto before = pool.stats();
+      for (int iter = 0; iter < 2; ++iter) {
+        ASSERT_EQ(Status::kOk, algorithm.cluster_once(threads, &cost));
+        EXPECT_EQ(rows, algorithm.context()[0].count());
+      }
+      EXPECT_EQ(before.capacity_wait_timeouts,
+                pool.stats().capacity_wait_timeouts);
+    }
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
+struct RejectSecondSubmission {
+  struct Group {
+    ailego::ClosureHandler pending;
+    bool reject = true;
+    int submitted = 0;
+    bool waited = false;
+    void submit(ailego::ClosureHandler task) {
+      if (!reject) {
+        task->run();
+        return;
+      }
+      if (++submitted == 2) throw std::bad_alloc();
+      pending = std::move(task);
+    }
+    void wait_finish() {
+      waited = true;
+      if (pending) pending->run();
+      pending.reset();
+    }
+  };
+  bool reject = true;
+  std::shared_ptr<Group> group;
+  auto make_group() {
+    group = std::make_shared<Group>();
+    group->reject = reject;
+    return group;
+  }
+  size_t count() const {
+    return 1;
+  }
+};
+
+TEST(LloydStatusTest, FailedSubmissionDrainsInitializationAndAssignment) {
+  using Pool = RejectSecondSubmission;
+  using Algo = turbo::NumericalKmeans<float, Pool>;
+  Pool pool;
+  Algo algorithm(2, 4);
+  float row[4] = {};
+  for (int i = 0; i < 65; ++i) {
+    row[0] = i;
+    algorithm.append(row, 4);
+  }
+  for (bool af : {false, true}) {
+    turbo::Kmc2CentroidsGenerator<Algo, Pool> g;
+    g.set_assumption_free(af);
+    EXPECT_EQ(ailego::LloydStatus::kNoMemory,
+              algorithm.init_centroids(pool, g));
+    EXPECT_TRUE(pool.group->waited);
+    EXPECT_FALSE(pool.group->pending);
+    EXPECT_TRUE(algorithm.centroids().empty());
+  }
+  ASSERT_EQ(ailego::LloydStatus::kOk, algorithm.init_centroids(pool));
+  double cost = -1;
+  EXPECT_EQ(ailego::LloydStatus::kNoMemory,
+            algorithm.cluster_once(pool, &cost));
+  EXPECT_TRUE(pool.group->waited);
+  EXPECT_FALSE(pool.group->pending);
+  EXPECT_EQ(-1, cost);
+  pool.reject = false;
+  EXPECT_EQ(ailego::LloydStatus::kOk, algorithm.cluster_once(pool, &cost));
+  EXPECT_GE(cost, 0);
+}
+
+struct FailingDistance : turbo::NumericalKmeansContext<float> {
+  static void Distance(const float *, const float *, size_t, float *) {
+    throw std::runtime_error("injected distance failure");
+  }
+};
+
+TEST(LloydStatusTest, DistinguishesMissingCentroidsFromWorkerExceptions) {
+  using Pool = ailego::ThreadPool;
+  using Algo = turbo::NumericalKmeans<float, Pool, FailingDistance>;
+  Pool pool(1, false);
+  Algo algorithm(2, 4);
+  const float row[4] = {};
+  algorithm.append(row, 4);
+  EXPECT_EQ(ailego::LloydStatus::kCentroidMismatch,
+            algorithm.init_centroids(pool));
+  double cost = -1;
+  EXPECT_EQ(ailego::LloydStatus::kCentroidMismatch,
+            algorithm.cluster_once(pool, &cost));
+  turbo::Kmc2CentroidsGenerator<Algo, Pool> g;
+  for (bool af : {false, true}) {
+    g.set_assumption_free(af);
+    EXPECT_EQ(ailego::LloydStatus::kError, algorithm.init_centroids(pool, g));
+    EXPECT_TRUE(algorithm.centroids().empty());
+  }
+  algorithm.mutable_centroids()->append(row, 4);
+  algorithm.mutable_centroids()->append(row, 4);
+  EXPECT_EQ(ailego::LloydStatus::kError, algorithm.cluster_once(pool, &cost));
+  EXPECT_EQ(-1, cost);
+}
+
+}  // namespace
 
 TEST(NumericalInnerProductKmeans, Kmc2UsesCosineWeightForNormalizedVectors) {
   SmallInnerProductKmeans kmeans(1, 2, true);
@@ -90,7 +611,9 @@ TEST(NumericalInnerProductKmeans, Afkmc2UsesSphericalWeights) {
   }
 
   float weights[2] = {};
-  SmallInnerProductKmc2Generator::UpdateMatrixScores(&kmeans, 0, 1, weights);
+  SmallInnerProductKmeans::ContainerType rows(2);
+  SmallInnerProductKmc2Generator::UpdateMatrixScores(
+      &kmeans, kmeans.feature_matrix()[0], rows, weights);
 
   EXPECT_NEAR(weights[0], 0.4f, 1e-6f);
   EXPECT_NEAR(weights[1], 2.0f, 1e-6f);
@@ -159,7 +682,7 @@ TEST(NumericalKmeans, FP32_General) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -193,7 +716,7 @@ TEST(NumericalKmeans, FP16_General) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -227,7 +750,7 @@ TEST(NumericalKmeans, INT8_General) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -270,13 +793,13 @@ TEST(NibbleKmeans, INT4_General) {
         kmeans1;
     turbo::Kmc2CentroidsGenerator<decltype(kmeans1_ref), ailego::ThreadPool> g;
 
-    kmeans1.init_centroids(pool);
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans1.init_centroids(pool));
 
     g.set_chain_length(20);
-    kmeans1.init_centroids(pool, g);
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans1.init_centroids(pool, g));
 
     g.set_assumption_free(true);
-    kmeans1.init_centroids(pool, g);
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans1.init_centroids(pool, g));
 
     // Shared centroids
     auto centroids = kmeans1.centroids();
@@ -293,8 +816,8 @@ TEST(NibbleKmeans, INT4_General) {
   for (size_t i = 0; i < 18; ++i) {
     double sse1 = 0.0;
     double sse2 = 0.0;
-    EXPECT_TRUE(kmeans1.cluster_once(pool, &sse1));
-    EXPECT_TRUE(kmeans2.cluster_once(pool, &sse2));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans1.cluster_once(pool, &sse1));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans2.cluster_once(pool, &sse2));
     printf("1: (%zu) SSE: %f -> %f = %f\n", i, prev_sse1, sse1,
            sse1 - prev_sse1);
     printf("2: (%zu) SSE: %f -> %f = %f\n", i, prev_sse2, sse2,
@@ -341,7 +864,7 @@ TEST(NumericalKmeans, FP32_General_InnerProduct) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -409,7 +932,7 @@ TEST(NumericalKmeans, FP16_General_InnerProduct) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -443,7 +966,7 @@ TEST(NumericalKmeans, INT8_General_InnerProduct) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -477,7 +1000,7 @@ TEST(NumericalKmeans, FP32_General_InnerProduct_Spherical) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }

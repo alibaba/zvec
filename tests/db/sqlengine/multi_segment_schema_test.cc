@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -20,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 #include <gtest/gtest.h>
+#include <zvec/ailego/logger/logger.h>
 #include "db/common/file_helper.h"
 #include "zvec/db/collection.h"
 #include "zvec/db/doc.h"
@@ -28,6 +31,7 @@
 #include "zvec/db/query.h"
 #include "zvec/db/schema.h"
 #include "zvec/db/type.h"
+#include "test_helper.h"
 
 namespace zvec::sqlengine {
 namespace {
@@ -686,6 +690,249 @@ TEST_F(MultiSegmentSchemaTest, DuplicateOutputFieldsAfterAsteriskExpansion) {
     ASSERT_NE(col, nullptr);
     run_queries(col, 30u);
   }
+}
+
+class RecordingInfoLogger final : public ailego::Logger {
+ public:
+  int init(const ailego::Params &) override {
+    return 0;
+  }
+  int cleanup() override {
+    return 0;
+  }
+  void log(int level, const char *, int, const char *format,
+           va_list args) override {
+    if (level != ailego::Logger::LEVEL_INFO) {
+      return;
+    }
+    char buf[512];
+    vsnprintf(buf, sizeof(buf), format, args);
+    if (std::string(buf).find("Segment batch:") != std::string::npos) {
+      segment_batch_info_logs_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  uint64_t segment_batch_info_logs() const {
+    return segment_batch_info_logs_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  std::atomic<uint64_t> segment_batch_info_logs_{0};
+};
+
+// Heterogeneous 3-segment sealed distribution exercising all PR1 branches:
+//   seg 0 (sealed): dataTime >= 2000 matches 5%  -> !rewritten (populates
+//                   unbound base forward Expression cache)
+//   seg 1 (sealed): dataTime >= 2000 matches 96% -> rewritten (parses merged
+//                   forward Expression without polluting cache)
+//   seg 2 (sealed): dataTime >= 2000 matches 5%  -> !rewritten (hits cached
+//                   base forward Expression from seg 0)
+// Also covers pure forward IN + CONTAIN_ANY (shared immutable QueryInfo +
+// cached Expression) and verifies SegmentNode emits zero INFO logs per batch.
+TEST_F(MultiSegmentSchemaTest,
+       HeterogeneousDistributionPlansAndNoSegmentBatchInfoLog) {
+  CollectionSchema schema("hetero_multi_seg_test");
+  schema.set_max_doc_count_per_segment(1000);
+  schema.add_field(std::make_shared<FieldSchema>(
+      "vec", DataType::VECTOR_FP32, 4, false,
+      std::make_shared<FlatIndexParams>(MetricType::L2)));
+  schema.add_field(std::make_shared<FieldSchema>(
+      "pid", DataType::INT32, false, std::make_shared<InvertIndexParams>()));
+  schema.add_field(std::make_shared<FieldSchema>(
+      "dataTime", DataType::INT64, false,
+      std::make_shared<InvertIndexParams>(/*enable_range_optimization=*/true)));
+  // Forward-only fields (no inverted index) to exercise base forward filter
+  // Expression caching alongside per-segment inverted->forward rewrites.
+  schema.add_field(
+      std::make_shared<FieldSchema>("category", DataType::STRING, false));
+  schema.add_field(
+      std::make_shared<FieldSchema>("tags", DataType::ARRAY_STRING, false));
+  schema.add_field(std::make_shared<FieldSchema>(
+      "content", DataType::STRING, false,
+      std::make_shared<FtsIndexParams>(
+          "whitespace", std::vector<std::string>{"lowercase"}, "")));
+
+  CollectionOptions opts;
+  opts.read_only_ = false;
+  opts.enable_mmap_ = true;
+  auto created = Collection::CreateAndOpen(path_, schema, opts);
+  ASSERT_TRUE(created.has_value()) << created.error().c_str();
+  auto col = created.value();
+
+  std::set<std::string> expected_mixed_pks;
+  std::set<std::string> expected_pure_forward_pks;
+  std::set<std::string> expected_fts_pks;
+  std::vector<std::pair<float, std::string>> expected_vec_ranked;
+
+  // Three sealed segments with selectivity pattern [5%, 96%, 5%] for
+  // dataTime >= 2000.
+  const int match_counts[3] = {50, 960, 50};
+  const char *cats[4] = {"a", "b", "c", "d"};
+  for (int seg = 0; seg < 3; ++seg) {
+    std::vector<Doc> docs;
+    docs.reserve(1000);
+    for (int i = 0; i < 1000; ++i) {
+      const std::string pk =
+          "s" + std::to_string(seg) + "_" + std::to_string(i);
+      const int32_t pid = i % 5;
+      const int64_t dt = (i < match_counts[seg]) ? (2000 + i) : (100 + i);
+      const std::string cat = cats[i % 4];
+      std::vector<std::string> tags;
+      if (i % 10 == 0) {
+        tags = {"t1", "common"};
+      } else if (i % 10 == 1) {
+        tags = {"t2", "common"};
+      } else {
+        tags = {"t3"};
+      }
+
+      // Only a sparse subset contains "needle" so FTS must match selectively
+      // across all three segments.
+      const bool has_needle = (i < 12);
+      const std::string content =
+          has_needle ? ("needle alpha seg" + std::to_string(seg)) : "noise hay";
+
+      // Deterministic unique L2 distance to query vector (0, 0, 0, 0):
+      // small i rows in every segment interleave near the front.
+      const float x = static_cast<float>(i * 3 + seg + 1);
+      const std::vector<float> vec = {x, 0.0f, 0.0f, 0.0f};
+
+      const bool in_cat_ab = (cat == "a" || cat == "b");
+      const bool has_t12 = (i % 10 == 0 || i % 10 == 1);
+      if (dt >= 2000 && in_cat_ab) {
+        expected_mixed_pks.insert(pk);
+        expected_vec_ranked.emplace_back(x * x, pk);
+        if (has_needle) {
+          expected_fts_pks.insert(pk);
+        }
+      }
+      if (in_cat_ab && has_t12) {
+        expected_pure_forward_pks.insert(pk);
+      }
+
+      Doc doc;
+      doc.set_pk(pk);
+      doc.set<int32_t>("pid", pid);
+      doc.set<int64_t>("dataTime", dt);
+      doc.set<std::string>("category", cat);
+      doc.set<std::vector<std::string>>("tags", tags);
+      doc.set<std::string>("content", content);
+      doc.set<std::vector<float>>("vec", vec);
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(col->insert(docs).has_value());
+    ASSERT_TRUE(col->flush().ok());
+  }
+  std::sort(expected_vec_ranked.begin(), expected_vec_ranked.end());
+
+  auto recorder = std::make_shared<RecordingInfoLogger>();
+  ScopedLoggerOverride log_guard(recorder, ailego::Logger::LEVEL_INFO);
+
+  // 1. Mixed heterogeneous scalar query: hits !rewritten (seg0, cache fill) ->
+  // rewritten (seg1, fresh merged parse) -> !rewritten (seg2, cache hit).
+  {
+    SearchQuery q;
+    q.topk_ = 2000;
+    q.filter_ = "dataTime >= 2000 and category in ('a', 'b')";
+    q.output_fields_ = {"dataTime", "category"};
+    auto res = col->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().c_str();
+    std::set<std::string> actual_pks;
+    for (const auto &doc : *res) {
+      actual_pks.insert(doc->pk());
+    }
+    EXPECT_EQ(actual_pks, expected_mixed_pks);
+  }
+
+  // 2. Pure forward IN + CONTAIN_ANY across 3 sealed segments: exercises both
+  // shared immutable QueryInfo and cached unbound Expression simultaneously.
+  {
+    SearchQuery q;
+    q.topk_ = 2000;
+    q.filter_ = "category in ('a', 'b') and tags contain_any ('t1', 't2')";
+    q.output_fields_ = {"category"};
+    auto res = col->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().c_str();
+    std::set<std::string> actual_pks;
+    for (const auto &doc : *res) {
+      actual_pks.insert(doc->pk());
+    }
+    EXPECT_EQ(actual_pks, expected_pure_forward_pks);
+  }
+
+  // 3. Deterministic Flat vector topK with mixed heterogeneous filter: exact
+  // ordered PKs must interleave winners from all 3 segments.
+  const std::vector<float> qvec = {0.0f, 0.0f, 0.0f, 0.0f};
+  {
+    SearchQuery q;
+    q.topk_ = 9;
+    q.filter_ = "dataTime >= 2000 and category in ('a', 'b')";
+    q.output_fields_ = {"dataTime", "category"};
+    q.target_.field_name_ = "vec";
+    q.target_.set_vector(encode_vec(qvec));
+    auto res = col->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().c_str();
+    ASSERT_EQ(res->size(), 9u);
+    for (size_t i = 0; i < 9; ++i) {
+      EXPECT_EQ((*res)[i]->pk(), expected_vec_ranked[i].second) << "rank=" << i;
+      EXPECT_FLOAT_EQ((*res)[i]->score(), expected_vec_ranked[i].first);
+    }
+  }
+
+  // 4. FTS query with mixed heterogeneous filter: exact PK set across all 3
+  // segments and non-increasing BM25 scores.
+  {
+    SearchQuery q;
+    q.topk_ = 50;
+    q.filter_ = "dataTime >= 2000 and category in ('a', 'b')";
+    q.output_fields_ = {"dataTime", "category"};
+    q.target_.field_name_ = "content";
+    FtsClause fts;
+    fts.query_string_ = "needle AND alpha";
+    q.target_.clause_ = fts;
+    auto res = col->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().c_str();
+    std::set<std::string> actual_pks;
+    for (size_t i = 0; i < res->size(); ++i) {
+      actual_pks.insert((*res)[i]->pk());
+      if (i > 0) {
+        EXPECT_GE((*res)[i - 1]->score(), (*res)[i]->score());
+      }
+    }
+    EXPECT_EQ(actual_pks, expected_fts_pks);
+  }
+
+  // 5. GroupBy vector query with mixed heterogeneous filter (exercises
+  // SegmentNode): verify exact groups, group membership, and score order.
+  {
+    GroupByVectorQuery gq;
+    gq.target_.field_name_ = "vec";
+    gq.target_.set_vector(encode_vec(qvec));
+    gq.filter_ = "dataTime >= 2000 and category in ('a', 'b')";
+    gq.group_by_field_name_ = "category";
+    gq.group_count_ = 2;
+    gq.topk_per_group_ = 3;
+    gq.output_fields_ = {"dataTime", "category"};
+    auto res = col->group_by_query(gq);
+    ASSERT_TRUE(res.has_value()) << res.error().c_str();
+    ASSERT_EQ(res->size(), 2u);
+    std::set<std::string> seen_groups;
+    for (const auto &group : *res) {
+      seen_groups.insert(group.group_by_value_);
+      ASSERT_EQ(group.docs_.size(), 3u);
+      for (size_t i = 0; i < group.docs_.size(); ++i) {
+        EXPECT_EQ(group.docs_[i].get<std::string>("category").value(),
+                  group.group_by_value_);
+        EXPECT_GE(group.docs_[i].get<int64_t>("dataTime").value(), 2000);
+        if (i > 0) {
+          EXPECT_LE(group.docs_[i - 1].score(), group.docs_[i].score());
+        }
+      }
+    }
+    EXPECT_EQ(seen_groups, (std::set<std::string>{"a", "b"}));
+  }
+
+  EXPECT_EQ(recorder->segment_batch_info_logs(), 0u);
+  col->close();
 }
 
 }  // namespace

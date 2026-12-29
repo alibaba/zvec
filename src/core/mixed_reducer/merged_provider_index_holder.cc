@@ -1437,6 +1437,7 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
     return true;
   };
   for (size_t index = 0; index < sources_.size(); ++index) {
+    if (canceled()) return IndexError_Canceled;
     const auto &source = sources_[index];
     const size_t retained = source.output_end - source_begin;
     source_begin = source.output_end;
@@ -1560,6 +1561,7 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
 
   source_begin = 0;
   for (size_t index = 0; index < sources_.size(); ++index) {
+    if (canceled()) return IndexError_Canceled;
     const auto &source = sources_[index];
     const size_t retained = source.output_end - source_begin;
     source_begin = source.output_end;
@@ -1569,6 +1571,7 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
       size_t pushed = 0;
       for (const auto &page : source.filter_blocks.pages) {
         for (const auto &block : page) {
+          if (canceled()) return IndexError_Canceled;
           switch (block.kind) {
             case FilterBlockKind::kKeptSparse16:
             case FilterBlockKind::kKeptSparse32:
@@ -1585,6 +1588,10 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
             case FilterBlockKind::kAllKept:
               for (size_t ordinal = block.begin_ordinal;
                    ordinal < block.end_ordinal; ++ordinal) {
+                // Adjacent all-kept chunks can be merged into one long block.
+                if (ordinal % kFilterChunkOrdinals == 0 && canceled()) {
+                  return IndexError_Canceled;
+                }
                 if (ordinal >= source.iterated_count ||
                     !push_key(slice, source.first_key + ordinal)) {
                   return IndexError_Mismatch;
@@ -1687,6 +1694,7 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
         }
       };
       for (size_t group = 0; group < slice.group_count; ++group) {
+        if (canceled()) return IndexError_Canceled;
         const size_t group_begin = group * kRankGroupSize;
         const size_t group_end = group_begin + kRankGroupSize;
         while (page_pos < source.filter_blocks.pages.size()) {

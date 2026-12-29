@@ -22,6 +22,7 @@
 #include <arrow/io/api.h>
 #include <arrow/ipc/api.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/logger/logger.h>
 #include "db/common/file_helper.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/segment/segment.h"
@@ -108,5 +109,40 @@ inline Segment::Ptr create_segment(const std::string &seg_path,
   auto segment = result.value();
   return segment;
 }
+
+// Restores both the registered Logger pointer (including null) and the
+// previous log level when leaving scope. Must be constructed/destroyed when no
+// background threads are concurrently invoking LoggerBroker.
+class ScopedLoggerOverride {
+ public:
+  ScopedLoggerOverride(ailego::Logger::Pointer logger, int level) {
+    prev_level_ = detect_current_level();
+    prev_logger_ = ailego::LoggerBroker::Register(std::move(logger));
+    ailego::LoggerBroker::SetLevel(level);
+  }
+
+  ~ScopedLoggerOverride() {
+    ailego::LoggerBroker::SetLevel(prev_level_);
+    ailego::LoggerBroker::Register(std::move(prev_logger_));
+  }
+
+  ScopedLoggerOverride(const ScopedLoggerOverride &) = delete;
+  ScopedLoggerOverride &operator=(const ScopedLoggerOverride &) = delete;
+
+ private:
+  static int detect_current_level() {
+    for (int lvl : {ailego::Logger::LEVEL_DEBUG, ailego::Logger::LEVEL_INFO,
+                    ailego::Logger::LEVEL_WARN, ailego::Logger::LEVEL_ERROR,
+                    ailego::Logger::LEVEL_FATAL}) {
+      if (ailego::LoggerBroker::IsLevelEnabled(lvl)) {
+        return lvl;
+      }
+    }
+    return ailego::Logger::LEVEL_WARN;
+  }
+
+  int prev_level_{ailego::Logger::LEVEL_WARN};
+  ailego::Logger::Pointer prev_logger_;
+};
 
 }  // namespace zvec::sqlengine

@@ -42,14 +42,37 @@ class SegmentManager {
 
   std::vector<SegmentMeta::Ptr> get_segments_meta() const;
 
-  Status add_column(const FieldSchema::Ptr &column_schema,
-                    const std::string &expression, int concurrency);
+  class PreparedColumnBatch {
+   public:
+    PreparedColumnBatch() = default;
+    PreparedColumnBatch(const PreparedColumnBatch &) = delete;
+    PreparedColumnBatch &operator=(const PreparedColumnBatch &) = delete;
+    PreparedColumnBatch(PreparedColumnBatch &&) noexcept = default;
+    PreparedColumnBatch &operator=(PreparedColumnBatch &&) noexcept = default;
 
-  Status alter_column(const std::string &column_name,
-                      const FieldSchema::Ptr &new_column_schema,
-                      int concurrency);
+    std::vector<SegmentMeta::Ptr> segment_metas() const;
+    void disarm_all() noexcept;
+    void publish_all() noexcept;
+    void rebuild_read_states() noexcept;
+    void release_replaced_handles() noexcept;
+    void retire_artifacts() noexcept;
+    void publish_and_retire() noexcept;
 
-  Status drop_column(const std::string &column_name);
+   private:
+    friend class SegmentManager;
+    std::vector<Segment::PreparedColumnChange> changes_;
+  };
+
+  Status prepare_add_column(const FieldSchema::Ptr &column_schema,
+                            const std::string &expression, int concurrency,
+                            PreparedColumnBatch *batch);
+
+  Status prepare_alter_column(const std::string &column_name,
+                              const FieldSchema::Ptr &new_column_schema,
+                              int concurrency, PreparedColumnBatch *batch);
+
+  Status prepare_drop_column(const std::string &column_name,
+                             PreparedColumnBatch *batch);
 
  private:
   // protects segments_map_ against concurrent readers (e.g. queries

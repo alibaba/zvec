@@ -1028,8 +1028,12 @@ void test_collection_basic_operations(void) {
       TEST_ASSERT(err == ZVEC_OK);
 
       // Test collection optimization
+      TEST_ASSERT(!zvec_collection_cancel_optimize(collection));
       err = zvec_collection_optimize(collection);
       TEST_ASSERT(err == ZVEC_OK);
+      TEST_ASSERT(!zvec_collection_cancel_optimize(NULL));
+      TEST_ASSERT(strcmp(zvec_error_code_to_string(ZVEC_ERROR_CANCELLED),
+                         "CANCELLED") == 0);
 
       zvec_collection_destroy(collection);
     }

@@ -52,7 +52,7 @@ Status RocksdbContext::create(Args args) {
   }
 
   create_opts_.create_if_missing = true;
-  prepare_options(std::move(args.merge_op));
+  prepare_options(std::move(args.merge_op), /*read_only=*/false);
 
   rocksdb::DB *db;
   rocksdb::Status s = rocksdb::DB::Open(create_opts_, args.db_path, &db);
@@ -77,6 +77,9 @@ Status RocksdbContext::create(Args args) {
     }
     cf_descriptors.emplace_back(column_name, cf_options);
   }
+  // Reserve capacity for all handles (including default CF) before creating
+  // column families so transferring raw handles cannot throw and leak them.
+  cf_handles_.reserve(args.column_names.size() + 1);
   std::vector<rocksdb::ColumnFamilyHandle *> created;
   if (!cf_descriptors.empty()) {
     s = db->CreateColumnFamilies(cf_descriptors, &created);
@@ -155,7 +158,7 @@ Status RocksdbContext::open(Args args, bool read_only) {
   }
 
   create_opts_.create_if_missing = false;
-  prepare_options(std::move(args.merge_op));
+  prepare_options(std::move(args.merge_op), read_only);
 
   rocksdb::Status s;
   std::vector<std::string> existing_cf_names{};
@@ -270,7 +273,7 @@ Status RocksdbContext::validate_and_set_db_path(const std::string &db_path,
 
 
 void RocksdbContext::prepare_options(
-    std::shared_ptr<rocksdb::MergeOperator> merge_op) {
+    std::shared_ptr<rocksdb::MergeOperator> merge_op, bool read_only) {
   // Increase parallelism with default thread count (typically 16)
   create_opts_.IncreaseParallelism();
 
@@ -326,13 +329,40 @@ void RocksdbContext::prepare_options(
   // Hash skip list memtable for prefix-based lookups
   if (enable_hash_skiplist_) {
     create_opts_.prefix_extractor.reset(rocksdb::NewCappedPrefixTransform(8));
-    create_opts_.memtable_factory.reset(rocksdb::NewHashSkipListRepFactory(
-        1000000,  // bucket_count
-        4,        // skiplist_height
-        4         // skiplist_branching_factor
-        ));
+    if (read_only) {
+      // RocksDB creates a memtable even on read-only opens. Avoid allocating
+      // a million hash buckets per column family while keeping prefix lookups.
+      create_opts_.memtable_factory =
+          std::make_shared<rocksdb::SkipListFactory>();
+    } else {
+      create_opts_.memtable_factory.reset(rocksdb::NewHashSkipListRepFactory(
+          1000000,  // bucket_count
+          4,        // skiplist_height
+          4         // skiplist_branching_factor
+          ));
+    }
     create_opts_.allow_concurrent_memtable_write = false;
     read_opts_.total_order_seek = true;
+  }
+}
+
+
+RocksdbContext::RocksdbContext() = default;
+
+
+RocksdbContext::~RocksdbContext() {
+  try {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (db_ != nullptr) {
+      delete_cf_handles();
+      db_->Close();
+      db_.reset();
+    }
+  } catch (...) {
+    if (db_ != nullptr) {
+      delete_cf_handles();
+      db_.reset();
+    }
   }
 }
 
@@ -354,10 +384,10 @@ Status RocksdbContext::close() {
   }
 
   delete_cf_handles();
+  auto db = std::move(db_);
 
-  if (auto s = db_->Close(); s.ok()) {
+  if (auto s = db->Close(); s.ok()) {
     LOG_DEBUG("Closed RocksDB[%s]", db_path_.c_str());
-    db_.reset();
     return Status::OK();
   } else {
     LOG_ERROR("Failed to close RocksDB[%s], code[%d], reason[%s]",
@@ -618,8 +648,10 @@ rocksdb::Status collect_compaction_ranges(
 }  // namespace
 
 
-rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf) {
+rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf,
+                                           std::atomic<bool> *stop_flag) {
   rocksdb::CompactRangeOptions options;
+  options.canceled = stop_flag;
   auto s = db_->CompactRange(options, cf, nullptr, nullptr);
   if (!s.ok()) {
     return s;
@@ -657,14 +689,19 @@ rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf) {
 
 
 void RocksdbContext::delete_cf_handles() {
-  for (auto cf : cf_handles_) {
-    db_->DestroyColumnFamilyHandle(cf);
+  auto handles = std::move(cf_handles_);
+  if (db_ != nullptr) {
+    for (auto cf : handles) {
+      if (cf != nullptr) {
+        db_->DestroyColumnFamilyHandle(cf);
+      }
+    }
   }
-  cf_handles_.clear();
 }
 
 
-Status RocksdbContext::compact(const std::vector<std::string> &column_names) {
+Status RocksdbContext::compact(const std::vector<std::string> &column_names,
+                               std::atomic<bool> *stop_flag) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (read_only_) {
     LOG_ERROR("Cannot compact RocksDB[%s] in read-only mode", db_path_.c_str());
@@ -691,7 +728,9 @@ Status RocksdbContext::compact(const std::vector<std::string> &column_names) {
   }
 
   for (auto *cf : selected) {
-    if (auto s = compact_cf(cf); !s.ok()) {
+    if (auto s = compact_cf(cf, stop_flag); !s.ok()) {
+      if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+        return Status::Cancelled();
       LOG_ERROR("Failed to compact cf[%s] of RocksDB[%s], code[%d], reason[%s]",
                 cf->GetName().c_str(), db_path_.c_str(), s.code(),
                 s.ToString().c_str());

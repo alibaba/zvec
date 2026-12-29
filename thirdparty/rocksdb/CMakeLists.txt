@@ -2,6 +2,8 @@ set(ROCKSDB_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/rocksdb-8.1.1)
 if (ANDROID)
     set(ROCKSDB_ANDROID_PATCH ${CMAKE_CURRENT_SOURCE_DIR}/rocksdb.android.patch)
     apply_patch_once("rocksdb_android_fix" "${ROCKSDB_SRC_DIR}" "${ROCKSDB_ANDROID_PATCH}")
+    apply_patch_once("rocksdb_android_checkpoint" "${ROCKSDB_SRC_DIR}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb.android.checkpoint.patch")
 elseif(IOS)
     # iOS-specific patch for endianness detection
     set(ROCKSDB_IOS_PATCH ${CMAKE_CURRENT_SOURCE_DIR}/rocksdb.ios.patch)

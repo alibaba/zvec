@@ -123,17 +123,47 @@ TEST(PqOpq, InvalidConfiguration) {
 
 TEST(PqOpq, DisabledAndEmptyTrainingSkipCallbacks) {
   PqOpq opq;
-  auto train = [](uint32_t) { ADD_FAILURE() << "unexpected training"; };
+  auto train = [](uint32_t) {
+    ADD_FAILURE() << "unexpected training";
+    return 0;
+  };
   auto reconstruct = [](const float *, size_t, float *) {
     ADD_FAILURE() << "unexpected reconstruction";
     return 0.0f;
   };
   float data[] = {1.0f, 2.0f};
-  opq.train(data, 1, "test", train, reconstruct);
+  EXPECT_EQ(0, opq.train(data, 1, "test", train, reconstruct));
   EXPECT_FLOAT_EQ(1.0f, data[0]);
   EXPECT_FLOAT_EQ(2.0f, data[1]);
   ASSERT_EQ(0, opq.init(2, DataType::kFp32, opq_params()));
-  opq.train(nullptr, 0, "test", train, reconstruct);
+  EXPECT_EQ(0, opq.train(nullptr, 0, "test", train, reconstruct));
+}
+
+TEST(PqOpq, FailedCodebookStopsBeforeReconstructionAndPreservesRotation) {
+  PqOpq live;
+  ASSERT_EQ(0, live.init(2, DataType::kFp32, opq_params()));
+  std::string before, after;
+  ASSERT_EQ(0, live.serialize(&before));
+  auto candidate =
+      live.make_training_copy(zvec::ailego::AllocationBudget::kHeap);
+  float data[] = {1, 0, 0, 1};
+  const float target[] = {0, 1, -1, 0};
+  int rounds = 0, reconstructions = 0;
+  int ret = candidate.train(
+      data, 2, "test",
+      [&](uint32_t) { return ++rounds == 2 ? kErrUnsupported : 0; },
+      [&](const float *, size_t, float *out) {
+        ++reconstructions;
+        std::copy_n(target, 4, out);
+        return 1.0f;
+      });
+  EXPECT_EQ(kErrUnsupported, ret);
+  EXPECT_EQ(2, rounds);
+  EXPECT_EQ(1, reconstructions);
+  ASSERT_EQ(0, candidate.serialize(&after));
+  EXPECT_NE(before, after);
+  ASSERT_EQ(0, live.serialize(&after));
+  EXPECT_EQ(before, after);
 }
 
 TEST(PqOpq, TrainingAppliesFinalMatrixAndStopsOnPlateau) {
@@ -148,12 +178,13 @@ TEST(PqOpq, TrainingAppliesFinalMatrixAndStopsOnPlateau) {
     std::vector<float> data = original;
     size_t trained = 0;
     size_t reconstructed = 0;
-    opq.train(
+    int ret = opq.train(
         data.data(), 3, "test",
         [&](uint32_t max_iters) {
           EXPECT_EQ(2u, max_iters);
           EXPECT_EQ(reconstructed, trained);
           ++trained;
+          return 0;
         },
         [&](const float *rotated, size_t num, float *x_hat) {
           EXPECT_EQ(trained, reconstructed + 1);
@@ -163,6 +194,7 @@ TEST(PqOpq, TrainingAppliesFinalMatrixAndStopsOnPlateau) {
           ++reconstructed;
           return 1.0f;  // Constant error triggers the plateau condition.
         });
+    ASSERT_EQ(0, ret);
     EXPECT_EQ(rounds == 1 ? 1u : 2u, trained);
     EXPECT_EQ(trained, reconstructed);
     for (size_t i = 0; i < data.size(); ++i) {

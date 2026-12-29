@@ -149,6 +149,26 @@ std::string QueryNode::text() const {
   return stream.str();
 }
 
+void QueryNode::clone_base_to(QueryNode *dst) const {
+  dst->op_ = op_;
+  dst->type_ = type_;
+  dst->level_ = level_;
+  dst->or_ancestor_ = or_ancestor_;
+  dst->predictate_result_ = predictate_result_;
+  if (left_) {
+    dst->set_left(left_->clone());
+  }
+  if (right_) {
+    dst->set_right(right_->clone());
+  }
+}
+
+QueryNode::Ptr QueryNode::clone() const {
+  auto copy = std::make_shared<QueryNode>();
+  clone_base_to(copy.get());
+  return copy;
+}
+
 bool QueryNode::is_matched(const QueryNode &) const {
   LOG_ERROR("Not implementated. op[%s]", op_name().c_str());
   return false;
@@ -158,6 +178,18 @@ bool QueryNode::is_matched(const QueryNode &) const {
 
 std::string QueryVectorMatrixNode::text() const {
   return node_->text();
+}
+
+QueryNode::Ptr QueryVectorMatrixNode::clone() const {
+  std::shared_ptr<VectorMatrixNode> cloned_node;
+  if (node_) {
+    cloned_node = std::make_shared<VectorMatrixNode>(
+        node_->matrix(), node_->sparse_indices(), node_->sparse_values(),
+        node_->query_params());
+  }
+  auto copy = std::make_shared<QueryVectorMatrixNode>(std::move(cloned_node));
+  clone_base_to(copy.get());
+  return copy;
 }
 
 //========================================================================
@@ -172,6 +204,12 @@ std::string QueryConstantNode::value() {
 
 std::string QueryConstantNode::text() const {
   return value_;
+}
+
+QueryNode::Ptr QueryConstantNode::clone() const {
+  auto copy = std::make_shared<QueryConstantNode>(value_);
+  clone_base_to(copy.get());
+  return copy;
 }
 
 void QueryConstantNode::set_text(std::string new_val) {
@@ -194,6 +232,12 @@ std::string QueryIDNode::value() {
 
 std::string QueryIDNode::text() const {
   return value_;
+}
+
+QueryNode::Ptr QueryIDNode::clone() const {
+  auto copy = std::make_shared<QueryIDNode>(value_);
+  clone_base_to(copy.get());
+  return copy;
 }
 
 bool QueryIDNode::is_matched(const QueryNode &other) const {
@@ -248,6 +292,20 @@ std::string QueryFuncNode::text() const {
   return stream.str();
 }
 
+QueryNode::Ptr QueryFuncNode::clone() const {
+  auto copy = std::make_shared<QueryFuncNode>();
+  clone_base_to(copy.get());
+  if (func_name_node_) {
+    copy->set_func_name_node(func_name_node_->clone());
+  }
+  copy->func_type_ = func_type_;
+  copy->arguments_.reserve(arguments_.size());
+  for (const auto &argument : arguments_) {
+    copy->add_argument(argument ? argument->clone() : nullptr);
+  }
+  return copy;
+}
+
 bool QueryFuncNode::is_matched(const QueryNode &other) const {
   if (other.op() != op()) {
     return false;
@@ -296,6 +354,14 @@ std::string QueryRelNode::text() const {
   return stream.str();
 }
 
+QueryNode::Ptr QueryRelNode::clone() const {
+  auto copy = std::make_shared<QueryRelNode>();
+  clone_base_to(copy.get());
+  copy->rel_type_ = rel_type_;
+  copy->rule_result_ = rule_result_;
+  return copy;
+}
+
 //========================================================================
 
 std::string QueryListNode::text() const {
@@ -316,6 +382,25 @@ std::string QueryListNode::text() const {
   }
   stream << ")";
   return stream.str();
+}
+
+QueryNode::Ptr QueryListNode::clone() const {
+  auto copy = std::make_shared<QueryListNode>();
+  clone_base_to(copy.get());
+  copy->exclude_ = exclude_;
+  copy->value_expr_list_.reserve(value_expr_list_.size());
+  for (const auto &value_expr : value_expr_list_) {
+    if (value_expr) {
+      auto cloned_expr = value_expr->clone();
+      if (value_expr->parent() == this) {
+        cloned_expr->set_parent(copy.get());
+      }
+      copy->add_value_expr(std::move(cloned_expr));
+    } else {
+      copy->add_value_expr(nullptr);
+    }
+  }
+  return copy;
 }
 
 std::vector<std::string> QueryListNode::to_value_list() {

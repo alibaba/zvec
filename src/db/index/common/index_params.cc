@@ -269,8 +269,12 @@ FtsIndexParams::FtsIndexParams(FtsIndexParams &&other) noexcept
 
 FtsIndexParams::~FtsIndexParams() {
   if (state_ && state_->pipeline && state_->pipeline->valid()) {
-    auto internal = to_internal(*this);
-    fts::TokenizerPipelineManager::Instance().release(internal);
+    try {
+      auto internal = to_internal(*this);
+      fts::TokenizerPipelineManager::Instance().release(internal);
+    } catch (...) {
+      // Destructors must never throw on OOM while releasing cached pipelines.
+    }
   }
 }
 

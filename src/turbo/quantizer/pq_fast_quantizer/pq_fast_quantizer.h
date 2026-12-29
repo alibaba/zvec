@@ -21,8 +21,8 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_meta.h>
 // Rooted at src/ so this header stays includable from core (ivf_entity).
+#include <turbo/quantizer/common/pq_model.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
-#include <turbo/quantizer/common/pq_quantizer/pq_opq.h>
 #include <turbo/quantizer/common/pq_quantizer/precompute_table_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 
@@ -54,9 +54,8 @@ class PqFastQuantizer : public Quantizer,
  public:
   PqFastQuantizer() : Quantizer(QuantizeType::kPQFast) {}
 
-  ~PqFastQuantizer() override = default;
-
   int init(const IndexMeta &meta, const ailego::Params &params) override;
+  int configure(const IndexMeta &meta, const ailego::Params &params) override;
 
   const IndexMeta &meta() const override {
     return meta_;
@@ -169,36 +168,27 @@ class PqFastQuantizer : public Quantizer,
   }
 
   int serialize(std::string *out) const override;
+  size_t serialized_size() const override;
+  int serialize_to(const SerializationSink &sink) const override;
 
   int deserialize(std::string &in) override;
 
   int deserialize(const void *data, size_t len) override;
 
  private:
-  //! Train a single sub-quantizer (KMeans, k=16) on the sub-vectors.
-  //! max_iters caps the Lloyd iterations (the OPQ loop uses a smaller cap).
-  template <typename T>
-  void train_subquantizer(const T *data, size_t num, size_t stride,
-                          size_t sub_idx, uint32_t max_iters);
+  friend struct PqTraining;
+  int load_model(const void *data, size_t len);
+  size_t chunk_dim(size_t) const {
+    return sub_dim_;
+  }
 
-  //! Train every sub-quantizer of \p data in parallel.
-  //! This is OPQ step 2: fix the rotation matrix, train the codebook.
-  void train_all_chunks(const void *data, size_t num, size_t stride,
-                        uint32_t max_iters, int thread_count);
-
-  //! Encode \p rotated with the current codebook and write the reconstruction
-  //! back into \p x_hat (num * original_dim floats, rotated space).  Returns
-  //! the mean squared reconstruction error per vector.  fp32-only, used by the
-  //! OPQ loop to feed the preprocessor's two-input train().
-  float encode_reconstruct_batch(const float *rotated, size_t num,
-                                 float *x_hat) const;
 
   //! Compute the per-dimension mean (accumulated in float to avoid FP16
   //! overflow) and subtract it from all training vectors in-place.
   template <typename T>
-  void compute_and_subtract_center(T *data, size_t num);
+  void compute_and_subtract_center(T *data, size_t num, PqModel &model) const;
 
-  //! Subtract the pre-computed centroid_ from a single vector.
+  //! Subtract the pre-computed global mean from a single vector.
   template <typename T>
   void subtract_center(T *vec) const;
 
@@ -230,10 +220,10 @@ class PqFastQuantizer : public Quantizer,
 
   //! Compute ||c_m[j]||^2 for every sub-centroid, consumed by
   //! build_centroid_distance_table().  Built in train() and deserialize().
-  void compute_sub_centroid_norms();
+  void compute_sub_centroid_norms(PqModel &model) const;
 
-  //! Build centroid_ptrs_cache_ from current centroids_.
-  void build_centroid_ptrs_cache();
+  //! Build a pointer cache for this codebook.
+  void build_centroid_ptrs_cache(PqModel &model) const;
 
   //! Re-dispatch kernels and batch distance functions (init/deserialize).
   //! Yields kErrUnsupported if any of them is unavailable for the configured
@@ -286,15 +276,7 @@ class PqFastQuantizer : public Quantizer,
   uint32_t num_chunk_{0};
   uint32_t sub_dim_{0};
 
-  //! Centroids stored as raw bytes in the original data type:
-  //! [num_chunk * kNumCentroids * sub_dim * sizeof(T)]
-  std::vector<uint8_t> centroids_;
-
-  //! Global centroid (per-dimension mean) for zero-mean centering.
-  std::vector<float> centroid_;
-
-  //! Pre-built centroid pointer arrays for each sub-quantizer.
-  std::vector<std::vector<const void *>> centroid_ptrs_cache_;
+  PqModel model_;
 
   //! ISA-dispatched FastScan scan32 kernel.
   CodebookFastScanFunc scan_fn_{nullptr};
@@ -310,13 +292,6 @@ class PqFastQuantizer : public Quantizer,
   //! tables.  The table terms are pure inner products regardless of the
   //! search metric; the kernel returns -<a, b> per element.
   BatchDistanceFunc ip_batch_fn_{};
-
-  //! Squared norms of the sub-centroids: [num_chunk * kNumCentroids].
-  //! Used by build_centroid_distance_table().
-  std::vector<float> sub_centroid_norms_;
-
-  //! Shared OPQ training, rotation and persistence.
-  PqOpq opq_;
 };
 
 }  // namespace turbo

@@ -1867,6 +1867,13 @@ TEST(PqInt8Quantizer, ReplacingCodebookInvalidatesSdcTable) {
       a.data(), IndexQueryMeta(IndexMeta::DT_FP32, kDim));
   ASSERT_TRUE(distance.valid());
   EXPECT_FLOAT_EQ(0.0F, distance(b.data()));
+  // Replace the imported book with a different, non-uniform one. The old
+  // handle must keep the zero book alive independently of the quantizer.
+  codebook.back() = 2.0f;
+  ASSERT_EQ(0, quantizer->import_codebook(codebook.data(),
+                                          codebook.size() * sizeof(float)));
+  EXPECT_FLOAT_EQ(4.0f, quantizer->calc_distance_dp_dp(a.data(), b.data()));
+  EXPECT_FLOAT_EQ(0.0f, distance(b.data()));
 }
 
 // Exercise build-time SDC and search-time ADC through DistanceImpl. Five

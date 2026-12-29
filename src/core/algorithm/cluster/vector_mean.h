@@ -45,6 +45,20 @@ struct VectorMean {
   //! Merge another vector mean
   virtual bool merge(const VectorMean &rhs) = 0;
 
+  // The exact sums and count, before rounding to the feature type. This
+  // non-owning view is valid until the accumulator is resized.
+  struct State {
+    template <typename T>
+    State(size_t &n, std::vector<T> &sums)
+        : count(n), data(sums.data()), bytes(sums.size() * sizeof(T)) {}
+
+    size_t &count;
+    void *data;
+    size_t bytes;
+  };
+
+  virtual State state() = 0;
+
   //! Retrieve the count of vectors
   virtual size_t count() const = 0;
 
@@ -253,7 +267,10 @@ class NumericalVectorMean : public VectorMean {
     return true;
   }
 
-  //! Retrieve the count of vectors
+  State state() override {
+    return {count_, accums_};
+  }
+
   size_t count() const override {
     return count_;
   }
@@ -378,7 +395,10 @@ class NumericalVectorHarmonicMean : public VectorMean {
     return true;
   }
 
-  //! Retrieve the count of vectors
+  State state() override {
+    return {count_, accums_};
+  }
+
   size_t count() const override {
     return count_;
   }
@@ -504,7 +524,10 @@ class NumericalVectorGeometricMean : public VectorMean {
     return true;
   }
 
-  //! Retrieve the count of vectors
+  State state() override {
+    return {count_, accums_};
+  }
+
   size_t count() const override {
     return count_;
   }
@@ -644,7 +667,10 @@ class BinaryVectorMean : public VectorMean {
     return true;
   }
 
-  //! Retrieve the count of vectors
+  State state() override {
+    return {count_, accums_};
+  }
+
   size_t count() const override {
     return count_;
   }
@@ -771,7 +797,10 @@ class NibbleVectorMean : public VectorMean {
     return true;
   }
 
-  //! Retrieve the count of vectors
+  State state() override {
+    return {count_, accums_};
+  }
+
   size_t count() const override {
     return count_;
   }

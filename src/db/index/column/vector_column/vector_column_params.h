@@ -69,10 +69,7 @@ struct ReadOptions {
   bool read_only{false};
 };
 
-struct MergeOptions {
-  uint32_t write_concurrency{1};
-  ailego::ThreadPool *pool{nullptr};
-};
+using MergeOptions = core_interface::MergeOptions;
 
 struct GroupByParams {
   GroupByParams(uint32_t group_topk, uint32_t group_count,

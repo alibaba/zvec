@@ -28,8 +28,10 @@ namespace zvec::core {
 HnswBulkBuilder::HnswBulkBuilder(const IndexMeta &meta,
                                  const ailego::Params &params,
                                  std::shared_ptr<turbo::Quantizer> quantizer,
-                                 const IndexQueryMeta &vector_meta)
-    : meta_(meta),
+                                 const IndexQueryMeta &vector_meta,
+                                 const std::atomic<bool> *stop_flag)
+    : stop_flag_(stop_flag),
+      meta_(meta),
       params_(params),
       quantizer_(std::move(quantizer)),
       vector_meta_(vector_meta) {}
@@ -65,6 +67,7 @@ int HnswBulkBuilder::prepare(const IndexFilter &filter) {
       return iter_ret;
     }
     for (; iter->is_valid(); iter->next()) {
+      if (cancelled()) return IndexError_Canceled;
       const uint64_t key = iter->key();
       if (iter->status() != 0) return iter->status();
       if (key > std::numeric_limits<uint32_t>::max() - base) {
@@ -148,7 +151,7 @@ int HnswBulkBuilder::build(const std::string &target_path,
     group->submit(ailego::Closure::New([&, worker]() {
       try {
         auto &context = contexts[worker];
-        while (status.load() == 0) {
+        while (status.load() == 0 && !cancelled()) {
           const size_t id = next.fetch_add(1);
           if (id >= vectors_.size()) break;
           const int result =
@@ -166,15 +169,17 @@ int HnswBulkBuilder::build(const std::string &target_path,
   }
   group->wait_finish();
   joined = true;
+  if (cancelled()) return IndexError_Canceled;
   if (status.load() != 0) return status.load();
 
-  auto dumper =
-      std::make_shared<HnswBuildDumper>(graph->packed_segment_count());
+  auto dumper = std::make_shared<HnswBuildDumper>(graph->packed_segment_count(),
+                                                  stop_flag_);
   ret = dumper->init(ailego::Params{});
   if (ret != 0) return ret;
   ret = dumper->create(packed_path_);
   if (ret != 0) return ret;
   ret = graph->dump_with_vectors(dumper);
+  if (cancelled()) return IndexError_Canceled;
   return ret != 0 ? ret : dumper->close();
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;

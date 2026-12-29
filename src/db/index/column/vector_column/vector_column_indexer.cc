@@ -125,9 +125,12 @@ Status VectorColumnIndexer::merge(
   if (engine_filter == nullptr) {
     return Status::InvalidArgument("Failed to convert filter");
   }
-  if (0 !=
-      index->merge(engine_indexers, *engine_filter,
-                   {merge_options.write_concurrency, merge_options.pool})) {
+  const int ret = index->merge(engine_indexers, *engine_filter, merge_options);
+  if (merge_options.stop_flag &&
+      merge_options.stop_flag->load(std::memory_order_relaxed)) {
+    return Status::Cancelled();
+  }
+  if (ret != 0) {
     return Status::InternalError("Failed to merge index");
   }
   return Status::OK();

@@ -13,12 +13,15 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <vector>
 #include <gmock/gmock-matchers.h>
 #include <gtest/gtest.h>
 #include "db/sqlengine/sqlengine_impl.h"
 #include "zvec/db/doc.h"
+#include "zvec/db/index_params.h"
+#include "zvec/db/query_params.h"
 #include "zvec/db/schema.h"
 #include "profiler.h"
 
@@ -822,6 +825,245 @@ TEST_F(QueryInfoTest, ArrayLengthInvalidOp) {
   auto ret = engine->build_query_info(schema, query, nullptr);
   ASSERT_FALSE(ret.has_value());
   EXPECT_THAT(ret.error().message(), testing::HasSubstr("syntax error"));
+}
+
+namespace {
+
+void VerifyDeepCopiedTree(QueryNode *orig, QueryNode *copy,
+                          const GenericNode<QueryNodeOp, QueryNode> *parent) {
+  if (orig == nullptr) {
+    EXPECT_EQ(copy, nullptr);
+    return;
+  }
+  ASSERT_NE(copy, nullptr);
+  EXPECT_NE(orig, copy);
+  EXPECT_EQ(copy->parent(), parent);
+  EXPECT_EQ(copy->op(), orig->op());
+  EXPECT_EQ(copy->type(), orig->type());
+  EXPECT_EQ(copy->level(), orig->level());
+  EXPECT_EQ(copy->or_ancestor(), orig->or_ancestor());
+  EXPECT_EQ(copy->predictate_result(), orig->predictate_result());
+  EXPECT_EQ(copy->text(), orig->text());
+
+  VerifyDeepCopiedTree(orig->left_node(), copy->left_node(), copy);
+  VerifyDeepCopiedTree(orig->right_node(), copy->right_node(), copy);
+
+  if (auto *orig_rel = dynamic_cast<QueryRelNode *>(orig)) {
+    auto *copy_rel = dynamic_cast<QueryRelNode *>(copy);
+    ASSERT_NE(copy_rel, nullptr);
+    EXPECT_EQ(copy_rel->rel_type(), orig_rel->rel_type());
+    EXPECT_EQ(copy_rel->rule_result(), orig_rel->rule_result());
+  } else if (auto *orig_func = dynamic_cast<QueryFuncNode *>(orig)) {
+    auto *copy_func = dynamic_cast<QueryFuncNode *>(copy);
+    ASSERT_NE(copy_func, nullptr);
+    EXPECT_EQ(copy_func->is_feature_func(), orig_func->is_feature_func());
+    VerifyDeepCopiedTree(orig_func->get_func_name_node().get(),
+                         copy_func->get_func_name_node().get(), nullptr);
+    ASSERT_EQ(copy_func->arguments().size(), orig_func->arguments().size());
+    for (size_t i = 0; i < orig_func->arguments().size(); ++i) {
+      VerifyDeepCopiedTree(orig_func->arguments()[i].get(),
+                           copy_func->arguments()[i].get(), nullptr);
+    }
+  } else if (auto *orig_list = dynamic_cast<QueryListNode *>(orig)) {
+    auto *copy_list = dynamic_cast<QueryListNode *>(copy);
+    ASSERT_NE(copy_list, nullptr);
+    EXPECT_EQ(copy_list->exclude(), orig_list->exclude());
+    ASSERT_EQ(copy_list->value_expr_list().size(),
+              orig_list->value_expr_list().size());
+    for (size_t i = 0; i < orig_list->value_expr_list().size(); ++i) {
+      auto *orig_item = orig_list->value_expr_list()[i].get();
+      auto *copy_item = copy_list->value_expr_list()[i].get();
+      const GenericNode<QueryNodeOp, QueryNode> *expected_parent =
+          (orig_item && orig_item->parent() == orig_list) ? copy_list : nullptr;
+      VerifyDeepCopiedTree(orig_item, copy_item, expected_parent);
+    }
+  }
+}
+
+QueryConstantNode *FindFirstConstant(QueryNode *node) {
+  if (!node) return nullptr;
+  if (auto *c = dynamic_cast<QueryConstantNode *>(node)) return c;
+  if (auto *found = FindFirstConstant(node->left_node())) return found;
+  if (auto *found = FindFirstConstant(node->right_node())) return found;
+  if (auto *list = dynamic_cast<QueryListNode *>(node)) {
+    for (const auto &item : list->value_expr_list()) {
+      if (auto *found = FindFirstConstant(item.get())) return found;
+    }
+  }
+  return nullptr;
+}
+
+QueryListNode *FindFirstList(QueryNode *node) {
+  if (!node) return nullptr;
+  if (auto *list = dynamic_cast<QueryListNode *>(node)) return list;
+  if (auto *found = FindFirstList(node->left_node())) return found;
+  return FindFirstList(node->right_node());
+}
+
+}  // namespace
+
+TEST_F(QueryInfoTest, CloneDeepCopiesTreesAndIsolatesMutations) {
+  auto clone_schema = std::make_shared<CollectionSchema>("clone_test");
+  clone_schema->add_field(std::make_shared<FieldSchema>(
+      "vec", DataType::VECTOR_FP32, 4, false,
+      std::make_shared<FlatIndexParams>(MetricType::IP)));
+  clone_schema->add_field(
+      std::make_shared<FieldSchema>("inv_age", DataType::INT32, false,
+                                    std::make_shared<InvertIndexParams>(true)));
+  clone_schema->add_field(
+      std::make_shared<FieldSchema>("name", DataType::UINT32, false));
+  clone_schema->add_field(
+      std::make_shared<FieldSchema>("category", DataType::STRING, false));
+  clone_schema->add_field(
+      std::make_shared<FieldSchema>("extra", DataType::STRING, false));
+  clone_schema->add_field(std::make_shared<FieldSchema>(
+      "name_array", DataType::ARRAY_UINT32, false));
+  clone_schema->add_field(std::make_shared<FieldSchema>(
+      "category_array", DataType::ARRAY_STRING, false));
+
+  // Include both an inverted condition and forward conditions (including a
+  // SimpleRewriter-merged OR-to-IN list whose children carry parent pointers),
+  // plus a real query vector and GroupBy descriptor.
+  SearchQuery query;
+  query.topk_ = 16;
+  query.target_.field_name_ = "vec";
+  const std::vector<float> qvec = {1.0f, 2.0f, 3.0f, 4.0f};
+  std::string raw_vec(qvec.size() * sizeof(float), '\0');
+  std::memcpy(raw_vec.data(), qvec.data(), raw_vec.size());
+  query.target_.set_vector(std::move(raw_vec));
+  query.filter_ =
+      "inv_age >= 10 and (name = 1 or name = 2) and "
+      "category not in ('a', 'b') and "
+      "(array_length(name_array) > 2 or category_array contain_any ('x', 'y'))";
+  query.output_fields_ = {"name", "category"};
+
+  auto group_by = std::make_shared<GroupBy>("category", 2, 4);
+  auto engine = std::make_shared<SQLEngineImpl>(std::make_shared<Profiler>());
+  auto ret = engine->build_query_info(clone_schema, query, group_by);
+  ASSERT_TRUE(ret.has_value()) << ret.error().message();
+  auto original = ret.value();
+
+  ASSERT_NE(original->invert_cond(), nullptr);
+  ASSERT_NE(original->filter_cond(), nullptr);
+  ASSERT_NE(original->vector_cond_info(), nullptr);
+  ASSERT_NE(original->group_by(), nullptr);
+
+  // Also populate search_cond, post_invert_cond, post_filter_cond, level,
+  // rule_result, and fts_cond_info so every clone branch is exercised.
+  auto make_rel = [](QueryNodeOp op, const std::string &col,
+                     const std::string &val, QueryRelNode::RelType rel_type,
+                     uint32_t level, bool rule_res) {
+    auto rel = std::make_shared<QueryRelNode>();
+    rel->set_op(op);
+    rel->set_rel_type(rel_type);
+    rel->set_level(level);
+    rel->set_rule_result(rule_res);
+    auto id = std::make_shared<QueryIDNode>(col);
+    id->set_op(QueryNodeOp::Q_ID);
+    auto cst = std::make_shared<QueryConstantNode>(val);
+    cst->set_op(QueryNodeOp::Q_INT_VALUE);
+    rel->set_left(std::move(id));
+    rel->set_right(std::move(cst));
+    return rel;
+  };
+  original->set_search_cond(make_rel(QueryNodeOp::Q_EQ, "inv_age", "7",
+                                     QueryRelNode::RelType::INVERT, 3, true));
+  original->set_post_invert_cond(make_rel(QueryNodeOp::Q_GT, "inv_age", "8",
+                                          QueryRelNode::RelType::INVERT, 2,
+                                          true));
+  original->set_post_filter_cond(make_rel(QueryNodeOp::Q_LT, "name", "9",
+                                          QueryRelNode::RelType::FORWARD, 1,
+                                          false));
+  original->set_fts_cond_info(std::make_shared<FtsCondInfo>(
+      "category", std::make_unique<fts::TermNode>("alpha")));
+
+  // Confirm SimpleRewriter produced a list node with parent pointers set.
+  auto *orig_list = FindFirstList(original->filter_cond().get());
+  ASSERT_NE(orig_list, nullptr);
+  ASSERT_FALSE(orig_list->value_expr_list().empty());
+
+  const std::string orig_search = original->search_cond()->text();
+  const std::string orig_invert = original->invert_cond()->text();
+  const std::string orig_filter = original->filter_cond()->text();
+  const std::string orig_post_inv = original->post_invert_cond()->text();
+  const std::string orig_post_flt = original->post_filter_cond()->text();
+  const auto original_forward_fields =
+      original->get_forward_filter_field_names();
+  const auto original_fetched_fields =
+      original->get_all_fetched_scalar_field_names();
+
+  auto cloned = original->clone();
+  ASSERT_NE(cloned, nullptr);
+  EXPECT_NE(cloned.get(), original.get());
+  EXPECT_EQ(cloned->query_topn(), original->query_topn());
+  EXPECT_EQ(cloned->vector_cond_info().get(),
+            original->vector_cond_info().get());
+  EXPECT_EQ(cloned->fts_cond_info().get(), original->fts_cond_info().get());
+  EXPECT_EQ(cloned->group_by().get(), original->group_by().get());
+  EXPECT_EQ(cloned->all_fetched_schemas(), original->all_fetched_schemas());
+  EXPECT_EQ(cloned->get_selected_scalar_field_names(),
+            original->get_selected_scalar_field_names());
+  EXPECT_EQ(cloned->get_forward_filter_field_names(), original_forward_fields);
+  EXPECT_EQ(cloned->get_all_fetched_scalar_field_names(),
+            original_fetched_fields);
+
+  VerifyDeepCopiedTree(original->search_cond().get(),
+                       cloned->search_cond().get(), nullptr);
+  VerifyDeepCopiedTree(original->invert_cond().get(),
+                       cloned->invert_cond().get(), nullptr);
+  VerifyDeepCopiedTree(original->filter_cond().get(),
+                       cloned->filter_cond().get(), nullptr);
+  VerifyDeepCopiedTree(original->post_invert_cond().get(),
+                       cloned->post_invert_cond().get(), nullptr);
+  VerifyDeepCopiedTree(original->post_filter_cond().get(),
+                       cloned->post_filter_cond().get(), nullptr);
+
+  // Mutate cloned condition trees and field sets; original must be untouched.
+  auto *cloned_inv_const = FindFirstConstant(cloned->invert_cond().get());
+  auto *cloned_flt_const = FindFirstConstant(cloned->filter_cond().get());
+  ASSERT_NE(cloned_inv_const, nullptr);
+  ASSERT_NE(cloned_flt_const, nullptr);
+  cloned_inv_const->set_text("99999");
+  cloned_flt_const->set_text("88888");
+  cloned->post_invert_cond()->right()->set_text("77777");
+  cloned->post_filter_cond()->right()->set_text("66666");
+  cloned->search_cond()->right()->set_text("55555");
+  cloned->add_forward_filter_schema_ptr("extra",
+                                        clone_schema->get_field("extra"));
+  cloned->set_invert_cond(nullptr);
+  cloned->set_filter_cond(nullptr);
+
+  EXPECT_EQ(original->search_cond()->text(), orig_search);
+  EXPECT_EQ(original->invert_cond()->text(), orig_invert);
+  EXPECT_EQ(original->filter_cond()->text(), orig_filter);
+  EXPECT_EQ(original->post_invert_cond()->text(), orig_post_inv);
+  EXPECT_EQ(original->post_filter_cond()->text(), orig_post_flt);
+  EXPECT_EQ(original->get_forward_filter_field_names(),
+            original_forward_fields);
+  EXPECT_EQ(original->get_all_fetched_scalar_field_names(),
+            original_fetched_fields);
+
+  // QueryVectorMatrixNode::clone must isolate its VectorMatrixNode wrapper so
+  // taking query params from the clone does not steal them from the original.
+  auto qparams = std::make_shared<HnswQueryParams>(64);
+  auto vec_node = std::make_shared<VectorMatrixNode>(
+      std::string_view("abcd"), std::string_view(), std::string_view(),
+      qparams);
+  auto qvec_node = std::make_shared<QueryVectorMatrixNode>(vec_node);
+  qvec_node->set_op(QueryNodeOp::Q_VECTOR_MATRIX_VALUE);
+  qvec_node->set_level(4);
+
+  auto cloned_qvec =
+      std::dynamic_pointer_cast<QueryVectorMatrixNode>(qvec_node->clone());
+  ASSERT_NE(cloned_qvec, nullptr);
+  EXPECT_NE(cloned_qvec.get(), qvec_node.get());
+  EXPECT_EQ(cloned_qvec->level(), 4u);
+  EXPECT_EQ(cloned_qvec->matrix(), "abcd");
+  EXPECT_EQ(cloned_qvec->query_params().get(), qparams.get());
+
+  auto taken_params = cloned_qvec->take_node()->take_query_params();
+  EXPECT_EQ(taken_params.get(), qparams.get());
+  EXPECT_EQ(qvec_node->query_params().get(), qparams.get());
 }
 
 }  // namespace zvec::sqlengine
