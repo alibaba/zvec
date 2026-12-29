@@ -22,6 +22,7 @@
 #include <set>
 #include <sstream>
 #include <vector>
+#include "db/common/constants.h"
 #include "db/common/utils.h"
 #include "db/index/common/type_helper.h"
 
@@ -314,16 +315,22 @@ class SegmentMeta {
   }
 
   uint32_t doc_count() const {
-    uint32_t count{0};
-    if (writing_forward_block_.has_value()) {
-      count = writing_forward_block_->doc_count();
-    }
+    // Column-only blocks from DDL store values for existing rows. Count the
+    // primary blocks, keeping the old sum for metadata without an ID column.
+    uint32_t scalar_count = 0;
+    uint32_t primary_count = 0;
+    bool has_primary = false;
     for (const auto &block : persisted_blocks_) {
-      if (block.type() == BlockType::SCALAR) {
-        count += block.doc_count();
+      if (block.type() != BlockType::SCALAR) continue;
+      scalar_count += block.doc_count();
+      if (block.contain_column(GLOBAL_DOC_ID)) {
+        has_primary = true;
+        primary_count += block.doc_count();
       }
     }
-    return count;
+    const auto writing_count =
+        writing_forward_block_ ? writing_forward_block_->doc_count() : 0;
+    return writing_count + (has_primary ? primary_count : scalar_count);
   }
 
   std::vector<BlockMeta> &persisted_blocks() {
