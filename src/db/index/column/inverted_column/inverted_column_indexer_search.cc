@@ -1347,7 +1347,7 @@ Status InvertedColumnIndexer::evaluate_ratio(const std::string &value,
     return Status::PermissionDenied();
   }
 
-  if (has_range_statistics()) {
+  if (is_sealed() && doc_range_stat_) {
     std::string encoded_value = encode(value);
     doc_range_stat_->evaluate_ratio(encoded_value, op, total_size, range_size);
   } else {
@@ -1367,7 +1367,7 @@ inline Status InvertedColumnIndexer::estimate_range_ratio(
     return Status::PermissionDenied();
   }
 
-  if (has_range_statistics()) {
+  if (is_sealed() && doc_range_stat_) {
     doc_range_stat_->evaluate_ratio(term, op, total_count, matching_count);
   } else {
     *matching_count = 0;

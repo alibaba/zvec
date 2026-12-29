@@ -72,6 +72,16 @@ class ForwardAccessProbe final : public ailego::Logger {
     char text[4096];
     vsnprintf(text, sizeof(text), format, args);
     const std::string message(text);
+    if (message.find("query_params has bf_pks, but block_bf_pks[") !=
+        std::string::npos) {
+      ++skipped_vector_blocks;
+      return;
+    }
+    if (message.find("invert_to_forward_rewrite[applied]") !=
+        std::string::npos) {
+      ++forward_rewrites;
+      return;
+    }
     if (message.find("Fetch shared block layout scan") != std::string::npos) {
       ++fetch_shared_block_scans;
       return;
@@ -115,6 +125,7 @@ class ForwardAccessProbe final : public ailego::Logger {
   }
   std::atomic<int> fetch_shared_block_scans{0};
   std::atomic<int> direct_pending_ranges{0};
+  std::atomic<int> skipped_vector_blocks{0}, forward_rewrites{0};
   std::atomic<int> locked{0}, views{0}, row_interpreter{0}, arrow{0};
   std::mutex mutex;
   std::condition_variable cv;
@@ -244,6 +255,8 @@ class ForwardFilterCollectionTest : public testing::TestWithParam<bool> {
     }
   }
   void reset_probe() {
+    probe_->skipped_vector_blocks = 0;
+    probe_->forward_rewrites = 0;
     probe_->locked = 0;
     probe_->views = 0;
     probe_->row_interpreter = 0;
@@ -335,25 +348,40 @@ TEST_P(ForwardFilterCollectionTest, SealedVectorRangeAtZeroThreshold) {
     reset_probe();
     EXPECT_EQ(keys(collection_->query(query(predicate))), baseline);
     EXPECT_EQ(probe_->prepared(), 0);
+    EXPECT_EQ(probe_->skipped_vector_blocks.load(), 0);
   }
   for (const auto *predicate : {"value < 0", "value > 6143"}) {
     SCOPED_TRACE(predicate);
     reset_probe();
     EXPECT_TRUE(keys(collection_->query(query(predicate))).empty());
     EXPECT_EQ(probe_->prepared(), 0);
+    EXPECT_EQ(probe_->skipped_vector_blocks.load(), 3);
   }
   // Only the middle segment needs a candidate check. The first matches
   // entirely and the last is empty.
   reset_probe();
   EXPECT_EQ(keys(collection_->query(query("value < 3000"))), baseline);
   EXPECT_EQ(probe_->prepared(), 1);
-  // A zero estimate for an inclusive endpoint must still return the last key.
+  EXPECT_EQ(probe_->skipped_vector_blocks.load(), 1);
+  // The histogram estimates zero even for the inclusive maximum. Only the
+  // first two segments are empty. The last follows the configured threshold.
   reset_probe();
   EXPECT_EQ(keys(collection_->query(query("value >= 6143"))),
             (std::set<std::string>{"pk_6143"}));
-  EXPECT_EQ(probe_->prepared(), 0);
+  EXPECT_EQ(probe_->prepared(), 1);
+  EXPECT_EQ(probe_->skipped_vector_blocks.load(), 2);
   EXPECT_EQ(keys(collection_->query(query("value <= 6143 AND value = 58"))),
             (std::set<std::string>{"pk_58"}));
+
+  // A scalar-only query keeps the original ratio rule on every segment.
+  SearchQuery scalar;
+  scalar.topk_ = 8;
+  scalar.filter_ = "value >= 6143";
+  scalar.output_fields_ = std::vector<std::string>{"value"};
+  reset_probe();
+  EXPECT_EQ(keys(collection_->query(scalar)),
+            (std::set<std::string>{"pk_6143"}));
+  EXPECT_EQ(probe_->forward_rewrites.load(), 3);
 }
 
 TEST_P(ForwardFilterCollectionTest, OptimizerBackendSelection) {
