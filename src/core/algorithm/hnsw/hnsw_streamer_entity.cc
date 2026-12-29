@@ -395,7 +395,9 @@ int HnswStreamerEntity::get_vector(const node_id_t id,
   if (ailego_unlikely(ret != read_size)) {
     LOG_ERROR("Read vector failed, offset=%u, read size=%zu, ret=%zu",
               loc.second, read_size, ret);
-    return IndexError_ReadData;
+    return node_chunks_[loc.first]->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   }
   return 0;
 }

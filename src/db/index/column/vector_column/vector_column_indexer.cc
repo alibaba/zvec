@@ -158,7 +158,12 @@ Result<vector_column_params::VectorDataBuffer> VectorColumnIndexer::fetch(
 
   auto vector_data_buffer = core_interface::VectorDataBuffer();
 
-  if (0 != index->fetch(doc_id, &vector_data_buffer)) {
+  const int ret = index->fetch(doc_id, &vector_data_buffer);
+  if (ret == core::IndexError_NoMemory) {
+    return tl::make_unexpected(
+        Status(StatusCode::RESOURCE_EXHAUSTED, "Vector fetch exceeds budget"));
+  }
+  if (ret != 0) {
     return tl::make_unexpected(
         Status::InternalError("Failed to fetch vector from index"));
   }

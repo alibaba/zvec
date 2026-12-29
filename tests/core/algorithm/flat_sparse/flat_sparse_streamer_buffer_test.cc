@@ -16,12 +16,15 @@
 #include <vector>
 #include <ailego/utility/math_helper.h>
 #include <ailego/utility/memory_helper.h>
+#include <algorithm/flat_sparse/flat_sparse_searcher_entity.h>
+#include <algorithm/flat_sparse/flat_sparse_streamer_entity.h>
 #include <algorithm/flat_sparse/flat_sparse_utility.h>
 #include <gtest/gtest.h>
 #include <turbo/norm/norm2_matrix.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "tests/test_util.h"
+#include "../streamer_layout_test_helper.h"
 
 using namespace std;
 using namespace testing;
@@ -91,6 +94,43 @@ void FlatSparseStreamerTest::SetUp() {
 
 void FlatSparseStreamerTest::TearDown() {
   zvec::test_util::RemoveTestPath(dir_);
+}
+
+TEST_F(FlatSparseStreamerTest, OffsetReadPreservesNoMemory) {
+  auto storage = std::make_shared<LayoutTestStorage>();
+  IndexStreamer::Stats stats;
+  FlatSparseStreamerEntity streamer(stats);
+  ASSERT_EQ(0, streamer.open(storage, *index_meta_ptr_));
+  const std::string payload(64, 'x');
+  ASSERT_EQ(0, streamer.add(0, payload, 1));
+  ASSERT_EQ(0, streamer.flush(0));
+
+  // The first offset and length also describe the single dumped vector.
+  auto &segments = storage->segments;
+  auto offset = segments.at(PARAM_FLAT_SPARSE_OFFSET_SEG_ID_PREFIX + "0");
+  segments[PARAM_FLAT_SPARSE_DUMP_OFFSET_SEG_ID] = offset;
+  segments[PARAM_FLAT_SPARSE_DUMP_DATA_SEG_ID] =
+      segments.at(PARAM_FLAT_SPARSE_DATA_SEG_ID_PREFIX + "0");
+  for (const auto &name : {PARAM_FLAT_SPARSE_DUMP_KEYS_SEG_ID,
+                           PARAM_FLAT_SPARSE_DUMP_MAPPING_SEG_ID}) {
+    ASSERT_EQ(0, storage->append(name, sizeof(uint64_t)));
+    storage->get(name)->resize(sizeof(uint64_t));
+  }
+  FlatSparseSearcherEntity searcher;
+  ASSERT_EQ(0, searcher.load(storage, *index_meta_ptr_));
+
+  std::string result;
+  for (int error : {IndexError_NoMemory, IndexError_ReadData}) {
+    offset->read_failure = error;
+    EXPECT_EQ(error, streamer.get_sparse_vector(0, &result));
+    EXPECT_EQ(error, streamer.get_sparse_vector_by_key(0, &result));
+    EXPECT_EQ(error, searcher.get_sparse_vector(0, &result));
+  }
+  offset->read_failure = 0;
+  ASSERT_EQ(0, searcher.get_sparse_vector(0, &result));
+  EXPECT_EQ(payload, result);
+  EXPECT_EQ(0, searcher.unload());
+  EXPECT_EQ(0, streamer.close());
 }
 
 TEST_F(FlatSparseStreamerTest, TestGeneral) {

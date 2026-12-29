@@ -269,6 +269,12 @@ class Segment {
   virtual RecordBatchReaderPtr scan(
       const std::vector<std::string> &columns) const = 0;
 
+  // Buffered iterators budget row IDs and may retry without column leases.
+  virtual RecordBatchReaderPtr scan_for_iterator(
+      const std::vector<std::string> &columns, bool /*force_streaming*/) const {
+    return scan(columns);
+  }
+
   // ---- Index accessors ----------------------------------------------------
   // Keep Segment alive while using returned indexers.
   virtual CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(

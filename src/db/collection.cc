@@ -46,6 +46,7 @@
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
 #include "db/common/profiler.h"
+#include "db/common/read_doc_budget.h"
 #include "db/common/typedef.h"
 #include "db/common/unpublished_artifact_guard.h"
 #include "db/common/utils.h"
@@ -2536,6 +2537,9 @@ Result<DocPtrMap> CollectionImpl::fetch(
 
   auto segments = get_all_segments();
 
+  const bool buffered = !options_.enable_mmap_;
+  detail::ReadDocBudget output_budget(buffered);
+  output_budget.reserve_map(pks);
   DocPtrMap results;
   if (!include_vector && pks.size() > 1) {
     struct Batch {
@@ -2543,6 +2547,15 @@ Result<DocPtrMap> CollectionImpl::fetch(
       std::vector<uint64_t> ids;
       std::vector<Doc::Ptr *> output;
     };
+    ailego::MemoryReservation routing;
+    if (buffered) {
+      // Entry pointers, multi_get output and the per-segment ID/output arrays.
+      routing.add_array(pks.size(),
+                        sizeof(void *) + sizeof(uint64_t) +
+                            2 * (sizeof(uint64_t) + sizeof(Doc::Ptr *)));
+      routing.add_array(std::min(pks.size(), segments.size()),
+                        2 * sizeof(Batch) + sizeof(Segment *) + sizeof(size_t));
+    }
     std::vector<Batch> batches;
     std::unordered_map<Segment *, size_t> batch_index;
     std::vector<DocPtrMap::value_type *> entries;
@@ -2557,6 +2570,12 @@ Result<DocPtrMap> CollectionImpl::fetch(
     std::vector<std::string> unique_keys;
     const auto *lookup_keys = &pks;
     if (entries.size() != pks.size()) {
+      if (buffered) {
+        routing.add_array(entries.size(), sizeof(std::string));
+        size_t bytes = 0;
+        for (const auto *entry : entries) bytes += entry->first.size();
+        routing.add(bytes);
+      }
       unique_keys.reserve(entries.size());
       for (const auto *entry : entries) unique_keys.push_back(entry->first);
       lookup_keys = &unique_keys;
@@ -2593,10 +2612,14 @@ Result<DocPtrMap> CollectionImpl::fetch(
         *batch.output[row] = std::move(docs[row]);
       }
     }
+    output_budget.retain_map(results);
     return results;
   }
 
   for (auto &pk : pks) {
+    if (results.find(pk) != results.end()) {
+      continue;
+    }
     uint64_t doc_id;
     auto status = id_map_->get(pk, &doc_id);
     CHECK_RETURN_STATUS_EXPECTED(status);
@@ -2618,6 +2641,7 @@ Result<DocPtrMap> CollectionImpl::fetch(
     results.insert({pk, std::move(doc_res.value())});
   }
 
+  output_budget.retain_map(results);
   return results;
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
@@ -3162,6 +3186,7 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
   auto impl = std::make_unique<DocIterator::Impl>();
+  impl->buffered = !options_.enable_mmap_;
   impl->schema = schema_;
   impl->include_vector = options.include_vector_;
 
@@ -3172,6 +3197,18 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
     return tl::make_unexpected(columns.error());
   }
   impl->iterator_columns = std::move(columns.value());
+  if (impl->buffered) {
+    auto &memory = impl->snapshot_memory;
+    memory.add(sizeof(DocIterator::Impl));
+    memory.add_array(impl->iterator_columns.capacity(), sizeof(std::string));
+    memory.add_array(impl->iterator_columns.size(),
+                     sizeof(std::pair<const FieldSchema *, int>));
+    for (const auto &name : impl->iterator_columns) memory.add(name.size());
+    // Reserve for segment list growth before sealing a writing segment.
+    const auto count =
+        static_cast<size_t>(segment_manager_->segment_count()) + 1;
+    memory.add_array(count, 2 * sizeof(Segment::Ptr));
+  }
 
   {
     std::lock_guard<std::shared_mutex> write_lock(write_mtx_);
@@ -3197,7 +3234,7 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
 }
 
 Result<DocIterator::Ptr> CollectionImpl::create_iterator(
-    const IteratorOptions &options) {
+    const IteratorOptions &options) try {
   // Iterators and maintenance operations are mutually exclusive (see the
   // contract in collection.h); fail fast instead of blocking here.
   std::shared_lock maintenance_lock(maintenance_mtx_, std::try_to_lock);
@@ -3220,8 +3257,12 @@ Result<DocIterator::Ptr> CollectionImpl::create_iterator(
   // would never drain.
   impl->release_slot = [this] { decrement_active_iterators(); };
   ++active_iterators_;
-
+  // If make_shared fails, ~Impl releases the slot under schema_handle_mtx_.
+  schema_lock.unlock();
   return std::make_shared<DocIterator>(std::move(impl));
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient iterator snapshot budget"));
 }
 
 void CollectionImpl::decrement_active_iterators() {

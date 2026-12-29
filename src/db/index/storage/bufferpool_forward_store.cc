@@ -30,6 +30,7 @@
 #include <parquet/arrow/reader.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/doc.h>
+#include "db/common/read_doc_budget.h"
 #include "db/index/storage/store_helper.h"
 #include "lazy_record_batch_reader.h"
 #include "parquet_buffer_pool.h"
@@ -255,6 +256,8 @@ arrow::Status ParquetRecordBatchReader::read_next(
         (last_downgraded_rg_ == rg_id && downgrade_limit_ > 0)
             ? downgrade_limit_
             : kMaxRecordBatchNumRows;
+    // A one-row stream must bypass even warm hits on every row group.
+    if (force_streaming_ && with_cache_) stream_batch_size_ = 1;
     if (stream_batch_size_) {
       // A short sibling tail must not permanently shrink this row group, while
       // an established budget downgrade cap must never be exceeded on retry.
@@ -594,7 +597,8 @@ arrow::Result<bool> ReadRow(const ParquetFileContext &context, int column,
         if (data.length() != expected_rows) return false;
         int64_t local = row;
         for (const auto &chunk : data.chunks()) {
-          if (local < chunk->length()) return read(*chunk, local);
+          if (local < chunk->length())
+            return read(*chunk, local, /*streaming=*/false);
           local -= chunk->length();
         }
         return false;
@@ -614,7 +618,7 @@ arrow::Result<bool> ReadRow(const ParquetFileContext &context, int column,
       auto selected,
       pool.read_selected(context, column, group, {static_cast<uint64_t>(row)}));
   if (callback_status) *callback_status = arrow::Status::OK();
-  return read(*selected.values, 0);
+  return read(*selected.values, 0, /*streaming=*/true);
 }
 
 enum class GatherFailureKind {
@@ -1276,7 +1280,7 @@ arrow::Result<ExecBatchPtr> BufferPoolForwardStore::fetch_result(
         ReadRow(
             *file_context_, column, rg_id, row_group_row_nums_[rg_id],
             index - offset, /*allow_inline=*/false,
-            [&](const arrow::Array &chunk, int64_t row) {
+            [&](const arrow::Array &chunk, int64_t row, bool /*streaming*/) {
               copy_status = arrow::Status::OK();
               auto scalar = ReadOwnedScalar(chunk, row);
               if (!scalar) {
@@ -1319,7 +1323,8 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
 arrow::Result<bool> BufferPoolForwardStore::fetch_doc_fields_result(
     const std::vector<std::string> &columns,
     const std::vector<std::shared_ptr<arrow::Field>> &fields, int index,
-    std::optional<uint64_t> known_doc_id, Doc *doc) {
+    std::optional<uint64_t> known_doc_id, Doc *doc,
+    detail::ReadDocBudget *budget) {
   if (!doc || index < 0 || index >= num_rows_ || columns.empty() ||
       fields.size() != columns.size()) {
     return false;
@@ -1359,16 +1364,38 @@ arrow::Result<bool> BufferPoolForwardStore::fetch_doc_fields_result(
       continue;
     }
     DocFieldValue value;
+    arrow::Status copy_status;
+    auto read_value = [&](const arrow::Array &chunk, int64_t row,
+                          bool streaming) {
+      if (chunk.IsNull(row)) return !is_doc_id && !is_uid;
+      // Inline values can be under a shard lock. For larger copies, let
+      // ReadRow release the full column before waiting for capacity.
+      try {
+        if (budget && chunk.type_id() == arrow::Type::LIST) {
+          budget->reserve_payload(*chunk.Slice(row, 1), streaming);
+        } else if (budget && (chunk.type_id() == arrow::Type::STRING ||
+                              chunk.type_id() == arrow::Type::BINARY)) {
+          const auto bytes =
+              static_cast<const arrow::BinaryArray &>(chunk).value_length(row);
+          if (bytes > static_cast<int64_t>(sizeof(scratch)))
+            budget->reserve_bytes(bytes, streaming);
+        }
+      } catch (const std::bad_alloc &) {
+        copy_status = arrow::Status::OutOfMemory("Fetch result exceeds budget");
+        return false;
+      }
+      return ReadDocFieldValue(chunk, row, scratch, sizeof(scratch), columns[i],
+                               *doc, value);
+    };
     ARROW_ASSIGN_OR_RAISE(
         const bool read,
         ReadRow(*file_context_, selected[i], group, row_group_row_nums_[group],
                 local_row, fields[i]->type()->id() != arrow::Type::LIST,
-                [&](const arrow::Array &chunk, int64_t row) {
-                  if (chunk.IsNull(row)) return !is_doc_id && !is_uid;
-                  return ReadDocFieldValue(chunk, row, scratch, sizeof(scratch),
-                                           columns[i], *doc, value);
-                }));
-    if (!read) return false;
+                read_value, &copy_status));
+    if (!read) {
+      if (!copy_status.ok()) return copy_status;
+      return false;
+    }
 
     // String allocation and the Doc's field map stay outside the shard lock.
     std::visit(
@@ -1376,6 +1403,9 @@ arrow::Result<bool> BufferPoolForwardStore::fetch_doc_fields_result(
           using T = decltype(v);
           if constexpr (std::is_same_v<T, std::string_view> ||
                         std::is_same_v<T, std::string>) {
+            if constexpr (std::is_same_v<T, std::string_view>) {
+              if (budget && !v.empty()) budget->reserve_bytes(v.size());
+            }
             std::string owned(std::move(v));
             if (is_uid)
               doc->set_pk(std::move(owned));
@@ -1398,7 +1428,7 @@ arrow::Result<bool> BufferPoolForwardStore::fetch_doc_fields_result(
 arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
     const std::vector<std::string> &columns,
     const std::shared_ptr<arrow::Schema> &schema, int index,
-    std::optional<uint64_t> known_doc_id) {
+    std::optional<uint64_t> known_doc_id, detail::ReadDocBudget *budget) {
   if (index < 0 || index >= num_rows_ || columns.size() < 2 || !schema ||
       schema->num_fields() != static_cast<int>(columns.size()) ||
       columns[0] != GLOBAL_DOC_ID || columns[1] != USER_ID) {
@@ -1407,7 +1437,7 @@ arrow::Result<std::shared_ptr<Doc>> BufferPoolForwardStore::fetch_doc_result(
   auto doc = std::make_shared<Doc>();
   ARROW_ASSIGN_OR_RAISE(
       const bool ok, fetch_doc_fields_result(columns, schema->fields(), index,
-                                             known_doc_id, doc.get()));
+                                             known_doc_id, doc.get(), budget));
   return ok ? std::move(doc) : std::shared_ptr<Doc>(nullptr);
 }
 

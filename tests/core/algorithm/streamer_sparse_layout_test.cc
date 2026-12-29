@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include "algorithm/hnsw_sparse/hnsw_sparse_searcher_entity.h"
 #include "algorithm/hnsw_sparse/hnsw_sparse_streamer_entity.h"
+#include "utility/sparse_utility.h"
 #include "streamer_layout_test_helper.h"
 
 namespace zvec {
@@ -52,6 +54,99 @@ std::string SparseLayoutVector(node_id_t id) {
   data.append(reinterpret_cast<const char *>(values.data()),
               values.size() * sizeof(float));
   return data;
+}
+
+std::string EncodedSparseVector() {
+  const uint32_t index = 7;
+  const float value = 1.0f;
+  std::string payload;
+  SparseUtility::TransSparseFormat(1, &index, &value, sizeof(value), payload);
+  return payload;
+}
+
+TEST(SparseVectorRead, MetadataRefusalStopsBeforePayloadDecode) {
+  auto storage = std::make_shared<LayoutTestStorage>();
+  IndexStreamer::Stats stats;
+  HnswSparseStreamerEntity entity(stats);
+  ASSERT_EQ(0, InitSparseLayoutEntity(entity));
+  entity.set_sparse_unit_size(sizeof(float));
+  ASSERT_EQ(0, entity.open(storage, false));
+  node_id_t id;
+  ASSERT_EQ(0, entity.add_vector(0, 1, EncodedSparseVector(), 1, &id));
+
+  // Only the node metadata is unavailable. The sparse payload remains readable.
+  auto &node = *storage->segments.at("HnswT3S0");
+  node.read_failure = IndexError_NoMemory;
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(IndexError_NoMemory, entity.get_vector_meta(id, block));
+  EXPECT_EQ(IndexError_NoMemory, entity.get_sparse_data(id, block));
+  EXPECT_EQ(nullptr, entity.get_sparse_data(id));
+  std::vector<IndexStorage::MemoryBlock> metas;
+  EXPECT_EQ(IndexError_NoMemory, entity.get_vector_metas(&id, 1, metas));
+  uint32_t count = 0;
+  std::string indices, values;
+  auto fetch = [&] {
+    return entity.get_sparse_vector_by_id(id, &count, &indices, &values);
+  };
+  EXPECT_EQ(IndexError_NoMemory, fetch());
+
+  node.read_failure = IndexError_ReadData;
+  EXPECT_EQ(IndexError_ReadData, entity.get_sparse_data(id, block));
+  EXPECT_EQ(IndexError_InvalidValue, fetch());
+  node.read_failure = 0;
+  ASSERT_EQ(0, fetch());
+  EXPECT_EQ(1u, count);
+  EXPECT_EQ(sizeof(float), values.size());
+  EXPECT_EQ(0, entity.close());
+}
+
+TEST(SparseVectorRead, SearcherPreservesMetadataReadErrorByKey) {
+  auto storage = std::make_shared<LayoutTestStorage>();
+  HnswSparseSearcherEntity entity;
+  // A single node, with key and mapping both zero.
+  SparseGraphHeader header{};
+  header.doc_count = 1;
+  header.l0_neighbor_count = 1;
+  header.sparse_meta_size = sizeof(uint64_t) + sizeof(uint32_t);
+  header.sparse_unit_size = sizeof(float);
+  for (const auto &name :
+       {entity.kSparseGraphHeaderSegmentId, entity.kSparseHnswHeaderSegmentId,
+        entity.kSparseGraphVectorMetaSegmentId,
+        entity.kSparseGraphKeysSegmentId, entity.kSparseGraphVectorsSegmentId,
+        entity.kSparseGraphMappingSegmentId,
+        entity.kSparseGraphNeighborsSegmentId,
+        entity.kSparseGraphOffsetsSegmentId,
+        entity.kSparseHnswNeighborsSegmentId,
+        entity.kSparseHnswOffsetsSegmentId}) {
+    ASSERT_EQ(0, storage->append(name, sizeof(header)));
+    storage->get(name)->resize(sizeof(header));
+  }
+  storage->get(entity.kSparseGraphHeaderSegmentId)
+      ->write(0, &header, sizeof(header));
+  auto &meta = *storage->segments.at(entity.kSparseGraphVectorMetaSegmentId);
+  auto &data = *storage->segments.at(entity.kSparseGraphVectorsSegmentId);
+  const auto payload = EncodedSparseVector();
+  const uint32_t len = payload.size();
+  meta.write(sizeof(uint64_t), &len, sizeof(len));
+  data.write(0, payload.data(), len);
+  ASSERT_EQ(0, entity.load(storage, false));
+
+  uint32_t count = 0;
+  std::string indices, values;
+  auto fetch = [&] {
+    return entity.get_sparse_vector_by_key(0, &count, &indices, &values);
+  };
+  meta.read_failure = IndexError_NoMemory;
+  EXPECT_EQ(IndexError_NoMemory, fetch());
+  meta.read_failure = IndexError_ReadData;
+  EXPECT_EQ(IndexError_InvalidValue, fetch());
+  meta.read_failure = 0;
+  data.read_failure = IndexError_NoMemory;
+  EXPECT_EQ(IndexError_NoMemory, fetch());
+  data.read_failure = 0;
+  ASSERT_EQ(0, fetch());
+  EXPECT_EQ(1u, count);
+  EXPECT_EQ(0, entity.cleanup());
 }
 
 TEST(StreamerLayoutGrowth, LegacySparseHugePageMetadataUsesLogicalPage) {

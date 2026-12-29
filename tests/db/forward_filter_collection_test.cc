@@ -24,6 +24,7 @@
 #include <list>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -36,6 +37,7 @@
 #include <zvec/db/config.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/read_doc_budget.h"
 #include "db/common/unpublished_artifact_guard.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/storage/bufferpool_forward_store.h"
@@ -1798,6 +1800,83 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
     ASSERT_NO_FATAL_FAILURE(reopen());
   }
 
+  void create_wide_iterator_rows() {
+    CollectionSchema schema("iterator_warm");
+    schema.add_field(
+        std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+    std::vector<Doc> docs(32);
+    for (int i = 0; i < 32; ++i) {
+      docs[i].set_pk("k" + std::to_string(i));
+      docs[i].set<std::string>("payload", std::string(64u << 10, 'a' + i % 4));
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+
+  struct VectorReadCase {
+    const char *name;
+    bool sparse;
+    std::shared_ptr<VectorIndexParams> index;
+  };
+  static std::vector<VectorReadCase> vector_read_cases() {
+    return {{"HNSW", false,
+             std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100)},
+            {"VAMANA", false,
+             std::make_shared<VamanaIndexParams>(MetricType::L2, 8, 32)},
+            {"HNSW_SPARSE", true,
+             std::make_shared<HnswIndexParams>(MetricType::IP, 8, 100)},
+            {"FLAT_SPARSE", true,
+             std::make_shared<FlatIndexParams>(MetricType::IP)}};
+  }
+
+  static constexpr size_t kDenseDim = 16384;
+  using SparseVector = std::pair<std::vector<uint32_t>, std::vector<float>>;
+
+  static SparseVector sparse_vector(int row) {
+    std::vector<uint32_t> indices(8192);
+    std::iota(indices.begin(), indices.end(), 1u);
+    return {std::move(indices), std::vector<float>(8192, row + 1)};
+  }
+
+  static void check_vector(const Doc::Ptr &doc, bool sparse, int row) {
+    ASSERT_TRUE(doc);
+    EXPECT_EQ(doc->pk(), "k" + std::to_string(row));
+    if (sparse) {
+      EXPECT_EQ(doc->get_ref<SparseVector>("vec"), sparse_vector(row));
+    } else {
+      EXPECT_EQ(doc->get_ref<std::vector<float>>("vec"),
+                std::vector<float>(kDenseDim, row));
+    }
+  }
+
+  void create_buffered_vector_rows(const VectorReadCase &param) {
+    collection_.reset();
+    FileHelper::RemoveDirectory(path_);
+    CollectionSchema schema("vector_read_budget");
+    schema.add_field(
+        std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+    schema.add_field(std::make_shared<FieldSchema>(
+        "vec",
+        param.sparse ? DataType::SPARSE_VECTOR_FP32 : DataType::VECTOR_FP32,
+        param.sparse ? 0 : kDenseDim, false, param.index));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+    std::vector<Doc> docs(32);
+    for (int i = 0; i < 32; ++i) {
+      docs[i].set_pk("k" + std::to_string(i));
+      docs[i].set<std::string>("payload", std::string(16u << 10, 'a'));
+      if (param.sparse) {
+        docs[i].set<SparseVector>("vec", sparse_vector(i));
+      } else {
+        docs[i].set<std::vector<float>>("vec",
+                                        std::vector<float>(kDenseDim, i));
+      }
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    ASSERT_TRUE(collection_->optimize().ok());
+    ASSERT_NO_FATAL_FAILURE(reopen());
+  }
+
   void create_one_row() {
     CollectionSchema schema("one_row");
     schema.add_field(
@@ -1809,6 +1888,32 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
     ASSERT_NO_FATAL_FAILURE(insert_rows({row}));
   }
 };
+
+TEST_P(ParquetReadBudgetTest, ScalarQueryDoesNotChargeIteratorRowIds) {
+  CollectionSchema schema("scalar_query");
+  schema.add_field(
+      std::make_shared<FieldSchema>("value", DataType::INT32, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  std::vector<Doc> docs(1024);
+  for (int i = 0; i < 1024; ++i) {
+    docs[i].set_pk("k" + std::to_string(i));
+    docs[i].set<int32_t>("value", i);
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+
+  // Filtering the unflushed batch needs 8 KiB of row IDs before selection.
+  SearchQuery q;
+  q.filter_ = "value = 17";
+  q.include_vector_ = false;
+  q.output_fields_ = std::vector<std::string>{"value"};
+  Pressure pressure(4u << 10);
+  ASSERT_TRUE(pressure.active());
+  auto result = collection_->query(q);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  ASSERT_EQ(result->size(), 1u);
+  EXPECT_EQ(result->front()->pk(), "k17");
+  EXPECT_EQ(result->front()->get<int32_t>("value"), 17);
+}
 
 TEST_P(ParquetReadBudgetTest, FailedReadsCannotChangeFilterOrGroup) {
   ASSERT_NO_FATAL_FAILURE(create_large_labels());
@@ -1892,22 +1997,534 @@ TEST_P(ParquetReadBudgetTest, FlushRetryPreservesDeleteSnapshot) {
   }
 }
 
+TEST_P(ParquetReadBudgetTest, PointFetchPreservesVectorReadOom) {
+  for (const auto &param : vector_read_cases()) {
+    SCOPED_TRACE(param.name);
+    ASSERT_NO_FATAL_FAILURE(create_buffered_vector_rows(param));
+    // Keep the scalar cache pinned. The payload fits but the vector
+    // cannot be read, and a failed read must not turn k0 into a missing key.
+    IteratorOptions options;
+    options.include_vector_ = false;
+    auto warm = collection_->create_iterator(options);
+    ASSERT_TRUE(warm);
+    auto first = (*warm)->next();
+    ASSERT_TRUE(first && *first);
+    {
+      Pressure pressure(32u << 10);
+      ASSERT_TRUE(pressure.active());
+      auto result = collection_->fetch({"k0"});
+      EXPECT_FALSE(result) << (result->at("k0") ? "returned k0" : "missing k0");
+      if (!result)
+        EXPECT_EQ(result.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    }
+    auto retried = collection_->fetch({"k0"});
+    ASSERT_TRUE(retried) << retried.error().message();
+    check_vector(retried->at("k0"), param.sparse, 0);
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, IteratorStreamsAfterVectorReadOom) {
+  for (const auto &param : vector_read_cases()) {
+    SCOPED_TRACE(param.name);
+    ASSERT_NO_FATAL_FAILURE(create_buffered_vector_rows(param));
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    auto resume_eviction =
+        ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+    for (int i = 0; i < 4; ++i) {
+      ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+    }
+    {
+      IteratorOptions options;
+      options.include_vector_ = false;
+      auto warm = collection_->create_iterator(options);
+      ASSERT_TRUE(warm);
+      auto first = (*warm)->next();
+      ASSERT_TRUE(first && *first);
+    }
+    auto iterator = collection_->create_iterator();
+    ASSERT_TRUE(iterator);
+    {
+      // Replaying without the warm scalar column frees room for the vector.
+      Pressure pressure(32u << 10, /*evict=*/false);
+      ASSERT_TRUE(pressure.active());
+      auto row = (*iterator)->next();
+      EXPECT_TRUE(row) << row.error().message();
+      if (row) check_vector(*row, param.sparse, 0);
+    }
+    auto row = (*iterator)->next();
+    EXPECT_TRUE(row) << row.error().message();
+    if (row) check_vector(*row, param.sparse, 1);
+  }
+}
+
 TEST_P(ParquetReadBudgetTest, IteratorPreservesMemoryError) {
   ASSERT_NO_FATAL_FAILURE(create_one_row());
   ASSERT_TRUE(collection_->flush().ok());
   auto iterator = collection_->create_iterator();
   ASSERT_TRUE(iterator.has_value()) << iterator.error().message();
-  Pressure pressure(1024);
-  ASSERT_TRUE(pressure.active());
-  auto row = (*iterator)->next();
-  ASSERT_FALSE(row.has_value());
-  EXPECT_EQ(row.error().code(), StatusCode::RESOURCE_EXHAUSTED)
-      << row.error().message();
-  auto again = (*iterator)->next();
-  ASSERT_FALSE(again.has_value());
-  EXPECT_EQ(again.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  {
+    Pressure pressure(1024);
+    ASSERT_TRUE(pressure.active());
+    for (int i = 0; i < 2; ++i) {
+      auto row = (*iterator)->next();
+      ASSERT_FALSE(row.has_value());
+      EXPECT_EQ(row.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+          << row.error().message();
+    }
+  }
+  auto retried = (*iterator)->next();
+  ASSERT_TRUE(retried) << retried.error().message();
+  ASSERT_TRUE(*retried);
+  EXPECT_EQ((*retried)->pk(), "first");
+  auto end = (*iterator)->next();
+  ASSERT_TRUE(end);
+  EXPECT_EQ(*end, nullptr);
 }
 
+TEST_P(ForwardFilterCollectionTest, IteratorBudgetSurvivesCloseWithVectors) {
+  ASSERT_NO_FATAL_FAILURE(create(2000));
+  auto iterator = collection_->create_iterator();
+  ASSERT_TRUE(iterator) << iterator.error().message();
+  auto first = (*iterator)->next();
+  ASSERT_TRUE(first) << first.error().message();
+  ASSERT_TRUE(*first);
+  (*iterator)->close();
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto held = pool.external_used();
+  auto vec = (*first)->get<std::vector<float>>("vec");
+  ASSERT_TRUE(vec);
+  EXPECT_EQ((*first)->pk(), "pk_0");
+  EXPECT_EQ(*vec, (std::vector<float>{0, 1, 2, 3}));
+  first->reset();
+  if (GetParam()) {
+    EXPECT_EQ(held, pool.external_used());
+  } else {
+    EXPECT_LT(pool.external_used(), held);
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, IteratorResumesAfterFilteredBatch) {
+  CollectionSchema schema("iterator_retry");
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  for (int block = 0; block < 2; ++block) {
+    std::vector<Doc> docs(3);
+    for (int i = 0; i < 3; ++i) {
+      docs[i].set_pk("k" + std::to_string(block * 3 + i));
+      docs[i].set<std::string>("payload", std::string(16u << 10, 'a' + i));
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  auto removed = collection_->delete_({"k1", "k3"});
+  ASSERT_TRUE(removed);
+  for (const auto &status : *removed) ASSERT_TRUE(status.ok());
+  auto iterator = collection_->create_iterator();
+  ASSERT_TRUE(iterator) << iterator.error().message();
+  auto check = [&](const std::string &pk) {
+    auto value = (*iterator)->next();
+    ASSERT_TRUE(value) << value.error().message();
+    ASSERT_TRUE(*value);
+    EXPECT_EQ((*value)->pk(), pk);
+  };
+  ASSERT_NO_FATAL_FAILURE(check("k0"));
+  ASSERT_NO_FATAL_FAILURE(check("k2"));
+  {
+    Pressure pressure(512);
+    ASSERT_TRUE(pressure.active());
+    auto refused = (*iterator)->next();
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  }
+  // Restart from the original deletion snapshot and skip the two live rows
+  // already emitted, even if the live collection changes before the retry.
+  auto later = collection_->delete_({"k4"});
+  ASSERT_TRUE(later && later->front().ok());
+  ASSERT_NO_FATAL_FAILURE(check("k4"));
+  ASSERT_NO_FATAL_FAILURE(check("k5"));
+  auto end = (*iterator)->next();
+  ASSERT_TRUE(end);
+  EXPECT_EQ(*end, nullptr);
+}
+
+TEST_P(ParquetReadBudgetTest, IteratorShrinksWindowAndTransfersRows) {
+  CollectionSchema schema("iterator_window");
+  schema.add_field(
+      std::make_shared<FieldSchema>("value", DataType::INT32, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  std::vector<Doc> docs(1024);
+  for (int i = 0; i < 1024; ++i) {
+    docs[i].set_pk("k" + std::to_string(i));
+    docs[i].set<int32_t>("value", i);
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  auto iterator = collection_->create_iterator();
+  ASSERT_TRUE(iterator) << iterator.error().message();
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  Doc::Ptr retained;
+  {
+    // The source fits, but materializing all 1024 documents together cannot.
+    Pressure pressure(144u << 10);
+    ASSERT_TRUE(pressure.active());
+    const auto timeouts = pool.stats().capacity_wait_timeouts;
+    for (int i = 0; i < 1024; ++i) {
+      auto row = (*iterator)->next();
+      ASSERT_TRUE(row) << i << ": " << row.error().message();
+      ASSERT_TRUE(*row);
+      EXPECT_EQ((*row)->get<int32_t>("value"), i);
+      if (i == 0) {
+        retained = std::move(*row);
+      } else if (i == 1) {
+        const auto held = pool.external_used();
+        row->reset();
+        EXPECT_LT(pool.external_used(), held);
+      }
+    }
+    auto end = (*iterator)->next();
+    ASSERT_TRUE(end);
+    EXPECT_EQ(*end, nullptr);
+    EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
+  }
+  (*iterator)->close();
+  EXPECT_EQ(retained->pk(), "k0");
+  const auto held = pool.external_used();
+  retained.reset();
+  EXPECT_LT(pool.external_used(), held);
+}
+
+TEST_P(ParquetReadBudgetTest, IteratorStreamsWhenWarmColumnBlocksOneRow) {
+  ASSERT_NO_FATAL_FAILURE(create_wide_iterator_rows());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  auto resume_eviction =
+      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+  IteratorOptions options;
+  options.include_vector_ = false;
+  // At 16 KiB even the first row needs a retry. At 96 KiB keep the first
+  // result alive to force a retry partway through the same input batch.
+  for (size_t kib : {16u, 96u}) {
+    SCOPED_TRACE(kib);
+    {
+      auto warm = collection_->create_iterator(options);
+      ASSERT_TRUE(warm);
+      auto first = (*warm)->next();
+      ASSERT_TRUE(first && *first);
+    }
+    auto iterator = collection_->create_iterator(options);
+    ASSERT_TRUE(iterator);
+    Pressure pressure(kib << 10, /*evict=*/false);
+    ASSERT_TRUE(pressure.active());
+    const auto timeouts = pool.stats().capacity_wait_timeouts;
+    Doc::Ptr retained;
+    for (int i = 0; i < 32; ++i) {
+      auto row = (*iterator)->next();
+      ASSERT_TRUE(row) << i << ": " << row.error().message();
+      ASSERT_TRUE(*row);
+      EXPECT_EQ((*row)->pk(), "k" + std::to_string(i));
+      EXPECT_EQ((*row)->get_ref<std::string>("payload"),
+                std::string(64u << 10, 'a' + i % 4));
+      if (i == 0) retained = std::move(*row);
+    }
+    auto end = (*iterator)->next();
+    ASSERT_TRUE(end && !*end);
+    EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
+  }
+}
+
+TEST_P(ParquetReadBudgetTest,
+       IteratorStreamsWhenFilteringWarmBatchExceedsBudget) {
+  ASSERT_NO_FATAL_FAILURE(create_wide_iterator_rows());
+  auto removed = collection_->delete_({"k1"});
+  ASSERT_TRUE(removed) << removed.error().message();
+  ASSERT_EQ(removed->size(), 1u);
+  ASSERT_TRUE(removed->front().ok()) << removed->front().message();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  auto resume_eviction =
+      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+  {
+    auto warm = collection_->create_iterator();
+    ASSERT_TRUE(warm);
+    auto first = (*warm)->next();
+    ASSERT_TRUE(first && *first);
+  }
+  auto iterator = collection_->create_iterator();
+  ASSERT_TRUE(iterator);
+  // Filtering must copy the 31 live values while the source is still pinned.
+  // The first next() must retry without requiring the caller to free memory.
+  Pressure pressure(16u << 10, /*evict=*/false);
+  ASSERT_TRUE(pressure.active());
+  const auto timeouts = pool.stats().capacity_wait_timeouts;
+  for (int i = 0; i < 32; ++i) {
+    if (i == 1) continue;
+    auto row = (*iterator)->next();
+    ASSERT_TRUE(row) << i << ": " << row.error().message();
+    ASSERT_TRUE(*row);
+    EXPECT_EQ((*row)->pk(), "k" + std::to_string(i));
+    EXPECT_EQ((*row)->get_ref<std::string>("payload"),
+              std::string(64u << 10, 'a' + i % 4));
+  }
+  auto end = (*iterator)->next();
+  ASSERT_TRUE(end && !*end);
+  EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
+}
+
+TEST_P(ParquetReadBudgetTest, IteratorSnapshotRefusalLeavesNoActiveSlot) {
+  ASSERT_NO_FATAL_FAILURE(create_one_row());
+  {
+    Pressure pressure(1);
+    ASSERT_TRUE(pressure.active());
+    auto refused = collection_->create_iterator();
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, refused.error().code());
+  }
+  auto iterator = collection_->create_iterator();
+  ASSERT_TRUE(iterator) << iterator.error().message();
+  (*iterator)->close();
+  ASSERT_TRUE(collection_->close().ok());
+}
+
+
+TEST_P(ForwardFilterCollectionTest, FetchBudgetFollowsIndividualResults) {
+  CollectionSchema schema("fetch_budget");
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  auto opened = Collection::CreateAndOpen(path_, schema,
+                                          CollectionOptions{false, GetParam()});
+  ASSERT_TRUE(opened) << opened.error().message();
+  collection_ = std::move(*opened);
+  constexpr size_t bytes = 64u << 10;
+  std::vector<Doc> docs(2);
+  for (int i = 0; i < 2; ++i) {
+    docs[i].set_pk("k" + std::to_string(i));
+    docs[i].set<std::string>("payload", std::string(bytes, 'a' + i));
+  }
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted);
+  for (const auto &status : *inserted) ASSERT_TRUE(status.ok());
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  for (bool persisted : {false, true}) {
+    if (persisted) {
+      ASSERT_TRUE(collection_->flush().ok());
+      ASSERT_NO_FATAL_FAILURE(reopen());
+    }
+    for (bool point : {false, true}) {
+      auto result =
+          collection_->fetch({"k1", "absent", "k0", "k0"}, std::nullopt, point);
+      ASSERT_TRUE(result) << result.error().message();
+      ASSERT_EQ(result->size(), 3u);
+      ASSERT_EQ(result->at("absent"), nullptr);
+      ASSERT_TRUE(result->at("k0") && result->at("k1"));
+      auto retained = result->at("k0");
+      const auto both = pool.external_used();
+      result->clear();
+      const auto single = pool.external_used();
+      EXPECT_EQ(retained->get<std::string>("payload"), std::string(bytes, 'a'));
+      retained.reset();
+      if (GetParam()) {
+        EXPECT_EQ(both, single);
+        EXPECT_EQ(single, pool.external_used());
+      } else {
+        EXPECT_GE(both, single + bytes);
+        EXPECT_GE(single, pool.external_used() + bytes);
+      }
+    }
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, FetchRefusalReleasesRoutingAndAllowsRetry) {
+  ASSERT_NO_FATAL_FAILURE(create_one_row());
+  std::vector<std::string> keys(1024, "missing");
+  keys.push_back("first");
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  {
+    Pressure pressure(8u << 10);
+    ASSERT_TRUE(pressure.active());
+    const auto before = pool.external_used();
+    auto refused = collection_->fetch(keys, std::nullopt, false);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(before, pool.external_used());
+  }
+  auto retried = collection_->fetch(keys, std::nullopt, false);
+  ASSERT_TRUE(retried) << retried.error().message();
+  ASSERT_EQ(retried->size(), 2u);
+  EXPECT_EQ(retried->at("missing"), nullptr);
+  ASSERT_TRUE(retried->at("first"));
+  EXPECT_EQ(retried->at("first")->get<int32_t>("value"), 42);
+}
+
+TEST_P(ParquetReadBudgetTest, CachedWidePointFetchRetriesWithoutWaiting) {
+  CollectionSchema schema("cached_point");
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  std::vector<Doc> docs(256);
+  for (int i = 0; i < 256; ++i) {
+    docs[i].set_pk("k" + std::to_string(i));
+    docs[i].set<std::string>("payload", std::string(64u << 10, 'a' + i % 4));
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  auto resume_eviction =
+      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+  ASSERT_TRUE(collection_->fetch({"k0"}).has_value());
+  // Copying the value needs more than the available space until the full
+  // column is unpinned and can be reclaimed by the streaming retry.
+  Pressure pressure(16u << 10, /*evict=*/false);
+  ASSERT_TRUE(pressure.active());
+  const auto timeouts = pool.stats().capacity_wait_timeouts;
+  for (int i = 0; i < 2; ++i) {
+    auto result = collection_->fetch({"k0"});
+    ASSERT_TRUE(result) << result.error().message();
+    ASSERT_NE(result->at("k0"), nullptr);
+    EXPECT_EQ(result->at("k0")->get_ref<std::string>("payload"),
+              std::string(64u << 10, 'a'));
+  }
+  EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
+}
+
+TEST_P(ParquetReadBudgetTest, InlinePointFetchChargesBeforeCopyingEachField) {
+  CollectionSchema schema("inline_point");
+  std::vector<Doc> docs(1);
+  docs[0].set_pk("k0");
+  for (const auto *name : {"first", "second"}) {
+    schema.add_field(
+        std::make_shared<FieldSchema>(name, DataType::STRING, false));
+    docs[0].set<std::string>(name, std::string(4096, 'x'));
+  }
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  std::string file;
+  for (const auto &entry :
+       std::filesystem::recursive_directory_iterator(path_)) {
+    if (entry.path().extension() == ".parquet") file = entry.path().string();
+  }
+  ASSERT_FALSE(file.empty());
+  BufferPoolForwardStore store(file);
+  ASSERT_TRUE(store.open().ok());
+  // Pin the source columns so only one 4096-byte copy fits.
+  const std::vector<std::string> columns{USER_ID, "first", "second"};
+  auto reader = store.scan(columns);
+  ASSERT_TRUE(reader);
+  std::shared_ptr<arrow::RecordBatch> batch;
+  ASSERT_TRUE(reader->ReadNext(&batch).ok());
+  ASSERT_TRUE(batch);
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  Pressure pressure(6u << 10);
+  ASSERT_TRUE(pressure.active());
+  const auto before = pool.external_used();
+  {
+    // A refusal at retain() would come too late to prevent the second copy.
+    detail::ReadDocBudget budget(true, /*wait_for_reclaim=*/false);
+    Doc doc;
+    EXPECT_THROW(
+        (void)store.fetch_doc_fields_result(columns, batch->schema()->fields(),
+                                            0, std::nullopt, &doc, &budget),
+        std::bad_alloc);
+    EXPECT_TRUE(doc.has("first"));
+    EXPECT_FALSE(doc.has("second"));
+  }
+  EXPECT_EQ(pool.external_used(), before);
+  auto refused = collection_->fetch({"k0"});
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(pool.external_used(), before);
+}
+
+TEST_P(ParquetReadBudgetTest, StringListSlotsAreAdmittedBeforeConversion) {
+  constexpr int kCount = 65536;
+  auto values = std::make_shared<arrow::StringBuilder>();
+  arrow::ListBuilder lists(arrow::default_memory_pool(), values);
+  ASSERT_TRUE(lists.Append().ok());
+  ASSERT_TRUE(values->Append("a").ok());
+  ASSERT_TRUE(lists.Append().ok());
+  for (int i = 0; i < kCount; ++i) ASSERT_TRUE(values->Append("x").ok());
+  std::shared_ptr<arrow::Array> array;
+  ASSERT_TRUE(lists.Finish(&array).ok());
+  const auto small = array->Slice(0, 1);
+  const auto large = array->Slice(1, 1);
+  auto binary = large->View(arrow::list(arrow::binary()));
+  ASSERT_TRUE(binary.ok()) << binary.status().ToString();
+  auto batch = arrow::RecordBatch::Make(
+      arrow::schema({arrow::field("bin", (*binary)->type())}), 1, {*binary});
+  auto chunks =
+      std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{small, large});
+  auto table = arrow::Table::Make(
+      arrow::schema({arrow::field("items", array->type())}), {chunks});
+  auto elements = static_cast<const arrow::ListArray &>(*array).value_slice(1);
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  {
+    Pressure pressure(512u << 10);
+    ASSERT_TRUE(pressure.active());
+    detail::ReadDocBudget budget(true, /*wait_for_reclaim=*/false);
+    budget.reserve_rows(1, 1);
+    budget.reserve_payload(*small);
+    const auto held = pool.external_used();
+    // Arrow offsets and data fit, but the string objects alone do not.
+    EXPECT_THROW(budget.reserve_payload(*large), std::bad_alloc);
+    EXPECT_THROW(budget.reserve_payload(*batch), std::bad_alloc);
+    EXPECT_THROW(budget.reserve_payload(*table), std::bad_alloc);
+    EXPECT_THROW(budget.reserve_list_values(*elements), std::bad_alloc);
+    EXPECT_EQ(pool.external_used(), held);
+    // The same array as a top-level scalar column has no extra string slots.
+    auto scalars = arrow::RecordBatch::Make(
+        arrow::schema({arrow::field("s", elements->type())}), kCount,
+        {elements});
+    EXPECT_NO_THROW(budget.reserve_payload(*scalars));
+  }
+
+  CollectionSchema schema("string_list_slots");
+  schema.add_field(
+      std::make_shared<FieldSchema>("items", DataType::ARRAY_STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  Doc doc;
+  doc.set_pk("one");
+  doc.set("items", std::vector<std::string>(kCount, "x"));
+  ASSERT_NO_FATAL_FAILURE(insert_rows({doc}));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto resume_eviction =
+      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+  ASSERT_TRUE(collection_->fetch({"one"}).has_value());
+  Pressure pressure(512u << 10, /*evict=*/false);
+  ASSERT_TRUE(pressure.active());
+  const auto timeouts = pool.stats().capacity_wait_timeouts;
+  auto refused = collection_->fetch({"one"});
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
+}
+
+TEST_P(ParquetReadBudgetTest, DuplicatePointKeysShareOneDocumentBudget) {
+  CollectionSchema schema("duplicate_point");
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  Doc doc;
+  doc.set_pk("k0");
+  doc.set<std::string>("payload", std::string(64u << 10, 'a'));
+  ASSERT_NO_FATAL_FAILURE(insert_rows({doc}));
+
+  Pressure pressure(92u << 10);
+  ASSERT_TRUE(pressure.active());
+  auto result = collection_->fetch({"k0", "k0"}, std::nullopt, true);
+  ASSERT_TRUE(result) << result.error().message();
+  ASSERT_EQ(result->size(), 1u);
+  ASSERT_NE(result->at("k0"), nullptr);
+  EXPECT_EQ(result->at("k0")->get_ref<std::string>("payload"),
+            doc.get_ref<std::string>("payload"));
+}
 
 TEST_P(ParquetReadBudgetTest, WarmBatchPreservesResolvedIdsAndCachedValues) {
   CollectionSchema schema("warm_batch");
@@ -1940,12 +2557,13 @@ TEST_P(ParquetReadBudgetTest, WarmBatchPreservesResolvedIdsAndCachedValues) {
   EXPECT_EQ(pool->total_bytes_allocated(), before);
 
   // Drop the idle footer. The narrow projection can reuse the resolved ID.
-  // A wide copy must fall back to direct reads without evicting the payload.
+  // The wide projection needs room for the two retained 16 KiB strings
+  // but cannot afford another full copy in Arrow staging.
   ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(1);
-  Pressure pressure(4u << 10, /*evict=*/false);
-  ASSERT_TRUE(pressure.active());
   for (const auto &fields :
        std::vector<std::vector<std::string>>{{"id"}, {"id", "payload"}}) {
+    Pressure pressure((fields.size() == 1 ? 4u : 40u) << 10, /*evict=*/false);
+    ASSERT_TRUE(pressure.active());
     auto batch = collection_->fetch({"p0", "p1"}, fields, false);
     ASSERT_TRUE(batch.has_value()) << batch.error().message();
     ASSERT_NE(batch->at("p0"), nullptr);
@@ -1964,18 +2582,22 @@ TEST_P(ParquetReadBudgetTest, WarmBatchPreservesResolvedIdsAndCachedValues) {
 }
 
 TEST_P(ParquetReadBudgetTest, BatchFetchRecoversAfterWideRow) {
+  constexpr int kColumns = 12;
+  constexpr size_t kWideFieldBytes = 32u << 10;
   CollectionSchema schema("wide_row");
-  for (int c = 0; c < 12; ++c)
+  for (int c = 0; c < kColumns; ++c)
     schema.add_field(std::make_shared<FieldSchema>("s" + std::to_string(c),
                                                    DataType::STRING, false));
   ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
-  std::vector<Doc> docs(129);
+  // End on a full batch after the reader doubles back up to 64 rows.
+  // A trailing single row would need a fresh decode with all prior Docs held.
+  std::vector<Doc> docs(128);
   std::vector<std::string> pks;
-  for (int r = 0; r < 129; ++r) {
+  for (size_t r = 0; r < docs.size(); ++r) {
     pks.push_back("p" + std::to_string(r));
     docs[r].set_pk(pks.back());
-    for (int c = 0; c < 12; ++c) {
-      auto value = r == 0 ? std::string(16u << 10, 'a' + c)
+    for (int c = 0; c < kColumns; ++c) {
+      auto value = r == 0 ? std::string(kWideFieldBytes, 'a' + c)
                           : std::to_string(r) + "_" + std::to_string(c);
       docs[r].set<std::string>("s" + std::to_string(c), std::move(value));
     }
@@ -1983,7 +2605,17 @@ TEST_P(ParquetReadBudgetTest, BatchFetchRecoversAfterWideRow) {
   ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
   ASSERT_TRUE(collection_->flush().ok());
   ASSERT_NO_FATAL_FAILURE(reopen());
-  Pressure pressure(256u << 10);
+  // The 384 KiB first row fits, but retaining all 128 Docs does not.
+  {
+    Pressure pressure(576u << 10);
+    ASSERT_TRUE(pressure.active());
+    auto refused = collection_->fetch(pks, std::nullopt, false);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  }
+  // Leave room for platform-dependent Doc overhead. Two copies of the wide
+  // row alone fill this budget, forcing a direct read before batching resumes.
+  Pressure pressure(2 * kColumns * kWideFieldBytes);
   ASSERT_TRUE(pressure.active());
   auto *pool = detail::parquet_memory_pool();
   const auto start = pool->total_bytes_allocated();
@@ -1991,10 +2623,10 @@ TEST_P(ParquetReadBudgetTest, BatchFetchRecoversAfterWideRow) {
   ASSERT_TRUE(result.has_value()) << result.error().message();
   ASSERT_EQ(result->size(), pks.size());
   ASSERT_NE(result->at("p0"), nullptr);
-  ASSERT_NE(result->at("p128"), nullptr);
+  ASSERT_NE(result->at("p127"), nullptr);
   EXPECT_EQ(result->at("p0")->get<std::string>("s0"),
-            std::string(16u << 10, 'a'));
-  EXPECT_EQ(result->at("p128")->get<std::string>("s11"), "128_11");
+            std::string(kWideFieldBytes, 'a'));
+  EXPECT_EQ(result->at("p127")->get<std::string>("s11"), "127_11");
   // Decoding every subsequent row separately allocates over 300 MiB.
   EXPECT_LT(pool->total_bytes_allocated() - start, 64LL << 20);
 }

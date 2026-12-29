@@ -95,12 +95,14 @@ int HnswSparseSearcherEntity::get_sparse_vector_by_key(
     return IndexError_NoExist;
   }
 
-  const void *sparse_data = get_sparse_data(id);
-  if (sparse_data == nullptr) {
+  IndexStorage::MemoryBlock block;
+  const int ret = get_sparse_data(id, block);
+  if (ret == IndexError_NoMemory) return ret;
+  if (ret != 0 || !block.data()) {
     return IndexError_InvalidValue;
   }
 
-  SparseUtility::ReverseSparseFormat(sparse_data, sparse_count,
+  SparseUtility::ReverseSparseFormat(block.data(), sparse_count,
                                      sparse_indices_buffer,
                                      sparse_values_buffer, sparse_unit_size());
 
@@ -127,7 +129,9 @@ int HnswSparseSearcherEntity::get_vector_meta(
   const size_t size = sparse_meta_size();
   if (sparse_vector_meta_->read(size * id, block, size) != size) {
     LOG_ERROR("Read vector from segment failed");
-    return IndexError_ReadData;
+    return sparse_vector_meta_->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   }
   return 0;
 }
@@ -149,7 +153,9 @@ int HnswSparseSearcherEntity::get_vector_metas(const node_id_t *ids,
   }
   if (ailego_unlikely(!sparse_vector_meta_->read(&segment_datas_[0], count))) {
     LOG_ERROR("Read vectors from segment failed");
-    return IndexError_ReadData;
+    return sparse_vector_meta_->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   }
   for (uint32_t i = 0; i < count; ++i) {
     vecs[i] = segment_datas_[i].data;
@@ -579,7 +585,9 @@ int HnswSparseSearcherEntity::get_sparse_data(
     uint64_t offset, uint32_t len, IndexStorage::MemoryBlock &block) const {
   if (sparse_vectors_->read(offset, block, len) != len) {
     LOG_ERROR("Read sparse data from segment failed");
-    return IndexError_ReadData;
+    return sparse_vectors_->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   }
   return 0;
 }

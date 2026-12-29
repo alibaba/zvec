@@ -84,7 +84,9 @@ int VamanaStreamerEntity::get_vector(const node_id_t id,
   size_t ret = node_chunks_[loc.first]->read(loc.second, block, vector_size());
   if (ailego_unlikely(ret != vector_size())) {
     LOG_ERROR("Read vector failed, ret=%zu", ret);
-    return IndexError_ReadData;
+    return node_chunks_[loc.first]->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   }
   return 0;
 }

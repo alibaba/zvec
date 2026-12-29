@@ -947,7 +947,9 @@ int FlatSparseStreamerEntity::get_sparse_vector_ptr_by_id(
   if (ailego_unlikely(read_len != offset_size_per_node())) {
     LOG_ERROR("Read offset info failed, offset=%u, read_len=%zu, expect=%u",
               offset_chunk_offset, read_len, offset_size_per_node());
-    return IndexError_ReadData;
+    return offset_chunk->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   };
 
   // sparse offset
@@ -999,7 +1001,9 @@ int FlatSparseStreamerEntity::get_sparse_vector_ptr_by_id(
   if (ailego_unlikely(read_len != offset_size_per_node())) {
     LOG_ERROR("Read offset info failed, offset=%u, read_len=%zu, expect=%u",
               offset_chunk_offset, read_len, offset_size_per_node());
-    return IndexError_ReadData;
+    return offset_chunk->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   };
   offset_info = offset_info_block.data();
 
@@ -1014,8 +1018,10 @@ int FlatSparseStreamerEntity::get_sparse_vector_ptr_by_id(
       static_cast<uint32_t>(sparse_offset & 0xFFFFFFFF);
 
   if (sparse_vector_len > 0) {
-    get_sparse_vector_data(sparse_data_chunk_index, sparse_data_chunk_offset,
-                           sparse_vector_len, sparse_vector_block);
+    const int ret = get_sparse_vector_data(
+        sparse_data_chunk_index, sparse_data_chunk_offset, sparse_vector_len,
+        sparse_vector_block);
+    if (ret == IndexError_NoMemory) return ret;
     if (ailego_unlikely(sparse_vector_block.data() == nullptr)) {
       LOG_ERROR("Get nullptr sparse, offset=%zu, len=%u", (size_t)sparse_offset,
                 sparse_vector_len);
@@ -1077,7 +1083,9 @@ int FlatSparseStreamerEntity::get_sparse_vector_data(
         "read sparse vector data failed: chunk_index=%u, offset=%zu, "
         "length=%u, size=%zu",
         chunk_index, (size_t)offset, length, size);
-    return IndexError_ReadData;
+    return sparse_data_chunks_[chunk_index]->read_error() == IndexError_NoMemory
+               ? IndexError_NoMemory
+               : IndexError_ReadData;
   }
   return 0;
 }

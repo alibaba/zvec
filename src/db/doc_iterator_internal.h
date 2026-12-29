@@ -21,6 +21,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/doc_iterator.h>
 #include <zvec/db/schema.h>
@@ -46,6 +47,11 @@ struct DocIterator::Impl {
   // create_iterator, called from the destructor above.
   std::function<void()> release_slot;
 
+  // Allowances outlive the snapshot metadata and the materialized row slots.
+  bool buffered{false};
+  ailego::MemoryReservation snapshot_memory;
+  ailego::MemoryReservation window_memory;
+
   // Snapshot taken at creation time.
   std::vector<Segment::Ptr> segments;  // keep Segment alive
   DeleteStore::Ptr delete_store;       // keep delete bitmap alive
@@ -58,6 +64,10 @@ struct DocIterator::Impl {
 
   // Traversal state.
   size_t current_segment_index{0};
+  // Only completed windows count, after applying the deletion snapshot.
+  int64_t accepted_rows{0};
+  int64_t replay_rows{0};
+  bool force_streaming{false};  // reset at the next segment
   // Column indices resolved once per segment reader by
   // resolve_reader_columns.
   int uid_col{-1};
@@ -69,10 +79,11 @@ struct DocIterator::Impl {
   // in doc_iterator.cc for the window rationale).
   std::shared_ptr<arrow::RecordBatch> current_batch;
   int64_t batch_offset{0};  // first row of the next window in current_batch
+  int64_t window_limit{0};
+  unsigned successful_windows{0};
   std::vector<Doc::Ptr> batch_docs;
   size_t current_row{0};
-  // First failure; sticky so a caller ignoring it cannot keep iterating
-  // over a partially filled window.
+  // Only permanent errors are sticky. A refused window can be retried.
   Status error{Status::OK()};
 
   // Reader for the current segment only (opened lazily, at most one open).

@@ -113,6 +113,11 @@ class ParquetRecordBatchReader : public arrow::RecordBatchReader {
   arrow::Status read_next(std::shared_ptr<arrow::RecordBatch> *batch,
                           int64_t max_stream_rows);
 
+  // Set before the first read when a cached scan could not materialize a row.
+  void force_streaming() {
+    force_streaming_ = true;
+  }
+
   // Release pinned full-column state or shrink an unconsumed streaming batch
   // and reposition to the merger's exact logical row. Within a row group the
   // downgrade limit strictly decreases along FULL -> 4096 -> 512 -> 64 -> 8 ->
@@ -146,6 +151,7 @@ class ParquetRecordBatchReader : public arrow::RecordBatchReader {
   std::vector<int64_t> row_group_offsets_;
   std::vector<int64_t> row_group_row_nums_;
   bool with_cache_;
+  bool force_streaming_ = false;
   std::shared_ptr<const ParquetFileContext> file_context_;
 };
 
