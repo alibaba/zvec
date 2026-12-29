@@ -3546,9 +3546,10 @@ arrow::Result<TablePtr> SegmentImpl::fetch_perf(
 
   // Parallel to segment_doc_ids: each pair is (chunk_index, row_index_in_chunk)
   std::vector<std::pair<int64_t, int64_t>> chunk_row_indices_for_ids;
+  const auto row_count = segment_meta_->doc_count();
   for (const auto segment_doc_id : segment_doc_ids) {
     if (segment_doc_id < 0 ||
-        static_cast<uint64_t>(segment_doc_id) >= segment_meta_->doc_count()) {
+        static_cast<uint64_t>(segment_doc_id) >= row_count) {
       LOG_ERROR("Segment doc ID %d is out of bounds", segment_doc_id);
       return arrow::Status::IndexError("Segment doc ID out of bounds");
     }
@@ -5558,6 +5559,8 @@ SegmentImpl::build_persisted_read_state() const {
   next->num_rows = static_cast<int64_t>(doc_ids_.size());
   ForwardColumn::ChunkLayouts forward_layouts;
   std::map<std::vector<uint64_t>, size_t> layouts;
+  const auto fetch_row_count =
+      options_.read_only_ ? segment_meta_->doc_count() : 0;
   size_t fetchable = 0;
   for (size_t i = 0; i < fields.size(); ++i) {
     auto &column = next->columns[fields[i]->name()];
@@ -5574,8 +5577,7 @@ SegmentImpl::build_persisted_read_state() const {
     }
     if (!options_.read_only_ || !column.forward.ok() ||
         column.data->num_chunks() == 0 ||
-        static_cast<uint64_t>(column.data->length()) !=
-            segment_meta_->doc_count()) {
+        static_cast<uint64_t>(column.data->length()) != fetch_row_count) {
       continue;
     }
     std::vector<uint64_t> offsets{0};

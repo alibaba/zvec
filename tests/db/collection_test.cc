@@ -8910,6 +8910,14 @@ TEST_F(CollectionTest, Feature_NoVectorCollection_FtsLifecycle) {
 }
 
 TEST_F(CollectionTest, FtsMergeUsesPrimaryRowCountAfterAddColumn) {
+  auto check_segment_count = [](uint32_t expected) {
+    auto manager = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(manager.has_value()) << manager.error().message();
+    const auto segments =
+        (*manager)->get_current_version().persisted_segment_metas();
+    ASSERT_EQ(segments.size(), 1u);
+    EXPECT_EQ(segments.front()->doc_count(), expected);
+  };
   CollectionSchema schema("fts_add_column");
   ASSERT_TRUE(schema
                   .add_field(std::make_shared<FieldSchema>(
@@ -8936,6 +8944,7 @@ TEST_F(CollectionTest, FtsMergeUsesPrimaryRowCountAfterAddColumn) {
       auto extra =
           std::make_shared<FieldSchema>("extra", DataType::INT32, true);
       ASSERT_TRUE(collection_->add_column(extra, "", AddColumnOptions()).ok());
+      ASSERT_NO_FATAL_FAILURE(check_segment_count(4u));
       std::vector<Doc> tail{doc("4", "tail"), doc("5", "tail")};
       ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(tail), 2));
       if (purge) {
@@ -8944,31 +8953,35 @@ TEST_F(CollectionTest, FtsMergeUsesPrimaryRowCountAfterAddColumn) {
             expect_write(collection_->delete_({"0", "2"}), 2));
       }
 
-      auto check_tail = [&] {
+      auto check_hits = [&](const std::string &term,
+                            const std::set<std::string> &expected) {
         SearchQuery query;
         query.target_.field_name_ = "content";
         FtsClause fts;
-        fts.query_string_ = "tail";
+        fts.query_string_ = term;
         query.target_.clause_ = fts;
-        query.topk_ = 2;
+        query.topk_ = 6;
         auto result = collection_->query(query);
         ASSERT_TRUE(result.has_value()) << result.error().message();
-        ASSERT_EQ(result->size(), 2u);
+        ASSERT_EQ(result->size(), expected.size());
         std::set<std::string> hits;
         for (const auto &hit : *result) hits.insert(hit->pk());
-        EXPECT_EQ(hits, (std::set<std::string>{"4", "5"}));
+        EXPECT_EQ(hits, expected);
       };
-      ASSERT_NO_FATAL_FAILURE(check_tail());
+      auto check_results = [&] {
+        if (purge) {
+          ASSERT_NO_FATAL_FAILURE(check_hits("head", {"1", "3"}));
+        } else {
+          ASSERT_NO_FATAL_FAILURE(check_hits("head", {"0", "1", "2", "3"}));
+        }
+        ASSERT_NO_FATAL_FAILURE(check_hits("tail", {"4", "5"}));
+      };
+      ASSERT_NO_FATAL_FAILURE(check_results());
       ASSERT_TRUE(collection_->optimize().ok());
-      auto manager = VersionManager::Recovery(col_path);
-      ASSERT_TRUE(manager.has_value()) << manager.error().message();
-      const auto segments =
-          (*manager)->get_current_version().persisted_segment_metas();
-      ASSERT_EQ(segments.size(), 1u);
-      EXPECT_EQ(segments.front()->doc_count(), purge ? 4u : 6u);
-      ASSERT_NO_FATAL_FAILURE(check_tail());
+      ASSERT_NO_FATAL_FAILURE(check_segment_count(purge ? 4u : 6u));
+      ASSERT_NO_FATAL_FAILURE(check_results());
       ASSERT_NO_FATAL_FAILURE(reopen());
-      ASSERT_NO_FATAL_FAILURE(check_tail());
+      ASSERT_NO_FATAL_FAILURE(check_results());
       ASSERT_TRUE(collection_->destroy().ok());
       collection_.reset();
     }
