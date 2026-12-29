@@ -127,7 +127,8 @@ void GrowSnapshotWindow(ailego::BudgetedMappedBuffer &window, size_t minimum) {
 
 int IVFBuildSnapshot::init(const std::string &prefix, size_t size) {
   if (file_) return IndexError_NoReady;
-  if (size > std::numeric_limits<ssize_t>::max()) return IndexError_Overflow;
+  if (size > static_cast<size_t>(std::numeric_limits<ssize_t>::max()))
+    return IndexError_Overflow;
   if (int ret = CreateTemporaryFile(prefix, file_)) return ret;
   if (int ret = ProbeDirectIO(*file_, size, false, writer_, block_)) return ret;
   size_ = size;

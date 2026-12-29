@@ -661,6 +661,35 @@ TYPED_TEST(PqPublication, PagedWorkerFailureAndBudgetRefusalPreserveModel) {
   EXPECT_EQ(baseline, pool.external_used());
 }
 
+TEST_F(PqTrainingBudgetTest, PagedTrainingShrinksDeniedReadWindow) {
+  // With fewer than 16 samples, each subspace keeps every row in order.
+  // Rejecting the full read forces single rows or a partial final batch.
+  for (size_t count : {3, 13}) {
+    SCOPED_TRACE(count);
+    PqInt4Quantizer pq;
+    pq.set_memory_policy(ailego::AllocationBudget::kWorkspace);
+    ASSERT_EQ(0, pq.init(TrainingMeta(), TrainingParams()));
+    auto input = MakeSource<IndexMeta::DT_FP32>(count, kDim);
+    auto train = [&] {
+      return PqTraining::Train(pq, input, 2, [](size_t bytes, auto *out) {
+        *out = std::make_shared<PqTestStorage>(bytes, false);
+        return 0;
+      });
+    };
+    ASSERT_EQ(0, train());
+    Snapshot expected;
+    expected.capture(pq);
+
+    const size_t bytes =
+        ailego::BudgetedAllocator<float>::charge_bytes(count * kWidth);
+    AllocationProbe fault{bytes, true, 1};
+    fault.aligned = true;
+    ASSERT_EQ(0, fault.run(train));
+    EXPECT_GT(fault.hits.load(), 0);
+    expected.check(pq);
+  }
+}
+
 TEST_F(PqTrainingBudgetTest, DistanceHandlesRetainTheirOwnBudget) {
   const size_t before = pool.external_used();
   DistanceImpl adc, sdc;
