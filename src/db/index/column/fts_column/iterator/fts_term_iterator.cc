@@ -30,7 +30,7 @@ TermDocIterator::TermDocIterator(std::string term, roaring_bitmap_t *bitmap,
                                  float max_score_val, RocksdbContext *ctx,
                                  rocksdb::ColumnFamilyHandle *term_freq_cf,
                                  rocksdb::ColumnFamilyHandle *doc_len_cf,
-                                 std::atomic<int> *cf_counter, float boost)
+                                 float boost)
     : mode_(Mode::ROARING),
       term_(std::move(term)),
       df_(df),
@@ -40,8 +40,7 @@ TermDocIterator::TermDocIterator(std::string term, roaring_bitmap_t *bitmap,
       bitmap_(bitmap),
       ctx_(ctx),
       term_freq_cf_(term_freq_cf),
-      doc_len_cf_(doc_len_cf),
-      cf_counter_(cf_counter) {
+      doc_len_cf_(doc_len_cf) {
   roaring_init_iterator(bitmap_, &roaring_iter_);
   cached_max_score_ = max_score_val_;
   idf_weight_ = scorer_->idf(df_);
@@ -51,9 +50,6 @@ TermDocIterator::~TermDocIterator() {
   if (bitmap_) {
     roaring_bitmap_free(bitmap_);
     bitmap_ = nullptr;
-  }
-  if (cf_counter_) {
-    --*cf_counter_;
   }
 }
 
@@ -173,7 +169,7 @@ DocIterator::BlockMaxInfo TermDocIterator::block_max_info_for(
 
 uint32_t TermDocIterator::read_term_freq(uint32_t doc_id) const {
   if (!term_freq_cf_) {
-    return 1;  // CF dropped after convert_postings_to_bitpacked
+    return 1;
   }
   const std::string key = fts::make_doc_term_key(term_, doc_id);
   std::string value;
@@ -188,7 +184,7 @@ uint32_t TermDocIterator::read_term_freq(uint32_t doc_id) const {
 
 uint32_t TermDocIterator::read_doc_len(uint32_t doc_id) const {
   if (!doc_len_cf_) {
-    return 1;  // CF dropped after convert_postings_to_bitpacked
+    return 1;
   }
   std::string doc_id_key(sizeof(uint32_t), '\0');
   std::memcpy(doc_id_key.data(), &doc_id, sizeof(uint32_t));

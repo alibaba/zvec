@@ -818,8 +818,8 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
   std::atomic<bool> callback_fetch_ok{false};
   std::atomic<bool> insert_rejected_during_seal{false};
 
-  // Custom filter invoked inside FtsColumnIndexer::search() while a Roaring
-  // TermDocIterator holds cf_counter_ > 0. It waits for dump() to start, then
+  // Custom filter invoked while FtsColumnIndexer::search() holds a reference
+  // to the side CFs. It waits for dump() to start, then
   // deterministically observes sealing_ == true via flush() returning
   // NOT_SUPPORTED before acquiring both doc_ids_mtx_ (via non-empty live
   // filter) and shared seg_mtx_ (via segment->fetch()).
@@ -852,7 +852,7 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
           cv_.wait(lk, [&]() { return dump_started_; });
         }
         // Poll flush() until dump() has set sealing_ = true and released
-        // seg_mtx_ to enter FTS seal_all() (waiting on our cf_counter_ == 0).
+        // seg_mtx_ to enter FTS seal_all() (waiting for this search).
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (std::chrono::steady_clock::now() < deadline) {
@@ -873,7 +873,7 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
                                std::memory_order_release);
 
         // Exercise doc_ids_mtx_ (with non-empty DeleteStore) and shared
-        // seg_mtx_ while holding cf_counter_.
+        // seg_mtx_ while holding a reference to the side CFs.
         const bool deleted_doc_filtered = live_filter_->is_filtered(5);
         const bool live_doc_filtered = live_filter_->is_filtered(0);
         live_filter_checked_.store(deleted_doc_filtered && !live_doc_filtered,

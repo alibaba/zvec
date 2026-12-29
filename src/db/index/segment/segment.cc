@@ -3273,9 +3273,9 @@ Status SegmentImpl::dump() {
     sealing_ = true;
   }
 
-  // Seal FTS indexers outside seg_mtx_: FtsColumnIndexer::reset_side_cfs()
-  // waits for active Roaring TermDocIterators (cf_counter_ == 0), whose
-  // filter callbacks (e.g. DocFilter::is_matched_by_forward_filter() when
+  // Seal FTS indexers outside seg_mtx_. FtsColumnIndexer::reset_side_cfs()
+  // waits for searches that may have read Roaring postings. Their filter
+  // callbacks (e.g. DocFilter::is_matched_by_forward_filter() when
   // invert_to_forward_scan_ratio == 0) may acquire shared seg_mtx_ via
   // Segment::fetch(). sealing_ remains true so mutators cannot write to this
   // segment while sealing is in progress.

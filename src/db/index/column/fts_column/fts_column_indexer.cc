@@ -13,11 +13,10 @@
 // limitations under the License.
 
 #include "fts_column_indexer.h"
-#include <chrono>
 #include <cstring>
 #include <queue>
-#include <thread>
 #include <unordered_map>
+#include <ailego/pattern/defer.h>
 #include <roaring/roaring.h>
 #include <rocksdb/write_batch.h>
 #include <zvec/ailego/logger/logger.h>
@@ -67,9 +66,8 @@ Result<void> FtsColumnIndexer::open_reader(
   ctx_ = ctx;
   postings_cf_ = postings_cf;
   positions_cf_ = positions_cf;
-  term_freq_cf_ = term_freq_cf;
-  max_tf_cf_ = max_tf_cf;
-  doc_len_cf_ = doc_len_cf;
+  side_cfs_ = {term_freq_cf, max_tf_cf, doc_len_cf};
+  side_cfs_closed_.store(term_freq_cf == nullptr);
   stat_cf_ = stat_cf;
 
   scorer_ = std::make_shared<BM25Scorer>(bm25_params);
@@ -156,9 +154,7 @@ Result<void> FtsColumnIndexer::close() {
   tokenizer_pipeline_ = {};
   postings_cf_ = nullptr;
   positions_cf_ = nullptr;
-  term_freq_cf_.store(nullptr, std::memory_order_release);
-  max_tf_cf_.store(nullptr, std::memory_order_release);
-  doc_len_cf_.store(nullptr, std::memory_order_release);
+  side_cfs_ = {};
   stat_cf_ = nullptr;
   scorer_.reset();
 
@@ -192,7 +188,15 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
         field_name_));
   }
 
-  auto iter_result = build_iterator(ast);
+  // Get/MultiGet can return Roaring postings just before conversion. Keep
+  // their scoring data alive until the entire iterator tree is destroyed.
+  const auto *cfs = acquire_side_cfs();
+  AILEGO_DEFER([&]() {
+    if (cfs) {
+      release_side_cfs();
+    }
+  });
+  auto iter_result = build_iterator(ast, cfs);
   if (!iter_result.has_value()) {
     LOG_ERROR("FtsColumnIndexer::search: build_iterator failed. field[%s] %s",
               field_name_.c_str(), iter_result.error().message().c_str());
@@ -264,17 +268,36 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
 }
 
 // ============================================================
-// Side CF reset (dump path)
+// Side CF lifetime
 // ============================================================
 
-void FtsColumnIndexer::reset_side_cfs() {
-  cf_dropped_.store(true);
-  while (cf_counter_.load() > 0) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+const FtsColumnIndexer::SideCfs *FtsColumnIndexer::acquire_side_cfs() const {
+  if (side_cfs_closed_.load(std::memory_order_acquire)) {
+    return nullptr;
   }
-  term_freq_cf_.store(nullptr, std::memory_order_release);
-  max_tf_cf_.store(nullptr, std::memory_order_release);
-  doc_len_cf_.store(nullptr, std::memory_order_release);
+  std::lock_guard lock(side_cfs_mutex_);
+  if (side_cfs_closed_.load(std::memory_order_relaxed)) {
+    return nullptr;
+  }
+  ++side_cfs_readers_;
+  return &side_cfs_;
+}
+
+void FtsColumnIndexer::release_side_cfs() const {
+  std::lock_guard lock(side_cfs_mutex_);
+  if (--side_cfs_readers_ == 0 &&
+      side_cfs_closed_.load(std::memory_order_relaxed)) {
+    side_cfs_drained_.notify_all();
+  }
+}
+
+void FtsColumnIndexer::reset_side_cfs() {
+  std::unique_lock lock(side_cfs_mutex_);
+  // Conversion is complete. New searches can use inline BitPacked payloads
+  // without joining the readers that the seal has to drain.
+  side_cfs_closed_.store(true, std::memory_order_release);
+  side_cfs_drained_.wait(lock, [&] { return side_cfs_readers_ == 0; });
+  side_cfs_ = {};
 }
 
 // ============================================================
@@ -282,16 +305,16 @@ void FtsColumnIndexer::reset_side_cfs() {
 // ============================================================
 
 Result<DocIteratorPtr> FtsColumnIndexer::build_iterator(
-    const FtsAstNode &node) const {
+    const FtsAstNode &node, const SideCfs *cfs) const {
   switch (node.type()) {
     case FtsNodeType::TERM:
-      return build_term_iterator(static_cast<const TermNode &>(node));
+      return build_term_iterator(static_cast<const TermNode &>(node), cfs);
     case FtsNodeType::PHRASE:
-      return build_phrase_iterator(static_cast<const PhraseNode &>(node));
+      return build_phrase_iterator(static_cast<const PhraseNode &>(node), cfs);
     case FtsNodeType::AND:
-      return build_and_iterator(static_cast<const AndNode &>(node));
+      return build_and_iterator(static_cast<const AndNode &>(node), cfs);
     case FtsNodeType::OR:
-      return build_or_iterator(static_cast<const OrNode &>(node));
+      return build_or_iterator(static_cast<const OrNode &>(node), cfs);
     case FtsNodeType::EMPTY:
       // Null iterator reuses the existing AND/OR/search() null-handling path.
       return DocIteratorPtr{nullptr};
@@ -304,7 +327,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_iterator(
 
 Result<DocIteratorPtr> FtsColumnIndexer::create_term_iterator_from_raw(
     const std::string &term, rocksdb::PinnableSlice raw_data,
-    float boost) const {
+    const SideCfs *cfs, float boost) const {
   if (BitPackedPostingList::is_bitpacked_format(raw_data.data(),
                                                 raw_data.size())) {
     auto iter = std::make_unique<TermDocIterator>(term, std::move(raw_data),
@@ -329,27 +352,14 @@ Result<DocIteratorPtr> FtsColumnIndexer::create_term_iterator_from_raw(
     return nullptr;
   }
 
-  ++cf_counter_;
-  auto *term_freq_cf = term_freq_cf_.load(std::memory_order_acquire);
-  auto *doc_len_cf = doc_len_cf_.load(std::memory_order_acquire);
-  auto *max_tf_cf = max_tf_cf_.load(std::memory_order_acquire);
-  auto *cf_counter = &cf_counter_;
-  if (cf_dropped_) {
-    term_freq_cf = nullptr;
-    doc_len_cf = nullptr;
-    cf_counter = nullptr;
-    max_tf_cf = nullptr;
-    --cf_counter_;
-  }
-
-  // WAND upper bound.  When max_tf_cf is available we compute the tight
+  // WAND upper bound.  When $MAX_TF is available we compute the tight
   // score(df, max_tf, min_dl).  Otherwise fall back to the formula-derived
   // bound idf*(k1+1), which is still a valid upper bound yet much tighter
   // than +inf, so WAND pruning remains effective.
   float max_score_val = scorer_->max_score_bound(df);
-  if (max_tf_cf) {
+  if (cfs && cfs->max_tf) {
     WandOptimizer wand;
-    if (wand.open(scorer_, ctx_, max_tf_cf, 0) == 0) {
+    if (wand.open(scorer_, ctx_, cfs->max_tf, 0) == 0) {
       uint32_t max_tf = wand.read_max_tf(term);
       uint32_t min_dl = min_doc_len_.load(std::memory_order_relaxed);
       if (min_dl == std::numeric_limits<uint32_t>::max()) {
@@ -359,13 +369,13 @@ Result<DocIteratorPtr> FtsColumnIndexer::create_term_iterator_from_raw(
     }
   }
 
-  return std::make_unique<TermDocIterator>(term, bitmap, df, scorer_,
-                                           max_score_val, ctx_, term_freq_cf,
-                                           doc_len_cf, cf_counter, boost);
+  return std::make_unique<TermDocIterator>(
+      term, bitmap, df, scorer_, max_score_val, ctx_,
+      cfs ? cfs->term_freq : nullptr, cfs ? cfs->doc_len : nullptr, boost);
 }
 
 Result<DocIteratorPtr> FtsColumnIndexer::build_term_iterator(
-    const TermNode &term_node) const {
+    const TermNode &term_node, const SideCfs *cfs) const {
   const std::string &term = term_node.term;
 
   rocksdb::PinnableSlice raw_data;
@@ -374,7 +384,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_term_iterator(
     return DocIteratorPtr{nullptr};
   }
 
-  return create_term_iterator_from_raw(term, std::move(raw_data),
+  return create_term_iterator_from_raw(term, std::move(raw_data), cfs,
                                        term_node.boost);
 }
 
@@ -394,7 +404,7 @@ std::vector<rocksdb::PinnableSlice> FtsColumnIndexer::batch_get_postings(
 }
 
 Result<DocIteratorPtr> FtsColumnIndexer::build_phrase_iterator(
-    const PhraseNode &phrase_node) const {
+    const PhraseNode &phrase_node, const SideCfs *cfs) const {
   if (phrase_node.terms.empty()) {
     return DocIteratorPtr{nullptr};
   }
@@ -419,7 +429,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_phrase_iterator(
       return DocIteratorPtr{nullptr};
     }
     auto iter_result = create_term_iterator_from_raw(
-        terms[i], std::move(raw_postings[i]), phrase_node.boost);
+        terms[i], std::move(raw_postings[i]), cfs, phrase_node.boost);
     if (!iter_result.has_value()) {
       return iter_result;
     }
@@ -441,7 +451,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_phrase_iterator(
 }
 
 Result<DocIteratorPtr> FtsColumnIndexer::build_and_iterator(
-    const AndNode &and_node) const {
+    const AndNode &and_node, const SideCfs *cfs) const {
   if (and_node.children.empty()) {
     return DocIteratorPtr{nullptr};
   }
@@ -478,7 +488,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_and_iterator(
       const auto &term_node = static_cast<const TermNode &>(*child);
       if (!raw.empty()) {
         auto iter_result = create_term_iterator_from_raw(
-            term_node.term, std::move(raw), term_node.boost);
+            term_node.term, std::move(raw), cfs, term_node.boost);
         if (!iter_result.has_value()) {
           return iter_result;
         }
@@ -486,7 +496,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_and_iterator(
       }
       ++batched_cursor;
     } else {
-      auto iter_result = build_iterator(*child);
+      auto iter_result = build_iterator(*child, cfs);
       if (!iter_result.has_value()) {
         return iter_result;
       }
@@ -524,7 +534,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_and_iterator(
 }
 
 Result<DocIteratorPtr> FtsColumnIndexer::build_or_iterator(
-    const OrNode &or_node) const {
+    const OrNode &or_node, const SideCfs *cfs) const {
   if (or_node.children.empty()) {
     return DocIteratorPtr{nullptr};
   }
@@ -570,7 +580,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_or_iterator(
       const auto &term_node = static_cast<const TermNode &>(*child);
       if (!raw.empty()) {
         auto iter_result = create_term_iterator_from_raw(
-            term_node.term, std::move(raw), term_node.boost);
+            term_node.term, std::move(raw), cfs, term_node.boost);
         if (!iter_result.has_value()) {
           return iter_result;
         }
@@ -578,7 +588,7 @@ Result<DocIteratorPtr> FtsColumnIndexer::build_or_iterator(
       }
       ++batched_cursor;
     } else {
-      auto iter_result = build_iterator(*child);
+      auto iter_result = build_iterator(*child, cfs);
       if (!iter_result.has_value()) {
         return iter_result;
       }
@@ -610,7 +620,7 @@ Result<TokenizerPipelinePtr> FtsColumnIndexer::write_pipeline() const {
         "FtsColumnIndexer::insert: not opened. field=", field_name_));
   }
 
-  if (cf_dropped_.load(std::memory_order_acquire)) {
+  if (side_cfs_closed_.load(std::memory_order_acquire)) {
     return tl::make_unexpected(Status::InternalError(
         "FtsColumnIndexer::insert: field is sealed. field=", field_name_));
   }
@@ -663,10 +673,10 @@ Result<void> FtsColumnIndexer::insert(uint64_t seg_doc_id,
     // 3. Term-freq CF: term\0doc_id -> uint32_t tf
     std::string tf_value(sizeof(uint32_t), '\0');
     std::memcpy(tf_value.data(), &tf, sizeof(uint32_t));
-    batch.Put(term_freq_cf_.load(), doc_term_key, tf_value);
+    batch.Put(side_cfs_.term_freq, doc_term_key, tf_value);
 
     // 4. Max-TF CF: term -> max(tf) via merge
-    batch.Merge(max_tf_cf_.load(), term, tf_value);
+    batch.Merge(side_cfs_.max_tf, term, tf_value);
   }
 
   // 5. Doc-len CF: doc_id -> uint32_t doc_len
@@ -674,7 +684,7 @@ Result<void> FtsColumnIndexer::insert(uint64_t seg_doc_id,
   std::memcpy(doc_id_key.data(), &doc_id_32, sizeof(uint32_t));
   std::string doc_len_value(sizeof(uint32_t), '\0');
   std::memcpy(doc_len_value.data(), &doc_len, sizeof(uint32_t));
-  batch.Put(doc_len_cf_.load(), doc_id_key, doc_len_value);
+  batch.Put(side_cfs_.doc_len, doc_id_key, doc_len_value);
 
   if (auto s = ctx_->db_->Write(ctx_->write_opts_, &batch); !s.ok()) {
     return tl::make_unexpected(Status::InternalError(
@@ -750,8 +760,8 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
   }
   // Read actual CF handles: a previous failed seal may have reset the reader's
   // side pointers while leaving the column families available for retry.
-  auto *term_freq_cf = term_freq_cf_.load();
-  auto *doc_len_cf = doc_len_cf_.load();
+  auto *term_freq_cf = side_cfs_.term_freq;
+  auto *doc_len_cf = side_cfs_.doc_len;
   if (!term_freq_cf) term_freq_cf = ctx_->get_cf(field_name_ + kFtsTfSuffix);
   if (!doc_len_cf) doc_len_cf = ctx_->get_cf(field_name_ + kFtsDocLenSuffix);
   if (!postings_cf_ || !stat_cf_ || !scorer_) {
