@@ -38,7 +38,6 @@
 #include <zvec/db/doc.h>
 #include <zvec/db/doc_iterator.h>
 #include <zvec/db/options.h>
-#include <zvec/db/reranker.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
 #include "db/collection_query_internal.h"
@@ -60,6 +59,7 @@
 #include "db/index/segment/segment.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
+#include "db/reranker/reranker_internal.h"
 #include "db/sqlengine/analyzer/query_analyzer.h"
 #include "db/sqlengine/sqlengine.h"
 #include "zvec/core/interface/index.h"
@@ -2463,8 +2463,8 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
   }
 
   // Dispatch rerank — schema info injected via field_schemas
-  return reranker::rerank(query.rerank, query_results, field_schemas,
-                          query.topk);
+  return reranker::rerank_impl(query.rerank, query_results, field_schemas,
+                               query.topk, !options_.enable_mmap_);
 }
 
 Result<GroupResults> CollectionImpl::group_by_query(
