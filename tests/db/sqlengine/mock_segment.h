@@ -590,12 +590,8 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  Status optimize_in_place(std::atomic<bool> *) override {
-    return Status::OK();
-  }
-
-  bool needs_index_rebuild() const override {
-    return false;
+  Result<ReuseDecision> prepare_for_reuse(std::atomic<bool> *) override {
+    return ReuseDecision::kReuse;
   }
 
   void remove_writing_forward_block() override {}

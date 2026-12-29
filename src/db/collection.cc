@@ -232,7 +232,7 @@ class CollectionImpl : public Collection {
 
   Status publish_pending_segment_switch();
 
-  Status ensure_writing_segment_sealed_for_maintenance(
+  Status freeze_writer_for_maintenance(
       Segment::DumpMode mode = Segment::DumpMode::kSealAll,
       Segment::Ptr *prepared = nullptr);
 
@@ -253,7 +253,7 @@ class CollectionImpl : public Collection {
   Result<std::vector<std::string>> build_iterator_columns(
       const IteratorOptions &options) const;
 
-  // Builds the iterator state (schema snapshot, sealed segment list, cloned
+  // Builds the iterator state (schema snapshot, frozen segment list, cloned
   // delete store, scan columns and delete filter) into a DocIterator::Impl.
   // The caller (create_iterator) holds schema_handle_mtx_ exclusively and
   // registers the active-iterator count.
@@ -389,7 +389,7 @@ class CollectionImpl : public Collection {
   static_assert(std::atomic<bool>::is_always_lock_free);
   std::atomic<bool> optimize_stop_{true};
 
-  // Only this handle's unpublished outputs go here. Sealed segment and block
+  // Only this handle's unpublished outputs go here. Persisted segment and block
   // IDs allocated by this handle are never reused during its lifetime.
   std::list<std::string> pending_index_unlinks_;
 
@@ -743,7 +743,7 @@ Status CollectionImpl::create_index(const std::string &column_name,
   // forbidden writing until index is ready
   std::lock_guard write_lock(write_mtx_);
 
-  s = ensure_writing_segment_sealed_for_maintenance();
+  s = freeze_writer_for_maintenance();
   CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
@@ -921,7 +921,7 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   // forbidden writing until index is ready
   std::lock_guard write_lock(write_mtx_);
 
-  s = ensure_writing_segment_sealed_for_maintenance();
+  s = freeze_writer_for_maintenance();
   CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
@@ -1089,8 +1089,8 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     if (optimize_stop_.load(std::memory_order_relaxed)) {
       return Status::Cancelled();
     }
-    auto s = ensure_writing_segment_sealed_for_maintenance(
-        Segment::DumpMode::kFreeze, &prepared);
+    auto s =
+        freeze_writer_for_maintenance(Segment::DumpMode::kFreeze, &prepared);
     CHECK_RETURN_STATUS(s);
 
     persist_segments = get_all_persist_segments();
@@ -1298,13 +1298,15 @@ Result<std::vector<SegmentTask::Ptr>> CollectionImpl::prepare_compact_tasks(
 
   std::vector<Segment::Ptr> group;
   auto prepare_group = [&](bool last) -> Status {
-    // A merge or purge rebuilds indexes from the forward store. Only try
-    // in-place work (including a cancelled seal) if we could keep the input.
+    // Merges and purges rebuild ordinary inverted indexes from forward
+    // data. ReduceFts reads BitPacked postings from the source segments.
     if (group.size() == 1 && !purge_deleted_docs) {
       const auto &segment = group.front();
-      auto s = segment->optimize_in_place(&optimize_stop_);
-      CHECK_RETURN_STATUS(s);
-      if (!segment->needs_index_rebuild()) {
+      auto decision = segment->prepare_for_reuse(&optimize_stop_);
+      if (!decision) {
+        return decision.error();
+      }
+      if (*decision == Segment::ReuseDecision::kReuse) {
         if (last || !segment->all_vector_index_ready()) {
           tasks.push_back(SegmentTask::CreateCreateVectorIndexTask(
               CreateVectorIndexTask{segment, "", nullptr, concurrency}));
@@ -1492,7 +1494,7 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   s = new_schema->add_field(field_copy);
   CHECK_RETURN_STATUS(s);
 
-  s = ensure_writing_segment_sealed_for_maintenance();
+  s = freeze_writer_for_maintenance();
   CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
@@ -1550,7 +1552,7 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
   s = new_schema->drop_field(column_name);
   CHECK_RETURN_STATUS(s);
 
-  s = ensure_writing_segment_sealed_for_maintenance();
+  s = freeze_writer_for_maintenance();
   CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
@@ -1617,7 +1619,7 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   s = new_schema->alter_field(column_name, field_copy);
   CHECK_RETURN_STATUS(s);
 
-  s = ensure_writing_segment_sealed_for_maintenance();
+  s = freeze_writer_for_maintenance();
   CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
@@ -1826,7 +1828,7 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
 
 bool CollectionImpl::has_pending_segment_switch() const {
   return pending_segment_switch_version_.has_value() ||
-         (writing_segment_ && writing_segment_->has_sealed_indexer());
+         (writing_segment_ && writing_segment_->requires_writer_switch());
 }
 
 Status CollectionImpl::commit_pending_segment_switch() {
@@ -1842,16 +1844,16 @@ Status CollectionImpl::commit_pending_segment_switch() {
 Status CollectionImpl::publish_pending_segment_switch() {
   auto s = commit_pending_segment_switch();
   CHECK_RETURN_STATUS(s);
-  if (writing_segment_ && writing_segment_->has_sealed_indexer()) {
+  if (writing_segment_ && writing_segment_->requires_writer_switch()) {
     return switch_to_new_segment_for_writing();
   }
   return Status::OK();
 }
 
-Status CollectionImpl::ensure_writing_segment_sealed_for_maintenance(
-    Segment::DumpMode mode, Segment::Ptr *prepared) {
+Status CollectionImpl::freeze_writer_for_maintenance(Segment::DumpMode mode,
+                                                     Segment::Ptr *prepared) {
   if (writing_segment_->has_record() ||
-      writing_segment_->has_sealed_indexer()) {
+      writing_segment_->requires_writer_switch()) {
     return switch_to_new_segment_for_writing(mode, prepared);
   }
   return commit_pending_segment_switch();
@@ -1871,12 +1873,12 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   auto s = commit_pending_segment_switch();
   CHECK_RETURN_STATUS(s);
 
-  if (!writing_segment_->has_sealed_indexer() &&
+  if (!writing_segment_->requires_writer_switch() &&
       writing_segment_->doc_count() == 0) {
     return writing_segment_->flush();
   }
 
-  if (!writing_segment_->is_dumped()) {
+  if (!writing_segment_->is_frozen()) {
     s = writing_segment_->dump(mode);
     CHECK_RETURN_STATUS(s);
   }
@@ -2752,7 +2754,7 @@ Status CollectionImpl::recovery() {
 
   // Finish an interrupted segment switch whose dump() already persisted a seal
   // marker on the writer before the switch manifest was saved.
-  if (!options_.read_only_ && writing_segment_->has_sealed_indexer()) {
+  if (!options_.read_only_ && writing_segment_->requires_writer_switch()) {
     s = switch_to_new_segment_for_writing();
     CHECK_RETURN_STATUS(s);
   }
@@ -2788,7 +2790,7 @@ Status CollectionImpl::recover_idmap_and_delete_store() {
   return Status::OK();
 }
 
-// Called only for sealed segments under exclusive collection ownership, with
+// Called only for persisted segments under exclusive collection ownership, with
 // no concurrent maintenance. The active writer can own unmanifested blocks.
 void CollectionImpl::cleanup_unpublished_indexes(const SegmentMeta &segment) {
   namespace fs = std::filesystem;
@@ -2835,7 +2837,7 @@ void CollectionImpl::cleanup_unpublished_indexes(const SegmentMeta &segment) {
     }
   }
   if (ec) {
-    LOG_WARN("Failed to scan sealed segment for unpublished indexes: %s: %s",
+    LOG_WARN("Failed to scan persisted segment for unpublished indexes: %s: %s",
              dir.c_str(), ec.message().c_str());
     return;
   }
@@ -3174,8 +3176,7 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
   impl->schema = schema_;
   impl->include_vector = options.include_vector_;
 
-  // Validate before sealing the writing segment so invalid options fail fast
-  // without leaving a sealed-segment side effect.
+  // Reject invalid iterator options before freezing the writer.
   auto columns = build_iterator_columns(options);
   if (!columns) {
     return tl::make_unexpected(columns.error());
@@ -3191,9 +3192,9 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
       // no concurrent writes exist.
       impl->segments = get_all_segments_unsafe();
     } else {
-      // Seal the writing segment so concurrent writes cannot mutate the
-      // snapshot; has_record() also covers delete-only segments.
-      auto s = ensure_writing_segment_sealed_for_maintenance();
+      // Freeze the writer to protect the snapshot from concurrent writes.
+      // has_record() also covers delete-only segments.
+      auto s = freeze_writer_for_maintenance();
       CHECK_RETURN_STATUS_EXPECTED(s);
       impl->segments = get_all_persist_segments();
     }
