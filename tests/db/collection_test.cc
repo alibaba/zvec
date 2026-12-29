@@ -2165,6 +2165,172 @@ TEST_F(CollectionTest, Feature_Delete_Repeated) {
   func(100);
 }
 
+TEST_F(CollectionTest, QueryCompletesDuringSingleDeleteWalCreation) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> docs{make_doc("target", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  ASSERT_TRUE(collection_->optimize().ok());
+  // Keep the writing segment in the query too. Flush retires its WAL.
+  std::vector<Doc> fresh{make_doc("fresh", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(fresh), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+
+  // Force the next WAL open to log synchronously, before the delete changes
+  // the ID map or bitmap. Pause there while the delete still holds its locks.
+  auto manifest = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manifest.has_value()) << manifest.error().message();
+  auto segment = manifest.value()->get_current_version().writing_segment_meta();
+  auto wal = FileHelper::MakeWalPath(col_path, segment->id(),
+                                     segment->writing_forward_block()->id());
+  ASSERT_TRUE(FileHelper::CreateDirectory(wal));
+  struct WalBarrier final : ailego::Logger {
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (std::string_view(format).find("Cannot create WAL") == 0) {
+        entered.set_value();
+        resume.get_future().wait();
+      }
+    }
+    std::promise<void> entered;
+    std::promise<void> resume;
+  };
+  auto barrier = std::make_shared<WalBarrier>();
+  {
+    auto previous = ailego::LoggerBroker::Register(barrier);
+    auto restore = ailego::ScopeGuard::Make(
+        [&] { ailego::LoggerBroker::Register(previous); });
+    auto deletion = std::async(
+        std::launch::async, [&] { return collection_->delete_({"target"}); });
+    std::future<Result<DocPtrList>> reader;
+    {
+      // Release the delete before the futures, even if an assertion fails.
+      auto release =
+          ailego::ScopeGuard::Make([&] { barrier->resume.set_value(); });
+      ASSERT_EQ(
+          barrier->entered.get_future().wait_for(std::chrono::seconds(10)),
+          std::future_status::ready);
+      reader = std::async(std::launch::async, [&] {
+        SearchQuery query;
+        query.topk_ = 2;
+        query.filter_ = "value > 0";
+        return collection_->query(query);
+      });
+      ASSERT_EQ(reader.wait_for(std::chrono::seconds(10)),
+                std::future_status::ready);
+    }
+    auto hits = reader.get();
+    ASSERT_TRUE(hits.has_value()) << hits.error().message();
+    ASSERT_EQ(hits->size(), 2u);
+    auto failed = deletion.get();
+    ASSERT_TRUE(failed.has_value()) << failed.error().message();
+    ASSERT_EQ(failed->size(), 1u);
+    EXPECT_EQ(failed->front().code(), StatusCode::INTERNAL_ERROR);
+  }
+  ASSERT_TRUE(FileHelper::RemoveDirectory(wal));
+  ASSERT_NO_FATAL_FAILURE(expect_value("target", 1));
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->delete_({"target"}), 1));
+}
+
+TEST_F(CollectionTest, ConcurrentSingleDeletesHaveOneWinnerPerKey) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial;
+  for (int i = 0; i < 64; ++i) {
+    initial.push_back(make_doc(std::to_string(i), i));
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 64));
+  ASSERT_TRUE(collection_->optimize().ok());
+
+  std::promise<void> start;
+  auto gate = start.get_future().share();
+  auto erase = [&] {
+    gate.wait();
+    std::vector<Result<WriteResults>> results;
+    for (int i = 0; i < 64; ++i) {
+      results.push_back(collection_->delete_({std::to_string(i)}));
+    }
+    return results;
+  };
+  auto worker = std::async(std::launch::async, erase);
+  start.set_value();
+  auto first = erase();
+  auto second = worker.get();
+  for (size_t i = 0; i < first.size(); ++i) {
+    SCOPED_TRACE(i);
+    ASSERT_TRUE(first[i].has_value()) << first[i].error().message();
+    ASSERT_TRUE(second[i].has_value()) << second[i].error().message();
+    ASSERT_EQ(first[i]->size(), 1u);
+    ASSERT_EQ(second[i]->size(), 1u);
+    auto a = first[i]->front().code();
+    auto b = second[i]->front().code();
+    if (b == StatusCode::OK) {
+      std::swap(a, b);
+    }
+    EXPECT_EQ(a, StatusCode::OK);
+    EXPECT_EQ(b, StatusCode::NOT_FOUND);
+  }
+
+  std::vector<Doc> replacement{make_doc("0", 99)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(replacement), 1));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto stats = collection_->stats();
+  ASSERT_TRUE(stats.has_value()) << stats.error().message();
+  EXPECT_EQ(stats->doc_count, 1u);
+  ASSERT_NO_FATAL_FAILURE(expect_value("0", 99));
+}
+
+TEST_F(CollectionTest, SingleDeletesRaceWithWritesAcrossSegmentSwitch) {
+  auto schema = make_schema();
+  schema.set_max_doc_count_per_segment(1000);
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  std::vector<Doc> initial;
+  for (int i = 0; i < 1000; ++i) {
+    initial.push_back(make_doc(std::to_string(i), i));
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1000));
+
+  // The next insert switches the writing segment even if deletes ran first.
+  auto worker = std::async(std::launch::async, [&] {
+    std::vector<Result<WriteResults>> results;
+    for (int i = 0; i < 64; ++i) {
+      results.push_back(collection_->delete_({std::to_string(i)}));
+    }
+    return results;
+  });
+  for (int i = 0; i < 64; ++i) {
+    std::vector<Doc> fresh{make_doc("new_" + std::to_string(i), i)};
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(fresh), 1));
+    ASSERT_NO_FATAL_FAILURE(expect_value("999", 999));
+    if (i % 8 == 0) {
+      ASSERT_TRUE(collection_->sync_wal().ok());
+    }
+  }
+  for (const auto &result : worker.get()) {
+    ASSERT_NO_FATAL_FAILURE(expect_write(result, 1));
+  }
+
+  auto check = [&] {
+    auto stats = collection_->stats();
+    ASSERT_TRUE(stats.has_value()) << stats.error().message();
+    EXPECT_EQ(stats->doc_count, 1000u);
+    for (int i = 0; i < 64; ++i) {
+      auto key = std::to_string(i);
+      auto deleted = collection_->fetch({key});
+      ASSERT_TRUE(deleted.has_value()) << deleted.error().message();
+      ASSERT_EQ(deleted->count(key), 1u);
+      EXPECT_EQ(deleted->at(key), nullptr);
+      ASSERT_NO_FATAL_FAILURE(expect_value("new_" + key, i));
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(check());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check());
+}
+
 TEST_F(CollectionTest, DeleteByFilterAllowsReinsertingDeletedKey) {
   ASSERT_NO_FATAL_FAILURE(create(make_schema()));
   std::vector<Doc> initial{make_doc("target", 1), make_doc("other", 2)};

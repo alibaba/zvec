@@ -623,7 +623,10 @@ class SegmentImpl : public Segment,
   // this writing batch cannot fail due to block ID exhaustion.
   std::optional<BlockID> reserved_next_writing_block_id_;
 
-  // WAL
+  // Under shared seg_mtx_, PK deletes serialize with each other and with
+  // readers of the WAL pointer (including first creation after a flush).
+  // Exclusive seg_mtx_ already excludes all such callers.
+  std::mutex pk_delete_mtx_;
   WalFilePtr wal_file_{nullptr};
   // Once the checkpoint is published, only removal may be retried.
   WalFilePtr retired_wal_{nullptr};
@@ -633,9 +636,9 @@ class SegmentImpl : public Segment,
 
   // Segment-level lock for mutable segment state: the forward stores, the
   // indexer maps, the column set, the block metadata, and sealing_/sealed_.
-  // Write paths take it exclusive, read accessors shared. Public entries lock;
-  // the *_unsafe helpers and the memory-component rebuild assume the caller
-  // holds it.
+  // Structural writes take it exclusive, PK deletes and reads shared.
+  // Public entries lock. The *_unsafe helpers and memory-component rebuild
+  // assume the caller holds it.
   //
   // Lock order: seg_mtx_ -> doc_ids_mtx_. Mutations to doc_ids_ hold both
   // exclusive seg_mtx_ and exclusive doc_ids_mtx_, while get_global_doc_id()
@@ -893,6 +896,8 @@ uint64_t SegmentImpl::doc_count(const IndexFilter::Ptr filter) {
 }
 
 bool SegmentImpl::has_record() {
+  std::shared_lock lock(seg_mtx_);
+  std::lock_guard delete_lock(pk_delete_mtx_);
   return doc_count() > 0 || (wal_file_ != nullptr && wal_file_->has_record());
 }
 
@@ -1276,7 +1281,10 @@ Status SegmentImpl::upsert(Doc &doc) {
 }
 
 Status SegmentImpl::Delete(const std::string &pk) {
-  std::lock_guard lock(seg_mtx_);
+  // DELETE never rotates a block, updates an index, or changes doc_ids_.
+  // Hold the segment stable while allowing concurrent search and fetch.
+  std::shared_lock lock(seg_mtx_);
+  std::lock_guard delete_lock(pk_delete_mtx_);
   if (sealing_) {
     return Status::NotSupported("Segment is being dumped.");
   }
@@ -3327,6 +3335,7 @@ Status SegmentImpl::sync_wal() {
   uint64_t target;
   {
     std::shared_lock lock(seg_mtx_);
+    std::lock_guard delete_lock(pk_delete_mtx_);
     wal = wal_file_;
     if (!wal) {
       return Status::OK();
