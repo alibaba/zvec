@@ -1720,6 +1720,14 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
+  // The writer stores the primary key and user fields in one file. Reject
+  // duplicate names before appending to the WAL or replacing an existing key.
+  if (!docs.empty() && schema_->get_forward_field(USER_ID)) {
+    return tl::make_unexpected(
+        Status::NotSupported("Rename or drop the legacy column ", USER_ID,
+                             " before inserting or updating documents"));
+  }
+
   for (auto &&doc : docs) {
     auto s = doc.validate_and_sanitize(schema_, mode == WriteMode::UPDATE);
     CHECK_RETURN_STATUS_EXPECTED(s);

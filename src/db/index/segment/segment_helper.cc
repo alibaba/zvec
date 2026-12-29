@@ -200,12 +200,11 @@ Status SegmentHelper::ReduceScalar(
   auto forward_path = FileHelper::MakeForwardBlockPath(
       output_segment_path, forward_block_id, forward_use_parquet);
 
-  std::shared_ptr<ForwardWriter> forward_writer;
-  if (forward_use_parquet) {
-    forward_writer = ForwardWriter::CreateParquetWriter(forward_path);
-  } else {
-    forward_writer = ForwardWriter::CreateArrowIPCWriter(forward_path);
-  }
+  auto make_writer = [forward_use_parquet](const std::string &path) {
+    return forward_use_parquet ? ForwardWriter::CreateParquetWriter(path)
+                               : ForwardWriter::CreateArrowIPCWriter(path);
+  };
+  auto forward_writer = make_writer(forward_path);
 
   // invert index
   auto all_fields = schema->fields();
@@ -237,7 +236,18 @@ Status SegmentHelper::ReduceScalar(
   *doc_count = 0;
 
   std::vector<std::string> all_reduce_columns{GLOBAL_DOC_ID, USER_ID};
+  // Preserve v0.7.0's separate numeric USER_ID block. The two columns
+  // share the same row selection but cannot share a name within a file.
+  std::unique_ptr<ForwardWriter> legacy_writer;
+  BlockID legacy_block_id{0};
+  int legacy_index = -1;
   for (auto &column : columns) {
+    if (column == USER_ID) {
+      legacy_index = static_cast<int>(all_reduce_columns.size());
+      legacy_block_id = block_id_generator();
+      legacy_writer = make_writer(FileHelper::MakeForwardBlockPath(
+          output_segment_path, legacy_block_id, forward_use_parquet));
+    }
     all_reduce_columns.push_back(column);
   }
 
@@ -284,7 +294,22 @@ Status SegmentHelper::ReduceScalar(
       }
 
       // forward
-      as = forward_writer->insert_batch(filtered_batch);
+      auto primary = filtered_batch;
+      if (legacy_writer) {
+        if (filtered_batch->column(legacy_index)->type_id() ==
+            arrow::Type::STRING) {
+          return Status::InternalError("Missing numeric legacy user ID column");
+        }
+        auto aux = filtered_batch->SelectColumns({legacy_index});
+        auto rest = filtered_batch->RemoveColumn(legacy_index);
+        if (!aux.ok() || !rest.ok()) {
+          return Status::InternalError("Failed to split legacy user ID column");
+        }
+        as = legacy_writer->insert_batch(*aux);
+        if (!as.ok()) return Status::InternalError(as.message());
+        primary = *rest;
+      }
+      as = forward_writer->insert_batch(primary);
       if (!as.ok()) {
         return Status::InternalError("writer insert failed: ", as.message());
       }
@@ -316,9 +341,19 @@ Status SegmentHelper::ReduceScalar(
   forward_meta.set_min_doc_id(*min_doc_id);
   forward_meta.set_max_doc_id(*max_doc_id);
   forward_meta.set_doc_count(*doc_count);
+  if (legacy_writer) {
+    as = legacy_writer->finalize();
+    if (!as.ok()) return Status::InternalError(as.message());
+    all_reduce_columns.erase(all_reduce_columns.begin() + legacy_index);
+  }
   forward_meta.set_columns(all_reduce_columns);
 
   output_block_metas->push_back(forward_meta);
+  if (legacy_writer) {
+    output_block_metas->emplace_back(legacy_block_id, BlockType::SCALAR,
+                                     *min_doc_id, *max_doc_id, *doc_count,
+                                     std::vector<std::string>{USER_ID});
+  }
 
   if (invert_indexer) {
     auto s = invert_indexer->flush();
@@ -348,6 +383,10 @@ Status SegmentHelper::ReduceScalarIndex(
   for (int i = 0; i < num_columns; ++i) {
     auto field = a_schema->field(i);
     auto column_name = field->name();
+    // A legacy numeric index must never receive the string primary key.
+    if (column_name == USER_ID && field->type()->id() == arrow::Type::STRING) {
+      continue;
+    }
 
     auto indexer = (*invert_indexer)[column_name];
     if (!indexer) {

@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <ailego/parallel/multi_thread_list.h>
@@ -485,7 +486,10 @@ class SegmentImpl : public Segment,
   struct FetchProjection {
     std::vector<std::string> columns;
     std::shared_ptr<arrow::Schema> schema;
+    bool legacy_uid{false};
   };
+  Status fetch_legacy_uid(uint64_t global_id, int row,
+                          const Doc::Ptr &doc) const;
   bool build_fetch_projection(
       const std::optional<std::vector<std::string>> &output_fields,
       FetchProjection &projection) const;
@@ -610,6 +614,9 @@ class SegmentImpl : public Segment,
   mutable std::shared_mutex doc_ids_mtx_;
   // Maps segment-local doc ID (array index) to global doc ID (stored value)
   std::vector<uint64_t> doc_ids_;
+
+  // Set during open for the separate numeric USER_ID files written by v0.7.0.
+  bool has_legacy_uid_{false};
 
   // Only valid for a read-only collection; queries never modify this flag.
   bool has_identity_doc_ids_{false};
@@ -1354,6 +1361,16 @@ bool SegmentImpl::build_fetch_projection(
     const std::optional<std::vector<std::string>> &output_fields,
     FetchProjection &projection) const {
   projection.columns = fetch_columns(output_fields);
+  if (has_legacy_uid_) {
+    // The first two columns are the internal IDs. Read the numeric field
+    // from its own file so name-based lookup cannot pick the string key.
+    auto &columns = projection.columns;
+    auto it = std::find(columns.begin() + 2, columns.end(), USER_ID);
+    if (it != columns.end()) {
+      columns.erase(it);
+      projection.legacy_uid = true;
+    }
+  }
   const auto &forward_columns = projection.columns;
 
   // Build result schema
@@ -1566,11 +1583,44 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_result(
   const auto &forward_columns = projection->columns;
   const auto &result_schema = projection->schema;
 
-  return fetch_doc_locked(segment_doc_id, g_doc_id, forward_columns,
-                          result_schema, include_vector);
+  auto doc = fetch_doc_locked(segment_doc_id, g_doc_id, forward_columns,
+                              result_schema, include_vector);
+  if (projection->legacy_uid && doc && *doc) {
+    auto status = fetch_legacy_uid(g_doc_id, segment_doc_id, *doc);
+    if (!status.ok()) return tl::make_unexpected(status);
+  }
+  return doc;
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
                                     "Insufficient memory to fetch document"));
+}
+
+Status SegmentImpl::fetch_legacy_uid(uint64_t global_id, int row,
+                                     const Doc::Ptr &doc) const {
+  const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    const auto &block = blocks[i];
+    if (block.contain_column(GLOBAL_DOC_ID) || !block.contain_column(USER_ID) ||
+        global_id < block.min_doc_id() || global_id > block.max_doc_id()) {
+      continue;
+    }
+    auto first =
+        std::lower_bound(doc_ids_.begin(), doc_ids_.end(), block.min_doc_id());
+    const int local = row - static_cast<int>(first - doc_ids_.begin());
+    auto table =
+        persist_stores_[i]->fetch_result({USER_ID}, std::vector<int>{local});
+    if (!table.ok()) return ForwardReadError(table.status());
+    if (!*table || (*table)->num_columns() != 1 || (*table)->num_rows() != 1 ||
+        (*table)->column(0)->num_chunks() != 1) {
+      return Status::InternalError("Missing legacy column value in segment ",
+                                   id());
+    }
+    DocPtrList docs{doc};
+    return ConvertArrowColumnToDocFields(
+        (*table)->column(0)->chunk(0).get(),
+        *collection_schema_->get_forward_field(USER_ID), docs.begin());
+  }
+  return Status::InternalError("Missing legacy column block in segment ", id());
 }
 
 Result<Doc::Ptr> SegmentImpl::fetch_doc_locked(
@@ -1878,7 +1928,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
     const std::vector<uint64_t> &doc_ids,
     const std::optional<std::vector<std::string>> &output_fields,
     bool include_vector) try {
-  if (include_vector || doc_ids.size() < 2) {
+  if (include_vector || doc_ids.size() < 2 || has_legacy_uid_) {
     return Segment::fetch_batch_result(doc_ids, output_fields, include_vector);
   }
   return options_.enable_mmap_ ? fetch_batch_mmap(doc_ids, output_fields)
@@ -4559,6 +4609,13 @@ RecordBatchReaderPtr SegmentImpl::scan(
     std::vector<std::string> interested_cols;
     for (const auto &col : columns) {
       if (block.contain_column(col)) {
+        // The legacy numeric field and the key live in different files.
+        // Each reader must project its physical column only once.
+        if (has_legacy_uid_ && col == USER_ID &&
+            std::find(interested_cols.begin(), interested_cols.end(), col) !=
+                interested_cols.end()) {
+          continue;
+        }
         interested_cols.push_back(col);
       }
     }
@@ -4643,13 +4700,15 @@ RecordBatchReaderPtr SegmentImpl::scan(
   }
 
   std::vector<std::shared_ptr<arrow::Field>> fields;
+  bool key_selected = false;
   for (const auto &col : columns) {
     if (col == LOCAL_ROW_ID) {
       continue;
     } else if (col == GLOBAL_DOC_ID) {
       fields.push_back(arrow::field(GLOBAL_DOC_ID, arrow::uint64(), false));
-    } else if (col == USER_ID) {
+    } else if (col == USER_ID && (!has_legacy_uid_ || !key_selected)) {
       fields.push_back(arrow::field(USER_ID, arrow::utf8(), false));
+      key_selected = true;
     } else {
       auto *field = collection_schema_->get_field(col);
       std::shared_ptr<arrow::Field> arrow_field;
@@ -4695,6 +4754,7 @@ SegmentImpl::CombinedRecordBatchReader::CombinedRecordBatchReader(
   auto schema = !readers_.empty() ? readers_[0]->schema() : target_schema;
   if (schema) {
     std::vector<std::shared_ptr<arrow::Field>> selected_fields;
+    int physical = 0;
     for (size_t i = 0; i < columns.size(); ++i) {
       auto &col_name = columns[i];
       if (col_name == LOCAL_ROW_ID) {
@@ -4703,9 +4763,9 @@ SegmentImpl::CombinedRecordBatchReader::CombinedRecordBatchReader(
         emit_segment_row_id_ = true;
         segment_row_id_output_col_index_ = static_cast<int>(i);
       } else {
-        if (auto field = schema->GetFieldByName(col_name); field) {
-          selected_fields.push_back(field);
-        }
+        // The target schema is already in projection order. A name may
+        // occur twice in a legacy collection.
+        selected_fields.push_back(schema->field(physical++));
       }
     }
 
@@ -4860,6 +4920,13 @@ Status SegmentImpl::insert_array_to_invert_indexer(
 }
 
 
+// DDL may rename or remove the numeric column written by v0.7.0. The
+// namesake in a primary block is the key and must stay in the manifest.
+static bool HasUserColumn(const BlockMeta &block, const std::string &name) {
+  return block.contain_column(name) &&
+         (name != USER_ID || !block.contain_column(GLOBAL_DOC_ID));
+}
+
 Status SegmentImpl::prepare_column_change(
     const std::string &old_column_name, const FieldSchema *old_field_schema,
     const FieldSchema::Ptr &new_column_schema,
@@ -4884,7 +4951,7 @@ Status SegmentImpl::prepare_column_change(
     for (size_t idx = 0; idx < persisted_blocks.size(); ++idx) {
       auto &block = persisted_blocks[idx];
       if (block.type() == BlockType::SCALAR &&
-          block.contain_column(old_column_name)) {
+          HasUserColumn(block, old_column_name)) {
         if (block.columns_.size() > 1) {
           block.del_column(old_column_name);
         } else {
@@ -4904,7 +4971,7 @@ Status SegmentImpl::prepare_column_change(
     std::vector<int> del_local_idx;
     for (size_t idx = 0; idx < local_blocks.size(); ++idx) {
       const auto &block = local_blocks[idx];
-      if (block.contain_column(old_column_name) && block.columns_.size() == 1) {
+      if (HasUserColumn(block, old_column_name) && block.columns_.size() == 1) {
         del_local_idx.push_back(static_cast<int>(idx));
       }
     }
@@ -5175,7 +5242,7 @@ Status SegmentImpl::check_alter_column_block_id_headroom(
   }
   size_t needed_ids = 0;
   for (const auto &block : scalar_blocks) {
-    if (block.contain_column(column_name)) {
+    if (HasUserColumn(block, column_name)) {
       ++needed_ids;
     }
   }
@@ -5358,7 +5425,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
 
   std::vector<BlockMeta> filter_column_blocks;
   for (const auto &block : scalar_blocks) {
-    if (block.contain_column(column_name)) {
+    if (HasUserColumn(block, column_name)) {
       filter_column_blocks.push_back(block);
     }
   }
@@ -5807,6 +5874,19 @@ Status SegmentImpl::load_persist_scalar_blocks() {
     std::lock_guard<std::shared_mutex> doc_id_lock(doc_ids_mtx_);
     doc_ids_.reserve(segment_meta_->doc_count());
   }
+  // v0.7.0 allowed add_column() to append a numeric field named USER_ID.
+  // Match each of its files to exactly one primary block in the same segment.
+  std::shared_ptr<arrow::Field> legacy_uid;
+  if (const auto *field = collection_schema_->get_forward_field(USER_ID)) {
+    if (field->data_type() < DataType::INT32 ||
+        field->data_type() > DataType::DOUBLE) {
+      return Status::NotSupported("Unsupported legacy column type for ",
+                                  USER_ID);
+    }
+    auto status = ConvertFieldSchemaToArrowField(field, &legacy_uid);
+    if (!status.ok()) return Status::InternalError(status.message());
+  }
+  std::set<std::tuple<uint64_t, uint64_t, uint32_t>> primary_ranges;
   for (const auto &block : segment_meta_->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) {
       auto forward_path = FileHelper::MakeForwardBlockPath(
@@ -5823,8 +5903,21 @@ Status SegmentImpl::load_persist_scalar_blocks() {
       persist_stores_.push_back(forward_store);
 
       if (!block.contain_column(GLOBAL_DOC_ID)) {
+        if (legacy_uid && block.contain_column(USER_ID)) {
+          const auto schema = forward_store->physic_schema();
+          if (block.columns().size() != 1 || !schema ||
+              schema->num_fields() != 1 ||
+              schema->field(0)->name() != USER_ID ||
+              !schema->field(0)->type()->Equals(legacy_uid->type()) ||
+              !primary_ranges.erase({block.min_doc_id(), block.max_doc_id(),
+                                     block.doc_count()})) {
+            return Status::InternalError(
+                "Invalid legacy user ID block in segment ", id());
+          }
+        }
         continue;
       }
+      const auto first_row = doc_ids_.size();
       auto rb_reader = forward_store->scan({GLOBAL_DOC_ID});
       if (!rb_reader) {
         LOG_ERROR("Failed to create scan reader for persist block %u",
@@ -5860,8 +5953,29 @@ Status SegmentImpl::load_persist_scalar_blocks() {
                           values + uint64_array->length());
         }
       }
+      if (legacy_uid) {
+        const auto schema = forward_store->physic_schema();
+        const auto pk = schema ? schema->GetFieldByName(USER_ID) : nullptr;
+        const auto loaded = doc_ids_.size() - first_row;
+        if (!pk || pk->type()->id() != arrow::Type::STRING ||
+            !block.contain_column(USER_ID) || loaded != block.doc_count() ||
+            (loaded && (doc_ids_[first_row] != block.min_doc_id() ||
+                        doc_ids_.back() != block.max_doc_id()))) {
+          return Status::InternalError(
+              "Invalid primary block for legacy user ID in segment ", id());
+        }
+        if (loaded) {
+          primary_ranges.emplace(block.min_doc_id(), block.max_doc_id(),
+                                 block.doc_count());
+        }
+      }
     }
   }
+  if (!primary_ranges.empty()) {
+    return Status::InternalError("Missing legacy user ID block in segment ",
+                                 id());
+  }
+  has_legacy_uid_ = legacy_uid != nullptr;
 
   return Status::OK();
 }

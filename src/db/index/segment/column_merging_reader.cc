@@ -144,7 +144,10 @@ arrow::Status ColumnMergingReader::ReadNext(
       const auto &batch = current_batches_[reader_idx];
       if (!batch) continue;
       int col_idx = batch->schema()->GetFieldIndex(field->name());
-      if (col_idx != -1) {
+      // The string primary key and a legacy numeric DDL column can have
+      // the same name in two readers for the same row range.
+      if (col_idx != -1 &&
+          batch->column(col_idx)->type_id() == field->type()->id()) {
         col_array = batch->column(col_idx)->Slice(
             current_batch_offsets_[reader_idx], output_rows);
         break;

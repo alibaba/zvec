@@ -28,7 +28,18 @@ namespace {
 // segment reader (the schema is stable across all its batches).
 Status resolve_reader_columns(DocIterator::Impl *impl,
                               const arrow::Schema &schema) {
+  int legacy_uid_col = -1;
   impl->uid_col = schema.GetFieldIndex(USER_ID);
+  if (impl->uid_col < 0 && impl->schema->get_forward_field(USER_ID)) {
+    // Iterator projections put the string key before any business fields.
+    // A v0.7.0 numeric field may share its name.
+    auto ids = schema.GetAllFieldIndices(USER_ID);
+    if (ids.size() == 2 &&
+        schema.field(ids[1])->type()->id() != arrow::Type::STRING) {
+      impl->uid_col = ids[0];
+      legacy_uid_col = ids[1];
+    }
+  }
   if (impl->uid_col < 0 ||
       schema.field(impl->uid_col)->type()->id() != arrow::Type::STRING) {
     return Status::InternalError(
@@ -51,7 +62,8 @@ Status resolve_reader_columns(DocIterator::Impl *impl,
   }
   impl->forward_cols.clear();
   for (const auto &field : impl->schema->forward_fields()) {
-    int col = schema.GetFieldIndex(field->name());
+    int col = field->name() == USER_ID ? legacy_uid_col
+                                       : schema.GetFieldIndex(field->name());
     if (col >= 0) {
       impl->forward_cols.emplace_back(field.get(), col);
     }

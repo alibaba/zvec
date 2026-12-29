@@ -60,6 +60,7 @@
 #include "db/index/common/id_map.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
+#include "db/index/segment/segment.h"
 #include "db/index/storage/wal/local_wal_file.h"
 #include "db/sqlengine/planner/plan_info.h"
 #include "index/utils/utils.h"
@@ -143,6 +144,41 @@ class CollectionTest : public ::testing::Test {
     ASSERT_NE(found->second, nullptr);
     EXPECT_EQ(found->second->pk(), id);
     EXPECT_EQ(found->second->get<int32_t>(field), expected);
+  }
+
+  void create_legacy_numeric_uid(bool mmap) {
+    options_.enable_mmap_ = mmap;
+    auto schema = make_schema();
+    ASSERT_NO_FATAL_FAILURE(create(schema));
+    std::vector<Doc> docs{make_doc("a", 1), make_doc("b", 2)};
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 2));
+    ASSERT_TRUE(collection_->optimize().ok());
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+
+    // Recreate v0.7.0's add_column layout below today's public name checks.
+    auto manager = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(manager.has_value()) << manager.error().message();
+    auto version = (*manager)->get_current_version();
+    auto metas = version.persisted_segment_metas();
+    ASSERT_EQ(metas.size(), 1u);
+    auto column = std::make_shared<FieldSchema>(USER_ID, DataType::INT32, true);
+    {
+      auto segment =
+          Segment::Open(col_path, schema, *metas.front(), nullptr, nullptr,
+                        *manager, SegmentOptions{true, mmap});
+      ASSERT_TRUE(segment.has_value()) << segment.error().message();
+      auto added =
+          (*segment)->add_column(column, "value + 9", AddColumnOptions());
+      ASSERT_TRUE(added.ok()) << added.message();
+      ASSERT_TRUE(
+          version.update_persisted_segment_meta((*segment)->meta()).ok());
+    }
+    ASSERT_TRUE(schema.add_field(column).ok());
+    version.set_schema(schema);
+    ASSERT_TRUE((*manager)->commit(std::move(version)).ok());
+
+    ASSERT_NO_FATAL_FAILURE(reopen());
   }
 
   CollectionOptions options_;
@@ -4499,6 +4535,128 @@ TEST_F(CollectionTest, Feature_Optimize_Superseded_Index_File_Removed) {
     auto doc = fetched.value()[expect_doc.pk()];
     ASSERT_NE(doc, nullptr);
     ASSERT_EQ(*doc, expect_doc);
+  }
+}
+
+TEST_F(CollectionTest, LegacyNumericUserIdIterationAndMigration) {
+  for (bool mmap : {true, false}) {
+    SCOPED_TRACE(mmap);
+    for (bool rename : {true, false}) {
+      SCOPED_TRACE(rename);
+      ASSERT_NO_FATAL_FAILURE(create_legacy_numeric_uid(mmap));
+      for (bool project : {true, false}) {
+        IteratorOptions opts;
+        if (project) opts.output_fields_ = std::vector<std::string>{"value"};
+        auto iterator = collection_->create_iterator(opts);
+        ASSERT_TRUE(iterator.has_value()) << iterator.error().message();
+        auto first = (*iterator)->next();
+        ASSERT_TRUE(first.has_value()) << first.error().message();
+        ASSERT_NE(*first, nullptr);
+        EXPECT_EQ((*first)->pk(), "a");
+        EXPECT_EQ((*first)->get<int32_t>("value"), 1);
+        if (project) {
+          EXPECT_FALSE((*first)->has(USER_ID));
+        } else {
+          EXPECT_EQ((*first)->get<int32_t>(USER_ID), 10);
+        }
+      }
+      auto status = rename ? collection_->alter_column(USER_ID, "legacy_value")
+                           : collection_->drop_column(USER_ID);
+      ASSERT_TRUE(status.ok()) << status.message();
+      ASSERT_NO_FATAL_FAILURE(reopen());
+      ASSERT_NO_FATAL_FAILURE(expect_value("a", 1));
+      if (rename) {
+        ASSERT_NO_FATAL_FAILURE(expect_value("b", 11, "legacy_value"));
+      }
+      auto manager = VersionManager::Recovery(col_path);
+      ASSERT_TRUE(manager.has_value()) << manager.error().message();
+      const auto segments =
+          (*manager)->get_current_version().persisted_segment_metas();
+      ASSERT_EQ(segments.size(), 1u);
+      const auto &blocks = segments.front()->persisted_blocks();
+      ASSERT_FALSE(blocks.empty());
+      EXPECT_TRUE(blocks.front().contain_column(GLOBAL_DOC_ID));
+      EXPECT_TRUE(blocks.front().contain_column(USER_ID));
+      std::vector<Doc> docs{make_doc("c", 3)};
+      if (rename) docs.front().set<int32_t>("legacy_value", 12);
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+      ASSERT_TRUE(collection_->optimize().ok());
+      ASSERT_NO_FATAL_FAILURE(reopen());
+      ASSERT_NO_FATAL_FAILURE(expect_value("c", 3));
+      if (rename) {
+        ASSERT_NO_FATAL_FAILURE(expect_value("c", 12, "legacy_value"));
+      }
+      ASSERT_TRUE(collection_->destroy().ok());
+      collection_.reset();
+    }
+  }
+}
+
+TEST_F(CollectionTest,
+       LegacyNumericUserIdRejectsAmbiguousWritesBeforeMigration) {
+  for (bool mmap : {true, false}) {
+    SCOPED_TRACE(mmap);
+    ASSERT_NO_FATAL_FAILURE(create_legacy_numeric_uid(mmap));
+    std::vector<Doc> insert{make_doc("c", 3)};
+    std::vector<Doc> replace{make_doc("a", 42)};
+    replace.front().set<int32_t>(USER_ID, 51);
+    auto check_rejected = [](const Result<WriteResults> &result) {
+      ASSERT_FALSE(result.has_value());
+      EXPECT_EQ(result.error().code(), StatusCode::NOT_SUPPORTED);
+      EXPECT_NE(result.error().message().find(USER_ID), std::string::npos);
+    };
+    ASSERT_NO_FATAL_FAILURE(check_rejected(collection_->insert(insert)));
+    ASSERT_NO_FATAL_FAILURE(check_rejected(collection_->update(replace)));
+    ASSERT_NO_FATAL_FAILURE(check_rejected(collection_->upsert(replace)));
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    ASSERT_NO_FATAL_FAILURE(expect_value("a", 1));
+    ASSERT_NO_FATAL_FAILURE(expect_value("a", 10, USER_ID));
+    ASSERT_NO_FATAL_FAILURE(expect_value("b", 11, USER_ID));
+    ASSERT_EQ(collection_->stats().value().doc_count, 2u);
+    ASSERT_TRUE(collection_->destroy().ok());
+    collection_.reset();
+  }
+}
+
+TEST_F(CollectionTest, LegacyNumericUserIdColumnRequiresMatchingPrimaryRows) {
+  for (bool mmap : {true, false}) {
+    SCOPED_TRACE(mmap);
+    ASSERT_NO_FATAL_FAILURE(create_legacy_numeric_uid(mmap));
+    ASSERT_EQ(collection_->stats().value().doc_count, 2u);
+    auto rows =
+        collection_->fetch({"a", "b"}, std::vector<std::string>{"value"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    ASSERT_NE(rows->at("a"), nullptr);
+    EXPECT_EQ(rows->at("a")->get<int32_t>("value"), 1);
+    for (bool include_vector : {false, true}) {
+      auto all = collection_->fetch({"a", "b"}, std::nullopt, include_vector);
+      ASSERT_TRUE(all.has_value()) << all.error().message();
+      ASSERT_NE(all->at("b"), nullptr);
+      EXPECT_EQ(all->at("b")->pk(), "b");
+      EXPECT_EQ(all->at("b")->get<int32_t>(USER_ID), 11);
+    }
+    // A purge moves b to local row zero. Both the string key and the
+    // numeric auxiliary value must follow that same selection.
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->delete_({"a"}), 1));
+    ASSERT_TRUE(collection_->optimize().ok());
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    ASSERT_NO_FATAL_FAILURE(expect_value("b", 2));
+    ASSERT_NO_FATAL_FAILURE(expect_value("b", 11, USER_ID));
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+
+    auto broken = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(broken.has_value());
+    auto candidate = (*broken)->get_current_version();
+    auto meta = candidate.persisted_segment_metas().front();
+    auto &aux = meta->persisted_blocks().back();
+    ASSERT_EQ(aux.columns(), std::vector<std::string>{USER_ID});
+    aux.set_max_doc_id(aux.max_doc_id() + 1);
+    ASSERT_TRUE((*broken)->commit(std::move(candidate)).ok());
+    auto rejected = Collection::Open(col_path, options_);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error().code(), StatusCode::INTERNAL_ERROR);
+    FileHelper::RemoveDirectory(col_path);
   }
 }
 
