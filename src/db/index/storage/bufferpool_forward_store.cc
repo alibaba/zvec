@@ -1403,6 +1403,9 @@ arrow::Result<bool> BufferPoolForwardStore::fetch_doc_fields_result(
           using T = decltype(v);
           if constexpr (std::is_same_v<T, std::string_view> ||
                         std::is_same_v<T, std::string>) {
+            if constexpr (std::is_same_v<T, std::string_view>) {
+              if (budget && !v.empty()) budget->reserve_bytes(v.size());
+            }
             std::string owned(std::move(v));
             if (is_uid)
               doc->set_pk(std::move(owned));

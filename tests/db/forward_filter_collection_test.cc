@@ -2240,6 +2240,58 @@ TEST_P(ParquetReadBudgetTest, CachedWidePointFetchRetriesWithoutWaiting) {
   EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
 }
 
+TEST_P(ParquetReadBudgetTest, InlinePointFetchChargesBeforeCopyingEachField) {
+  CollectionSchema schema("inline_point");
+  std::vector<Doc> docs(1);
+  docs[0].set_pk("k0");
+  for (const auto *name : {"first", "second"}) {
+    schema.add_field(
+        std::make_shared<FieldSchema>(name, DataType::STRING, false));
+    docs[0].set<std::string>(name, std::string(4096, 'x'));
+  }
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  std::string file;
+  for (const auto &entry :
+       std::filesystem::recursive_directory_iterator(path_)) {
+    if (entry.path().extension() == ".parquet") file = entry.path().string();
+  }
+  ASSERT_FALSE(file.empty());
+  BufferPoolForwardStore store(file);
+  ASSERT_TRUE(store.open().ok());
+  // Pin the source columns so only one 4096-byte copy fits.
+  const std::vector<std::string> columns{USER_ID, "first", "second"};
+  auto reader = store.scan(columns);
+  ASSERT_TRUE(reader);
+  std::shared_ptr<arrow::RecordBatch> batch;
+  ASSERT_TRUE(reader->ReadNext(&batch).ok());
+  ASSERT_TRUE(batch);
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  Pressure pressure(6u << 10);
+  ASSERT_TRUE(pressure.active());
+  const auto before = pool.external_used();
+  {
+    // A refusal at retain() would come too late to prevent the second copy.
+    detail::ReadDocBudget budget(true, /*wait_for_reclaim=*/false);
+    Doc doc;
+    EXPECT_THROW(
+        (void)store.fetch_doc_fields_result(columns, batch->schema()->fields(),
+                                            0, std::nullopt, &doc, &budget),
+        std::bad_alloc);
+    EXPECT_TRUE(doc.has("first"));
+    EXPECT_FALSE(doc.has("second"));
+  }
+  EXPECT_EQ(pool.external_used(), before);
+  auto refused = collection_->fetch({"k0"});
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(pool.external_used(), before);
+}
+
 TEST_P(ParquetReadBudgetTest, StringListSlotsAreAdmittedBeforeConversion) {
   constexpr int kCount = 65536;
   auto values = std::make_shared<arrow::StringBuilder>();
