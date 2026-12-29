@@ -59,6 +59,10 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        env: &submodule-fetch-env
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: submodule.fetchJobs
+          GIT_CONFIG_VALUE_0: '4'
         with:
           submodules: recursive
 
@@ -305,6 +309,7 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        env: *submodule-fetch-env
         with:
           submodules: recursive
 

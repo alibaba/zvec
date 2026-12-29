@@ -41,7 +41,7 @@ jobs:
 
       - name: Checkout submodules
         if: steps.changed_files.outputs.any_changed == 'true'
-        run: git submodule update --init --recursive --depth 1
+        run: git submodule update --init --recursive --depth 1 --jobs 4
 
       - name: Install dependencies
         if: steps.changed_files.outputs.any_changed == 'true'
