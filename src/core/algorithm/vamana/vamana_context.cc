@@ -206,10 +206,10 @@ void VamanaContext::topk_to_result(uint32_t idx) {
     if (fetch_vector_) {
       IndexStorage::MemoryBlock block;
       entity_->get_vector(id, block);
-      results_[idx].emplace_back(entity_->get_key(id), score, id,
+      results_[idx].emplace_back(entity_->key_of_existing_node(id), score, id,
                                  std::move(block));
     } else {
-      results_[idx].emplace_back(entity_->get_key(id), score, id);
+      results_[idx].emplace_back(entity_->key_of_existing_node(id), score, id);
     }
   });
 }
@@ -222,16 +222,19 @@ void VamanaContext::topk_to_keys(std::vector<uint64_t> &keys,
     scores->clear();
     scores->reserve(keys.capacity());
     collect_search_result([&](node_id_t id, dist_t score) {
-      keys.push_back(entity_->get_key(id));
+      keys.push_back(entity_->key_of_existing_node(id));
       scores->push_back(score);
     });
   } else {
-    collect_search_result(
-        [&](node_id_t id, dist_t) { keys.push_back(entity_->get_key(id)); });
+    collect_search_result([&](node_id_t id, dist_t) {
+      keys.push_back(entity_->key_of_existing_node(id));
+    });
   }
 }
 
-void VamanaContext::fill_random_to_topk_full() {
+int VamanaContext::pad_search_results() {
+  if (!force_padding_topk_) return 0;
+  int status = 0;
   search_heap_.dispatch([&](auto &heap) {
     const size_t capacity = SearchHeap::capacity(heap);
     if (static_cast<size_t>(heap.size()) >= capacity ||
@@ -240,18 +243,28 @@ void VamanaContext::fill_random_to_topk_full() {
     }
     std::mt19937 rng(42);
     uint32_t doc_cnt = entity_->doc_cnt();
-    uint32_t max_attempts = doc_cnt * 2;
-    uint32_t attempts = 0;
+    uint64_t max_attempts = uint64_t{doc_cnt} * 2;
+    uint64_t attempts = 0;
     while (static_cast<size_t>(heap.size()) < capacity && doc_cnt > 0 &&
            attempts < max_attempts) {
       node_id_t random_id = rng() % doc_cnt;
-      if (entity_->get_key(random_id) != kInvalidKey) {
-        dist_t random_dist = dc_.dist(random_id);
-        SearchHeap::emplace(heap, random_id, random_dist);
-      }
       ++attempts;
+      if (visit_filter_.visited(random_id)) continue;
+      visit_filter_.set_visited(random_id);
+      key_t key;
+      status = entity_->read_key(random_id, &key);
+      if (status != 0) return;
+      if (key == kInvalidKey || (filter().is_valid() && filter()(key)))
+        continue;
+      const dist_t random_dist = dc_.batch_dist(random_id);
+      if (dc_.error()) {
+        status = IndexError_Runtime;
+        return;
+      }
+      SearchHeap::emplace(heap, random_id, random_dist);
     }
   });
+  return status;
 }
 
 }  // namespace core

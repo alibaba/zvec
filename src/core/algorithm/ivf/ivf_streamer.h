@@ -87,6 +87,10 @@ class IVFStreamer : public IndexStreamer {
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
 
+  size_t vector_count() const override {
+    return entity_ ? entity_->vector_count() : 0;
+  }
+
   //! Retrieve meta of index
   const IndexMeta &meta() const override {
     return meta_;
@@ -96,13 +100,17 @@ class IVFStreamer : public IndexStreamer {
     return quantizer_;
   }
 
+  bool owns_context(const IVFSearcherContext &context) const {
+    return context.magic() == magic_;
+  }
+
   const IndexMeta &posting_meta() const {
     return entity_ ? entity_->meta() : meta_;
   }
 
   int get_vector_by_id(const uint32_t id,
                        IndexStorage::MemoryBlock &block) const override {
-    return entity_->get_vector_by_key(id, block);
+    return entity_ ? entity_->get_vector_by_key(id, block) : IndexError_NoExist;
   }
 
  protected:

@@ -25,6 +25,7 @@
 #include <rabitqlib/fastscan/data_layout.hpp>
 #include <rabitqlib/fastscan/query.hpp>
 #include "algorithm/hnsw_rabitq/rabitq_utils.h"
+#include "algorithm/ivf/ivf_params.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/ailego/logger/logger.h"
 #include "zvec/ailego/utility/file_helper.h"
@@ -331,6 +332,40 @@ TEST_F(IvfRabitqStreamerTest, TestParamValidation) {
 
   search_params.set(PARAM_IVF_RABITQ_NPROBE, 0);
   EXPECT_EQ(0, init_streamer(search_params));
+}
+
+TEST_F(IvfRabitqStreamerTest, BuildWithUnknownVectorCount) {
+  class UnknownCountHolder : public MultiPassIndexHolder<IndexMeta::DT_FP32> {
+   public:
+    using MultiPassIndexHolder::MultiPassIndexHolder;
+    size_t count() const override {
+      return size_t(-1);
+    }
+  };
+  auto source = std::make_shared<UnknownCountHolder>(kDim);
+  constexpr size_t count = 16;
+  for (size_t i = 0; i < count; ++i) {
+    NumericalVector<float> value(kDim);
+    FillTestVector(i, &value);
+    ASSERT_TRUE(source->emplace(i, value));
+  }
+  auto training = BuildHolder(kDim, count);
+  ailego::Params params;
+  params.set(PARAM_IVF_RABITQ_NLIST, 2U);
+  params.set(PARAM_RABITQ_TOTAL_BITS, 1U);
+  for (size_t slots : {size_t{0}, count + 4}) {
+    source->set_slot_count(slots);
+    auto builder = std::make_shared<IvfRabitqBuilder>();
+    ASSERT_EQ(0, builder->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, builder->train(nullptr, training));
+    if (SIZE_MAX > UINT32_MAX) {
+      source->set_slot_count(SIZE_MAX);
+      EXPECT_EQ(IndexError_Overflow, builder->build(nullptr, source));
+      source->set_slot_count(slots);
+    }
+    ASSERT_EQ(0, builder->build(nullptr, source));
+    EXPECT_EQ(std::max(count, slots), builder->slot_count());
+  }
 }
 
 TEST_F(IvfRabitqStreamerTest, TestBuilderUsesProvidedThreads) {

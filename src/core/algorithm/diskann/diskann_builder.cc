@@ -30,6 +30,7 @@
 #include "algorithm/cluster/vector_mean.h"
 #include "turbo/quantizer/common/pq_training.h"
 #include "utility/budgeted_input_policy.h"
+#include "utility/document_slot_mapping.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/owned_vector_holder.h"
 #include "utility/pq_scratch.h"
@@ -52,6 +53,7 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
 
   cleanup();
   log_diskann_io_backend();
+  document_ids_ = params.get_as_bool(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS);
 
   params.get(PARAM_DISKANN_BUILDER_MAX_DEGREE, &max_degree_);
   params.get(PARAM_DISKANN_BUILDER_LIST_SIZE, &list_size_);
@@ -709,6 +711,10 @@ int DiskAnnBuilder::train(IndexThreads::Pointer threads,
     return IndexError_InvalidArgument;
   }
 
+  if (IsNullDocumentRange(holder, document_ids_)) {
+    state_ = BUILD_STATE_TRAINED;
+    return 0;
+  }
   if (!holder->is_matched(raw_meta_)) return IndexError_Mismatch;
   LOG_INFO("Begin DiskAnnBuilder::train");
 
@@ -773,11 +779,16 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     return IndexError_InvalidArgument;
   }
 
+  if (IsNullDocumentRange(holder, document_ids_)) {
+    if (holder->slot_count() > UINT32_MAX) return IndexError_Overflow;
+    raw_meta_.mutable_attributes()->set(
+        kNullDocumentSlots, static_cast<uint32_t>(holder->slot_count()));
+    state_ = BUILD_STATE_BUILT;
+    return 0;
+  }
   LOG_INFO("Start DiskAnnBuilder::build");
 
   auto start_time = ailego::Monotime::MilliSeconds();
-
-  holder_ = holder;
 
   if (!threads) {
     threads =
@@ -795,6 +806,8 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     LOG_ERROR("Holder is empty");
     return IndexError_Runtime;
   }
+
+  holder_ = holder;
 
   // The graph may need an owned snapshot of temporary iterator buffers.
   // Keep holder_ as the original source for PQ encoding and deferred dump
@@ -899,6 +912,7 @@ int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
   LOG_INFO("Begin DiskAnnBuilder::dump");
 
   raw_meta_.set_searcher("DiskAnnSearcher", 0, ailego::Params());
+  raw_meta_.mutable_attributes()->set(kExternalVectorKeys, !document_ids_);
   auto start_time = ailego::Monotime::MilliSeconds();
 
   int ret = IndexHelper::SerializeToDumper(raw_meta_, dumper.get());
@@ -907,7 +921,8 @@ int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
 
-  ret = entity_.dump(holder_, raw_meta_, dumper);
+  if (NullDocumentSlots(raw_meta_)) return 0;
+  ret = entity_.dump(holder_, raw_meta_, dumper, document_ids_);
   if (ret != 0) {
     LOG_ERROR("Index dump failed, ret: %d", ret);
     return ret;

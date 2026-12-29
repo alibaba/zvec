@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_dumper.h"
+#include "utility/document_slot_mapping.h"
 
 namespace zvec {
 namespace core {
@@ -116,7 +117,8 @@ int IVFDumper::dump_container_segment(const IndexStorage::Pointer &container,
   return 0;
 }
 
-int IVFDumper::dump_inverted_vector_finished() {
+int IVFDumper::dump_inverted_vector_finished(size_t slot_count,
+                                             bool document_ids) {
   //! Dump Inverted Index Segment
   if (!block_.empty()) {
     int ret = this->dump_block();
@@ -177,12 +179,19 @@ int IVFDumper::dump_inverted_vector_finished() {
   ivf_check_error_code(ret);
 
   //! Dump Mapping Segment
-  auto mapping = std::make_shared<std::vector<uint32_t>>();
-  IVFUtility::Sort(keys_.data(), mapping.get(), keys_.size());
-  ret = this->dump_segment(IVF_MAPPING_SEG_ID, mapping->data(),
-                           mapping->size() * sizeof(uint32_t));
-  ivf_check_error_code(ret);
-  mapping.reset();
+  {
+    std::vector<uint32_t> mapping;
+    if (document_ids || slot_count > keys_.size()) {
+      ret = BuildDocumentSlotMapping(keys_.data(), keys_.size(), slot_count,
+                                     &mapping);
+      ivf_check_error_code(ret);
+    } else {
+      IVFUtility::Sort(keys_.data(), &mapping, keys_.size());
+    }
+    ret = this->dump_segment(IVF_MAPPING_SEG_ID, mapping.data(),
+                             mapping.size() * sizeof(uint32_t));
+    ivf_check_error_code(ret);
+  }
 
   //! Dump the Offsets Segment
   return this->dump_offsets_segment();

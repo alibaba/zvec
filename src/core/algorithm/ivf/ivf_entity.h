@@ -133,7 +133,7 @@ class IVFEntity {
     return 0;
   }
 
-  //! Retrieve the total vectors in the index
+  //! Compact posting count, excluding NULL slots.
   size_t vector_count() const {
     return header_.total_vector_count;
   }
@@ -231,22 +231,13 @@ class IVFEntity {
     return *static_cast<const uint64_t *>(data.data());
   }
 
-  //! Test whether the sorted-rank to local-id mapping is available.
-  bool has_key_order_mapping() const {
-    return mapping_ != nullptr;
+  //! Addressable slots, including NULL gaps.
+  size_t slot_count() const {
+    return mapping_ ? mapping_->data_size() / sizeof(uint32_t) : 0;
   }
 
-  //! Fetch a range from the key-order mapping (sorted rank -> local_id).
-  //! Explicit copying avoids retaining storage-owned transient pointers.
-  size_t get_key_order_mapping(size_t rank, uint32_t *out, size_t count) const {
-    if (!mapping_ || !out || count == 0 || rank >= vector_count()) {
-      return 0;
-    }
-    count = std::min(count, vector_count() - rank);
-    const size_t bytes = count * sizeof(uint32_t);
-    return mapping_->fetch(rank * sizeof(uint32_t), out, bytes) /
-           sizeof(uint32_t);
-  }
+  //! Fetch a range of sorted slots. Copying avoids retaining transient reads.
+  size_t get_key_order_mapping(size_t rank, uint32_t *out, size_t count) const;
 
   //! Retrieve vector by local id
   int get_vector(size_t id, IndexStorage::MemoryBlock &block) const;
@@ -421,6 +412,7 @@ class IVFEntity {
 
   //! Distinguish missing keys from storage read failures.
   int key_to_id(uint64_t key, uint32_t *id) const;
+  int read_mapping(size_t rank, uint32_t *id) const;
 
   int key_normalize_value(uint32_t id, float *value) const;
 

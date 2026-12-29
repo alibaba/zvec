@@ -49,9 +49,12 @@ inline DataType FlatStorageDataTypeForField(DataType field_data_type,
                                                   : DataType::UNDEFINED;
 }
 
-// These quantizers encode each record independently and therefore produce a
-// valid quantized index during insert, before optimize sees the full dataset.
-//
+// Only per-record encodings can be written before Optimize trains a model.
+inline bool WritesQuantizedFlat(QuantizeType type) {
+  return type == QuantizeType::FP16 || type == QuantizeType::INT8 ||
+         type == QuantizeType::INT4;
+}
+
 // Rotated INT8/INT4 records are the exception: every index draws its own
 // random rotation, and the merge copies records whose reformer names match
 // without re-encoding them. Copying them into a new index would pair them with
@@ -61,10 +64,7 @@ inline bool CanReuseInsertTimeQuantizedVectors(
   if (params.quantizer_param().enable_rotate()) {
     return false;
   }
-  const QuantizeType quantize_type = params.quantize_type();
-  return quantize_type == QuantizeType::FP16 ||
-         quantize_type == QuantizeType::INT8 ||
-         quantize_type == QuantizeType::INT4;
+  return WritesQuantizedFlat(params.quantize_type());
 }
 
 // Both segment and block names use canonical decimal uint32 IDs.
@@ -401,21 +401,10 @@ class SegmentHelper {
       VectorColumnIndexer::Ptr *merged_indexer,
       std::atomic<bool> *stop_flag = nullptr);
 
-  // Returns a FieldSchema clone whose index_params is ready for building the
-  // quantize indexer.
-  //   - HNSW_RABITQ: clones index params, trains a RabitqConverter against
-  //     `raw_vector_provider`, and attaches the resulting reformer and
-  //     provider to the cloned params.
-  //   - IVF_RABITQ: uses the cloned field unchanged because its builder owns
-  //     KMeans and RaBitQ training.
-  //   - Other quantize types: clones the field with its current index_params
-  //     unchanged.
-  // `raw_vector_provider` must remain alive until an HNSW_RABITQ quantize
-  // indexer has been flushed; it may be null for other cases.
-  static Status PrepareQuantizeField(
-      const FieldSchema &field,
-      const core::IndexProvider::Pointer &raw_vector_provider,
-      std::shared_ptr<FieldSchema> *out_field);
+  // HNSW RaBitQ needs the output Flat for graph construction. Core trains
+  // the model from the merge inputs. Keep the provider alive through flush.
+  static Status BindRawVectorProvider(FieldSchema &field,
+                                      const VectorColumnIndexer::Ptr &raw);
 
   // Build a fresh FTS RocksDB under output_segment_path by streaming all
   // FTS fields from input_segments through FtsRocksdbReducer.

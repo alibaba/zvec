@@ -13,10 +13,11 @@
 // limitations under the License.
 #pragma once
 
+#include <optional>
+#include <string>
 #include <vector>
 #include <ailego/parallel/lock.h>
 #include <ailego/parallel/multi_thread_list.h>
-#include <utility/sparse_utility.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_reducer.h>
 #include <zvec/core/framework/index_reformer.h>
@@ -66,19 +67,36 @@ class MixedStreamerReducer : public IndexStreamerReducer,
       const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
       const std::shared_ptr<const std::atomic<bool>> &session_active) override;
 
+  int plan_builder_merge(const IndexFilter &filter);
+  const std::shared_ptr<MergedProviderIndexHolder> &merged_holder() const {
+    return merged_holder_;
+  }
+
+  void set_document_slots(uint32_t base) {
+    document_output_base_ = base;
+  }
+  void set_merged_holder(std::shared_ptr<MergedProviderIndexHolder> holder) {
+    merged_holder_ = std::move(holder);
+  }
+
  private:
+  bool reads_during_dump() const;
   bool cancelled() const {
     return stop_flag_ && stop_flag_->load(std::memory_order_relaxed);
   }
 
   int reduce_with_builder(const IndexFilter &filter);
-  int read_vec(size_t source_streamer_index,
-               const IndexProvider::Pointer &provider,
-               const IndexFilter &filter, const uint32_t id_offset,
-               uint32_t *next_id);
+  template <typename Provider, typename Emit>
+  int read_slots(size_t source_index, Provider &provider,
+                 const IndexFilter &filter, uint64_t id_offset,
+                 uint32_t *next_id, Emit emit);
+  int read_vectors(size_t source_index, IndexProvider &provider,
+                   const IndexFilter &filter, uint64_t id_offset,
+                   uint32_t *next_id);
+  int read_vectors(size_t source_index, IndexSparseProvider &provider,
+                   const IndexFilter &filter, uint64_t id_offset,
+                   uint32_t *next_id);
   void add_vec(int *result);
-  int read_sparse_vec(size_t source_streamer_index, const IndexFilter &filter,
-                      const uint32_t id_offset, uint32_t *next_id);
   void add_sparse_vec(int *result);
 
   int index_build(IndexHolder::Pointer target_holder);
@@ -97,13 +115,25 @@ class MixedStreamerReducer : public IndexStreamerReducer,
     STATE_REDUCE
   };
 
-  bool enable_pk_rewrite_{false};
+  std::optional<uint32_t> document_output_base_;
   bool is_sparse_{false};
 
   Stats stats_{};
   State state_{STATE_UNINITED};
 
   size_t num_of_add_threads_{0};
+  // Only retained values enter a write queue. The reader assigns their IDs.
+  struct VectorItem {
+    uint32_t id;
+    std::string data;
+    bool needs_convert;
+  };
+  struct SparseVectorItem {
+    uint32_t id;
+    std::vector<uint32_t> indices;
+    std::string values;
+    bool needs_convert;
+  };
   ailego::MultiThreadList<VectorItem> mt_list_;
   ailego::MultiThreadList<SparseVectorItem> sparse_mt_list_;
 
@@ -112,15 +142,15 @@ class MixedStreamerReducer : public IndexStreamerReducer,
   IndexStreamer::Pointer target_streamer_{nullptr};
   IndexReformer::Pointer target_streamer_reformer_{nullptr};
   std::shared_ptr<zvec::turbo::Quantizer> target_streamer_quantizer_{nullptr};
-  bool is_target_and_source_same_reformer_{false};
   IndexQueryMeta original_query_meta_{};
 
-  std::vector<IndexStreamer::Pointer> streamers_;
-  std::vector<IndexReformer::Pointer> source_streamers_reformers_;
-  std::vector<std::shared_ptr<zvec::turbo::Quantizer>>
-      source_streamers_quantizers_;
-  std::vector<std::shared_ptr<const std::atomic<bool>>>
-      source_streamers_sessions_;
+  struct Source {
+    IndexStreamer::Pointer streamer;
+    IndexReformer::Pointer reformer;
+    std::shared_ptr<turbo::Quantizer> quantizer;
+    std::shared_ptr<const std::atomic<bool>> session_active;
+  };
+  std::vector<Source> sources_;
 
   IndexBuilder::Pointer target_builder_{nullptr};
   IndexConverter::Pointer target_builder_converter_{nullptr};

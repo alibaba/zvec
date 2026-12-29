@@ -320,10 +320,6 @@ int HnswSparseSearcher::search_bf_impl(
       return IndexError_Runtime;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_.get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       std::string sparse_query_buffer;
       SparseUtility::TransSparseFormat(
@@ -335,14 +331,15 @@ int HnswSparseSearcher::search_bf_impl(
       ctx->group_topk_heaps().clear();
 
       for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
-        if (entity_.get_key(id) == kInvalidKey) {
-          continue;
-        }
+        key_t key;
+        const int key_status = entity_.read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
 
-        if (!ctx->filter().is_valid() || !ctx->filter()(entity_.get_key(id))) {
+        if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
           dist_t dist = ctx->dist_calculator().dist(id);
 
-          std::string group_id = group_by(id);
+          std::string group_id = ctx->group_by()(key);
 
           auto &topk_heap = ctx->group_topk_heaps()[group_id];
           if (topk_heap.empty()) {
@@ -368,11 +365,12 @@ int HnswSparseSearcher::search_bf_impl(
 
       ctx->topk_heap().clear();
       for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
-        if (entity_.get_key(id) == kInvalidKey) {
-          continue;
-        }
+        key_t key;
+        const int key_status = entity_.read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
 
-        if (!ctx->filter().is_valid() || !ctx->filter()(entity_.get_key(id))) {
+        if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
           dist_t dist = ctx->dist_calculator().dist(id);
           ctx->topk_heap().emplace(id, dist);
         }
@@ -433,10 +431,6 @@ int HnswSparseSearcher::search_bf_by_p_keys_impl(
       return IndexError_Runtime;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_.get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       std::string sparse_query_buffer;
       SparseUtility::TransSparseFormat(
@@ -448,20 +442,22 @@ int HnswSparseSearcher::search_bf_by_p_keys_impl(
 
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
-        if (!ctx->filter().is_valid() || !ctx->filter()(pk)) {
-          node_id_t id = entity_.get_id(pk);
-          if (id != kInvalidNodeId) {
-            dist_t dist = ctx->dist_calculator().dist(id);
-
-            std::string group_id = group_by(id);
-
-            auto &topk_heap = ctx->group_topk_heaps()[group_id];
-            if (topk_heap.empty()) {
-              topk_heap.limit(ctx->group_topk());
-            }
-            topk_heap.emplace(id, dist);
-          }
+        node_id_t id;
+        const int key_status = entity_.get_id(pk, &id);
+        if (key_status != 0) return key_status;
+        if (id == kInvalidNodeId ||
+            (ctx->filter().is_valid() && ctx->filter()(pk))) {
+          continue;
         }
+        dist_t dist = ctx->dist_calculator().dist(id);
+
+        std::string group_id = ctx->group_by()(pk);
+
+        auto &topk_heap = ctx->group_topk_heaps()[group_id];
+        if (topk_heap.empty()) {
+          topk_heap.limit(ctx->group_topk());
+        }
+        topk_heap.emplace(id, dist);
       }
       ctx->topk_to_result(q);
 
@@ -480,13 +476,15 @@ int HnswSparseSearcher::search_bf_by_p_keys_impl(
       ctx->topk_heap().clear();
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
-        if (!ctx->filter().is_valid() || !ctx->filter()(pk)) {
-          node_id_t id = entity_.get_id(pk);
-          if (id != kInvalidNodeId) {
-            dist_t dist = ctx->dist_calculator().dist(id);
-            ctx->topk_heap().emplace(id, dist);
-          }
+        node_id_t id;
+        const int key_status = entity_.get_id(pk, &id);
+        if (key_status != 0) return key_status;
+        if (id == kInvalidNodeId ||
+            (ctx->filter().is_valid() && ctx->filter()(pk))) {
+          continue;
         }
+        dist_t dist = ctx->dist_calculator().dist(id);
+        ctx->topk_heap().emplace(id, dist);
       }
       ctx->topk_to_result(q);
 

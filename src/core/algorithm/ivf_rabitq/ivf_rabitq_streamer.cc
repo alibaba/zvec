@@ -21,6 +21,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/interface/constants.h>
+#include "algorithm/ivf/ivf_params.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_helper.h"
@@ -93,11 +94,21 @@ int IvfRabitqStreamer::open(IndexStorage::Pointer storage) {
     return IndexError_NoReady;
   }
 
-  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &meta_);
+  IndexMeta persisted;
+  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &persisted);
   if (ret != 0) {
     LOG_ERROR("Failed to deserialize meta from storage");
     return ret;
   }
+  if (persisted.attributes().has(kNullDocumentSlots)) {
+    ret = ValidateNullDocumentRange(persisted, meta_, "IvfRabitqBuilder");
+    if (ret != 0) return ret;
+    meta_ = std::move(persisted);
+    storage_ = storage;
+    state_ = STATE_LOADED;
+    return 0;
+  }
+  meta_ = std::move(persisted);
   ret = PrepareAndCheckIvfRabitqInternalMeta(meta_, params_, &rabitq_meta_,
                                              &metric_name_);
   if (ret != 0) {
@@ -201,10 +212,6 @@ IndexProvider::Pointer IvfRabitqStreamer::create_provider() const {
     LOG_ERROR("Load the index first before create provider");
     return Provider::Pointer();
   }
-  if (!entity_) {
-    LOG_ERROR("IVF RaBitQ entity is not available");
-    return Provider::Pointer();
-  }
 
   const bool budget_workspace =
       storage_ && storage_->vec_buffer_pool() != nullptr;
@@ -215,6 +222,10 @@ IndexProvider::Pointer IvfRabitqStreamer::create_provider() const {
     return Provider::Pointer();
   }
   return Provider::Pointer(provider);
+}
+
+size_t IvfRabitqStreamer::vector_count() const {
+  return entity_ ? entity_->total_vector_count() : 0;
 }
 
 const void *IvfRabitqStreamer::get_vector(uint64_t /*key*/) const {
@@ -280,6 +291,10 @@ int IvfRabitqStreamer::search_impl_internal(const void *query,
   if (!query) {
     LOG_ERROR("Null query");
     return IndexError_InvalidArgument;
+  }
+  if (state_ == STATE_LOADED && !entity_) {
+    if (context) context->reset();
+    return 0;
   }
   if (!reformer_ || !reformer_->loaded()) {
     LOG_ERROR("Reformer not loaded for search");
@@ -408,6 +423,10 @@ int IvfRabitqStreamer::search_group_by_impl_internal(
     LOG_ERROR("Null query");
     return IndexError_InvalidArgument;
   }
+  if (state_ == STATE_LOADED && !entity_) {
+    if (context) context->reset();
+    return 0;
+  }
   if (!reformer_ || !reformer_->loaded() || !entity_) {
     return IndexError_NoReady;
   }
@@ -510,6 +529,10 @@ int IvfRabitqStreamer::search_bf_by_p_keys_impl(
   if (!query || p_keys.size() != count) {
     return IndexError_InvalidArgument;
   }
+  if (state_ == STATE_LOADED && !entity_) {
+    if (context) context->reset();
+    return 0;
+  }
   if (!reformer_ || !reformer_->loaded() || !entity_) {
     return IndexError_NoReady;
   }
@@ -549,13 +572,11 @@ int IvfRabitqStreamer::search_bf_by_p_keys_impl(
 
     std::map<uint32_t, std::vector<uint32_t>> cluster_ids;
     for (uint64_t key : p_keys[q]) {
-      if (filter.is_valid() && filter(key)) {
-        continue;
-      }
-      const uint32_t id = entity_->key_to_id(key);
-      if (id == std::numeric_limits<uint32_t>::max()) {
-        continue;
-      }
+      if (key == std::numeric_limits<uint64_t>::max()) continue;
+      uint32_t id;
+      ret = entity_->key_to_id(key, &id);
+      if (ret != 0) return ret;
+      if (id == UINT32_MAX || (filter.is_valid() && filter(key))) continue;
       const uint32_t cluster_id = entity_->get_cluster_id(id);
       if (cluster_id == std::numeric_limits<uint32_t>::max()) {
         continue;

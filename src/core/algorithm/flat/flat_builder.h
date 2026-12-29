@@ -41,6 +41,7 @@ class FlatBuilder : public IndexBuilder {
   //! Cleanup the builder
   int cleanup() override {
     holder_ = nullptr;
+    slot_count_ = 0;
     return 0;
   }
 
@@ -61,6 +62,10 @@ class FlatBuilder : public IndexBuilder {
   //! Build the index
   int build(IndexThreads::Pointer, IndexHolder::Pointer holder) override;
 
+  size_t slot_count() const override {
+    return slot_count_;
+  }
+
   //! Dump index into storage
   int dump(const IndexDumper::Pointer &dumper) override;
 
@@ -78,27 +83,6 @@ class FlatBuilder : public IndexBuilder {
   //! Dump index keys mapping
   int write_mapping(const Keys &keys, IndexDumper *dumper);
 
-  //! Dump index using column-major-order format
-  template <typename T>
-  int write_column_index(IndexDumper *dumper, Keys *keys);
-
-  //! Dump index using column-major-order format
-  int write_column_index(IndexDumper *dumper, Keys *keys) {
-    switch (IndexMeta::AlignSizeof(meta_.data_type())) {
-      case 2:
-        return this->write_column_index<uint16_t>(dumper, keys);
-      case 4:
-        return this->write_column_index<uint32_t>(dumper, keys);
-      case 8:
-        return this->write_column_index<uint64_t>(dumper, keys);
-      default:
-        ailego_check_with(0, "BAD CASE");
-    }
-    return IndexError_Runtime;
-  }
-
-  //! Dump index using row-major-order format
-  int write_row_index(IndexDumper *dumper, Keys *keys);
 
  private:
   int init_impl(const IndexMeta &meta, const ailego::Params &params,
@@ -107,6 +91,7 @@ class FlatBuilder : public IndexBuilder {
   IndexMeta meta_{};
   IndexBuilder::Stats stats_{};
   IndexHolder::Pointer holder_{};
+  size_t slot_count_{0};
 };
 
 }  // namespace core

@@ -76,6 +76,7 @@ class IvfRabitqEntity {
   uint32_t cluster_count() const {
     return header_.cluster_count;
   }
+  //! Real vectors stored compactly (excludes NULL gaps); not an ID bound.
   uint32_t total_vector_count() const {
     return header_.total_vector_count;
   }
@@ -99,7 +100,15 @@ class IvfRabitqEntity {
 
   int get_vector_by_key(uint64_t key, IndexStorage::MemoryBlock &block) const;
 
-  uint32_t key_to_id(uint64_t key) const;
+  int key_to_id(uint64_t key, uint32_t *id) const;
+  //! Addressable slots, including NULL gaps.
+  size_t slot_count() const {
+    return mapping_ ? mapping_->data_size() / sizeof(uint32_t) : 0;
+  }
+  int slot_to_id(size_t slot, uint32_t *id) const {
+    if (slot >= slot_count()) return IndexError_OutOfRange;
+    return read_mapping(slot, id);
+  }
 
   uint32_t get_cluster_id(uint32_t id) const;
 
@@ -158,6 +167,7 @@ class IvfRabitqEntity {
   int validate_cluster_metas() const;
 
   int load_key_order_mapping(IndexStorage::Pointer storage);
+  int read_mapping(size_t rank, uint32_t *id) const;
 };
 
 }  // namespace core

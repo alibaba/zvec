@@ -102,6 +102,11 @@ class HnswSparseBuilderEntity : public HnswSparseEntity {
     return neighbors_index_[id].level;
   }
 
+  void reset_rows();
+  size_t vector_count() const {
+    return vector_count_;
+  }
+
   //! Init builerEntity
   int init();
 
@@ -145,7 +150,8 @@ class HnswSparseBuilderEntity : public HnswSparseEntity {
   std::string upper_neighbors_buffer_{};  // upper layer neighbors buffer
 
   std::string sparse_data_buffer_{};  // aligned spase data buffer
-  size_t sparse_data_offset_{0};      //
+  size_t vector_count_{0};
+  size_t sparse_data_offset_{0};  //
 
   // upper layer offset + level in upper_neighbors_buffer_
   std::vector<SparseNeighborIndex> neighbors_index_{};

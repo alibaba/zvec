@@ -22,8 +22,8 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
-#include <gtest/gtest.h>
 #include <ailego/pattern/scope_guard.h>
+#include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_framework.h>

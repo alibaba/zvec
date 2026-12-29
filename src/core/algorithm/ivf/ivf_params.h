@@ -60,6 +60,9 @@ inline const std::string PARAM_IVF_BUILDER_BLOCK_VECTOR_COUNT(
     "proxima.ivf.builder.block_vector_count");
 
 // searcher params
+// Set on builders that map document IDs to postings.
+inline const std::string PARAM_IVF_SEARCHER_DOCUMENT_IDS(
+    "proxima.ivf.searcher.document_ids");
 inline const std::string PARAM_IVF_SEARCHER_SCAN_RATIO(
     "proxima.ivf.searcher.scan_ratio");
 inline const std::string PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD(

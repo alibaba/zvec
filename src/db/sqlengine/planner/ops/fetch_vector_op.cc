@@ -34,6 +34,10 @@ Result<std::shared_ptr<arrow::Array>> fetch_dense_vector_helper(
   for (Iter i = begin; i != end; ++i) {
     auto vector_res = indexer->fetch(*i);
     if (!vector_res) {
+      if (vector_res.error().code() == StatusCode::NOT_FOUND) {
+        CHECK_ARROW_STATUS("Append null failed:", vector_builder.AppendNull());
+        continue;
+      }
       return tl::make_unexpected(vector_res.error());
     }
     const auto &data = std::get<vector_column_params::DenseVectorBuffer>(
@@ -90,20 +94,19 @@ Result<std::shared_ptr<arrow::Array>> fetch_sparse_vector_helper(
   for (auto i = begin; i != end; i++) {
     auto vector_res = indexer->fetch(*i);
     if (!vector_res) {
+      if (vector_res.error().code() == StatusCode::NOT_FOUND) {
+        CHECK_ARROW_STATUS("Append null failed:", sparse_builder->AppendNull());
+        continue;
+      }
       return tl::make_unexpected(vector_res.error());
     }
     const auto &data = std::get<vector_column_params::SparseVectorBuffer>(
         vector_res.value().vector_buffer);
-    if (data.indices.empty()) {
-      // will auto append to sub builder
-      CHECK_ARROW_STATUS("Append failed", sparse_builder->AppendNull());
-    } else {
-      CHECK_ARROW_STATUS("Append failed", sparse_builder->Append(true));
-      CHECK_ARROW_STATUS("Append failed",
-                         sparse_index_builder->Append(data.indices));
-      CHECK_ARROW_STATUS("Append failed",
-                         sparse_value_builder->Append(data.values));
-    }
+    CHECK_ARROW_STATUS("Append failed", sparse_builder->Append(true));
+    CHECK_ARROW_STATUS("Append failed",
+                       sparse_index_builder->Append(data.indices));
+    CHECK_ARROW_STATUS("Append failed",
+                       sparse_value_builder->Append(data.values));
   }
 
   auto vector_array_ret = sparse_builder->Finish();

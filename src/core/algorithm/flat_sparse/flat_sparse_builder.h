@@ -24,6 +24,8 @@
 namespace zvec {
 namespace core {
 
+struct FlatSparseMeta;
+
 /*! Brute Force Sparse Builder
  */
 class FlatSparseBuilder : public IndexBuilder {
@@ -57,6 +59,10 @@ class FlatSparseBuilder : public IndexBuilder {
   int build(IndexThreads::Pointer threads,
             IndexSparseHolder::Pointer holder) override;
 
+  size_t slot_count() const override {
+    return slot_count_;
+  }
+
   //! Dump index into storage
   int dump(const IndexDumper::Pointer &dumper) override;
 
@@ -68,13 +74,14 @@ class FlatSparseBuilder : public IndexBuilder {
  private:
   int do_dump(const IndexDumper::Pointer &dumper, uint32_t *dump_count);
 
-  int dump_meta(IndexDumper *dumper);
+  int dump_meta(IndexDumper *dumper, FlatSparseMeta meta);
 
   int dump_keys(const std::vector<uint64_t> &keys, IndexDumper *dumper);
 
   int dump_mapping(const std::vector<uint64_t> &keys, IndexDumper *dumper);
 
-  int dump_vector_and_offset(IndexDumper *dumper, std::vector<uint64_t> *keys);
+  int dump_vector_and_offset(IndexDumper *dumper, std::vector<uint64_t> *keys,
+                             FlatSparseMeta *meta, uint32_t *dump_count);
 
   int write_vector_data(const uint32_t sparse_count,
                         const uint32_t *sparse_indices, const void *sparse_vec,
@@ -89,6 +96,7 @@ class FlatSparseBuilder : public IndexBuilder {
   };
 
   IndexSparseHolder::Pointer holder_{};
+  size_t slot_count_{0};
 
   std::atomic_bool error_{false};
   IndexMeta meta_{};

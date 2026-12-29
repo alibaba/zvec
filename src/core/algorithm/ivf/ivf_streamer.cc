@@ -66,11 +66,21 @@ int IVFStreamer::open(IndexStorage::Pointer storage) {
   }
 
   ailego::ElapsedTime timer;
-  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &meta_);
+  IndexMeta persisted;
+  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &persisted);
   if (ret != 0) {
     LOG_ERROR("Failed to deserialize meta from storage");
     return ret;
   }
+  if (persisted.attributes().has(kNullDocumentSlots)) {
+    ret = ValidateNullDocumentRange(persisted, meta_, "IVFBuilder");
+    if (ret != 0) return ret;
+    meta_ = std::move(persisted);
+    quantizer_.reset();
+    searcher_state_ = STATE_LOADED;
+    return 0;
+  }
+  meta_ = std::move(persisted);
 
   //! Load centroid index
   centroid_index_ = std::make_shared<IVFCentroidIndex>();
@@ -173,6 +183,10 @@ int IVFStreamer::search_bf(
   if (searcher_state_ != STATE_LOADED) {
     return IndexError_Runtime;
   }
+  if (!entity_) {
+    if (context) context->reset();
+    return 0;
+  }
   if (!query || qmeta.element_size() != meta_.element_size() ||
       (quantizer_ && (qmeta.data_type() != meta_.data_type() ||
                       qmeta.dimension() != meta_.dimension()))) {
@@ -240,6 +254,10 @@ int IVFStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
                              uint32_t count, Context::Pointer &context) const {
   if (searcher_state_ != STATE_LOADED) {
     return IndexError_Runtime;
+  }
+  if (!entity_) {
+    if (context) context->reset();
+    return 0;
   }
   if (entity_->vector_count() <= bruteforce_threshold_) {
     return this->search_bf_impl(query, qmeta, count, context);
@@ -323,6 +341,7 @@ IndexSearcher::Context::Pointer IVFStreamer::create_context() const {
     return nullptr;
   }
 
+  if (!entity_) return nullptr;
   auto entity = entity_->clone();
   if (!entity) {
     LOG_ERROR("Failed to clone IVFEntity");
@@ -358,6 +377,9 @@ IndexProvider::Pointer IVFStreamer::create_provider() const {
     return nullptr;
   }
 
+  if (!entity_)
+    return std::make_shared<IVFIndexProvider>(meta_, nullptr, "IVFStreamer",
+                                              false);
   auto entity = entity_->clone();
   if (!entity) {
     LOG_ERROR("Failed to clone IVFEntity");

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <iostream>
+#include <limits>
 #include <gtest/gtest.h>
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_helper.h"
@@ -59,4 +60,34 @@ TEST(MemoryDumper, General) {
     std::string hello = "Hello world!!! #" + std::to_string(i);
     EXPECT_EQ(hello, std::string((const char *)data.data(), seg->data_size()));
   }
+}
+
+TEST(MemoryDumper, FetchSegmentRanges) {
+  const std::string path = "memory_dumper_fetch_segment_ranges";
+  auto dumper = IndexFactory::CreateDumper("MemoryDumper");
+  ASSERT_TRUE(dumper);
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(4u, dumper->write("head", 4));
+  ASSERT_EQ(0, dumper->append("first", 4, 0, 0));
+  ASSERT_EQ(4u, dumper->write("abcd", 4));
+  ASSERT_EQ(4u, dumper->write("efgh", 4));
+  ASSERT_EQ(0, dumper->append("second", 8, 0, 0));
+  ASSERT_EQ(0, dumper->close());
+
+  auto storage = IndexFactory::CreateStorage("MemoryReadStorage");
+  ASSERT_TRUE(storage);
+  ASSERT_EQ(0, storage->open(path, false));
+  auto segment = storage->get("second");
+  ASSERT_TRUE(segment);
+  char bytes[] = ".....";
+  EXPECT_EQ(3u, segment->fetch(4, bytes, 3));
+  EXPECT_STREQ("efg..", bytes);
+  EXPECT_EQ(4u, segment->fetch(2, bytes, 4));
+  EXPECT_STREQ("cdef.", bytes);
+  EXPECT_EQ(2u, segment->fetch(6, bytes, std::numeric_limits<size_t>::max()));
+  EXPECT_STREQ("ghef.", bytes);
+  EXPECT_EQ(0u, segment->fetch(8, bytes, 1));
+  EXPECT_EQ(0u, segment->fetch(std::numeric_limits<size_t>::max(), bytes, 2));
+  EXPECT_EQ(0u, segment->fetch(1, bytes, 0));
+  EXPECT_STREQ("ghef.", bytes);
 }

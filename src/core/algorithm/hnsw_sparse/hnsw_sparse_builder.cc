@@ -18,6 +18,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/sparse_utility.h"
 #include "hnsw_sparse_algorithm.h"
 #include "hnsw_sparse_params.h"
 
@@ -233,48 +234,26 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
 
   LOG_INFO("Begin HnswSparseBuilder::build sparse");
 
-  // holder should be hybrid holder
-  auto sparse_holder = std::dynamic_pointer_cast<IndexSparseHolder>(holder);
-
-  if (sparse_holder == nullptr) {
-    LOG_ERROR("HnswSparseBuilder failed to cast holder");
-    return IndexError_Runtime;
+  const auto slots = SparseUtility::SlotCount(*holder);
+  if (slots != size_t(-1)) {
+    if (slots > UINT32_MAX) return IndexError_Overflow;
+    int ret = entity_.reserve_space(slots, holder->total_sparse_count());
+    if (ret != 0) return ret;
   }
-
-  if (sparse_holder->count() != static_cast<size_t>(-1)) {
-    LOG_DEBUG("HnswSparseBuilder holder documents count %lu",
-              sparse_holder->count());
-
-    int ret = entity_.reserve_space(sparse_holder->count(),
-                                    sparse_holder->total_sparse_count());
-    if (ret != 0) {
-      LOG_ERROR("HnswBuilde reserver space failed");
-      return ret;
-    }
-  }
-  auto iter = sparse_holder->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Create iterator for holder failed");
-    return IndexError_Runtime;
-  }
-
-  int ret;
+  state_ = BUILD_STATE_TRAINED;
   error_ = false;
-  while (iter->is_valid()) {
-    level_t level = alg_->get_random_level();
-    node_id_t id;
-
-    ret = entity_.add_vector(level, iter->key(), iter->sparse_count(),
-                             iter->sparse_indices(), iter->sparse_data(), &id);
-
-    if (ailego_unlikely(ret != 0) && ret != IndexError_InvalidValue) {
-      return ret;
-    }
-
-    iter->next();
+  entity_.reset_rows();
+  auto ret = SparseUtility::VisitSlots(
+      *holder, [&](uint64_t key, uint32_t nnz, const uint32_t *indices,
+                   const void *values) {
+        node_id_t id;
+        const level_t level = key == kInvalidKey ? 0 : alg_->get_random_level();
+        return entity_.add_vector(level, key, nnz, indices, values, &id);
+      });
+  if (ret != 0) {
+    entity_.reset_rows();
+    return ret;
   }
-  // Holder is not needed, cleanup it.
-  sparse_holder.reset();
 
   LOG_INFO("Finished save vector, start build graph...");
 
@@ -286,7 +265,7 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
     return ret;
   }
 
-  stats_.set_built_count(finished.load());
+  stats_.set_built_count(entity_.vector_count());
   stats_.set_built_costtime(ailego::Monotime::MilliSeconds() - start_time);
   state_ = BUILD_STATE_BUILT;
 
@@ -360,6 +339,10 @@ void HnswSparseBuilder::do_build(node_id_t idx, size_t step_size,
 
   IndexQueryMeta qmeta(meta_.data_type());
   for (node_id_t id = idx; id < entity_.doc_cnt(); id += step_size) {
+    if (!entity_.contains_node(id)) {
+      ++*finished;
+      continue;
+    }
     const void *vec = entity_.get_vector_meta(id);
 
     auto sparse_data = entity_.get_sparse_data_from_vector(vec);
@@ -403,7 +386,7 @@ int HnswSparseBuilder::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
 
-  stats_.set_dumped_count(entity_.doc_cnt());
+  stats_.set_dumped_count(entity_.vector_count());
   stats_.set_dumped_costtime(ailego::Monotime::MilliSeconds() - start_time);
 
   LOG_INFO("EndHnswSparseBuilder::dump");
@@ -438,6 +421,10 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
 
   LOG_INFO("Begin HnswSparseBuilder::build sparse, documents count %lu", count);
 
+  if (count > UINT32_MAX) return IndexError_Overflow;
+  state_ = BUILD_STATE_TRAINED;
+  error_ = false;
+  entity_.reset_rows();
   size_t total_sparse_count = sparse_indptr[count];
 
   int ret = entity_.reserve_space(count, total_sparse_count);
@@ -514,7 +501,7 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
     return ret;
   }
 
-  stats_.set_built_count(finished.load());
+  stats_.set_built_count(entity_.vector_count());
   stats_.set_built_costtime(ailego::Monotime::MilliSeconds() - start_time);
   state_ = BUILD_STATE_BUILT;
 

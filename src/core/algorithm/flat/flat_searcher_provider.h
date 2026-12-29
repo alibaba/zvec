@@ -53,6 +53,15 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
         new (std::nothrow) Iterator(owner_, features_segment_));
   }
 
+  IndexProvider::Iterator::Pointer create_slot_iterator() override {
+    if (magic_ != owner_->magic()) return nullptr;
+    return std::make_unique<Iterator>(owner_, features_segment_, true);
+  }
+
+  size_t slot_count() const override {
+    return owner_->slot_count();
+  }
+
   int create_sequential_iterator(IndexHolder::Iterator::Pointer *iter) override
       try {
     if (!iter) return IndexError_InvalidArgument;
@@ -117,14 +126,16 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
    public:
     //! Constructor
     Iterator(const FlatSearcher<BATCH_SIZE> *owner,
-             IndexStorage::Segment::Pointer features)
+             IndexStorage::Segment::Pointer features,
+             bool include_empty = false)
         : owner_(owner),
           features_segment_(std::move(features)),
           feature_size_(owner->meta().element_size()),
           total_vector_count_(features_segment_->data_size() / feature_size_),
           magic_(owner->magic()),
           block_buffer_(ailego::ConditionalBudgetedAllocator<uint8_t>(
-              owner->use_pool_budget())) {
+              owner->use_pool_budget())),
+          include_empty_(include_empty) {
       next_block();
     }
 
@@ -132,17 +143,19 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
     //! NOTICE: the vec feature will be changed after iterating to next, so
     //! the caller need to keep a copy of it before iterator to next vector
     const void *data() const override {
-      return is_valid() ? data_ : nullptr;
+      return is_valid() && has_feature() ? data_ : nullptr;
     }
 
     //! Test if the iterator is valid
     bool is_valid() const override {
-      return status() == 0 && cursor_index_ < total_vector_count_;
+      return status() == 0 &&
+             (include_empty_ ? slot_ < owner_->slot_count()
+                             : cursor_index_ < total_vector_count_);
     }
 
     //! Retrieve primary key
     uint64_t key() const override {
-      if (!is_valid()) return kInvalidKey;
+      if (!is_valid() || !has_feature()) return kInvalidKey;
       if (const char *mapped = owner_->mapped_keys_data()) {
         uint64_t key;
         std::memcpy(&key, mapped + cursor_index_ * sizeof(key), sizeof(key));
@@ -170,8 +183,10 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
     //! Next iterator
     void next() override {
       if (!is_valid()) return;
+      const bool advance = has_feature();
+      ++slot_;
+      if (!advance) return;
       ++cursor_index_;
-
       if (cursor_index_ < total_vector_count_ && cursor_index_ % BATCH_SIZE) {
         data_ += feature_size_;
       } else {
@@ -180,6 +195,11 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
     }
 
    protected:
+    bool has_feature() const {
+      return cursor_index_ < total_vector_count_ &&
+             (!include_empty_ || owner_->slot_position(cursor_index_) == slot_);
+    }
+
     //! Read a block of data
     void next_block() try {
       read_block_.reset();
@@ -193,10 +213,12 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
           owner_->column_major_order() && count == BATCH_SIZE;
       if (transpose) block_buffer_.resize(read_size);
       if (features_segment_->read(offset_, read_block_, read_size) !=
-          read_size) {
+              read_size ||
+          !read_block_.data()) {
         LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                   read_size);
         status_ = features_segment_->read_error();
+        if (!status_) status_ = IndexError_ReadData;
         read_block_.reset();
         return;
       }
@@ -230,6 +252,8 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
     const uint8_t *data_{nullptr};
     size_t offset_{0};
     size_t cursor_index_{0};
+    size_t slot_{0};
+    bool include_empty_{false};
     mutable std::array<uint64_t, 512> key_batch_{};
     mutable size_t key_batch_begin_{0};
     mutable size_t key_batch_end_{0};
@@ -239,6 +263,7 @@ class FlatSearcherProvider : public StorageBackedIndexProvider,
   //! Retrieve a vector via local index
   int get_vector_by_index(uint32_t index,
                           IndexStorage::MemoryBlock &block) const try {
+    block.reset();
     if (magic_ != owner_->magic()) return IndexError_NoReady;
     if (index >= total_vector_count_) {
       LOG_ERROR("Failed to get vector by Invalid Id.");

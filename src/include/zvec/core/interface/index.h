@@ -74,8 +74,12 @@ struct SparseVector {
   }
 };
 
+// A missing vector still allocates its document ID. Zero-valued dense
+// vectors and sparse vectors with zero nonzero elements remain real vectors.
+struct NullVector {};
+
 struct VectorData {
-  std::variant<DenseVector, SparseVector> vector;
+  std::variant<DenseVector, SparseVector, NullVector> vector;
 
   // DenseVector dense_vector;
   // SparseVector sparse_vector;
@@ -138,7 +142,12 @@ class ZVEC_CORE_API Index {
   // virtual int build() = 0;
   virtual int train();
 
-  // Merge source indexes into this index.
+  // The filter receives document IDs in concatenated source order. Key-mapped
+  // streamers cannot be merged as document rows. Sources must expose values
+  // that the merge can decode. For HNSW RaBitQ with live rows, pass the
+  // original Flat index as the source. An HNSW RaBitQ target needs the
+  // original vectors in output ID order for nonempty graph construction.
+  //
   // Source borrowing contract for deferred-dump indexes (IVF, DiskANN): every
   // source must stay unmodified in the same open session from merge() until
   // publication completes (including across train() retries after a failed
@@ -153,6 +162,9 @@ class ZVEC_CORE_API Index {
                     const MergeOptions &options = {});
   // TODO: static reduce
 
+  // Write a document row, including a NULL reservation. Writable streamers
+  // require use_id_map=false for positional writes. Until merge trains
+  // a global quantizer, HNSW only accepts NULL reservations.
   virtual int add(const VectorData &vector, uint32_t doc_id);
 
   virtual int fetch(const uint32_t doc_id,
@@ -183,7 +195,11 @@ class ZVEC_CORE_API Index {
 
   bool is_dirty() const;
 
+  // Exclusive document ID upper bound, including empty slots. Neither count
+  // is a live-document count; get_vector_count() counts actual stored values.
   uint32_t get_doc_count() const;
+  virtual uint32_t get_slot_count() const;
+  virtual uint32_t get_vector_count() const;
 
   core::IndexStreamer::Pointer index_searcher();
 
@@ -200,6 +216,8 @@ class ZVEC_CORE_API Index {
   int _sparse_fetch(const uint32_t doc_id,
                     VectorDataBuffer *vector_data_buffer);
   virtual int _dense_fetch(const uint32_t doc_id,
+                           VectorDataBuffer *vector_data_buffer);
+  int _decode_dense_vector(const void *vector,
                            VectorDataBuffer *vector_data_buffer);
 
   int _sparse_add(const VectorData &vector, const uint32_t doc_id,
@@ -253,6 +271,8 @@ class ZVEC_CORE_API Index {
   friend class IndexFactory;
   Index() = default;
   int init(const BaseIndexParam &param);
+  int prepare_reopen(const BaseIndexParam &configured);
+  int validate_merge_sources(const std::vector<Pointer> &indexes) const;
 
 
  protected:
@@ -273,6 +293,20 @@ class ZVEC_CORE_API Index {
   }
 
  protected:
+  bool has_untrained_streamer_converter() const {
+    return !requires_trained_reader() && converter_ && !reformer_;
+  }
+  bool has_only_empty_slots() const {
+    return pending_quantizer_training_ || has_untrained_streamer_converter() ||
+           (requires_trained_reader() && is_trained_ &&
+            streamer_->vector_count() == 0);
+  }
+  static int read_empty_slot_count(
+      const core::IndexProvider::Pointer &provider, uint32_t *slots,
+      int nonempty_error = core::IndexError_Mismatch);
+  int add_null(uint32_t doc_id);
+  std::string file_path_;
+
   void reset_query_contexts(bool enabled);
   bool init_context();
   core::IndexContext::Pointer &acquire_context();
@@ -360,24 +394,26 @@ class ZVEC_CORE_API Index {
   }
 
   bool is_provider_ready() const noexcept {
-    if (!is_open_ || !streamer_ || pending_quantizer_training_) {
-      return false;
-    }
+    if (!is_open_) return false;
+    if (!streamer_) return false;
     if (!is_trained_ && (requires_trained_reader() || buffered_input_ ||
-                         dumped_doc_count_.has_value())) {
+                         dumped_counts_.has_value())) {
       return false;
     }
     return true;
   }
 
   bool is_trained_{false};
-  // Trained streaming quantizers open their empty target after merge training.
+  // A model-free graph accepts NULL slots until merge supplies training data.
   bool pending_quantizer_training_{false};
-  // Unique documents accepted into the in-memory IVF or DiskANN build input.
+  // Live vectors accepted into the in-memory build input.
   std::atomic<uint32_t> doc_cache_count_{0};
-  // Published doc count retained across kDumped while the output reader is
-  // still pending reopen after build inputs have been released.
-  std::optional<uint32_t> dumped_doc_count_{};
+  struct DumpedCounts {
+    uint32_t slots;
+    uint32_t vectors;
+  };
+  // Retain the published counts until the output reader has reopened.
+  std::optional<DumpedCounts> dumped_counts_{};
 
   using DocCacheEntry =
       std::pair<uint64_t,
@@ -463,6 +499,8 @@ class ZVEC_CORE_API FlatIndex : public Index {
                           core::IndexContext::Pointer &context) override;
 
  private:
+  int prepare_streamer_open(const StorageOptions &options) override;
+
   //! Initialize the selected quantizer and synchronize encoding metadata.
   int create_and_init_turbo_quantizer(const std::string &name,
                                       const ailego::Params &params);
@@ -483,16 +521,37 @@ class ZVEC_CORE_API FlatIndex : public Index {
   FlatIndexParam param_{};
 };
 
-class ZVEC_CORE_API IVFIndex : public Index {
+// Batch builders collect document rows before training. The input can be
+// backed by the buffer pool or by an in-memory cache indexed by document ID.
+class ZVEC_CORE_API BatchIndex : public Index {
+ public:
+  uint32_t get_slot_count() const override;
+  uint32_t get_vector_count() const override;
+
+ protected:
+  BatchIndex() = default;
+
+  int add(const VectorData &vector, uint32_t doc_id) override;
+  int fetch_build_input(uint32_t doc_id, VectorDataBuffer *out);
+  int generate_holder();
+  void reset_doc_cache(bool budget);
+  void release_build_input() override {
+    reset_doc_cache(doc_cache_.get_allocator().enabled());
+  }
+
+  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
+  BuildStage build_stage_{BuildStage::kCollecting};
+
+ private:
+  mutable std::mutex mutex_{};
+  DocCache doc_cache_{DocCache::allocator_type{false}};
+};
+
+class ZVEC_CORE_API IVFIndex : public BatchIndex {
  public:
   IVFIndex() = default;
 
  protected:
-  void release_build_input() override {
-    DocCache(doc_cache_.get_allocator()).swap(doc_cache_);
-    doc_cache_count_.store(0, std::memory_order_release);
-  }
-
   bool allow_deferred_dump_reads() const override;
 
   int create_and_init_converter_reformer(
@@ -509,8 +568,6 @@ class ZVEC_CORE_API IVFIndex : public Index {
                           const BaseIndexQueryParam::Pointer &search_param,
                           core::IndexContext::Pointer &context) override;
 
-  int add(const VectorData &vector, uint32_t doc_id) override;
-
   int train() override;
 
   int open(const std::string &file_path,
@@ -520,23 +577,16 @@ class ZVEC_CORE_API IVFIndex : public Index {
                    VectorDataBuffer *vector_data_buffer) override;
   int merge(const std::vector<Index::Pointer> &indexes,
             const IndexFilter &filter, const MergeOptions &options) override;
-  int generate_holder();
 
  private:
   int load_streamer(const core::IndexStorage::Pointer &storage);
 
   std::shared_ptr<zvec::turbo::Quantizer> ivf_quantizer_{};
 
-  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
-
   int reset_builder();
   int dump_and_open();
 
-  BuildStage build_stage_{BuildStage::kCollecting};
   IVFIndexParam param_{};
-  std::mutex mutex_{};
-  DocCache doc_cache_{DocCache::allocator_type{false}};
-  std::string file_path_;
 };
 
 
@@ -581,13 +631,16 @@ class ZVEC_CORE_API HNSWIndex : public Index {
 
   HNSWIndexParam param_{};
   bool use_legacy_pipeline_{false};
-  std::string file_path_;
   StorageOptions storage_options_{};
 };
 
 class ZVEC_CORE_API VamanaIndex : public Index {
  public:
   VamanaIndex() = default;
+  int open(const std::string &file_path, StorageOptions options) override {
+    int ret = prepare_reopen(param_);
+    return ret == 0 ? Index::open(file_path, options) : ret;
+  }
 
   int merge(const std::vector<Index::Pointer> &indexes,
             const IndexFilter &filter,
@@ -609,6 +662,10 @@ class ZVEC_CORE_API VamanaIndex : public Index {
 class ZVEC_CORE_API HNSWRabitqIndex : public Index {
  public:
   HNSWRabitqIndex() = default;
+  int open(const std::string &file_path, StorageOptions options) override {
+    int ret = prepare_reopen(param_);
+    return ret == 0 ? Index::open(file_path, options) : ret;
+  }
 
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;
@@ -623,15 +680,11 @@ class ZVEC_CORE_API HNSWRabitqIndex : public Index {
   HNSWRabitqIndexParam param_{};
 };
 
-class ZVEC_CORE_API IVFRabitqIndex : public Index {
+class ZVEC_CORE_API IVFRabitqIndex : public BatchIndex {
  public:
   IVFRabitqIndex() = default;
 
  protected:
-  void release_build_input() override {
-    decltype(doc_cache_)().swap(doc_cache_);
-  }
-
   int create_and_init_streamer(const BaseIndexParam &param) override;
 
   int _prepare_for_search(const VectorData &query,
@@ -649,25 +702,15 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
   int generate_holder();
 
  private:
-  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
   int reset_builder();
-  [[maybe_unused]] BuildStage build_stage_{BuildStage::kCollecting};
   IVFRabitqIndexParam param_{};
-  std::mutex mutex_{};
-  std::vector<std::pair<uint64_t, std::string>> doc_cache_;
-  std::string file_path_;
 };
 
-class ZVEC_CORE_API DiskAnnIndex : public Index {
+class ZVEC_CORE_API DiskAnnIndex : public BatchIndex {
  public:
   DiskAnnIndex() = default;
 
  protected:
-  void release_build_input() override {
-    DocCache(doc_cache_.get_allocator()).swap(doc_cache_);
-    doc_cache_count_.store(0, std::memory_order_release);
-  }
-
   bool allow_deferred_dump_reads() const override;
 
   int create_and_init_streamer(const BaseIndexParam &param) override;
@@ -690,14 +733,9 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   int generate_holder();
 
  private:
-  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
   int reset_builder();
   int dump_and_open();
-  BuildStage build_stage_{BuildStage::kCollecting};
   DiskAnnIndexParam param_{};
-  std::mutex mutex_{};
-  DocCache doc_cache_{DocCache::allocator_type{false}};
-  std::string file_path_;
 };
 
 }  // namespace zvec::core_interface

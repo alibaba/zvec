@@ -27,11 +27,7 @@ int HnswSparseBuilderEntity::cleanup() {
   neighbors_size_ = 0U;
   upper_neighbors_size_ = 0U;
   padding_size_ = 0U;
-  vectors_buffer_.clear();
-  keys_buffer_.clear();
-  neighbors_buffer_.clear();
-  upper_neighbors_buffer_.clear();
-  neighbors_index_.clear();
+  reset_rows();
 
   vectors_buffer_.shrink_to_fit();
   keys_buffer_.shrink_to_fit();
@@ -42,6 +38,20 @@ int HnswSparseBuilderEntity::cleanup() {
   this->HnswSparseEntity::cleanup();
 
   return 0;
+}
+
+void HnswSparseBuilderEntity::reset_rows() {
+  vectors_buffer_.clear();
+  keys_buffer_.clear();
+  sparse_data_buffer_.clear();
+  neighbors_buffer_.clear();
+  upper_neighbors_buffer_.clear();
+  neighbors_index_.clear();
+  sparse_data_offset_ = 0;
+  vector_count_ = 0;
+  *mutable_doc_cnt() = 0;
+  *mutable_total_sparse_count() = 0;
+  update_ep_and_level(kInvalidNodeId, 0);
 }
 
 int HnswSparseBuilderEntity::init() {
@@ -97,8 +107,11 @@ int HnswSparseBuilderEntity::add_vector(level_t level, key_t key,
   }
 
   std::string sparse_buffer;
-  SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_vec,
-                                   sparse_unit_size(), sparse_buffer);
+  if (key != kInvalidKey)
+    SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_vec,
+                                     sparse_unit_size(), sparse_buffer);
+  else
+    level = 0;
 
   uint32_t sparse_len = sparse_buffer.size();
 
@@ -137,6 +150,10 @@ int HnswSparseBuilderEntity::add_vector(level_t level, key_t key,
   }
 
   *id = (*mutable_doc_cnt())++;
+  if (key != kInvalidKey) {
+    ++vector_count_;
+    *mutable_total_sparse_count() += sparse_count;
+  }
 
   return 0;
 }

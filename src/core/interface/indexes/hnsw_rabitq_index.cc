@@ -61,9 +61,10 @@ int HNSWRabitqIndex::create_and_init_streamer(const BaseIndexParam &param) {
   proxima_index_params_.set(core::PARAM_HNSW_RABITQ_GENERAL_DIMENSION,
                             input_vector_meta_.dimension());
   proxima_index_params_.set(core::PARAM_RABITQ_TOTAL_BITS, param_.total_bits);
-  // num_clusters, sample_count are parameters for rabitq converter
-  // proxima_index_params_.set(core::PARAM_RABITQ_NUM_CLUSTERS,
-  //                           param_.num_clusters);
+  proxima_index_params_.set(core::PARAM_RABITQ_NUM_CLUSTERS,
+                            param_.num_clusters);
+  proxima_index_params_.set(core::PARAM_RABITQ_SAMPLE_COUNT,
+                            param_.sample_count);
 
   auto streamer = std::make_shared<core::HnswRabitqStreamer>();
   streamer->set_provider(param_.provider);
@@ -108,6 +109,7 @@ int HNSWRabitqIndex::_prepare_for_search(
     return core::IndexError_Runtime;
   }
 
+  if (!context) return 0;
   // Set group state first so set_topk() derives the effective candidate count.
   _set_group_by_on_context(search_param, context);
 

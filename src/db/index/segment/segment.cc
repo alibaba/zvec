@@ -970,6 +970,10 @@ Status SegmentImpl::insert_vector(VectorColumnIndexer::Ptr &indexer,
 
     return indexer->insert(vector_data, block_doc_id);
   } else {
+    if (field->nullable()) {
+      return indexer->insert_null(
+          segment_meta_->writing_forward_block()->doc_count_);
+    }
     LOG_WARN("Field %s not found or is null for doc: %s", field->name().c_str(),
              doc.to_detail_string().c_str());
   }
@@ -1069,23 +1073,17 @@ Status SegmentImpl::insert_vector_indexer(Doc &doc) {
     indexers.push_back(m_indexer);
     auto vector_index_params =
         std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
-    if (vector_index_params->quantize_type() != QuantizeType::UNDEFINED) {
+    if (segment_detail::WritesQuantizedFlat(
+            vector_index_params->quantize_type())) {
       m_indexer = get_memory_quant_vector_indexer(field->name());
       if (m_indexer) {
         indexers.push_back(m_indexer);
-      } else if (vector_index_params->quantize_type() !=
-                     QuantizeType::UNIFORM_UINT7 &&
-                 vector_index_params->quantize_type() !=
-                     QuantizeType::UNIFORM_UINT8 &&
-                 vector_index_params->quantize_type() !=
-                     QuantizeType::UNIFORM_UINT4 &&
-                 vector_index_params->quantize_type() != QuantizeType::PQ) {
+      } else {
         LOG_ERROR("quant vector indexer not found for field %s",
                   field->name().c_str());
         return Status::InternalError(
             "quant vector indexer not found for field: ", field->name());
       }
-      // Global quantizers train during optimize; writer queries use raw Flat.
     }
 
     for (auto indexer : indexers) {
@@ -1810,6 +1808,10 @@ bool SegmentImpl::populate_doc_vectors_unsafe(int segment_doc_id,
         auto vector_indexer = vector_indexers[block_idx];
         auto fetch_result = vector_indexer->fetch(block_doc_id);
         if (!fetch_result) {
+          if (fetch_result.error().code() == StatusCode::NOT_FOUND) {
+            doc->set_null(field->name());
+            continue;
+          }
           LOG_ERROR(
               "vector indexer fetch failed, block_doc_id: %d, block_idx: %d, "
               "segment_doc_id: %d",
@@ -1842,10 +1844,14 @@ bool SegmentImpl::populate_doc_vectors_unsafe(int segment_doc_id,
           auto vector_indexer = iter->second;
           auto fetch_result = vector_indexer->fetch(block_doc_id);
           if (!fetch_result.has_value()) {
+            if (fetch_result.error().code() == StatusCode::NOT_FOUND) {
+              doc->set_null(field->name());
+              continue;
+            }
             LOG_ERROR(
-                "vector indexer fetch failed, column: %s, doc_count: %lu, "
+                "vector indexer fetch failed, column: %s, row_count: %u, "
                 "mem_block_offset: %d, block_doc_id: %d",
-                field->name().c_str(), vector_indexer->doc_count(),
+                field->name().c_str(), vector_indexer->row_count(),
                 mem_block_offset, block_doc_id);
             continue;
           }
@@ -2401,10 +2407,12 @@ CombinedVectorColumnIndexer::Ptr SegmentImpl::get_quant_combined_vector_indexer(
   auto vector_index_params =
       std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
   MetricType metric_type = vector_index_params->metric_type();
-  // Quantizers that need training leave new segments with only raw Flat
-  // blocks until optimize builds their quantized index. Search those blocks
-  // in the meantime, including writes flushed to disk or reopened later.
-  const bool is_quantized = !indexers.empty();
+  // Older RaBitQ writers could leave a second Flat covering only the old
+  // blocks. Until Optimize builds the model, the primary Flat covers all rows.
+  const bool is_quantized =
+      !indexers.empty() && (segment_meta_->vector_indexed(field_name) ||
+                            segment_detail::WritesQuantizedFlat(
+                                vector_index_params->quantize_type()));
   if (!is_quantized) {
     indexers = normal_indexers;
   }
@@ -2638,6 +2646,7 @@ Status SegmentImpl::create_vector_index(
     block.set_min_doc_id(doc_ids_.front());
     block.set_max_doc_id(doc_ids_.back());
     block.set_doc_count(doc_ids_.size());
+    block.set_vector_validity(field->nullable());
     new_segment_meta->add_persisted_block(block);
 
   } else {
@@ -2650,8 +2659,6 @@ Status SegmentImpl::create_vector_index(
         configured_flat_data_type == DataType::UNDEFINED
             ? field->data_type()
             : configured_flat_data_type;
-
-    core::IndexProvider::Pointer raw_vector_provider;
 
     const auto current_flat_params =
         vector_indexers_[column].size() == 1
@@ -2711,28 +2718,17 @@ Status SegmentImpl::create_vector_index(
       block.set_min_doc_id(meta()->min_doc_id());
       block.set_max_doc_id(meta()->max_doc_id());
       block.set_doc_count(meta()->doc_count());
+      block.set_vector_validity(field->nullable());
       new_segment_meta->add_persisted_block(block);
-      if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
-        raw_vector_provider = new_vector_indexer->create_index_provider();
-      }
-    } else if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
-      raw_vector_provider =
-          vector_indexers_[column][0]->create_index_provider();
     }
 
-    auto field_with_new_index_params = std::make_shared<FieldSchema>(*field);
-    field_with_new_index_params->set_index_params(index_params);
-
-    // For HNSW_RABITQ, PrepareQuantizeField trains a reformer with
-    // raw_vector_provider. IVF_RABITQ trains inside its builder. For other
-    // quantize types, field_with_new_index_params is reused as-is.
-    std::shared_ptr<FieldSchema> field_for_quantize;
-    {
-      auto s = SegmentHelper::PrepareQuantizeField(*field_with_new_index_params,
-                                                   raw_vector_provider,
-                                                   &field_for_quantize);
-      CHECK_RETURN_STATUS(s);
-    }
+    FieldSchema field_for_quantize(*field);
+    field_for_quantize.set_index_params(*index_params);
+    auto bind_status = SegmentHelper::BindRawVectorProvider(
+        field_for_quantize, new_vector_indexer
+                                ? new_vector_indexer
+                                : vector_indexers_.at(column).front());
+    CHECK_RETURN_STATUS(bind_status);
 
     const BlockID quant_block_id = next_vec_block_id++;
     std::string index_file_path = FileHelper::MakeQuantizeVectorIndexPath(
@@ -2773,7 +2769,7 @@ Status SegmentImpl::create_vector_index(
     }
 
     auto vector_indexer =
-        merge_vector_indexer(index_file_path, *field_for_quantize,
+        merge_vector_indexer(index_file_path, field_for_quantize,
                              *quantize_sources, concurrency, stop_flag);
     if (!vector_indexer.has_value()) {
       return vector_indexer.error();
@@ -2789,6 +2785,7 @@ Status SegmentImpl::create_vector_index(
     block.set_min_doc_id(meta()->min_doc_id());
     block.set_max_doc_id(meta()->max_doc_id());
     block.set_doc_count(meta()->doc_count());
+    block.set_vector_validity(field->nullable());
     new_segment_meta->add_persisted_block(block);
   }
 
@@ -2871,6 +2868,7 @@ Status SegmentImpl::drop_vector_index(
   block.set_min_doc_id(meta()->min_doc_id());
   block.set_max_doc_id(meta()->max_doc_id());
   block.set_doc_count(meta()->doc_count());
+  block.set_vector_validity(field->nullable());
   new_segment_meta->add_persisted_block(block);
 
   (*vector_indexers)[column] = new_vector_indexer;
@@ -5935,6 +5933,12 @@ Status SegmentImpl::load_vector_index_blocks() {
 
       FieldSchema new_field_params =
           *collection_schema_->get_vector_field(column);
+      if (new_field_params.nullable() && !block.vector_validity()) {
+        return Status::NotSupported(
+            "Legacy nullable vector field '", column,
+            "' has no validity metadata. Recreate the collection from the "
+            "original data.");
+      }
 
       auto vector_index_params = std::dynamic_pointer_cast<VectorIndexParams>(
           new_field_params.index_params());
@@ -5970,7 +5974,7 @@ Status SegmentImpl::load_vector_index_blocks() {
       auto vector_indexer =
           std::make_shared<VectorColumnIndexer>(index_path, new_field_params);
       auto s = vector_indexer->open(vector_column_params::ReadOptions{
-          options_.enable_mmap_, false, true});
+          options_.enable_mmap_, false, true, block.doc_count()});
       CHECK_RETURN_STATUS(s);
 
       if (block.type_ == BlockType::VECTOR_INDEX) {
@@ -6129,14 +6133,8 @@ Status SegmentImpl::init_memory_components() {
       }
       memory_vector_indexers_.insert({field->name(), vector_indexer});
 
-      // Uniform and PQ quantizers require dataset-level training.
-      // Until optimize creates that index, retain only the raw writer Flat.
-      if (index_params->quantize_type() == QuantizeType::UNIFORM_UINT7 ||
-          index_params->quantize_type() == QuantizeType::UNIFORM_UINT8 ||
-          index_params->quantize_type() == QuantizeType::UNIFORM_UINT4 ||
-          index_params->quantize_type() == QuantizeType::PQ) {
+      if (!segment_detail::WritesQuantizedFlat(index_params->quantize_type()))
         continue;
-      }
 
       // second create quantize vector indexer
       const BlockID quant_block_id =
@@ -6443,12 +6441,11 @@ Status SegmentImpl::finish_memory_components(
   }
   for (auto &[column_name, indexer] : memory_vector_indexers_) {
     auto block_id = memory_vector_block_ids_.at(column_name);
-    next_meta.add_persisted_block(BlockMeta{block_id,
-                                            BlockType::VECTOR_INDEX,
-                                            block.min_doc_id_,
-                                            block.max_doc_id_,
-                                            block.doc_count_,
-                                            {column_name}});
+    BlockMeta vector_block{block_id,          BlockType::VECTOR_INDEX,
+                           block.min_doc_id_, block.max_doc_id_,
+                           block.doc_count_,  {column_name}};
+    vector_block.set_vector_validity(indexer->has_null_bitmap());
+    next_meta.add_persisted_block(vector_block);
     if (staged_vector_indexers) {
       (*staged_vector_indexers)[column_name].push_back(indexer);
     } else {
@@ -6477,12 +6474,11 @@ Status SegmentImpl::finish_memory_components(
   }
   for (auto &[column_name, indexer] : quant_memory_vector_indexers_) {
     auto block_id = quant_memory_vector_block_ids_.at(column_name);
-    next_meta.add_persisted_block(BlockMeta{block_id,
-                                            BlockType::VECTOR_INDEX_QUANTIZE,
-                                            block.min_doc_id_,
-                                            block.max_doc_id_,
-                                            block.doc_count_,
-                                            {column_name}});
+    BlockMeta vector_block{block_id,          BlockType::VECTOR_INDEX_QUANTIZE,
+                           block.min_doc_id_, block.max_doc_id_,
+                           block.doc_count_,  {column_name}};
+    vector_block.set_vector_validity(indexer->has_null_bitmap());
+    next_meta.add_persisted_block(vector_block);
     if (staged_quant_vector_indexers) {
       (*staged_quant_vector_indexers)[column_name].push_back(indexer);
     } else {
@@ -6564,11 +6560,7 @@ size_t SegmentImpl::count_writing_vector_block_ids() const {
     auto index_params =
         std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
     ++needed_vector_ids;
-    if (index_params->quantize_type() != QuantizeType::UNDEFINED &&
-        index_params->quantize_type() != QuantizeType::UNIFORM_UINT7 &&
-        index_params->quantize_type() != QuantizeType::UNIFORM_UINT8 &&
-        index_params->quantize_type() != QuantizeType::UNIFORM_UINT4 &&
-        index_params->quantize_type() != QuantizeType::PQ) {
+    if (segment_detail::WritesQuantizedFlat(index_params->quantize_type())) {
       ++needed_vector_ids;
     }
   }
@@ -6664,11 +6656,7 @@ Status SegmentImpl::reclaim_unpublished_vector_artifacts_for_recovery() {
     auto index_params =
         std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
     allowed_vector_prefixes.push_back(field->name() + ".index.");
-    if (index_params->quantize_type() != QuantizeType::UNDEFINED &&
-        index_params->quantize_type() != QuantizeType::UNIFORM_UINT7 &&
-        index_params->quantize_type() != QuantizeType::UNIFORM_UINT8 &&
-        index_params->quantize_type() != QuantizeType::UNIFORM_UINT4 &&
-        index_params->quantize_type() != QuantizeType::PQ) {
+    if (segment_detail::WritesQuantizedFlat(index_params->quantize_type())) {
       allowed_vector_prefixes.push_back(field->name() + ".qindex.");
     }
   }

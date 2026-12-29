@@ -836,13 +836,8 @@ TEST_F(InvertRecallTest, MultiSegment) {
     auto sparse =
         doc->get<std::pair<std::vector<uint32_t>, std::vector<float>>>(
             "sparse");
-    if (i % 100 == 0) {
-      // set with empty vector
-      ASSERT_FALSE(sparse.has_value());
-      continue;
-    }
-
     ASSERT_TRUE(sparse.has_value());
+    EXPECT_FALSE(doc->is_null("sparse"));
     const auto &[indices, values] = sparse.value();
     EXPECT_EQ(indices.size(), i % 100);
     EXPECT_EQ(values.size(), i % 100);
