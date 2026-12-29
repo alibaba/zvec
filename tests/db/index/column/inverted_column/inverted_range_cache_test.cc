@@ -25,6 +25,8 @@
 #include <rocksdb/utilities/stackable_db.h>
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/column/inverted_column/inverted_rocksdb_merger.h"
+#include "db/sqlengine/sqlengine.h"
+#include "sqlengine/mock_segment.h"
 #include "tests/test_util.h"
 
 
@@ -315,6 +317,59 @@ TEST_F(InvertedRangeCacheTest, ConstantTermSurvivesDroppedRangeBuckets) {
   }
   reopen();
   check();
+}
+
+
+TEST_F(InvertedRangeCacheTest, EmptyVectorRangeSkipsPostingsAndVectorIndex) {
+  // With one term the CDF can estimate 100% for "value < 7" and choose
+  // to read the entire posting for 7 before taking its complement.
+  create();
+  for (uint32_t id = 0; id < 32; ++id) {
+    ASSERT_TRUE(column_->insert(id, Raw(7)).ok());
+  }
+  ASSERT_TRUE(column_->seal().ok());
+
+  class EmptyRangeSegment final : public MockSegment {
+   public:
+    uint64_t doc_count_snapshot() const override {
+      return 32;
+    }
+    InvertedColumnIndexer::Ptr get_scalar_indexer(
+        const std::string &) const override {
+      return index;
+    }
+    CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
+        const std::string &) const override {
+      ADD_FAILURE() << "Unexpected vector index access";
+      return nullptr;
+    }
+    InvertedColumnIndexer::Ptr index;
+  };
+  auto segment = std::make_shared<EmptyRangeSegment>();
+  segment->index = column_;
+  auto schema = std::make_shared<CollectionSchema>("constant");
+  ASSERT_TRUE(schema->add_field(std::make_shared<FieldSchema>(field_)).ok());
+  ASSERT_TRUE(schema
+                  ->add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<FlatIndexParams>(MetricType::L2)))
+                  .ok());
+  SearchQuery query;
+  query.filter_ = "value < 7";
+  query.topk_ = 1;
+  query.target_.field_name_ = "vec";
+  query.target_.set_vector(std::string(4 * sizeof(float), '\0'));
+
+  auto original = std::move(context_.db_);
+  auto counter = std::make_unique<ReadCounter>(original.get());
+  auto *reader = counter.get();
+  context_.db_ = std::move(counter);
+  AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+  auto engine = sqlengine::SQLEngine::create(std::make_shared<Profiler>());
+  auto result = engine->execute(schema, query, {segment});
+  EXPECT_EQ(reader->reads.load(), 0u);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  EXPECT_TRUE(result->empty());
 }
 
 

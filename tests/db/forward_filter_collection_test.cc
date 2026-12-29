@@ -355,13 +355,15 @@ TEST_P(ForwardFilterCollectionTest, SealedVectorRangeAtZeroThreshold) {
     EXPECT_EQ(probe_->prepared(), 0);
     EXPECT_EQ(probe_->skipped_vector_blocks.load(), 0);
   }
-  for (const auto *predicate :
-       {"value < 0", "value > 6143", "inverted > 7", "bucket < 0"}) {
+  // A proven empty segment never reaches the combined vector indexer's
+  // empty-key fallback, even when the rewrite threshold is zero.
+  for (const auto *predicate : {"value < 0", "value > 6143", "inverted < 7",
+                                "inverted > 7", "bucket < 0"}) {
     SCOPED_TRACE(predicate);
     reset_probe();
     EXPECT_TRUE(keys(collection_->query(query(predicate))).empty());
     EXPECT_EQ(probe_->prepared(), 0);
-    EXPECT_EQ(probe_->skipped_vector_blocks.load(), 3);
+    EXPECT_EQ(probe_->skipped_vector_blocks.load(), 0);
   }
   // A partial range still requires candidate checks on all three segments.
   reset_probe();
@@ -378,14 +380,14 @@ TEST_P(ForwardFilterCollectionTest, SealedVectorRangeAtZeroThreshold) {
   reset_probe();
   EXPECT_EQ(keys(collection_->query(query("value < 3000"))), baseline);
   EXPECT_EQ(probe_->prepared(), 1);
-  EXPECT_EQ(probe_->skipped_vector_blocks.load(), 1);
+  EXPECT_EQ(probe_->skipped_vector_blocks.load(), 0);
   // The histogram estimates zero even for the inclusive maximum. Only the
   // first two segments are empty. The last follows the configured threshold.
   reset_probe();
   EXPECT_EQ(keys(collection_->query(query("value >= 6143"))),
             (std::set<std::string>{"pk_6143"}));
   EXPECT_EQ(probe_->prepared(), 1);
-  EXPECT_EQ(probe_->skipped_vector_blocks.load(), 2);
+  EXPECT_EQ(probe_->skipped_vector_blocks.load(), 0);
   EXPECT_EQ(keys(collection_->query(query("value <= 6143 AND value = 58"))),
             (std::set<std::string>{"pk_58"}));
 

@@ -39,6 +39,7 @@ struct PreparedSegment {
   QueryInfo::Ptr query_info;
   std::optional<arrow::compute::Expression> forward_expr;
   bool inverted_only_to_forward_only{false};
+  bool all_filtered{false};
 };
 
 // Query-scoped helper shared by ranked (vector/FTS) and scalar executors to
@@ -62,16 +63,19 @@ class SegmentPlanner {
     PreparedSegment out;
     out.segment = segment;
     const auto match = classify_vector_range(*segment);
+    if (match == Match::None) {
+      out.query_info = base_query_info_;
+      out.all_filtered = true;
+      return out;
+    }
     out.query_info = (clone_per_segment_ || match == Match::All)
                          ? base_query_info_->clone()
                          : base_query_info_;
     if (match == Match::All) {
       // Only remove the scalar predicate. Recall still checks live deletions.
       out.query_info->set_invert_cond(nullptr);
+      return out;
     }
-    // Keep an empty range inverted even at a zero rewrite threshold. Its
-    // empty key set skips vector search without changing the recall tasks.
-    if (match != Match::Unknown) return out;
 
     const bool only_invert_before_opt =
         out.query_info->invert_cond() != nullptr &&
