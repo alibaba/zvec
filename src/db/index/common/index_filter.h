@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -39,6 +40,24 @@ class IndexFilter {
    * @return false if the document is not filtered (should be included)
    */
   virtual bool is_filtered(uint64_t id) const = 0;
+
+  // Collects local offsets `off` in `[0, count)` whose row `base_row + off` is
+  // NOT filtered, returning false early as soon as more than `max_live` live
+  // rows are found. Returns true when at most `max_live` live rows exist.
+  virtual bool collect_unfiltered_offsets_bounded(
+      uint64_t base_row, size_t count, size_t max_live,
+      std::vector<uint32_t> *out_offsets) const {
+    out_offsets->clear();
+    for (size_t i = 0; i < count; ++i) {
+      if (!is_filtered(base_row + static_cast<uint64_t>(i))) {
+        if (out_offsets->size() >= max_live) {
+          return false;
+        }
+        out_offsets->push_back(static_cast<uint32_t>(i));
+      }
+    }
+    return true;
+  }
 
   /**
    * Count how many of `ids` are filtered out.

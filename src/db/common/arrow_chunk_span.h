@@ -23,6 +23,11 @@
 
 namespace zvec {
 
+struct ArrowChunkLocation {
+  int chunk_index;  // Index into spans() and arrays(); empty chunks skipped.
+  int64_t offset;   // Row within that chunk, before Arrow's array offset.
+};
+
 // Non-owning CPU buffers for one non-empty, validated flat Arrow chunk.
 // The raw buffers retain Arrow's slice offset, including for bitmaps.
 struct ArrowChunkSpan {

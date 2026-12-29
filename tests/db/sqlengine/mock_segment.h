@@ -14,7 +14,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <arrow/api.h>
@@ -22,11 +24,11 @@
 #include <gtest/gtest.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/index/column/common/index_results.h"
+#include "db/index/column/inverted_column/inverted_column_indexer.h"
 #include "db/index/column/vector_column/vector_column_indexer.h"
+#include "db/index/column/vector_column/vector_column_params.h"
+#include "db/index/common/index_filter.h"
 #include "db/index/segment/segment.h"
-#include "index/column/inverted_column/inverted_column_indexer.h"
-#include "index/column/vector_column/vector_column_params.h"
-#include "index/common/index_filter.h"
 namespace zvec {
 
 
@@ -43,6 +45,14 @@ class MockIndexResult : public InvertedSearchResult {
 
   size_t count() const override {
     return doc_ids_.size();
+  }
+
+  std::optional<uint64_t> max_id() const override {
+    if (doc_ids_.empty()) {
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(
+        *std::max_element(doc_ids_.begin(), doc_ids_.end()));
   }
 
   IteratorUPtr create_iterator() override {

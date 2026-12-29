@@ -2190,6 +2190,153 @@ TEST_P(ParquetReadBudgetTest, MultiBlockListCopyOomNeverPublishesPartialRows) {
   }
 }
 
+TEST_P(ParquetReadBudgetTest, MultirowFetchOomHalvesBatchForMaterializeAndBf) {
+  // 1. Materializer path: FLAT top-4,096 projecting 8 KiB strings with 256-row
+  // flushed blocks and 24 MiB remaining in the managed pool.
+  {
+    CollectionSchema schema("parquet_oom_materialize");
+    schema.set_max_doc_count_per_segment(10000);
+    schema.add_field(
+        std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+    schema.add_field(std::make_shared<FieldSchema>(
+        "vec", DataType::VECTOR_FP32, 4, false,
+        std::make_shared<FlatIndexParams>(MetricType::L2)));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+    constexpr int kTotalRows = 4096;
+    constexpr int kFlushStep = 256;
+    for (int base = 0; base < kTotalRows; base += kFlushStep) {
+      std::vector<Doc> batch(kFlushStep);
+      for (int i = 0; i < kFlushStep; ++i) {
+        const int r = base + i;
+        batch[i].set_pk("m_" + std::to_string(r));
+        std::string prefix = "r" + std::to_string(r) + "_";
+        std::string val =
+            prefix + std::string((8u << 10) - prefix.size(), 'a' + (r % 26));
+        batch[i].set<std::string>("payload", std::move(val));
+        batch[i].set<std::vector<float>>(
+            "vec", {static_cast<float>(r % 64), 0.f, 0.f, 0.f});
+      }
+      ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(batch)));
+      ASSERT_TRUE(collection_->flush().ok());
+    }
+    ASSERT_NO_FATAL_FAILURE(reopen());
+
+    SearchQuery q;
+    q.topk_ = kTotalRows;
+    q.output_fields_ = std::vector<std::string>{"payload"};
+    q.target_.field_name_ = "vec";
+    const std::vector<float> qvec{0.f, 0.f, 0.f, 0.f};
+    q.target_.set_vector(
+        std::string(reinterpret_cast<const char *>(qvec.data()),
+                    qvec.size() * sizeof(float)));
+
+    {
+      Pressure pressure(24u << 20);
+      ASSERT_TRUE(pressure.active());
+      auto res = collection_->query(q);
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      ASSERT_EQ(res->size(), static_cast<size_t>(kTotalRows));
+      std::set<std::string> seen;
+      for (const auto &doc : *res) {
+        ASSERT_NE(doc, nullptr);
+        ASSERT_TRUE(seen.insert(doc->pk()).second);
+        const int r = std::stoi(doc->pk().substr(2));
+        auto val = doc->get<std::string>("payload");
+        ASSERT_TRUE(val.has_value());
+        ASSERT_EQ(val->size(), 8u << 10);
+        EXPECT_EQ(val->substr(0, std::to_string(r).size() + 2),
+                  "r" + std::to_string(r) + "_");
+      }
+    }
+
+    // Single row cannot fit: preserve RESOURCE_EXHAUSTED.
+    {
+      Pressure tight(4u << 10);
+      ASSERT_TRUE(tight.active());
+      auto res = collection_->query(q);
+      ASSERT_FALSE(res.has_value());
+      EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    }
+
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+    FileHelper::RemoveDirectory(path_);
+  }
+
+  // 2. BF forward-filter path: FLAT top-10 with `tag = 1 AND payload LIKE
+  // 'a%'`, 512 inverted matches out of 5,120 rows, 64 KiB strings on those
+  // matches, keys only, 24 MiB remaining in the managed pool.
+  {
+    CollectionSchema schema("parquet_oom_bf_filter");
+    schema.set_max_doc_count_per_segment(10000);
+    schema.add_field(std::make_shared<FieldSchema>(
+        "tag", DataType::INT32, false,
+        std::make_shared<InvertIndexParams>(true)));
+    schema.add_field(
+        std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+    schema.add_field(std::make_shared<FieldSchema>(
+        "vec", DataType::VECTOR_FP32, 4, false,
+        std::make_shared<FlatIndexParams>(MetricType::L2)));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+    constexpr int kTotalRows = 5120;
+    constexpr int kFlushStep = 256;
+    for (int base = 0; base < kTotalRows; base += kFlushStep) {
+      std::vector<Doc> batch(kFlushStep);
+      for (int i = 0; i < kFlushStep; ++i) {
+        const int r = base + i;
+        const bool is_tag1 = (r % 10) == 0;  // 512 inverted matches (10%)
+        batch[i].set_pk("b_" + std::to_string(r));
+        batch[i].set<int32_t>("tag", is_tag1 ? 1 : 2);
+        if (is_tag1) {
+          const char lead = (r % 20 == 0) ? 'a' : 'z';
+          batch[i].set<std::string>("payload", std::string(64u << 10, lead));
+        } else {
+          batch[i].set<std::string>("payload", "x");
+        }
+        batch[i].set<std::vector<float>>(
+            "vec", {static_cast<float>(r), 0.f, 0.f, 0.f});
+      }
+      ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(batch)));
+      ASSERT_TRUE(collection_->flush().ok());
+    }
+    ASSERT_NO_FATAL_FAILURE(reopen());
+
+    SearchQuery q;
+    q.topk_ = 10;
+    q.filter_ = "tag = 1 AND payload LIKE 'a%'";
+    q.output_fields_ = std::vector<std::string>{};
+    q.target_.field_name_ = "vec";
+    const std::vector<float> qvec{0.f, 0.f, 0.f, 0.f};
+    q.target_.set_vector(
+        std::string(reinterpret_cast<const char *>(qvec.data()),
+                    qvec.size() * sizeof(float)));
+
+    {
+      Pressure pressure(24u << 20);
+      ASSERT_TRUE(pressure.active());
+      auto res = collection_->query(q);
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      ASSERT_EQ(res->size(), 10u);
+      for (const auto &doc : *res) {
+        ASSERT_NE(doc, nullptr);
+        const int r = std::stoi(doc->pk().substr(2));
+        EXPECT_EQ(r % 20, 0);
+      }
+    }
+
+    // Single 64 KiB row cannot fit: preserve RESOURCE_EXHAUSTED.
+    {
+      Pressure tight(16u << 10);
+      ASSERT_TRUE(tight.active());
+      auto res = collection_->query(q);
+      ASSERT_FALSE(res.has_value());
+      EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    }
+  }
+}
+
 TEST_P(ParquetReadBudgetTest, CrossSegmentDdlFailurePreservesPublishedFiles) {
   // Exhaust block IDs only on segment 1. Neither a destructive rewrite
   // nor a newly staged snapshot may change segment 0 after a failed DDL.
