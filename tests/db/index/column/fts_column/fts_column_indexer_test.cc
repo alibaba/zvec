@@ -745,6 +745,24 @@ TEST_F(FtsColumnIndexerTest, SearchMustInOrOnlyReturnsDocsMatchingAllMust) {
   EXPECT_FALSE(doc_ids.count(3));
 }
 
+TEST_F(FtsColumnIndexerTest, ContradictoryGroupRespectsOrModifier) {
+  auto indexer = make_indexer();
+  ASSERT_TRUE(indexer->insert(0, "apple").has_value());
+  ASSERT_TRUE(indexer->insert(1, "banana").has_value());
+
+  std::vector<FtsResult> results;
+  ASSERT_TRUE(search_ok(*indexer, "+(+apple -apple) banana", 10, &results));
+  EXPECT_TRUE(results.empty());
+
+  for (const auto *query :
+       {"(+apple -apple) banana", "-(+apple -apple) banana"}) {
+    SCOPED_TRACE(query);
+    ASSERT_TRUE(search_ok(*indexer, query, 10, &results));
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results.front().doc_id, 1u);
+  }
+}
+
 TEST_F(FtsColumnIndexerTest, OptionalTermCanAlsoBeRequiredOrExcluded) {
   auto indexer = make_indexer();
   ASSERT_TRUE(indexer->insert(0, "apple").has_value());

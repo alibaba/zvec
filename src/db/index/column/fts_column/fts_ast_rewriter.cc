@@ -348,16 +348,18 @@ void simplify_or(FtsAstNodePtr &node) {
 
   for (auto &child : n.children) {
     simplify(child);
+    if (!child || child->type() != FtsNodeType::EMPTY) {
+      continue;
+    }
+    // A required clause must match even when its siblings are optional.
+    if (child->must) {
+      node = make_empty_like(n);
+      return;
+    }
+    // Optional and excluded empty clauses have no effect.
+    child.reset();
   }
   drop_nulls(n.children);
-
-  // EmptyNode in OR: a positive EMPTY contributes no documents → drop it.
-  // A must_not EMPTY excludes nothing → also drop. Either way, simply remove.
-  n.children.erase(std::remove_if(n.children.begin(), n.children.end(),
-                                  [](const FtsAstNodePtr &p) {
-                                    return p && p->type() == FtsNodeType::EMPTY;
-                                  }),
-                   n.children.end());
 
   flatten_or_children(n.children);
   merge_duplicate_siblings(n.children);

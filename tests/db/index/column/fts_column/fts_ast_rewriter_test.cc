@@ -317,6 +317,21 @@ TEST(FtsAstRewriterTest, OrDropsEmptyChild) {
   EXPECT_EQ(as_or(*ast).children.size(), 2u);
 }
 
+TEST(FtsAstRewriterTest, RequiredEmptyMakesOrEmptyAndPreservesOuterModifier) {
+  std::vector<FtsAstNodePtr> children;
+  children.push_back(term("banana"));
+  auto required = empty_node();
+  required->must = true;
+  children.push_back(std::move(required));
+  auto ast = or_node(std::move(children), /*must=*/false, /*must_not=*/true);
+
+  simplify(ast);
+
+  ASSERT_EQ(ast->type(), FtsNodeType::EMPTY);
+  EXPECT_FALSE(ast->must);
+  EXPECT_TRUE(ast->must_not);
+}
+
 TEST(FtsAstRewriterTest, MustNotEmptyInAndIsNoOp) {
   // AND(apple, -EMPTY) — excluding nothing has no effect.
   std::vector<FtsAstNodePtr> children;

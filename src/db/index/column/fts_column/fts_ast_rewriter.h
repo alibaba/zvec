@@ -30,7 +30,8 @@ Status CheckQueryBudget(const FtsAstNode &ast);
  *    - dedups sibling TermNode / PhraseNode duplicates by summing boosts
  *      linearly, so the resulting score equals the pre-rewrite "sum of N
  *      independent scorers" output exactly
- *    - propagates EmptyNode (AND short-circuits, OR drops empties)
+ *    - propagates required EmptyNode children through AND and OR, dropping
+ *      optional and excluded empty clauses
  *    - folds single-child AND/OR into the child
  *    - detects must vs must_not contradictions inside an AND
  *      (e.g. `+apple -apple`) and rewrites the AND to EmptyNode
