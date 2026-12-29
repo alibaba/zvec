@@ -188,7 +188,7 @@ TEST_P(IVFNullableFlatTest, PreservesDocumentIdsAfterCreateIndexAndReopen) {
   constexpr uint32_t dim = 16, count = 2 * dim, hole = 5;
   // The positive and negative unit vectors each have a unique top-1 match
   // for both inner product and cosine.
-  auto vector_for = [](uint32_t id) {
+  auto vector_for = [=](uint32_t id) {
     std::vector<float> row(dim);
     row[id % dim] = id < dim ? 1.f : -1.f;
     return row;
