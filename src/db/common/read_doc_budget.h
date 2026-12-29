@@ -3,6 +3,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <arrow/api.h>
 #include <arrow/util/byte_size.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
@@ -30,10 +31,16 @@ class ReadDocBudget {
   template <typename ArrowData>
   void reserve_payload(const ArrowData &data, bool wait_for_reclaim = true) {
     if (!enabled_) return;
-    auto bytes = arrow::util::ReferencedBufferSize(data);
-    if (!bytes.ok() || *bytes < 0 || static_cast<uint64_t>(*bytes) > SIZE_MAX)
-      throw std::bad_alloc();
-    reserve_bytes(static_cast<size_t>(*bytes), wait_for_reclaim);
+    size_t slots = 0;
+    count_string_slots(data, slots);
+    reserve_payload_bytes(data, slots, wait_for_reclaim);
+  }
+
+  // ListScalar exposes the selected child array without its LIST wrapper.
+  void reserve_list_values(const arrow::Array &values) {
+    if (!enabled_) return;
+    const auto slots = is_string(values.type_id()) ? values.length() : 0;
+    reserve_payload_bytes(values, slots, /*wait_for_reclaim=*/true);
   }
 
   void reserve_bytes(size_t bytes, bool wait_for_reclaim = true) {
@@ -92,6 +99,50 @@ class ReadDocBudget {
   };
   static constexpr size_t kEntryBytes =
       sizeof(DocPtrMap::value_type) + sizeof(Owner) + 4 * sizeof(void *);
+
+  static bool is_string(arrow::Type::type type) {
+    return type == arrow::Type::STRING || type == arrow::Type::BINARY;
+  }
+
+  // Scalar strings already have a slot in Doc::Value. Only list elements
+  // need a separate vector of string objects, including short strings.
+  static void count_string_slots(const arrow::Array &array, size_t &slots) {
+    if (array.type_id() != arrow::Type::LIST || !array.length()) return;
+    const auto &list = static_cast<const arrow::ListArray &>(array);
+    if (!is_string(list.values()->type_id())) return;
+    const auto count = list.value_offset(list.length()) - list.value_offset(0);
+    if (count < 0 || static_cast<size_t>(count) > SIZE_MAX - slots)
+      throw std::bad_alloc();
+    slots += count;
+  }
+
+  static void count_string_slots(const arrow::RecordBatch &batch,
+                                 size_t &slots) {
+    for (const auto &column : batch.columns())
+      count_string_slots(*column, slots);
+  }
+
+  static void count_string_slots(const arrow::Table &table, size_t &slots) {
+    for (const auto &column : table.columns()) {
+      if (column->type()->id() != arrow::Type::LIST) continue;
+      for (const auto &chunk : column->chunks())
+        count_string_slots(*chunk, slots);
+    }
+  }
+
+  template <typename ArrowData>
+  void reserve_payload_bytes(const ArrowData &data, uint64_t slots,
+                             bool wait_for_reclaim) {
+    auto bytes = arrow::util::ReferencedBufferSize(data);
+    if (!bytes.ok() || *bytes < 0 || static_cast<uint64_t>(*bytes) > SIZE_MAX ||
+        slots > (SIZE_MAX - static_cast<size_t>(*bytes)) / sizeof(std::string))
+      throw std::bad_alloc();
+    // Admit the copy in one step. Waiting while holding the list's source
+    // buffers cannot reclaim that space, even after a streaming retry.
+    reserve_bytes(static_cast<size_t>(*bytes) +
+                      static_cast<size_t>(slots) * sizeof(std::string),
+                  wait_for_reclaim && !slots);
+  }
 
   void add(ailego::MemoryReservation &memory, size_t bytes,
            bool wait_for_reclaim = true) const {

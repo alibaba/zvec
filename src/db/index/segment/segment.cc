@@ -64,6 +64,7 @@
 #include "db/index/segment/segment_helper.h"
 #include "db/index/storage/base_forward_store.h"
 #include "db/index/storage/bufferpool_forward_store.h"
+#include "db/index/storage/lazy_record_batch_reader.h"
 #include "db/index/storage/memory_forward_store.h"
 #include "db/index/storage/mmap_forward_store.h"
 #include "db/index/storage/parquet_memory_pool.h"
@@ -323,7 +324,17 @@ class SegmentImpl : public Segment,
   Status get_global_doc_ids(std::vector<int64_t> &doc_ids) const override;
 
   RecordBatchReaderPtr scan(
-      const std::vector<std::string> &columns) const override;
+      const std::vector<std::string> &columns) const override {
+    return scan_impl(columns, /*force_streaming=*/false);
+  }
+
+  RecordBatchReaderPtr scan_streaming(
+      const std::vector<std::string> &columns) const override {
+    return scan_impl(columns, /*force_streaming=*/true);
+  }
+
+  RecordBatchReaderPtr scan_impl(const std::vector<std::string> &columns,
+                                 bool force_streaming) const;
 
   Status check_add_column_block_id_headroom(
       const FieldSchema::Ptr &column_schema) const override;
@@ -1724,7 +1735,7 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_locked(
           if (list_type) {
             // Element array type is guaranteed by value_type.
             const arrow::Array *values = list_scalar->value.get();
-            budget.reserve_payload(*values);
+            budget.reserve_list_values(*values);
             switch (list_type->value_type()->id()) {
               case arrow::Type::BOOL:
                 doc->set(column_name,
@@ -4550,8 +4561,8 @@ arrow::Result<ExecBatchPtr> SegmentImpl::fetch_exec_unsafe(
   return arrow::Status::ExecutionError("Segment doc ID not found");
 }
 
-RecordBatchReaderPtr SegmentImpl::scan(
-    const std::vector<std::string> &columns) const {
+RecordBatchReaderPtr SegmentImpl::scan_impl(
+    const std::vector<std::string> &columns, bool force_streaming) const {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
   if (closed_ || !validate(columns)) {
     return nullptr;
@@ -4610,6 +4621,11 @@ RecordBatchReaderPtr SegmentImpl::scan(
     if (!reader) {
       LOG_ERROR("Failed to create scan reader for persist block %zu", i);
       return nullptr;
+    }
+    if (force_streaming) {
+      if (auto *parquet =
+              dynamic_cast<ParquetRecordBatchReader *>(reader.get()))
+        parquet->force_streaming();
     }
 
     auto &covered = covered_columns[key];

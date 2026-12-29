@@ -69,16 +69,16 @@ Status materialize_window(DocIterator::Impl *impl, int64_t begin,
                           int64_t end) try {
   const auto &batch = *impl->current_batch;
   const int64_t num_rows = end - begin;
-  const bool can_shrink = num_rows > 1;
+  const bool can_retry = num_rows > 1 || !impl->force_streaming;
   detail::ReadDocBudget budget(impl->buffered,
-                               /*wait_for_reclaim=*/!can_shrink);
+                               /*wait_for_reclaim=*/!can_retry);
   if (impl->buffered) {
     budget.reserve_rows(
         num_rows,
         impl->forward_cols.size() +
             (impl->row_id_col >= 0 ? impl->schema->vector_fields().size() : 0));
     budget.reserve_payload(*batch.Slice(begin, num_rows));
-    if (can_shrink) {
+    if (can_retry) {
       ailego::ReserveVectorCapacity<false>(impl->batch_docs,
                                            impl->window_memory, num_rows);
     } else {
@@ -206,9 +206,11 @@ Result<Doc::Ptr> DocIterator::next() try {
       bool loaded = false;
       while (impl_->current_segment_index < impl_->segments.size()) {
         if (!impl_->current_reader) {
+          const auto &segment = impl_->segments[impl_->current_segment_index];
           auto scalar_reader =
-              impl_->segments[impl_->current_segment_index]->scan(
-                  impl_->iterator_columns);
+              impl_->force_streaming
+                  ? segment->scan_streaming(impl_->iterator_columns)
+                  : segment->scan(impl_->iterator_columns);
           if (!scalar_reader) {
             return fail(
                 Status::InternalError("Segment::scan failed during iteration"));
@@ -256,7 +258,6 @@ Result<Doc::Ptr> DocIterator::next() try {
             batch = batch->Slice(impl_->replay_rows);
             impl_->replay_rows = 0;
           }
-          impl_->accepted_rows += batch->num_rows();
           impl_->current_batch = std::move(batch);
           impl_->batch_offset = 0;
           impl_->window_limit = kMaxRecordBatchNumRows;
@@ -271,6 +272,7 @@ Result<Doc::Ptr> DocIterator::next() try {
                 Status::InternalError("Iterator snapshot changed on retry"));
           impl_->current_reader.reset();
           impl_->accepted_rows = 0;
+          impl_->force_streaming = false;
           impl_->current_segment_index++;
         }
       }
@@ -293,9 +295,19 @@ Result<Doc::Ptr> DocIterator::next() try {
       release_window(impl_.get());
       impl_->successful_windows = 0;
       impl_->window_limit = std::max<int64_t>(1, (end - begin) / 2);
-      if (end - begin == 1) return tl::make_unexpected(std::move(ms));
+      if (end - begin == 1) {
+        // Both the batch and its reader can lease the column we need to
+        // evict. Replay once without the column cache, in live-row order.
+        impl_->current_batch.reset();
+        impl_->current_reader.reset();
+        if (impl_->force_streaming) return tl::make_unexpected(std::move(ms));
+        impl_->force_streaming = true;
+        break;
+      }
       end = begin + impl_->window_limit;
     }
+    if (!impl_->current_batch) continue;
+    impl_->accepted_rows += end - begin;
     // Keep the smaller window under pressure. Probe for recovery after a
     // run of successes so a single wide row does not force single-row reads.
     if (impl_->window_limit < kMaxRecordBatchNumRows &&
@@ -315,6 +327,7 @@ Result<Doc::Ptr> DocIterator::next() try {
 } catch (const std::bad_alloc &) {
   if (impl_) {
     release_window(impl_.get());
+    impl_->current_batch.reset();
     impl_->current_reader.reset();
   }
   return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,

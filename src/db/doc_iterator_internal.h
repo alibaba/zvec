@@ -64,10 +64,10 @@ struct DocIterator::Impl {
 
   // Traversal state.
   size_t current_segment_index{0};
-  // Count rows after applying the immutable deletion snapshot. A failed
-  // decoder may have consumed input, so restart at the last accepted batch.
+  // Only completed windows count, after applying the deletion snapshot.
   int64_t accepted_rows{0};
   int64_t replay_rows{0};
+  bool force_streaming{false};  // reset at the next segment
   // Column indices resolved once per segment reader by
   // resolve_reader_columns.
   int uid_col{-1};

@@ -36,6 +36,7 @@
 #include <zvec/db/config.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/read_doc_budget.h"
 #include "db/common/unpublished_artifact_guard.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/storage/bufferpool_forward_store.h"
@@ -2028,6 +2029,56 @@ TEST_P(ParquetReadBudgetTest, IteratorShrinksWindowAndTransfersRows) {
   EXPECT_LT(pool.external_used(), held);
 }
 
+TEST_P(ParquetReadBudgetTest, IteratorStreamsWhenWarmColumnBlocksOneRow) {
+  CollectionSchema schema("iterator_warm");
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  std::vector<Doc> docs(32);
+  for (int i = 0; i < 32; ++i) {
+    docs[i].set_pk("k" + std::to_string(i));
+    docs[i].set<std::string>("payload", std::string(64u << 10, 'a' + i % 4));
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  auto resume_eviction =
+      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+  IteratorOptions options;
+  options.include_vector_ = false;
+  // At 16 KiB even the first row needs a retry. At 96 KiB keep the first
+  // result alive to force a retry partway through the same input batch.
+  for (size_t kib : {16u, 96u}) {
+    SCOPED_TRACE(kib);
+    {
+      auto warm = collection_->create_iterator(options);
+      ASSERT_TRUE(warm);
+      auto first = (*warm)->next();
+      ASSERT_TRUE(first && *first);
+    }
+    auto iterator = collection_->create_iterator(options);
+    ASSERT_TRUE(iterator);
+    Pressure pressure(kib << 10, /*evict=*/false);
+    ASSERT_TRUE(pressure.active());
+    const auto timeouts = pool.stats().capacity_wait_timeouts;
+    Doc::Ptr retained;
+    for (int i = 0; i < 32; ++i) {
+      auto row = (*iterator)->next();
+      ASSERT_TRUE(row) << i << ": " << row.error().message();
+      ASSERT_TRUE(*row);
+      EXPECT_EQ((*row)->pk(), "k" + std::to_string(i));
+      EXPECT_EQ((*row)->get_ref<std::string>("payload"),
+                std::string(64u << 10, 'a' + i % 4));
+      if (i == 0) retained = std::move(*row);
+    }
+    auto end = (*iterator)->next();
+    ASSERT_TRUE(end && !*end);
+    EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
+  }
+}
+
 TEST_P(ParquetReadBudgetTest, IteratorSnapshotRefusalLeavesNoActiveSlot) {
   ASSERT_NO_FATAL_FAILURE(create_one_row());
   {
@@ -2143,6 +2194,70 @@ TEST_P(ParquetReadBudgetTest, CachedWidePointFetchRetriesWithoutWaiting) {
     EXPECT_EQ(result->at("k0")->get_ref<std::string>("payload"),
               std::string(64u << 10, 'a'));
   }
+  EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
+}
+
+TEST_P(ParquetReadBudgetTest, StringListSlotsAreAdmittedBeforeConversion) {
+  constexpr int kCount = 65536;
+  auto values = std::make_shared<arrow::StringBuilder>();
+  arrow::ListBuilder lists(arrow::default_memory_pool(), values);
+  ASSERT_TRUE(lists.Append().ok());
+  ASSERT_TRUE(values->Append("a").ok());
+  ASSERT_TRUE(lists.Append().ok());
+  for (int i = 0; i < kCount; ++i) ASSERT_TRUE(values->Append("x").ok());
+  std::shared_ptr<arrow::Array> array;
+  ASSERT_TRUE(lists.Finish(&array).ok());
+  const auto small = array->Slice(0, 1);
+  const auto large = array->Slice(1, 1);
+  auto binary = large->View(arrow::list(arrow::binary()));
+  ASSERT_TRUE(binary.ok()) << binary.status().ToString();
+  auto batch = arrow::RecordBatch::Make(
+      arrow::schema({arrow::field("bin", (*binary)->type())}), 1, {*binary});
+  auto chunks =
+      std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{small, large});
+  auto table = arrow::Table::Make(
+      arrow::schema({arrow::field("items", array->type())}), {chunks});
+  auto elements = static_cast<const arrow::ListArray &>(*array).value_slice(1);
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  {
+    Pressure pressure(512u << 10);
+    ASSERT_TRUE(pressure.active());
+    detail::ReadDocBudget budget(true, /*wait_for_reclaim=*/false);
+    budget.reserve_rows(1, 1);
+    budget.reserve_payload(*small);
+    const auto held = pool.external_used();
+    // Arrow offsets and data fit, but the string objects alone do not.
+    EXPECT_THROW(budget.reserve_payload(*large), std::bad_alloc);
+    EXPECT_THROW(budget.reserve_payload(*batch), std::bad_alloc);
+    EXPECT_THROW(budget.reserve_payload(*table), std::bad_alloc);
+    EXPECT_THROW(budget.reserve_list_values(*elements), std::bad_alloc);
+    EXPECT_EQ(pool.external_used(), held);
+    // The same array as a top-level scalar column has no extra string slots.
+    auto scalars = arrow::RecordBatch::Make(
+        arrow::schema({arrow::field("s", elements->type())}), kCount,
+        {elements});
+    EXPECT_NO_THROW(budget.reserve_payload(*scalars));
+  }
+
+  CollectionSchema schema("string_list_slots");
+  schema.add_field(
+      std::make_shared<FieldSchema>("items", DataType::ARRAY_STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  Doc doc;
+  doc.set_pk("one");
+  doc.set("items", std::vector<std::string>(kCount, "x"));
+  ASSERT_NO_FATAL_FAILURE(insert_rows({doc}));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto resume_eviction =
+      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+  ASSERT_TRUE(collection_->fetch({"one"}).has_value());
+  Pressure pressure(512u << 10, /*evict=*/false);
+  ASSERT_TRUE(pressure.active());
+  const auto timeouts = pool.stats().capacity_wait_timeouts;
+  auto refused = collection_->fetch({"one"});
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.error().code(), StatusCode::RESOURCE_EXHAUSTED);
   EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
 }
 

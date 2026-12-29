@@ -256,6 +256,8 @@ arrow::Status ParquetRecordBatchReader::read_next(
         (last_downgraded_rg_ == rg_id && downgrade_limit_ > 0)
             ? downgrade_limit_
             : kMaxRecordBatchNumRows;
+    // A one-row stream must bypass even warm hits on every row group.
+    if (force_streaming_ && with_cache_) stream_batch_size_ = 1;
     if (stream_batch_size_) {
       // A short sibling tail must not permanently shrink this row group, while
       // an established budget downgrade cap must never be exceeded on retry.
