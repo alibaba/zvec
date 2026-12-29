@@ -252,7 +252,6 @@ int HnswRabitqStreamer::cleanup() {
 
   query_alg_.reset();
   reformer_.reset();
-  training_storage_.reset();
   configured_meta_.clear();
   meta_.clear();
   metric_.reset();
@@ -297,21 +296,18 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
 
   if (!stg) return IndexError_InvalidArgument;
   meta_ = configured_meta_;
-  meta_.mutable_attributes()->erase(kHnswRabitqPendingModel);
-  reformer_ = injected_reformer_;
+  auto model = std::move(reformer_);
+  const bool has_model = stg->has(RABITQ_CONVERTER_SEG_ID);
+  if (model && has_model) return IndexError_Mismatch;
+  if (!model) model = injected_reformer_;
 
   IndexMeta stored;
   int ret = IndexHelper::DeserializeFromStorage(stg.get(), &stored);
   const bool fresh = ret == IndexError_NoExist;
   if (!fresh && ret != 0) return ret;
   if (fresh && stg->has("IndexMeta")) return IndexError_ReadData;
-  const bool has_model = stg->has(RABITQ_CONVERTER_SEG_ID);
-  // A failed dump may leave a partial model. The persisted pending flag
-  // stays set until the entire model has been written.
-  const bool pending =
-      fresh ? !has_model
-            : stored.attributes().get_as_bool(kHnswRabitqPendingModel);
   if (!fresh) {
+    if (!has_model) return IndexError_InvalidFormat;
     if (stored.dimension() != meta_.dimension() ||
         stored.element_size() != meta_.element_size() ||
         stored.metric_name() != meta_.metric_name() ||
@@ -319,30 +315,23 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
       LOG_ERROR("IndexMeta mismatch from the previous in index");
       return IndexError_Mismatch;
     }
-    if (pending) {
-      const auto &params = stored.streamer_params();
-      if (params.get_as_uint32(PARAM_HNSW_RABITQ_GENERAL_DIMENSION) !=
-          meta_.streamer_params().get_as_uint32(
-              PARAM_HNSW_RABITQ_GENERAL_DIMENSION))
-        return IndexError_Mismatch;
-      meta_.set_streamer(stored.streamer_name(), stored.streamer_revision(),
-                         params);
-    }
     auto metric_params = stored.metric_params();
     metric_params.merge(meta_.metric_params());
     meta_.set_metric(stored.metric_name(), 0, metric_params);
   }
 
-  if (!pending && !has_model) return IndexError_InvalidFormat;
-  if (!pending && !reformer_) {
-    reformer_ = std::make_shared<RabitqReformer>();
+  // An external converter may have written a model before graph creation.
+  // Load it in full before writing any graph metadata.
+  if (has_model && (fresh || !model)) {
+    model = std::make_shared<RabitqReformer>();
     ailego::Params reformer_params;
     reformer_params.set(PARAM_RABITQ_METRIC_NAME, meta_.metric_name());
-    ret = reformer_->init(reformer_params);
+    ret = model->init(reformer_params);
     if (ret != 0) return ret;
-    ret = reformer_->load(stg);
+    ret = model->load(stg);
     if (ret != 0) return ret;
   }
+  if (!model) return IndexError_NoReady;
 
   ret = entity_.open(stg, max_index_size_, check_crc_enabled_);
   if (ret != 0) return ret;
@@ -350,22 +339,17 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
     if (state_ != STATE_OPENED) {
       entity_.close();
       stats_.clear();
-      reformer_.reset();
       uses_buffer_pool_ = false;
     }
   });
   uses_buffer_pool_ = stg->vec_buffer_pool() != nullptr;
-  if (pending && entity_.doc_cnt() != 0) return IndexError_InvalidFormat;
-  if (reformer_ && reformer_->ex_bits() != entity_.ex_bits())
-    return IndexError_Mismatch;
-
-  if (pending) meta_.mutable_attributes()->set(kHnswRabitqPendingModel, true);
-  if (fresh) {
-    ret = entity_.set_index_meta(meta_);
+  if (model->ex_bits() != entity_.ex_bits()) return IndexError_Mismatch;
+  if (!has_model) {
+    ret = model->dump(stg);
     if (ret != 0) return ret;
   }
-  if (pending && reformer_) {
-    ret = persist_model(stg, *reformer_);
+  if (fresh) {
+    ret = entity_.set_index_meta(meta_);
     if (ret != 0) return ret;
   }
 
@@ -421,21 +405,17 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
     search_batch_distance_ = query_metric->batch_distance();
   }
 
+  query_alg_ = std::make_unique<HnswRabitqQueryAlgorithm>(
+      entity_, model->num_clusters(), model->rabitq_metric_type());
+  reformer_ = std::move(model);
   state_ = STATE_OPENED;
   magic_ = IndexContext::GenerateMagic();
-
-  if (reformer_) {
-    query_alg_ = std::make_unique<HnswRabitqQueryAlgorithm>(
-        entity_, reformer_->num_clusters(), reformer_->rabitq_metric_type());
-  } else {
-    training_storage_ = std::move(stg);
-  }
   return 0;
 }
 
 int HnswRabitqStreamer::train(IndexHolder::Pointer holder) {
   std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
-  if (state_ != STATE_OPENED || !training_storage_ || !provider_)
+  if (state_ != STATE_INITED || injected_reformer_ || reformer_ || !provider_)
     return IndexError_NoReady;
 
   // COSINE storage appends the norm. Train on exactly the coordinates used
@@ -451,6 +431,9 @@ int HnswRabitqStreamer::train(IndexHolder::Pointer holder) {
       holder->element_size() < training_meta.element_size())
     return IndexError_Mismatch;
 
+  if (params.get_as_int32(PARAM_RABITQ_NUM_CLUSTERS) < 0 ||
+      params.get_as_int32(PARAM_RABITQ_SAMPLE_COUNT) < 0)
+    return IndexError_InvalidArgument;
   RabitqConverter converter;
   int ret = converter.init(training_meta, params);
   if (ret != 0) return ret;
@@ -462,37 +445,13 @@ int HnswRabitqStreamer::train(IndexHolder::Pointer holder) {
   auto model = std::dynamic_pointer_cast<RabitqReformer>(result);
   if (!model || model->ex_bits() != entity_.ex_bits())
     return IndexError_Mismatch;
-  auto query = std::make_unique<HnswRabitqQueryAlgorithm>(
-      entity_, model->num_clusters(), model->rabitq_metric_type());
-  ret = persist_model(training_storage_, *model);
-  if (ret != 0) return ret;
   reformer_ = std::move(model);
-  query_alg_ = std::move(query);
-  training_storage_.reset();
-  return 0;
-}
-
-int HnswRabitqStreamer::persist_model(const IndexStorage::Pointer &storage,
-                                      RabitqReformer &model) {
-  const auto &params = meta_.streamer_params();
-  auto clusters = params.get_as_int32(PARAM_RABITQ_NUM_CLUSTERS);
-  const auto samples = params.get_as_int32(PARAM_RABITQ_SAMPLE_COUNT);
-  if (clusters < 0 || samples < 0) return IndexError_InvalidArgument;
-  if (!clusters) clusters = core_interface::kDefaultHnswRabitqNumClusters;
-  if (samples) clusters = std::min(clusters, samples);
-
-  auto trained = meta_;
-  trained.mutable_attributes()->erase(kHnswRabitqPendingModel);
-  int ret = model.dump(storage, clusters);
-  if (ret != 0) return ret;
-  ret = entity_.set_index_meta(trained);
-  if (ret != 0) return ret;
-  meta_ = std::move(trained);
   return 0;
 }
 
 int HnswRabitqStreamer::close() {
   LOG_INFO("HnswRabitqStreamer close");
+  if (state_ != STATE_OPENED) return IndexError_NoReady;
 
   stats_.clear();
   meta_.set_metric(metric_->name(), 0, metric_->params());
@@ -506,7 +465,6 @@ int HnswRabitqStreamer::close() {
   }
   query_alg_.reset();
   reformer_.reset();
-  training_storage_.reset();
   uses_buffer_pool_ = false;
   state_ = STATE_INITED;
 
@@ -515,6 +473,7 @@ int HnswRabitqStreamer::close() {
 
 int HnswRabitqStreamer::flush(uint64_t checkpoint) {
   LOG_INFO("HnswRabitqStreamer flush checkpoint=%zu", (size_t)checkpoint);
+  if (state_ != STATE_OPENED) return IndexError_NoReady;
 
   meta_.set_metric(metric_->name(), 0, metric_->params());
   entity_.set_index_meta(meta_);
@@ -526,13 +485,13 @@ int HnswRabitqStreamer::dump(const IndexDumper::Pointer &dumper) {
 
   shared_mutex_.lock();
   AILEGO_DEFER([&]() { shared_mutex_.unlock(); });
+  if (state_ != STATE_OPENED) return IndexError_NoReady;
 
   int ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   if (ret != 0) {
     LOG_ERROR("Failed to serialize meta into dumper.");
     return ret;
   }
-  if (!reformer_) return entity_.dump(dumper);
   ret = reformer_->dump(dumper);
   if (ret != 0) {
     LOG_ERROR("Failed to dump reformer into dumper.");

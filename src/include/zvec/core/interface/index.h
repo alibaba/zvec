@@ -623,6 +623,8 @@ class ZVEC_CORE_API HNSWRabitqIndex : public Index {
       const BaseIndexQueryParam::Pointer &search_param) override;
 
  private:
+  int prepare_streamer_open(const StorageOptions &options) override;
+
   HNSWRabitqIndexParam param_{};
 };
 

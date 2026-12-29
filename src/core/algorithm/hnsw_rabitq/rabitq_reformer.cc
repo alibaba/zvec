@@ -381,8 +381,7 @@ int RabitqReformer::dump(const IndexDumper::Pointer &dumper) {
   return 0;
 }
 
-int RabitqReformer::dump(const IndexStorage::Pointer &storage,
-                         size_t pending_clusters) {
+int RabitqReformer::dump(const IndexStorage::Pointer &storage) {
   if (!storage) {
     LOG_ERROR("Null storage");
     return IndexError_InvalidArgument;
@@ -405,19 +404,13 @@ int RabitqReformer::dump(const IndexStorage::Pointer &storage,
   size_t rotator_size = impl_->rotator->dump_bytes();
   size_t data_size =
       header_size + rotated_centroids_size + centroids_size + rotator_size;
-  if (!pending_clusters || !storage->has(RABITQ_CONVERTER_SEG_ID)) {
-    // Segment capacity is fixed at append. A retry with more samples may
-    // produce more centroids than the interrupted first merge.
-    const size_t clusters = std::max(pending_clusters, impl_->num_clusters);
-    const size_t capacity =
-        header_size + rotator_size +
-        clusters * (impl_->dimension + impl_->padded_dim) * sizeof(float);
-    int ret = storage->append(RABITQ_CONVERTER_SEG_ID, align_size(capacity));
-    if (ret != 0) {
-      LOG_ERROR("Failed to append segment %s, ret=%d",
-                RABITQ_CONVERTER_SEG_ID.c_str(), ret);
-      return ret;
-    }
+  size_t total_size = align_size(data_size);
+
+  int ret = storage->append(RABITQ_CONVERTER_SEG_ID, total_size);
+  if (ret != 0) {
+    LOG_ERROR("Failed to append segment %s, ret=%d",
+              RABITQ_CONVERTER_SEG_ID.c_str(), ret);
+    return ret;
   }
 
   auto segment = storage->get(RABITQ_CONVERTER_SEG_ID);
@@ -425,7 +418,6 @@ int RabitqReformer::dump(const IndexStorage::Pointer &storage,
     LOG_ERROR("Failed to get segment %s", RABITQ_CONVERTER_SEG_ID.c_str());
     return IndexError_ReadData;
   }
-  if (segment->capacity() < data_size) return IndexError_InvalidLength;
 
   size_t offset = 0;
 

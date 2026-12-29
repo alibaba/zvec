@@ -114,7 +114,7 @@ TEST(HnswRabitqMergeTest, CosineTrainsOnOriginalDimensionAndReopens) {
     ASSERT_EQ(0, empty->open(path + ".empty", {mmap, true}));
     std::mt19937 rng(1927);
     std::normal_distribution<float> sample;
-    constexpr size_t kCount = 128;
+    static constexpr size_t kCount = 128;
     std::vector<std::vector<float>> vectors(kCount, std::vector<float>(dim));
     for (uint32_t i = 0; i < vectors.size(); ++i) {
       // Large norms expose centroids trained on unnormalized coordinates.
@@ -137,14 +137,18 @@ TEST(HnswRabitqMergeTest, CosineTrainsOnOriginalDimensionAndReopens) {
             .with_provider(raw->create_index_provider())
             .build();
     auto graph = IndexFactory::CreateAndInitIndex(*params);
-    ASSERT_EQ(0, graph->open(path, {mmap, true}));
+    const auto unused = path + ".unused";
+    ASSERT_EQ(0, graph->open(unused, {mmap, true}));
     ASSERT_EQ(0, graph->merge({empty}, {}));
     IndexFilter exclude_all;
     exclude_all.set([](uint64_t) { return true; });
     ASSERT_EQ(0, graph->merge({raw}, exclude_all));
     EXPECT_FALSE(graph->is_trained());
+    EXPECT_EQ(core::IndexError_NoReady, graph->flush());
     ASSERT_EQ(0, graph->close());
-    ASSERT_EQ(0, graph->open(path, {mmap, false}));
+    // Like HNSW PQ, an untrained target is not a persisted index.
+    EXPECT_NE(0, graph->open(unused, {mmap, false, true}));
+    ASSERT_EQ(0, graph->open(path, {mmap, true}));
     EXPECT_EQ(core::IndexError_NoReady,
               graph->add({DenseVector{vectors.front().data()}}, 0));
     IndexFilter first_half, second_half;

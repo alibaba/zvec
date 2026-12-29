@@ -31,9 +31,15 @@ int HNSWRabitqIndex::open(const std::string &file_path,
   if (ret != 0) return ret;
   ret = Index::open(file_path, storage_options);
   if (ret != 0) return ret;
-  pending_quantizer_training_ =
-      streamer_->meta().attributes().get_as_bool(core::kHnswRabitqPendingModel);
   is_trained_ = !pending_quantizer_training_;
+  return 0;
+}
+
+int HNSWRabitqIndex::prepare_streamer_open(const StorageOptions &options) {
+  // As with HNSW PQ, defer opening a new target until merge trains its model.
+  const bool has_model = storage_->has(core::RABITQ_CONVERTER_SEG_ID);
+  if (!has_model && !options.create_new) return core::IndexError_InvalidFormat;
+  pending_quantizer_training_ = !has_model && !param_.reformer;
   return 0;
 }
 

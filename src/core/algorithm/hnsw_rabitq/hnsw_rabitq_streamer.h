@@ -155,12 +155,9 @@ class HnswRabitqStreamer : public IndexStreamer {
   void print_debug_info() override;
 
  private:
-  int persist_model(const IndexStorage::Pointer &storage,
-                    RabitqReformer &model);
-
   inline int check_params(const void *query,
                           const IndexQueryMeta &qmeta) const {
-    if (!reformer_) return IndexError_NoReady;
+    if (state_ != STATE_OPENED) return IndexError_NoReady;
     if (ailego_unlikely(!query)) {
       LOG_ERROR("null query");
       return IndexError_InvalidArgument;
@@ -226,7 +223,6 @@ class HnswRabitqStreamer : public IndexStreamer {
   // Loaded and trained models belong to the current file.
   RabitqReformer::Pointer injected_reformer_;
   RabitqReformer::Pointer reformer_;
-  IndexStorage::Pointer training_storage_;
   HnswRabitqQueryAlgorithm::UPointer query_alg_;  // query algorithm
   // provider_ provides raw vector, which is used to build graph
   IndexProvider::Pointer provider_{};

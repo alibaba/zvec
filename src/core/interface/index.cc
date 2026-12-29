@@ -1912,6 +1912,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     if (holder->count() == 0) return 0;
     ret = streamer_->train(holder);
     if (ret != 0) return ret;
+    ret = streamer_->open(storage_);
+    if (ret != 0) return ret;
     pending_quantizer_training_ = false;
   } else if (pending_quantizer_training_ ||
              (converter_ != nullptr && reformer_ == nullptr)) {

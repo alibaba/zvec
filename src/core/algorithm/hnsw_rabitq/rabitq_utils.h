@@ -17,11 +17,10 @@
 #include <vector>
 #include <rabitqlib/core/rotator.hpp>
 #include "zvec/core/framework/index_dumper.h"
+#include "rabitq_params.h"
 
 namespace zvec {
 namespace core {
-
-inline const std::string RABITQ_CONVERTER_SEG_ID{"rabitq.converter"};
 
 struct RabitqConverterHeader {
   uint32_t num_clusters;

@@ -55,8 +55,7 @@ class RabitqReformer : public IndexReformer {
               IndexQueryMeta *ometa) const override;
 
   int dump(const IndexDumper::Pointer &dumper);
-  // Only an uncommitted model can reuse an existing segment on retry.
-  int dump(const IndexStorage::Pointer &storage, size_t pending_clusters = 0);
+  int dump(const IndexStorage::Pointer &storage);
 
   int transform_to_entity(const void *query,
                           HnswRabitqQueryEntity *entity) const;
