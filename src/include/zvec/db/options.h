@@ -68,6 +68,13 @@ struct CreateIndexOptions {
 
 struct OptimizeOptions {
   int concurrency_{0};
+  // Purge when the fraction of deleted rows across persisted segments
+  // strictly exceeds this value in [0, 1]. Size-based merges still apply.
+  double delete_ratio_threshold_{0.3};
+
+  bool valid_delete_ratio_threshold() const {
+    return delete_ratio_threshold_ >= 0.0 && delete_ratio_threshold_ <= 1.0;
+  }
 };
 
 struct AddColumnOptions {

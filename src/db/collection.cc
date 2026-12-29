@@ -282,7 +282,7 @@ class CollectionImpl : public Collection {
 
   Result<std::vector<SegmentTask::Ptr>> prepare_compact_tasks(
       const CollectionSchema::Ptr &schema,
-      const std::vector<Segment::Ptr> &segments, int concurrency,
+      const std::vector<Segment::Ptr> &segments, const OptimizeOptions &options,
       const IndexFilter::Ptr filter);
 
   std::vector<SegmentTask::Ptr> build_create_vector_index_task(
@@ -1038,6 +1038,10 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
   AILEGO_DEFER(
       [&]() { optimize_in_progress_.store(false, std::memory_order_relaxed); });
 
+  if (!options.valid_delete_ratio_threshold()) {
+    return Status::InvalidArgument("delete_ratio_threshold must be in [0, 1]");
+  }
+
   // Serialize against other maintenance operations for the whole optimize.
   std::lock_guard maintenance_lock(maintenance_mtx_);
 
@@ -1118,8 +1122,8 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
   }
   if (persist_segments.empty()) return Status::OK();
 
-  auto plan = prepare_compact_tasks(schema_, persist_segments,
-                                    options.concurrency_, compact_filter);
+  auto plan =
+      prepare_compact_tasks(schema_, persist_segments, options, compact_filter);
   if (!plan.has_value()) {
     return plan.error();
   }
@@ -1279,7 +1283,7 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
 
 Result<std::vector<SegmentTask::Ptr>> CollectionImpl::prepare_compact_tasks(
     const CollectionSchema::Ptr &schema,
-    const std::vector<Segment::Ptr> &segments, int concurrency,
+    const std::vector<Segment::Ptr> &segments, const OptimizeOptions &options,
     const IndexFilter::Ptr filter) {
   std::vector<SegmentTask::Ptr> tasks;
   if (segments.empty()) return tasks;
@@ -1294,8 +1298,11 @@ Result<std::vector<SegmentTask::Ptr>> CollectionImpl::prepare_compact_tasks(
     live_docs += segment->doc_count(filter);
   }
   const bool purge_deleted_docs =
-      live_docs < physical_docs * (1 - COMPACT_DELETE_RATIO_THRESHOLD);
+      physical_docs > 0 &&
+      static_cast<double>(physical_docs - live_docs) / physical_docs >
+          options.delete_ratio_threshold_;
 
+  const int concurrency = options.concurrency_;
   std::vector<Segment::Ptr> group;
   auto prepare_group = [&](bool last) -> Status {
     // Merges and purges rebuild ordinary inverted indexes from forward

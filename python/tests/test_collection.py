@@ -452,6 +452,21 @@ class TestCollectionOptimize:
         test_collection.optimize(option=OptimizeOption())
         assert test_collection.cancel_optimize() is False
 
+    def test_delete_ratio_threshold_is_per_call(self, test_collection, multiple_docs):
+        assert all(s.ok() for s in test_collection.insert(multiple_docs))
+        test_collection.optimize()
+        (index,) = Path(test_collection.path).glob("*/dense.index.*.proxima")
+        option = OptimizeOption(delete_ratio_threshold=1.0)
+
+        test_collection.delete_by_filter("id <= 50")
+        test_collection.optimize(option=option)
+        assert test_collection.stats.doc_count == 50
+        assert index.exists()
+
+        test_collection.optimize()
+        assert test_collection.stats.doc_count == 50
+        assert not index.exists()
+
 
 # ----------------------------
 # Collection Fetch Test Case

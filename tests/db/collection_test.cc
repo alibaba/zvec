@@ -28,6 +28,7 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -5852,6 +5853,57 @@ TEST_F(CollectionTest, Feature_Optimize_RotatedIntegerQuantizer) {
   }
 }
 
+TEST_F(CollectionTest, OptimizeRejectsInvalidDeleteRatioBeforeFreezing) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> docs{make_doc("pending", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  for (double threshold : {-0.01, 1.01, std::numeric_limits<double>::infinity(),
+                           std::numeric_limits<double>::quiet_NaN()}) {
+    auto status = collection_->optimize(OptimizeOptions{1, threshold});
+    EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  }
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager);
+  auto version = (*manager)->get_current_version();
+  EXPECT_TRUE(version.persisted_segment_metas().empty());
+  expect_value("pending", 1);
+}
+
+TEST_F(CollectionTest, OptimizeDeleteRatioThresholdIsStrictAndPerCall) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> docs;
+  for (int i = 0; i < 10; ++i) {
+    docs.push_back(make_doc(std::to_string(i), i));
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), docs.size()));
+  auto check_physical_rows = [&](size_t expected) {
+    auto manager = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(manager);
+    auto segments = (*manager)->get_current_version().persisted_segment_metas();
+    ASSERT_EQ(segments.size(), 1u);
+    EXPECT_EQ(segments.front()->doc_count(), expected);
+  };
+
+  ASSERT_TRUE(collection_->delete_by_filter("value < 3").ok());
+  ASSERT_TRUE(collection_->optimize().ok());
+  check_physical_rows(10);  // Exactly 30% does not trigger a purge.
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->delete_({"3"}), 1));
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1, 0.4}).ok());
+  check_physical_rows(10);
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1, 1.0}).ok());
+  check_physical_rows(10);
+  EXPECT_EQ(collection_->stats().value().doc_count, 6u);
+  ASSERT_TRUE(collection_->optimize().ok());
+  check_physical_rows(6);  // The next call uses the default again.
+
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->delete_({"4"}), 1));
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1, 0.0}).ok());
+  check_physical_rows(5);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_EQ(collection_->stats().value().doc_count, 5u);
+  expect_value("5", 5);
+}
+
 TEST_F(CollectionTest, Feature_Optimize_Delete) {
   int doc_count = 1000;
 
@@ -9417,8 +9469,7 @@ TEST_F(CollectionTest, Feature_NoVectorCollection_FtsLifecycle) {
   // Baseline: 4 docs hit "hello".
   ASSERT_EQ(fts_search("hello").size(), 4u);
 
-  // Delete enough to push delete ratio above COMPACT_DELETE_RATIO_THRESHOLD
-  // (0.3) so the next Optimize sets rebuild=true and exercises ReduceFts.
+  // Exceed the default 30% delete ratio so optimize exercises ReduceFts.
   // Drop pk_0 and pk_4: 2/5 = 40% deletes, and pk_0 carries one "hello".
   ASSERT_TRUE(col->delete_({"pk_0", "pk_4"}).has_value());
   ASSERT_EQ(col->stats().value().doc_count, 3u);

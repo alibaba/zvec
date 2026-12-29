@@ -237,6 +237,9 @@ class Collection:
     def optimize(self, option: OptimizeOption = OptimizeOption()) -> None:
         """Optimize the collection (e.g., merge segments, rebuild index).
 
+        Pass ``OptimizeOption(delete_ratio_threshold=1.0)`` to skip purging
+        based on the deletion ratio. Size-based merges can still occur.
+
         Args:
             option (Optional[OptimizeOption], optional): Optimization options.
                 Defaults to ``OptimizeOption()``.

@@ -2181,6 +2181,23 @@ static uint32_t parse_wal_sync_interval(py::handle value) {
   }
 }
 
+static OptimizeOptions make_optimize_options(int concurrency,
+                                             py::handle threshold) {
+  if (py::isinstance<py::bool_>(threshold)) {
+    throw py::type_error("delete_ratio_threshold must be a number");
+  }
+  OptimizeOptions options{concurrency};
+  try {
+    options.delete_ratio_threshold_ = threshold.cast<double>();
+  } catch (const py::cast_error &) {
+    throw py::type_error("delete_ratio_threshold must be a number");
+  }
+  if (!options.valid_delete_ratio_threshold()) {
+    throw py::value_error("delete_ratio_threshold must be in [0, 1]");
+  }
+  return options;
+}
+
 void ZVecPyParams::bind_options(py::module_ &m) {  // binding collection options
   py::class_<CollectionOptions>(m, "CollectionOption", R"pbdoc(
 Options for opening or creating a collection.
@@ -2371,35 +2388,52 @@ Attributes:
     concurrency (int): Number of threads to use during optimization.
         If 0, the system will choose an optimal value automatically.
         Default is 0.
+    delete_ratio_threshold (float): Purge deleted rows when their fraction
+        across persisted segments exceeds this threshold. Set to 0 to purge
+        any deletions or 1 to disable ratio-based purging. Size-based merges
+        can still occur. Defaults to 0.3.
 
 Examples:
     >>> opt = OptimizeOption(concurrency=2)
     >>> print(opt.concurrency)
     2
 )pbdoc")
-      .def(py::init<int>(), py::arg("concurrency") = 0,
+      .def(py::init(&make_optimize_options), py::arg("concurrency") = 0,
+           py::arg("delete_ratio_threshold") =
+               OptimizeOptions{}.delete_ratio_threshold_,
            R"pbdoc(
 Constructs an OptimizeOption instance.
 
 Args:
     concurrency (int, optional): Number of concurrent threads.
         0 means auto-detect. Defaults to 0.
+    delete_ratio_threshold (float, optional): Deletion ratio threshold
+        in [0, 1] for this optimize call. Defaults to 0.3.
 )pbdoc")
       .def_property_readonly(
           "concurrency",
           [](const OptimizeOptions &self) { return self.concurrency_; },
           "int: Number of threads used for optimization (0 = auto).")
+      .def_property_readonly(
+          "delete_ratio_threshold",
+          [](const OptimizeOptions &self) {
+            return self.delete_ratio_threshold_;
+          },
+          "float: Deletion ratio above which optimize purges deleted rows.")
       .def(py::pickle(
           [](const OptimizeOptions &self) {
-            return py::make_tuple(self.concurrency_);
+            return py::make_tuple(self.concurrency_,
+                                  self.delete_ratio_threshold_);
           },
           [](py::tuple t) {
-            if (t.size() != 1)
+            if (t.size() == 1) {
+              return OptimizeOptions{t[0].cast<int>()};
+            }
+            if (t.size() != 2) {
               throw std::runtime_error(
                   "Invalid pickle data for OptimizeOptions");
-            OptimizeOptions obj{};
-            obj.concurrency_ = t[0].cast<int>();
-            return obj;
+            }
+            return make_optimize_options(t[0].cast<int>(), t[1]);
           }));
 
   // AddColumnOptions

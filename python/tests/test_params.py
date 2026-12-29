@@ -460,12 +460,37 @@ class TestOptimizeOption:
         option = OptimizeOption()
         assert option is not None
         assert option.concurrency == 0
+        assert option.delete_ratio_threshold == 0.3
+        assert OptimizeOption(2).delete_ratio_threshold == 0.3
 
-    def test_custom(self):
-        option = OptimizeOption(concurrency=10)
+    @pytest.mark.parametrize("threshold", [0, 0.65, 1.0])
+    def test_custom(self, threshold):
+        option = OptimizeOption(concurrency=10, delete_ratio_threshold=threshold)
         assert option.concurrency == 10
+        assert option.delete_ratio_threshold == threshold
+        restored = pickle.loads(pickle.dumps(option))
+        assert restored.concurrency == 10
+        assert restored.delete_ratio_threshold == threshold
 
-    @pytest.mark.parametrize("attr", ["concurrency"])
+    def test_legacy_pickle_uses_default_threshold(self):
+        option = OptimizeOption.__new__(OptimizeOption)
+        option.__setstate__((3,))
+        assert option.concurrency == 3
+        assert option.delete_ratio_threshold == 0.3
+
+    @pytest.mark.parametrize("threshold", [-0.01, 1.01, float("nan"), float("inf")])
+    def test_invalid_threshold(self, threshold):
+        with pytest.raises(ValueError, match="delete_ratio_threshold"):
+            OptimizeOption(delete_ratio_threshold=threshold)
+        with pytest.raises(ValueError, match="delete_ratio_threshold"):
+            OptimizeOption.__new__(OptimizeOption).__setstate__((2, threshold))
+
+    @pytest.mark.parametrize("threshold", [True, "0.3", None])
+    def test_invalid_threshold_type(self, threshold):
+        with pytest.raises(TypeError, match="delete_ratio_threshold"):
+            OptimizeOption(delete_ratio_threshold=threshold)
+
+    @pytest.mark.parametrize("attr", ["concurrency", "delete_ratio_threshold"])
     def test_readonly_attributes(self, attr):
         param = OptimizeOption()
         import sys

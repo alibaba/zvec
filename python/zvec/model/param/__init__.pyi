@@ -1310,6 +1310,10 @@ class OptimizeOption:
         concurrency (int): Number of threads to use during optimization.
             If 0, the system will choose an optimal value automatically.
             Default is 0.
+        delete_ratio_threshold (float): Purge deleted rows when their fraction
+            across persisted segments exceeds this threshold. Set to 0 to purge
+            any deletions or 1 to disable ratio-based purging. Size-based merges
+            can still occur. Defaults to 0.3.
 
     Examples:
         >>> opt = OptimizeOption(concurrency=2)
@@ -1318,13 +1322,19 @@ class OptimizeOption:
     """
 
     def __getstate__(self) -> tuple: ...
-    def __init__(self, concurrency: typing.SupportsInt = 0) -> None:
+    def __init__(
+        self,
+        concurrency: typing.SupportsInt = 0,
+        delete_ratio_threshold: typing.SupportsFloat = 0.3,
+    ) -> None:
         """
         Constructs an OptimizeOption instance.
 
         Args:
             concurrency (int, optional): Number of concurrent threads.
                 0 means auto-detect. Defaults to 0.
+            delete_ratio_threshold (float, optional): Deletion ratio threshold
+                in [0, 1] for this optimize call. Defaults to 0.3.
         """
 
     def __setstate__(self, arg0: tuple) -> None: ...
@@ -1332,6 +1342,12 @@ class OptimizeOption:
     def concurrency(self) -> int:
         """
         int: Number of threads used for optimization (0 = auto).
+        """
+
+    @property
+    def delete_ratio_threshold(self) -> float:
+        """
+        float: Deletion ratio above which optimize purges deleted rows.
         """
 
 class QueryParam:

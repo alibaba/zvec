@@ -41,8 +41,6 @@ const int64_t kMaxRecordBatchNumRows = 4096;
 
 constexpr uint32_t MAX_ARRAY_FIELD_LEN = 32;
 
-const float COMPACT_DELETE_RATIO_THRESHOLD = 0.3f;
-
 constexpr uint32_t kMaxDenseDimSize = 20000;
 
 constexpr uint32_t kMaxScalarFieldSize = 1024;

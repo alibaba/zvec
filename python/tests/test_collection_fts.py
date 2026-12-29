@@ -154,8 +154,7 @@ class TestFtsOnlyCollectionLifecycle:
     def test_optimize_rebuilds_fts(self, fts_collection: Collection):
         """Optimize with >30% deletes triggers ReduceFts; recall unchanged."""
         fts_collection.insert(_make_docs())
-        # 40% delete ratio — above COMPACT_DELETE_RATIO_THRESHOLD=0.3, so
-        # build_compact_task picks the rebuild path and ReduceFts runs.
+        # A 40% delete ratio exceeds the default 30%, so ReduceFts runs.
         fts_collection.delete(["pk_0", "pk_4"])
 
         before = {doc.id for doc in _fts_query(fts_collection, "hello")}
