@@ -2261,7 +2261,8 @@ Result<DocPtrList> SegmentImpl::fetch_batch_buffered(
                                  /*allow_copy_oom_stream_retry=*/false);
       }
 
-      detail::ReadDocBudget budget(true);
+      detail::ReadDocBudget budget(
+          true, /*wait_for_reclaim=*/count == 1 && !result_schema);
       if (table_res.ok()) {
         try {
           budget.reserve_rows(count, store_columns.size() - 1);

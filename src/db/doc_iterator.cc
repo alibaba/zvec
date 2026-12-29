@@ -69,15 +69,22 @@ Status materialize_window(DocIterator::Impl *impl, int64_t begin,
                           int64_t end) try {
   const auto &batch = *impl->current_batch;
   const int64_t num_rows = end - begin;
-  detail::ReadDocBudget budget(impl->buffered);
+  const bool can_shrink = num_rows > 1;
+  detail::ReadDocBudget budget(impl->buffered,
+                               /*wait_for_reclaim=*/!can_shrink);
   if (impl->buffered) {
     budget.reserve_rows(
         num_rows,
         impl->forward_cols.size() +
             (impl->row_id_col >= 0 ? impl->schema->vector_fields().size() : 0));
     budget.reserve_payload(*batch.Slice(begin, num_rows));
-    ailego::ReserveVectorCapacity(impl->batch_docs, impl->window_memory,
-                                  num_rows);
+    if (can_shrink) {
+      ailego::ReserveVectorCapacity<false>(impl->batch_docs,
+                                           impl->window_memory, num_rows);
+    } else {
+      ailego::ReserveVectorCapacity(impl->batch_docs, impl->window_memory,
+                                    num_rows);
+    }
   } else {
     impl->batch_docs.reserve(num_rows);
   }

@@ -30,24 +30,19 @@ class MemoryReservation {
       MemoryLimitPool::get_instance().release_heap_external(bytes_,
                                                             projection_);
   }
+  template <bool WaitForReclaim = true>
   void add(size_t bytes) {
-    add(bytes, 0);
+    add_impl(bytes, 0, WaitForReclaim);
   }
   void add(size_t bytes, size_t materialization) {
-    if (!bytes && !materialization) return;
-    auto &pool = MemoryLimitPool::get_instance();
-    if (!pool.capacity()) return;
-    require_replacement_capacity(bytes);
-    if (bytes > std::numeric_limits<size_t>::max() - bytes_ ||
-        !pool.try_charge_workspace(bytes, materialization))
-      throw std::bad_alloc();
-    bytes_ += bytes;
+    add_impl(bytes, materialization, true);
   }
+  template <bool WaitForReclaim = true>
   void add_array(size_t count, size_t element_size) {
     if (element_size &&
         count > std::numeric_limits<size_t>::max() / element_size)
       throw std::bad_alloc();
-    add(count * element_size);
+    add<WaitForReclaim>(count * element_size);
   }
   // Allocate may throw before obtaining backing. Only transfer a successful
   // allocation into this owner's lifetime accounting.
@@ -105,6 +100,18 @@ class MemoryReservation {
   }
 
  private:
+  void add_impl(size_t bytes, size_t materialization, bool wait_for_reclaim) {
+    if (!bytes && !materialization) return;
+    auto &pool = MemoryLimitPool::get_instance();
+    if (!pool.capacity()) return;
+    require_replacement_capacity(bytes);
+    if (bytes > std::numeric_limits<size_t>::max() - bytes_ ||
+        !(wait_for_reclaim ? pool.try_charge_workspace(bytes, materialization)
+                           : pool.try_charge_external(bytes)))
+      throw std::bad_alloc();
+    bytes_ += bytes;
+  }
+
   size_t bytes_{0};
   ProcessRssBudget::HeapProjection projection_{};
 };

@@ -52,7 +52,7 @@ inline void ReserveStringCapacity(std::string &value, MemoryReservation &memory,
 
 // Preserve the public standard-vector interface while charging replacement
 // capacity and its overlap with the old allocation before either is created.
-template <typename T>
+template <bool WaitForReclaim = true, typename T>
 inline void ReserveVectorCapacity(std::vector<T> &value,
                                   MemoryReservation &memory, size_t count) {
   if (count <= value.capacity()) return;
@@ -61,11 +61,11 @@ inline void ReserveVectorCapacity(std::vector<T> &value,
   memory.require_replacement_capacity(charge);
   MemoryReservation replacement_memory;
   std::vector<T> replacement;
-  replacement_memory.add_for_allocation(charge,
-                                        [&] { replacement.reserve(count); });
+  replacement_memory.add_for_allocation<WaitForReclaim>(
+      charge, [&] { replacement.reserve(count); });
   const size_t actual = replacement.capacity() * sizeof(T);
   if (actual > replacement_memory.bytes())
-    replacement_memory.add(actual - replacement_memory.bytes());
+    replacement_memory.add<WaitForReclaim>(actual - replacement_memory.bytes());
   replacement.assign(value.begin(), value.end());
   value.swap(replacement);
   memory.swap(replacement_memory);

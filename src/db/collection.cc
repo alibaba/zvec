@@ -2617,6 +2617,9 @@ Result<DocPtrMap> CollectionImpl::fetch(
   }
 
   for (auto &pk : pks) {
+    if (results.find(pk) != results.end()) {
+      continue;
+    }
     uint64_t doc_id;
     auto status = id_map_->get(pk, &doc_id);
     CHECK_RETURN_STATUS_EXPECTED(status);

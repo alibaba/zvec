@@ -595,7 +595,8 @@ arrow::Result<bool> ReadRow(const ParquetFileContext &context, int column,
         if (data.length() != expected_rows) return false;
         int64_t local = row;
         for (const auto &chunk : data.chunks()) {
-          if (local < chunk->length()) return read(*chunk, local);
+          if (local < chunk->length())
+            return read(*chunk, local, /*streaming=*/false);
           local -= chunk->length();
         }
         return false;
@@ -615,7 +616,7 @@ arrow::Result<bool> ReadRow(const ParquetFileContext &context, int column,
       auto selected,
       pool.read_selected(context, column, group, {static_cast<uint64_t>(row)}));
   if (callback_status) *callback_status = arrow::Status::OK();
-  return read(*selected.values, 0);
+  return read(*selected.values, 0, /*streaming=*/true);
 }
 
 enum class GatherFailureKind {
@@ -1277,7 +1278,7 @@ arrow::Result<ExecBatchPtr> BufferPoolForwardStore::fetch_result(
         ReadRow(
             *file_context_, column, rg_id, row_group_row_nums_[rg_id],
             index - offset, /*allow_inline=*/false,
-            [&](const arrow::Array &chunk, int64_t row) {
+            [&](const arrow::Array &chunk, int64_t row, bool /*streaming*/) {
               copy_status = arrow::Status::OK();
               auto scalar = ReadOwnedScalar(chunk, row);
               if (!scalar) {
@@ -1361,29 +1362,38 @@ arrow::Result<bool> BufferPoolForwardStore::fetch_doc_fields_result(
       continue;
     }
     DocFieldValue value;
+    arrow::Status copy_status;
+    auto read_value = [&](const arrow::Array &chunk, int64_t row,
+                          bool streaming) {
+      if (chunk.IsNull(row)) return !is_doc_id && !is_uid;
+      // Inline values can be under a shard lock. For larger copies, let
+      // ReadRow release the full column before waiting for capacity.
+      try {
+        if (budget && chunk.type_id() == arrow::Type::LIST) {
+          budget->reserve_payload(*chunk.Slice(row, 1), streaming);
+        } else if (budget && (chunk.type_id() == arrow::Type::STRING ||
+                              chunk.type_id() == arrow::Type::BINARY)) {
+          const auto bytes =
+              static_cast<const arrow::BinaryArray &>(chunk).value_length(row);
+          if (bytes > static_cast<int64_t>(sizeof(scratch)))
+            budget->reserve_bytes(bytes, streaming);
+        }
+      } catch (const std::bad_alloc &) {
+        copy_status = arrow::Status::OutOfMemory("Fetch result exceeds budget");
+        return false;
+      }
+      return ReadDocFieldValue(chunk, row, scratch, sizeof(scratch), columns[i],
+                               *doc, value);
+    };
     ARROW_ASSIGN_OR_RAISE(
         const bool read,
         ReadRow(*file_context_, selected[i], group, row_group_row_nums_[group],
                 local_row, fields[i]->type()->id() != arrow::Type::LIST,
-                [&](const arrow::Array &chunk, int64_t row) {
-                  if (chunk.IsNull(row)) return !is_doc_id && !is_uid;
-                  // Inline values may be read under a cache shard lock. Only
-                  // admit large copies here, while pinned outside that lock.
-                  if (budget && chunk.type_id() == arrow::Type::LIST) {
-                    budget->reserve_payload(*chunk.Slice(row, 1));
-                  } else if (budget &&
-                             (chunk.type_id() == arrow::Type::STRING ||
-                              chunk.type_id() == arrow::Type::BINARY)) {
-                    const auto bytes =
-                        static_cast<const arrow::BinaryArray &>(chunk)
-                            .value_length(row);
-                    if (bytes > static_cast<int64_t>(sizeof(scratch)))
-                      budget->reserve_bytes(bytes);
-                  }
-                  return ReadDocFieldValue(chunk, row, scratch, sizeof(scratch),
-                                           columns[i], *doc, value);
-                }));
-    if (!read) return false;
+                read_value, &copy_status));
+    if (!read) {
+      if (!copy_status.ok()) return copy_status;
+      return false;
+    }
 
     // String allocation and the Doc's field map stay outside the shard lock.
     std::visit(

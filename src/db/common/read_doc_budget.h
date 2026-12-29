@@ -16,27 +16,28 @@ namespace zvec::detail {
 // shared_ptr also covers documents constructed by the direct Parquet reader.
 class ReadDocBudget {
  public:
-  explicit ReadDocBudget(bool buffered)
+  explicit ReadDocBudget(bool buffered, bool wait_for_reclaim = true)
       : enabled_(buffered &&
-                 ailego::MemoryLimitPool::get_instance().capacity()) {}
+                 ailego::MemoryLimitPool::get_instance().capacity()),
+        wait_for_reclaim_(wait_for_reclaim) {}
 
   void reserve_rows(size_t count, size_t fields) {
     if (!enabled_) return;
     fields_ = fields;
-    memory_.add_array(count, row_bytes(sizeof(Doc) + sizeof(Doc::Ptr)));
+    add_array(count, row_bytes(sizeof(Doc) + sizeof(Doc::Ptr)));
   }
 
   template <typename ArrowData>
-  void reserve_payload(const ArrowData &data) {
+  void reserve_payload(const ArrowData &data, bool wait_for_reclaim = true) {
     if (!enabled_) return;
     auto bytes = arrow::util::ReferencedBufferSize(data);
     if (!bytes.ok() || *bytes < 0 || static_cast<uint64_t>(*bytes) > SIZE_MAX)
       throw std::bad_alloc();
-    memory_.add(static_cast<size_t>(*bytes));
+    reserve_bytes(static_cast<size_t>(*bytes), wait_for_reclaim);
   }
 
-  void reserve_bytes(size_t bytes) {
-    if (enabled_) memory_.add(bytes);
+  void reserve_bytes(size_t bytes, bool wait_for_reclaim = true) {
+    if (enabled_) add(memory_, bytes, wait_for_reclaim);
   }
 
   // The source buffer lives until conversion, the copy belongs to the Doc.
@@ -46,14 +47,14 @@ class ReadDocBudget {
     if (!enabled_) return scratch;
     using namespace vector_column_params;
     if (auto *dense = std::get_if<DenseVectorBuffer>(&buffer.vector_buffer)) {
-      scratch.add(dense->data.capacity());
-      memory_.add(dense->data.size());
+      add(scratch, dense->data.capacity());
+      add(memory_, dense->data.size());
     } else {
       const auto &sparse = std::get<SparseVectorBuffer>(buffer.vector_buffer);
-      scratch.add(sparse.indices.capacity());
-      scratch.add(sparse.values.capacity());
-      memory_.add(sparse.indices.size());
-      memory_.add(sparse.values.size());
+      add(scratch, sparse.indices.capacity());
+      add(scratch, sparse.values.capacity());
+      add(memory_, sparse.indices.size());
+      add(memory_, sparse.values.size());
     }
     return scratch;
   }
@@ -68,13 +69,13 @@ class ReadDocBudget {
   // key/node allowance, including null entries for missing or deleted keys.
   void reserve_map(const std::vector<std::string> &keys) {
     if (!enabled_) return;
-    memory_.add_array(keys.size(), kEntryBytes);
+    add_array(keys.size(), kEntryBytes);
     size_t bytes = 0;
     for (const auto &key : keys) {
       if (key.size() > SIZE_MAX - bytes) throw std::bad_alloc();
       bytes += key.size();
     }
-    memory_.add(bytes);
+    add(memory_, bytes);
   }
 
   void retain_map(DocPtrMap &results) {
@@ -92,6 +93,21 @@ class ReadDocBudget {
   static constexpr size_t kEntryBytes =
       sizeof(DocPtrMap::value_type) + sizeof(Owner) + 4 * sizeof(void *);
 
+  void add(ailego::MemoryReservation &memory, size_t bytes,
+           bool wait_for_reclaim = true) const {
+    if (wait_for_reclaim_ && wait_for_reclaim)
+      memory.add(bytes);
+    else
+      memory.add<false>(bytes);
+  }
+
+  void add_array(size_t count, size_t element_size) {
+    if (wait_for_reclaim_)
+      memory_.add_array(count, element_size);
+    else
+      memory_.add_array<false>(count, element_size);
+  }
+
   size_t row_bytes(size_t payload) const {
     constexpr size_t field_bytes =
         sizeof(std::pair<const std::string, Doc::Value>) + 2 * sizeof(void *);
@@ -102,7 +118,7 @@ class ReadDocBudget {
   }
 
   Doc::Ptr attach(Doc::Ptr doc, size_t bytes) {
-    if (bytes > memory_.bytes()) memory_.add(bytes - memory_.bytes());
+    if (bytes > memory_.bytes()) add(memory_, bytes - memory_.bytes());
     auto *ptr = doc.get();
     auto owner =
         std::make_shared<Owner>(Owner{memory_.take(bytes), std::move(doc)});
@@ -110,6 +126,7 @@ class ReadDocBudget {
   }
 
   bool enabled_;
+  bool wait_for_reclaim_;
   size_t fields_{0};
   ailego::MemoryReservation memory_;
 };

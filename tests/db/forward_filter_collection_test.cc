@@ -2002,6 +2002,7 @@ TEST_P(ParquetReadBudgetTest, IteratorShrinksWindowAndTransfersRows) {
     // The source fits, but materializing all 1024 documents together cannot.
     Pressure pressure(144u << 10);
     ASSERT_TRUE(pressure.active());
+    const auto timeouts = pool.stats().capacity_wait_timeouts;
     for (int i = 0; i < 1024; ++i) {
       auto row = (*iterator)->next();
       ASSERT_TRUE(row) << i << ": " << row.error().message();
@@ -2018,6 +2019,7 @@ TEST_P(ParquetReadBudgetTest, IteratorShrinksWindowAndTransfersRows) {
     auto end = (*iterator)->next();
     ASSERT_TRUE(end);
     EXPECT_EQ(*end, nullptr);
+    EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
   }
   (*iterator)->close();
   EXPECT_EQ(retained->pk(), "k0");
@@ -2109,6 +2111,59 @@ TEST_P(ParquetReadBudgetTest, FetchRefusalReleasesRoutingAndAllowsRetry) {
   EXPECT_EQ(retried->at("missing"), nullptr);
   ASSERT_TRUE(retried->at("first"));
   EXPECT_EQ(retried->at("first")->get<int32_t>("value"), 42);
+}
+
+TEST_P(ParquetReadBudgetTest, CachedWidePointFetchRetriesWithoutWaiting) {
+  CollectionSchema schema("cached_point");
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  std::vector<Doc> docs(256);
+  for (int i = 0; i < 256; ++i) {
+    docs[i].set_pk("k" + std::to_string(i));
+    docs[i].set<std::string>("payload", std::string(64u << 10, 'a' + i % 4));
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  auto resume_eviction =
+      ailego::MemoryLimitPoolTestPeer::pause_background_eviction(pool);
+  ASSERT_TRUE(collection_->fetch({"k0"}).has_value());
+  // Copying the value needs more than the available space until the full
+  // column is unpinned and can be reclaimed by the streaming retry.
+  Pressure pressure(16u << 10, /*evict=*/false);
+  ASSERT_TRUE(pressure.active());
+  const auto timeouts = pool.stats().capacity_wait_timeouts;
+  for (int i = 0; i < 2; ++i) {
+    auto result = collection_->fetch({"k0"});
+    ASSERT_TRUE(result) << result.error().message();
+    ASSERT_NE(result->at("k0"), nullptr);
+    EXPECT_EQ(result->at("k0")->get_ref<std::string>("payload"),
+              std::string(64u << 10, 'a'));
+  }
+  EXPECT_EQ(pool.stats().capacity_wait_timeouts, timeouts);
+}
+
+TEST_P(ParquetReadBudgetTest, DuplicatePointKeysShareOneDocumentBudget) {
+  CollectionSchema schema("duplicate_point");
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  Doc doc;
+  doc.set_pk("k0");
+  doc.set<std::string>("payload", std::string(64u << 10, 'a'));
+  ASSERT_NO_FATAL_FAILURE(insert_rows({doc}));
+
+  Pressure pressure(92u << 10);
+  ASSERT_TRUE(pressure.active());
+  auto result = collection_->fetch({"k0", "k0"}, std::nullopt, true);
+  ASSERT_TRUE(result) << result.error().message();
+  ASSERT_EQ(result->size(), 1u);
+  ASSERT_NE(result->at("k0"), nullptr);
+  EXPECT_EQ(result->at("k0")->get_ref<std::string>("payload"),
+            doc.get_ref<std::string>("payload"));
 }
 
 TEST_P(ParquetReadBudgetTest, WarmBatchPreservesResolvedIdsAndCachedValues) {
