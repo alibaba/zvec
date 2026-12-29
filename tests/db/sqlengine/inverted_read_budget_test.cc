@@ -202,6 +202,19 @@ TEST_F(InvertedReadBudgetTest, LongStringLookupsBudgetTemporaryKeys) {
   }
 }
 
+TEST(InvertedPostingReadTest, LargeInListFitsReservedStringSlots) {
+  constexpr size_t count = 16385;
+  QueryListNode list;
+  for (size_t i = 0; i < count; ++i) {
+    list.add_value_expr(std::make_shared<QueryConstantNode>(std::to_string(i)));
+  }
+  const auto values = list.to_value_list();
+  ASSERT_EQ(count, values.size());
+  EXPECT_EQ(count, values.capacity());
+  EXPECT_EQ("0", values.front());
+  EXPECT_EQ("16384", values.back());
+}
+
 TEST_F(InvertedReadBudgetTest, CompoundConditionReleasesBothSidesOnFailure) {
   InvertSearch search(segment.get());
   auto left = condition(QueryNodeOp::Q_CONTAIN_ANY, {"b"});

@@ -405,6 +405,7 @@ QueryNode::Ptr QueryListNode::clone() const {
 
 std::vector<std::string> QueryListNode::to_value_list() {
   std::vector<std::string> value_list;
+  value_list.reserve(value_expr_list_.size());
   for (auto &value_expr : value_expr_list_) {
     value_list.emplace_back(value_expr->text());
   }

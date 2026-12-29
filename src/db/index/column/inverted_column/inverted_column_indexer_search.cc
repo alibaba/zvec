@@ -658,7 +658,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
       return tl::make_unexpected(s);
     }
     const bool has_ranges = iter_range->Valid();
-    std::optional<std::string> point_seek_start_pos;
+    // The range iterator stays on the boundary until the point seek finishes.
+    std::optional<Slice> point_seek_start_pos;
     // 1. Merge ranges where the end boundary is less than the search term
     while (iter_range->Valid()) {
       char *range_begin, *range_end;
@@ -689,11 +690,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
     if (point_seek_start_pos) {
       iter_point->Seek(*point_seek_start_pos);
       if (iter_point->Valid() && iter_point->key() != *point_seek_start_pos) {
-        LOG_ERROR(
-            "Failed to initialize the point iterator, seek_pos[%s], "
-            "first_key_found[%s], term[%s]",
-            (*point_seek_start_pos).c_str(),
-            iter_point->key().ToStringView().data(), term.c_str());
+        LOG_ERROR("Failed to seek to the range boundary in %s", id().c_str());
         s = Status::InternalError();
         return tl::make_unexpected(s);
       }
@@ -755,11 +752,10 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
     }
   });
 
-  std::optional<std::string> point_seek_end_pos;
+  std::optional<Slice> point_seek_end_pos;
 
-  // Process pre-aggregated range entries and merge matching bitmaps
   if (iter_range) {
-    // 1. Seek to the first range entry that is greater than the search term
+    // Seek to the first complete range that matches the search term.
     iter_range->Seek(term);
     if (iter_range->Valid()) {
       char *range_begin, *range_end;
@@ -781,16 +777,6 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
         point_seek_end_pos.emplace(range_begin, range_begin_key_size);
       }
     }
-    // 2. Merge ranges where the begin boundary is greater than the search term
-    while (iter_range->Valid()) {
-      s = InvertedIndexCodec::merge_or(
-          iter_range->value().data(), iter_range->value().size(), true, bitmap);
-      if (!s.ok()) {
-        LOG_ERROR("Failed to merge range bitmap from %s", id().c_str());
-        return tl::make_unexpected(s);
-      }
-      iter_range->Next();
-    }
     const auto range_status = iter_range->status();
     if (!range_status.ok()) {
       s = ReadFailure(range_status);
@@ -798,7 +784,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
     }
   }
 
-  // Process individual point entries
+  // Consume the borrowed boundary before Next() invalidates the range key.
   iter_point->Seek(term);
   if (!include_eq) {
     if (iter_point->Valid() && iter_point->key() == term) {
@@ -807,8 +793,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
   }
   while (iter_point->Valid()) {
     if (point_seek_end_pos &&
-        cmp(iter_point->key().data(), iter_point->key().size(),
-            (*point_seek_end_pos).data(), (*point_seek_end_pos).size()) >= 0) {
+        iter_point->key().compare(*point_seek_end_pos) >= 0) {
       break;
     }
     s = InvertedIndexCodec::merge_or(iter_point->value().data(),
@@ -820,7 +805,19 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
     iter_point->Next();
   }
 
-  return FinishPostingScan(*iter_point, bitmap);
+  if (!iter_range || !iter_point->status().ok()) {
+    return FinishPostingScan(*iter_point, bitmap);
+  }
+  while (iter_range->Valid()) {
+    s = InvertedIndexCodec::merge_or(
+        iter_range->value().data(), iter_range->value().size(), true, bitmap);
+    if (!s.ok()) {
+      LOG_ERROR("Failed to merge range bitmap from %s", id().c_str());
+      return tl::make_unexpected(s);
+    }
+    iter_range->Next();
+  }
+  return FinishPostingScan(*iter_range, bitmap);
 }
 
 

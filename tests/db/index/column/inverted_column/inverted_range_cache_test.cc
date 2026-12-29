@@ -771,6 +771,28 @@ TEST_F(InvertedRangeCacheTest, BinaryStringsKeepRangeSemantics) {
 }
 
 
+TEST_F(InvertedRangeCacheTest, ShortBoundsWithLongRangeKeys) {
+  create(DataType::STRING);
+  // Two rows per bucket. The left scan seeks to the long 'a' key, and
+  // the right scan reads 'r' before merging the long 's' bucket and 'z'.
+  std::vector<std::optional<std::string>> data(2000, std::string("m"));
+  data[0] = std::string(1u << 20, 'a');
+  data[1] = "c";
+  for (size_t i = 2; i < 20; ++i) data[i] = "d";
+  data[1980] = "p";
+  data[1981] = "r";
+  data[1982] = std::string(1u << 20, 's');
+  data[1983] = "y";
+  for (size_t i = 1984; i < data.size(); ++i) data[i] = "z";
+  for (uint32_t i = 0; i < data.size(); ++i) {
+    ASSERT_TRUE(column_->insert(i, *data[i]).ok());
+  }
+  ASSERT_TRUE(column_->seal().ok());
+  reopen();
+  verify(data, {"b", "p", "q"}, [](const std::string &s) { return s; });
+}
+
+
 TEST_F(InvertedRangeCacheTest, BuildRejectsNullRangeColumnFamily) {
   std::unique_ptr<InvertedRangeCache> cache;
   const auto status =
