@@ -216,20 +216,27 @@ class ConcurrentRoaringBitmap64 {
     }
   }
 
-  // Invokes `fn(contains_fn)` under a single shared lock so batch callers avoid
-  // acquiring `mutex_` once per row.
-  template <typename Fn>
-  void with_read_lock(Fn &&fn) const {
+  // Checks membership for `ids[0..count)` under a single shared lock and
+  // writes 1/0 into `out_present[0..count)`. Performs no heap allocation.
+  void contains_batch(const uint64_t *ids, size_t count,
+                      uint8_t *out_present) const {
+    if (count == 0) {
+      return;
+    }
     std::shared_lock<std::shared_mutex> lock(mutex_);
     if (is_32bit_) {
       const auto &bm = *bitmap32_;
-      fn([&bm](uint64_t pos) {
-        return pos <= std::numeric_limits<uint32_t>::max() &&
-               bm.contains(static_cast<uint32_t>(pos));
-      });
+      for (size_t i = 0; i < count; ++i) {
+        out_present[i] = (ids[i] <= std::numeric_limits<uint32_t>::max() &&
+                          bm.contains(static_cast<uint32_t>(ids[i])))
+                             ? uint8_t{1}
+                             : uint8_t{0};
+      }
     } else {
       const auto &bm = *bitmap64_;
-      fn([&bm](uint64_t pos) { return bm.contains(pos); });
+      for (size_t i = 0; i < count; ++i) {
+        out_present[i] = bm.contains(ids[i]) ? uint8_t{1} : uint8_t{0};
+      }
     }
   }
 
