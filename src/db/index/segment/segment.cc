@@ -325,16 +325,21 @@ class SegmentImpl : public Segment,
 
   RecordBatchReaderPtr scan(
       const std::vector<std::string> &columns) const override {
-    return scan_impl(columns, /*force_streaming=*/false);
+    return scan_impl(columns, /*force_streaming=*/false,
+                     arrow::default_memory_pool());
   }
 
-  RecordBatchReaderPtr scan_streaming(
-      const std::vector<std::string> &columns) const override {
-    return scan_impl(columns, /*force_streaming=*/true);
+  RecordBatchReaderPtr scan_for_iterator(
+      const std::vector<std::string> &columns,
+      bool force_streaming) const override {
+    return scan_impl(columns, force_streaming,
+                     options_.enable_mmap_ ? arrow::default_memory_pool()
+                                           : detail::parquet_memory_pool());
   }
 
   RecordBatchReaderPtr scan_impl(const std::vector<std::string> &columns,
-                                 bool force_streaming) const;
+                                 bool force_streaming,
+                                 arrow::MemoryPool *row_id_pool) const;
 
   Status check_add_column_block_id_headroom(
       const FieldSchema::Ptr &column_schema) const override;
@@ -4562,7 +4567,8 @@ arrow::Result<ExecBatchPtr> SegmentImpl::fetch_exec_unsafe(
 }
 
 RecordBatchReaderPtr SegmentImpl::scan_impl(
-    const std::vector<std::string> &columns, bool force_streaming) const {
+    const std::vector<std::string> &columns, bool force_streaming,
+    arrow::MemoryPool *row_id_pool) const {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
   if (closed_ || !validate(columns)) {
     return nullptr;
@@ -4726,9 +4732,7 @@ RecordBatchReaderPtr SegmentImpl::scan_impl(
   }
 
   return std::make_shared<CombinedRecordBatchReader>(
-      std::move(merged_readers), columns, target_schema,
-      options_.enable_mmap_ ? arrow::default_memory_pool()
-                            : detail::parquet_memory_pool());
+      std::move(merged_readers), columns, target_schema, row_id_pool);
 }
 
 

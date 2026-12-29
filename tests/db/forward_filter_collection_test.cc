@@ -1889,6 +1889,32 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
   }
 };
 
+TEST_P(ParquetReadBudgetTest, ScalarQueryDoesNotChargeIteratorRowIds) {
+  CollectionSchema schema("scalar_query");
+  schema.add_field(
+      std::make_shared<FieldSchema>("value", DataType::INT32, false));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+  std::vector<Doc> docs(1024);
+  for (int i = 0; i < 1024; ++i) {
+    docs[i].set_pk("k" + std::to_string(i));
+    docs[i].set<int32_t>("value", i);
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+
+  // Filtering the unflushed batch needs 8 KiB of row IDs before selection.
+  SearchQuery q;
+  q.filter_ = "value = 17";
+  q.include_vector_ = false;
+  q.output_fields_ = std::vector<std::string>{"value"};
+  Pressure pressure(4u << 10);
+  ASSERT_TRUE(pressure.active());
+  auto result = collection_->query(q);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  ASSERT_EQ(result->size(), 1u);
+  EXPECT_EQ(result->front()->pk(), "k17");
+  EXPECT_EQ(result->front()->get<int32_t>("value"), 17);
+}
+
 TEST_P(ParquetReadBudgetTest, FailedReadsCannotChangeFilterOrGroup) {
   ASSERT_NO_FATAL_FAILURE(create_large_labels());
   auto q = query("label >= 'a' AND label < 'm'");

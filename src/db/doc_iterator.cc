@@ -219,10 +219,8 @@ Result<Doc::Ptr> DocIterator::next() try {
       while (impl_->current_segment_index < impl_->segments.size()) {
         if (!impl_->current_reader) {
           const auto &segment = impl_->segments[impl_->current_segment_index];
-          auto scalar_reader =
-              impl_->force_streaming
-                  ? segment->scan_streaming(impl_->iterator_columns)
-                  : segment->scan(impl_->iterator_columns);
+          auto scalar_reader = segment->scan_for_iterator(
+              impl_->iterator_columns, impl_->force_streaming);
           if (!scalar_reader) {
             return fail(
                 Status::InternalError("Segment::scan failed during iteration"));
