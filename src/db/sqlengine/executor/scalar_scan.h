@@ -24,7 +24,7 @@
 
 namespace zvec::sqlengine {
 
-// Native scalar scan executor (InvertScan + ForwardScan) without Acero.
+// Native scalar scan executor (InvertScan + ForwardScan).
 // Traverses segments lazily in reverse order (matching legacy SegmentNode
 // order), performing per-segment optimization and planning on demand and
 // stopping as soon as the global topn quota is satisfied.

@@ -48,7 +48,8 @@ bool ShouldSplitScanBatch(const arrow::Table &table, bool with_cache) {
   // Avoid walking buffers or consulting the shared executor for small groups.
   if (!with_cache || table.num_rows() <= 4096) return false;
   // A decoded row group can be much larger than an IPC batch. Bounded
-  // zero-copy slices let Acero overlap source and filter work on warm scans.
+  // zero-copy slices keep per-batch scan and filter memory bounded on warm
+  // scans.
   if (arrow::util::TotalBufferSize(table) > 4 * 1024 * 1024) return true;
   // Short strings can have expensive predicates despite small buffers.
   // Overlap their work when the executor is nearly idle. Concurrent scans
