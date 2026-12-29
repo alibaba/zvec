@@ -3617,7 +3617,9 @@ ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_collection_drop_index(
 /**
  * @brief Optimize collection (rebuild indexes, merge segments, etc.)
  * @param collection Collection handle
- * @return ZVEC_OK on success, ZVEC_ERROR_CANCELLED after an accepted
+ * @return ZVEC_OK on success, ZVEC_ERROR_FAILED_PRECONDITION immediately if
+ *         another optimize on this handle is waiting, running or cleaning up,
+ *         ZVEC_ERROR_CANCELLED after an accepted
  *         cancellation has finished cleaning up, or another error code.
  */
 ZVEC_EXPORT zvec_error_code_t ZVEC_CALL

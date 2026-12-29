@@ -238,21 +238,22 @@ thread_local static std::array<core::IndexContext::Pointer,
 
 
 bool Index::init_context() {
-  context_index_ = (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
-                   static_cast<size_t>(is_sparse_);
-  if (context_list[context_index_] == nullptr) {
-    if ((context_list[context_index_] = streamer_->create_context()) ==
-        nullptr) {
-      LOG_ERROR("Failed to create context");
-      return false;
-    }
-  }
-  return true;
+  return acquire_context() != nullptr;
 }
 
 core::IndexContext::Pointer &Index::acquire_context() {
-  init_context();
-  return context_list[context_index_];
+  const size_t slot = (magic_enum::enum_integer(param_.index_type) - 1) * 2 +
+                      static_cast<size_t>(is_sparse_);
+  // Mark the slot on first use, not when a reader opens. A shared refine
+  // index can be queried concurrently, but its slot is constant.
+  if (context_index_.load(std::memory_order_relaxed) != slot)
+    context_index_.store(slot, std::memory_order_relaxed);
+  auto &context = context_list[slot];
+  if (!context) {
+    context = streamer_->create_context();
+    if (!context) LOG_ERROR("Failed to create context");
+  }
+  return context;
 }
 
 // An idle context belongs to its index and thread. Active contexts

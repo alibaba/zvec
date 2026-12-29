@@ -2163,6 +2163,26 @@ TEST_F(CollectionTest, Feature_Delete_Repeated) {
   func(100);
 }
 
+TEST_F(CollectionTest, DeleteByFilterAllowsReinsertingDeletedKey) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial{make_doc("target", 1), make_doc("other", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 2));
+  auto status = collection_->delete_by_filter("value = 1");
+  ASSERT_TRUE(status.ok()) << status.message();
+
+  std::vector<Doc> batch{make_doc("target", 3), make_doc("other", 4)};
+  auto result = collection_->insert(batch);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  ASSERT_EQ(result->size(), 2u);
+  EXPECT_TRUE((*result)[0].ok()) << (*result)[0].message();
+  EXPECT_EQ((*result)[1].code(), StatusCode::ALREADY_EXISTS);
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_EQ(collection_->stats().value().doc_count, 2u);
+  ASSERT_NO_FATAL_FAILURE(expect_value("target", 3));
+  ASSERT_NO_FATAL_FAILURE(expect_value("other", 2));
+}
+
 TEST_F(CollectionTest, Feature_DeleteByFilter_General) {
   auto func = [&](bool enable_mmap, int doc_count) {
     auto schema = TestHelper::CreateNormalSchema();
@@ -3511,6 +3531,11 @@ TEST_F(CollectionTest, Feature_Optimize_Cancel) {
                 std::future_status::ready)
           << "optimize finished without staging an index";
     }
+    // A duplicate must return before we cancel the original build. It must
+    // neither queue a replacement build nor disarm cancellation.
+    auto duplicate = collection_->optimize();
+    ASSERT_EQ(duplicate.code(), StatusCode::FAILED_PRECONDITION);
+    EXPECT_NE(duplicate.message().find("already in progress"), std::string::npos);
     ASSERT_NO_FATAL_FAILURE(check_search());
     if (merge) {
       ASSERT_NO_FATAL_FAILURE(
@@ -4473,6 +4498,66 @@ TEST_F(CollectionTest, Feature_Optimize_Superseded_Index_File_Removed) {
     ASSERT_NE(doc, nullptr);
     ASSERT_EQ(*doc, expect_doc);
   }
+}
+
+TEST_F(CollectionTest, IncompleteManifestDoesNotRemoveSegments) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> docs{make_doc("saved", 42)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_TRUE(collection_->close().ok());
+
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value());
+  auto version = manager.value()->get_current_version();
+  ASSERT_NE(version.writing_segment_meta(), nullptr);
+  const auto writing_id = version.writing_segment_meta()->id();
+  const auto next_id = version.next_segment_id();
+  const auto segment = FileHelper::MakeSegmentPath(col_path, writing_id);
+  const auto orphan = FileHelper::MakeTempSegmentPath(col_path, next_id);
+  ASSERT_TRUE(std::filesystem::create_directory(orphan));
+
+  // Keep the previous manifest to catch silent rollback.
+  const auto path =
+      FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, 2);
+  ASSERT_FALSE(std::filesystem::exists(path));
+  auto expect_rejected = [&] {
+    auto opened = Collection::Open(col_path, options_);
+    ASSERT_FALSE(opened.has_value());
+    EXPECT_EQ(opened.error().code(), StatusCode::INTERNAL_ERROR);
+    EXPECT_NE(opened.error().message().find("manifest"), std::string::npos);
+    EXPECT_TRUE(std::filesystem::is_directory(segment));
+    EXPECT_TRUE(std::filesystem::is_directory(orphan));
+  };
+
+  std::ofstream(path, std::ios::binary).close();
+  ASSERT_FALSE(VersionManager::Recovery(col_path).has_value());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+
+  for (const auto id : {writing_id, next_id, next_id + 1}) {
+    SCOPED_TRACE(id);
+    auto invalid = version;
+    const auto meta = std::make_shared<SegmentMeta>(id);
+    ASSERT_TRUE(invalid.add_persisted_segment_meta(meta).ok());
+    ASSERT_TRUE(Version::Save(path, invalid).ok());
+    ASSERT_NO_FATAL_FAILURE(expect_rejected());
+  }
+
+  version.set_next_segment_id(0);
+  ASSERT_TRUE(Version::Save(path, version).ok());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+  version.set_next_segment_id(next_id);
+  version.writing_segment_meta()->remove_writing_forward_block();
+  ASSERT_TRUE(Version::Save(path, version).ok());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+  version.reset_writing_segment_meta(nullptr);
+  ASSERT_TRUE(Version::Save(path, version).ok());
+  ASSERT_NO_FATAL_FAILURE(expect_rejected());
+
+  ASSERT_TRUE(FileHelper::RemoveFile(path));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_FALSE(std::filesystem::exists(orphan));
+  ASSERT_NO_FATAL_FAILURE(expect_value("saved", 42));
 }
 
 TEST_F(CollectionTest, Feature_Recovery_Orphan_Segment_Dirs_Removed) {

@@ -376,6 +376,9 @@ class CollectionImpl : public Collection {
   // acquire maintenance_mtx_ after any of the others.
   mutable std::shared_mutex maintenance_mtx_;
 
+  // Includes time waiting for maintenance and unwinding after cancellation.
+  std::atomic<bool> optimize_in_progress_{false};
+
   // Only the optimize holding maintenance_mtx_ can arm this flag (false).
   // The cancelling thread and the publishing thread both disarm it (true).
   static_assert(std::atomic<bool>::is_always_lock_free);
@@ -646,8 +649,11 @@ Result<CollectionStats> CollectionImpl::stats() const {
     return stats;
   }
 
-  for (auto &segment : segments) {
-    stats.doc_count += segment->doc_count(delete_store_->make_filter());
+  auto filter = delete_store_->make_filter();
+  std::vector<uint64_t> live(segments.size());
+  for (size_t i = 0; i < segments.size(); ++i) {
+    live[i] = segments[i]->doc_count(filter);
+    stats.doc_count += live[i];
   }
 
   for (auto &field : vector_fields) {
@@ -656,10 +662,10 @@ Result<CollectionStats> CollectionImpl::stats() const {
       continue;
     }
 
-    uint32_t indexed_doc_count{0};
-    for (auto &segment : segments) {
-      if (segment->meta()->vector_indexed(field->name())) {
-        indexed_doc_count += segment->doc_count(delete_store_->make_filter());
+    uint64_t indexed_doc_count{0};
+    for (size_t i = 0; i < segments.size(); ++i) {
+      if (segments[i]->meta()->vector_indexed(field->name())) {
+        indexed_doc_count += live[i];
       }
     }
     stats.index_completeness[field->name()] =
@@ -1018,6 +1024,14 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_drop_scalar_index_task(
 
 Status CollectionImpl::optimize(const OptimizeOptions &options) {
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
+
+  // Reject duplicates before queuing behind DDL or another maintenance call.
+  if (optimize_in_progress_.exchange(true, std::memory_order_relaxed)) {
+    return Status::FailedPrecondition(
+        "optimize is already in progress on this collection");
+  }
+  AILEGO_DEFER(
+      [&]() { optimize_in_progress_.store(false, std::memory_order_relaxed); });
 
   // Serialize against other maintenance operations for the whole optimize.
   std::lock_guard maintenance_lock(maintenance_mtx_);
@@ -2672,6 +2686,12 @@ Status CollectionImpl::recovery() {
 
   version_manager_ = version_manager.value();
   const auto v = version_manager_->get_current_version();
+  s = v.validate_for_recovery();
+  if (!s.ok()) {
+    return Status::InternalError("Invalid collection manifest: ", path_, ", ",
+                                 s.message());
+  }
+
   schema_ = std::make_shared<CollectionSchema>(v.schema());
   options_.enable_mmap_ = v.enable_mmap();
   s = recover_idmap_and_delete_store();
@@ -2679,8 +2699,7 @@ Status CollectionImpl::recovery() {
 
   // recover persist segments
   segment_manager_ = std::make_shared<SegmentManager>();
-
-  auto segment_metas = v.persisted_segment_metas();
+  const auto segment_metas = v.persisted_segment_metas();
 
   // Remove crash-leftover segment dirs before opening segments; safe
   // under the exclusive file lock held above. Read-only opens hold only

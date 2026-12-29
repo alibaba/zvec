@@ -13,42 +13,41 @@
 // limitations under the License.
 
 #include "version_manager.h"
-#include <cerrno>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
-#include <zvec/ailego/utility/string_helper.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include <zvec/db/status.h>
+#include "db/common/durable_file.h"
 #include "db/common/file_helper.h"
 #include "db/common/typedef.h"
+#include "db/common/utils.h"
 #include "db/index/common/manifest_codec.h"
-#include "db/index/common/type_helper.h"
 
 namespace zvec {
 
 Status Version::Load(const std::string &path, Version *version) {
-  std::ifstream ifs;
-  ailego::FileHelper::OpenIfstream(ifs, path, std::ios::binary);
-  if (!ifs.is_open()) {
+  ailego::File reader;
+  if (!reader.open(path, true)) {
     LOG_ERROR("Failed to open file: %s", path.c_str());
-    return Status::InternalError("Failed to open file");
+    return Status::InternalError("Failed to open manifest: ", path);
   }
 
-  // Manifests are small (kilobytes), so reading the whole file at once keeps
-  // the decoder simple.
-  std::ostringstream buffer;
-  buffer << ifs.rdbuf();
-  const std::string encoded = buffer.str();
+  const auto size = reader.size();
+  std::string encoded(size, '\0');
+  if (size == 0 || reader.read(encoded.data(), size) != size) {
+    return Status::InternalError("Empty or unreadable manifest: ", path);
+  }
 
   ManifestData manifest;
   auto status = ManifestCodec::Decode(encoded, &manifest);
@@ -57,30 +56,34 @@ Status Version::Load(const std::string &path, Version *version) {
     return Status::InternalError("Failed to parse manifest");
   }
 
-  version->set_schema(*manifest.schema);
+  Version loaded;
+  loaded.schema_ = std::move(manifest.schema);
+  loaded.enable_mmap_ = manifest.enable_mmap;
+  loaded.writing_segment_meta_ = std::move(manifest.writing_segment_meta);
+  loaded.id_map_path_suffix_ = manifest.id_map_path_suffix;
+  loaded.delete_snapshot_path_suffix_ = manifest.delete_snapshot_path_suffix;
+  loaded.next_segment_id_ = manifest.next_segment_id;
 
-  version->set_enable_mmap(manifest.enable_mmap);
-
+  auto &segments = loaded.persisted_segment_metas_map_;
+  segments.reserve(manifest.persisted_segment_metas.size());
   for (auto &meta : manifest.persisted_segment_metas) {
-    version->add_persisted_segment_meta(meta);
+    const auto id = meta->id();
+    if (!segments.try_emplace(id, std::move(meta)).second) {
+      return Status::InternalError("Duplicate segment ID ", id,
+                                   " in manifest: ", path);
+    }
   }
-
-  if (manifest.writing_segment_meta) {
-    version->reset_writing_segment_meta(manifest.writing_segment_meta);
-  }
-
-  version->set_id_map_path_suffix(manifest.id_map_path_suffix);
-  version->set_delete_snapshot_path_suffix(
-      manifest.delete_snapshot_path_suffix);
-
-  version->set_next_segment_id(manifest.next_segment_id);
-
+  *version = std::move(loaded);
   return Status::OK();
 }
 
 Status Version::Save(const std::string &path, const Version &version) {
+  if (!version.schema_) {
+    return Status::InvalidArgument("Cannot save a version without a schema");
+  }
+
   ManifestData manifest;
-  manifest.schema = std::make_shared<CollectionSchema>(version.schema());
+  manifest.schema = version.schema_;
   manifest.enable_mmap = version.enable_mmap();
   manifest.persisted_segment_metas = version.persisted_segment_metas();
   manifest.writing_segment_meta = version.writing_segment_meta();
@@ -132,11 +135,15 @@ Status Version::Save(const std::string &path, const Version &version) {
   }
 
   if (writer.write(encoded.data(), encoded.size()) != encoded.size()) {
-    LOG_ERROR("Failed to serialize manifest to file: %s, err: %s",
+    LOG_ERROR("Failed to write staged manifest: %s, err: %s",
               staged_path.c_str(),
               ailego::FileHelper::GetLastErrorString().c_str());
-    return Status::InternalError("Failed to serialize manifest to file");
+    return Status::InternalError("Failed to write staged manifest: ",
+                                 staged_path);
   }
+
+  status = DurableFile::Sync(writer, staged_path);
+  CHECK_RETURN_STATUS(status);
 
   if (!writer.close_checked()) {
     LOG_ERROR("Failed to close staged manifest file: %s, err: %s",
@@ -152,6 +159,25 @@ Status Version::Save(const std::string &path, const Version &version) {
   }
   staged_guard.active = false;
 
+  return Status::OK();
+}
+
+Status Version::validate_for_recovery() const {
+  if (!writing_segment_meta_ ||
+      !writing_segment_meta_->has_writing_forward_block()) {
+    return Status::InternalError("Missing writing segment or forward block");
+  }
+
+  const auto writing_id = writing_segment_meta_->id();
+  if (next_segment_id_ <= writing_id) {
+    return Status::InternalError("Invalid next segment ID ", next_segment_id_);
+  }
+
+  for (const auto &[id, _] : persisted_segment_metas_map_) {
+    if (id == writing_id || id >= next_segment_id_) {
+      return Status::InternalError("Invalid persisted segment ID ", id);
+    }
+  }
   return Status::OK();
 }
 
