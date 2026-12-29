@@ -809,8 +809,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
     return FinishPostingScan(*iter_point, bitmap);
   }
   while (iter_range->Valid()) {
-    s = InvertedIndexCodec::merge_or(
-        iter_range->value().data(), iter_range->value().size(), true, bitmap);
+    s = InvertedIndexCodec::merge_or(iter_range->value().data(),
+                                     iter_range->value().size(), true, bitmap);
     if (!s.ok()) {
       LOG_ERROR("Failed to merge range bitmap from %s", id().c_str());
       return tl::make_unexpected(s);
