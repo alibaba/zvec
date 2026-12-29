@@ -8909,6 +8909,72 @@ TEST_F(CollectionTest, Feature_NoVectorCollection_FtsLifecycle) {
   FileHelper::RemoveDirectory(col_path);
 }
 
+TEST_F(CollectionTest, FtsMergeUsesPrimaryRowCountAfterAddColumn) {
+  CollectionSchema schema("fts_add_column");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "content", DataType::STRING, false,
+                      std::make_shared<FtsIndexParams>()))
+                  .ok());
+  auto doc = [](const std::string &pk, const std::string &term) {
+    Doc d;
+    d.set_pk(pk);
+    d.set<std::string>("content", term);
+    return d;
+  };
+  for (bool mmap : {true, false}) {
+    SCOPED_TRACE(mmap);
+    for (bool purge : {false, true}) {
+      SCOPED_TRACE(purge);
+      options_.enable_mmap_ = mmap;
+      ASSERT_NO_FATAL_FAILURE(create(schema));
+      std::vector<Doc> head{doc("0", "head"), doc("1", "head"),
+                            doc("2", "head"), doc("3", "head")};
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(head), 4));
+      // add_column seals the first segment and writes four more column
+      // values for the same four rows.
+      auto extra =
+          std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+      ASSERT_TRUE(collection_->add_column(extra, "", AddColumnOptions()).ok());
+      std::vector<Doc> tail{doc("4", "tail"), doc("5", "tail")};
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(tail), 2));
+      if (purge) {
+        // Two of six rows exceed the 30% purge threshold.
+        ASSERT_NO_FATAL_FAILURE(
+            expect_write(collection_->delete_({"0", "2"}), 2));
+      }
+
+      auto check_tail = [&] {
+        SearchQuery query;
+        query.target_.field_name_ = "content";
+        FtsClause fts;
+        fts.query_string_ = "tail";
+        query.target_.clause_ = fts;
+        query.topk_ = 2;
+        auto result = collection_->query(query);
+        ASSERT_TRUE(result.has_value()) << result.error().message();
+        ASSERT_EQ(result->size(), 2u);
+        std::set<std::string> hits;
+        for (const auto &hit : *result) hits.insert(hit->pk());
+        EXPECT_EQ(hits, (std::set<std::string>{"4", "5"}));
+      };
+      ASSERT_NO_FATAL_FAILURE(check_tail());
+      ASSERT_TRUE(collection_->optimize().ok());
+      auto manager = VersionManager::Recovery(col_path);
+      ASSERT_TRUE(manager.has_value()) << manager.error().message();
+      const auto segments =
+          (*manager)->get_current_version().persisted_segment_metas();
+      ASSERT_EQ(segments.size(), 1u);
+      EXPECT_EQ(segments.front()->doc_count(), purge ? 4u : 6u);
+      ASSERT_NO_FATAL_FAILURE(check_tail());
+      ASSERT_NO_FATAL_FAILURE(reopen());
+      ASSERT_NO_FATAL_FAILURE(check_tail());
+      ASSERT_TRUE(collection_->destroy().ok());
+      collection_.reset();
+    }
+  }
+}
+
 TEST_F(CollectionTest, Feature_FtsOptimizeAcceptsGlobalDocIdGaps) {
   FileHelper::RemoveDirectory(col_path);
 

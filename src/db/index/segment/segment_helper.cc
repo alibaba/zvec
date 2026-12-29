@@ -1107,9 +1107,10 @@ Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
         (void)dst_ctx->close();
         return err;
       }
+      // Match the forward scan before applying delete_row_id_bitmap.
+      // DDL column blocks contribute no additional rows to this offset.
       fts::FtsSegmentStats stats{seg->meta()->min_doc_id(),
-                                 seg->meta()->max_doc_id(),
-                                 seg->meta()->doc_count()};
+                                 seg->meta()->max_doc_id(), seg->doc_count()};
       auto feed_ret =
           reducer.feed(stats, src_indexer->ctx(), src_indexer->postings_cf(),
                        src_indexer->positions_cf());
