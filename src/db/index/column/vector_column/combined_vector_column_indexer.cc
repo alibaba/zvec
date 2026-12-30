@@ -329,8 +329,8 @@ Result<IndexResults::Ptr> CombinedVectorColumnIndexer::search(
           sorted ? last - first : std::count_if(first, last, belongs);
       if (n == 0) {
         LOG_DEBUG(
-            "query_params has bf_pks, but block_bf_pks[%zu] is empty, just skip "
-            "this indexer",
+            "query_params has bf_pks, but block_bf_pks[%zu] is empty, just "
+            "skip this indexer",
             i);
         continue;
       }

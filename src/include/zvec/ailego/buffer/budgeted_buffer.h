@@ -56,14 +56,17 @@ template <typename T>
 inline void ReserveVectorCapacity(std::vector<T> &value,
                                   MemoryReservation &memory, size_t count) {
   if (count <= value.capacity()) return;
-  if (count > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
-  const size_t charge = count * sizeof(T);
+  // A vector of pointers stores only the pointers in its allocation.
+  // NOLINTNEXTLINE(bugprone-sizeof-expression)
+  constexpr size_t element_size = sizeof(T);
+  if (count > SIZE_MAX / element_size) throw std::bad_alloc();
+  const size_t charge = count * element_size;
   memory.require_replacement_capacity(charge);
   MemoryReservation replacement_memory;
   std::vector<T> replacement;
   replacement_memory.add_for_allocation(charge,
                                         [&] { replacement.reserve(count); });
-  const size_t actual = replacement.capacity() * sizeof(T);
+  const size_t actual = replacement.capacity() * element_size;
   if (actual > replacement_memory.bytes())
     replacement_memory.add(actual - replacement_memory.bytes());
   replacement.assign(value.begin(), value.end());

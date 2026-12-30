@@ -147,8 +147,8 @@ std::shared_ptr<QueryKeys> DocFilter::try_extract_bf_ids(
 
   std::shared_ptr<QueryKeys> keys;
   try {
-    keys = std::make_shared<QueryKeys>(match_count,
-                                       segment_->uses_buffer_storage(), admission);
+    keys = std::make_shared<QueryKeys>(
+        match_count, segment_->uses_buffer_storage(), admission);
   } catch (const std::bad_alloc &) {
     // Only enumeration is optional. Keep the original bitmap alive for FTS.
     if (admission == QueryKeys::Admission::kOptional &&
@@ -630,8 +630,8 @@ Status DocFilter::compute_filter(float bf_ratio,
             try_extract_bf_ids(doc_count, match_count, bf_ratio, admission)) {
       if (forward_mode_ == ForwardFilterMode::kPrecomputed &&
           forward_filter_expr_) {
-        auto s = filter_bf_candidates(keys->ids,
-                                      has_live_deletions(), validated_doc_count);
+        auto s = filter_bf_candidates(keys->ids, has_live_deletions(),
+                                      validated_doc_count);
         if (!s.ok()) {
           return s;
         }

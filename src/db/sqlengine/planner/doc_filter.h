@@ -60,9 +60,9 @@ class DocFilter : public IndexFilter {
   // original inverted-cardinality brute-force threshold BEFORE evaluating the
   // full-segment precomputed forward bitmap so sparse BF queries only evaluate
   // the forward predicate on the H candidate IDs instead of all N rows.
-  Status compute_filter(float bf_ratio = -1.0f,
-                        QueryKeys::Admission admission =
-                            QueryKeys::Admission::kRequired);
+  Status compute_filter(
+      float bf_ratio = -1.0f,
+      QueryKeys::Admission admission = QueryKeys::Admission::kRequired);
 
   bool is_filtered(uint64_t id) const override;
 
@@ -91,9 +91,9 @@ class DocFilter : public IndexFilter {
   void reset_state();
   bool has_live_deletions();
   void attach_invert_lookup();
-  std::shared_ptr<QueryKeys> try_extract_bf_ids(
-      uint64_t doc_count, size_t match_count, float ratio,
-      QueryKeys::Admission admission);
+  std::shared_ptr<QueryKeys> try_extract_bf_ids(uint64_t doc_count,
+                                                size_t match_count, float ratio,
+                                                QueryKeys::Admission admission);
   Status filter_bf_candidates(std::vector<uint64_t> &ids, bool with_deletion,
                               size_t validated_doc_count);
   Status prepare_per_candidate_forward(
