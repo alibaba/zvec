@@ -2,7 +2,8 @@ name: PR secret scanning
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Retargeting a PR can change the commit range without changing its head.
+    types: [opened, synchronize, reopened, edited, ready_for_review]
 
 # All Git objects are public. No token, PR checkout, or contributor scripts are needed.
 permissions: {}

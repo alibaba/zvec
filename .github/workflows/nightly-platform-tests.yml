@@ -8,7 +8,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: nightly-platform-tests-${{ github.ref }}
+  # Keep skipped runs after push warmups from displacing pending scheduled tests.
+  group: nightly-platform-tests-${{ github.event_name }}-${{ github.event.workflow_run.event || 'manual' }}-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:

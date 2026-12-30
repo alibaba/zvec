@@ -9,8 +9,8 @@ the next warmup wave's worst-case upload budget (compiler cap + Arrow + pip
 headroom) so tight-space runs automatically split Wave 1 into per-platform
 batches or defer waves/jobs instead of exceeding GitHub's 10 GiB quota.
 
-Only prunes superseded Arrow releases with ``--prune-stale-arrow``. Never
-deletes PR caches or ``pip-*`` / ``setup-python-*`` caches.
+Only prunes superseded Arrow releases with ``--group all --prune-stale-arrow``.
+Never deletes PR caches or ``pip-*`` / ``setup-python-*`` caches.
 """
 
 from __future__ import annotations
@@ -244,7 +244,10 @@ def select_stale_arrow_caches(
     ref: str = _MAIN_REF,
     keep: int = 1,
 ) -> list[dict[str, Any]]:
-    """Keep the newest Arrow revisions per version, platform and toolchain on main."""
+    """Keep the most recently used Arrow revisions per release prefix on main.
+
+    A rollback can restore an older revision without changing its creation time.
+    """
     if ref != _MAIN_REF:
         return []
 
@@ -252,7 +255,9 @@ def select_stale_arrow_caches(
         match = _ARROW_PREFIX_RE.match(key)
         return match[1] if match else None
 
-    return _select_superseded_caches(caches, arrow_prefix, ref=ref, keep=keep)
+    return _select_superseded_caches(
+        caches, arrow_prefix, ref=ref, keep=keep, prefer_last_access=True
+    )
 
 
 def _select_superseded_caches(
@@ -261,6 +266,7 @@ def _select_superseded_caches(
     *,
     ref: str,
     keep: int,
+    prefer_last_access: bool = False,
 ) -> list[dict[str, Any]]:
     if keep < 1:
         msg = f"keep must be >= 1, got {keep}"
@@ -279,16 +285,15 @@ def _select_superseded_caches(
         if prefix is not None:
             grouped[prefix].append(entry)
 
+    def recency(entry: dict[str, Any]) -> tuple[datetime, datetime, int]:
+        created = _parse_iso_timestamp(str(entry["created_at"]))
+        accessed = entry.get("last_accessed_at") if prefer_last_access else None
+        primary = _parse_iso_timestamp(str(accessed)) if accessed else created
+        return primary, created, int(entry["id"])
+
     to_delete: list[dict[str, Any]] = []
     for prefix in sorted(grouped):
-        entries = sorted(
-            grouped[prefix],
-            key=lambda e: (
-                _parse_iso_timestamp(str(e["created_at"])),
-                int(e["id"]),
-            ),
-            reverse=True,
-        )
+        entries = sorted(grouped[prefix], key=recency, reverse=True)
         to_delete.extend(entries[keep:])
     return to_delete
 
@@ -687,12 +692,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--keep",
         type=int,
         default=1,
-        help="Number of newest entries to keep per platform prefix (default: 1)",
+        help="Number of entries to keep per platform prefix (default: 1)",
     )
     parser.add_argument(
         "--prune-stale-arrow",
         action="store_true",
-        help="Also prune superseded Arrow release caches on main",
+        help="Also prune superseded Arrow release caches on main (requires --group all)",
     )
     parser.add_argument(
         "--dry-run",
@@ -720,6 +725,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.prune_stale_arrow and args.group != "all":
+        _emit("ERROR: --prune-stale-arrow requires --group all")
+        return 1
 
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", "")
     if not args.repo or not token:

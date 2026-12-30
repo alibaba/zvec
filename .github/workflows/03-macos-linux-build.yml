@@ -190,10 +190,12 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE"
 
-          BUILD_BENCHMARKS="OFF"
-          if [[ "${{ matrix.platform }}" == "linux-x64" ]]; then
-            BUILD_BENCHMARKS="ON"
-          fi
+          BUILD_BENCHMARKS="${{
+            matrix.platform == 'linux-x64' && 'ON' ||
+            (matrix.platform == 'linux-x64-clang' || matrix.platform == 'macos-arm64') &&
+            github.event_name != 'pull_request' && github.event_name != 'merge_group' &&
+            !inputs.build_only && 'ON' || 'OFF'
+          }}"
 
           LINKER_ARGS=()
           if [[ "${{ runner.os }}" == "Linux" ]]; then

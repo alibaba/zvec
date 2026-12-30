@@ -130,6 +130,43 @@ class PruneActionsCachesTest(unittest.TestCase):
             return
         self.fail("Arrow pruning must keep at least one revision")
 
+    def test_rollback_prefers_last_access_only_for_arrow(self) -> None:
+        old = "2026-12-18T00:00:00Z"
+        new = "2026-12-19T00:00:00Z"
+        rollback = "2026-12-20T00:00:00Z"
+        arrow = "arrow-v2-linux-x64-Release-"
+        compiler = "ccache-linux-x64-ubuntu-24.04-gcc-"
+        caches = [
+            _entry(1, arrow + "a", old),
+            _entry(2, arrow + "b", new),
+            _entry(3, compiler + "a", old),
+            _entry(4, compiler + "b", new),
+        ]
+        for entry in caches:
+            entry["last_accessed_at"] = rollback if entry["created_at"] == old else new
+        assert select_stale_arrow_caches(caches) == [caches[1]]
+        assert select_caches_to_delete(caches, ALL_COMPILER_PREFIXES) == [caches[2]]
+
+    def test_arrow_missing_or_empty_access_time_uses_creation_time(self) -> None:
+        prefix = "arrow-v2-macos-arm64-Release-"
+        old = _entry(1, prefix + "old", "2026-12-18T00:00:00Z")
+        old["last_accessed_at"] = "2026-12-19T00:00:00Z"
+        new = _entry(2, prefix + "new", "2026-12-20T00:00:00Z")
+        assert select_stale_arrow_caches([old, new]) == [old]
+        new["last_accessed_at"] = ""
+        assert select_stale_arrow_caches([old, new]) == [old]
+
+    def test_arrow_equal_access_times_use_creation_time_then_id(self) -> None:
+        prefix = "arrow-v2-linux-arm64-Release-"
+        caches = [
+            _entry(11, prefix + "a", "2026-12-18T00:00:00Z"),
+            _entry(9, prefix + "b", "2026-12-19T00:00:00Z"),
+            _entry(10, prefix + "c", "2026-12-19T00:00:00Z"),
+        ]
+        for entry in caches:
+            entry["last_accessed_at"] = "2026-12-20T00:00:00Z"
+        assert select_stale_arrow_caches(caches) == [caches[1], caches[0]]
+
     def test_stale_arrow_preserves_single_revision_other_refs_and_unknown_keys(
         self,
     ) -> None:
@@ -154,6 +191,41 @@ class PruneActionsCachesTest(unittest.TestCase):
             caches.append(_entry(len(caches) + 1, key + "new", new))
         assert select_stale_arrow_caches(caches) == []
         assert select_stale_arrow_caches(caches, ref=pr) == []
+
+    def test_arrow_pruning_requires_group_all_before_listing_caches(self) -> None:
+        with (
+            patch("prune_actions_caches.list_all_caches") as list_caches,
+            patch("prune_actions_caches._emit") as emit,
+        ):
+            assert main(["--group", "wave1", "--prune-stale-arrow"]) == 1
+        list_caches.assert_not_called()
+        assert "--prune-stale-arrow requires --group all" in emit.call_args.args[0]
+
+    def test_arrow_pruning_excludes_already_gone_cache_from_remaining(self) -> None:
+        compiler = "sccache-v1-windows-2022-x64-"
+        arrow = "arrow-v2-windows-2022-x64-Release-"
+        old = "2026-12-18T00:00:00Z"
+        new = "2026-12-20T00:00:00Z"
+        caches = [
+            _entry(1, compiler + "old", old),
+            _entry(2, compiler + "new", new),
+            _entry(3, arrow + "old", old),
+            _entry(4, arrow + "new", new),
+        ]
+        env = {"GITHUB_REF": "refs/heads/main", "GITHUB_TOKEN": "test"}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("prune_actions_caches.list_all_caches", return_value=caches),
+            patch("prune_actions_caches.delete_cache_by_id", side_effect=[True, False]),
+            patch("prune_actions_caches.format_summary_markdown") as summary,
+            patch("prune_actions_caches._emit"),
+        ):
+            args = ["--repo", "owner/repo", "--group", "all", "--prune-stale-arrow"]
+            assert main([*args, "--plan-next-wave", "wave1", "--summary"]) == 0
+        result = summary.call_args.kwargs
+        assert result["deleted"] == [caches[0]]
+        assert result["remaining"] == [caches[1], caches[3]]
+        assert result["wave_plan"].used_bytes == _mib(200)
 
     def test_arrow_pruning_flag_updates_wave_plan_and_summary(self) -> None:
         compiler = "sccache-v1-windows-2022-x64-"

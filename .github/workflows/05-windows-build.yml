@@ -204,6 +204,11 @@ jobs:
           $env:CMAKE_GENERATOR = "Ninja"
           $env:CMAKE_BUILD_PARALLEL_LEVEL = "$env:NPROC"
 
+          $buildBenchmarks = "${{
+            matrix.platform == 'windows-2022' &&
+            github.event_name != 'pull_request' && github.event_name != 'merge_group' &&
+            !inputs.build_only && 'ON' || 'OFF'
+          }}"
           $arrowDirCMake = $env:ARROW_CACHE_DIR -replace '\\', '/'
 
           # Prefer lld-link on x64 to accelerate linking 265 static test binaries.
@@ -243,7 +248,7 @@ jobs:
 
           python -m pip install -v . `
             --no-build-isolation `
-            --config-settings='cmake.define.BUILD_BENCHMARKS=OFF' `
+            --config-settings="cmake.define.BUILD_BENCHMARKS=$buildBenchmarks" `
             --config-settings='cmake.define.ENABLE_WERROR=ON' `
             $arrowArg `
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=sccache' `
