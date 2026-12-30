@@ -46,9 +46,6 @@ class FtsIndexer {
   // Get FtsColumnIndexer by field name.
   fts::FtsColumnIndexerPtr get(const std::string &field_name) const;
 
-  // Called after WAL validation and before replaying any writes.
-  Status prepare_wal_replay();
-
   // Flush all indexers and the underlying RocksDB.
   Status flush();
 
@@ -95,7 +92,7 @@ class FtsIndexer {
 
   bool requires_writer_switch() const {
     for (const auto &[name, indexer] : indexers_) {
-      if (indexer->requires_writer_switch()) return true;
+      if (indexer->seal_started()) return true;
     }
     return false;
   }

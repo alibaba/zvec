@@ -143,18 +143,13 @@ class FtsColumnIndexer {
    */
   Result<void> insert(uint64_t seg_doc_id, const std::string &text);
 
-  // Preserve the pending switch before WAL replay can merge packed postings.
-  Result<void> prepare_legacy_replay();
-
   /*! Flush in-memory statistics to RocksDB (called before segment dump)
    *  \return Result<void> on success, or Status on failure
    */
   Result<void> flush();
 
-  // A failed conversion still needs its side CFs for readers and retries,
-  // but its encoded BM25 bounds already require stable segment statistics.
-  bool requires_writer_switch() const {
-    return seal_state_ != SealState::kMutable;
+  bool seal_started() const {
+    return seal_started_.load();
   }
 
   /*! Convert all Roaring-format postings in postings_cf to BitPacked format
@@ -167,8 +162,9 @@ class FtsColumnIndexer {
    *  so the dumped immutable segment
    *  no longer contains these CFs at all.
    *
-   *  Idempotent: rebuild from the retained $TF and $DOC_LEN on retry. $TF
-   *  is dropped first after conversion is durable, allowing cleanup to resume
+   *  Idempotent: terms whose postings are already in BitPacked format are
+   *  skipped, so re-running after a partial-failure dump is safe. $TF is
+   *  dropped first after conversion is durable, allowing cleanup to resume
    *  after reopening the index.
    *
    *  Must be called after flush() so that the BM25 scorer used by encode()
@@ -212,10 +208,6 @@ class FtsColumnIndexer {
       const std::vector<rocksdb::Slice> &terms) const;
 
   // --- Write helpers ---
-  enum class SealState { kMutable, kRecovering, kSealing };
-  Result<SealState> load_seal_state(bool has_stats) const;
-  Result<void> store_seal_state(const char *value, bool sync) const;
-  Result<void> restore_legacy_stats();
   static void encode_varint(uint32_t value, std::string *output);
   static std::string encode_positions(const std::vector<uint32_t> &positions);
 
@@ -236,7 +228,7 @@ class FtsColumnIndexer {
   std::atomic<rocksdb::ColumnFamilyHandle *> doc_len_cf_{nullptr};
   mutable std::atomic<int> cf_counter_{0};
   std::atomic<bool> cf_dropped_{false};
-  std::atomic<SealState> seal_state_{SealState::kMutable};
+  std::atomic<bool> seal_started_{false};
   rocksdb::ColumnFamilyHandle *stat_cf_{nullptr};
 
   // Minimum doc length observed so far. Used as a (loose) lower bound on

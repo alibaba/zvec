@@ -72,16 +72,35 @@ Result<void> FtsColumnIndexer::open_reader(
   doc_len_cf_ = doc_len_cf;
   stat_cf_ = stat_cf;
 
+  // A missing $TF means conversion finished. With $TF still present, a
+  // marker means we must resume conversion before switching writers.
+  seal_started_ = !term_freq_cf;
+  if (term_freq_cf) {
+    if (!ctx || !stat_cf) {
+      return tl::make_unexpected(Status::InternalError(
+          "FtsColumnIndexer: missing statistics CF. field=", field_name));
+    }
+    std::string marker;
+    auto s = ctx->db_->Get(ctx->read_opts_, stat_cf,
+                           make_seal_state_key(field_name), &marker);
+    if (!s.ok() && !s.IsNotFound()) {
+      return tl::make_unexpected(Status::InternalError(
+          "FtsColumnIndexer: read seal marker failed. field=", field_name,
+          " status=", s.ToString()));
+    }
+    seal_started_ = s.ok();
+  }
+
   scorer_ = std::make_shared<BM25Scorer>(bm25_params);
 
-  const bool has_stats =
-      scorer_->load_segment_stats(field_name, ctx, stat_cf) == 0;
-  auto state = load_seal_state(has_stats);
-  if (!state) return tl::make_unexpected(state.error());
-  seal_state_ = *state;
-  if (!has_stats) {
-    // Only a fresh mutable field can legitimately have no statistics.
-    if (doc_len_cf == nullptr || requires_writer_switch()) {
+  // doc_len_cf == nullptr → immutable path, load persisted stats.
+  // doc_len_cf != nullptr → mutable path, stats maintained in-memory.
+  // Mutable reopen also tries persisted stats first: an existing writing
+  // segment may already have flushed stats, while a brand-new mutable segment
+  // legitimately has no stats yet and falls back to zero below.
+  auto load_stats_ret = scorer_->load_segment_stats(field_name, ctx, stat_cf);
+  if (load_stats_ret != 0) {
+    if (doc_len_cf == nullptr || seal_started_) {
       return tl::make_unexpected(Status::InternalError(
           "FtsColumnIndexer failed to load segment stats. field=", field_name));
     }
@@ -94,47 +113,6 @@ Result<void> FtsColumnIndexer::open_reader(
 
   opened_.store(true);
   return {};
-}
-
-Result<FtsColumnIndexer::SealState> FtsColumnIndexer::load_seal_state(
-    bool has_stats) const {
-  if (!term_freq_cf_) return SealState::kSealing;
-  if (!ctx_ || !stat_cf_ || !postings_cf_) {
-    return tl::make_unexpected(Status::InternalError(
-        "FtsColumnIndexer: missing column family. field=", field_name_));
-  }
-  std::string state;
-  auto s = ctx_->db_->Get(ctx_->read_opts_, stat_cf_,
-                          make_seal_state_key(field_name_), &state);
-  if (s.ok()) {
-    if (state == "mutable" && has_stats) return SealState::kMutable;
-    if (state == "recovering") return SealState::kRecovering;
-    if (state == "sealing") return SealState::kSealing;
-    return tl::make_unexpected(Status::InternalError(
-        "FtsColumnIndexer: invalid seal state. field=", field_name_));
-  }
-  if (!s.IsNotFound()) {
-    return tl::make_unexpected(Status::InternalError(
-        "FtsColumnIndexer: read seal state failed. field=", field_name_,
-        " status=", s.ToString()));
-  }
-
-  // Older writers had no marker. Check even on read-only opens (packed
-  // bounds may be stale) and when statistics could not be loaded (a failed
-  // read must not make a partially converted field appear fresh).
-  std::unique_ptr<rocksdb::Iterator> iter(
-      ctx_->db_->NewIterator(ctx_->read_opts_, postings_cf_));
-  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
-    if (BitPackedPostingList::is_bitpacked_format(iter->value().data(),
-                                                  iter->value().size())) {
-      return SealState::kRecovering;
-    }
-  }
-  if (!iter->status().ok()) {
-    return tl::make_unexpected(
-        Status::InternalError(iter->status().ToString()));
-  }
-  return SealState::kMutable;
 }
 
 // ============================================================
@@ -264,10 +242,6 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
   const uint32_t topk = query_params.topk;
   const zvec::IndexFilter *filter_ptr = query_params.filter.get();
 
-  // A legacy writer may have appended after conversion began. Until the
-  // retry finishes, score all candidates without trusting packed bounds.
-  const bool can_prune = !requires_writer_switch() || !term_freq_cf_.load();
-
   using MinHeap = std::priority_queue<FtsResult, std::vector<FtsResult>,
                                       std::greater<FtsResult>>;
   MinHeap min_heap;
@@ -285,15 +259,13 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
       if (s > 0.0f) {
         if (min_heap.size() < topk) {
           min_heap.push({global_doc_id, s});
-          if (can_prune && min_heap.size() == topk) {
+          if (min_heap.size() == topk) {
             root_iter->set_min_competitive_score(min_heap.top().score);
           }
         } else if (s > min_heap.top().score) {
           min_heap.pop();
           min_heap.push({global_doc_id, s});
-          if (can_prune) {
-            root_iter->set_min_competitive_score(min_heap.top().score);
-          }
+          root_iter->set_min_competitive_score(min_heap.top().score);
         }
       }
     }
@@ -657,10 +629,7 @@ Result<TokenizerPipelinePtr> FtsColumnIndexer::write_pipeline() const {
         "FtsColumnIndexer::insert: not opened. field=", field_name_));
   }
 
-  // A legacy writer may already have accepted writes into its WAL after
-  // partial conversion. Segment blocks new appends, but recovery must replay
-  // these records before sealing again with the final statistics.
-  if (seal_state_ == SealState::kSealing || cf_dropped_.load()) {
+  if (seal_started_ || cf_dropped_.load(std::memory_order_acquire)) {
     return tl::make_unexpected(Status::InternalError(
         "FtsColumnIndexer::insert: field is sealed. field=", field_name_));
   }
@@ -755,77 +724,11 @@ Result<void> FtsColumnIndexer::insert(uint64_t seg_doc_id,
   return {};
 }
 
-Result<void> FtsColumnIndexer::store_seal_state(const char *value,
-                                                bool sync) const {
-  auto s = ctx_->db_->Put(ctx_->write_opts_, stat_cf_,
-                          make_seal_state_key(field_name_), value);
-  if (!s.ok()) {
-    return tl::make_unexpected(Status::InternalError(
-        "FtsColumnIndexer: write seal state failed. field=", field_name_,
-        " status=", s.ToString()));
-  }
-  if (sync) {
-    // FTS writes bypass the RocksDB WAL.
-    rocksdb::FlushOptions options;
-    options.wait = true;
-    s = ctx_->db_->Flush(options, stat_cf_);
-    if (!s.ok()) {
-      return tl::make_unexpected(Status::InternalError(
-          "FtsColumnIndexer: flush seal state failed. field=", field_name_,
-          " status=", s.ToString()));
-    }
-  }
-  return {};
-}
-
-Result<void> FtsColumnIndexer::prepare_legacy_replay() {
-  if (seal_state_ == SealState::kSealing) return {};
-  // A Merge can turn the last packed posting back into Roaring. If another
-  // crash interrupts replay, the marker must still allow the same WAL.
-  seal_state_ = SealState::kRecovering;
-  return store_seal_state("recovering", /*sync=*/true);
-}
-
-Result<void> FtsColumnIndexer::restore_legacy_stats() {
-  // The original writer could have flushed stats before a crash left the
-  // same rows in the WAL. $DOC_LEN is keyed by local row ID, so replay
-  // overwrites each row instead of counting it twice.
-  auto *lengths = doc_len_cf_.load();
-  if (!lengths) {
-    return tl::make_unexpected(Status::InternalError(
-        "FtsColumnIndexer: missing $DOC_LEN. field=", field_name_));
-  }
-  uint64_t docs = 0, tokens = 0;
-  std::unique_ptr<rocksdb::Iterator> iter(
-      ctx_->db_->NewIterator(ctx_->read_opts_, lengths));
-  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
-    uint32_t length;
-    if (iter->key().size() != sizeof(uint32_t) ||
-        iter->value().size() != sizeof(length)) {
-      return tl::make_unexpected(Status::InternalError(
-          "FtsColumnIndexer: invalid $DOC_LEN. field=", field_name_));
-    }
-    std::memcpy(&length, iter->value().data(), sizeof(length));
-    ++docs;
-    tokens += length;
-  }
-  if (!iter->status().ok()) {
-    return tl::make_unexpected(
-        Status::InternalError(iter->status().ToString()));
-  }
-  total_docs_ = docs;
-  total_tokens_ = tokens;
-  scorer_->update_stats(docs, tokens);
-  return {};
-}
-
 Result<void> FtsColumnIndexer::flush() {
+  // safe access check
+
   if (!stat_cf_) {
     return {};
-  }
-  if (seal_state_ == SealState::kRecovering) {
-    auto ret = restore_legacy_stats();
-    if (!ret) return ret;
   }
 
   // Write total_docs and total_tokens to $SEGMENT_STAT CF.
@@ -852,10 +755,6 @@ Result<void> FtsColumnIndexer::flush() {
         field_name_, " status=", s.ToString()));
   }
 
-  // Mark ordinary checkpoints so only pre-marker writers need a scan.
-  if (!requires_writer_switch()) {
-    return store_seal_state("mutable", /*sync=*/false);
-  }
   return {};
 }
 
@@ -944,11 +843,19 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
     }
   }
 
-  // The first in-place Put fixes a BM25 upper bound to the current stats.
-  // Wait for both the marker and stats to reach disk first, even on retry.
-  seal_state_ = SealState::kSealing;
-  auto marker = store_seal_state("sealing", /*sync=*/true);
-  if (!marker) return marker;
+  // The first in-place rewrite fixes BM25 bounds to the current stats.
+  // FTS writes bypass the RocksDB WAL, so flush the marker and stats first.
+  seal_started_ = true;
+  auto s = ctx_->db_->Put(ctx_->write_opts_, stat_cf_,
+                          make_seal_state_key(field_name_), "sealing");
+  rocksdb::FlushOptions flush_options;
+  flush_options.wait = true;
+  if (s.ok()) s = ctx_->db_->Flush(flush_options, stat_cf_);
+  if (!s.ok()) {
+    return tl::make_unexpected(Status::InternalError(
+        "FtsColumnIndexer: persist seal marker failed. field=", field_name_,
+        " status=", s.ToString()));
+  }
 
   // ---------------------------------------------------------------
   // 2) Streaming scan of term_freq_cf, grouped by term.
@@ -965,8 +872,18 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
     if (current_term.empty() || doc_ids.empty()) {
       return {};
     }
-    // Rebuild even previously packed terms from the side CFs. A legacy
-    // writer could have appended after a partial seal, invalidating bounds.
+    // Idempotency: skip if this term's postings are already BitPacked.
+    // Important for crash-recovery — a re-run of dump after a partial
+    // conversion must not double-encode.
+    std::string existing;
+    auto get_ret =
+        ctx_->db_->Get(ctx_->read_opts_, postings_cf_, current_term, &existing);
+    if (get_ret.ok() && !existing.empty() &&
+        BitPackedPostingList::is_bitpacked_format(existing.data(),
+                                                  existing.size())) {
+      return {};
+    }
+
     term_doc_lens.assign(doc_ids.size(), 1);
     for (size_t i = 0; i < doc_ids.size(); ++i) {
       const uint32_t did = doc_ids[i];
@@ -1034,8 +951,6 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
   // Postings writes bypass the RocksDB WAL. Make the converted data durable
   // before clearing the side CFs: a successful dump can publish this segment
   // before its RocksDB is closed, and recovery expects BitPacked postings.
-  rocksdb::FlushOptions flush_options;
-  flush_options.wait = true;
   auto flush_status = ctx_->db_->Flush(flush_options, postings_cf_);
   if (!flush_status.ok()) {
     return tl::make_unexpected(Status::InternalError(

@@ -6382,10 +6382,6 @@ Status SegmentImpl::recover() {
   bool wal_has_write = false;
   for (bool replay : {false, true}) {
     if (replay) {
-      if (wal_has_write && fts_indexer_) {
-        auto s = fts_indexer_->prepare_wal_replay();
-        if (!s.ok()) return recovery_error(0, s);
-      }
       if (wal_has_write && !memory_store_ &&
           !collection_schema_->vector_fields().empty()) {
         // After validation, reclaim the previous writer's unpublished indexes

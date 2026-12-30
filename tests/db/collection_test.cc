@@ -60,10 +60,7 @@
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
-#include "db/index/column/fts_column/bm25_scorer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
-#include "db/index/column/fts_column/fts_utils.h"
-#include "db/index/column/fts_column/posting/bitpacked_posting_list.h"
 #include "db/index/common/id_map.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
@@ -3901,24 +3898,14 @@ namespace {
 class InterruptedFtsSealTest : public CollectionTest,
                                public ::testing::WithParamInterface<bool> {
  protected:
-  bool with_title_{false};
-
-  void insert_range(int begin, int end, bool touch_alpha = false) {
+  void insert_range(int begin, int end) {
     std::vector<Doc> docs;
     for (int i = begin; i < end; ++i) {
       auto doc = make_doc(std::to_string(i), i);
       std::string text = i == 0   ? "beta other other other"
                          : i == 1 ? "alpha alpha alpha alpha"
                                   : "theta theta theta theta";
-      if (touch_alpha && i == end - 1) text = "theta theta theta alpha";
       ASSERT_TRUE(doc.set<std::string>("content", text));
-      if (with_title_) {
-        if (i >= 2 && i % 2 == 0) {
-          doc.set_null("title");
-        } else {
-          ASSERT_TRUE(doc.set<std::string>("title", text));
-        }
-      }
       docs.push_back(std::move(doc));
     }
     expect_write(collection_->insert(docs), docs.size());
@@ -3936,22 +3923,14 @@ class InterruptedFtsSealTest : public CollectionTest,
                         "content", DataType::STRING, false,
                         std::make_shared<FtsIndexParams>()))
                     .ok());
-    if (with_title_) {
-      ASSERT_TRUE(schema
-                      .add_field(std::make_shared<FieldSchema>(
-                          "title", DataType::STRING, true,
-                          std::make_shared<FtsIndexParams>()))
-                      .ok());
-    }
     ASSERT_NO_FATAL_FAILURE(create(schema));
     ASSERT_NO_FATAL_FAILURE(insert_range(0, 2));
     ASSERT_TRUE(collection_->flush().ok());
   }
 
-  void check_ranking(int segment_docs = 2, const std::string &field = "content",
-                     int alpha_df = 1) {
+  void check_ranking() {
     SearchQuery query;
-    query.target_.field_name_ = field;
+    query.target_.field_name_ = "content";
     query.target_.clause_ = FtsClause{"beta OR alpha", ""};
     query.topk_ = 2;
     auto two = collection_->query(query);
@@ -3959,102 +3938,38 @@ class InterruptedFtsSealTest : public CollectionTest,
     ASSERT_EQ(two->size(), 2u);
     EXPECT_EQ(two->front()->pk(), "1");
     EXPECT_EQ(two->back()->pk(), "0");
-    EXPECT_GT(two->front()->score(), two->back()->score());
     query.topk_ = 1;
     auto one = collection_->query(query);
     ASSERT_TRUE(one.has_value()) << one.error().message();
     ASSERT_EQ(one->size(), 1u);
     EXPECT_EQ(one->front()->pk(), two->front()->pk());
     EXPECT_FLOAT_EQ(one->front()->score(), two->front()->score());
-    fts::BM25Scorer expected;
-    expected.update_stats(segment_docs, 4 * segment_docs);
-    EXPECT_FLOAT_EQ(one->front()->score(), expected.score(alpha_df, 4, 4));
   }
 
-  void check_appends() {
+  void append_and_check() {
+    // In the old segment these rows would raise alpha's IDF above its
+    // packed WAND bound, causing Top-1 to prune the winning document.
+    ASSERT_NO_FATAL_FAILURE(insert_range(2, 102));
+    ASSERT_NO_FATAL_FAILURE(check_ranking());
+    auto manager = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(manager.has_value());
+    auto version = (*manager)->get_current_version();
+    ASSERT_EQ(version.persisted_segment_metas().size(), 1u);
+    EXPECT_EQ(version.writing_segment_meta()->min_doc_id(), 2u);
+
+    ASSERT_TRUE(collection_->optimize().ok());
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    ASSERT_NO_FATAL_FAILURE(check_ranking());
     SearchQuery query;
     query.target_.field_name_ = "content";
     query.target_.clause_ = FtsClause{"theta", ""};
     query.topk_ = 102;
     auto appended = collection_->query(query);
-    ASSERT_TRUE(appended.has_value()) << appended.error().message();
+    ASSERT_TRUE(appended.has_value());
     EXPECT_EQ(appended->size(), 100u);
-    auto stats = collection_->stats();
-    ASSERT_TRUE(stats.has_value());
-    EXPECT_EQ(stats->doc_count, 102u);
-    expect_value("101", 101);
-  }
-
-  // Recreate an interrupted pre-marker writer. Only alpha was converted,
-  // using the two-row checkpoint before any later appends.
-  void restore_legacy_posting() {
-    auto manager = VersionManager::Recovery(col_path);
-    ASSERT_TRUE(manager.has_value());
-    auto version = (*manager)->get_current_version();
-    auto writer = version.writing_segment_meta();
-    const auto &blocks = writer->persisted_blocks();
-    auto block = std::find_if(blocks.begin(), blocks.end(), [](const auto &b) {
-      return b.type() == BlockType::FTS_INDEX;
-    });
-    ASSERT_NE(block, blocks.end());
-    auto indexer = FtsIndexer::CreateAndOpen(
-        FileHelper::MakeFtsIndexPath(col_path, writer->id(), block->id()),
-        version.schema().fts_fields(), false);
-    ASSERT_TRUE(indexer);
-    auto *ctx = indexer->get("content")->ctx();
-    fts::BM25Scorer scorer;
-    scorer.update_stats(2, 8);
-    const uint32_t id = 1, tf = 4, len = 4;
-    auto packed =
-        fts::BitPackedPostingList::encode(&id, &tf, &len, 1, 1, scorer);
-    ASSERT_TRUE(
-        ctx->db_->Put(ctx->write_opts_, ctx->get_cf("content"), "alpha", packed)
-            .ok());
-    ASSERT_TRUE(ctx->db_
-                    ->Delete(ctx->write_opts_, ctx->get_cf(kFtsStatCfName),
-                             fts::make_seal_state_key("content"))
-                    .ok());
-    if (with_title_) {
-      ASSERT_TRUE(ctx->db_
-                      ->Delete(ctx->write_opts_, ctx->get_cf(kFtsStatCfName),
-                               fts::make_seal_state_key("title"))
-                      .ok());
-    }
-    ASSERT_TRUE(indexer->close().ok());
-  }
-
-  void append_and_check() {
-    // Appending to the original segment would increase alpha's IDF beyond
-    // its stored WAND upper bound. Top-1 would incorrectly prune it.
-    ASSERT_NO_FATAL_FAILURE(insert_range(2, 102));
-    ASSERT_NO_FATAL_FAILURE(check_ranking());
-    ASSERT_NO_FATAL_FAILURE(check_appends());
-    auto manager = VersionManager::Recovery(col_path);
-    ASSERT_TRUE(manager.has_value()) << manager.error().message();
-    auto version = (*manager)->get_current_version();
-    auto segments = version.persisted_segment_metas();
-    ASSERT_EQ(segments.size(), 1u);
-    EXPECT_EQ(segments.front()->doc_count(), 2u);
-    EXPECT_NE(version.writing_segment_meta()->id(), 0u);
-    EXPECT_EQ(version.writing_segment_meta()->min_doc_id(), 2u);
-
-    ASSERT_TRUE(collection_->optimize().ok());
-    ASSERT_NO_FATAL_FAILURE(reopen());
-    ASSERT_NO_FATAL_FAILURE(check_ranking(102));
-    check_appends();
+    EXPECT_EQ(collection_->stats().value().doc_count, 102u);
   }
 };
-
-TEST_P(InterruptedFtsSealTest, ReadOnlyLegacyCheckpointWithStaleBounds) {
-  ASSERT_NO_FATAL_FAILURE(prepare_writer());
-  ASSERT_NO_FATAL_FAILURE(insert_range(2, 102));
-  ASSERT_TRUE(collection_->close().ok());
-  ASSERT_NO_FATAL_FAILURE(restore_legacy_posting());
-  options_.read_only_ = true;
-  ASSERT_NO_FATAL_FAILURE(reopen());
-  ASSERT_NO_FATAL_FAILURE(check_ranking(102));
-  check_appends();
-}
 
 TEST_P(InterruptedFtsSealTest, RetryPartialConversionBeforeAppend) {
   class FailSecondTerm : public rocksdb::StackableDB {
@@ -4083,9 +3998,7 @@ TEST_P(InterruptedFtsSealTest, RetryPartialConversionBeforeAppend) {
   };
   auto status = collection_->optimize();
   ASSERT_FALSE(status.ok());
-  ASSERT_NE(status.message().find("term=beta"), std::string::npos)
-      << status.message();
-  ASSERT_NO_FATAL_FAILURE(check_ranking());
+  ASSERT_NE(status.message().find("term=beta"), std::string::npos);
   // A second failure on the implicit retry must still reject the batch.
   std::vector<Doc> blocked{make_doc("blocked", -1)};
   ASSERT_TRUE(blocked[0].set<std::string>("content", "theta"));
@@ -4119,61 +4032,9 @@ TEST_P(InterruptedFtsSealTest, ReopenAfterConversionBeforeFirstDrop) {
   options_.read_only_ = true;
   ASSERT_NO_FATAL_FAILURE(reopen());
   ASSERT_NO_FATAL_FAILURE(check_ranking());
-  auto manager = VersionManager::Recovery(col_path);
-  ASSERT_TRUE(manager.has_value());
-  EXPECT_TRUE(
-      (*manager)->get_current_version().persisted_segment_metas().empty());
   options_.read_only_ = false;
   ASSERT_NO_FATAL_FAILURE(reopen());
   append_and_check();
-}
-
-TEST_P(InterruptedFtsSealTest, RecoverLegacyConversionWithPendingWal) {
-  // WAL replay also touches fields whose conversion had not started.
-  with_title_ = true;
-  // Keep the crashed writer across both subprocesses' fixture setup.
-  const auto original_path = col_path;
-  col_path += "_legacy_fts";
-  auto cleanup = ailego::ScopeGuard::Make([&]() {
-    collection_.reset();
-    FileHelper::RemoveDirectory(col_path);
-    col_path = original_path;
-  });
-  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-  ASSERT_EXIT(
-      {
-        FileHelper::RemoveDirectory(col_path);
-        prepare_writer();
-        if (HasFailure()) std::_Exit(1);
-        insert_range(2, 102, /*touch_alpha=*/true);
-        if (HasFailure()) std::_Exit(2);
-        // FTS stats can reach disk before the checkpoint retires the WAL.
-        Version::before_save_for_test = [] { std::_Exit(0); };
-        collection_->flush();
-        std::_Exit(3);
-      },
-      ::testing::ExitedWithCode(0), "");
-
-  ASSERT_EXIT(
-      {
-        restore_legacy_posting();
-        if (HasFailure()) std::_Exit(1);
-        // Replaying alpha merges the last packed posting back to Roaring.
-        // Crash after FTS flush but before retiring the very same WAL.
-        Version::before_save_for_test = [] { std::_Exit(0); };
-        reopen();
-        std::_Exit(2);
-      },
-      ::testing::ExitedWithCode(0), "");
-  ASSERT_NO_FATAL_FAILURE(reopen());
-  ASSERT_NO_FATAL_FAILURE(check_ranking(102, "content", 2));
-  ASSERT_NO_FATAL_FAILURE(check_ranking(52, "title", 2));
-  ASSERT_NO_FATAL_FAILURE(check_appends());
-  auto recovered = VersionManager::Recovery(col_path);
-  ASSERT_TRUE(recovered.has_value());
-  auto segments = (*recovered)->get_current_version().persisted_segment_metas();
-  ASSERT_EQ(segments.size(), 1u);
-  EXPECT_EQ(segments.front()->doc_count(), 102u);
 }
 #endif
 

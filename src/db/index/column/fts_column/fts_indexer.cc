@@ -126,17 +126,6 @@ fts::FtsColumnIndexerPtr FtsIndexer::get(const std::string &field_name) const {
   return it != indexers_.end() ? it->second : nullptr;
 }
 
-Status FtsIndexer::prepare_wal_replay() {
-  if (!requires_writer_switch()) return Status::OK();
-  // A legacy writer can replay the same WAL into every field, including
-  // those whose postings were still entirely Roaring when sealing stopped.
-  for (const auto &[name, indexer] : indexers_) {
-    auto ret = indexer->prepare_legacy_replay();
-    if (!ret) return ret.error();
-  }
-  return Status::OK();
-}
-
 Status FtsIndexer::flush() {
   for (const auto &[name, indexer] : indexers_) {
     auto ret = indexer->flush();

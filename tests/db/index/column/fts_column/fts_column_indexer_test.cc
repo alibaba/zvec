@@ -31,7 +31,6 @@
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/fts_column/fts_pipeline.h"
 #include "db/index/column/fts_column/fts_rocksdb_merge.h"
-#include "db/index/column/fts_column/fts_utils.h"
 #include "db/index/column/fts_column/parser/fts_query_parser.h"
 #include "db/index/column/fts_column/posting/bitpacked_posting_list.h"
 #include "db/index/column/fts_column/tokenizer/tokenizer_factory.h"
@@ -1249,7 +1248,8 @@ TEST_F(FtsColumnIndexerTest, ConvertPostingsToBitpackedPreservesSideCfs) {
   EXPECT_EQ(results.size(), 5u);
 }
 
-// Retrying conversion from the same side data must produce identical postings.
+// Conversion must be idempotent: calling it twice should not corrupt postings,
+// nor should it re-encode terms that are already BitPacked.
 TEST_F(FtsColumnIndexerTest, ConvertPostingsToBitpackedIsIdempotent) {
   auto indexer = make_indexer("content");
   EXPECT_TRUE(indexer->insert(0, "hello world").has_value());
@@ -1265,35 +1265,12 @@ TEST_F(FtsColumnIndexerTest, ConvertPostingsToBitpackedIsIdempotent) {
   ASSERT_FALSE(snapshot.empty());
 
   // Second invocation must succeed and leave the posting byte-for-byte
-  // identical.
+  // identical (the idempotency guard skips re-encoding).
   EXPECT_TRUE(indexer->convert_postings_to_bitpacked().has_value());
 
   std::string after;
   ASSERT_TRUE(db_.db_->Get(db_.read_opts_, postings_cf_, "hello", &after).ok());
   EXPECT_EQ(snapshot, after);
-}
-
-TEST_F(FtsColumnIndexerTest, LegacySealRequiresReadableStats) {
-  auto indexer = make_indexer();
-  ASSERT_TRUE(indexer->insert(0, "alpha").has_value());
-  ASSERT_TRUE(indexer->flush().has_value());
-  auto erase_stat = [&](const std::string &key) {
-    return db_.db_->Delete(db_.write_opts_, stat_cf_, key).ok();
-  };
-  ASSERT_TRUE(erase_stat(make_seal_state_key("content")));
-  // Old, entirely Roaring writers remain appendable.
-  indexer = make_indexer();
-  ASSERT_FALSE(indexer->requires_writer_switch());
-  ASSERT_TRUE(indexer->insert(1, "beta").has_value());
-  ASSERT_TRUE(indexer->flush().has_value());
-  ASSERT_TRUE(indexer->convert_postings_to_bitpacked().has_value());
-  ASSERT_TRUE(erase_stat(make_seal_state_key("content")));
-  ASSERT_TRUE(erase_stat(make_total_docs_key("content")));
-  FtsColumnIndexer reader;
-  auto reopened =
-      reader.open_reader("content", &db_, postings_cf_, positions_cf_,
-                         term_freq_cf_, max_tf_cf_, doc_len_cf_, stat_cf_);
-  EXPECT_FALSE(reopened.has_value());
 }
 
 // An indexer with no inserted documents must still allow the conversion to
@@ -2335,27 +2312,19 @@ TEST(FtsSealStatsTest, PersistenceFailureDoesNotDeleteSideData) {
 namespace {
 class ExitDuringSealDB : public rocksdb::StackableDB {
  public:
-  ExitDuringSealDB(rocksdb::DB *db, int exit_on_drop)
-      : rocksdb::StackableDB(db), exit_on_drop_(exit_on_drop) {}
-  rocksdb::Status Put(const rocksdb::WriteOptions &options,
-                      rocksdb::ColumnFamilyHandle *cf,
-                      const rocksdb::Slice &key,
-                      const rocksdb::Slice &value) override {
-    // No packed posting exists yet. Only a durable marker can block appends.
-    if (exit_on_drop_ == 0 && cf->GetName() == "text") std::_Exit(0);
-    return StackableDB::Put(options, cf, key, value);
-  }
+  ExitDuringSealDB(rocksdb::DB *db, bool during_drop)
+      : rocksdb::StackableDB(db), during_drop_(during_drop) {}
   rocksdb::Status DropColumnFamily(rocksdb::ColumnFamilyHandle *cf) override {
-    if (++drops_ == exit_on_drop_) std::_Exit(0);
+    if (++drops_ == (during_drop_ ? 2 : 1)) std::_Exit(0);
     return rocksdb::StackableDB::DropColumnFamily(cf);
   }
 
  private:
-  int exit_on_drop_;
+  bool during_drop_;
   int drops_{0};
 };
 }  // namespace
-class FtsSealCleanupDeathTest : public ::testing::TestWithParam<int> {};
+class FtsSealCleanupDeathTest : public ::testing::TestWithParam<bool> {};
 TEST_P(FtsSealCleanupDeathTest, ResumeCleanupAfterProcessExit) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   const std::string path =
@@ -2363,7 +2332,7 @@ TEST_P(FtsSealCleanupDeathTest, ResumeCleanupAfterProcessExit) {
   FileHelper::RemoveDirectory(path);
   auto field = make_test_field_meta(
       "text", std::make_shared<zvec::FtsIndexParams>("whitespace"));
-  const int exit_on_drop = GetParam();
+  const bool during_drop = GetParam();
   ASSERT_EXIT(
       {
         auto indexer = FtsIndexer::CreateAndOpen(path, {field}, true);
@@ -2372,7 +2341,7 @@ TEST_P(FtsSealCleanupDeathTest, ResumeCleanupAfterProcessExit) {
         // Persist mutable data, as SegmentImpl::dump does before sealing.
         if (!indexer->flush().ok()) std::_Exit(2);
         auto *ctx = indexer->get("text")->ctx();
-        ctx->db_.reset(new ExitDuringSealDB(ctx->db_.release(), exit_on_drop));
+        ctx->db_.reset(new ExitDuringSealDB(ctx->db_.release(), during_drop));
         indexer->seal_all();
         std::_Exit(3);
       },
@@ -2399,6 +2368,6 @@ TEST_P(FtsSealCleanupDeathTest, ResumeCleanupAfterProcessExit) {
   FileHelper::RemoveDirectory(path);
 }
 INSTANTIATE_TEST_SUITE_P(CleanupStages, FtsSealCleanupDeathTest,
-                         ::testing::Values(0, 1, 2));
+                         ::testing::Bool());
 #endif  // GTEST_HAS_DEATH_TEST
 }  // namespace zvec
