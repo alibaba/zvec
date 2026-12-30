@@ -153,6 +153,8 @@ class InvertedRangeCacheTest : public testing::Test {
 
 
   void reopen(bool fail_terms = false) {
+    const bool expect_term_iter =
+        column_->is_sealed() && column_->supports_term_bounds();
     column_.reset();
     if (!context_.read_only()) {
       ASSERT_TRUE(context_.flush().ok());
@@ -172,8 +174,7 @@ class InvertedRangeCacheTest : public testing::Test {
                                                    context_, true);
     ASSERT_NE(column_, nullptr);
     EXPECT_EQ(reader->range_iters.load(), 0);
-    EXPECT_EQ(reader->term_iters.load(),
-              column_->supports_term_bounds() ? 1u : 0u);
+    EXPECT_EQ(reader->term_iters.load(), expect_term_iter ? 1u : 0u);
   }
 
 
