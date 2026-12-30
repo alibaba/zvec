@@ -32,6 +32,7 @@
 #include "db/index/column/vector_column/vector_index_results.h"
 #include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/group_key_reader.h"
+#include "db/sqlengine/executor/query_buffer.h"
 #include "db/sqlengine/executor/scalar_scan.h"
 #include "db/sqlengine/executor/segment_planner.h"
 #include "db/sqlengine/executor/topk_candidates.h"
@@ -218,10 +219,7 @@ Result<IndexResults::Ptr> NativeExecutor::recall_vector(
 
   IndexFilter::Ptr live_deletion;
   if (doc_filter) {
-    auto brute_force_keys = doc_filter->get_bf_by_keys_and_update(bf_ratio);
-    if (brute_force_keys) {
-      query_params.bf_pks.emplace_back(std::move(brute_force_keys.value()));
-    }
+    query_params.candidate_keys = doc_filter->take_bf_keys();
     // Set filter after brute force check so unfiltered fast paths stay nullptr.
     query_params.filter = doc_filter->empty() ? nullptr : doc_filter.get();
   } else {
@@ -291,18 +289,20 @@ Result<IndexResults::Ptr> NativeExecutor::recall_fts(
   const float bf_ratio =
       GlobalConfig::Instance().fts_brute_force_by_keys_ratio();
   if (doc_filter) {
-    auto filter_status = doc_filter->compute_filter(bf_ratio);
+    auto filter_status =
+        doc_filter->compute_filter(bf_ratio, QueryKeys::Admission::kOptional);
     if (!filter_status.ok()) {
       return tl::make_unexpected(filter_status);
     }
   }
 
+  // Keep the reservation alive until params and its borrowed iterators die.
+  std::shared_ptr<QueryKeys> keys;
   fts::FtsQueryParams params;
   params.topk = query_info->query_topn();
   if (doc_filter) {
-    if (auto bf_keys = doc_filter->get_bf_by_keys_and_update(bf_ratio)) {
-      params.candidate_ids = std::move(bf_keys.value());
-    }
+    keys = doc_filter->take_bf_keys();
+    if (keys) params.candidate_ids = std::move(keys->ids);
     params.filter = doc_filter->empty() ? nullptr : doc_filter;
   } else {
     // Re-check deletion state at execution time for concurrent first delete.
@@ -350,10 +350,11 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
     return DocPtrList{};
   }
 
+  const bool budgeted = any_buffered_segment(segments);
   // Single-segment fast path: inline synchronous execution, no heap merge.
   if (segments.size() == 1) {
-    std::vector<int> rows;
-    std::vector<float> scores;
+    QueryBuffer<int> rows(budgeted);
+    QueryBuffer<float> scores(budgeted);
     try {
       auto res = tasks[0]();
       tasks[0] = nullptr;
@@ -378,24 +379,28 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
           return tl::make_unexpected(
               Status::InvalidArgument("Local row ID overflow"));
         }
-        rows.push_back(static_cast<int>(row));
-        scores.push_back(iter->score());
+        rows.prepare_append(1);
+        scores.prepare_append(1);
+        rows.values.push_back(static_cast<int>(row));
+        scores.values.push_back(iter->score());
       }
     } catch (const std::bad_alloc &) {
       return tl::make_unexpected(
           Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
     }
-    if (rows.empty()) {
+    const auto count = rows.values.size();
+    if (count == 0) {
       return DocPtrList{};
     }
-    DocPtrList docs(rows.size());
-    std::vector<Doc *> doc_ptrs(rows.size());
-    for (size_t i = 0; i < rows.size(); ++i) {
+    QueryBuffer<Doc *> doc_ptrs(budgeted, count);
+    DocPtrList docs(count);
+    for (size_t i = 0; i < count; ++i) {
       docs[i] = std::make_shared<Doc>();
-      doc_ptrs[i] = docs[i].get();
+      doc_ptrs.values[i] = docs[i].get();
     }
     auto s = DocMaterializer::materialize_single_segment(
-        *segments[0], output_info, rows, scores.data(), doc_ptrs.data());
+        *segments[0], output_info, rows.values, scores.values.data(),
+        doc_ptrs.values.data());
     if (!s.ok()) {
       return tl::make_unexpected(s);
     }
@@ -403,10 +408,7 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
   }
 
   // Multi-segment bounded-window recall + global TopKCandidates heap.
-  // Map allocation failures during recall, iterator creation, and heap growth
-  // to RESOURCE_EXHAUSTED (matching legacy TopKMergeNode), while leaving
-  // downstream materialization bad_alloc mapped to INTERNAL_ERROR below.
-  TopKCandidates candidates(topn, descending);
+  TopKCandidates candidates(topn, descending, budgeted);
   try {
     auto status = run_bounded_recall_windows(
         tasks, pool, [&](size_t segment, IndexResults &results) -> Status {
@@ -438,22 +440,26 @@ Result<DocPtrList> NativeExecutor::execute_ranked_tasks(
     return DocPtrList{};
   }
 
-  DocPtrList docs(winners.size());
-  std::vector<Doc *> doc_ptrs(winners.size());
-  std::vector<RowTarget> targets;
+  QueryBuffer<Doc *> doc_ptrs(budgeted, winners.size());
+  QueryBuffer<RowTarget> targets(budgeted);
   targets.reserve(winners.size());
+  DocPtrList docs(winners.size());
   for (size_t i = 0; i < winners.size(); ++i) {
     docs[i] = std::make_shared<Doc>();
-    doc_ptrs[i] = docs[i].get();
-    targets.push_back(
+    doc_ptrs.values[i] = docs[i].get();
+    targets.values.push_back(
         RowTarget{winners[i].segment, winners[i].row, winners[i].score, i});
   }
-  auto ms = DocMaterializer::materialize(segments, output_info, targets, true,
-                                         doc_ptrs.data());
+  candidates.release();
+  auto ms = DocMaterializer::materialize(segments, output_info, targets.values,
+                                         true, doc_ptrs.values.data());
   if (!ms.ok()) {
     return tl::make_unexpected(ms);
   }
   return docs;
+} catch (const QueryBufferAllocationError &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(Status(StatusCode::INTERNAL_ERROR, std::string{}));
 } catch (const std::exception &error) {
@@ -611,25 +617,30 @@ Result<GroupResults> NativeExecutor::execute_group_by(
     result.emplace_back(std::move(gr));
   }
 
-  std::vector<Doc *> out_doc_ptrs;
-  std::vector<RowTarget> targets;
+  const bool budgeted = any_buffered_segment(segments);
+  QueryBuffer<Doc *> out_doc_ptrs(budgeted);
+  QueryBuffer<RowTarget> targets(budgeted);
   out_doc_ptrs.reserve(total_docs);
   targets.reserve(total_docs);
   for (size_t gi = 0; gi < groups.size(); ++gi) {
     for (size_t di = 0; di < groups[gi].docs.size(); ++di) {
       const auto &rd = groups[gi].docs[di];
-      const size_t out_idx = out_doc_ptrs.size();
-      out_doc_ptrs.push_back(&result[gi].docs_[di]);
-      targets.push_back(RowTarget{rd.segment, rd.row, rd.score, out_idx});
+      const size_t out_idx = out_doc_ptrs.values.size();
+      out_doc_ptrs.values.push_back(&result[gi].docs_[di]);
+      targets.values.push_back(
+          RowTarget{rd.segment, rd.row, rd.score, out_idx});
     }
   }
 
-  auto ms = DocMaterializer::materialize(segments, *query_info, targets, true,
-                                         out_doc_ptrs.data());
+  auto ms = DocMaterializer::materialize(segments, *query_info, targets.values,
+                                         true, out_doc_ptrs.values.data());
   if (!ms.ok()) {
     return tl::make_unexpected(ms);
   }
   return result;
+} catch (const QueryBufferAllocationError &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(Status(StatusCode::INTERNAL_ERROR, std::string{}));
 } catch (const std::exception &error) {

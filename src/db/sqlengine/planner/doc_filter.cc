@@ -14,6 +14,7 @@
 
 #include "db/sqlengine/planner/doc_filter.h"
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <new>
 #include <vector>
@@ -21,12 +22,75 @@
 #include <arrow/compute/api.h>
 #include <arrow/scalar.h>
 #include <zvec/ailego/logger/logger.h>
+#include "db/index/segment/cached_forward_columns.h"
 #include "db/sqlengine/executor/filter_expr_builder.h"
 #include "db/sqlengine/executor/forward_candidate_filter.h"
 #include "db/sqlengine/planner/invert_search.h"
 
 namespace zvec::sqlengine {
 namespace {
+
+// No allocation while a cached column is pinned. Unsupported expressions
+// or layouts retain the existing Arrow Compute path.
+template <typename Type>
+bool compact_integer(const arrow::Array &values, const arrow::Scalar &literal,
+                     const std::string &name, std::vector<uint64_t> &ids,
+                     size_t *written) {
+  const auto &array = static_cast<const arrow::NumericArray<Type> &>(values);
+  const auto rhs =
+      static_cast<const arrow::NumericScalar<Type> &>(literal).value;
+  const auto compact = [&](auto compare) {
+    for (uint64_t id : ids) {
+      if (array.IsValid(id) && compare(array.Value(id), rhs)) {
+        ids[(*written)++] = id;
+      }
+    }
+    return true;
+  };
+  if (name == "less") return compact(std::less<>{});
+  if (name == "greater") return compact(std::greater<>{});
+  if (name == "less_equal") return compact(std::less_equal<>{});
+  if (name == "greater_equal") return compact(std::greater_equal<>{});
+  if (name == "equal") return compact(std::equal_to<>{});
+  if (name == "not_equal") return compact(std::not_equal_to<>{});
+  return false;
+}
+
+bool try_cached_filter(const Segment &segment,
+                       const ArrowFilterBindState &state,
+                       std::vector<uint64_t> &ids, size_t *written) {
+  if (ids.size() > kMaxBfFetchBatchRows || !state.bound ||
+      !state.bound_schema || state.bound_schema->num_fields() != 1)
+    return false;
+  const auto *call = state.bound->call();
+  if (!call || call->arguments.size() != 2 || call->options) return false;
+  const auto *field = call->arguments[0].parameter();
+  const auto *value = call->arguments[1].literal();
+  if (!field || field->indices.size() != 1 || field->indices[0] != 0 ||
+      !value || !value->is_scalar())
+    return false;
+  const auto &scalar = *value->scalar();
+  if (!scalar.is_valid ||
+      !scalar.type->Equals(state.bound_schema->field(0)->type()))
+    return false;
+  CachedForwardColumns pinned;
+  if (!segment.try_pin_forward(*state.bound_schema, &pinned)) return false;
+  const auto &array = pinned.column(0);
+  for (uint64_t id : ids) {
+    if (id >= static_cast<uint64_t>(array.length())) return false;
+  }
+  const auto &name = call->function_name;
+  switch (array.type_id()) {
+    case arrow::Type::INT32:
+      return compact_integer<arrow::Int32Type>(array, scalar, name, ids,
+                                               written);
+    case arrow::Type::INT64:
+      return compact_integer<arrow::Int64Type>(array, scalar, name, ids,
+                                               written);
+    default:
+      return false;
+  }
+}
 
 arrow::Result<row_interpreter::ColumnBinding::Ptr> BindForwardColumn(
     const ForwardColumn::Ptr &column) {
@@ -116,7 +180,7 @@ void DocFilter::reset_state() {
   sealed_deletion_.reset();
   has_static_mask_ = false;
   invert_bounded_by_static_mask_ = false;
-  static_mask_.clear_all();
+  static_mask_.release();
   all_filtered_ = false;
   precomputed_bf_keys_.reset();
   forward_satisfied_in_bf_ = false;
@@ -138,30 +202,43 @@ void DocFilter::attach_invert_lookup() {
   }
 }
 
-std::optional<std::vector<uint32_t>> DocFilter::try_extract_bf_ids(
-    uint64_t doc_count, float ratio) {
-  if (!invert_result_ || ratio < 0.0f) {
-    return std::nullopt;
+std::shared_ptr<QueryKeys> DocFilter::try_extract_bf_ids(
+    uint64_t doc_count, size_t match_count, float ratio,
+    QueryKeys::Admission admission) {
+  if (ratio < 0.0f || match_count > static_cast<uint64_t>(doc_count * ratio)) {
+    return nullptr;
   }
-  const uint64_t bf_threshold = static_cast<uint64_t>(doc_count * ratio);
-  const size_t match_count = invert_result_->count();
-  if (match_count > bf_threshold) {
-    LOG_DEBUG(
-        "Not use brute force by keys, doc_count[%zu] invert_result_count[%zu] "
-        "ratio[%.4f]",
-        static_cast<size_t>(doc_count), match_count, ratio);
-    return std::nullopt;
+
+  std::shared_ptr<QueryKeys> keys;
+  try {
+    keys = std::make_shared<QueryKeys>(
+        match_count, segment_->uses_buffer_storage(), admission);
+  } catch (const std::bad_alloc &) {
+    // Only enumeration is optional. Keep the original bitmap alive for FTS.
+    if (admission == QueryKeys::Admission::kOptional &&
+        invert_result_->roaring_bitmap()) {
+      return nullptr;
+    }
+    throw;
   }
-  std::vector<uint32_t> ids;
-  invert_result_->extract_ids(&ids);
-  invert_roaring_ = nullptr;
-  invert_filter_.reset();
+
+  auto append = [&](uint64_t id) {
+    if (keys->ids.size() >= match_count) return false;
+    keys->ids.push_back(id);
+    return true;
+  };
+  if (invert_result_->roaring_bitmap()) {
+    if (!invert_result_->visit_bitmap_ids(append)) throw std::bad_alloc();
+  } else {
+    auto iter = invert_result_->create_iterator();
+    if (!iter) throw std::bad_alloc();
+    for (; iter->valid(); iter->next()) {
+      if (!append(iter->doc_id())) throw std::bad_alloc();
+    }
+  }
+  if (keys->ids.size() != match_count) throw std::bad_alloc();
   invert_result_.reset();
-  LOG_INFO(
-      "Use brute force by keys, doc_count[%zu] invert_result_count[%zu] "
-      "ratio[%.4f]",
-      static_cast<size_t>(doc_count), match_count, ratio);
-  return ids;
+  return keys;
 }
 
 void DocFilter::record_callback_error(const Status &status) const {
@@ -225,7 +302,8 @@ bool DocFilter::handle_out_of_bitmap_row(uint64_t id) const {
   return true;
 }
 
-Status DocFilter::prepare_per_candidate_forward(bool with_deletion) {
+Status DocFilter::prepare_per_candidate_forward(
+    bool with_deletion, ArrowFilterBindState *bind_state) {
   const auto &columns = query_info_->get_forward_filter_field_names();
   auto prepared = segment_->prepare_forward_read(columns, with_deletion);
   if (!prepared.ok()) {
@@ -244,8 +322,10 @@ Status DocFilter::prepare_per_candidate_forward(bool with_deletion) {
     LOG_DEBUG("Forward filter locked fetch: segment[%d] rows[%zu]",
               segment_->id(), static_cast<size_t>(forward_rows_));
   }
+  arrow::compute::ExecContext exec_ctx(segment_->query_memory_pool());
   auto bound_res =
       bind_bool_filter_expr(*forward_filter_expr_, *state.schema,
+                            bind_state ? &bind_state->exec_ctx : &exec_ctx,
                             "Bind forward filter expression failed: ");
   if (!bound_res.has_value()) {
     return bound_res.error();
@@ -259,7 +339,12 @@ Status DocFilter::prepare_per_candidate_forward(bool with_deletion) {
     }
     interpreted_predicate_ = compiled.MoveValueUnsafe();
   }
-  bound_forward_filter_ = std::move(bound);
+  if (bind_state && !forward_view_) {
+    bind_state->bound_schema = std::move(state.schema);
+    bind_state->bound = std::move(bound);
+  } else {
+    bound_forward_filter_ = std::move(bound);
+  }
   per_candidate_active_ = true;
   forward_prepared_ = true;
   LOG_DEBUG("Forward filter evaluator: segment[%d] backend[%s]", segment_->id(),
@@ -267,19 +352,19 @@ Status DocFilter::prepare_per_candidate_forward(bool with_deletion) {
   return Status::OK();
 }
 
-Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
+Status DocFilter::filter_bf_candidates(std::vector<uint64_t> &ids,
                                        bool with_deletion,
-                                       size_t validated_doc_count,
-                                       std::vector<uint64_t> *surviving) {
+                                       size_t validated_doc_count) {
   // Evaluate forward filter only on these H BF candidates instead of scanning
   // all N segment rows, propagating any fetch/evaluation errors cleanly.
-  auto s = prepare_per_candidate_forward(with_deletion);
+  ArrowFilterBindState arrow_bind_state(*segment_);
+  auto s = prepare_per_candidate_forward(with_deletion, &arrow_bind_state);
   if (!s.ok()) {
     return s;
   }
   if ((interpreted_predicate_ || forward_view_) &&
       !(validated_doc_count > 0 && forward_rows_ >= validated_doc_count)) {
-    for (uint32_t id : ids) {
+    for (uint64_t id : ids) {
       if (id >= forward_rows_) {
         return Status::InternalError(
             "Inverted candidate row ID out of range: id=", id,
@@ -288,26 +373,28 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
     }
   }
 
-  surviving->reserve(std::min(ids.size(), kMaxBfFetchBatchRows));
+  // Each batch is read before its matches overwrite the consumed prefix.
+  // Keep charging the original capacity until the keys are destroyed.
+  size_t written = 0;
   if (interpreted_predicate_) {
     match_ids_with_compiled_predicate(
         *interpreted_predicate_,
         [&](auto &&emit) {
-          for (uint32_t id : ids) {
+          for (uint64_t id : ids) {
             emit(id);
           }
         },
-        [&](uint64_t id) { surviving->push_back(id); });
+        [&](uint64_t id) { ids[written++] = id; });
   } else if (forward_view_) {
     constexpr size_t kSmallBfScalarLimit = 16;
     if (ids.size() <= kSmallBfScalarLimit) {
-      for (uint32_t id : ids) {
+      for (uint64_t id : ids) {
         auto matched = is_matched_by_forward_filter(id);
         if (!matched.has_value()) {
           return matched.error();
         }
         if (matched.value()) {
-          surviving->push_back(id);
+          ids[written++] = id;
         }
       }
     } else {
@@ -315,23 +402,26 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
                              ? *bound_forward_filter_
                              : *forward_filter_expr_;
       auto bs = filter_candidates_via_forward_view(*forward_view_, expr, ids,
-                                                   surviving);
+                                                   &written, arrow_bind_state);
       if (!bs.ok()) {
         return bs;
       }
     }
-  } else {
+  } else if (!segment_->uses_buffer_storage() ||
+             !try_cached_filter(*segment_, arrow_bind_state, ids, &written)) {
     // Writing / Parquet fallback: convert and batch-fetch candidate rows in
     // chunks bounded by kMaxBfFetchBatchRows while reusing Arrow expression
     // binding and adaptive byte-budget / retry state across batches.
     const auto &filter_cols = query_info_->get_forward_filter_field_names();
     const size_t initial_cap = std::min(ids.size(), kMaxBfFetchBatchRows);
+    ailego::MemoryReservation input_memory;
     std::vector<int> batch_ids;
-    batch_ids.reserve(initial_cap);
-    std::vector<int> batch_matched;
-    batch_matched.reserve(initial_cap);
+    if (segment_->uses_buffer_storage()) {
+      ailego::ReserveVectorCapacity(batch_ids, input_memory, initial_cap);
+    } else {
+      batch_ids.reserve(initial_cap);
+    }
     size_t byte_budget_row_cap = kMaxBfFetchBatchRows;
-    ArrowFilterBindState arrow_bind_state;
 
     for (size_t off = 0; off < ids.size();) {
       const size_t chunk = std::min<size_t>(
@@ -342,16 +432,16 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
       for (size_t i = 0; i < chunk; ++i) {
         batch_ids[i] = static_cast<int>(ids[off + i]);
       }
-      batch_matched.clear();
+      size_t matched = 0;
       auto bs = filter_candidates_via_arrow_fetch(
           *segment_, filter_cols, *forward_filter_expr_, batch_ids, chunk,
-          kMaxBfFetchBatchRows, &byte_budget_row_cap, &arrow_bind_state,
-          &batch_matched);
+          kMaxBfFetchBatchRows, &byte_budget_row_cap, arrow_bind_state,
+          &matched);
       if (!bs.ok()) {
         return bs;
       }
-      for (int row : batch_matched) {
-        surviving->push_back(static_cast<uint64_t>(row));
+      for (size_t i = 0; i < matched; ++i) {
+        ids[written++] = static_cast<uint64_t>(batch_ids[i]);
       }
       off += chunk;
     }
@@ -365,7 +455,8 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
   bound_forward_filter_.reset();
   forward_rows_ = 0;
   forward_satisfied_in_bf_ = true;
-  if (surviving->empty()) {
+  ids.resize(written);
+  if (ids.empty()) {
     all_filtered_ = true;
   }
   return Status::OK();
@@ -373,9 +464,11 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
 
 Status DocFilter::evaluate_precomputed_via_arrow() {
   const auto &columns = query_info_->get_forward_filter_field_names();
+  arrow::compute::ExecContext exec_ctx(segment_->query_memory_pool());
   // Pure constant forward predicates need no column scan.
   if (columns.empty()) {
-    auto matched = FilterExprBuilder::EvalConstantBool(*forward_filter_expr_);
+    auto matched =
+        FilterExprBuilder::EvalConstantBool(*forward_filter_expr_, &exec_ctx);
     if (!matched.has_value()) {
       return matched.error();
     }
@@ -390,7 +483,7 @@ Status DocFilter::evaluate_precomputed_via_arrow() {
     return Status::InternalError("Scan forward filter columns failed");
   }
   auto bound_res =
-      bind_bool_filter_expr(*forward_filter_expr_, *reader->schema(),
+      bind_bool_filter_expr(*forward_filter_expr_, *reader->schema(), &exec_ctx,
                             "Bind forward filter expression failed: ",
                             "Filter bitmap is not boolean type");
   if (!bound_res.has_value()) {
@@ -401,7 +494,6 @@ Status DocFilter::evaluate_precomputed_via_arrow() {
       invert_result_ ? invert_result_->roaring_bitmap() : nullptr;
 
   static_mask_.clear_all();
-  arrow::compute::ExecContext exec_ctx(arrow::default_memory_pool());
   std::shared_ptr<arrow::RecordBatch> batch;
   uint64_t base_row = 0;
   while (true) {
@@ -492,10 +584,11 @@ Status DocFilter::prepare_precomputed_forward(bool with_deletion,
       auto state = prepared.MoveValueUnsafe();
       const uint64_t total_rows = state.num_rows;
       if (total_rows > 0 && invert_result_->count() * 32 < total_rows) {
-        auto bound_res =
-            bind_bool_filter_expr(*forward_filter_expr_, *state.schema,
-                                  "Bind forward filter expression failed: ",
-                                  "Filter bitmap is not boolean type");
+        arrow::compute::ExecContext exec_ctx(segment_->query_memory_pool());
+        auto bound_res = bind_bool_filter_expr(
+            *forward_filter_expr_, *state.schema, &exec_ctx,
+            "Bind forward filter expression failed: ",
+            "Filter bitmap is not boolean type");
         if (!bound_res.has_value()) {
           return bound_res.error();
         }
@@ -558,7 +651,8 @@ Status DocFilter::prepare_precomputed_forward(bool with_deletion,
   return evaluate_precomputed_via_arrow();
 }
 
-Status DocFilter::compute_filter(float bf_ratio) {
+Status DocFilter::compute_filter(float bf_ratio,
+                                 QueryKeys::Admission admission) try {
   reset_state();
 
   size_t validated_doc_count = 0;
@@ -566,19 +660,19 @@ Status DocFilter::compute_filter(float bf_ratio) {
     InvertSearch search(segment_.get());
     auto invert_res = search.exec_invert_cond_tree(invert_cond_.get());
     if (!invert_res) {
+      if (invert_res.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+        return invert_res.error();
+      }
       return Status::InternalError("Execute invert search failed: ",
                                    invert_res.error().message());
     }
     invert_result_ = invert_res.value();
 
     // Zero inverted hits: short-circuit before scanning forward columns.
-    if (invert_result_->count() == 0) {
+    const size_t match_count = invert_result_->count();
+    if (match_count == 0) {
       all_filtered_ = true;
-      if (bf_ratio >= 0.0f) {
-        // Preserve empty-vector BF contract for FTS/Vector when 0 <= threshold.
-        precomputed_bf_keys_.emplace();
-        invert_result_.reset();
-      }
+      invert_result_.reset();
       return Status::OK();
     }
 
@@ -597,22 +691,22 @@ Status DocFilter::compute_filter(float bf_ratio) {
     // Early original-inverted BF routing check: preserve the exact original
     // threshold decision (invert_result->count() <= doc_count * bf_ratio), but
     // avoid scanning all N segment rows when only H sparse BF candidates exist.
-    if (auto bf_ids = try_extract_bf_ids(doc_count, bf_ratio)) {
+    if (auto keys =
+            try_extract_bf_ids(doc_count, match_count, bf_ratio, admission)) {
       if (forward_mode_ == ForwardFilterMode::kPrecomputed &&
           forward_filter_expr_) {
-        std::vector<uint64_t> surviving;
-        auto s = filter_bf_candidates(*bf_ids, has_live_deletions(),
-                                      validated_doc_count, &surviving);
+        auto s = filter_bf_candidates(keys->ids, has_live_deletions(),
+                                      validated_doc_count);
         if (!s.ok()) {
           return s;
         }
-        precomputed_bf_keys_ = std::move(surviving);
+        precomputed_bf_keys_ = std::move(keys);
         if (!all_filtered_) {
           refresh_live_deletion();
         }
         return Status::OK();
       }
-      precomputed_bf_keys_.emplace(bf_ids->begin(), bf_ids->end());
+      precomputed_bf_keys_ = std::move(keys);
     } else {
       attach_invert_lookup();
     }
@@ -642,6 +736,8 @@ Status DocFilter::compute_filter(float bf_ratio) {
     refresh_live_deletion();
   }
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
 bool DocFilter::empty() const {
@@ -694,26 +790,12 @@ bool DocFilter::is_filtered(uint64_t id) const {
   return false;
 }
 
-std::optional<std::vector<uint64_t>> DocFilter::get_bf_by_keys_and_update(
-    float ratio) {
+std::shared_ptr<QueryKeys> DocFilter::take_bf_keys() {
   if (all_filtered_) {
     precomputed_bf_keys_.reset();
-    return std::vector<uint64_t>{};
+    return std::make_shared<QueryKeys>(0, segment_->uses_buffer_storage());
   }
-  if (precomputed_bf_keys_.has_value()) {
-    auto out = std::move(precomputed_bf_keys_);
-    precomputed_bf_keys_.reset();
-    return out;
-  }
-  if (!invert_result_) {
-    return std::nullopt;
-  }
-  // Insert/flush() rewrite the block behind doc_count(), so read it locked.
-  auto ids = try_extract_bf_ids(segment_->doc_count_snapshot(), ratio);
-  if (!ids) {
-    return std::nullopt;
-  }
-  return std::vector<uint64_t>(ids->begin(), ids->end());
+  return std::move(precomputed_bf_keys_);
 }
 
 Result<bool> DocFilter::is_matched_by_forward_filter(uint64_t id) const {
@@ -752,8 +834,9 @@ Result<bool> DocFilter::is_matched_by_forward_filter(uint64_t id) const {
   }
   const auto &expr = bound_forward_filter_.has_value() ? *bound_forward_filter_
                                                        : *forward_filter_expr_;
+  arrow::compute::ExecContext exec_ctx(segment_->query_memory_pool());
   auto maybe_result =
-      arrow::compute::ExecuteScalarExpression(expr, *exec_batch);
+      arrow::compute::ExecuteScalarExpression(expr, *exec_batch, &exec_ctx);
   if (!maybe_result.ok()) {
     LOG_ERROR("Execute scalar expression failed, id[%zu] err[%s]", (size_t)id,
               maybe_result.status().ToString().c_str());

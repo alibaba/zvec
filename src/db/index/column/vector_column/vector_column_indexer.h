@@ -55,6 +55,10 @@ class VectorColumnIndexer {
  public:
   Status open(const vector_column_params::ReadOptions &read_options);
 
+  bool budget_query_keys() const {
+    return !read_options_.use_mmap || read_options_.buffered_segment;
+  }
+
   Status flush();
 
   // Close will call Flush()
@@ -135,6 +139,8 @@ class VectorColumnIndexer {
   // build proxima index
   Status create_proxima_index(
       const vector_column_params::ReadOptions &read_options);
+
+  vector_column_params::ReadOptions read_options_;
 
  protected:
   friend ProximaEngineHelper;

@@ -1404,11 +1404,11 @@ TEST(PlanLifetimeTest, DocFilterBfFallbackBacksOffOnArrowCapacityError) {
   for (size_t i = 2; i < seg->batch_sizes.size(); ++i) {
     EXPECT_LE(seg->batch_sizes[i], 32u);
   }
-  auto keys = df.get_bf_by_keys_and_update(1.0f);
-  ASSERT_TRUE(keys.has_value());
-  ASSERT_EQ(keys->size(), kTotal / 2);
-  for (size_t i = 0; i < keys->size(); ++i) {
-    EXPECT_EQ((*keys)[i], i * 2);
+  auto keys = df.take_bf_keys();
+  ASSERT_TRUE(keys);
+  ASSERT_EQ(keys->ids.size(), kTotal / 2);
+  for (size_t i = 0; i < keys->ids.size(); ++i) {
+    EXPECT_EQ(keys->ids[i], i * 2);
   }
 }
 
@@ -5344,9 +5344,9 @@ TEST(PlanLifetimeTest,
     DocFilter zero_df(seg, qinfo, std::move(zero_expr),
                       ForwardFilterMode::kPrecomputed);
     ASSERT_TRUE(zero_df.compute_filter(0.1f).ok());
-    auto zero_bf = zero_df.get_bf_by_keys_and_update(0.1f);
-    ASSERT_TRUE(zero_bf.has_value());
-    EXPECT_TRUE(zero_bf->empty());
+    auto zero_bf = zero_df.take_bf_keys();
+    ASSERT_TRUE(zero_bf);
+    EXPECT_TRUE(zero_bf->ids.empty());
 
     auto hit_expr = std::make_unique<arrow::compute::Expression>(
         arrow::compute::greater(arrow::compute::field_ref("id"),
@@ -5354,7 +5354,7 @@ TEST(PlanLifetimeTest,
     DocFilter hit_df(seg, qinfo, std::move(hit_expr),
                      ForwardFilterMode::kPrecomputed);
     ASSERT_TRUE(hit_df.compute_filter(0.1f).ok());
-    EXPECT_FALSE(hit_df.get_bf_by_keys_and_update(0.1f).has_value());
+    EXPECT_FALSE(hit_df.take_bf_keys());
   }
 
   // 2. Optimized FLAT: matching filter still validates refine scale and
@@ -5907,11 +5907,11 @@ TEST(PlanLifetimeTest, BfArrowFallbackBoundsBuffersAndReusesStateAcrossChunks) {
   DocFilter df(seg, qinfo, std::move(expr), ForwardFilterMode::kPrecomputed);
   ASSERT_TRUE(df.compute_filter(1.0f).ok());
 
-  auto bf_keys = df.get_bf_by_keys_and_update(1.0f);
-  ASSERT_TRUE(bf_keys.has_value());
-  ASSERT_EQ(bf_keys->size(), kBfCandidates / 3);
-  for (size_t i = 0; i < bf_keys->size(); ++i) {
-    EXPECT_EQ((*bf_keys)[i], i * 3);
+  auto bf_keys = df.take_bf_keys();
+  ASSERT_TRUE(bf_keys);
+  ASSERT_EQ(bf_keys->ids.size(), kBfCandidates / 3);
+  for (size_t i = 0; i < bf_keys->ids.size(); ++i) {
+    EXPECT_EQ(bf_keys->ids[i], i * 3);
   }
 
   // First outer chunk backs off 4096 -> 2048 -> 1024 (2 OOMs total); all
@@ -5973,16 +5973,18 @@ TEST(PlanLifetimeTest, HighDeletionHeavyBatchPreFiltersLiveRows) {
   auto batch =
       arrow::RecordBatch::Make(schema, kRows, {text_arr, extra_arr, num_arr});
 
+  arrow::compute::ExecContext exec_ctx(arrow::default_memory_pool());
   auto like_unbound =
       arrow::compute::call("match_like", {arrow::compute::field_ref("text")},
                            arrow::compute::MatchSubstringOptions("%needle%"));
-  auto like_bound = bind_bool_filter_expr(like_unbound, *schema).value();
+  auto like_bound =
+      bind_bool_filter_expr(like_unbound, *schema, &exec_ctx).value();
   auto num_unbound = arrow::compute::greater_equal(
       arrow::compute::field_ref("num"), arrow::compute::literal(100));
-  auto num_bound = bind_bool_filter_expr(num_unbound, *schema).value();
+  auto num_bound =
+      bind_bool_filter_expr(num_unbound, *schema, &exec_ctx).value();
 
-  arrow::compute::ExecContext exec_ctx(arrow::default_memory_pool());
-  std::vector<uint32_t> offsets;
+  FilterOffsets offsets{ailego::ConditionalBudgetedAllocator<uint32_t>(false)};
 
   // 100% deleted heavy STRING batch -> skipped cleanly via pre-filter.
   {
@@ -6002,7 +6004,8 @@ TEST(PlanLifetimeTest, HighDeletionHeavyBatchPreFiltersLiveRows) {
                                                &exec_ctx, &del, 4, &offsets)
                     .ok());
     EXPECT_EQ(del.collect_calls_, 1u);
-    EXPECT_EQ(offsets, (std::vector<uint32_t>{0, 20, 40, 60}));
+    EXPECT_EQ(std::vector<uint32_t>(offsets.begin(), offsets.end()),
+              (std::vector<uint32_t>{0, 20, 40, 60}));
   }
 
   // 50% deleted heavy STRING batch -> bounded collect aborts early & falls
@@ -6013,7 +6016,8 @@ TEST(PlanLifetimeTest, HighDeletionHeavyBatchPreFiltersLiveRows) {
                                                &exec_ctx, &del, 5, &offsets)
                     .ok());
     EXPECT_EQ(del.collect_calls_, 1u);
-    EXPECT_EQ(offsets, (std::vector<uint32_t>{0, 2, 4, 6, 8}));
+    EXPECT_EQ(std::vector<uint32_t>(offsets.begin(), offsets.end()),
+              (std::vector<uint32_t>{0, 2, 4, 6, 8}));
   }
 
   // 95% deleted pure INT32 batch -> skips heavy-column pre-filter entirely.
@@ -6023,7 +6027,8 @@ TEST(PlanLifetimeTest, HighDeletionHeavyBatchPreFiltersLiveRows) {
                                                &del, 10, &offsets)
                     .ok());
     EXPECT_EQ(del.collect_calls_, 0u);
-    EXPECT_EQ(offsets, (std::vector<uint32_t>{100, 120, 140, 160, 180}));
+    EXPECT_EQ(std::vector<uint32_t>(offsets.begin(), offsets.end()),
+              (std::vector<uint32_t>{100, 120, 140, 160, 180}));
   }
 
   // 2. End-to-end real Collection verification on BOTH sealed IPC

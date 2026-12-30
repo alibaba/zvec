@@ -31,6 +31,7 @@
 #include <gtest/gtest.h>
 #include <zvec/db/config.h>
 #include "db/common/file_helper.h"
+#include "db/index/segment/cached_forward_columns.h"
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/group_key_reader.h"
@@ -365,6 +366,31 @@ class ForwardFilterReadTest : public testing::TestWithParam<bool> {
   SegmentOptions options_{};
   Segment::Ptr segment_;
 };
+
+TEST_P(ForwardFilterReadTest, ResidentColumnsKeepRowsPinnedUntilRelease) {
+  ASSERT_NO_FATAL_FAILURE(create(24));
+  ASSERT_NO_FATAL_FAILURE(reopen_persisted());
+  const std::vector<std::string> fields{"i32", "i64"};
+  auto state = segment_->prepare_forward_read(fields, false);
+  ASSERT_TRUE(state.ok()) << state.status().ToString();
+  ASSERT_TRUE(segment_->fetch(fields, std::vector<int>{0, 2, 11}).ok());
+  CachedForwardColumns columns;
+  if (GetParam()) {
+    EXPECT_FALSE(segment_->try_pin_forward(*state->schema, &columns));
+    return;
+  }
+  ASSERT_TRUE(segment_->try_pin_forward(*state->schema, &columns));
+  // Recycling cannot invalidate a live resident view.
+  ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  EXPECT_TRUE(columns.column(0).IsNull(11));
+  EXPECT_EQ(2,
+            static_cast<const arrow::Int32Array &>(columns.column(0)).Value(2));
+  EXPECT_EQ(2,
+            static_cast<const arrow::Int64Array &>(columns.column(1)).Value(2));
+  auto changed = arrow::schema({arrow::field("i32", arrow::int64())});
+  CachedForwardColumns mismatch;
+  EXPECT_FALSE(segment_->try_pin_forward(*changed, &mismatch));
+}
 
 class IpcForwardFilterReadTest : public ForwardFilterReadTest {};
 
@@ -2660,13 +2686,13 @@ TEST_P(IpcForwardFilterReadTest,
       sqlengine::DocFilter filter(seg, qinfo, std::move(expr),
                                   sqlengine::ForwardFilterMode::kPrecomputed);
       ASSERT_TRUE(filter.compute_filter(1.0f).ok());
-      auto bf = filter.get_bf_by_keys_and_update(1.0f);
-      ASSERT_TRUE(bf.has_value());
+      auto bf = filter.take_bf_keys();
+      ASSERT_TRUE(bf);
       std::vector<uint64_t> expected;
       for (int i = 0; i < kTotal; ++i) {
         if (i % 3 == 0) expected.push_back(static_cast<uint64_t>(i));
       }
-      EXPECT_EQ(*bf, expected);
+      EXPECT_EQ(bf->ids, expected);
     }
 
     // Uncompilable ARRAY_INT32 contain_any across 4 chunks.
@@ -2685,15 +2711,15 @@ TEST_P(IpcForwardFilterReadTest,
       sqlengine::DocFilter filter(seg, qinfo, std::move(expr),
                                   sqlengine::ForwardFilterMode::kPrecomputed);
       ASSERT_TRUE(filter.compute_filter(1.0f).ok());
-      auto bf = filter.get_bf_by_keys_and_update(1.0f);
-      ASSERT_TRUE(bf.has_value());
+      auto bf = filter.take_bf_keys();
+      ASSERT_TRUE(bf);
       std::vector<uint64_t> expected;
       for (int i = 0; i < kTotal; ++i) {
         if ((i % 5) == 1 || ((i + 2) % 5) == 1) {
           expected.push_back(static_cast<uint64_t>(i));
         }
       }
-      EXPECT_EQ(*bf, expected);
+      EXPECT_EQ(bf->ids, expected);
     }
   }
 
@@ -2731,14 +2757,14 @@ TEST_P(IpcForwardFilterReadTest,
                                 sqlengine::ForwardFilterMode::kPrecomputed);
     auto st = filter.compute_filter(1.0f);
     ASSERT_TRUE(st.ok()) << st.message();
-    auto bf = filter.get_bf_by_keys_and_update(1.0f);
-    ASSERT_TRUE(bf.has_value());
+    auto bf = filter.take_bf_keys();
+    ASSERT_TRUE(bf);
     std::vector<uint64_t> expected;
     expected.reserve(kTotal / 2);
     for (int i = 0; i < kTotal; i += 2) {
       expected.push_back(static_cast<uint64_t>(i));
     }
-    EXPECT_EQ(*bf, expected);
+    EXPECT_EQ(bf->ids, expected);
   }
 
   // Part C: Virtual >2 GiB cross-chunk nested ARRAY_STRING (List<String>)
@@ -2780,14 +2806,14 @@ TEST_P(IpcForwardFilterReadTest,
                                 sqlengine::ForwardFilterMode::kPrecomputed);
     auto st = filter.compute_filter(1.0f);
     ASSERT_TRUE(st.ok()) << st.message();
-    auto bf = filter.get_bf_by_keys_and_update(1.0f);
-    ASSERT_TRUE(bf.has_value());
+    auto bf = filter.take_bf_keys();
+    ASSERT_TRUE(bf);
     std::vector<uint64_t> expected;
     expected.reserve(kTotal / 2);
     for (int i = 0; i < kTotal; i += 2) {
       expected.push_back(static_cast<uint64_t>(i));
     }
-    EXPECT_EQ(*bf, expected);
+    EXPECT_EQ(bf->ids, expected);
   }
 
   // Part D: Multi-column exact-64 MiB exhaustion edge case.
@@ -2841,13 +2867,13 @@ TEST_P(IpcForwardFilterReadTest,
                                 sqlengine::ForwardFilterMode::kPrecomputed);
     auto st = filter.compute_filter(1.0f);
     ASSERT_TRUE(st.ok()) << st.message();
-    auto bf = filter.get_bf_by_keys_and_update(1.0f);
-    ASSERT_TRUE(bf.has_value());
+    auto bf = filter.take_bf_keys();
+    ASSERT_TRUE(bf);
     std::vector<uint64_t> expected;
     for (int i = 0; i < kTotal; i += 2) {
       expected.push_back(static_cast<uint64_t>(i));
     }
-    EXPECT_EQ(*bf, expected);
+    EXPECT_EQ(bf->ids, expected);
   }
 
   // Part E: Single-chunk ARRAY_BOOL (64 rows x 1,048,576 bools = 8 MiB
@@ -3329,9 +3355,9 @@ TEST_P(ForwardFilterReadTest,
                             sqlengine::ForwardFilterMode::kPrecomputed);
     auto st = df.compute_filter(1.0f);
     ASSERT_TRUE(st.ok()) << st.message();
-    auto bf = df.get_bf_by_keys_and_update(1.0f);
-    ASSERT_TRUE(bf.has_value());
-    EXPECT_EQ(*bf, (std::vector<uint64_t>{0, kRows - 1}));
+    auto bf = df.take_bf_keys();
+    ASSERT_TRUE(bf);
+    EXPECT_EQ(bf->ids, (std::vector<uint64_t>{0, kRows - 1}));
 
     auto scan_res = sqlengine::ScalarScanExecutor::execute(*schema_, {ok_seg},
                                                            make_qinfo());

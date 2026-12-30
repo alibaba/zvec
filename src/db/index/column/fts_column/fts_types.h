@@ -31,7 +31,7 @@ struct FtsQueryParams {
   // Candidate-driven (brute-force) mode: ascending segment-local doc_ids;
   // nullopt means no candidate restriction, while a present empty vector
   // means no document can match. Filled by the planner via
-  // DocFilter::get_bf_by_keys_and_update when an invert result is highly
+  // DocFilter::take_bf_keys when an invert result is highly
   // selective.
   std::optional<std::vector<uint64_t>> candidate_ids;
 };

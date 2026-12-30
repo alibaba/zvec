@@ -61,6 +61,7 @@
 #include "db/index/common/doc_field_converter.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/common/meta.h"
+#include "db/index/segment/cached_forward_columns.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/storage/base_forward_store.h"
 #include "db/index/storage/bufferpool_forward_store.h"
@@ -321,6 +322,13 @@ class SegmentImpl : public Segment,
 
   arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) override;
+
+  bool try_pin_forward(const arrow::Schema &schema,
+                       CachedForwardColumns *out) const override;
+
+  bool uses_buffer_storage() const override {
+    return !options_.enable_mmap_;
+  }
 
   bool has_identity_doc_ids() const override {
     return has_identity_doc_ids_;
@@ -4373,11 +4381,17 @@ arrow::Result<TablePtr> SegmentImpl::fetch(
   return arrow::Status::OutOfMemory("Fetching segment rows");
 }
 
+arrow::MemoryPool *Segment::query_memory_pool() const {
+  // Returned arrays can outlive the segment that built them.
+  return uses_buffer_storage() ? detail::parquet_memory_pool()
+                               : arrow::default_memory_pool();
+}
+
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> Segment::fetch_record_batch(
     const std::vector<std::string> &columns,
     const std::vector<int> &segment_doc_ids) const {
   ARROW_ASSIGN_OR_RAISE(auto table, fetch(columns, segment_doc_ids));
-  return table->CombineChunksToBatch();
+  return table->CombineChunksToBatch(query_memory_pool());
 }
 
 arrow::Result<arrow::FieldVector> SegmentImpl::forward_fields_unsafe(
@@ -4534,6 +4548,38 @@ class PersistedDeletionFilter final : public IndexFilter {
 };
 
 }  // namespace
+
+bool SegmentImpl::try_pin_forward(const arrow::Schema &schema,
+                                  CachedForwardColumns *out) const {
+  if (!uses_buffer_storage() || schema.num_fields() == 0 ||
+      schema.num_fields() > static_cast<int>(CachedForwardColumns::kMaxColumns))
+    return false;
+
+  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+  if (closed_ || persist_stores_.size() != 1) return false;
+  const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
+  const auto &offsets = get_persist_block_offsets(BlockType::SCALAR);
+  if (blocks.size() != 1 || offsets.size() != 1 || offsets[0] != 0 ||
+      blocks[0].doc_count_ != doc_ids_.size())
+    return false;
+  const auto *store =
+      dynamic_cast<const BufferPoolForwardStore *>(persist_stores_[0].get());
+  if (!store) return false;
+
+  for (int i = 0; i < schema.num_fields(); ++i) {
+    const auto &field = *schema.field(i);
+    if (!blocks[0].contain_column(field.name())) return false;
+    auto &pin = out->pins_[i];
+    pin.emplace(store->try_pin_column(field, blocks[0].doc_count_));
+    const auto *data = pin->borrowed_data();
+    if (!data || data->num_chunks() != 1 ||
+        data->length() != static_cast<int64_t>(doc_ids_.size()) ||
+        !field.type()->Equals(data->type())) {
+      return false;
+    }
+  }
+  return true;
+}
 
 arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
     const std::vector<std::string> &columns, bool with_deletion) try {
@@ -6187,6 +6233,7 @@ VectorColumnIndexer::Ptr SegmentImpl::create_vector_indexer(
   auto vector_indexer =
       std::make_shared<VectorColumnIndexer>(index_file_path, field);
   vector_column_params::ReadOptions options{true, true};
+  options.buffered_segment = uses_buffer_storage();
   auto status = vector_indexer->open(options);
   if (!status.ok()) {
     LOG_ERROR("Failed to open vector indexer for field: %s, err: %s",

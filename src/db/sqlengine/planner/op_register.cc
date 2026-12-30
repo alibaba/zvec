@@ -15,10 +15,12 @@
 #include "db/sqlengine/planner/op_register.h"
 #include <arrow/status.h>
 #include "db/sqlengine/planner/ops/contain_op.h"
+#include "db/sqlengine/planner/ops/in_op.h"
 
 namespace zvec::sqlengine {
 
 arrow::Status OpRegister::register_ops() {
+  ARROW_RETURN_NOT_OK(RegisterBufferedIn());
   ARROW_RETURN_NOT_OK(ContainOp::register_op());
   return arrow::Status::OK();
 }

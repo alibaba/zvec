@@ -304,6 +304,7 @@ class ZVEC_CORE_API Index {
 
  private:
   bool restore_before_open_{false};
+  bool budget_candidate_keys_{false};
 
   bool is_diskann() const {
     return param_.index_type == IndexType::kDiskAnn;
@@ -332,6 +333,11 @@ class ZVEC_CORE_API Index {
   }
   void commit_open_session(
       std::shared_ptr<std::atomic<bool>> next_session) noexcept;
+  void set_open_options(const StorageOptions &options) noexcept {
+    is_read_only_ = options.read_only;
+    budget_candidate_keys_ =
+        options.type == StorageOptions::StorageType::kBufferPool;
+  }
   void end_open_session() noexcept;
 
   // Reinitialize after abandoning a build or cleaning up the

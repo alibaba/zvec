@@ -22,6 +22,7 @@
 #include <arrow/compute/expression.h>
 #include <roaring/roaring.h>
 #include <zvec/db/status.h>
+#include "db/index/column/common/query_keys.h"
 #include "db/index/column/inverted_column/inverted_search_result.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/segment/segment.h"
@@ -50,26 +51,23 @@ class DocFilter : public IndexFilter {
         delete_filter_(segment_->get_filter()),
         invert_cond_(query_info_->invert_cond()),
         forward_mode_(forward_filter ? forward_mode : ForwardFilterMode::kNone),
-        forward_filter_expr_(std::move(forward_filter)) {}
+        forward_filter_expr_(std::move(forward_filter)),
+        static_mask_(segment_->uses_buffer_storage()
+                         ? ailego::AllocationBudget::kWorkspace
+                         : ailego::AllocationBudget::kHeap) {}
 
   // Prepares inverted and forward filters. When `bf_ratio >= 0`, checks the
   // original inverted-cardinality brute-force threshold BEFORE evaluating the
   // full-segment precomputed forward bitmap so sparse BF queries only evaluate
   // the forward predicate on the H candidate IDs instead of all N rows.
-  Status compute_filter(float bf_ratio = -1.0f);
+  Status compute_filter(
+      float bf_ratio = -1.0f,
+      QueryKeys::Admission admission = QueryKeys::Admission::kRequired);
 
   bool is_filtered(uint64_t id) const override;
 
-  // Returns brute-force candidate local row IDs for the caller:
-  //   - std::nullopt: run normal index search
-  //   - empty vector: no surviving candidates; caller skips underlying index
-  //     search (e.g. zero-hit forward, inverted, or hybrid filter)
-  //   - non-empty vector: run brute-force search on the returned row IDs
-  // When invert cardinality <= `ratio * doc_count`, extracts the IDs and
-  // clears invert_filter_ so the caller drives evaluation by IDs instead of
-  // bitmap-checking. Ratio is per-caller (vector vs FTS use different
-  // GlobalConfig knobs) because per-candidate cost differs.
-  std::optional<std::vector<uint64_t>> get_bf_by_keys_and_update(float ratio);
+  // A null owner keeps the current filter. An empty list matches no rows.
+  std::shared_ptr<QueryKeys> take_bf_keys();
 
   bool empty() const;
 
@@ -93,12 +91,13 @@ class DocFilter : public IndexFilter {
   void reset_state();
   bool has_live_deletions();
   void attach_invert_lookup();
-  std::optional<std::vector<uint32_t>> try_extract_bf_ids(uint64_t doc_count,
-                                                          float ratio);
-  Status filter_bf_candidates(const std::vector<uint32_t> &ids,
-                              bool with_deletion, size_t validated_doc_count,
-                              std::vector<uint64_t> *surviving);
-  Status prepare_per_candidate_forward(bool with_deletion);
+  std::shared_ptr<QueryKeys> try_extract_bf_ids(uint64_t doc_count,
+                                                size_t match_count, float ratio,
+                                                QueryKeys::Admission admission);
+  Status filter_bf_candidates(std::vector<uint64_t> &ids, bool with_deletion,
+                              size_t validated_doc_count);
+  Status prepare_per_candidate_forward(
+      bool with_deletion, struct ArrowFilterBindState *state = nullptr);
   Status prepare_precomputed_forward(bool with_deletion,
                                      size_t validated_doc_count);
   Status evaluate_precomputed_via_arrow();
@@ -131,7 +130,7 @@ class DocFilter : public IndexFilter {
   FlatBitset static_mask_;
   bool all_filtered_{false};
   // Pre-extracted BF keys when bf_ratio was supplied to compute_filter().
-  std::optional<std::vector<uint64_t>> precomputed_bf_keys_;
+  std::shared_ptr<QueryKeys> precomputed_bf_keys_;
   bool forward_satisfied_in_bf_{false};
 
   bool forward_prepared_{false};

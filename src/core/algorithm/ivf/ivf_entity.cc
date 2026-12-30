@@ -20,11 +20,159 @@
 #include <core/quantizer/quantizer_params.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include "metric/metric_params.h"
+#include "utility/resident_page_source.h"
 #include "ivf_utility.h"
 namespace zvec {
 namespace core {
 
 namespace {
+
+// A single borrowed range per stream. No read-ahead, admission or I/O.
+// A view is valid until the next access to this stream or reset().
+class PostingWindow {
+ public:
+  explicit PostingWindow(const IndexStorage::Segment &s)
+      : data_(s.base_data()), length_(s.data_size()) {
+    if (data_) return;
+    const auto *source = dynamic_cast<const ResidentPageSource *>(&s);
+    if (source) pages_ = source->read_only_pages();
+    if (pages_) offset_ = s.data_offset();
+    length_ = 0;
+    size_ = s.data_size();
+  }
+
+  bool available() const {
+    return data_ || pages_;
+  }
+
+  void reset() {
+    if (!pages_) return;
+    pin_.reset();
+    data_ = nullptr;
+    length_ = 0;
+  }
+
+  const uint8_t *read(size_t off, size_t n) {
+    const size_t local = off - begin_;
+    if (local <= length_ && n <= length_ - local) return data_ + local;
+    return pin(off, n);
+  }
+
+  template <typename T>
+  bool load(size_t i, T *out) {
+    if (i > SIZE_MAX / sizeof(T)) return false;
+    const auto *ptr = read(i * sizeof(T), sizeof(T));
+    if (!ptr) return false;
+    std::memcpy(out, ptr, sizeof(T));
+    return true;
+  }
+
+ private:
+  const uint8_t *pin(size_t off, size_t n) {
+    if (!pages_ || off > size_ || n > size_ - off) return nullptr;
+    if (off > SIZE_MAX - offset_) return nullptr;
+    const size_t absolute = offset_ + off;
+    const auto within = absolute % ailego::kVectorPageSize;
+    if (n > ailego::kVectorPageSize - within) return nullptr;
+    const size_t page_number = absolute / ailego::kVectorPageSize;
+    if (page_number > std::numeric_limits<ailego::block_id_t>::max())
+      return nullptr;
+    const auto id = static_cast<ailego::block_id_t>(page_number);
+    reset();
+    char *page = nullptr;
+    if (!pages_->try_acquire_resident_pages(&id, 1, &page)) return nullptr;
+    pin_.reset(pages_.get(), id, page);
+    begin_ = off - std::min(off, within);
+    data_ = reinterpret_cast<const uint8_t *>(page) + within - (off - begin_);
+    length_ = std::min(size_ - off, ailego::kVectorPageSize - within) +
+              (off - begin_);
+    return reinterpret_cast<const uint8_t *>(page) + within;
+  }
+
+  const uint8_t *data_;
+  size_t length_;
+  size_t begin_{0};
+  size_t offset_{0};
+  size_t size_{0};
+  ailego::VecBufferPoolHandle::Pointer pages_;
+  IndexStorage::MemoryBlock pin_;
+};
+
+class HotPostings {
+ public:
+  HotPostings(const IndexStorage::Segment &mapping,
+              const IndexStorage::Segment &keys,
+              const IndexStorage::Segment &offsets,
+              const IndexStorage::Segment &inverted, size_t count,
+              size_t stride)
+      : ranks_(mapping),
+        keys_(keys),
+        locations_(offsets),
+        postings_(inverted),
+        count_(count),
+        stride_(stride) {}
+
+  bool available() const {
+    return stride_ && ranks_.available() && keys_.available() &&
+           locations_.available() && postings_.available();
+  }
+
+  const void *lookup(uint64_t key, uint32_t *id) {
+    // Stop speculating for sparse, column-major or consistently cold inputs.
+    if (misses_ >= kMissLimit) return nullptr;
+    // Even one very long query must regularly give eviction a chance.
+    if (rows_ == kWindowRows) release();
+    if (const auto *p = try_vector(key, id)) {
+      misses_ = 0;
+      ++rows_;
+      return p;
+    }
+    ++misses_;
+    // A miss may need cache admission or scratch. Release every pin first.
+    release();
+    return nullptr;
+  }
+
+ private:
+  static constexpr unsigned kMissLimit = 4;
+  static constexpr unsigned kWindowRows = 256;
+
+  void release() {
+    ranks_.reset();
+    keys_.reset();
+    locations_.reset();
+    postings_.reset();
+    rows_ = 0;
+  }
+
+  bool read_rank(size_t rank, uint32_t *id, uint64_t *stored) {
+    return ranks_.load(rank, id) && *id < count_ && keys_.load(*id, stored);
+  }
+
+  // Check the stored key and both neighbors. Duplicates must retain the
+  // binary search's original tie breaking.
+  const void *try_vector(uint64_t key, uint32_t *id) {
+    uint64_t stored;
+    uint32_t neighbor;
+    if (key >= count_ || !read_rank(key, id, &stored) || stored != key ||
+        (key && (!read_rank(key - 1, &neighbor, &stored) || stored == key)) ||
+        (key + 1 < count_ &&
+         (!read_rank(key + 1, &neighbor, &stored) || stored == key))) {
+      return nullptr;
+    }
+    InvertedVecLocation location(0, false);
+    if (!locations_.load(*id, &location) || location.column_major)
+      return nullptr;
+    const auto offset = static_cast<size_t>(location.offset);
+    if (offset != location.offset) return nullptr;
+    return postings_.read(offset, stride_);
+  }
+
+  PostingWindow ranks_, keys_, locations_, postings_;
+  size_t count_, stride_;
+  unsigned misses_{0};
+  unsigned rows_{0};
+};
 
 //! Cursor over a scatter read. IVF blocks and vectors are logical byte
 //! ranges, so neither needs to be aligned with an underlying storage page.
@@ -1306,13 +1454,26 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
   auto &distances = scatter_distances_;
   // Consecutive candidates in the same packed block reuse its distance scan.
   uint64_t cached_block = std::numeric_limits<uint64_t>::max();
+  HotPostings hot(*mapping_, *keys_, *offsets_, *inverted_, vector_count(),
+                  meta_.element_size());
+  const bool reuse =
+      !filter.is_valid() && !packed_quantizer_ && hot.available();
   for (uint64_t key : keys) {
     if (key == kInvalidKey) continue;
     if (filter.is_valid() && filter(key)) {
       ++(*stats->mutable_filtered_count());
       continue;
     }
-    uint32_t id;
+    uint32_t id = std::numeric_limits<uint32_t>::max();
+    if (reuse) {
+      if (const void *row = hot.lookup(key, &id)) {
+        float score;
+        query_features_distance(nullptr, row, 1, &score);
+        ++(*stats->mutable_dist_calced_count());
+        heap->emplace(key, score, id);
+        continue;
+      }
+    }
     int ret = key_to_id(key, &id);
     ivf_check_error_code(ret);
     if (id >= vector_count()) continue;
@@ -1394,6 +1555,10 @@ int IVFEntity::search_by_p_keys(const void *query,
   if (distance_quantizer_ && !query_distance_.valid()) {
     return IndexError_InvalidArgument;
   }
+  HotPostings hot(*mapping_, *keys_, *offsets_, *inverted_, vector_count(),
+                  meta_.element_size());
+  const bool reuse =
+      !filter.is_valid() && !integer_quantizer_params_ && hot.available();
   for (uint64_t key : p_keys) {
     if (key == kInvalidKey) {
       continue;
@@ -1402,26 +1567,26 @@ int IVFEntity::search_by_p_keys(const void *query,
       ++(*context_stats->mutable_filtered_count());
       continue;
     }
-    uint32_t id;
-    int ret = key_to_id(key, &id);
-    ivf_check_error_code(ret);
-    if (id == std::numeric_limits<uint32_t>::max()) {
-      continue;
-    }
-    float norm_value;
-    ret = key_normalize_value(id, &norm_value);
-    ivf_check_error_code(ret);
+    uint32_t id = std::numeric_limits<uint32_t>::max();
+    const void *row = reuse ? hot.lookup(key, &id) : nullptr;
     IndexStorage::MemoryBlock vector;
-    ret = read_posting_vector(id, vector);
-    ivf_check_error_code(ret);
+    float norm_value = norm_value_;
+    if (!row) {
+      int ret = key_to_id(key, &id);
+      ivf_check_error_code(ret);
+      if (id == std::numeric_limits<uint32_t>::max()) continue;
+      ret = key_normalize_value(id, &norm_value);
+      ivf_check_error_code(ret);
+      ret = read_posting_vector(id, vector);
+      ivf_check_error_code(ret);
+      row = vector.data();
+    }
     float distance;
     if (distance_quantizer_) {
-      calculator_->query_features_distance(query_distance_, vector.data(), 1,
-                                           &distance);
+      calculator_->query_features_distance(query_distance_, row, 1, &distance);
     } else {
       // Column-major postings have been gathered into one row by the reader.
-      calculator_->query_features_distance(query, vector.data(), false, 1,
-                                           &distance);
+      calculator_->query_features_distance(query, row, false, 1, &distance);
     }
     ++(*context_stats->mutable_dist_calced_count());
     heap->emplace(key, distance * norm_value, id);

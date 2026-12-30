@@ -240,7 +240,7 @@ int DiskAnnIndex::open(const std::string &file_path,
   }
   storage_ = std::move(storage);
   file_path_ = std::move(next_path);
-  is_read_only_ = storage_options.read_only;
+  set_open_options(storage_options);
   is_trained_ = !storage_options.create_new;
   build_stage_ = BuildStage::kCollecting;
   holder_.reset();

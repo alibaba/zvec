@@ -284,7 +284,7 @@ int IVFIndex::open(const std::string &file_path,
   release_build_input();
   doc_cache_ = DocCache(DocCache::allocator_type{budget_doc_cache});
   file_path_ = std::move(next_path);
-  is_read_only_ = storage_options.read_only;
+  set_open_options(storage_options);
   commit_open_session(std::move(next_session));
   is_open_ = true;
   return 0;
