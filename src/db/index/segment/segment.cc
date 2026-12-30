@@ -62,6 +62,7 @@
 #include "db/index/common/meta.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/storage/base_forward_store.h"
+#include "db/index/segment/cached_forward_columns.h"
 #include "db/index/storage/bufferpool_forward_store.h"
 #include "db/index/storage/memory_forward_store.h"
 #include "db/index/storage/mmap_forward_store.h"
@@ -315,6 +316,9 @@ class SegmentImpl : public Segment,
 
   arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) override;
+
+  bool try_pin_forward(const arrow::Schema &schema,
+                       CachedForwardColumns *out) const override;
 
   bool uses_buffer_storage() const override {
     return !options_.enable_mmap_;
@@ -4495,6 +4499,38 @@ class SealedDeletionFilter final : public IndexFilter {
 };
 
 }  // namespace
+
+bool SegmentImpl::try_pin_forward(const arrow::Schema &schema,
+                                  CachedForwardColumns *out) const {
+  if (!uses_buffer_storage() || schema.num_fields() == 0 ||
+      schema.num_fields() > static_cast<int>(CachedForwardColumns::kMaxColumns))
+    return false;
+
+  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+  if (closed_ || persist_stores_.size() != 1) return false;
+  const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
+  const auto &offsets = get_persist_block_offsets(BlockType::SCALAR);
+  if (blocks.size() != 1 || offsets.size() != 1 || offsets[0] != 0 ||
+      blocks[0].doc_count_ != doc_ids_.size())
+    return false;
+  const auto *store =
+      dynamic_cast<const BufferPoolForwardStore *>(persist_stores_[0].get());
+  if (!store) return false;
+
+  for (int i = 0; i < schema.num_fields(); ++i) {
+    const auto &field = *schema.field(i);
+    if (!blocks[0].contain_column(field.name())) return false;
+    auto &pin = out->pins_[i];
+    pin.emplace(store->try_pin_column(field, blocks[0].doc_count_));
+    const auto *data = pin->borrowed_data();
+    if (!data || data->num_chunks() != 1 ||
+        data->length() != static_cast<int64_t>(doc_ids_.size()) ||
+        !field.type()->Equals(data->type())) {
+      return false;
+    }
+  }
+  return true;
+}
 
 arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
     const std::vector<std::string> &columns, bool with_deletion) try {

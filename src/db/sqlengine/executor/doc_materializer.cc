@@ -27,6 +27,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
 #include "db/index/common/doc_field_converter.h"
+#include "db/index/segment/cached_forward_columns.h"
 #include "db/index/segment/forward_read_view.h"
 #include "db/sqlengine/common/arrow_status.h"
 #include "db/sqlengine/common/fetch_retry.h"
@@ -691,6 +692,68 @@ Status materialize_vectors_for_segment(const Segment &segment,
   return Status::OK();
 }
 
+// Small results can read fixed-width values and short primary keys directly
+// from resident columns. Decide whether to fall back before touching any Doc.
+Result<bool> try_materialize_cached(const Segment &segment,
+                                    const arrow::Schema &schema,
+                                    const QueryInfo &query_info,
+                                    const std::vector<int> &rows,
+                                    Doc *const *docs) {
+  constexpr size_t kMaxRows = 256;
+  if (rows.size() > kMaxRows) return false;
+  CachedForwardColumns pinned;
+  if (!segment.try_pin_forward(schema, &pinned)) return false;
+  const int pk = schema.GetFieldIndex(USER_ID);
+  const int global =
+      query_info.is_include_doc_id() ? schema.GetFieldIndex(GLOBAL_DOC_ID) : -1;
+  if (pk < 0 || pinned.column(pk).type_id() != arrow::Type::STRING ||
+      (query_info.is_include_doc_id() &&
+       (global < 0 ||
+        pinned.column(global).type_id() != arrow::Type::UINT64))) {
+    return false;
+  }
+  const auto &keys = static_cast<const arrow::StringArray &>(pinned.column(pk));
+  const auto *doc_ids =
+      global < 0
+          ? nullptr
+          : static_cast<const arrow::UInt64Array *>(&pinned.column(global));
+  uint32_t selected[kMaxRows];
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const int row = rows[i];
+    if (row < 0 || row >= keys.length() || keys.IsNull(row) ||
+        keys.value_length(row) > ParquetBufferPool::kMaxInlineValueBytes ||
+        (doc_ids && doc_ids->IsNull(row)))
+      return false;
+    selected[i] = static_cast<uint32_t>(row);
+  }
+  size_t guaranteed = 0, partial = 0;
+  const FieldSchema *fields[CachedForwardColumns::kMaxColumns]{};
+  for (const auto &[name, field] : query_info.select_item_schema_ptrs()) {
+    if (!field || FieldSchema::is_vector_field(field->data_type())) continue;
+    int index = schema.GetFieldIndex(name);
+    if (index < 0 || !arrow::is_primitive(pinned.column(index).type_id()))
+      return false;
+    fields[index] = field;
+    if (field->nullable())
+      ++partial;
+    else
+      ++guaranteed;
+  }
+  accumulate_vector_reserve_counts(query_info, &guaranteed, &partial);
+  reserve_doc_fields(docs, rows.size(), guaranteed, partial);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    docs[i]->set_pk(std::string(keys.GetView(rows[i])));
+    if (doc_ids) docs[i]->set_doc_id(doc_ids->Value(rows[i]));
+  }
+  for (int i = 0; i < schema.num_fields(); ++i) {
+    if (!fields[i]) continue;
+    auto s = ConvertArrowColumnRowsToDocPtrs(&pinned.column(i), *fields[i],
+                                             selected, rows.size(), docs);
+    if (!s.ok()) return tl::make_unexpected(s);
+  }
+  return true;
+}
+
 Status materialize_segment_rows(const Segment &segment,
                                 const QueryInfo &query_info,
                                 const std::vector<int> &rows,
@@ -711,8 +774,16 @@ Status materialize_segment_rows(const Segment &segment,
   if (prepared.ok() && prepared->view) {
     s = materialize_scalars_from_view(*prepared->view, query_info, rows, docs);
   } else {
-    s = fetch_and_materialize_scalars_batched(segment, selected_scalar_cols,
-                                              query_info, rows, docs);
+    Result<bool> done = false;
+    if (prepared.ok() && prepared->schema && segment.uses_buffer_storage()) {
+      done = try_materialize_cached(segment, *prepared->schema, query_info,
+                                    rows, docs);
+      if (!done) return done.error();
+    }
+    if (!*done) {
+      s = fetch_and_materialize_scalars_batched(segment, selected_scalar_cols,
+                                                query_info, rows, docs);
+    }
   }
   if (!s.ok()) {
     return s;

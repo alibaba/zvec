@@ -31,6 +31,7 @@
 namespace zvec {
 
 struct ParquetFileContext;
+class ParquetBufferContextHandle;
 class Doc;
 
 /// BufferPoolForwardStore implements a forward store that uses a buffer pool
@@ -49,6 +50,9 @@ class BufferPoolForwardStore
   virtual ~BufferPoolForwardStore() = default;
 
   Status open() override;
+
+  ParquetBufferContextHandle try_pin_column(const arrow::Field &field,
+                                            int64_t rows) const;
 
   /// Fetch specific columns and row indices from the data source
   /// \param columns The list of column names to fetch

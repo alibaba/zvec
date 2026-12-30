@@ -44,6 +44,7 @@
 
 namespace zvec {
 
+class CachedForwardColumns;
 class CombinedRecordBatchReader;
 
 class Segment {
@@ -69,6 +70,12 @@ class Segment {
   // `with_deletion` also requests deletion_filter.
   virtual arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) = 0;
+
+  // Resident-only lookup. Missing or non-contiguous columns use fetch().
+  virtual bool try_pin_forward(const arrow::Schema &,
+                               CachedForwardColumns *) const {
+    return false;
+  }
 
   static Result<Ptr> CreateAndOpen(const std::string &path,
                                    const CollectionSchema &schema,

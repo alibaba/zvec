@@ -764,6 +764,19 @@ arrow::Result<std::shared_ptr<arrow::Array>> GatherColumnArray(
 BufferPoolForwardStore::BufferPoolForwardStore(const std::string &uri)
     : file_path_(uri) {}
 
+ParquetBufferContextHandle BufferPoolForwardStore::try_pin_column(
+    const arrow::Field &field, int64_t rows) const {
+  if (!file_context_ || row_group_row_nums_.size() != 1 || rows != num_rows_)
+    return {};
+  const int index = physic_schema_->GetFieldIndex(field.name());
+  if (index < 0 || !field.type()->Equals(physic_schema_->field(index)->type()))
+    return {};
+  auto key = file_context_->buffer_id;
+  key.column = index;
+  key.row_group = 0;
+  return ParquetBufferPool::get_instance().try_acquire_buffer(std::move(key));
+}
+
 Status BufferPoolForwardStore::open() {
   std::string path;
   std::shared_ptr<arrow::io::RandomAccessFile> file;

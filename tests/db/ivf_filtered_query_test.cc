@@ -182,6 +182,28 @@ TEST_P(IVFFilteredQueryTest, PreservesFiltersBeforeBuildAfterBuildAndReopen) {
   check_filters();
 }
 
+TEST_P(IVFFilteredQueryTest, RepeatedResidualComparisonsPreserveRankAndFields) {
+  create(std::get<0>(GetParam()), std::get<1>(GetParam()), kDocCount,
+         [](uint32_t id) { return id % 20; });
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  collection_.reset();
+  auto opened = Collection::Open(
+      kCollectionPath, CollectionOptions{true, std::get<0>(GetParam())});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  collection_ = std::move(*opened);
+  for (int pass = 0; pass < 2; ++pass) {
+    SCOPED_TRACE(pass);
+    expect_query("category = 3 AND ordinal < 63", {3, 23, 43});
+    expect_query("category = 3 AND ordinal <= 63", {3, 23, 43, 63});
+    expect_query("category = 3 AND ordinal = 63", {63});
+    expect_query("category = 3 AND ordinal != 63", {3, 23, 43, 83, 103});
+    expect_query("category = 3 AND ordinal >= 63", {63, 83, 103, 123, 143});
+    expect_query("category = 3 AND ordinal > 63", {83, 103, 123, 143, 163});
+  }
+}
+
 TEST_F(IVFFilteredQueryTest, KeyRefusalDoesNotFallBackToNearestCentroid) {
   constexpr uint32_t rows = 120000;
   constexpr uint32_t first = rows - rows / 10;

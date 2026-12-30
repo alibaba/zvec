@@ -31,6 +31,7 @@
 #include <gtest/gtest.h>
 #include <zvec/db/config.h>
 #include "db/common/file_helper.h"
+#include "db/index/segment/cached_forward_columns.h"
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/group_key_reader.h"
@@ -365,6 +366,31 @@ class ForwardFilterReadTest : public testing::TestWithParam<bool> {
   SegmentOptions options_{};
   Segment::Ptr segment_;
 };
+
+TEST_P(ForwardFilterReadTest, ResidentColumnsKeepRowsPinnedUntilRelease) {
+  ASSERT_NO_FATAL_FAILURE(create(24));
+  ASSERT_NO_FATAL_FAILURE(reopen_persisted());
+  const std::vector<std::string> fields{"i32", "i64"};
+  auto state = segment_->prepare_forward_read(fields, false);
+  ASSERT_TRUE(state.ok()) << state.status().ToString();
+  ASSERT_TRUE(segment_->fetch(fields, std::vector<int>{0, 2, 11}).ok());
+  CachedForwardColumns columns;
+  if (GetParam()) {
+    EXPECT_FALSE(segment_->try_pin_forward(*state->schema, &columns));
+    return;
+  }
+  ASSERT_TRUE(segment_->try_pin_forward(*state->schema, &columns));
+  // Recycling cannot invalidate a live resident view.
+  ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  EXPECT_TRUE(columns.column(0).IsNull(11));
+  EXPECT_EQ(2,
+            static_cast<const arrow::Int32Array &>(columns.column(0)).Value(2));
+  EXPECT_EQ(2,
+            static_cast<const arrow::Int64Array &>(columns.column(1)).Value(2));
+  auto changed = arrow::schema({arrow::field("i32", arrow::int64())});
+  CachedForwardColumns mismatch;
+  EXPECT_FALSE(segment_->try_pin_forward(*changed, &mismatch));
+}
 
 class IpcForwardFilterReadTest : public ForwardFilterReadTest {};
 

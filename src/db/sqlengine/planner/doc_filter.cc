@@ -14,6 +14,7 @@
 
 #include "db/sqlengine/planner/doc_filter.h"
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <new>
 #include <vector>
@@ -21,12 +22,75 @@
 #include <arrow/compute/api.h>
 #include <arrow/scalar.h>
 #include <zvec/ailego/logger/logger.h>
+#include "db/index/segment/cached_forward_columns.h"
 #include "db/sqlengine/executor/filter_expr_builder.h"
 #include "db/sqlengine/executor/forward_candidate_filter.h"
 #include "db/sqlengine/planner/invert_search.h"
 
 namespace zvec::sqlengine {
 namespace {
+
+// No allocation while a cached column is pinned. Unsupported expressions
+// or layouts retain the existing Arrow Compute path.
+template <typename Type>
+bool compact_integer(const arrow::Array &values, const arrow::Scalar &literal,
+                     const std::string &name, std::vector<uint64_t> &ids,
+                     size_t *written) {
+  const auto &array = static_cast<const arrow::NumericArray<Type> &>(values);
+  const auto rhs =
+      static_cast<const arrow::NumericScalar<Type> &>(literal).value;
+  const auto compact = [&](auto compare) {
+    for (uint64_t id : ids) {
+      if (array.IsValid(id) && compare(array.Value(id), rhs)) {
+        ids[(*written)++] = id;
+      }
+    }
+    return true;
+  };
+  if (name == "less") return compact(std::less<>{});
+  if (name == "greater") return compact(std::greater<>{});
+  if (name == "less_equal") return compact(std::less_equal<>{});
+  if (name == "greater_equal") return compact(std::greater_equal<>{});
+  if (name == "equal") return compact(std::equal_to<>{});
+  if (name == "not_equal") return compact(std::not_equal_to<>{});
+  return false;
+}
+
+bool try_cached_filter(const Segment &segment,
+                       const ArrowFilterBindState &state,
+                       std::vector<uint64_t> &ids, size_t *written) {
+  if (ids.size() > kMaxBfFetchBatchRows || !state.bound ||
+      !state.bound_schema || state.bound_schema->num_fields() != 1)
+    return false;
+  const auto *call = state.bound->call();
+  if (!call || call->arguments.size() != 2 || call->options) return false;
+  const auto *field = call->arguments[0].parameter();
+  const auto *value = call->arguments[1].literal();
+  if (!field || field->indices.size() != 1 || field->indices[0] != 0 ||
+      !value || !value->is_scalar())
+    return false;
+  const auto &scalar = *value->scalar();
+  if (!scalar.is_valid ||
+      !scalar.type->Equals(state.bound_schema->field(0)->type()))
+    return false;
+  CachedForwardColumns pinned;
+  if (!segment.try_pin_forward(*state.bound_schema, &pinned)) return false;
+  const auto &array = pinned.column(0);
+  for (uint64_t id : ids) {
+    if (id >= static_cast<uint64_t>(array.length())) return false;
+  }
+  const auto &name = call->function_name;
+  switch (array.type_id()) {
+    case arrow::Type::INT32:
+      return compact_integer<arrow::Int32Type>(array, scalar, name, ids,
+                                               written);
+    case arrow::Type::INT64:
+      return compact_integer<arrow::Int64Type>(array, scalar, name, ids,
+                                               written);
+    default:
+      return false;
+  }
+}
 
 arrow::Result<row_interpreter::ColumnBinding::Ptr> BindForwardColumn(
     const ForwardColumn::Ptr &column) {
@@ -343,7 +407,8 @@ Status DocFilter::filter_bf_candidates(std::vector<uint64_t> &ids,
         return bs;
       }
     }
-  } else {
+  } else if (!segment_->uses_buffer_storage() ||
+             !try_cached_filter(*segment_, arrow_bind_state, ids, &written)) {
     // Writing / Parquet fallback: convert and batch-fetch candidate rows in
     // chunks bounded by kMaxBfFetchBatchRows while reusing Arrow expression
     // binding and adaptive byte-budget / retry state across batches.
