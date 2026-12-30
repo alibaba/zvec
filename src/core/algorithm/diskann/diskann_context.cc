@@ -71,7 +71,8 @@ void DiskAnnContext::clear_scratch(bool discard_slots) {
         ailego::MemoryLimitPool::get_instance().under_process_rss_pressure())));
   best_list_nodes_.clear();
   expanded_nodes_.clear();
-  visit_filter_.clear();
+  mmap_visit_filter_.clear();
+  if (type_ == kBuilderContext) search_visit_filter_.clear();
   error_code_ = 0;
 }
 
@@ -251,7 +252,13 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
     query_ = buffer;
     query_rotated_ = buffer + stride;
     coord_buffer_ = buffer + 2 * stride;
-  } else if (type != kFetchContext) {
+  } else if (type == kBuilderContext && entity_->buffered_build()) {
+    const size_t stride =
+        DiskAnnUtil::round_up(static_cast<size_t>(element_size_), 32);
+    query_workspace_.resize_array(2, stride, 32);
+    query_ = query_workspace_.data();
+    query_rotated_ = static_cast<char *>(query_) + stride;
+  } else if (type != kFetchContext && type != kPruneContext) {
     DiskAnnUtil::alloc_aligned((void **)&query_, element_size_, 32);
     DiskAnnUtil::alloc_aligned((void **)&query_rotated_, element_size_, 32);
     if (!query_ || !query_rotated_) {
@@ -262,14 +269,24 @@ int DiskAnnContext::init(ContextType type, uint32_t /*graph_degree*/,
 
   int ret;
   switch (type) {
-    case kBuilderContext:
-      ret = visit_filter_.init(VisitFilter::ByteMap, entity_->doc_cnt(),
-                               entity_->doc_cnt(), negative_probility_);
-      if (ret != 0) {
-        LOG_ERROR("Create build visit filter failed");
-        return ret;
+    case kPruneContext:
+    case kBuilderContext: {
+      const auto allocator = entity_->build_allocator();
+      if (allocator.enabled()) {
+        best_list_nodes_ = NeighborPriorityQueue(allocator);
+        if (type == kBuilderContext) {
+          search_visit_filter_.init(entity_->doc_cnt(), allocator);
+        }
+      } else if (type == kBuilderContext) {
+        ret = mmap_visit_filter_.init(
+            VisitFilter::ByteMap, entity_->doc_cnt(), entity_->doc_cnt(),
+            DiskAnnEntity::kDefaultBFNegativeProbility);
+        if (ret != 0) return ret;
       }
+      expanded_nodes_ = PruneCandidates(allocator);
+      occlude_factor_ = decltype(occlude_factor_)(allocator);
       break;
+    }
 
     case kSearcherContext:
       if (pq_chunk_num_ == 0) {
@@ -321,8 +338,7 @@ DiskAnnContext::~DiskAnnContext() {
     destroy_io_ctx(io_ctx_);
   }
 
-  visit_filter_.destroy();
-  if (type_ != kSearcherContext) {
+  if (!query_workspace_.data()) {
     DiskAnnUtil::free_aligned(query_);
     DiskAnnUtil::free_aligned(query_rotated_);
   }
@@ -350,6 +366,7 @@ int DiskAnnContext::update_context(
   magic_ = kInvalidMgic;
 
   switch (type) {
+    case kPruneContext:
     case kBuilderContext:
       LOG_ERROR("BuildContext does not support update");
       return IndexError_NotImplemented;

@@ -406,15 +406,24 @@ struct Neighbor {
   bool expanded;
 };
 
+using PruneCandidates = ailego::ConditionalBudgetedVector<Neighbor>;
+
 //! NeighborPriorityQueue
 class NeighborPriorityQueue {
  public:
   NeighborPriorityQueue() : size_(0), capacity_(0), cur_(0) {}
 
+  explicit NeighborPriorityQueue(PruneCandidates::allocator_type allocator)
+      : size_(0), capacity_(0), cur_(0), data_(allocator) {}
+
   explicit NeighborPriorityQueue(size_t capacity)
-      : size_(0), capacity_(capacity), cur_(0), data_(capacity + 1) {}
+      : size_(0),
+        capacity_(capacity),
+        cur_(0),
+        data_(capacity + 1, PruneCandidates::allocator_type(false)) {}
 
   void insert(const Neighbor &nbr) {
+    if (capacity_ == 0) return;
     if (size_ == capacity_ && data_[size_ - 1] < nbr) {
       return;
     }
@@ -477,6 +486,7 @@ class NeighborPriorityQueue {
   }
 
   void reserve(size_t capacity) {
+    if (capacity == SIZE_MAX) throw std::bad_alloc();
     if (capacity + 1 > data_.size()) {
       data_.resize(capacity + 1);
     }
@@ -500,12 +510,33 @@ class NeighborPriorityQueue {
     cur_ = 0;
   }
 
+  void release() {
+    PruneCandidates(data_.get_allocator()).swap(data_);
+    size_ = capacity_ = cur_ = 0;
+  }
+
  private:
   size_t size_;
   size_t capacity_;
   size_t cur_;
-  std::vector<Neighbor> data_;
+  PruneCandidates data_{PruneCandidates::allocator_type(false)};
 };
+
+// Retain exactly the prefix that sort + resize would pass to occlusion. The
+// traversal queue is independent: discarded history must not stop exploration.
+inline void CollectPruneCandidate(PruneCandidates &candidates,
+                                  const Neighbor &candidate,
+                                  diskann_id_t excluded, size_t limit) {
+  if (candidate.id == excluded || limit == 0) return;
+  if (candidates.size() == limit) {
+    if (!(candidate < candidates.front())) return;
+    std::pop_heap(candidates.begin(), candidates.end());
+    candidates.back() = candidate;
+  } else {
+    candidates.push_back(candidate);
+  }
+  std::push_heap(candidates.begin(), candidates.end());
+}
 
 }  // namespace core
 }  // namespace zvec

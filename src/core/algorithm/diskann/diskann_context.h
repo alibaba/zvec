@@ -16,6 +16,7 @@
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_context.h>
 #include "utility/topk_result_builder.h"
+#include "utility/visit_filter.h"
 #include "diskann_dist_calculator.h"
 #include "diskann_entity.h"
 #include "diskann_file_reader.h"
@@ -49,7 +50,8 @@ class DiskAnnContext : public IndexContext,
     kSearcherContext = 1,
     kBuilderContext = 2,
     kReducerContext = 3,
-    kFetchContext = 4
+    kFetchContext = 4,
+    kPruneContext = 5
   };
 
   //! Construct
@@ -194,11 +196,16 @@ class DiskAnnContext : public IndexContext,
     return list_size_;
   }
 
+  uint32_t element_size() const {
+    return element_size_;
+  }
+
   inline void reset_query(const void *query) {
     memcpy(query_, query, element_size_);
     memcpy(query_rotated_, query, element_size_);
 
-    dc_.reset_query(query);
+    // Staged build rows may be unpinned immediately after reset_query.
+    dc_.reset_query(entity_->buffered_build() ? query_ : query);
   }
 
   inline TopkHeap &topk_heap() {
@@ -290,16 +297,16 @@ class DiskAnnContext : public IndexContext,
     return best_list_nodes_;
   }
 
-  std::vector<Neighbor> &expanded_nodes() {
+  PruneCandidates &expanded_nodes() {
     return expanded_nodes_;
   }
 
-  std::vector<float> &occlude_factor() {
+  ailego::ConditionalBudgetedVector<float> &occlude_factor() {
     return occlude_factor_;
   }
 
-  VisitFilter &visit_filter() {
-    return visit_filter_;
+  VisitFilter &mmap_visit_filter() {
+    return mmap_visit_filter_;
   }
 
   DiskAnnSearchVisitFilter &search_visit_filter() {
@@ -450,12 +457,11 @@ class DiskAnnContext : public IndexContext,
   int error_code_{0};
 
   NeighborPriorityQueue best_list_nodes_;
-  std::vector<Neighbor> expanded_nodes_;
-  std::vector<float> occlude_factor_;
+  PruneCandidates expanded_nodes_;
+  ailego::ConditionalBudgetedVector<float> occlude_factor_;
 
-  VisitFilter visit_filter_{};
+  VisitFilter mmap_visit_filter_{};
   DiskAnnSearchVisitFilter search_visit_filter_;
-  float negative_probility_{DiskAnnEntity::kDefaultBFNegativeProbility};
 };
 
 }  // namespace core

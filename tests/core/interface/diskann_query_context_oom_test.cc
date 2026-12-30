@@ -6,8 +6,10 @@
 #include <numeric>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
+#include "algorithm/diskann/diskann_builder_entity.h"
 #include "algorithm/diskann/diskann_context.h"
 #include "algorithm/diskann/diskann_searcher_entity.h"
+#include "algorithm/diskann/diskann_streamer.h"
 #include "query_context_oom_fixture.h"
 
 namespace zvec {
@@ -40,6 +42,107 @@ void build_diskann_file(const std::string &path,
   }
   ASSERT_EQ(0, writer->train());
   ASSERT_EQ(0, writer->close());
+}
+
+TEST(DiskAnnBuilderOomTest, MmapPqCodesPreserveNoMemoryAndCanRetry) {
+  core::DiskAnnBuilderEntity entity;
+  constexpr size_t bytes = 4097;
+  // MSVC can overallocate large vectors for alignment.
+  refuse_next_allocation = true;
+  const int status = entity.prepare_codes(bytes);
+  ASSERT_FALSE(std::exchange(refuse_next_allocation, false));
+  EXPECT_EQ(core::IndexError_NoMemory, status);
+  EXPECT_EQ(0, entity.prepare_codes(bytes));
+}
+
+TEST(DiskAnnBuilderOomTest, BufferedPqCleanupDoesNotAllocate) {
+  const std::string prefix = "diskann_pq_cleanup_\xe5\x9b\xbe/index";
+  const auto directory = fs::u8path(prefix).parent_path();
+  ASSERT_TRUE(fs::create_directory(directory));
+  const auto cleanup = ailego::ScopeGuard::Make([&] {
+    std::error_code error;
+    fs::remove_all(directory, error);
+  });
+  const std::array<uint8_t, 2> codes{1, 2};
+  for (bool complete : {true, false}) {
+    SCOPED_TRACE(complete);
+    auto entity = std::make_unique<core::DiskAnnBuilderEntity>();
+    ASSERT_EQ(0, entity->enable_buffered_build(prefix));
+    ASSERT_EQ(0, entity->prepare_codes(codes.size()));
+    ASSERT_EQ(0,
+              entity->append_codes(codes.data(), complete ? codes.size() : 1));
+#if defined(_WIN32)
+    ASSERT_FALSE(fs::is_empty(directory));
+#endif
+    // Fail even a small path conversion during destruction.
+    refuse_next_allocation = true;
+    entity.reset();
+    const bool no_allocation = std::exchange(refuse_next_allocation, false);
+    EXPECT_TRUE(no_allocation);
+    EXPECT_TRUE(fs::is_empty(directory));
+  }
+}
+
+TEST_P(QueryContextOomTest, BufferedBuildOpenFailureAllowsMmapRetry) {
+  if (!GetParam()) GTEST_SKIP();
+  using Storage = ci::StorageOptions::StorageType;
+  auto path = (directory_ / "overwrite.index").string();
+  path.resize(127, 'x');
+  const auto param = diskann_parameters(1);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_diskann_file(path, *param, rows));
+  auto index = ci::IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+
+  // Overwrite skips the .input path. Fail the longer .build path after
+  // setting the buffered flag, then reuse the same object for mmap.
+  refused_allocation_size = (path + ".build").capacity() + 1;
+  const int status = index->open(path, {Storage::kBufferPool, true});
+  ASSERT_EQ(0u, std::exchange(refused_allocation_size, 0));
+  ASSERT_EQ(core::IndexError_NoMemory, status);
+  ASSERT_EQ(0, index->open(path, {Storage::kMMAP, true}));
+  for (uint32_t id = 0; id < rows.size(); ++id) {
+    ASSERT_EQ(0, index->add(ci::VectorData{ci::DenseVector{&rows[id]}}, id));
+  }
+  ASSERT_EQ(0, index->train());
+  ASSERT_EQ(0, index->close());
+}
+
+TEST_P(QueryContextOomTest, ExistingIndexCommitsOpenWithoutAllocation) {
+  class LoadedStreamer : public core::DiskAnnStreamer {
+    int open(core::IndexStorage::Pointer storage) override {
+      const int status = DiskAnnStreamer::open(std::move(storage));
+      if (status == 0) refuse_next_allocation = true;
+      return status;
+    }
+  };
+  class TestIndex : public ci::DiskAnnIndex {
+   public:
+    using ci::DiskAnnIndex::open;
+    int initialize(const ci::BaseIndexParam &param) {
+      const int status = init(param);
+      if (status != 0) return status;
+      streamer_ = std::make_shared<LoadedStreamer>();
+      return streamer_->init(proxima_index_meta_, proxima_index_params_);
+    }
+  };
+  const auto path = (directory_ / "existing.index").string();
+  const auto param = diskann_parameters(1);
+  std::vector<float> rows;
+  ASSERT_NO_FATAL_FAILURE(build_diskann_file(path, *param, rows));
+  TestIndex index;
+  ASSERT_EQ(0, index.initialize(*param));
+  const ci::StorageOptions options{
+      GetParam() ? ci::StorageOptions::StorageType::kBufferPool
+                 : ci::StorageOptions::StorageType::kMMAP,
+      false, true};
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const int status = index.open(path, options);
+    const bool no_allocation = std::exchange(refuse_next_allocation, false);
+    EXPECT_TRUE(no_allocation);
+    ASSERT_EQ(0, status);
+    ASSERT_EQ(0, index.close());
+  }
 }
 
 TEST_P(QueryContextOomTest, DiskAnnCloneFailurePreservesNoMemoryAndCanRetry) {

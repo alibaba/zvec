@@ -14,6 +14,7 @@
 #pragma once
 
 #include <utility>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_framework.h>
 #include "diskann_read_memory.h"
 
@@ -23,6 +24,22 @@ namespace core {
 using dist_t = float;
 using diskann_key_t = uint64_t;
 using diskann_id_t = uint32_t;
+using DiskAnnBuildIds = ailego::ConditionalBudgetedVector<diskann_id_t>;
+
+struct DiskAnnNeighborView {
+  const diskann_id_t *ids = nullptr;
+  size_t count = 0;
+
+  const diskann_id_t *begin() const {
+    return ids;
+  }
+  const diskann_id_t *end() const {
+    return count ? ids + count : ids;
+  }
+  size_t size() const {
+    return count;
+  }
+};
 
 constexpr diskann_id_t kInvalidId = static_cast<diskann_id_t>(-1);
 constexpr diskann_key_t kInvalidKey = static_cast<diskann_key_t>(-1);
@@ -158,13 +175,94 @@ class DiskAnnEntity {
     return nullptr;
   }
 
+  //! Keep paged or temporary vector data alive for the caller's whole read.
+  //! Legacy entities expose stable storage and need no owning handle.
+  virtual int read_vector(diskann_id_t id,
+                          IndexStorage::MemoryBlock &block) const {
+    block = IndexStorage::MemoryBlock();
+    const void *vector = get_vector(id);
+    if (vector == nullptr) {
+      return IndexError_ReadData;
+    }
+    block =
+        IndexStorage::MemoryBlock::MakeBorrowedView(const_cast<void *>(vector));
+    return 0;
+  }
+
+  // Only buffered builds charge graph and encoding workspaces to the page
+  // pool. A configured process-wide pool can also exist for MMAP builds.
+  virtual bool buffered_build() const {
+    return false;
+  }
+  DiskAnnBuildIds::allocator_type build_allocator() const {
+    return DiskAnnBuildIds::allocator_type(buffered_build());
+  }
+
+  // A bounded neighbor batch. All returned handles remain valid together;
+  // failure releases every handle, including those filled before the error.
+  static constexpr size_t kVectorReadBatchSize = 32;
+  virtual bool prefer_vector_batch() const {
+    return false;
+  }
+  virtual int read_vectors(const diskann_id_t *ids,
+                           IndexStorage::MemoryBlock *blocks,
+                           size_t count) const {
+    if (count == 0) return 0;
+    if (!ids || !blocks || count > kVectorReadBatchSize)
+      return IndexError_InvalidArgument;
+    for (size_t i = 0; i < count; ++i) blocks[i].reset();
+    for (size_t i = 0; i < count; ++i) {
+      const int ret = read_vector(ids[i], blocks[i]);
+      if (ret != 0) {
+        for (size_t j = 0; j < count; ++j) blocks[j].reset();
+        return ret;
+      }
+    }
+    return 0;
+  }
+
   virtual std::pair<uint32_t, const diskann_id_t *> get_neighbors(
       diskann_id_t /*id*/) const {
     return std::make_pair(0, nullptr);
   }
 
-  virtual int set_neighbors(
-      diskann_id_t /*id*/, const std::vector<diskann_id_t> & /*neighbor_ids*/) {
+  // In-memory rows are borrowed under the caller's node lock (or during
+  // exclusive pruning/dump). A paged row lives in caller-owned scratch.
+  int neighbor_view(diskann_id_t id, DiskAnnBuildIds &scratch,
+                    DiskAnnNeighborView &view) const {
+    if (!buffered_build()) {
+      const auto row = get_neighbors(id);
+      if (row.first && !row.second) return IndexError_ReadData;
+      view = {row.second, row.first};
+      return 0;
+    }
+    const int ret = read_neighbors(id, &scratch);
+    if (ret != 0) return ret;
+    view = {scratch.data(), scratch.size()};
+    return 0;
+  }
+
+  //! Snapshot adjacency before releasing a page or changing another node.
+  virtual int read_neighbors(diskann_id_t id, DiskAnnBuildIds *neighbors) const
+      try {
+    if (neighbors == nullptr) {
+      return IndexError_InvalidArgument;
+    }
+    neighbors->clear();
+    const auto view = get_neighbors(id);
+    if (view.first != 0) {
+      if (view.second == nullptr) {
+        return IndexError_ReadData;
+      }
+      neighbors->assign(view.second, view.second + view.first);
+    }
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
+  virtual int set_neighbors(diskann_id_t /*id*/,
+                            const DiskAnnBuildIds & /*neighbor_ids*/) {
     return IndexError_NotImplemented;
   }
 
@@ -178,6 +276,7 @@ class DiskAnnEntity {
   //! Get primary key of the node id
   virtual diskann_key_t get_key(diskann_id_t id) const = 0;
 
+  // Checked accessors distinguish pageable-metadata I/O errors from a miss.
   virtual int read_key(diskann_id_t id, diskann_key_t *key) const {
     if (!key || id >= doc_cnt()) return IndexError_InvalidArgument;
     *key = get_key(id);
