@@ -402,7 +402,7 @@ Status run_single_pass_forward_scan(
   }
   // Re-check deletion state AFTER scan() captures its snapshot so a concurrent
   // first delete arriving before scan() is never missed.
-  IndexFilter::Ptr live_del = segment->get_filter();
+  IndexFilter::Ptr live_del = segment->get_deletion_filter();
   const IndexFilter *del_ptr = live_del.get();
 
   std::optional<cp::Expression> bound_expr;
@@ -516,7 +516,7 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
   // visible.
   const std::vector<std::string> empty_cols;
   const auto &probe_cols = forward_filter ? filter_cols : empty_cols;
-  const bool had_deletions = segment->get_filter() != nullptr;
+  const bool had_deletions = segment->get_deletion_filter() != nullptr;
   auto prepared = segment->prepare_forward_read(probe_cols, had_deletions);
   if (!prepared.ok() && prepared.status().IsOutOfMemory()) {
     return Status(StatusCode::RESOURCE_EXHAUSTED, prepared.status().message());

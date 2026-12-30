@@ -2047,7 +2047,7 @@ void CollectionImpl::prepare_query_internal_ids() {
       // Resolve once for all dense fields without scanning physical row IDs.
       read_only_filters_.reserve(read_only_segments_.size());
       for (const auto &segment : read_only_segments_) {
-        read_only_filters_.push_back(segment->get_snapshot_filter());
+        read_only_filters_.push_back(segment->get_read_only_deletion_filter());
       }
     }
     const auto *index_params =

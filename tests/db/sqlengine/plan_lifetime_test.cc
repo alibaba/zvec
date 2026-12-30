@@ -581,11 +581,11 @@ TEST(PlanLifetimeTest, ConcurrentFirstDeleteObservedByDocFilterAndUnfiltered) {
       d.set<std::vector<float>>("vec", {static_cast<float>(i), 0.0f});
       ASSERT_TRUE(seg->insert(d).ok());
     }
-    // Dump and seal with an empty DeleteStore so seg->get_filter() is genuinely
-    // nullptr when DocFilter is constructed.
+    // Keep the delete store empty through sealing so the deletion filter
+    // is null when DocFilter is constructed.
     ASSERT_TRUE(seg->dump().ok());
     seg->remove_writing_forward_block();
-    ASSERT_EQ(seg->get_filter(), nullptr);
+    ASSERT_EQ(seg->get_deletion_filter(), nullptr);
 
     // Construct DocFilter before the first deletion.
     auto qinfo = std::make_shared<QueryInfo>();
@@ -614,12 +614,12 @@ TEST(PlanLifetimeTest, ConcurrentFirstDeleteObservedByDocFilterAndUnfiltered) {
       uint64_t doc_count_snapshot() const override {
         return inner_->doc_count_snapshot();
       }
-      DeletionFilter::Ptr get_filter() override {
-        return inner_->get_filter();
+      DeletionFilter::Ptr get_deletion_filter() override {
+        return inner_->get_deletion_filter();
       }
       CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
           const std::string &field_name) const override {
-        EXPECT_EQ(inner_->get_filter(), nullptr);
+        EXPECT_EQ(inner_->get_deletion_filter(), nullptr);
         deletes_->mark_deleted(3);
         return inner_->get_combined_vector_indexer(field_name);
       }
@@ -1317,7 +1317,7 @@ TEST(PlanLifetimeTest, DocFilterBfFallbackBacksOffOnArrowCapacityError) {
     size_t capacity_error_threshold{32};
     size_t payload_padding_bytes{1024 * 1024};
 
-    DeletionFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_deletion_filter() override {
       return nullptr;
     }
 
@@ -1561,7 +1561,7 @@ class NullScanSegment : public MockSegment {
     return nullptr;
   }
 
-  DeletionFilter::Ptr get_filter() override {
+  DeletionFilter::Ptr get_deletion_filter() override {
     ++filter_calls;
     if (fail_on_second_scan_only && filter_calls >= 2) {
       return std::make_shared<DummyFilter>();
@@ -1925,7 +1925,7 @@ TEST(PlanLifetimeTest, DeterministicFtsCallbackFetchDuringDumpNoDeadlock) {
   // the doc_ids_mtx_ -> get_global_doc_id() path instead of short-circuiting.
   deletes->mark_deleted(105);
 
-  auto live_filter = seg->get_filter();
+  auto live_filter = seg->get_deletion_filter();
   ASSERT_NE(live_filter, nullptr);
   ASSERT_TRUE(live_filter->is_filtered(5));
 
@@ -4166,7 +4166,7 @@ TEST(PlanLifetimeTest,
     mutable std::atomic<int> fetch_calls{0};
     mutable std::atomic<size_t> fetched_rows{0};
 
-    DeletionFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_deletion_filter() override {
       return nullptr;
     }
 
@@ -4426,7 +4426,7 @@ TEST(PlanLifetimeTest, InvertArrowFallbackExponentialRampAndByteBudgetCap) {
 
     mutable std::vector<size_t> fetch_sizes;
 
-    DeletionFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_deletion_filter() override {
       return nullptr;
     }
 
@@ -4905,7 +4905,7 @@ TEST(PlanLifetimeTest,
     mutable std::atomic<int> vec_indexer_calls{0};
     mutable std::atomic<int> doc_count_calls{0};
 
-    DeletionFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_deletion_filter() override {
       return nullptr;
     }
 
@@ -5041,7 +5041,7 @@ TEST(PlanLifetimeTest, SegmentPlannerAndMultiBatchArrowBindReuse) {
 
       mutable std::atomic<int> filter_fetches{0};
 
-      DeletionFilter::Ptr get_filter() override {
+      DeletionFilter::Ptr get_deletion_filter() override {
         return nullptr;
       }
 
@@ -5699,7 +5699,7 @@ TEST(PlanLifetimeTest, DocFilterOutOfBitmapAndInvertedMaxId) {
       return field_name == "tag" ? inv_ : nullptr;
     }
 
-    DeletionFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_deletion_filter() override {
       return del_;
     }
 

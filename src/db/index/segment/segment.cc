@@ -282,9 +282,9 @@ class SegmentImpl : public Segment,
       const std::string &field_name, const fts::FtsAstNode &ast,
       const fts::FtsQueryParams &params) override;
 
-  DeletionFilter::Ptr get_filter() override;
+  DeletionFilter::Ptr get_deletion_filter() override;
 
-  IndexFilter::Ptr get_snapshot_filter() override;
+  IndexFilter::Ptr get_read_only_deletion_filter() override;
 
   Status create_all_vector_indexes(
       int concurrency, SegmentMeta::Ptr *new_segment_meta,
@@ -2649,7 +2649,7 @@ InvertedColumnIndexer::Ptr SegmentImpl::get_scalar_indexer(
   return nullptr;
 }
 
-IndexFilter::Ptr SegmentImpl::get_snapshot_filter() {
+IndexFilter::Ptr SegmentImpl::get_read_only_deletion_filter() {
   if (delete_store_->empty() || delete_range_.is_clean(*delete_store_)) {
     return nullptr;
   }
@@ -2657,7 +2657,7 @@ IndexFilter::Ptr SegmentImpl::get_snapshot_filter() {
 }
 
 Segment::DeletionFilter::Ptr Segment::prepare_deletion_filter() {
-  auto live = get_filter();
+  auto live = get_deletion_filter();
   if (!live) return nullptr;
   auto state = prepare_forward_read({}, true);
   if (state.ok() && state->deletion_filter) {
@@ -2666,7 +2666,7 @@ Segment::DeletionFilter::Ptr Segment::prepare_deletion_filter() {
   return live;
 }
 
-Segment::DeletionFilter::Ptr SegmentImpl::get_filter() {
+Segment::DeletionFilter::Ptr SegmentImpl::get_deletion_filter() {
   if (delete_store_->empty()) {
     return nullptr;
   }

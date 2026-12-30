@@ -389,7 +389,7 @@ class MockSegment : public Segment {
     return std::make_shared<arrow::TableBatchReader>(table.ValueOrDie());
   }
 
-  DeletionFilter::Ptr get_filter() override {
+  DeletionFilter::Ptr get_deletion_filter() override {
     return std::make_shared<MockIndexFilter>();
   }
 

@@ -935,7 +935,7 @@ TEST_P(ForwardFilterReadTest, MutableLockedReadsSeeAppendsAndDeletes) {
   ASSERT_TRUE(candidate->compute_filter().ok());
   ASSERT_TRUE(constant->compute_filter().ok());
   // A writing segment keeps the locked deletion lookup.
-  EXPECT_EQ(candidate->deletion_filter(), segment_->get_filter());
+  EXPECT_EQ(candidate->deletion_filter(), segment_->get_deletion_filter());
   auto added = TestHelper::CreateDoc(97, *schema_);
   ASSERT_TRUE(segment_->insert(added).ok());
   EXPECT_FALSE(candidate->is_filtered(97));
@@ -2139,7 +2139,7 @@ TEST_P(ForwardFilterReadTest, SealedDeletionMatchesSegmentFilter) {
   for (bool reopened : {false, true}) {
     SCOPED_TRACE(reopened ? "reopened" : "dumped");
     if (reopened) ASSERT_NO_FATAL_FAILURE(reopen_persisted(false));
-    const auto live = segment_->get_filter();
+    const auto live = segment_->get_deletion_filter();
     ASSERT_NE(live, nullptr);
     auto filtered = filter({"i32"}, cp::literal(true));
     auto info = std::make_shared<sqlengine::QueryInfo>();
@@ -2178,7 +2178,7 @@ TEST_P(ForwardFilterReadTest, SealedDeletionMatchesSegmentFilter) {
           ASSERT_EQ(state->deletion_filter->is_filtered(row), deleted) << row;
         }
       }
-      // Rows outside the segment are not deleted rows, as with get_filter().
+      // Both filters treat rows outside the segment as undeleted.
       EXPECT_EQ(unfiltered.is_filtered(2053), live->is_filtered(2053));
       EXPECT_FALSE(unfiltered.is_filtered(UINT64_MAX));
     };
@@ -2239,8 +2239,8 @@ class RecallTestSegment final : public MockSegment {
   RecallTestSegment(Segment::Ptr inner, CombinedVectorColumnIndexer::Ptr index)
       : inner_(std::move(inner)), index_(std::move(index)) {}
 
-  DeletionFilter::Ptr get_filter() override {
-    return inner_->get_filter();
+  DeletionFilter::Ptr get_deletion_filter() override {
+    return inner_->get_deletion_filter();
   }
   uint64_t doc_count_snapshot() const override {
     return inner_->doc_count_snapshot();
@@ -2649,7 +2649,7 @@ TEST_P(IpcForwardFilterReadTest,
         : table_(std::move(table)),
           inv_(std::make_shared<OobInvertIndexer>(std::move(inv_ids))) {}
 
-    DeletionFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_deletion_filter() override {
       return nullptr;
     }
 
@@ -2889,7 +2889,7 @@ TEST_P(IpcForwardFilterReadTest,
     bool has_deletes{false};
     mutable std::atomic<int> with_deletion_requests{0};
 
-    DeletionFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_deletion_filter() override {
       return has_deletes ? counting_filter_ : nullptr;
     }
 
@@ -2988,7 +2988,7 @@ TEST_P(IpcForwardFilterReadTest,
   ASSERT_TRUE(segment_->dump().ok());
   segment_->remove_writing_forward_block();
   ASSERT_NO_FATAL_FAILURE(reopen_persisted(false));
-  EXPECT_EQ(segment_->get_filter(), nullptr);
+  EXPECT_EQ(segment_->get_deletion_filter(), nullptr);
   auto state = segment_->prepare_forward_read({}, true);
   ASSERT_TRUE(state.ok());
   ASSERT_NE(state->deletion_filter, nullptr);
@@ -3028,7 +3028,7 @@ TEST_P(IpcForwardFilterReadTest,
         : table_(std::move(table)),
           inv_(std::make_shared<RangeInvertIndexer>(inv_count)) {}
 
-    DeletionFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_deletion_filter() override {
       return nullptr;
     }
 
@@ -3439,7 +3439,7 @@ TEST_P(IpcForwardFilterReadTest,
 
     mutable std::atomic<int> scan_calls{0};
 
-    DeletionFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_deletion_filter() override {
       return nullptr;
     }
 
@@ -3595,7 +3595,7 @@ TEST_P(IpcForwardFilterReadTest,
 
     mutable std::atomic<int> gid_materialize_flushes{0};
 
-    DeletionFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_deletion_filter() override {
       return nullptr;
     }
 
@@ -3733,8 +3733,8 @@ TEST_P(ForwardFilterReadTest,
         : inner_(std::move(inner)),
           inv_(std::make_shared<CustomIdsInvertIndexer>(std::move(ids))) {}
 
-    DeletionFilter::Ptr get_filter() override {
-      return inner_->get_filter();
+    DeletionFilter::Ptr get_deletion_filter() override {
+      return inner_->get_deletion_filter();
     }
 
     uint64_t doc_count_snapshot() const override {

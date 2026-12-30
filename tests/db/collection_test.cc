@@ -834,9 +834,9 @@ TEST_F(CollectionTest, OptimizeCountsOnlyDeletesRemovedByItsSnapshot) {
       ASSERT_TRUE(read.ok()) << read.status().ToString();
       ASSERT_NE(read->deletion_filter, nullptr);
       EXPECT_FALSE(read->deletion_filter->range_is_clean());
-      auto snapshot = (*recovered)->get_snapshot_filter();
-      ASSERT_NE(snapshot, nullptr);
-      EXPECT_TRUE(snapshot->is_filtered(2));
+      auto read_only_filter = (*recovered)->get_read_only_deletion_filter();
+      ASSERT_NE(read_only_filter, nullptr);
+      EXPECT_TRUE(read_only_filter->is_filtered(2));
     }
   };
 

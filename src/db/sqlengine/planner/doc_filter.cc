@@ -590,9 +590,9 @@ Status DocFilter::prepare_predicates(float bf_ratio) {
       if (forward_mode_ == ForwardFilterMode::kPrecomputed &&
           forward_filter_expr_) {
         std::vector<uint64_t> surviving;
-        auto s =
-            filter_bf_candidates(*bf_ids, segment_->get_filter() != nullptr,
-                                 validated_doc_count, &surviving);
+        auto s = filter_bf_candidates(
+            *bf_ids, segment_->get_deletion_filter() != nullptr,
+            validated_doc_count, &surviving);
         if (!s.ok()) {
           return s;
         }
@@ -605,7 +605,8 @@ Status DocFilter::prepare_predicates(float bf_ratio) {
     }
   }
 
-  const bool with_deletion = forward_filter_expr_ && segment_->get_filter();
+  const bool with_deletion =
+      forward_filter_expr_ && segment_->get_deletion_filter();
   Status status = Status::OK();
   if (forward_mode_ == ForwardFilterMode::kPrecomputed &&
       forward_filter_expr_) {
