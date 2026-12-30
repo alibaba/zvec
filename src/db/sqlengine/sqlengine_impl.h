@@ -14,10 +14,9 @@
 
 #pragma once
 
-#include <memory.h>
 #include <memory>
+#include <string>
 #include <vector>
-#include <arrow/api.h>
 #include <zvec/db/query.h>
 #include <zvec/db/schema.h>
 #include "analyzer/query_info.h"
@@ -32,18 +31,13 @@ namespace zvec::sqlengine {
 
 class SQLEngineImpl : public SQLEngine {
  public:
-  SQLEngineImpl(zvec::Profiler::Ptr profiler);
+  explicit SQLEngineImpl(zvec::Profiler::Ptr profiler);
 
   //! Build analyzed query info from a structured search query.
   Result<QueryInfo::Ptr> build_query_info(CollectionSchema::Ptr collection,
                                           const SearchQuery &request,
-                                          std::shared_ptr<GroupBy> group_by);
-
-  //! Perform search with given analyzed query_info and segments
-  Result<std::unique_ptr<arrow::RecordBatchReader>> search_by_query_info(
-      CollectionSchema::Ptr collection,
-      const std::vector<Segment::Ptr> &segments,
-      sqlengine::QueryInfo::Ptr query_info);
+                                          std::shared_ptr<GroupBy> group_by,
+                                          bool scalar_only = false);
 
   Result<DocPtrList> execute(
       CollectionSchema::Ptr collection, SearchQuery query,
@@ -54,20 +48,17 @@ class SQLEngineImpl : public SQLEngine {
       const GroupByVectorQuery &group_by_query,
       const std::vector<Segment::Ptr> &segments) override;
 
+  Result<std::vector<uint64_t>> execute_doc_ids(
+      CollectionSchema::Ptr collection, SearchQuery query,
+      const std::vector<Segment::Ptr> &segments) override;
+
   const std::string &execution_time_info() {
     return execution_time_info_;
   }
 
  private:
-  Result<DocPtrList> fill_result(
-      const std::vector<FieldAndSchema> &output_fields,
-      arrow::RecordBatchReader *reader);
-
   Result<QueryInfo::Ptr> parse_sql_info(const CollectionSchema &schema,
                                         const SQLInfo::Ptr &sql_info);
-
-  Result<GroupResults> fill_group_by_result(const QueryInfo &query_info,
-                                            arrow::RecordBatchReader *reader);
 
   //! Parse FTS query into a FtsCondInfo (AST + field name).
   Result<FtsCondInfo::Ptr> parse_fts_query(

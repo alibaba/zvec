@@ -25,6 +25,8 @@
 #include <rocksdb/utilities/stackable_db.h>
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/column/inverted_column/inverted_rocksdb_merger.h"
+#include "db/sqlengine/sqlengine.h"
+#include "sqlengine/mock_segment.h"
 #include "tests/test_util.h"
 
 
@@ -96,9 +98,19 @@ class ReadCounter : public rocksdb::StackableDB {
     return StackableDB::Write(options, batch);
   }
 
+  using StackableDB::Flush;
+  rocksdb::Status Flush(const rocksdb::FlushOptions &options,
+                        rocksdb::ColumnFamilyHandle *cf) override {
+    if (fail_cdf_flush && cf && cf->GetName() == INVERT_CDF) {
+      return rocksdb::Status::IOError("injected CDF flush failure");
+    }
+    return StackableDB::Flush(options, cf);
+  }
+
   std::optional<std::string> fail_get_key;
   std::string fail_iterator_cf;
   bool fail_next_write{false};
+  bool fail_cdf_flush{false};
   std::atomic<size_t> reads{0};
   std::atomic<size_t> term_gets{0};
   std::atomic<size_t> term_iters{0};
@@ -126,9 +138,10 @@ class InvertedRangeCacheTest : public testing::Test {
   }
 
 
-  void create(DataType type = DataType::INT32) {
-    field_ = FieldSchema("value", type, true,
-                         std::make_shared<InvertIndexParams>(true, false));
+  void create(DataType type = DataType::INT32, bool enable_range = true) {
+    field_ =
+        FieldSchema("value", type, true,
+                    std::make_shared<InvertIndexParams>(enable_range, false));
     ASSERT_TRUE(context_
                     .create(path_, {"value$TERMS", "value$RANGES", INVERT_CDF},
                             std::make_shared<InvertedRocksdbValueMerger>())
@@ -139,9 +152,12 @@ class InvertedRangeCacheTest : public testing::Test {
   }
 
 
-  void reopen() {
+  void reopen(bool fail_terms = false) {
+    const bool was_sealed = column_->is_sealed();
     column_.reset();
-    ASSERT_TRUE(context_.flush().ok());
+    if (!context_.read_only()) {
+      ASSERT_TRUE(context_.flush().ok());
+    }
     ASSERT_TRUE(context_.close().ok());
     ASSERT_TRUE(
         context_
@@ -150,13 +166,16 @@ class InvertedRangeCacheTest : public testing::Test {
     auto original = std::move(context_.db_);
     auto counter = std::make_unique<ReadCounter>(original.get());
     auto *reader = counter.get();
+    if (fail_terms) reader->fail_iterator_cf = "value$TERMS";
     context_.db_ = std::move(counter);
     AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
     column_ = InvertedColumnIndexer::CreateAndOpen("prefix_test", field_,
                                                    context_, true);
     ASSERT_NE(column_, nullptr);
+    EXPECT_EQ(column_->is_sealed(), was_sealed);
     EXPECT_EQ(reader->range_iters.load(), 0);
-    EXPECT_EQ(reader->term_iters.load(), 0);
+    EXPECT_EQ(reader->term_iters.load(),
+              was_sealed && column_->supports_term_bounds() ? 1u : 0u);
   }
 
 
@@ -246,6 +265,186 @@ class InvertedRangeCacheTest : public testing::Test {
 
 
 namespace {
+
+TEST_F(InvertedRangeCacheTest, ExactIntegerBoundsSurviveReopen) {
+  using Match = InvertedColumnIndexer::RangeMatch;
+  create();
+  const auto data = values(false);
+  const auto classify = [&](CompareOp op, int32_t bound) {
+    return column_->classify_range(Raw(bound), op, data.size());
+  };
+  EXPECT_EQ(classify(CompareOp::GE, -4000), Match::Unknown);
+  ASSERT_TRUE(column_->seal().ok());
+  const auto check = [&]() {
+    // Input is shuffled and spans both sides of the signed encoding boundary.
+    EXPECT_EQ(classify(CompareOp::LT, -4000), Match::None);
+    EXPECT_EQ(classify(CompareOp::LE, -4001), Match::None);
+    EXPECT_EQ(classify(CompareOp::GT, 3999), Match::None);
+    EXPECT_EQ(classify(CompareOp::GE, 4000), Match::None);
+    EXPECT_EQ(classify(CompareOp::LT, 4000), Match::All);
+    EXPECT_EQ(classify(CompareOp::LE, 3999), Match::All);
+    EXPECT_EQ(classify(CompareOp::GT, -4001), Match::All);
+    EXPECT_EQ(classify(CompareOp::GE, -4000), Match::All);
+    EXPECT_EQ(classify(CompareOp::GT, -4000), Match::Unknown);
+    EXPECT_EQ(classify(CompareOp::LT, 3999), Match::Unknown);
+    EXPECT_EQ(classify(CompareOp::GE, 3999), Match::Unknown);
+    EXPECT_EQ(classify(CompareOp::LE, -4000), Match::Unknown);
+    EXPECT_EQ(classify(CompareOp::EQ, 0), Match::Unknown);
+    EXPECT_EQ(
+        column_->classify_range(Raw(4000), CompareOp::LT, data.size() + 1),
+        Match::Unknown);
+  };
+  check();
+  reopen();
+  check();
+}
+
+
+TEST_F(InvertedRangeCacheTest, ConstantTermSurvivesDroppedRangeBuckets) {
+  using Match = InvertedColumnIndexer::RangeMatch;
+  create();
+  for (uint32_t id = 0; id < 32; ++id) {
+    ASSERT_TRUE(column_->insert(id, Raw(7)).ok());
+  }
+  const auto check = [&]() {
+    EXPECT_EQ(cached_range(column_), nullptr);
+    EXPECT_EQ(column_->classify_range(Raw(7), CompareOp::GE, 32), Match::All);
+    EXPECT_EQ(column_->classify_range(Raw(7), CompareOp::LE, 32), Match::All);
+    EXPECT_EQ(column_->classify_range(Raw(7), CompareOp::GT, 32), Match::None);
+    EXPECT_EQ(column_->classify_range(Raw(7), CompareOp::LT, 32), Match::None);
+    EXPECT_EQ(column_->classify_range("7", CompareOp::LT, 32), Match::Unknown);
+  };
+  {
+    auto original = std::move(context_.db_);
+    auto counter = std::make_unique<ReadCounter>(original.get());
+    auto *reader = counter.get();
+    context_.db_ = std::move(counter);
+    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+    ASSERT_TRUE(column_->seal().ok());
+    // One iterator for the statistics scan and one for the optional bounds.
+    EXPECT_EQ(reader->term_iters.load(), 2u);
+    const auto reads = reader->reads.load();
+    check();
+    EXPECT_EQ(reader->reads.load(), reads);
+  }
+  reopen();
+  check();
+}
+
+
+TEST_F(InvertedRangeCacheTest, EmptyVectorRangeSkipsPostingsAndVectorIndex) {
+  // With one term the CDF can estimate 100% for "value < 7" and choose
+  // to read the entire posting for 7 before taking its complement.
+  create();
+  for (uint32_t id = 0; id < 32; ++id) {
+    ASSERT_TRUE(column_->insert(id, Raw(7)).ok());
+  }
+  ASSERT_TRUE(column_->seal().ok());
+
+  class EmptyRangeSegment final : public MockSegment {
+   public:
+    uint64_t doc_count_snapshot() const override {
+      return 32;
+    }
+    InvertedColumnIndexer::Ptr get_scalar_indexer(
+        const std::string &) const override {
+      return index;
+    }
+    CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
+        const std::string &) const override {
+      ADD_FAILURE() << "Unexpected vector index access";
+      return nullptr;
+    }
+    InvertedColumnIndexer::Ptr index;
+  };
+  auto segment = std::make_shared<EmptyRangeSegment>();
+  segment->index = column_;
+  auto schema = std::make_shared<CollectionSchema>("constant");
+  ASSERT_TRUE(schema->add_field(std::make_shared<FieldSchema>(field_)).ok());
+  ASSERT_TRUE(schema
+                  ->add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<FlatIndexParams>(MetricType::L2)))
+                  .ok());
+  SearchQuery query;
+  query.filter_ = "value < 7";
+  query.topk_ = 1;
+  query.target_.field_name_ = "vec";
+  query.target_.set_vector(std::string(4 * sizeof(float), '\0'));
+
+  auto original = std::move(context_.db_);
+  auto counter = std::make_unique<ReadCounter>(original.get());
+  auto *reader = counter.get();
+  context_.db_ = std::move(counter);
+  AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+  auto engine = sqlengine::SQLEngine::create(std::make_shared<Profiler>());
+  auto result = engine->execute(schema, query, {segment});
+  EXPECT_EQ(reader->reads.load(), 0u);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  EXPECT_TRUE(result->empty());
+}
+
+
+TEST_F(InvertedRangeCacheTest, UnsignedBoundsWithoutRangeOptimization) {
+  using Match = InvertedColumnIndexer::RangeMatch;
+  create(DataType::UINT64, false);
+  const auto raw = [](uint64_t value) {
+    return std::string(reinterpret_cast<const char *>(&value), sizeof(value));
+  };
+  ASSERT_TRUE(column_->insert(0, raw(UINT64_MAX)).ok());
+  ASSERT_TRUE(column_->insert(1, raw(0)).ok());
+  ASSERT_TRUE(column_->insert_null(2).ok());
+  ASSERT_TRUE(column_->seal().ok());
+  const auto check = [&]() {
+    EXPECT_EQ(column_->classify_range(raw(0), CompareOp::LT, 3), Match::None);
+    EXPECT_EQ(column_->classify_range(raw(UINT64_MAX), CompareOp::GT, 3),
+              Match::None);
+    EXPECT_EQ(column_->classify_range(raw(0), CompareOp::GE, 3),
+              Match::Unknown);
+    EXPECT_EQ(column_->classify_range(raw(1), CompareOp::LT, 3),
+              Match::Unknown);
+  };
+  check();
+  reopen();
+  check();
+}
+
+
+TEST_F(InvertedRangeCacheTest, OptionalTermReadFailureDisablesPruning) {
+  using Match = InvertedColumnIndexer::RangeMatch;
+  create(DataType::INT32, false);
+  ASSERT_TRUE(column_->insert(0, Raw(7)).ok());
+  {
+    auto original = std::move(context_.db_);
+    auto counter = std::make_unique<ReadCounter>(original.get());
+    counter->fail_iterator_cf = "value$TERMS";
+    context_.db_ = std::move(counter);
+    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+    ASSERT_TRUE(column_->seal().ok());
+  }
+  EXPECT_EQ(column_->classify_range(Raw(7), CompareOp::GE, 1), Match::Unknown);
+  ASSERT_NO_FATAL_FAILURE(reopen(/*fail_terms=*/true));
+  EXPECT_EQ(column_->classify_range(Raw(7), CompareOp::GE, 1), Match::Unknown);
+  auto result = column_->search(Raw(7), CompareOp::GE);
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->count(), 1u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_EQ(column_->classify_range(Raw(7), CompareOp::GE, 1), Match::All);
+}
+
+
+TEST_F(InvertedRangeCacheTest, MatchingEveryKeyDoesNotIncludeNullRows) {
+  using Match = InvertedColumnIndexer::RangeMatch;
+  create();
+  const auto data = values(true);
+  ASSERT_TRUE(column_->seal().ok());
+  ASSERT_NE(cached_range(column_), nullptr);
+  EXPECT_EQ(column_->classify_range(Raw(4000), CompareOp::LT, data.size()),
+            Match::Unknown);
+  EXPECT_EQ(column_->classify_range(Raw(4000), CompareOp::GE, data.size()),
+            Match::None);
+}
+
 
 TEST_F(InvertedRangeCacheTest,
        PersistsSixteenthsAndLoadsThemWhenReopenedReadOnly) {
@@ -348,6 +547,10 @@ TEST_F(InvertedRangeCacheTest, LegacySealUsesRangeScansOnReadOnlyOpen) {
   reopen();
   EXPECT_TRUE(column_->is_sealed());
   EXPECT_EQ(cached_range(column_), nullptr);
+  EXPECT_EQ(column_->classify_range(Raw(4000), CompareOp::GE, data.size()),
+            InvertedColumnIndexer::RangeMatch::None);
+  EXPECT_EQ(column_->classify_range(Raw(4000), CompareOp::LT, data.size()),
+            InvertedColumnIndexer::RangeMatch::Unknown);
   verify(data, {-4001, -1, 0, 1, 4001}, Raw);
   std::string marker;
   ASSERT_TRUE(
@@ -355,6 +558,32 @@ TEST_F(InvertedRangeCacheTest, LegacySealUsesRangeScansOnReadOnlyOpen) {
           ->Get(context_.read_opts_, "value" + INVERT_KEY_SEALED, &marker)
           .ok());
   EXPECT_EQ(marker, "sealed");
+}
+
+
+TEST_F(InvertedRangeCacheTest, UnsealedScansRejectIteratorErrors) {
+  create();
+  for (int32_t id = 0; id < 10; ++id) {
+    ASSERT_TRUE(column_->insert(id, Raw(id)).ok());
+  }
+  ASSERT_TRUE(column_->insert_null(10).ok());
+  ASSERT_TRUE(column_->flush_special_values().ok());
+  reopen();
+  ASSERT_FALSE(column_->is_sealed());
+  auto ne = column_->search(Raw(3), CompareOp::NE);
+  auto non_null = column_->search_non_null();
+  ASSERT_NE(ne, nullptr);
+  ASSERT_NE(non_null, nullptr);
+  EXPECT_EQ(ne->count(), 9u);
+  EXPECT_EQ(non_null->count(), 10u);
+
+  auto original = std::move(context_.db_);
+  auto counter = std::make_unique<ReadCounter>(original.get());
+  counter->fail_iterator_cf = "value$TERMS";
+  context_.db_ = std::move(counter);
+  AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+  EXPECT_EQ(column_->search(Raw(3), CompareOp::NE), nullptr);
+  EXPECT_EQ(column_->search_non_null(), nullptr);
 }
 
 
@@ -478,6 +707,8 @@ TEST_F(InvertedRangeCacheTest, FailedSealWriteDoesNotPublishAndCanBeRetried) {
       context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).IsNotFound());
   EXPECT_FALSE(column_->is_sealed());
   EXPECT_EQ(cached_range(column_), nullptr);
+  EXPECT_EQ(column_->classify_range(Raw(4000), CompareOp::GE, data.size()),
+            InvertedColumnIndexer::RangeMatch::Unknown);
   column_.reset();
   column_ = InvertedColumnIndexer::CreateAndOpen("prefix_test", field_,
                                                  context_, false);
@@ -490,6 +721,31 @@ TEST_F(InvertedRangeCacheTest, FailedSealWriteDoesNotPublishAndCanBeRetried) {
   reopen();
   ASSERT_NE(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
+}
+
+
+TEST_F(InvertedRangeCacheTest, CdfFlushFailureKeepsSealUnpublished) {
+  create();
+  const auto data = values();
+  {
+    auto original = std::move(context_.db_);
+    auto db = std::make_unique<ReadCounter>(original.get());
+    db->fail_cdf_flush = true;
+    context_.db_ = std::move(db);
+    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+    auto status = column_->seal();
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.message().find("injected CDF flush failure"),
+              std::string::npos);
+  }
+  EXPECT_FALSE(column_->is_sealed());
+  std::string value;
+  EXPECT_TRUE(
+      context_.db_->Get({}, "value" + INVERT_KEY_SEALED, &value).IsNotFound());
+  ASSERT_TRUE(column_->seal().ok());
+  reopen();
+  ASSERT_NE(cached_range(column_), nullptr);
+  verify(data, {-1, 0, 1}, Raw);
 }
 
 
@@ -796,6 +1052,11 @@ TEST_F(InvertedRangeCacheTest, SparseDocidsDoNotEnableNewComplementPlans) {
   auto result = column_->search(Raw(1000), CompareOp::LT);
   ASSERT_NE(result, nullptr);
   EXPECT_EQ(result->count(), 500);
+  EXPECT_EQ(column_->classify_range(Raw(0), CompareOp::GE, kMaxDocId + 1),
+            InvertedColumnIndexer::RangeMatch::Unknown);
+  reopen();
+  EXPECT_EQ(column_->classify_range(Raw(0), CompareOp::GE, kMaxDocId + 1),
+            InvertedColumnIndexer::RangeMatch::Unknown);
 }
 
 
@@ -807,6 +1068,8 @@ TEST_F(InvertedRangeCacheTest, AllNullValuesUseLegacySearch) {
   }
   ASSERT_TRUE(column_->seal().ok());
   EXPECT_EQ(cached_range(column_), nullptr);
+  EXPECT_EQ(column_->classify_range(Raw(0), CompareOp::LT, data.size()),
+            InvertedColumnIndexer::RangeMatch::Unknown);
   verify(data, {-1, 0, 1}, Raw);
   reopen();
   verify(data, {-1, 0, 1}, Raw);

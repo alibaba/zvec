@@ -76,6 +76,10 @@ std::string ReadIndexBytesForTest(const std::string &path) {
 
 class TestableIVFIndex : public IVFIndex {
  public:
+  using Index::init;
+  using Index::QueryContext;
+  using IVFIndex::open;
+
   int create_and_init_streamer_for_test(const BaseIndexParam &param) {
     return create_and_init_streamer(param);
   }
@@ -1104,6 +1108,27 @@ TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
       0, ::zvec::ailego::PoolPayloadBudget::get_instance().init(kBufferBudget));
   auto read_index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_NE(nullptr, read_index);
+
+  // An unused reader of the same type must not retire a live TLS context
+  // when it closes on the querying thread.
+  {
+    TestableIVFIndex active, unused;
+    const StorageOptions options{StorageOptions::StorageType::kMMAP, false,
+                                 true};
+    ASSERT_EQ(0, active.init(*param));
+    ASSERT_EQ(0, unused.init(*param));
+    ASSERT_EQ(0, active.open(index_name, options));
+    ASSERT_EQ(0, unused.open(index_name, options));
+    {
+      TestableIVFIndex::QueryContext acquired(active);
+      ASSERT_EQ(0, acquired.status());
+      auto *context = acquired.get().get();
+      ASSERT_NE(nullptr, context);
+      ASSERT_EQ(0, unused.close());
+      EXPECT_EQ(context, acquired.get().get());
+    }
+    ASSERT_EQ(0, active.close());
+  }
 
   // Load on a short-lived thread. Buffer-backed sub-indexes must own every
   // pointer they retain after Open rather than referencing that thread's TLS.

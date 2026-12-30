@@ -11,19 +11,6 @@ index 1234567..abcdefg 100644
    string(APPEND ARROW_PC_LIBS_PRIVATE " -latomic")
    list(APPEND ARROW_SHARED_INSTALL_INTERFACE_LIBS "atomic")
    list(APPEND ARROW_STATIC_INSTALL_INTERFACE_LIBS "atomic")
-diff --git a/cpp/src/arrow/acero/source_node.cc b/cpp/src/arrow/acero/source_node.cc
-index 0f5840676..cf68bfdcb 100644
---- a/cpp/src/arrow/acero/source_node.cc
-+++ b/cpp/src/arrow/acero/source_node.cc
-@@ -407,7 +407,7 @@ struct SchemaSourceNode : public SourceNode {
- struct RecordBatchReaderSourceNode : public SourceNode {
-   RecordBatchReaderSourceNode(ExecPlan* plan, std::shared_ptr<Schema> schema,
-                               arrow::AsyncGenerator<std::optional<ExecBatch>> generator)
--      : SourceNode(plan, schema, generator) {}
-+      : SourceNode(plan, schema, generator, Ordering::Implicit()) {}
- 
-   static Result<ExecNode*> Make(ExecPlan* plan, std::vector<ExecNode*> inputs,
-                                 const ExecNodeOptions& options) {
 diff --git a/cpp/cmake_modules/BuildUtils.cmake b/cpp/cmake_modules/BuildUtils.cmake
 index 1234567..abcdefg 100644
 --- a/cpp/cmake_modules/BuildUtils.cmake

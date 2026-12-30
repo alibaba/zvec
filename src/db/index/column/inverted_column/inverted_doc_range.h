@@ -97,6 +97,10 @@ class SegmentDocRangeStat {
   }
 
 
+  uint64_t total_doc_count() const {
+    return total_doc_count_;
+  }
+
   void evaluate_ratio(const std::string &value, CompareOp op,
                       uint64_t *total_size, uint64_t *range_size) const {
     if (doc_ranges_.size() == 0) {

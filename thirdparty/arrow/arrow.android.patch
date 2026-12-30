@@ -16,19 +16,6 @@ index 7fa4b66d4b..78bcb6d47e 100644
  # if building with a toolchain file, pass that through
  if(CMAKE_TOOLCHAIN_FILE)
    list(APPEND EP_COMMON_CMAKE_ARGS -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE})
-diff --git a/cpp/src/arrow/acero/source_node.cc b/cpp/src/arrow/acero/source_node.cc
-index 0f58406760..cf68bfdcbe 100644
---- a/cpp/src/arrow/acero/source_node.cc
-+++ b/cpp/src/arrow/acero/source_node.cc
-@@ -407,7 +407,7 @@ struct SchemaSourceNode : public SourceNode {
- struct RecordBatchReaderSourceNode : public SourceNode {
-   RecordBatchReaderSourceNode(ExecPlan* plan, std::shared_ptr<Schema> schema,
-                               arrow::AsyncGenerator<std::optional<ExecBatch>> generator)
--      : SourceNode(plan, schema, generator) {}
-+      : SourceNode(plan, schema, generator, Ordering::Implicit()) {}
- 
-   static Result<ExecNode*> Make(ExecPlan* plan, std::vector<ExecNode*> inputs,
-                                 const ExecNodeOptions& options) {
 diff --git a/cpp/src/arrow/vendored/datetime/tz.cpp b/cpp/src/arrow/vendored/datetime/tz.cpp
 index 2cf6c62a84..9e64b62297 100644
 --- a/cpp/src/arrow/vendored/datetime/tz.cpp

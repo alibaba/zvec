@@ -125,6 +125,13 @@ class InvertedColumnIndexer {
   virtual InvertedSearchResult::Ptr search_non_null() const;
 
 
+  // Exact bounds of a sealed integer column. Unknown includes partial
+  // matches and indexes without usable term bounds.
+  enum class RangeMatch { Unknown, None, All };
+  RangeMatch classify_range(const std::string &value, CompareOp op,
+                            uint64_t rows) const;
+
+
   /*!
    * \brief Evaluate the ratio of matching documents compared to total documents
    * \param value The value to compare against (e.g., "5", "10")
@@ -364,6 +371,15 @@ class InvertedColumnIndexer {
 
   rocksdb::Status index_array_len(uint32_t id, uint32_t len);
 
+  struct TermBounds {
+    std::string min;
+    std::string max;
+    bool has_nulls{false};
+  };
+
+  bool supports_term_bounds() const;
+  TermBounds read_term_bounds() const noexcept;
+  void publish_sealed(TermBounds bounds);
   Status generate_statistical_indexes(const std::atomic<bool> *stop_flag);
 
 
@@ -445,6 +461,7 @@ class InvertedColumnIndexer {
   bool enable_extended_wildcard_{false};
   std::atomic<uint32_t> max_id_{0};
   ConcurrentRoaringBitmap32 null_bitmap_{};
+  TermBounds term_bounds_;
   SegmentDocRangeStat::Ptr doc_range_stat_{nullptr};
   std::unique_ptr<InvertedRangeCache> range_cache_;
 };
