@@ -1718,7 +1718,7 @@ void RejectCoarseTraining(const Index::Pointer &index, size_t room) {
       pool.capacity() - pool.external_used() - pool.metadata_used();
   ASSERT_GT(headroom, room);
   ailego::MemoryReservation filler;
-  filler.add(headroom - room);
+  ASSERT_NO_THROW(filler.add(headroom - room));
   ASSERT_EQ(core::IndexError_NoMemory, index->train());
   EXPECT_FALSE(index->is_trained());
 }
@@ -1755,6 +1755,14 @@ TEST(IVFTraining, CosineUsesAutomaticBudgetBeforePostingTraining) {
       for (float &v : row) v = value(rng);
       ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
     }
+    // Reclaim input pages before measuring the sub-page budget. Reclaim
+    // can itself grow the eviction queue and change the metadata charge.
+    ASSERT_EQ(0, index->flush());
+    auto &queue = ailego::BlockEvictionQueue::get_instance();
+    for (int i = 0; i < 16 && pool.stats().page_used != 0; ++i) {
+      queue.reclaim_for_allocation(pool.capacity());
+    }
+    ASSERT_EQ(0U, pool.stats().page_used);
     // A normalized training matrix no longer needs to fit. Force a real
     // refusal with less than one source page, then retry the same index.
     ASSERT_NO_FATAL_FAILURE(
@@ -1768,7 +1776,7 @@ TEST(IVFTraining, CosineUsesAutomaticBudgetBeforePostingTraining) {
         const size_t headroom = budget.capacity() - budget.external_used() -
                                 budget.metadata_used();
         ASSERT_GT(headroom, room);
-        filler.add(headroom - room);
+        ASSERT_NO_THROW(filler.add(headroom - room));
       }
       ASSERT_EQ(0, index->train());
     }
