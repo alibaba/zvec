@@ -165,6 +165,14 @@ struct IndexMetric : public IndexModule {
   virtual float build_distance_offset() const {
     return 0.0f;
   }
+
+  //! Whether the internal distance is a negated inner product. Inner products
+  //! are unbounded, so no constant build_distance_offset() can make them
+  //! non-negative; graph builders compare similarities instead of dividing
+  //! distances for these metrics.
+  virtual bool is_inner_product() const {
+    return false;
+  }
 };
 
 }  // namespace core

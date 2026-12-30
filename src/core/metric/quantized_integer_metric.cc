@@ -298,6 +298,11 @@ class QuantizedIntegerMetric : public IndexMetric {
     return 0.0f;
   }
 
+  //! Retrieve if the internal distance is a negated inner product
+  bool is_inner_product() const override {
+    return origin_metric_type_ == MetricType::kInnerProduct;
+  }
+
   //! Retrieve query metric object of this index metric
   Pointer query_metric() const override {
     if (origin_metric_type_ == MetricType::kMipsSquaredEuclidean) {

@@ -21,6 +21,7 @@
 #include <unistd.h>
 #endif
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <future>
@@ -1751,6 +1752,109 @@ TEST_F(VamanaStreamerTest, TestAsymmetricQueryMetric) {
   ASSERT_EQ(2UL, primary_key_context->result().size());
   EXPECT_EQ(20UL, primary_key_context->result()[0].key());
   EXPECT_FLOAT_EQ(-2.0f, primary_key_context->result()[0].score());
+}
+
+// Inner product distances are negative, so RobustPrune must not divide them.
+TEST_F(VamanaStreamerTest, TestInnerProductRecall) {
+  constexpr size_t kTestDim = 64;
+  constexpr size_t kCnt = 3000U;
+  constexpr size_t kQueries = 100U;
+  constexpr size_t kTopk = 10U;
+
+  for (bool unit_norm : {true, false}) {
+    for (bool quantize : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "unit_norm=" << unit_norm << " quantize=" << quantize);
+
+      IndexMeta meta(IndexMeta::DataType::DT_FP32, kTestDim);
+      meta.set_metric("InnerProduct", 0, Params());
+      IndexReformer::Pointer reformer;
+      if (quantize) {
+        auto converter =
+            IndexFactory::CreateConverter("Int8StreamingConverter");
+        ASSERT_TRUE(converter);
+        ASSERT_EQ(0, converter->init(meta, Params()));
+        meta = converter->meta();
+        reformer = IndexFactory::CreateReformer(meta.reformer_name());
+        ASSERT_TRUE(reformer);
+        ASSERT_EQ(0, reformer->init(meta.reformer_params()));
+      }
+
+      Params params;
+      params.set(PARAM_VAMANA_STREAMER_MAX_DEGREE, 32U);
+      params.set(PARAM_VAMANA_STREAMER_SEARCH_LIST_SIZE, 100U);
+      params.set(PARAM_VAMANA_STREAMER_ALPHA, 1.2f);
+      params.set(PARAM_VAMANA_STREAMER_EF, 100U);
+      params.set(PARAM_VAMANA_STREAMER_BRUTE_FORCE_THRESHOLD, 500U);
+      auto streamer = IndexFactory::CreateStreamer("VamanaStreamer");
+      ASSERT_TRUE(streamer);
+      ASSERT_EQ(0, streamer->init(meta, params));
+      auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+      ASSERT_TRUE(storage);
+      ASSERT_EQ(0, storage->init(Params()));
+      ASSERT_EQ(0, storage->open(dir_ + "TestInnerProductRecall" +
+                                     std::to_string(unit_norm) +
+                                     std::to_string(quantize) + ".index",
+                                 true));
+      ASSERT_EQ(0, streamer->open(storage));
+
+      std::mt19937 gen(42);
+      std::normal_distribution<float> gauss;
+      std::lognormal_distribution<float> length(0.0f, 0.5f);
+      const IndexQueryMeta qmeta(IndexMeta::DataType::DT_FP32, kTestDim);
+      auto next_vector = [&](bool unit) {
+        NumericalVector<float> vec(kTestDim);
+        float squared = 0.0f;
+        for (size_t j = 0; j < kTestDim; ++j) {
+          vec[j] = gauss(gen);
+          squared += vec[j] * vec[j];
+        }
+        const float scale = (unit ? 1.0f : length(gen)) / std::sqrt(squared);
+        for (size_t j = 0; j < kTestDim; ++j) vec[j] *= scale;
+        return vec;
+      };
+
+      auto ctx = streamer->create_context();
+      ASSERT_TRUE(ctx);
+      for (size_t i = 0; i < kCnt; ++i) {
+        const auto vec = next_vector(unit_norm);
+        if (quantize) {
+          std::string record;
+          IndexQueryMeta record_meta;
+          ASSERT_EQ(
+              0, reformer->convert(vec.data(), qmeta, &record, &record_meta));
+          ASSERT_EQ(0, streamer->add_impl(i, record.data(), record_meta, ctx));
+        } else {
+          ASSERT_EQ(0, streamer->add_impl(i, vec.data(), qmeta, ctx));
+        }
+      }
+
+      auto knn_ctx = streamer->create_context();
+      auto linear_ctx = streamer->create_context();
+      knn_ctx->set_topk(kTopk);
+      linear_ctx->set_topk(kTopk);
+      size_t hits = 0;
+      for (size_t i = 0; i < kQueries; ++i) {
+        const auto vec = next_vector(true);
+        const void *query = vec.data();
+        IndexQueryMeta query_meta = qmeta;
+        std::string record;
+        if (quantize) {
+          ASSERT_EQ(
+              0, reformer->transform(vec.data(), qmeta, &record, &query_meta));
+          query = record.data();
+        }
+        ASSERT_EQ(0, streamer->search_impl(query, query_meta, knn_ctx));
+        ASSERT_EQ(0, streamer->search_bf_impl(query, query_meta, linear_ctx));
+        for (const auto &expected : linear_ctx->result()) {
+          for (const auto &actual : knn_ctx->result()) {
+            hits += expected.key() == actual.key();
+          }
+        }
+      }
+      EXPECT_GT(hits * 1.0f / (kQueries * kTopk), 0.90f);
+    }
+  }
 }
 
 // Test Vamana + INT8 quantization + rotation end-to-end

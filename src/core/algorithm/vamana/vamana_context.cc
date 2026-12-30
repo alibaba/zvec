@@ -39,6 +39,7 @@ VamanaContext::VamanaContext(size_t dimension,
       metric_(metric) {
   if (metric) {
     build_distance_offset_ = metric->build_distance_offset();
+    is_inner_product_ = metric->is_inner_product();
   }
 }
 
@@ -50,6 +51,7 @@ VamanaContext::VamanaContext(const IndexMetric::Pointer &metric,
       metric_(metric) {
   if (metric) {
     build_distance_offset_ = metric->build_distance_offset();
+    is_inner_product_ = metric->is_inner_product();
   }
 }
 
@@ -123,6 +125,7 @@ int VamanaContext::update_context(ContextType type, const IndexMeta &meta,
   magic_ = magic_num;
   if (metric) {
     build_distance_offset_ = metric->build_distance_offset();
+    is_inner_product_ = metric->is_inner_product();
   }
   dc_.update(entity.get(), metric, meta.dimension());
   if (query_prefetch_ready_) {

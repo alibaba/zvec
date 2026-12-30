@@ -667,6 +667,8 @@ int VamanaAlgorithm<EntityType>::refine_node(node_id_t id, float alpha,
 //        max over all selected neighbors p of: dist(query, candidate) / dist(p,
 //        candidate)
 //      If occlude_factor > cur_alpha, the candidate is occluded in this round.
+//      Inner product has no meaningful distance ratio, so the candidate is
+//      occluded when IP(p, candidate) > cur_alpha * IP(query, candidate).
 //   5. After all rounds, if _saturate_graph and alpha > 1, fill remaining
 //      slots with any un-selected candidates.
 // ============================================================================
@@ -693,6 +695,7 @@ void VamanaAlgorithm<EntityType>::robust_prune(node_id_t id,
   // Cosine / NormalizedCosine path (internal distance is -cos, so
   // offset=1 yields 1-cos which matches DiskANN's normalized-L2 semantics).
   const float dist_offset = ctx->build_distance_offset();
+  const bool is_inner_product = ctx->is_inner_product();
 
   // Truncate to max_occlusion_size (DiskANN's maxc parameter)
   size_t maxc = entity_.max_occlusion_size();
@@ -776,8 +779,19 @@ void VamanaAlgorithm<EntityType>::robust_prune(node_id_t id,
         // int8 cosine stores -cos(m,q) in [-1, 1]). Without this shift the
         // ratio loses its geometric meaning and RobustPrune produces a
         // poor-quality graph (low recall at low ef_search).
+        //
+        // DiskANN (inner product): distances are negated similarities, so
+        // compare the similarities directly. A factor just above cur_alpha
+        // occludes the candidate in this round only.
         for (uint32_t k = 0; k < batch_count; ++k) {
           uint32_t j = batch_indices[k];
+          if (is_inner_product) {
+            if (-batch_dists[k] > cur_alpha * -candidates[j].second) {
+              occlude_factor[j] =
+                  std::max(occlude_factor[j], cur_alpha + 0.01f);
+            }
+            continue;
+          }
           float dist_selected_to_candidate = batch_dists[k] + dist_offset;
           if (dist_selected_to_candidate <= 0.0f) {
             occlude_factor[j] = std::numeric_limits<float>::max();
