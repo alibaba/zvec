@@ -161,10 +161,11 @@ class HotPostings {
       return nullptr;
     }
     InvertedVecLocation location(0, false);
-    if (!locations_.load(*id, &location) || location.column_major ||
-        location.offset > SIZE_MAX)
+    if (!locations_.load(*id, &location) || location.column_major)
       return nullptr;
-    return postings_.read(static_cast<size_t>(location.offset), stride_);
+    const auto offset = static_cast<size_t>(location.offset);
+    if (offset != location.offset) return nullptr;
+    return postings_.read(offset, stride_);
   }
 
   PostingWindow ranks_, keys_, locations_, postings_;
@@ -1463,7 +1464,7 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
       ++(*stats->mutable_filtered_count());
       continue;
     }
-    uint32_t id;
+    uint32_t id = std::numeric_limits<uint32_t>::max();
     if (reuse) {
       if (const void *row = hot.lookup(key, &id)) {
         float score;
@@ -1566,7 +1567,7 @@ int IVFEntity::search_by_p_keys(const void *query,
       ++(*context_stats->mutable_filtered_count());
       continue;
     }
-    uint32_t id;
+    uint32_t id = std::numeric_limits<uint32_t>::max();
     const void *row = reuse ? hot.lookup(key, &id) : nullptr;
     IndexStorage::MemoryBlock vector;
     float norm_value = norm_value_;
