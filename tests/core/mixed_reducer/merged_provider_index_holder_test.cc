@@ -1019,7 +1019,7 @@ TEST(MergedProviderIndexHolderTest, BufferedIvfDecodesFilteredFlatRowsOnDemand) 
   // Force the decoded FP32 row beyond the string's inline capacity.
   constexpr size_t kDecodedDim = 16;
   auto source = std::make_shared<TestStreamer>(
-      [](size_t) {
+      [=](size_t) {
         return MakeProvider<IndexMeta::DT_FP16, ailego::Float16>(
             {{4, 2.0F}, {9, 3.0F}, {UINT64_MAX, 0.0F}, {22, 7.0F}},
             kDecodedDim);
