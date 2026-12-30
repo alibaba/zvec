@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import call, patch
 
 from prune_actions_caches import (
     ALL_COMPILER_PREFIXES,
@@ -22,11 +23,13 @@ from prune_actions_caches import (
     WAVE3_PREFIXES,
     classify_cache_category,
     format_summary_markdown,
+    main,
     match_prefix,
     parse_deferred_jobs,
     plan_next_wave,
     resolve_dry_run,
     select_caches_to_delete,
+    select_stale_arrow_caches,
 )
 
 _MIB = 1024 * 1024
@@ -98,6 +101,113 @@ class PruneActionsCachesTest(unittest.TestCase):
         ]
         deleted = select_caches_to_delete(caches, ALL_COMPILER_PREFIXES)
         assert deleted == []
+
+    def test_stale_arrow_revisions_are_grouped_by_full_release_prefix(self) -> None:
+        linux = "arrow-v2-linux-x64-ubuntu-24.04-gcc-13-sdknone-Release-"
+        windows = "arrow-v12-windows-2022-x64-vs17.0-msvc14-crt_static-Release-"
+        old = "2026-12-18T00:00:00Z"
+        new = "2026-12-20T00:00:00Z"
+        caches = [
+            _entry(1, linux + "patch1-sha1", old),
+            _entry(2, linux + "patch1-sha2", new),
+            _entry(3, linux + "patch2-sha2", new),
+            _entry(4, windows + "patch1-sha1", new),
+            _entry(5, windows + "patch1-sha2", old),
+            _entry(6, linux.replace("gcc-13", "gcc-14") + "patch1-sha1", old),
+            _entry(7, linux.replace("v2", "v3") + "patch1-sha1", old),
+        ]
+        # Pagination may repeat both retained and superseded entries.
+        caches.extend([dict(caches[2]), dict(caches[4])])
+        assert select_caches_to_delete(caches, ALL_COMPILER_PREFIXES) == []
+        deleted = select_stale_arrow_caches(caches)
+        assert sorted(e["id"] for e in deleted) == [1, 2, 5]
+        assert select_stale_arrow_caches(caches, keep=2) == [caches[0]]
+
+    def test_arrow_pruning_rejects_zero_keep(self) -> None:
+        try:
+            select_stale_arrow_caches([], keep=0)
+        except ValueError:
+            return
+        self.fail("Arrow pruning must keep at least one revision")
+
+    def test_stale_arrow_preserves_single_revision_other_refs_and_unknown_keys(
+        self,
+    ) -> None:
+        prefix = "arrow-v2-musllinux-arm64-2026.03.01-1-Release-"
+        old = "2026-12-18T00:00:00Z"
+        new = "2026-12-20T00:00:00Z"
+        pr = "refs/pull/42/merge"
+        caches = [
+            _entry(1, prefix + "main", old),
+            _entry(2, prefix + "pr-old", old, ref=pr),
+            _entry(3, prefix + "pr-new", new, ref=pr),
+            _entry(4, prefix + "feature", new, ref="refs/heads/feature"),
+        ]
+        for key in (
+            "arrow-v2-linux-x64-Debug-",
+            "arrow-v2-linux-x64-",
+            "arrow-vx-linux-x64-Release-",
+            "other-arrow-v2-linux-x64-Release-",
+            "pip-v1-linux-x64-Release-",
+        ):
+            caches.append(_entry(len(caches) + 1, key + "old", old))
+            caches.append(_entry(len(caches) + 1, key + "new", new))
+        assert select_stale_arrow_caches(caches) == []
+        assert select_stale_arrow_caches(caches, ref=pr) == []
+
+    def test_arrow_pruning_flag_updates_wave_plan_and_summary(self) -> None:
+        compiler = "sccache-v1-windows-2022-x64-"
+        arrow = "arrow-v2-windows-2022-x64-Release-"
+        old = "2026-12-18T00:00:00Z"
+        new = "2026-12-20T00:00:00Z"
+        caches = [
+            _entry(1, compiler + "old", old),
+            _entry(2, compiler + "new", new),
+            _entry(3, arrow + "old", old, size_in_bytes=_mib(50)),
+            _entry(4, arrow + "new", new, size_in_bytes=_mib(50)),
+            _entry(5, "other", new, size_in_bytes=_mib(7800)),
+        ]
+        # Wave 1 needs 2,265 MiB. Only pruning both kinds of cache gets there.
+        for flags, expected_ids in (
+            ([], [1]),
+            (["--prune-stale-arrow"], [1, 3]),
+            (["--prune-stale-arrow", "--dry-run"], []),
+        ):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                summary = Path(tmp) / "summary"
+                env = {
+                    "GITHUB_REPOSITORY": "owner/repo",
+                    "GITHUB_REF": "refs/heads/main",
+                    "GITHUB_TOKEN": "test",
+                    "GITHUB_OUTPUT": str(output),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                }
+                with (
+                    patch.dict(os.environ, env, clear=True),
+                    patch("prune_actions_caches.list_all_caches", return_value=caches),
+                    patch("prune_actions_caches.delete_cache_by_id") as delete,
+                    patch("prune_actions_caches._emit"),
+                ):
+                    args = ["--group", "all", "--plan-next-wave", "wave1", "--summary"]
+                    assert main([*args, *flags]) == 0
+                assert delete.call_args_list == [
+                    call("owner/repo", cache_id, "test") for cache_id in expected_ids
+                ]
+                outputs = output.read_text(encoding="utf-8")
+                report = summary.read_text(encoding="utf-8")
+                if "--prune-stale-arrow" in flags:
+                    assert "wave_mode=parallel" in outputs
+                    assert "free_mib=2290.0" in outputs
+                    assert "Pruned: **2** entries (150.0 MiB)" in report
+                    assert "Remaining total: **3** entries" in report
+                    assert "| `main` Arrow caches | 1 | 50.0 MiB |" in report
+                    assert "**2290.0 MiB**" in report
+                    assert "next wave `wave1` mode **`parallel`**" in report
+                else:
+                    assert "wave_mode=split" in outputs
+                    assert "free_mib=2240.0" in outputs
+                    assert "| `main` Arrow caches | 2 | 100.0 MiB |" in report
 
     def test_wave_scoping_ignores_other_wave_prefixes(self) -> None:
         caches = [

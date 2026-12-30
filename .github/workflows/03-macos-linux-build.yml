@@ -191,7 +191,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
 
           BUILD_BENCHMARKS="OFF"
-          if [[ "${{ matrix.platform }}" == "linux-x64" || "${{ matrix.platform }}" == "linux-x64-clang" || "${{ matrix.platform }}" == "macos-arm64" ]]; then
+          if [[ "${{ matrix.platform }}" == "linux-x64" ]]; then
             BUILD_BENCHMARKS="ON"
           fi
 

@@ -9,7 +9,7 @@ on:
         type: boolean
         default: false
       build_only_2022:
-        description: 'Skip runtime tests on windows-2022 while keeping the static AVX check.'
+        description: 'Skip test suites and examples on windows-2022 while keeping the static AVX and Intel SDE checks.'
         required: false
         type: boolean
         default: false
@@ -76,6 +76,16 @@ jobs:
           Get-CimInstance -ClassName Win32_Processor
           & "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -prerelease -format json
         shell: powershell
+
+      - name: Exclude build directories from Windows Defender
+        shell: powershell
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP -ErrorAction Stop
+            Write-Host "Excluded the workspace and runner temp directory from Windows Defender."
+          } catch {
+            Write-Warning "Could not configure Windows Defender exclusions: $_"
+          }
 
       - name: Checkout code
         uses: actions/checkout@v7
@@ -194,7 +204,6 @@ jobs:
           $env:CMAKE_GENERATOR = "Ninja"
           $env:CMAKE_BUILD_PARALLEL_LEVEL = "$env:NPROC"
 
-          $buildBenchmarks = if ("${{ matrix.platform }}" -eq "windows-2022") { "ON" } else { "OFF" }
           $arrowDirCMake = $env:ARROW_CACHE_DIR -replace '\\', '/'
 
           # Prefer lld-link on x64 to accelerate linking 265 static test binaries.
@@ -234,7 +243,7 @@ jobs:
 
           python -m pip install -v . `
             --no-build-isolation `
-            --config-settings="cmake.define.BUILD_BENCHMARKS=$buildBenchmarks" `
+            --config-settings='cmake.define.BUILD_BENCHMARKS=OFF' `
             --config-settings='cmake.define.ENABLE_WERROR=ON' `
             $arrowArg `
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=sccache' `
@@ -254,11 +263,9 @@ jobs:
         shell: powershell
 
       - name: Check loading and search on CPUs without AVX
-        # Run SDE once on Windows 2025 in the full matrix. Keep coverage for
-        # VS 2022 binaries when nightly or manual runs select Windows 2022 alone.
-        if: >-
-          env.RUN_TESTS == 'true' &&
-          (matrix.platform == 'windows-2025-vs2026' || inputs.platform == 'windows-2022')
+        # Keep SDE on Windows 2022 even when PRs skip its full test suites.
+        # Cache warmups skip both AVX checks.
+        if: matrix.platform == 'windows-2022' && !inputs.build_only
         timeout-minutes: 10
         run: |
           $ProgressPreference = 'SilentlyContinue'

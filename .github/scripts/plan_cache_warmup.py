@@ -49,6 +49,7 @@ _IGNORED_EXACT_PATHS: frozenset[str] = frozenset(
         ".github/workflows/build_wheel_on_windows.yml",
         ".github/workflows/cache-warmup.yml",
         ".github/workflows/continuous_bench.yml",
+        ".github/workflows/nightly-platform-tests.yml",
         ".github/workflows/nightly_coverage.yml",
         ".github/workflows/nightly_macos_wheel.yml",
         ".github/workflows/07-linux-riscv-build.yml",
