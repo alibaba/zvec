@@ -9,7 +9,7 @@ on:
         type: boolean
         default: false
       build_only_2022:
-        description: 'Apply build-only mode to windows-2022 without affecting the other Windows runners.'
+        description: 'Skip runtime tests on windows-2022 while keeping the static AVX check.'
         required: false
         type: boolean
         default: false
@@ -249,7 +249,7 @@ jobs:
         shell: powershell
 
       - name: Check AVX objects for load-time initializers
-        if: matrix.msvc_arch == 'x64' && env.RUN_TESTS == 'true'
+        if: matrix.msvc_arch == 'x64' && !inputs.build_only
         run: python .github/workflows/scripts/check_simd_initializers.py build
         shell: powershell
 
