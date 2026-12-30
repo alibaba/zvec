@@ -197,7 +197,7 @@ class InvertedColumnIndexer {
    * \brief Serialize special values, e.g., null-value bitmap and max doc id
    * \return Status indicating success or failure of the serialization
    */
-  Status flush_special_values();
+  Status flush_special_values(bool budgeted = false);
 
 
   /*!
@@ -205,6 +205,8 @@ class InvertedColumnIndexer {
    * \return Status indicating success or failure of the operation
    */
   Status seal(const std::atomic<bool> *stop_flag = nullptr);
+
+  uint64_t seal_workspace_bytes() const;
 
 
   /*!
@@ -249,22 +251,6 @@ class InvertedColumnIndexer {
 
   inline std::string encode(const std::string &term) const {
     return InvertedIndexCodec::Encode(term, field_.element_data_type());
-  }
-
-  inline std::vector<std::string> encode_array(const std::string &terms) const {
-    std::vector<std::string> result{};
-    size_t s = field_.element_data_size();
-    if (s == 0) {
-      return result;
-    }
-    size_t num_terms = terms.size() / s;
-    result.reserve(num_terms);
-    for (size_t i = 0; i < num_terms; ++i) {
-      std::string_view sv(terms.data() + (i * s), s);
-      result.emplace_back(
-          InvertedIndexCodec::Encode(sv, field_.element_data_type()));
-    }
-    return result;
   }
 
   inline std::vector<std::string> encode(
@@ -369,7 +355,8 @@ class InvertedColumnIndexer {
 
   Result<roaring_bitmap_t *> get_bitmap_non_null() const;
 
-  rocksdb::Status index_array_len(uint32_t id, uint32_t len);
+  rocksdb::Status index_array_len(rocksdb::WriteBatch &batch,
+                                  const std::string &encoded_id, uint32_t len);
 
   struct TermBounds {
     std::string min;

@@ -73,12 +73,12 @@ class InvertedIndexer {
   }
 
 
-  Status flush();
+  Status flush(bool budgeted = false);
 
   Status create_snapshot(const std::string &snapshot_dir);
 
   Status seal(const std::vector<std::string> &field_names = {},
-              std::atomic<bool> *stop_flag = nullptr);
+              std::atomic<bool> *stop_flag = nullptr, bool budgeted = false);
 
   bool has_sealed_column() const {
     for (const auto &entry : indexers_) {

@@ -14,12 +14,21 @@
 
 
 #include <ailego/pattern/defer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/encoding/json.h>
 #include "inverted_codec.h"
 #include "inverted_column_indexer.h"
 
 
 namespace zvec {
+namespace {
+Status WriteFailure(const rocksdb::Status &s) {
+  if (s.IsMemoryLimit()) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED, s.ToString());
+  }
+  return Status::InternalError(s.ToString());
+}
+}  // namespace
 
 
 Status InvertedColumnIndexer::insert(uint32_t id, const std::string &value) {
@@ -39,32 +48,33 @@ Status InvertedColumnIndexer::insert(uint32_t id, const std::string &value) {
   });
 
   if (field_.is_array_type()) {
-    std::vector<std::string> encoded_values = encode_array(value);
-    std::sort(encoded_values.begin(), encoded_values.end());
+    const auto width = field_.element_data_size();
+    if (!width || value.size() % width != 0) {
+      return Status::InvalidArgument("Invalid packed array size");
+    }
     rocksdb::WriteBatch write_batch;
-    for (auto encoded_value : encoded_values) {
-      s = write_batch.Merge(cf_terms_, encoded_value, encoded_id);
-      if (!s.ok()) {
-        return Status::InternalError();
-      }
+    s = index_array_len(write_batch, encoded_id, value.size() / width);
+    if (!s.ok()) return WriteFailure(s);
+    for (size_t offset = 0; offset < value.size(); offset += width) {
+      auto term = InvertedIndexCodec::Encode(
+          std::string_view(value.data() + offset, width),
+          field_.element_data_type());
+      s = write_batch.Merge(cf_terms_, term, encoded_id);
+      if (!s.ok()) return WriteFailure(s);
     }
-    if (s = ctx_.db_->Write(ctx_.write_opts_, &write_batch); !s.ok()) {
-      return Status::InternalError();
-    }
-    if (s = index_array_len(id, encoded_values.size()); !s.ok()) {
-      return Status::InternalError();
-    }
+    s = ctx_.db_->Write(ctx_.write_opts_, &write_batch);
+    if (!s.ok()) return WriteFailure(s);
   } else {
     std::string encoded_value = encode(value);
     s = ctx_.db_->Merge(ctx_.write_opts_, cf_terms_, encoded_value, encoded_id);
     if (!s.ok()) {
-      return Status::InternalError();
+      return WriteFailure(s);
     }
     if (cf_reversed_terms_) {
       s = ctx_.db_->Merge(ctx_.write_opts_, cf_reversed_terms_,
                           encode_reversed(value), encoded_id);
       if (!s.ok()) {
-        return Status::InternalError();
+        return WriteFailure(s);
       }
     }
   }
@@ -82,7 +92,6 @@ Status InvertedColumnIndexer::insert(uint32_t id,
 
   std::string encoded_id = std::string{1}.append(
       reinterpret_cast<const char *>(&id), sizeof(uint32_t));
-  auto encoded_values = encode(values);
 
   rocksdb::Status s;
   AILEGO_DEFER([&]() {
@@ -92,24 +101,20 @@ Status InvertedColumnIndexer::insert(uint32_t id,
     }
   });
 
-  if (s = index_array_len(id, encoded_values.size()); !s.ok()) {
-    return Status::InternalError();
-  }
-
-  std::sort(encoded_values.begin(), encoded_values.end());
+  // Publish length and terms together, without a second array of encoded keys.
   rocksdb::WriteBatch write_batch;
-  for (auto encoded_value : encoded_values) {
-    s = write_batch.Merge(cf_terms_, encoded_value, encoded_id);
-    if (!s.ok()) {
-      return Status::InternalError();
-    }
+  s = index_array_len(write_batch, encoded_id, values.size());
+  if (!s.ok()) return WriteFailure(s);
+  for (const auto &value : values) {
+    s = write_batch.Merge(cf_terms_, encode(value), encoded_id);
+    if (!s.ok()) return WriteFailure(s);
   }
   s = ctx_.db_->Write(ctx_.write_opts_, &write_batch);
   if (s.ok()) {
     update_max_id(id);
     return Status::OK();
   } else {
-    return Status::InternalError();
+    return WriteFailure(s);
   }
 }
 
@@ -131,7 +136,7 @@ Status InvertedColumnIndexer::insert(uint32_t id, bool value) {
   } else {
     LOG_ERROR("Failed to insert terms of id[%u] to %s, code[%d], reason[%s]",
               id, this->id().c_str(), s.code(), s.ToString().c_str());
-    return Status::InternalError();
+    return WriteFailure(s);
   }
 }
 
@@ -145,10 +150,11 @@ Status InvertedColumnIndexer::insert(uint32_t id,
   std::string encoded_id = std::string{1}.append(
       reinterpret_cast<const char *>(&id), sizeof(uint32_t));
 
-  rocksdb::Status rs;
-  if (rs = index_array_len(id, values.size()); !rs.ok()) {
+  rocksdb::WriteBatch write_batch;
+  auto rs = index_array_len(write_batch, encoded_id, values.size());
+  if (!rs.ok()) {
     LOG_ERROR("Failed to index array length for %s", this->id().c_str());
-    return Status::InternalError();
+    return WriteFailure(rs);
   }
 
   bool has_true = false;
@@ -161,12 +167,13 @@ Status InvertedColumnIndexer::insert(uint32_t id,
     }
   }
 
-  rocksdb::WriteBatch write_batch;
   if (has_true) {
-    write_batch.Merge(cf_terms_, encode(true), encoded_id);
+    rs = write_batch.Merge(cf_terms_, encode(true), encoded_id);
+    if (!rs.ok()) return WriteFailure(rs);
   }
   if (has_false) {
-    write_batch.Merge(cf_terms_, encode(false), encoded_id);
+    rs = write_batch.Merge(cf_terms_, encode(false), encoded_id);
+    if (!rs.ok()) return WriteFailure(rs);
   }
   rs = ctx_.db_->Write(ctx_.write_opts_, &write_batch);
   if (rs.ok()) {
@@ -175,7 +182,7 @@ Status InvertedColumnIndexer::insert(uint32_t id,
   } else {
     LOG_ERROR("Failed to insert terms of id[%u] to %s, code[%d], reason[%s]",
               id, this->id().c_str(), rs.code(), rs.ToString().c_str());
-    return Status::InternalError();
+    return WriteFailure(rs);
   }
 }
 
@@ -190,13 +197,23 @@ Status InvertedColumnIndexer::insert_null(uint32_t id) {
 }
 
 
-Status InvertedColumnIndexer::flush_special_values() {
+Status InvertedColumnIndexer::flush_special_values(bool budgeted) {
   if (read_only_) {
     return Status::PermissionDenied();
   }
 
+  ailego::MemoryReservation workspace;
   std::string value;
   if (null_bitmap_.cardinality() != 0) {
+    // A standalone flush can precede seal(), which has its own reservation.
+    if (budgeted) {
+      try {
+        workspace.add(null_bitmap_.storage_size_in_bytes());
+      } catch (const std::bad_alloc &) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "Insufficient inverted null bitmap budget");
+      }
+    }
     if (!null_bitmap_.serialize(&value).ok()) {
       LOG_ERROR("Failed to serialize null bitmap");
       return Status::InternalError();
@@ -205,7 +222,7 @@ Status InvertedColumnIndexer::flush_special_values() {
     if (!s.ok()) {
       LOG_ERROR("Failed to insert null bitmap to %s, code[%d], reason[%s]",
                 id().c_str(), s.code(), s.ToString().c_str());
-      return Status::InternalError();
+      return WriteFailure(s);
     }
   }
 
@@ -217,25 +234,22 @@ Status InvertedColumnIndexer::flush_special_values() {
   } else {
     LOG_ERROR("Failed to insert max_id to %s, code[%d], reason[%s]",
               id().c_str(), s.code(), s.ToString().c_str());
-    return Status::InternalError();
+    return WriteFailure(s);
   }
 }
 
 
-rocksdb::Status InvertedColumnIndexer::index_array_len(uint32_t array_id,
-                                                       uint32_t len) {
+rocksdb::Status InvertedColumnIndexer::index_array_len(
+    rocksdb::WriteBatch &batch, const std::string &encoded_id, uint32_t len) {
   if (!cf_array_len_) {
     LOG_ERROR("%s doesn't support array length index", id().c_str());
     return rocksdb::Status::NotSupported();
   }
 
-  std::string encoded_id = std::string{1}.append(
-      reinterpret_cast<const char *>(&array_id), sizeof(uint32_t));
   std::string encoded_len = InvertedIndexCodec::Encode(
       std::string((char *)&len, sizeof(uint32_t)), DataType::UINT32);
 
-  return ctx_.db_->Merge(ctx_.write_opts_, cf_array_len_, encoded_len,
-                         encoded_id);
+  return batch.Merge(cf_array_len_, encoded_len, encoded_id);
 }
 
 
@@ -301,6 +315,7 @@ Status InvertedColumnIndexer::generate_statistical_indexes(
     rs =
         ctx_.db_->Put(ctx_.write_opts_, cf_ranges_, range_key, range_value_str);
     if (!rs.ok()) {
+      if (rs.IsMemoryLimit()) return WriteFailure(rs);
       LOG_ERROR("Failed to put range slot: %s", rs.ToString().c_str());
       return Status::InternalError("Failed to write range bucket: ",
                                    rs.ToString());
@@ -317,7 +332,7 @@ Status InvertedColumnIndexer::generate_statistical_indexes(
   auto create_cdf_slot = [&]() {
     ailego::JsonObject json_obj;
     json_obj.set(ailego::JsonString("key").encode(),
-                 ailego::JsonString(iter_term->key().ToString()).encode());
+                 ailego::JsonString(range_end_key).encode());
     json_obj.set(ailego::JsonString("doc_count").encode(),
                  ailego::JsonValue(doc_count));
     cdf_json_array.push(json_obj);
@@ -384,6 +399,7 @@ Status InvertedColumnIndexer::generate_statistical_indexes(
   }
 
   if (auto read_status = iter_term->status(); !read_status.ok()) {
+    if (read_status.IsMemoryLimit()) return WriteFailure(read_status);
     return Status::InternalError("Failed to read terms while sealing: ",
                                  read_status.ToString());
   }
@@ -410,13 +426,6 @@ Status InvertedColumnIndexer::generate_statistical_indexes(
   }
 
   if (cdf_slot_initialized) {
-    iter_term->SeekToLast();
-    if (!iter_term->Valid()) {
-      const auto read_status = iter_term->status();
-      return Status::InternalError(
-          "Failed to read the last term for CDF: ",
-          read_status.ok() ? "term is missing" : read_status.ToString());
-    }
     create_cdf_slot();
   }
   ailego::JsonObject cdf_json_obj;
@@ -426,6 +435,7 @@ Status InvertedColumnIndexer::generate_statistical_indexes(
   rs = ctx_.db_->Put(ctx_.write_opts_, cf_cdf_, field_.name(),
                      cdf_json.as_json_string().as_stl_string());
   if (!rs.ok()) {
+    if (rs.IsMemoryLimit()) return WriteFailure(rs);
     LOG_ERROR("Failed to insert CDF of field[%s] to %s, code[%d], reason[%s]",
               field_.name().c_str(), id().c_str(), rs.code(),
               rs.ToString().c_str());
@@ -444,6 +454,19 @@ Status InvertedColumnIndexer::generate_statistical_indexes(
   return Status::OK();
 }
 
+
+uint64_t InvertedColumnIndexer::seal_workspace_bytes() const {
+  if (!enable_range_optimization_ && !null_bitmap_.cardinality()) return 0;
+  // Plan for a decoded posting, the accumulator and serialization scratch.
+  // The seal batch can hold up to kQuantiles - 1 serialized prefixes.
+  // Persistent prefix bitmaps have a separate, index-wide lifetime.
+  const uint64_t rows = uint64_t(max_id_.load()) + 1;
+  const uint64_t containers = (rows + 65535) / 65536;
+  const auto bitmap = std::min(rows * 2, containers * 8192) + containers * 256;
+  return enable_range_optimization_
+             ? bitmap * (3 + InvertedRangeCache::kQuantiles - 1)
+             : bitmap;
+}
 
 Status InvertedColumnIndexer::seal(const std::atomic<bool> *stop_flag) {
   if (stop_flag && stop_flag->load(std::memory_order_relaxed))
@@ -477,6 +500,7 @@ Status InvertedColumnIndexer::seal(const std::atomic<bool> *stop_flag) {
     auto rs = cache ? cache->store(batch, cf_cdf_, field_.name())
                     : InvertedRangeCache::Delete(batch, cf_cdf_, field_.name());
     if (!rs.ok()) {
+      if (rs.IsMemoryLimit()) return WriteFailure(rs);
       return Status::InternalError("Failed to update range prefixes: ",
                                    rs.ToString());
     }
@@ -484,10 +508,12 @@ Status InvertedColumnIndexer::seal(const std::atomic<bool> *stop_flag) {
 
   auto rs = batch.Put(key_sealed(), "sealed");
   if (!rs.ok()) {
+    if (rs.IsMemoryLimit()) return WriteFailure(rs);
     return Status::InternalError("Failed to add seal marker: ", rs.ToString());
   }
   rs = ctx_.db_->Write(ctx_.write_opts_, &batch);
   if (!rs.ok()) {
+    if (rs.IsMemoryLimit()) return WriteFailure(rs);
     LOG_ERROR("Failed to seal %s: %s", id().c_str(), rs.ToString().c_str());
     return Status::InternalError("Failed to persist sealed index: ",
                                  rs.ToString());

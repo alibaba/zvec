@@ -15,6 +15,7 @@
 
 #include "inverted_indexer.h"
 #include <unordered_set>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/encoding/json.h>
 #include "inverted_rocksdb_merger.h"
 
@@ -90,14 +91,14 @@ Status InvertedIndexer::open(bool create_dir_if_missing, bool read_only) {
 }
 
 
-Status InvertedIndexer::flush() {
+Status InvertedIndexer::flush(bool budgeted) {
   for (auto &[_, indexer] : indexers_) {
     if (indexer->is_sealed()) {
       continue;
     }
-    if (!indexer->flush_special_values().ok()) {
+    if (auto status = indexer->flush_special_values(budgeted); !status.ok()) {
       LOG_ERROR("Failed to flush %s", indexer->id().c_str());
-      return Status::InternalError();
+      return status;
     }
   }
 
@@ -131,7 +132,7 @@ Status InvertedIndexer::create_snapshot(const std::string &snapshot_dir) {
 
 
 Status InvertedIndexer::seal(const std::vector<std::string> &field_names,
-                             std::atomic<bool> *stop_flag) {
+                             std::atomic<bool> *stop_flag, bool budgeted) {
   std::vector<InvertedColumnIndexer *> selected;
   std::vector<std::string> column_families;
   // An empty field list selects all fields for sealing.
@@ -154,6 +155,26 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names,
         selected.push_back(indexers_.at(field.name()).get());
         append_column_families(field, column_families);
       }
+    }
+  }
+
+  // Reserve once before sealing the first column. A budget refusal must
+  // leave all selected columns writable so the caller can retry.
+  ailego::MemoryReservation workspace;
+  if (budgeted) {
+    if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+      return Status::Cancelled();
+    uint64_t peak = 0;
+    for (const auto *indexer : selected) {
+      if (!indexer->is_sealed())
+        peak = std::max(peak, indexer->seal_workspace_bytes());
+    }
+    try {
+      if (peak > std::numeric_limits<size_t>::max()) throw std::bad_alloc();
+      if (peak) workspace.add(static_cast<size_t>(peak));
+    } catch (const std::bad_alloc &) {
+      return Status(StatusCode::RESOURCE_EXHAUSTED,
+                    "Insufficient inverted seal budget");
     }
   }
 

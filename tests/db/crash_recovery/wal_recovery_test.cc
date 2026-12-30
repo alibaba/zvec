@@ -25,10 +25,13 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/doc.h>
+#include <zvec/db/index_params.h>
 #include <zvec/db/schema.h>
 #include "db/common/constants.h"
 #include "db/index/common/id_map.h"
@@ -66,15 +69,17 @@ std::map<std::string, std::string> ReadManifests(const std::string &path) {
 // Only called in ASSERT_EXIT children. Intentionally skip collection cleanup.
 void WriteStringDocsAndExit(const std::string &path,
                             const std::vector<std::string> &ids,
-                            const std::vector<std::string> &values) {
+                            const std::vector<std::string> &values,
+                            const CollectionOptions &options = {},
+                            const IndexParams::Ptr &index = nullptr) {
   CollectionSchema schema("wal_recovery");
   if (!schema
-           .add_field(
-               std::make_shared<FieldSchema>("text", DataType::STRING, false))
+           .add_field(std::make_shared<FieldSchema>("text", DataType::STRING,
+                                                    false, index))
            .ok()) {
     std::_Exit(1);
   }
-  auto created = Collection::CreateAndOpen(path, schema, CollectionOptions{});
+  auto created = Collection::CreateAndOpen(path, schema, options);
   if (!created.has_value()) std::_Exit(2);
   auto collection = std::move(created).value();
   std::vector<Doc> docs;
@@ -295,6 +300,68 @@ TEST_F(WalRecoveryDeathTest, LargeStringAndTrailingDocRecoverFromWal) {
     EXPECT_EQ(collection->stats().value().doc_count, ids.size());
     ASSERT_TRUE(collection->flush().ok());
   }
+}
+
+TEST_F(WalRecoveryDeathTest, InvertedBudgetRefusalLeavesWalPrefixUnapplied) {
+  CollectionOptions options;
+  options.enable_mmap_ = false;
+  const std::vector<std::string> ids{"prefix", "large"};
+  const std::vector<std::string> values{"small", std::string(1u << 20, 'v')};
+  ASSERT_EXIT(WriteStringDocsAndExit(path_, ids, values, options,
+                                     std::make_shared<InvertIndexParams>()),
+              ::testing::ExitedWithCode(0), "");
+  const auto wal_path = FindWal(path_);
+  ASSERT_FALSE(wal_path.empty());
+  const auto bytes = ReadFileBytes(wal_path);
+  const auto idmap_path = FindIdMap(path_);
+  ASSERT_FALSE(idmap_path.empty());
+  {
+    // The crashed writer may have persisted the mappings before exiting.
+    auto map = IDMap::CreateAndOpen("wal_recovery", idmap_path, false, false);
+    ASSERT_NE(map, nullptr);
+    for (const auto &id : ids) ASSERT_TRUE(map->remove(id).ok());
+    ASSERT_TRUE(map->flush().ok());
+  }
+
+  {
+    // The first row fits, but the second needs over 4 MiB of workspace.
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const auto capacity = pool.capacity();
+    ASSERT_EQ(0, pool.init(64u << 20));
+    auto restore =
+        ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+    ailego::MemoryReservation pressure;
+    ASSERT_GT(pool.available(), 2u << 20);
+    pressure.add(pool.available() - (2u << 20));
+    auto opened = Collection::Open(path_, options);
+    ASSERT_FALSE(opened.has_value());
+    EXPECT_EQ(opened.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    const auto &message = opened.error().message();
+    EXPECT_NE(message.find("at record 2"), std::string::npos) << message;
+    EXPECT_NE(message.find("inverted write budget"), std::string::npos)
+        << message;
+  }
+  EXPECT_EQ(ReadFileBytes(wal_path), bytes);
+  {
+    auto map = IDMap::CreateAndOpen("wal_recovery", idmap_path, false, true);
+    ASSERT_NE(map, nullptr);
+    for (const auto &id : ids) {
+      uint64_t mapped_id;
+      ASSERT_TRUE(map->get(id, &mapped_id).ok());
+      EXPECT_EQ(mapped_id, INVALID_DOC_ID) << id;
+    }
+  }
+
+  auto opened = Collection::Open(path_, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto fetched = opened.value()->fetch(ids);
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  ASSERT_EQ(fetched->size(), ids.size());
+  for (size_t i = 0; i < ids.size(); ++i) {
+    ASSERT_NE(fetched->at(ids[i]), nullptr);
+    EXPECT_EQ(fetched->at(ids[i])->get_ref<std::string>("text"), values[i]);
+  }
+  ASSERT_TRUE(opened.value()->flush().ok());
 }
 
 TEST_F(WalRecoveryDeathTest, IncompleteTailAllowsLaterCrashRecovery) {

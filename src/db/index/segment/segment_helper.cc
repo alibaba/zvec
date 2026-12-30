@@ -35,6 +35,7 @@
 #include "db/index/column/fts_column/fts_rocksdb_reducer.h"
 #include "db/index/column/fts_column/fts_types.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
+#include "db/index/column/inverted_column/inverted_write_memory.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/column/vector_column/vector_column_indexer.h"
 #include "db/index/common/index_filter.h"
@@ -291,7 +292,8 @@ Status SegmentHelper::ReduceScalar(
 
       // invert index
       if (invert_indexer) {
-        auto s = ReduceScalarIndex(invert_indexer, filtered_batch, *doc_count);
+        auto s = ReduceScalarIndex(invert_indexer, filtered_batch, *doc_count,
+                                   forward_use_parquet);
         CHECK_RETURN_STATUS(s);
       }
 
@@ -321,10 +323,10 @@ Status SegmentHelper::ReduceScalar(
   output_block_metas->push_back(forward_meta);
 
   if (invert_indexer) {
-    auto s = invert_indexer->flush();
+    auto s = invert_indexer->flush(forward_use_parquet);
     CHECK_RETURN_STATUS(s);
 
-    s = invert_indexer->seal({}, stop_flag);
+    s = invert_indexer->seal({}, stop_flag, forward_use_parquet);
     CHECK_RETURN_STATUS(s);
 
     BlockMeta meta;
@@ -341,7 +343,8 @@ Status SegmentHelper::ReduceScalar(
 
 Status SegmentHelper::ReduceScalarIndex(
     InvertedIndexer::Ptr invert_indexer,
-    const std::shared_ptr<arrow::RecordBatch> &batch, uint32_t doc_id_offset) {
+    const std::shared_ptr<arrow::RecordBatch> &batch, uint32_t doc_id_offset,
+    bool budgeted) try {
   auto a_schema = batch->schema();
   int num_columns = batch->num_columns();
 
@@ -474,6 +477,10 @@ Status SegmentHelper::ReduceScalarIndex(
         auto typed_array = std::static_pointer_cast<arrow::StringArray>(array);
         for (int64_t j = 0; j < typed_array->length(); ++j) {
           if (!typed_array->IsNull(j)) {
+            ailego::MemoryReservation memory;
+            if (budgeted)
+              memory.add(
+                  detail::InvertedWriteBytes(1, typed_array->value_length(j)));
             std::string value_str = typed_array->GetString(j);
             s = indexer->insert(j + doc_id_offset, value_str);
             CHECK_RETURN_STATUS(s);
@@ -503,9 +510,27 @@ Status SegmentHelper::ReduceScalarIndex(
           int32_t start_offset = typed_offsets->Value(j);
           int32_t end_offset = typed_offsets->Value(j + 1);
 
+          const size_t count = end_offset - start_offset;
+          ailego::MemoryReservation memory;
+          if (budgeted) {
+            if (value_type_id == arrow::Type::BOOL) {
+              memory.add((count + 7) / 8);
+            } else {
+              size_t bytes = count * sizeof(uint64_t);
+              if (value_type_id == arrow::Type::STRING) {
+                auto strings =
+                    std::static_pointer_cast<arrow::StringArray>(value_array);
+                bytes = strings->value_offset(end_offset) -
+                        strings->value_offset(start_offset);
+              }
+              memory.add(detail::InvertedWriteBytes(count, bytes, true));
+            }
+          }
+
           switch (value_type_id) {
             case arrow::Type::BOOL: {
               std::vector<bool> values;
+              values.reserve(count);
               auto typed =
                   std::static_pointer_cast<arrow::BooleanArray>(value_array);
               for (int32_t k = start_offset; k < end_offset; ++k) {
@@ -520,6 +545,7 @@ Status SegmentHelper::ReduceScalarIndex(
             }
             case arrow::Type::INT32: {
               std::vector<std::string> values;
+              values.reserve(count);
               auto typed =
                   std::static_pointer_cast<arrow::Int32Array>(value_array);
               for (int32_t k = start_offset; k < end_offset; ++k) {
@@ -527,7 +553,7 @@ Status SegmentHelper::ReduceScalarIndex(
                   int32_t value = typed->Value(k);
                   std::string value_str(reinterpret_cast<const char *>(&value),
                                         sizeof(value));
-                  values.push_back(value_str);
+                  values.push_back(std::move(value_str));
                 }
               }
               s = (*invert_indexer)[column_name]->insert(j + doc_id_offset,
@@ -537,6 +563,7 @@ Status SegmentHelper::ReduceScalarIndex(
             }
             case arrow::Type::INT64: {
               std::vector<std::string> values;
+              values.reserve(count);
               auto typed =
                   std::static_pointer_cast<arrow::Int64Array>(value_array);
               for (int32_t k = start_offset; k < end_offset; ++k) {
@@ -544,7 +571,7 @@ Status SegmentHelper::ReduceScalarIndex(
                   int64_t value = typed->Value(k);
                   std::string value_str(reinterpret_cast<const char *>(&value),
                                         sizeof(value));
-                  values.push_back(value_str);
+                  values.push_back(std::move(value_str));
                 }
               }
               s = (*invert_indexer)[column_name]->insert(j + doc_id_offset,
@@ -554,6 +581,7 @@ Status SegmentHelper::ReduceScalarIndex(
             }
             case arrow::Type::UINT32: {
               std::vector<std::string> values;
+              values.reserve(count);
               auto typed =
                   std::static_pointer_cast<arrow::UInt32Array>(value_array);
               for (int32_t k = start_offset; k < end_offset; ++k) {
@@ -561,7 +589,7 @@ Status SegmentHelper::ReduceScalarIndex(
                   uint32_t value = typed->Value(k);
                   std::string value_str(reinterpret_cast<const char *>(&value),
                                         sizeof(value));
-                  values.push_back(value_str);
+                  values.push_back(std::move(value_str));
                 }
               }
               s = (*invert_indexer)[column_name]->insert(j + doc_id_offset,
@@ -571,6 +599,7 @@ Status SegmentHelper::ReduceScalarIndex(
             }
             case arrow::Type::UINT64: {
               std::vector<std::string> values;
+              values.reserve(count);
               auto typed =
                   std::static_pointer_cast<arrow::UInt64Array>(value_array);
               for (int32_t k = start_offset; k < end_offset; ++k) {
@@ -578,7 +607,7 @@ Status SegmentHelper::ReduceScalarIndex(
                   uint64_t value = typed->Value(k);
                   std::string value_str(reinterpret_cast<const char *>(&value),
                                         sizeof(value));
-                  values.push_back(value_str);
+                  values.push_back(std::move(value_str));
                 }
               }
               s = (*invert_indexer)[column_name]->insert(j + doc_id_offset,
@@ -588,6 +617,7 @@ Status SegmentHelper::ReduceScalarIndex(
             }
             case arrow::Type::FLOAT: {
               std::vector<std::string> values;
+              values.reserve(count);
               auto typed =
                   std::static_pointer_cast<arrow::FloatArray>(value_array);
               for (int32_t k = start_offset; k < end_offset; ++k) {
@@ -595,7 +625,7 @@ Status SegmentHelper::ReduceScalarIndex(
                   float value = typed->Value(k);
                   std::string value_str(reinterpret_cast<const char *>(&value),
                                         sizeof(value));
-                  values.push_back(value_str);
+                  values.push_back(std::move(value_str));
                 }
               }
               s = (*invert_indexer)[column_name]->insert(j + doc_id_offset,
@@ -605,6 +635,7 @@ Status SegmentHelper::ReduceScalarIndex(
             }
             case arrow::Type::DOUBLE: {
               std::vector<std::string> values;
+              values.reserve(count);
               auto typed =
                   std::static_pointer_cast<arrow::DoubleArray>(value_array);
               for (int32_t k = start_offset; k < end_offset; ++k) {
@@ -612,7 +643,7 @@ Status SegmentHelper::ReduceScalarIndex(
                   double value = typed->Value(k);
                   std::string value_str(reinterpret_cast<const char *>(&value),
                                         sizeof(value));
-                  values.push_back(value_str);
+                  values.push_back(std::move(value_str));
                 }
               }
               s = (*invert_indexer)[column_name]->insert(j + doc_id_offset,
@@ -622,6 +653,7 @@ Status SegmentHelper::ReduceScalarIndex(
             }
             case arrow::Type::STRING: {
               std::vector<std::string> values;
+              values.reserve(count);
               auto typed =
                   std::static_pointer_cast<arrow::StringArray>(value_array);
               for (int32_t k = start_offset; k < end_offset; ++k) {
@@ -651,6 +683,9 @@ Status SegmentHelper::ReduceScalarIndex(
   }
 
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient inverted build budget");
 }
 
 Status SegmentHelper::ReduceVectorIndex(
