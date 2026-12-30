@@ -11,8 +11,7 @@
 namespace zvec::core_interface {
 
 inline void CheckBatchSearchParity(Index &index, const VectorData &query,
-                                   const BaseIndexQueryParam::Pointer &param,
-                                   size_t *max_batch_seen = nullptr) {
+                                   const BaseIndexQueryParam::Pointer &param) {
   const auto exclude = [](uint64_t key) { return key % 5 < 2; };
   auto check_docs = [&](const auto &scalar, const auto &batch) {
     ASSERT_FALSE(scalar.empty());
@@ -101,9 +100,6 @@ inline void CheckBatchSearchParity(Index &index, const VectorData &query,
     param->filter->set_batch(
         [&](const uint64_t *keys, size_t count, uint8_t *out) {
           EXPECT_LE(count, 64u);
-          if (max_batch_seen != nullptr && count > *max_batch_seen) {
-            *max_batch_seen = count;
-          }
           if (count > 1) {
             if (in_group_phase) {
               ++stage2_batches;

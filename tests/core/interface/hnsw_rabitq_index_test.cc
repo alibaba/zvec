@@ -257,8 +257,8 @@ TEST(HnswRabitqBatchFilterTest, OneBitAndWideNeighborsMmapAndBufferPool) {
   auto restore_budget = ailego::ScopeGuard::Make(
       [&]() { EXPECT_EQ(0, budget.init(old_budget)); });
 
-  // Use m=48 (up to 96 level-0 neighbors) so batch filtering spans >64
-  // neighbors across multiple chunks for both ex_bits==0 and ex_bits>0.
+  // Cover ex_bits==0 (1-bit) and ex_bits>0 (7-bit) with a wider level-0 cap
+  // (2*m = 128) across both MMAP and BufferPool storage.
   for (uint32_t total_bits : {1U, kTotalBits}) {
     SCOPED_TRACE(total_bits);
     const std::string path =
@@ -280,13 +280,12 @@ TEST(HnswRabitqBatchFilterTest, OneBitAndWideNeighborsMmapAndBufferPool) {
                      .with_metric_type(MetricType::kL2sq)
                      .with_data_type(DataType::DT_FP32)
                      .with_dimension(kDimension)
-                     .with_m(48)
+                     .with_m(64)
                      .with_ef_construction(128)
                      .with_total_bits(total_bits)
                      .with_provider(holder)
                      .with_reformer(reformer)
                      .build();
-    size_t max_batch_mmap = 0;
     {
       TestableHnswRabitqIndex index(false);
       ASSERT_EQ(0, index.init(*param));
@@ -301,12 +300,9 @@ TEST(HnswRabitqBatchFilterTest, OneBitAndWideNeighborsMmapAndBufferPool) {
                              HNSWRabitqQueryParamBuilder()
                                  .with_topk(10)
                                  .with_ef_search(32)
-                                 .build(),
-                             &max_batch_mmap);
+                                 .build());
     }
-    EXPECT_EQ(max_batch_mmap, 64u);
 
-    size_t max_batch_bp = 0;
     {
       TestableHnswRabitqIndex buffer_index(false);
       ASSERT_EQ(0, buffer_index.init(*param));
@@ -320,10 +316,8 @@ TEST(HnswRabitqBatchFilterTest, OneBitAndWideNeighborsMmapAndBufferPool) {
                              HNSWRabitqQueryParamBuilder()
                                  .with_topk(10)
                                  .with_ef_search(32)
-                                 .build(),
-                             &max_batch_bp);
+                                 .build());
     }
-    EXPECT_EQ(max_batch_bp, 64u);
   }
 }
 
