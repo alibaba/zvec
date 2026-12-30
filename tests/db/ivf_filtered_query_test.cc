@@ -206,7 +206,7 @@ TEST_P(IVFFilteredQueryTest, RepeatedResidualComparisonsPreserveRankAndFields) {
 
 TEST_F(IVFFilteredQueryTest, KeyRefusalDoesNotFallBackToNearestCentroid) {
   constexpr uint32_t rows = 120000;
-  constexpr uint32_t first = rows - rows / 10;
+  static constexpr uint32_t first = rows - rows / 10;
   ASSERT_NO_FATAL_FAILURE(create(false, QuantizeType::UNDEFINED, rows,
                                  [](uint32_t id) { return id >= first; }));
   ASSERT_TRUE(collection_->flush().ok());
