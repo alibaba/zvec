@@ -729,8 +729,12 @@ Status RocksdbContext::compact(const std::vector<std::string> &column_names,
 
   for (auto *cf : selected) {
     if (auto s = compact_cf(cf, stop_flag); !s.ok()) {
-      if (stop_flag && stop_flag->load(std::memory_order_relaxed))
+      // A concurrent cancellation must not hide an I/O error from the
+      // indexer deciding whether this handle can be used again.
+      if (s.IsManualCompactionPaused() && stop_flag &&
+          stop_flag->load(std::memory_order_relaxed)) {
         return Status::Cancelled();
+      }
       LOG_ERROR("Failed to compact cf[%s] of RocksDB[%s], code[%d], reason[%s]",
                 cf->GetName().c_str(), db_path_.c_str(), s.code(),
                 s.ToString().c_str());

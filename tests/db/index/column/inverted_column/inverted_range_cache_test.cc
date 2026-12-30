@@ -98,9 +98,19 @@ class ReadCounter : public rocksdb::StackableDB {
     return StackableDB::Write(options, batch);
   }
 
+  using StackableDB::Flush;
+  rocksdb::Status Flush(const rocksdb::FlushOptions &options,
+                        rocksdb::ColumnFamilyHandle *cf) override {
+    if (fail_cdf_flush && cf && cf->GetName() == INVERT_CDF) {
+      return rocksdb::Status::IOError("injected CDF flush failure");
+    }
+    return StackableDB::Flush(options, cf);
+  }
+
   std::optional<std::string> fail_get_key;
   std::string fail_iterator_cf;
   bool fail_next_write{false};
+  bool fail_cdf_flush{false};
   std::atomic<size_t> reads{0};
   std::atomic<size_t> term_gets{0};
   std::atomic<size_t> term_iters{0};
@@ -143,6 +153,7 @@ class InvertedRangeCacheTest : public testing::Test {
 
 
   void reopen(bool fail_terms = false) {
+    const bool was_sealed = column_->is_sealed();
     column_.reset();
     if (!context_.read_only()) {
       ASSERT_TRUE(context_.flush().ok());
@@ -161,9 +172,10 @@ class InvertedRangeCacheTest : public testing::Test {
     column_ = InvertedColumnIndexer::CreateAndOpen("prefix_test", field_,
                                                    context_, true);
     ASSERT_NE(column_, nullptr);
+    EXPECT_EQ(column_->is_sealed(), was_sealed);
     EXPECT_EQ(reader->range_iters.load(), 0);
     EXPECT_EQ(reader->term_iters.load(),
-              column_->supports_term_bounds() ? 1u : 0u);
+              was_sealed && column_->supports_term_bounds() ? 1u : 0u);
   }
 
 
@@ -549,6 +561,32 @@ TEST_F(InvertedRangeCacheTest, LegacySealUsesRangeScansOnReadOnlyOpen) {
 }
 
 
+TEST_F(InvertedRangeCacheTest, UnsealedScansRejectIteratorErrors) {
+  create();
+  for (int32_t id = 0; id < 10; ++id) {
+    ASSERT_TRUE(column_->insert(id, Raw(id)).ok());
+  }
+  ASSERT_TRUE(column_->insert_null(10).ok());
+  ASSERT_TRUE(column_->flush_special_values().ok());
+  reopen();
+  ASSERT_FALSE(column_->is_sealed());
+  auto ne = column_->search(Raw(3), CompareOp::NE);
+  auto non_null = column_->search_non_null();
+  ASSERT_NE(ne, nullptr);
+  ASSERT_NE(non_null, nullptr);
+  EXPECT_EQ(ne->count(), 9u);
+  EXPECT_EQ(non_null->count(), 10u);
+
+  auto original = std::move(context_.db_);
+  auto counter = std::make_unique<ReadCounter>(original.get());
+  counter->fail_iterator_cf = "value$TERMS";
+  context_.db_ = std::move(counter);
+  AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+  EXPECT_EQ(column_->search(Raw(3), CompareOp::NE), nullptr);
+  EXPECT_EQ(column_->search_non_null(), nullptr);
+}
+
+
 TEST_F(InvertedRangeCacheTest, LegacyRangeScansRejectIteratorErrors) {
   create();
   values();
@@ -683,6 +721,31 @@ TEST_F(InvertedRangeCacheTest, FailedSealWriteDoesNotPublishAndCanBeRetried) {
   reopen();
   ASSERT_NE(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
+}
+
+
+TEST_F(InvertedRangeCacheTest, CdfFlushFailureKeepsSealUnpublished) {
+  create();
+  const auto data = values();
+  {
+    auto original = std::move(context_.db_);
+    auto db = std::make_unique<ReadCounter>(original.get());
+    db->fail_cdf_flush = true;
+    context_.db_ = std::move(db);
+    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+    auto status = column_->seal();
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.message().find("injected CDF flush failure"),
+              std::string::npos);
+  }
+  EXPECT_FALSE(column_->is_sealed());
+  std::string value;
+  EXPECT_TRUE(
+      context_.db_->Get({}, "value" + INVERT_KEY_SEALED, &value).IsNotFound());
+  ASSERT_TRUE(column_->seal().ok());
+  reopen();
+  ASSERT_NE(cached_range(column_), nullptr);
+  verify(data, {-1, 0, 1}, Raw);
 }
 
 
