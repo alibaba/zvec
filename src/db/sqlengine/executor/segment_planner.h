@@ -99,17 +99,20 @@ class SegmentPlanner {
         only_invert_before_opt && only_forward_after_opt;
 
     if (out.query_info->filter_cond()) {
-      if (!rewritten && cached_base_filter_.has_value()) {
+      const bool buffered = segment->uses_buffer_storage();
+      if (!rewritten && cached_base_filter_ &&
+          cached_base_filter_buffered_ == buffered) {
         out.forward_expr = *cached_base_filter_;
       } else {
         auto parsed = FilterExprBuilder::Build(
-            schema_, out.query_info->filter_cond().get());
+            schema_, out.query_info->filter_cond().get(), *segment);
         if (!parsed) {
           LOG_ERROR("Parse filter failed: %s", parsed.error().c_str());
           return tl::make_unexpected(parsed.error());
         }
         if (!rewritten) {
           cached_base_filter_ = parsed.value();
+          cached_base_filter_buffered_ = buffered;
         }
         out.forward_expr = std::move(parsed.value());
       }
@@ -159,6 +162,7 @@ class SegmentPlanner {
   // InvertCondOptimizer did not rewrite filter_cond. Every segment still binds
   // and initializes its own independent KernelState at execution time.
   std::optional<arrow::compute::Expression> cached_base_filter_;
+  bool cached_base_filter_buffered_{false};
 };
 
 }  // namespace zvec::sqlengine

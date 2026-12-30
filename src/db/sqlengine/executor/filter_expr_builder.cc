@@ -26,9 +26,11 @@
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/db/type.h>
 #include "db/common/constants.h"
+#include "db/index/segment/segment.h"
 #include "db/sqlengine/common/arrow_status.h"
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/ops/contain_op.h"
+#include "db/sqlengine/planner/ops/in_op.h"
 
 namespace zvec::sqlengine {
 namespace cp = ::arrow::compute;
@@ -58,9 +60,9 @@ auto convert_node_to_value(const QueryNode::Ptr &node) {
 
 template <typename ArrowType>
 arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_array(
-    const std::vector<QueryNode::Ptr> &input) {
+    const std::vector<QueryNode::Ptr> &input, arrow::MemoryPool *pool) {
   using CType = typename ArrowType::c_type;
-  typename arrow::TypeTraits<ArrowType>::BuilderType builder;
+  typename arrow::TypeTraits<ArrowType>::BuilderType builder(pool);
   ARROW_RETURN_NOT_OK(builder.Reserve(static_cast<int64_t>(input.size())));
   for (const auto &s : input) {
     ARROW_RETURN_NOT_OK(builder.Append(convert_node_to_value<CType>(s)));
@@ -71,8 +73,8 @@ arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_array(
 }
 
 arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_string_array(
-    const std::vector<QueryNode::Ptr> &input) {
-  arrow::StringBuilder builder;
+    const std::vector<QueryNode::Ptr> &input, arrow::MemoryPool *pool) {
+  arrow::StringBuilder builder(pool);
   ARROW_RETURN_NOT_OK(builder.Reserve(static_cast<int64_t>(input.size())));
   for (const auto &s : input) {
     ARROW_RETURN_NOT_OK(builder.Append(s->text()));
@@ -83,8 +85,8 @@ arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_string_array(
 }
 
 arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_bool_array(
-    const std::vector<QueryNode::Ptr> &input) {
-  arrow::BooleanBuilder builder;
+    const std::vector<QueryNode::Ptr> &input, arrow::MemoryPool *pool) {
+  arrow::BooleanBuilder builder(pool);
   ARROW_RETURN_NOT_OK(builder.Reserve(static_cast<int64_t>(input.size())));
   for (const auto &s : input) {
     ARROW_RETURN_NOT_OK(builder.Append(s->text() == "true"));
@@ -95,25 +97,26 @@ arrow::Result<std::shared_ptr<arrow::Array>> to_arrow_bool_array(
 }
 
 arrow::Result<std::shared_ptr<arrow::Array>> create_array_from_list_node(
-    DataType data_type, const QueryListNode *list_node) {
+    DataType data_type, const QueryListNode *list_node,
+    arrow::MemoryPool *pool) {
   const auto &value_expr_list = list_node->value_expr_list();
   switch (data_type) {
     case DataType::INT32:
-      return to_arrow_array<arrow::Int32Type>(value_expr_list);
+      return to_arrow_array<arrow::Int32Type>(value_expr_list, pool);
     case DataType::UINT32:
-      return to_arrow_array<arrow::UInt32Type>(value_expr_list);
+      return to_arrow_array<arrow::UInt32Type>(value_expr_list, pool);
     case DataType::INT64:
-      return to_arrow_array<arrow::Int64Type>(value_expr_list);
+      return to_arrow_array<arrow::Int64Type>(value_expr_list, pool);
     case DataType::UINT64:
-      return to_arrow_array<arrow::UInt64Type>(value_expr_list);
+      return to_arrow_array<arrow::UInt64Type>(value_expr_list, pool);
     case DataType::FLOAT:
-      return to_arrow_array<arrow::FloatType>(value_expr_list);
+      return to_arrow_array<arrow::FloatType>(value_expr_list, pool);
     case DataType::DOUBLE:
-      return to_arrow_array<arrow::DoubleType>(value_expr_list);
+      return to_arrow_array<arrow::DoubleType>(value_expr_list, pool);
     case DataType::STRING:
-      return to_arrow_string_array(value_expr_list);
+      return to_arrow_string_array(value_expr_list, pool);
     case DataType::BOOL:
-      return to_arrow_bool_array(value_expr_list);
+      return to_arrow_bool_array(value_expr_list, pool);
     default:
       LOG_ERROR("Unsupported data type for list node. %d", (int)data_type);
       return arrow::Status::Invalid("Unsupported data type for list node.");
@@ -123,7 +126,8 @@ arrow::Result<std::shared_ptr<arrow::Array>> create_array_from_list_node(
 }  // namespace
 
 Result<cp::Expression> FilterExprBuilder::CreateFilterNode(
-    const CollectionSchema &schema, const QueryNode *query_node) {
+    const CollectionSchema &schema, const QueryNode *query_node,
+    const Segment &segment) {
   const QueryNode *left = query_node->left_node();
   const QueryNode *right = query_node->right_node();
 
@@ -168,15 +172,20 @@ Result<cp::Expression> FilterExprBuilder::CreateFilterNode(
       op == QueryNodeOp::Q_CONTAIN_ANY) {
     const auto *list_node = dynamic_cast<const QueryListNode *>(right);
     auto array_res = create_array_from_list_node(
-        FieldSchema::get_element_data_type(data_type), list_node);
+        FieldSchema::get_element_data_type(data_type), list_node,
+        segment.query_memory_pool());
     if (!array_res.ok()) {
+      if (array_res.status().IsOutOfMemory()) {
+        return tl::make_unexpected(status_from_arrow(array_res.status(), ""));
+      }
       return tl::make_unexpected(Status::InvalidArgument(
           "create array failed", array_res.status().ToString()));
     }
     if (op == QueryNodeOp::Q_IN) {
       // Keep NULL inputs inconclusive so NOT IN cannot select them.
       auto in_filter = cp::call(
-          "is_in", {std::move(left_exp)},
+          segment.uses_buffer_storage() ? kBufferedIn : "is_in",
+          {std::move(left_exp)},
           std::make_shared<cp::SetLookupOptions>(
               array_res.MoveValueUnsafe(), cp::SetLookupOptions::INCONCLUSIVE));
       if (list_node->exclude()) {
@@ -283,19 +292,20 @@ Result<cp::Expression> FilterExprBuilder::CreateFilterNode(
 }
 
 Result<cp::Expression> FilterExprBuilder::Build(const CollectionSchema &schema,
-                                                const QueryNode *query_node) {
+                                                const QueryNode *query_node,
+                                                const Segment &segment) {
   if (!query_node) {
     return cp::literal(true);
   }
   if (query_node->type() == QueryNode::QueryNodeType::REL_EXPR) {
-    return CreateFilterNode(schema, query_node);
+    return CreateFilterNode(schema, query_node, segment);
   }
   if (query_node->type() == QueryNode::QueryNodeType::LOGIC_EXPR) {
-    auto left = Build(schema, query_node->left_node());
+    auto left = Build(schema, query_node->left_node(), segment);
     if (!left) {
       return left;
     }
-    auto right = Build(schema, query_node->right_node());
+    auto right = Build(schema, query_node->right_node(), segment);
     if (!right) {
       return right;
     }
@@ -309,9 +319,10 @@ Result<cp::Expression> FilterExprBuilder::Build(const CollectionSchema &schema,
       Status::InvalidArgument("unexpected ", query_node->text()));
 }
 
-Result<bool> FilterExprBuilder::EvalConstantBool(const cp::Expression &expr) {
+Result<bool> FilterExprBuilder::EvalConstantBool(const cp::Expression &expr,
+                                                 cp::ExecContext *ctx) {
   auto empty_schema = arrow::schema({});
-  auto bind_res = expr.Bind(*empty_schema);
+  auto bind_res = expr.Bind(*empty_schema, ctx);
   if (!bind_res.ok()) {
     return tl::make_unexpected(status_from_arrow(
         bind_res.status(), "Bind constant forward filter failed: "));
@@ -322,7 +333,7 @@ Result<bool> FilterExprBuilder::EvalConstantBool(const cp::Expression &expr) {
         Status::InternalError("Forward filter expression is not boolean"));
   }
   cp::ExecBatch empty_batch(std::vector<arrow::Datum>{}, 1);
-  auto eval_res = cp::ExecuteScalarExpression(bound, empty_batch);
+  auto eval_res = cp::ExecuteScalarExpression(bound, empty_batch, ctx);
   if (!eval_res.ok()) {
     return tl::make_unexpected(status_from_arrow(
         eval_res.status(), "Execute constant forward filter failed: "));

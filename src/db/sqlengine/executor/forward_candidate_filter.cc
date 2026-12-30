@@ -93,7 +93,7 @@ size_t compute_next_batch_limit(size_t current_rows, int64_t batch_bytes,
 
 void append_all_non_deleted(size_t num_rows, uint64_t base_row,
                             const IndexFilter *live_del, size_t max_take,
-                            std::vector<uint32_t> *out_offsets) {
+                            FilterOffsets *out_offsets) {
   const size_t cap = std::min(max_take, num_rows);
   out_offsets->reserve(std::min<size_t>(cap, 4096));
   if (!live_del) {
@@ -110,12 +110,10 @@ void append_all_non_deleted(size_t num_rows, uint64_t base_row,
   }
 }
 
-Status extract_offsets_from_bool_datum(const arrow::Datum &datum,
-                                       size_t expected_rows, uint64_t base_row,
-                                       const IndexFilter *live_del,
-                                       size_t max_take,
-                                       std::vector<uint32_t> *out_offsets) {
-  out_offsets->clear();
+template <typename Emit>
+Status visit_bool_matches(const arrow::Datum &datum, size_t expected_rows,
+                          uint64_t base_row, const IndexFilter *live_del,
+                          size_t max_take, Emit emit) {
   if (expected_rows == 0 || max_take == 0) {
     return Status::OK();
   }
@@ -125,8 +123,12 @@ Status extract_offsets_from_bool_datum(const arrow::Datum &datum,
   if (datum.is_scalar()) {
     const auto &scalar = datum.scalar_as<arrow::BooleanScalar>();
     if (scalar.is_valid && scalar.value) {
-      append_all_non_deleted(expected_rows, base_row, live_del, max_take,
-                             out_offsets);
+      for (size_t i = 0; i < expected_rows && max_take; ++i) {
+        if (!live_del || !live_del->is_filtered(base_row + i)) {
+          emit(static_cast<uint32_t>(i));
+          --max_take;
+        }
+      }
     }
     return Status::OK();
   }
@@ -138,21 +140,31 @@ Status extract_offsets_from_bool_datum(const arrow::Datum &datum,
   if (bool_arr->length() != static_cast<int64_t>(expected_rows)) {
     return Status::InternalError("Forward filter result length mismatch");
   }
-  for (size_t pos = 0; pos < expected_rows && out_offsets->size() < max_take;
-       pos += 64) {
+  for (size_t pos = 0; pos < expected_rows && max_take != 0; pos += 64) {
     const size_t n = std::min<size_t>(64, expected_rows - pos);
     uint64_t word =
         load_arrow_bool_match_word(*bool_arr, static_cast<int64_t>(pos), n);
-    while (word != 0 && out_offsets->size() < max_take) {
+    while (word != 0 && max_take != 0) {
       const uint32_t local_row = static_cast<uint32_t>(pos) +
                                  static_cast<uint32_t>(ailego_ctz64(word));
       if (!live_del || !live_del->is_filtered(base_row + local_row)) {
-        out_offsets->push_back(local_row);
+        emit(local_row);
+        --max_take;
       }
       word &= (word - 1);
     }
   }
   return Status::OK();
+}
+
+Status extract_offsets_from_bool_datum(const arrow::Datum &datum,
+                                       size_t expected_rows, uint64_t base_row,
+                                       const IndexFilter *live_del,
+                                       size_t max_take,
+                                       FilterOffsets *out_offsets) {
+  out_offsets->clear();
+  return visit_bool_matches(datum, expected_rows, base_row, live_del, max_take,
+                            [&](uint32_t row) { out_offsets->push_back(row); });
 }
 
 bool accumulate_array_slice_bytes(const arrow::Array &arr, int64_t start,
@@ -405,9 +417,10 @@ void append_arrow_boolean_array(const arrow::BooleanArray &arr,
 
 Result<cp::Expression> bind_bool_filter_expr(const cp::Expression &expr,
                                              const arrow::Schema &schema,
+                                             cp::ExecContext *exec_ctx,
                                              const char *bind_err_prefix,
                                              const char *type_err) {
-  auto bind_res = expr.Bind(schema);
+  auto bind_res = expr.Bind(schema, exec_ctx);
   if (!bind_res.ok()) {
     return tl::make_unexpected(
         status_from_arrow(bind_res.status(), bind_err_prefix));
@@ -483,15 +496,26 @@ bool batch_has_heavy_filter_column(const arrow::RecordBatch &batch,
 std::optional<Status> try_eval_high_deletion_heavy_batch(
     const arrow::RecordBatch &batch, uint64_t base_row,
     const cp::Expression &bound_expr, cp::ExecContext *exec_ctx,
-    const IndexFilter &live_del, size_t max_take,
-    std::vector<uint32_t> *out_offsets) {
+    const IndexFilter &live_del, size_t max_take, FilterOffsets *out_offsets) {
   std::vector<uint8_t> referenced;
   if (!batch_has_heavy_filter_column(batch, bound_expr, &referenced)) {
     return std::nullopt;
   }
   const size_t num_rows = static_cast<size_t>(batch.num_rows());
   const size_t max_live = num_rows / 4;
+  const bool buffered = out_offsets->get_allocator().enabled();
+  ailego::MemoryReservation live_memory, index_memory;
   std::vector<uint32_t> live_offsets;
+  if (buffered) {
+    // This compaction is optional. Evaluate the full batch if scratch space
+    // cannot be admitted immediately.
+    try {
+      live_memory.add_for_allocation<false>(
+          max_live * sizeof(uint32_t), [&] { live_offsets.reserve(max_live); });
+    } catch (const std::bad_alloc &) {
+      return std::nullopt;
+    }
+  }
   if (!live_del.collect_unfiltered_offsets_bounded(base_row, num_rows, max_live,
                                                    &live_offsets)) {
     return std::nullopt;
@@ -500,7 +524,11 @@ std::optional<Status> try_eval_high_deletion_heavy_batch(
     return Status::OK();
   }
 
-  std::vector<int64_t> live_i64(live_offsets.size());
+  std::vector<int64_t> live_i64;
+  if (buffered) {
+    ailego::ReserveVectorCapacity(live_i64, index_memory, live_offsets.size());
+  }
+  live_i64.resize(live_offsets.size());
   for (size_t i = 0; i < live_offsets.size(); ++i) {
     live_i64[i] = static_cast<int64_t>(live_offsets[i]);
   }
@@ -548,7 +576,7 @@ std::optional<Status> try_eval_high_deletion_heavy_batch(
                              "Execute forward filter expression failed: ");
   }
 
-  std::vector<uint32_t> compact_offsets;
+  FilterOffsets compact_offsets(out_offsets->get_allocator());
   auto st = extract_offsets_from_bool_datum(
       eval_res.MoveValueUnsafe(), live_offsets.size(), 0, nullptr,
       live_offsets.size(), &compact_offsets);
@@ -570,13 +598,10 @@ std::optional<Status> try_eval_high_deletion_heavy_batch(
   return Status::OK();
 }
 
-Status extract_batch_selected_offsets(const arrow::RecordBatch &batch,
-                                      uint64_t base_row,
-                                      const cp::Expression *bound_expr,
-                                      cp::ExecContext *exec_ctx,
-                                      const IndexFilter *live_del,
-                                      size_t max_take,
-                                      std::vector<uint32_t> *out_offsets) {
+Status extract_batch_selected_offsets(
+    const arrow::RecordBatch &batch, uint64_t base_row,
+    const cp::Expression *bound_expr, cp::ExecContext *exec_ctx,
+    const IndexFilter *live_del, size_t max_take, FilterOffsets *out_offsets) {
   out_offsets->clear();
   const int64_t num_rows = batch.num_rows();
   if (num_rows <= 0 || max_take == 0) {
@@ -609,12 +634,12 @@ Status extract_batch_selected_offsets(const arrow::RecordBatch &batch,
 Status filter_candidates_via_forward_view(const ForwardReadView &view,
                                           const cp::Expression &bound_expr,
                                           std::vector<uint64_t> &ids,
-                                          size_t *written) {
+                                          size_t *written,
+                                          ArrowFilterBindState &state) {
   if (ids.empty()) {
     return Status::OK();
   }
-  cp::ExecContext exec_ctx(arrow::default_memory_pool());
-  std::vector<uint32_t> local_offsets;
+  auto &exec_ctx = state.exec_ctx;
   const int num_cols = view.num_columns();
   if (num_cols == 0) {
     cp::ExecBatch empty_batch({}, 1);
@@ -624,14 +649,9 @@ Status filter_candidates_via_forward_view(const ForwardReadView &view,
       return status_from_arrow(eval_res.status(),
                                "Execute BF forward filter expression failed: ");
     }
-    auto s =
-        extract_offsets_from_bool_datum(eval_res.MoveValueUnsafe(), ids.size(),
-                                        0, nullptr, ids.size(), &local_offsets);
-    if (!s.ok()) return s;
-    for (uint32_t off : local_offsets) {
-      ids[(*written)++] = ids[off];
-    }
-    return Status::OK();
+    return visit_bool_matches(eval_res.MoveValueUnsafe(), ids.size(), 0,
+                              nullptr, ids.size(),
+                              [&](uint32_t i) { ids[(*written)++] = ids[i]; });
   }
 
   size_t batch_limit = std::min(ids.size(), kMaxBfFetchBatchRows);
@@ -691,12 +711,10 @@ Status filter_candidates_via_forward_view(const ForwardReadView &view,
       return status_from_arrow(eval_res.status(),
                                "Execute BF forward filter expression failed: ");
     }
-    auto s = extract_offsets_from_bool_datum(eval_res.MoveValueUnsafe(), n, 0,
-                                             nullptr, n, &local_offsets);
+    auto s = visit_bool_matches(
+        eval_res.MoveValueUnsafe(), n, 0, nullptr, n,
+        [&](uint32_t i) { ids[(*written)++] = ids[off + i]; });
     if (!s.ok()) return s;
-    for (uint32_t local_off : local_offsets) {
-      ids[(*written)++] = ids[off + local_off];
-    }
 
     off += n;
     if (off < ids.size() && batch_bytes > 0) {
@@ -709,39 +727,38 @@ Status filter_candidates_via_forward_view(const ForwardReadView &view,
 
 Status filter_candidates_via_arrow_fetch(
     const Segment &segment, const std::vector<std::string> &filter_cols,
-    const cp::Expression &unbound_expr, const std::vector<int> &candidate_ids,
+    const cp::Expression &unbound_expr, std::vector<int> &candidate_ids,
     size_t max_take, size_t max_batch_rows, size_t *byte_budget_row_cap,
-    ArrowFilterBindState *bind_state, std::vector<int> *out_matched) {
+    ArrowFilterBindState &bind_state, size_t *written) {
+  *written = 0;
   if (candidate_ids.empty() || max_take == 0) {
     return Status::OK();
   }
   if (filter_cols.empty()) {
-    auto matched = FilterExprBuilder::EvalConstantBool(unbound_expr);
+    auto matched =
+        FilterExprBuilder::EvalConstantBool(unbound_expr, &bind_state.exec_ctx);
     if (!matched.has_value()) return matched.error();
     if (matched.value()) {
-      const size_t take = std::min(max_take, candidate_ids.size());
-      out_matched->insert(
-          out_matched->end(), candidate_ids.begin(),
-          candidate_ids.begin() + static_cast<std::ptrdiff_t>(take));
+      *written = std::min(max_take, candidate_ids.size());
     }
     return Status::OK();
   }
 
-  ArrowFilterBindState local_bind_state;
-  if (!bind_state) bind_state = &local_bind_state;
-
+  ailego::MemoryReservation sub_memory;
   std::vector<int> sub_ids;
-  std::vector<uint32_t> local_offsets;
   size_t max_rows_cap = max_batch_rows;
   if (byte_budget_row_cap && *byte_budget_row_cap > 0) {
     max_rows_cap = std::min(max_rows_cap, *byte_budget_row_cap);
   }
   size_t batch_limit = std::min(candidate_ids.size(), max_rows_cap);
   size_t off = 0;
-  while (off < candidate_ids.size() && out_matched->size() < max_take) {
+  while (off < candidate_ids.size() && *written < max_take) {
     const size_t n = std::min(batch_limit, candidate_ids.size() - off);
     const std::vector<int> *req_ids = &candidate_ids;
     if (off != 0 || n != candidate_ids.size()) {
+      if (segment.uses_buffer_storage()) {
+        ailego::ReserveVectorCapacity(sub_ids, sub_memory, n);
+      }
       sub_ids.assign(
           candidate_ids.begin() + static_cast<std::ptrdiff_t>(off),
           candidate_ids.begin() + static_cast<std::ptrdiff_t>(off + n));
@@ -765,32 +782,39 @@ Status filter_candidates_via_arrow_fetch(
     if (!table || table->num_rows() != static_cast<int64_t>(n)) {
       return Status::InternalError("Fetch forward filter columns failed");
     }
-    if (!bind_state->bound.has_value() || !bind_state->bound_schema ||
-        !bind_state->bound_schema->Equals(*table->schema(),
-                                          /*check_metadata=*/false)) {
-      auto bound_res = bind_bool_filter_expr(unbound_expr, *table->schema());
+    if (!bind_state.bound.has_value() || !bind_state.bound_schema ||
+        !bind_state.bound_schema->Equals(*table->schema(),
+                                         /*check_metadata=*/false)) {
+      auto bound_res = bind_bool_filter_expr(unbound_expr, *table->schema(),
+                                             &bind_state.exec_ctx);
       if (!bound_res.has_value()) return bound_res.error();
-      bind_state->bound = std::move(bound_res.value());
-      bind_state->bound_schema = table->schema();
+      bind_state.bound = std::move(bound_res.value());
+      bind_state.bound_schema = table->schema();
     }
 
     arrow::TableBatchReader reader(*table);
     std::shared_ptr<arrow::RecordBatch> batch;
     size_t base = 0;
-    while (out_matched->size() < max_take) {
+    while (*written < max_take) {
       auto s = reader.ReadNext(&batch);
       if (!s.ok()) {
         return status_from_arrow(s, "Read filter table batch failed: ");
       }
       if (!batch) break;
-      const size_t need = max_take - out_matched->size();
-      auto st = extract_batch_selected_offsets(*batch, 0, &(*bind_state->bound),
-                                               &bind_state->exec_ctx, nullptr,
-                                               need, &local_offsets);
-      if (!st.ok()) return st;
-      for (uint32_t local_off : local_offsets) {
-        out_matched->push_back(candidate_ids[off + base + local_off]);
+      cp::ExecBatch input(*batch);
+      auto result = cp::ExecuteScalarExpression(*bind_state.bound, input,
+                                                &bind_state.exec_ctx);
+      if (!result.ok()) {
+        return status_from_arrow(result.status(),
+                                 "Execute forward filter expression failed: ");
       }
+      // Offsets are visited in order, so writes never reach unread IDs.
+      auto st = visit_bool_matches(*result, batch->num_rows(), 0, nullptr,
+                                   max_take - *written, [&](uint32_t row) {
+                                     candidate_ids[(*written)++] =
+                                         candidate_ids[off + base + row];
+                                   });
+      if (!st.ok()) return st;
       base += static_cast<size_t>(batch->num_rows());
     }
 

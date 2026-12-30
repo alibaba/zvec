@@ -20,8 +20,8 @@ namespace zvec {
 
 FilteringReader::FilteringReader(
     std::shared_ptr<arrow::RecordBatchReader> inner_reader,
-    const IndexFilter::Ptr &filter)
-    : inner_reader_(std::move(inner_reader)), filter_(filter) {
+    const IndexFilter::Ptr &filter, arrow::MemoryPool *pool)
+    : inner_reader_(std::move(inner_reader)), filter_(filter), pool_(pool) {
   // `filter` must be non-null: callers that have nothing to filter read
   // the inner reader directly instead of wrapping it.
   const auto &s = *inner_reader_->schema();
@@ -50,7 +50,7 @@ arrow::Status FilteringReader::ReadNext(
         (*batch)->column(gdoc_col_).get());
 
     // Build filter mask: true = keep, false = skip (deleted)
-    arrow::BooleanBuilder mask_builder;
+    arrow::BooleanBuilder mask_builder(pool_);
     int64_t num_rows = (*batch)->num_rows();
     ARROW_RETURN_NOT_OK(mask_builder.Reserve(num_rows));
 
@@ -69,10 +69,12 @@ arrow::Status FilteringReader::ReadNext(
     std::shared_ptr<arrow::Array> mask_array;
     ARROW_RETURN_NOT_OK(mask_builder.Finish(&mask_array));
 
+    arrow::compute::ExecContext ctx(pool_);
     arrow::Datum result;
-    ARROW_ASSIGN_OR_RAISE(
-        result,
-        arrow::compute::Filter(arrow::Datum(*batch), arrow::Datum(mask_array)));
+    ARROW_ASSIGN_OR_RAISE(result,
+                          arrow::compute::Filter(
+                              arrow::Datum(*batch), arrow::Datum(mask_array),
+                              arrow::compute::FilterOptions::Defaults(), &ctx));
 
     *batch = result.record_batch();
 

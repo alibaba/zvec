@@ -28,6 +28,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
 #include "db/index/storage/base_forward_store.h"
+#include "db/index/storage/parquet_memory_pool.h"
 
 
 namespace zvec {
@@ -154,18 +155,23 @@ Status MemForwardStore::insert(const Doc &doc) {
   return Status::OK();
 }
 
-arrow::Result<RecordBatchPtr> MemForwardStore::convert_to_record_batch() {
+arrow::MemoryPool *MemForwardStore::query_memory_pool() const {
+  return format_ == FileFormat::PARQUET ? detail::parquet_memory_pool()
+                                        : arrow::default_memory_pool();
+}
+
+arrow::Result<RecordBatchPtr> MemForwardStore::convert_to_record_batch(
+    arrow::MemoryPool *pool) {
   ARROW_ASSIGN_OR_RAISE(RecordBatchBuilderPtr rb_builder,
-                        arrow::RecordBatchBuilder::Make(
-                            physic_schema_, arrow::default_memory_pool()));
+                        arrow::RecordBatchBuilder::Make(physic_schema_, pool));
   ARROW_RETURN_NOT_OK(convert_to_builder(rb_builder));
   ARROW_ASSIGN_OR_RAISE(auto batch, rb_builder->Flush(false));
   return batch;
 }
 
-bool MemForwardStore::locate_single_source(const std::vector<int> &indices,
-                                           RecordBatchPtr *source,
-                                           std::vector<int> *local_rows) {
+arrow::Result<bool> MemForwardStore::locate_single_source(
+    const std::vector<int> &indices, RecordBatchPtr *source,
+    std::vector<int> *local_rows) {
   if (indices.empty()) {
     return false;
   }
@@ -201,22 +207,15 @@ bool MemForwardStore::locate_single_source(const std::vector<int> &indices,
     }
   }
   // Build a batch out of just the requested cache rows.
-  auto rb_builder = create_builder();
-  if (rb_builder == nullptr) {
-    return false;
-  }
+  ARROW_ASSIGN_OR_RAISE(
+      RecordBatchBuilderPtr rb_builder,
+      arrow::RecordBatchBuilder::Make(physic_schema_, query_memory_pool(),
+                                      indices.size()));
   for (int idx : indices) {
-    if (!append_doc_to_builder(cache_[static_cast<size_t>(idx - base)],
-                               rb_builder)
-             .ok()) {
-      return false;
-    }
+    ARROW_RETURN_NOT_OK(append_doc_to_builder(
+        cache_[static_cast<size_t>(idx - base)], rb_builder));
   }
-  auto result = rb_builder->Flush(false);
-  if (!result.ok()) {
-    return false;
-  }
-  *source = result.ValueOrDie();
+  ARROW_ASSIGN_OR_RAISE(*source, rb_builder->Flush(false));
   local_rows->clear();
   for (size_t i = 0; i < indices.size(); ++i) {
     local_rows->push_back(static_cast<int>(i));
@@ -247,11 +246,14 @@ arrow::Result<TablePtr> MemForwardStore::apply_row_and_column_selection(
     return selected_table;
   }
 
-  arrow::Int32Builder builder;
+  arrow::compute::ExecContext ctx(query_memory_pool());
+  arrow::Int32Builder builder(ctx.memory_pool());
   ARROW_RETURN_NOT_OK(builder.AppendValues(indices));
   ARROW_ASSIGN_OR_RAISE(auto index_array, builder.Finish());
-  ARROW_ASSIGN_OR_RAISE(auto result,
-                        arrow::compute::Take(selected_table, index_array));
+  ARROW_ASSIGN_OR_RAISE(
+      auto result,
+      arrow::compute::Take(selected_table, index_array,
+                           arrow::compute::TakeOptions::Defaults(), &ctx));
   return result.table();
 }
 
@@ -261,21 +263,23 @@ arrow::Result<TablePtr> MemForwardStore::convert_to_table(
   // materialised, so point fetches do not grow with the store's size.
   RecordBatchPtr single_source;
   std::vector<int> single_rows;
-  if (locate_single_source(indices, &single_source, &single_rows)) {
+  ARROW_ASSIGN_OR_RAISE(
+      bool single, locate_single_source(indices, &single_source, &single_rows));
+  if (single) {
     ARROW_ASSIGN_OR_RAISE(auto single_table, arrow::Table::FromRecordBatches(
                                                  {std::move(single_source)}));
     return apply_row_and_column_selection(single_table, single_rows, columns);
   }
 
   std::shared_ptr<arrow::RecordBatch> batch;
-  ARROW_ASSIGN_OR_RAISE(batch, convert_to_record_batch());
+  ARROW_ASSIGN_OR_RAISE(batch, convert_to_record_batch(query_memory_pool()));
   std::vector<std::shared_ptr<arrow::RecordBatch>> all_batches = batches_;
   if (batch->num_rows() > 0) {
     all_batches.push_back(batch);
   }
 
   if (all_batches.empty()) {
-    return arrow::Table::MakeEmpty(physic_schema_, nullptr);
+    return arrow::Table::MakeEmpty(physic_schema_, query_memory_pool());
   }
 
   // Combine all batches into a single table
@@ -431,17 +435,25 @@ TablePtr MemForwardStore::get_table() {
 
 TablePtr MemForwardStore::fetch(const std::vector<std::string> &columns,
                                 const std::vector<int> &indices) {
+  return fetch_result(columns, indices).ValueOr(nullptr);
+}
+
+arrow::Result<TablePtr> MemForwardStore::fetch_result(
+    const std::vector<std::string> &columns, const std::vector<int> &indices) {
   std::shared_lock<std::shared_mutex> lock(cache_mtx_);
 
   if (!validate(columns)) {
-    return nullptr;
+    return arrow::Status::Invalid("Invalid forward store columns");
   }
 
   if (indices.empty()) {
     arrow::ArrayVector empty_arrays;
     auto fields = SelectFields(physic_schema_, columns);
     for (const auto &field : fields) {
-      empty_arrays.push_back(arrow::MakeEmptyArray(field->type()).ValueOrDie());
+      ARROW_ASSIGN_OR_RAISE(
+          auto array,
+          arrow::MakeEmptyArray(field->type(), query_memory_pool()));
+      empty_arrays.push_back(std::move(array));
     }
     return arrow::Table::Make(std::make_shared<arrow::Schema>(fields),
                               empty_arrays, 0);
@@ -460,14 +472,8 @@ TablePtr MemForwardStore::fetch(const std::vector<std::string> &columns,
     }
   }
 
-  auto result = convert_to_table(data_columns, indices);
-  if (!result.ok()) {
-    LOG_ERROR("failed to convert to table: %s",
-              result.status().ToString().c_str());
-    return nullptr;
-  }
-
-  auto data_table = result.ValueOrDie();
+  ARROW_ASSIGN_OR_RAISE(auto data_table,
+                        convert_to_table(data_columns, indices));
   if (!need_local_doc_id) {
     return data_table;
   }
@@ -488,22 +494,12 @@ TablePtr MemForwardStore::fetch(const std::vector<std::string> &columns,
   }
 
   if (need_local_doc_id) {
-    std::shared_ptr<arrow::Array> rowid_array;
-    arrow::UInt64Builder builder;
-
-    std::vector<uint64_t> indices_i64(indices.begin(), indices.end());
-    auto status = builder.AppendValues(indices_i64);
-
-    if (!status.ok()) {
-      LOG_ERROR("failed to append rowid values: %s", status.ToString().c_str());
-      return nullptr;
+    arrow::UInt64Builder builder(query_memory_pool());
+    ARROW_RETURN_NOT_OK(builder.Reserve(indices.size()));
+    for (int index : indices) {
+      builder.UnsafeAppend(static_cast<uint64_t>(index));
     }
-
-    status = builder.Finish(&rowid_array);
-    if (!status.ok()) {
-      LOG_ERROR("failed to finish rowid array: %s", status.ToString().c_str());
-      return nullptr;
-    }
+    ARROW_ASSIGN_OR_RAISE(auto rowid_array, builder.Finish());
     auto rowid_chunked = std::make_shared<arrow::ChunkedArray>(rowid_array);
 
     for (size_t i = 0; i < columns.size(); ++i) {
@@ -520,33 +516,27 @@ TablePtr MemForwardStore::fetch(const std::vector<std::string> &columns,
 
 ExecBatchPtr MemForwardStore::fetch(const std::vector<std::string> &columns,
                                     int index) {
+  return fetch_result(columns, index).ValueOr(nullptr);
+}
+
+arrow::Result<ExecBatchPtr> MemForwardStore::fetch_result(
+    const std::vector<std::string> &columns, int index) {
   std::shared_lock<std::shared_mutex> lock(cache_mtx_);
 
   if (!validate(columns)) {
-    return nullptr;
+    return arrow::Status::Invalid("Invalid forward store columns");
   }
 
-  auto result = convert_to_table(columns, std::vector<int>{index});
-  if (!result.ok()) {
-    LOG_ERROR("failed to convert to table: %s",
-              result.status().ToString().c_str());
-    return nullptr;
-  }
-
-  auto table = result.ValueOrDie();
+  ARROW_ASSIGN_OR_RAISE(auto table,
+                        convert_to_table(columns, std::vector<int>{index}));
 
   // Extract scalars
   std::vector<arrow::Datum> scalars;
   scalars.reserve(columns.size());
   for (const auto &column : columns) {
     const auto &array = table->GetColumnByName(column);
-    auto scalar_result = array->GetScalar(0);
-    if (!scalar_result.ok()) {
-      LOG_ERROR("failed to get column %s scalar from array: %s", column.c_str(),
-                scalar_result.status().ToString().c_str());
-      return nullptr;
-    }
-    scalars.emplace_back(std::move(scalar_result.ValueOrDie()));
+    ARROW_ASSIGN_OR_RAISE(auto scalar, array->GetScalar(0));
+    scalars.emplace_back(std::move(scalar));
   }
 
   return std::make_shared<arrow::compute::ExecBatch>(std::move(scalars), 1);

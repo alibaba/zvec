@@ -5973,16 +5973,18 @@ TEST(PlanLifetimeTest, HighDeletionHeavyBatchPreFiltersLiveRows) {
   auto batch =
       arrow::RecordBatch::Make(schema, kRows, {text_arr, extra_arr, num_arr});
 
+  arrow::compute::ExecContext exec_ctx(arrow::default_memory_pool());
   auto like_unbound =
       arrow::compute::call("match_like", {arrow::compute::field_ref("text")},
                            arrow::compute::MatchSubstringOptions("%needle%"));
-  auto like_bound = bind_bool_filter_expr(like_unbound, *schema).value();
+  auto like_bound =
+      bind_bool_filter_expr(like_unbound, *schema, &exec_ctx).value();
   auto num_unbound = arrow::compute::greater_equal(
       arrow::compute::field_ref("num"), arrow::compute::literal(100));
-  auto num_bound = bind_bool_filter_expr(num_unbound, *schema).value();
+  auto num_bound =
+      bind_bool_filter_expr(num_unbound, *schema, &exec_ctx).value();
 
-  arrow::compute::ExecContext exec_ctx(arrow::default_memory_pool());
-  std::vector<uint32_t> offsets;
+  FilterOffsets offsets{ailego::ConditionalBudgetedAllocator<uint32_t>(false)};
 
   // 100% deleted heavy STRING batch -> skipped cleanly via pre-filter.
   {
@@ -6002,7 +6004,8 @@ TEST(PlanLifetimeTest, HighDeletionHeavyBatchPreFiltersLiveRows) {
                                                &exec_ctx, &del, 4, &offsets)
                     .ok());
     EXPECT_EQ(del.collect_calls_, 1u);
-    EXPECT_EQ(offsets, (std::vector<uint32_t>{0, 20, 40, 60}));
+    EXPECT_EQ(std::vector<uint32_t>(offsets.begin(), offsets.end()),
+              (std::vector<uint32_t>{0, 20, 40, 60}));
   }
 
   // 50% deleted heavy STRING batch -> bounded collect aborts early & falls
@@ -6013,7 +6016,8 @@ TEST(PlanLifetimeTest, HighDeletionHeavyBatchPreFiltersLiveRows) {
                                                &exec_ctx, &del, 5, &offsets)
                     .ok());
     EXPECT_EQ(del.collect_calls_, 1u);
-    EXPECT_EQ(offsets, (std::vector<uint32_t>{0, 2, 4, 6, 8}));
+    EXPECT_EQ(std::vector<uint32_t>(offsets.begin(), offsets.end()),
+              (std::vector<uint32_t>{0, 2, 4, 6, 8}));
   }
 
   // 95% deleted pure INT32 batch -> skips heavy-column pre-filter entirely.
@@ -6023,7 +6027,8 @@ TEST(PlanLifetimeTest, HighDeletionHeavyBatchPreFiltersLiveRows) {
                                                &del, 10, &offsets)
                     .ok());
     EXPECT_EQ(del.collect_calls_, 0u);
-    EXPECT_EQ(offsets, (std::vector<uint32_t>{100, 120, 140, 160, 180}));
+    EXPECT_EQ(std::vector<uint32_t>(offsets.begin(), offsets.end()),
+              (std::vector<uint32_t>{100, 120, 140, 160, 180}));
   }
 
   // 2. End-to-end real Collection verification on BOTH sealed IPC

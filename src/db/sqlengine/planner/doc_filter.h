@@ -51,7 +51,10 @@ class DocFilter : public IndexFilter {
         delete_filter_(segment_->get_filter()),
         invert_cond_(query_info_->invert_cond()),
         forward_mode_(forward_filter ? forward_mode : ForwardFilterMode::kNone),
-        forward_filter_expr_(std::move(forward_filter)) {}
+        forward_filter_expr_(std::move(forward_filter)),
+        static_mask_(segment_->uses_buffer_storage()
+                         ? ailego::AllocationBudget::kWorkspace
+                         : ailego::AllocationBudget::kHeap) {}
 
   // Prepares inverted and forward filters. When `bf_ratio >= 0`, checks the
   // original inverted-cardinality brute-force threshold BEFORE evaluating the
@@ -93,7 +96,8 @@ class DocFilter : public IndexFilter {
       QueryKeys::Admission admission);
   Status filter_bf_candidates(std::vector<uint64_t> &ids, bool with_deletion,
                               size_t validated_doc_count);
-  Status prepare_per_candidate_forward(bool with_deletion);
+  Status prepare_per_candidate_forward(
+      bool with_deletion, struct ArrowFilterBindState *state = nullptr);
   Status prepare_precomputed_forward(bool with_deletion,
                                      size_t validated_doc_count);
   Status evaluate_precomputed_via_arrow();

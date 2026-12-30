@@ -16,7 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/internal/platform.h>
 
 namespace zvec::sqlengine {
@@ -26,6 +26,13 @@ namespace zvec::sqlengine {
 class FlatBitset {
  public:
   FlatBitset() = default;
+  explicit FlatBitset(ailego::AllocationBudget budget)
+      : words_(ailego::ConditionalBudgetedAllocator<uint64_t>(budget)) {}
+
+  void release() {
+    num_bits_ = 0;
+    decltype(words_)(words_.get_allocator()).swap(words_);
+  }
 
   explicit FlatBitset(size_t num_bits, bool init_value = false) {
     reset(num_bits, init_value);
@@ -130,7 +137,8 @@ class FlatBitset {
   }
 
   size_t num_bits_{0};
-  std::vector<uint64_t> words_;
+  ailego::ConditionalBudgetedVector<uint64_t> words_{
+      ailego::ConditionalBudgetedAllocator<uint64_t>(false)};
 };
 
 }  // namespace zvec::sqlengine

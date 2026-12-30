@@ -108,6 +108,13 @@ class MemForwardStore : public BaseForwardStore {
   ExecBatchPtr fetch(const std::vector<std::string> &columns,
                      int index) override;
 
+  arrow::Result<TablePtr> fetch_result(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &indices) override;
+
+  arrow::Result<ExecBatchPtr> fetch_result(
+      const std::vector<std::string> &columns, int index) override;
+
   /// Scan specified columns from the data source
   /// \param columns The list of column names to scan
   /// \return A RecordBatchReader for streaming the data or nullptr on failure
@@ -127,9 +134,12 @@ class MemForwardStore : public BaseForwardStore {
   /// \return A new RecordBatchBuilder
   RecordBatchBuilderPtr create_builder();
 
+  arrow::MemoryPool *query_memory_pool() const;
+
   /// Convert internal data to a RecordBatch
   /// \return A Result containing the RecordBatch or an error status
-  arrow::Result<RecordBatchPtr> convert_to_record_batch();
+  arrow::Result<RecordBatchPtr> convert_to_record_batch(
+      arrow::MemoryPool *pool = arrow::default_memory_pool());
 
   /// Convert internal data to a Table
   /// \param columns The list of column names to include
@@ -155,9 +165,9 @@ class MemForwardStore : public BaseForwardStore {
   /// \param source Receives a batch containing those rows
   /// \param local_rows Receives their offsets inside that batch
   /// \return true when one source covers all of them, false otherwise
-  bool locate_single_source(const std::vector<int> &indices,
-                            RecordBatchPtr *source,
-                            std::vector<int> *local_rows);
+  arrow::Result<bool> locate_single_source(const std::vector<int> &indices,
+                                           RecordBatchPtr *source,
+                                           std::vector<int> *local_rows);
 
   /// Apply row filtering and column projection to a table
   /// \param table The table to narrow

@@ -19,20 +19,27 @@
 #include <zvec/db/status.h>
 #include "db/sqlengine/analyzer/query_node.h"
 
+namespace zvec {
+class Segment;
+}
+
 namespace zvec::sqlengine {
 
 class FilterExprBuilder {
  public:
   // Builds an unbound arrow::compute::Expression from a forward QueryNode tree.
   static Result<arrow::compute::Expression> Build(
-      const CollectionSchema &schema, const QueryNode *node);
+      const CollectionSchema &schema, const QueryNode *node,
+      const Segment &segment);
 
   // Evaluates a zero-column (constant) boolean Arrow compute::Expression.
-  static Result<bool> EvalConstantBool(const arrow::compute::Expression &expr);
+  static Result<bool> EvalConstantBool(const arrow::compute::Expression &expr,
+                                       arrow::compute::ExecContext *ctx);
 
  private:
   static Result<arrow::compute::Expression> CreateFilterNode(
-      const CollectionSchema &schema, const QueryNode *node);
+      const CollectionSchema &schema, const QueryNode *node,
+      const Segment &segment);
 };
 
 }  // namespace zvec::sqlengine

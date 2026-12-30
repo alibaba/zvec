@@ -4338,7 +4338,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> Segment::fetch_record_batch(
     const std::vector<std::string> &columns,
     const std::vector<int> &segment_doc_ids) const {
   ARROW_ASSIGN_OR_RAISE(auto table, fetch(columns, segment_doc_ids));
-  return table->CombineChunksToBatch();
+  return table->CombineChunksToBatch(query_memory_pool());
 }
 
 arrow::Result<arrow::FieldVector> SegmentImpl::forward_fields_unsafe(
