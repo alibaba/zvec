@@ -2717,6 +2717,69 @@ TEST_F(IVFSearcherTest, TestColumnMajorFloatWithConverterAndQuantizer) {
   EXPECT_EQ(0, ret);
 }
 
+TEST_F(IVFSearcherTest, ResidentKeyedReadsPreserveSparseAndDuplicateKeys) {
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->create(index_path_));
+  auto meta = index_meta_;
+  meta.set_major_order(IndexMeta::MO_ROW);
+  IVFDumper postings(meta, dumper, 1);
+  constexpr uint32_t count = 4096;
+  std::vector<float> vector(dimension_);
+  for (uint32_t i = 0; i < count; ++i) {
+    // Reversed posting order, a run of duplicate keys straddling a binary
+    // search midpoint, and a gap before the final key.
+    uint64_t key = count - 1 - i;
+    if (key >= 6 && key <= 8) key = 7;
+    if (key == count - 1) key = count + 5;
+    vector.front() = static_cast<float>(i);
+    ASSERT_EQ(0, postings.dump_inverted_vector(0, key, vector.data()));
+  }
+  ASSERT_EQ(0, postings.dump_inverted_vector_finished());
+  ASSERT_EQ(0, IndexHelper::SerializeToDumper(meta, dumper.get()));
+  ASSERT_EQ(0, dumper->close());
+
+  const std::vector<uint64_t> keys{0,         1,         2,          7,    8,
+                                   513,       1023,      1024,       1025, 2049,
+                                   count - 1, count + 5, kInvalidKey};
+  const std::vector<float> query(dimension_, 0);
+  for (const char *name : {"BufferReadStorage", "MMapFileReadStorage"}) {
+    SCOPED_TRACE(name);
+    auto storage = IndexFactory::CreateStorage(name);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(index_path_, false));
+    IVFEntity entity;
+    ASSERT_EQ(0, entity.load(storage));
+    ASSERT_EQ(
+        0, entity.bind_query(query.data(),
+                             IndexQueryMeta(IndexMeta::DT_FP32, dimension_)));
+    // A callback forces the existing scalar reader even on resident pages.
+    IndexFilter reference;
+    reference.set([](uint64_t) { return false; });
+    IndexDocumentHeap expected(keys.size());
+    IndexContext::Stats baseline;
+    ASSERT_EQ(0, entity.search_by_p_keys(query.data(), keys, reference,
+                                         &expected, &baseline));
+    expected.sort();
+    ASSERT_EQ(10u, expected.size());
+    for (int iteration = 0; iteration < 3; ++iteration) {
+      IndexDocumentHeap actual(keys.size());
+      IndexContext::Stats stats;
+      ASSERT_EQ(0, entity.search_by_p_keys(query.data(), keys, IndexFilter(),
+                                           &actual, &stats));
+      actual.sort();
+      ASSERT_EQ(expected.size(), actual.size());
+      EXPECT_EQ(baseline.dist_calced_count(), stats.dist_calced_count());
+      for (size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_EQ(expected[i].key(), actual[i].key());
+        EXPECT_EQ(expected[i].index(), actual[i].index());
+        EXPECT_FLOAT_EQ(expected[i].score(), actual[i].score());
+      }
+    }
+  }
+}
+
 TEST_F(IVFSearcherTest, KeyedBruteForceWithEmptyQuantizedCentroids) {
   const std::vector<std::vector<float>> centroid_layouts{
       {1.0f, -1.0f, 0.0f, 0.0f},

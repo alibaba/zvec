@@ -31,6 +31,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_format.h>
 #include <zvec/core/framework/index_unpacker.h>
+#include "resident_page_source.h"
 #include "reusable_read_scratch.h"
 #include "utility_params.h"
 
@@ -102,7 +103,7 @@ class BufferReadStorage : public IndexStorage {
   /*! Read-only segment. Resident single-page reads pin cache pages; other
    * reads use thread-local or owned scratch buffers.
    */
-  class Segment : public IndexStorage::Segment {
+  class Segment : public IndexStorage::Segment, public ResidentPageSource {
    public:
     //! Constructor
     Segment(const std::shared_ptr<ailego::VecBufferPoolHandle> &handle,
@@ -159,6 +160,10 @@ class BufferReadStorage : public IndexStorage {
     //! Retrieve capacity of segment
     size_t capacity() const override {
       return region_size_;
+    }
+
+    ailego::VecBufferPoolHandle::Pointer read_only_pages() const override {
+      return cache_enabled_ ? handle_ : nullptr;
     }
 
     int read_error() const override {

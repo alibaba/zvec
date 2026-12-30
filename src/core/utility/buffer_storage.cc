@@ -43,6 +43,7 @@
 #include "core/framework/index_file_cleanup.h"
 #include "core/framework/index_file_write_lock.h"
 #include "utility/staged_write_segment.h"
+#include "resident_page_source.h"
 #include "reusable_read_scratch.h"
 #include "temporary_buffer_storage.h"
 #include "utility_params.h"
@@ -194,6 +195,7 @@ class BufferStorage : public IndexStorage {
   /*! Index Storage Segment
    */
   class WrappedSegment : public IndexStorage::Segment,
+                         public ResidentPageSource,
                          public StagedWriteSegment,
                          public std::enable_shared_from_this<Segment> {
    public:
@@ -243,6 +245,14 @@ class BufferStorage : public IndexStorage {
     //! Retrieve capacity of segment
     size_t capacity() const override {
       return active() ? state_->capacity : 0;
+    }
+
+    ailego::VecBufferPoolHandle::Pointer read_only_pages() const override {
+      if (!active() || !owner_->cache_enabled_ || !owner_->buffer_pool_ ||
+          owner_->buffer_pool_->writable()) {
+        return nullptr;
+      }
+      return owner_->buffer_pool_handle_;
     }
 
     int read_error() const override {
