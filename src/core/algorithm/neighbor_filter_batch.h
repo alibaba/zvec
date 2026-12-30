@@ -23,6 +23,9 @@ struct NeighborFilterBatch {
   }
 
   // Group expansion visits consecutive neighbors without a distance gate.
+  // Precondition: callers must invoke this sequentially for i = 0, 1, ...,
+  // size - 1 (stopping early on break is allowed) within each neighbor list,
+  // because each chunk is evaluated when i % kSize == 0.
   template <typename KeyAt>
   bool group_excluded(const IndexFilter &predicate, uint32_t i, uint32_t size,
                       KeyAt key_at) {

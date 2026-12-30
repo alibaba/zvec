@@ -653,27 +653,33 @@ bool DocFilter::empty() const {
   return true;
 }
 
-bool DocFilter::is_filtered(uint64_t id) const {
-  if (has_callback_error_.load(std::memory_order_acquire)) return true;
-
-  if (has_static_mask_ && id >= static_mask_.size()) {
-    return handle_out_of_bitmap_row(id);
+bool DocFilter::is_statically_excluded(uint64_t id) const {
+  if (all_filtered_) {
+    return true;
   }
-  if (all_filtered_) return true;
-
   if (forward_filter_expr_ && !forward_satisfied_in_bf_ && !forward_prepared_) {
     return true;
   }
   if (per_candidate_active_ && forward_view_ && id >= forward_rows_) {
     return true;
   }
-
   // 1. Static mask / inverted filter FIRST to reject non-matching candidates
   //    before acquiring DeleteStore's shared_mutex.
   if (has_static_mask_ && !static_mask_.test(id)) {
     return true;
   }
-  if (is_excluded_by_invert(id)) {
+  return is_excluded_by_invert(id);
+}
+
+bool DocFilter::is_filtered(uint64_t id) const {
+  if (has_callback_error_.load(std::memory_order_acquire)) {
+    return true;
+  }
+
+  if (has_static_mask_ && id >= static_mask_.size()) {
+    return handle_out_of_bitmap_row(id);
+  }
+  if (is_statically_excluded(id)) {
     return true;
   }
 
@@ -718,12 +724,7 @@ void DocFilter::is_filtered_batch(const uint64_t *ids, size_t count,
         live = 0;
         break;
       }
-      if (all_filtered_ ||
-          (forward_filter_expr_ && !forward_satisfied_in_bf_ &&
-           !forward_prepared_) ||
-          (per_candidate_active_ && forward_view_ && id >= forward_rows_) ||
-          (has_static_mask_ && !static_mask_.test(id)) ||
-          is_excluded_by_invert(id)) {
+      if (is_statically_excluded(id)) {
         continue;
       }
       positions[live] = i;

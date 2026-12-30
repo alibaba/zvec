@@ -26,6 +26,8 @@ namespace core {
  */
 class IndexFilter {
  public:
+  //! Batch filter callback: writes one flag per key in `keys[0..count)` to
+  //! `out[0..count)` in request order (non-zero = excluded, 0 = kept).
   using BatchFilterFunc =
       std::function<void(const uint64_t *, size_t, uint8_t *)>;
 
@@ -61,15 +63,21 @@ class IndexFilter {
     }
   }
 
-  // Optional acceleration for the same predicate installed by set().
+  //! Install an optional batch accelerator matching the predicate set by set().
+  //! Callers may evaluate candidate batches speculatively before dynamic
+  //! threshold tightening or early exit, so predicates with side effects or
+  //! strict short-circuit error semantics should leave batch filtering unset.
   void set_batch(BatchFilterFunc func) {
     batch_filter_ = std::move(func);
   }
 
+  //! Test whether a batch filter accelerator is installed.
   bool has_batch() const {
     return static_cast<bool>(batch_filter_);
   }
 
+  //! Evaluate `keys[0..count)` into `out[0..count)` (non-zero = excluded,
+  //! 0 = kept). Falls back to scalar operator() when no batch callback is set.
   void filter_batch(const uint64_t *keys, size_t count, uint8_t *out) const {
     if (batch_filter_) {
       batch_filter_(keys, count, out);

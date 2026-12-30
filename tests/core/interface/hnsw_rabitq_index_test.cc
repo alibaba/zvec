@@ -32,6 +32,7 @@
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_param_builders.h"
 #include "hnsw_batch_filter_check.h"
+#include "../../ailego/buffer/pool_payload_budget.h"
 
 namespace zvec::core_interface {
 namespace {
@@ -141,52 +142,77 @@ TEST_P(HnswRabitqIndexTest, EntryScoreMatchesFullEstimate) {
                    .with_provider(holder)
                    .with_reformer(reformer)
                    .build();
-  TestableHnswRabitqIndex index(test_case.doc_count == 1);
-  ASSERT_EQ(0, index.init(*param));
-  ASSERT_EQ(
-      0, index.open(index_path(), {StorageOptions::StorageType::kMMAP, true}));
-  auto close_guard =
-      ailego::ScopeGuard::Make([&]() { EXPECT_EQ(0, index.close()); });
-  for (uint32_t i = 0; i < test_case.doc_count; ++i) {
-    ASSERT_EQ(0, index.add(VectorData{DenseVector{vectors[i].data()}}, i));
-  }
-
-  auto context = index.create_context();
-  auto *rabitq_context = dynamic_cast<core::HnswRabitqContext *>(context.get());
-  ASSERT_NE(nullptr, rabitq_context);
-  const auto &entity = rabitq_context->get_entity();
-  const auto entry = entity.get_key(entity.entry_point());
-  ASSERT_LT(entry, test_case.doc_count);
-  const auto &direction = vectors[(entry + 1) % vectors.size()];
-  if (test_case.doc_count > 1) {
-    CheckBatchSearchParity(
-        index, VectorData{DenseVector{vectors[1].data()}},
-        HNSWRabitqQueryParamBuilder().with_topk(10).with_ef_search(32).build());
-  }
-
-  auto query_param =
-      HNSWRabitqQueryParamBuilder().with_topk(1).with_ef_search(100).build();
-  for (float offset : {0.125f, 0.25f, 0.5f}) {
-    SCOPED_TRACE(offset);
-    // Keep the entry closest at every level so its score reaches the result.
-    std::vector<float> query(kDimension);
-    for (uint32_t j = 0; j < kDimension; ++j) {
-      query[j] = vectors[entry][j] + offset * direction[j];
+  {
+    TestableHnswRabitqIndex index(test_case.doc_count == 1);
+    ASSERT_EQ(0, index.init(*param));
+    ASSERT_EQ(0, index.open(index_path(),
+                            {StorageOptions::StorageType::kMMAP, true}));
+    auto close_guard =
+        ailego::ScopeGuard::Make([&]() { EXPECT_EQ(0, index.close()); });
+    for (uint32_t i = 0; i < test_case.doc_count; ++i) {
+      ASSERT_EQ(0, index.add(VectorData{DenseVector{vectors[i].data()}}, i));
     }
-    const VectorData query_data{DenseVector{query.data()}};
-    SearchResult result;
-    query_param->is_linear = false;
-    ASSERT_EQ(0, index.search(query_data, query_param, &result));
-    ASSERT_EQ(1U, result.doc_list_.size());
-    ASSERT_EQ(entry, result.doc_list_[0].key());
-    const float graph_score = result.doc_list_[0].score();
 
-    query_param->is_linear = true;
-    ASSERT_EQ(0, index.search(query_data, query_param, &result));
-    ASSERT_EQ(1U, result.doc_list_.size());
-    ASSERT_EQ(entry, result.doc_list_[0].key());
-    // Linear search uses all quantization bits; it is still an estimate.
-    EXPECT_FLOAT_EQ(result.doc_list_[0].score(), graph_score);
+    auto context = index.create_context();
+    auto *rabitq_context =
+        dynamic_cast<core::HnswRabitqContext *>(context.get());
+    ASSERT_NE(nullptr, rabitq_context);
+    const auto &entity = rabitq_context->get_entity();
+    const auto entry = entity.get_key(entity.entry_point());
+    ASSERT_LT(entry, test_case.doc_count);
+    const auto &direction = vectors[(entry + 1) % vectors.size()];
+    if (test_case.doc_count > 1) {
+      CheckBatchSearchParity(index, VectorData{DenseVector{vectors[1].data()}},
+                             HNSWRabitqQueryParamBuilder()
+                                 .with_topk(10)
+                                 .with_ef_search(32)
+                                 .build());
+    }
+
+    auto query_param =
+        HNSWRabitqQueryParamBuilder().with_topk(1).with_ef_search(100).build();
+    for (float offset : {0.125f, 0.25f, 0.5f}) {
+      SCOPED_TRACE(offset);
+      // Keep the entry closest at every level so its score reaches the result.
+      std::vector<float> query(kDimension);
+      for (uint32_t j = 0; j < kDimension; ++j) {
+        query[j] = vectors[entry][j] + offset * direction[j];
+      }
+      const VectorData query_data{DenseVector{query.data()}};
+      SearchResult result;
+      query_param->is_linear = false;
+      ASSERT_EQ(0, index.search(query_data, query_param, &result));
+      ASSERT_EQ(1U, result.doc_list_.size());
+      ASSERT_EQ(entry, result.doc_list_[0].key());
+      const float graph_score = result.doc_list_[0].score();
+
+      query_param->is_linear = true;
+      ASSERT_EQ(0, index.search(query_data, query_param, &result));
+      ASSERT_EQ(1U, result.doc_list_.size());
+      ASSERT_EQ(entry, result.doc_list_[0].key());
+      // Linear search uses all quantization bits; it is still an estimate.
+      EXPECT_FLOAT_EQ(result.doc_list_[0].score(), graph_score);
+    }
+  }
+
+  if (test_case.doc_count > 1) {
+    // Reopen under BufferPool to verify batch filtering keeps independent
+    // vector blocks across candidates when ex_bits_ > 0.
+    auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+    const auto old_budget = budget.capacity();
+    ASSERT_EQ(0, budget.init(64UL << 20));
+    auto restore_budget = ailego::ScopeGuard::Make(
+        [&]() { EXPECT_EQ(0, budget.init(old_budget)); });
+    TestableHnswRabitqIndex buffer_index(false);
+    ASSERT_EQ(0, buffer_index.init(*param));
+    ASSERT_EQ(0, buffer_index.open(
+                     index_path(),
+                     {StorageOptions::StorageType::kBufferPool, false, true}));
+    auto close_buffer =
+        ailego::ScopeGuard::Make([&]() { EXPECT_EQ(0, buffer_index.close()); });
+    CheckBatchSearchParity(
+        buffer_index, VectorData{DenseVector{vectors[1].data()}},
+        HNSWRabitqQueryParamBuilder().with_topk(10).with_ef_search(32).build());
   }
 }
 

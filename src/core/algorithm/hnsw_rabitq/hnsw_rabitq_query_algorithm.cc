@@ -197,17 +197,24 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
     if (ctx->filter().has_batch()) {
       NeighborFilterBatch batch;
       EstimateRecord estimates[batch.kSize];
-      const void *vectors[batch.kSize];
       for (uint32_t base = 0; base < size; base += batch.kSize) {
         const auto n = std::min(batch.kSize, size - base);
+        IndexStorage::MemoryBlock vector_blocks[batch.kSize];
         uint32_t pass = 0;
         for (uint32_t i = base; i < base + n; ++i) {
           const auto node = neighbor_ids[i];
-          const auto *vector = entity_.get_vector(node);
+          IndexStorage::MemoryBlock block;
+          if (ailego_unlikely(entity_.get_vector(node, block) != 0 ||
+                              block.data() == nullptr)) {
+            continue;
+          }
+          const void *vector = block.data();
           ailego_prefetch(vector);
           get_bin_est(vector, estimates[pass], *query_entity);
           if (promising(estimates[pass])) {
-            vectors[pass] = vector;
+            if (ex_bits_ > 0) {
+              vector_blocks[pass] = std::move(block);
+            }
             batch.positions[pass] = i;
             batch.keys[pass++] = entity.get_key(node);
           }
@@ -215,15 +222,21 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
         batch.filter(ctx->filter(), pass);
         // Recheck the original binary bound before computing a full estimate.
         for (uint32_t j = 0; j < pass; ++j) {
-          visit_neighbor(neighbor_ids[batch.positions[j]], vectors[j],
-                         estimates[j], [&] { return batch.excluded[j]; });
+          visit_neighbor(neighbor_ids[batch.positions[j]],
+                         vector_blocks[j].data(), estimates[j],
+                         [&] { return batch.excluded[j]; });
         }
       }
     } else {
       for (uint32_t i = 0; i < size; ++i) {
         const auto node = neighbor_ids[i];
         EstimateRecord candest;
-        const auto *vector = entity_.get_vector(node);
+        IndexStorage::MemoryBlock block;
+        if (ailego_unlikely(entity_.get_vector(node, block) != 0 ||
+                            block.data() == nullptr)) {
+          continue;
+        }
+        const void *vector = block.data();
         ailego_prefetch(vector);
         get_bin_est(vector, candest, *query_entity);
         visit_neighbor(node, vector, candest, [&] { return filter(node); });

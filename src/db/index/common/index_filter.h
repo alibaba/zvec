@@ -41,11 +41,17 @@ class IndexFilter {
    */
   virtual bool is_filtered(uint64_t id) const = 0;
 
+  //! Return true when is_filtered_batch() provides a faster batch path and is
+  //! safe for speculative evaluation (before dynamic threshold tightening or
+  //! early exit). Filters with side effects or strict short-circuit error
+  //! semantics should return false.
   virtual bool has_fast_batch_filter() const {
     return false;
   }
 
-  // One exclusion flag per input ID, in request order.
+  //! Write one exclusion flag per input ID to `out_filtered[0..count)` in
+  //! request order (non-zero = excluded, 0 = kept). Default falls back to
+  //! scalar is_filtered().
   virtual void is_filtered_batch(const uint64_t *ids, size_t count,
                                  uint8_t *out_filtered) const {
     for (size_t i = 0; i < count; ++i) {

@@ -1952,8 +1952,9 @@ TEST_P(ForwardFilterReadTest, LiteralPredicatesAreEvaluatedOnBothPaths) {
 
 namespace {
 void ExpectBatchParity(const IndexFilter &filter,
-                       const std::vector<uint64_t> &ids) {
-  ASSERT_TRUE(filter.has_fast_batch_filter());
+                       const std::vector<uint64_t> &ids,
+                       bool expect_fast_batch = true) {
+  ASSERT_EQ(filter.has_fast_batch_filter(), expect_fast_batch);
   std::vector<uint8_t> actual(ids.size(), 2);
   filter.is_filtered_batch(nullptr, 0, nullptr);
   filter.is_filtered_batch(ids.data(), ids.size(), actual.data());
@@ -1981,14 +1982,17 @@ TEST_P(ForwardFilterReadTest, BatchForwardAndLiveDeletesMatchScalar) {
   EXPECT_FALSE(uses_row_interpreter(*arrow_only));
   auto engine =
       ProximaEngineHelper::convert_to_engine_filter(interpreted.get());
-  ASSERT_TRUE(engine->has_batch());
+  EXPECT_EQ(engine->has_batch(), GetParam());
+  auto arrow_engine =
+      ProximaEngineHelper::convert_to_engine_filter(arrow_only.get());
+  EXPECT_FALSE(arrow_engine->has_batch());
   for (int pass = 0; pass < 2; ++pass) {
     if (pass) {
       deletes_->mark_deleted(uint64_t{10007});
     }
     EXPECT_EQ((*engine)(7), pass != 0);
-    ExpectBatchParity(*interpreted, ids);
-    ExpectBatchParity(*arrow_only, ids);
+    ExpectBatchParity(*interpreted, ids, GetParam());
+    ExpectBatchParity(*arrow_only, ids, false);
     std::vector<uint8_t> flags(ids.size());
     engine->filter_batch(ids.data(), ids.size(), flags.data());
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -2083,6 +2087,7 @@ TEST_P(ForwardFilterReadTest, ExpressionFailureClearsOnRecompute) {
   auto candidate =
       filter({"i32"}, cp::call("equal", {quotient, cp::literal(int32_t{1})}));
   ASSERT_TRUE(candidate->compute_filter().ok());
+  EXPECT_FALSE(candidate->has_fast_batch_filter());
   const uint64_t ids[] = {2, 4, 6};
   uint8_t flags[3]{};
   candidate->is_filtered_batch(ids, 3, flags);
