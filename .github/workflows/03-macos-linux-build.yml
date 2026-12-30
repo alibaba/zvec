@@ -17,7 +17,7 @@ on:
         type: string
         default: ''
       build_only:
-        description: 'Only compile libraries and tests to warm caches (skip test/example execution)'
+        description: 'Compile libraries, Python bindings and C++ tests. Skip tests and examples.'
         required: false
         type: boolean
         default: false

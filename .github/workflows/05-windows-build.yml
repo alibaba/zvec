@@ -4,7 +4,12 @@ on:
   workflow_call:
     inputs:
       build_only:
-        description: 'Only compile libraries and tests to warm caches (skip test/example/SDE execution)'
+        description: 'Compile libraries, Python bindings and C++ tests. Skip tests, examples and SDE.'
+        required: false
+        type: boolean
+        default: false
+      build_only_2022:
+        description: 'Apply build-only mode to windows-2022 without affecting the other Windows runners.'
         required: false
         type: boolean
         default: false
@@ -21,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       build_only:
-        description: 'Only compile libraries and tests to warm caches (skip test/example/SDE execution)'
+        description: 'Compile libraries, Python bindings and C++ tests. Skip tests, examples and SDE.'
         required: false
         type: boolean
         default: false
@@ -54,6 +59,7 @@ jobs:
         include: ${{ fromJSON(inputs.platform == 'windows-2022' && '[{"platform":"windows-2022","vs_version":"17.0","msvc_arch":"x64","python_version":"3.10"}]' || inputs.platform == 'windows-2025-vs2026' && '[{"platform":"windows-2025-vs2026","vs_version":"18.0","msvc_arch":"x64","python_version":"3.10"}]' || inputs.platform == 'windows-11-vs2026-arm' && '[{"platform":"windows-11-vs2026-arm","vs_version":"18.0","msvc_arch":"arm64","python_version":"3.11"}]' || '[{"platform":"windows-2022","vs_version":"17.0","msvc_arch":"x64","python_version":"3.10"},{"platform":"windows-2025-vs2026","vs_version":"18.0","msvc_arch":"x64","python_version":"3.10"},{"platform":"windows-11-vs2026-arm","vs_version":"18.0","msvc_arch":"arm64","python_version":"3.11"}]') }}
 
     env:
+      RUN_TESTS: ${{ !inputs.build_only && !(inputs.build_only_2022 && matrix.platform == 'windows-2022') }}
       # Use a local disk sccache persisted via a single actions/cache archive
       # instead of SCCACHE_GHA_ENABLED (which creates ~2,000 GHA cache entries
       # per Windows job, thrashing the 10 GB repo quota and adding HTTP latency).
@@ -243,12 +249,16 @@ jobs:
         shell: powershell
 
       - name: Check AVX objects for load-time initializers
-        if: matrix.msvc_arch == 'x64' && !inputs.build_only
+        if: matrix.msvc_arch == 'x64' && env.RUN_TESTS == 'true'
         run: python .github/workflows/scripts/check_simd_initializers.py build
         shell: powershell
 
       - name: Check loading and search on CPUs without AVX
-        if: matrix.platform == 'windows-2022' && !inputs.build_only
+        # Run SDE once on Windows 2025 in the full matrix. Keep coverage for
+        # VS 2022 binaries when nightly or manual runs select Windows 2022 alone.
+        if: >-
+          env.RUN_TESTS == 'true' &&
+          (matrix.platform == 'windows-2025-vs2026' || inputs.platform == 'windows-2022')
         timeout-minutes: 10
         run: |
           $ProgressPreference = 'SilentlyContinue'
@@ -296,27 +306,27 @@ jobs:
         shell: powershell
 
       - name: Run C++ Tests
-        if: ${{ !inputs.build_only }}
+        if: env.RUN_TESTS == 'true'
         run: |
           cd "$env:GITHUB_WORKSPACE\build"
           ctest -C Release --output-on-failure --parallel $env:NPROC
         shell: powershell
 
       - name: Show sccache statistics after tests
-        if: always() && !inputs.build_only
+        if: always() && env.RUN_TESTS == 'true'
         continue-on-error: true
         run: sccache --show-stats
         shell: powershell
 
       - name: Run Python Tests
-        if: ${{ !inputs.build_only }}
+        if: env.RUN_TESTS == 'true'
         run: |
           cd "$env:GITHUB_WORKSPACE"
           python -m pytest python/tests/ --basetemp=./.pytest_tmp
         shell: powershell
 
       - name: Run C++ Examples
-        if: ${{ !inputs.build_only }}
+        if: env.RUN_TESTS == 'true'
         run: |
           cd "$env:GITHUB_WORKSPACE\examples\c++"
           mkdir build

@@ -1,6 +1,10 @@
 name: Main
+run-name: ${{ github.event_name == 'schedule' && 'Nightly platform tests' || '' }}
 
 on:
+  schedule:
+    # Daily at 05:17 China Standard Time, after the 03:17 cache warmup.
+    - cron: '17 21 * * *'
   push:
     branches: [ "main" ]
     paths-ignore: &paths-ignore
@@ -31,7 +35,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref || '' }}-${{ github.base_ref || '' }}-${{ github.ref != 'refs/heads/main' || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.head_ref || '' }}-${{ github.base_ref || '' }}-${{ github.ref != 'refs/heads/main' || github.sha }}
   cancel-in-progress: true
 
 permissions:
@@ -40,29 +44,32 @@ permissions:
 jobs:
   # Lint checks (fast, run first)
   lint:
-    if: >-
-      github.event_name != 'pull_request' ||
-      (!github.event.pull_request.draft &&
-       !contains(github.event.pull_request.title, 'wip'))
+    if: &run-ci >-
+      github.event_name != 'schedule' &&
+      (github.event_name != 'pull_request' ||
+       (!github.event.pull_request.draft &&
+        !contains(github.event.pull_request.title, 'wip')))
     uses: ./.github/workflows/02-lint-check.yml
 
   # Static analysis: clang-tidy on changed C/C++ files
   clang-tidy:
-    if: >-
-      github.event_name != 'pull_request' ||
-      (!github.event.pull_request.draft &&
-       !contains(github.event.pull_request.title, 'wip'))
+    if: *run-ci
     uses: ./.github/workflows/clang_tidy.yml
 
   # Main build and test matrix
+  # Only these three platform checks bypass the skipped lint job on schedule.
+  # PRs and the merge queue still require lint. Manual runs keep full tests.
   build-and-test-macos-arm64:
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    if: &run-ci-or-nightly >-
+      ${{ !cancelled() && (github.event_name == 'schedule' ||
+          (github.event_name != 'push' && needs.lint.result == 'success')) }}
     name: Build & Test (macos-arm64)
     needs: [lint]
     uses: ./.github/workflows/03-macos-linux-build.yml
     with:
       platform: macos-arm64
       os: macos-15
+      build_only: &ci-build-only ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
   build-and-test-macos-26-arm64:
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'
@@ -100,7 +107,7 @@ jobs:
       os: ubuntu-24.04
 
   build-and-test-linux-x64-clang:
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    if: *run-ci-or-nightly
     name: Build & Test (linux-x64-clang)
     needs: [lint]
     uses: ./.github/workflows/03-macos-linux-build.yml
@@ -108,6 +115,7 @@ jobs:
       platform: linux-x64-clang
       os: ubuntu-24.04
       compiler: clang
+      build_only: *ci-build-only
 
   build-android:
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'
@@ -116,10 +124,13 @@ jobs:
     uses: ./.github/workflows/04-android-build.yml
 
   build-and-test-on-windows:
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    if: *run-ci-or-nightly
     name: Build & Test (Windows)
     needs: [lint]
     uses: ./.github/workflows/05-windows-build.yml
+    with:
+      platform: ${{ github.event_name == 'schedule' && 'windows-2022' || '' }}
+      build_only_2022: *ci-build-only
 
   build-ios:
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'
