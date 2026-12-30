@@ -539,6 +539,7 @@ ailego::JsonObject PqQuantizerParam::serialize_to_json_object(
   json_obj.set("num_chunk", ailego::JsonValue(num_chunk));
   json_obj.set("num_bits", ailego::JsonValue(num_bits));
   json_obj.set("fast_scan", ailego::JsonValue(fast_scan));
+  if (use_residual) json_obj.set("use_residual", ailego::JsonValue(true));
   json_obj.set("opq_iter", ailego::JsonValue(opq_iter));
   json_obj.set("opq_pq_iter", ailego::JsonValue(opq_pq_iter));
   return json_obj;
@@ -552,6 +553,10 @@ bool PqQuantizerParam::deserialize_from_json_object(
   DESERIALIZE_VALUE_FIELD(json_obj, num_chunk);
   DESERIALIZE_VALUE_FIELD(json_obj, num_bits);
   DESERIALIZE_VALUE_FIELD(json_obj, fast_scan);
+  use_residual = false;
+  if (json_obj.has("use_residual")) {
+    DESERIALIZE_VALUE_FIELD(json_obj, use_residual);
+  }
   DESERIALIZE_VALUE_FIELD(json_obj, opq_iter);
   DESERIALIZE_VALUE_FIELD(json_obj, opq_pq_iter);
   return true;

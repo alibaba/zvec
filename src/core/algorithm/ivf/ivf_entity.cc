@@ -807,7 +807,7 @@ int IVFEntity::load_quantizer(const IndexStorage::Pointer &container) {
                            quantizer->memory_policy()));
       const auto bytes = centers->data_size();
       if (centers->fetch(0, values->data(), bytes) != bytes)
-        return IndexError_ReadData;
+        return centers->read_error();
       residual_centers_ = std::move(values);
     } catch (const std::bad_alloc &) {
       return IndexError_NoMemory;
@@ -1698,7 +1698,7 @@ int IVFEntity::list_for_id(uint32_t id, size_t *result) const {
       list = inverted_list_meta(--list_id, meta_block);
     }
     if (!list) {
-      return IndexError_ReadData;
+      return inverted_meta_->read_error();
     }
     if (list->vector_count == 0) {
       begin = mid + 1;

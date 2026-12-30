@@ -66,6 +66,7 @@ static py::dict quantizer_param_to_dict(const QuantizerParam &params) {
   result["num_chunk"] = params.num_chunk();
   result["num_bits"] = params.num_bits();
   result["fast_scan"] = params.fast_scan();
+  if (params.use_residual()) result["use_residual"] = true;
   result["opq_iter"] = params.opq_iter();
   result["opq_pq_iter"] = params.opq_pq_iter();
   return result;
@@ -462,6 +463,9 @@ Attributes:
         divisible by this value.
     num_bits (int): Bits per PQ code, 4 or 8; default 8.
     fast_scan (bool): Enable packed IVF PQ4 scans; default False.
+    use_residual (bool): Encode offsets from list centers for multi-list
+        FP32 L2 IVF-PQ4 without FastScan. Defaults to False. Enabling this
+        writes v2 postings that older readers cannot open.
     opq_iter (int): OPQ training iterations; default 5. Must be positive even
         when rotation is disabled.
     opq_pq_iter (int): PQ iterations per OPQ iteration; default 4.
@@ -473,13 +477,15 @@ Examples:
     True
 )pbdoc");
   quantizer_param
-      .def(py::init<bool, int, int, bool, uint32_t, uint32_t>(),
+      .def(py::init<bool, int, int, bool, uint32_t, uint32_t, bool>(),
            py::arg("enable_rotate") = quantizer_defaults.enable_rotate(),
            py::arg("num_chunk") = quantizer_defaults.num_chunk(),
            py::arg("num_bits") = quantizer_defaults.num_bits(),
            py::arg("fast_scan") = quantizer_defaults.fast_scan(),
            py::arg("opq_iter") = quantizer_defaults.opq_iter(),
-           py::arg("opq_pq_iter") = quantizer_defaults.opq_pq_iter())
+           py::arg("opq_pq_iter") = quantizer_defaults.opq_pq_iter(),
+           py::arg("use_residual") = quantizer_defaults.use_residual())
+      .def_property_readonly("use_residual", &QuantizerParam::use_residual)
       .def_property_readonly("num_chunk", &QuantizerParam::num_chunk)
       .def_property_readonly("num_bits", &QuantizerParam::num_bits)
       .def_property_readonly("fast_scan", &QuantizerParam::fast_scan)
@@ -505,6 +511,7 @@ Examples:
                     ", \"num_chunk\":" + std::to_string(self.num_chunk()) +
                     ", \"num_bits\":" + std::to_string(self.num_bits()) +
                     ", \"fast_scan\":" + std::to_string(self.fast_scan()) +
+                    (self.use_residual() ? ", \"use_residual\":true" : "") +
                     ", \"opq_iter\":" + std::to_string(self.opq_iter()) +
                     ", \"opq_pq_iter\":" + std::to_string(self.opq_pq_iter()) +
                     "}";
@@ -517,20 +524,25 @@ Examples:
           },
           py::is_operator())
       .def(py::pickle(
-          [](const QuantizerParam &self) {
+          [](const QuantizerParam &self) -> py::tuple {
+            if (self.use_residual()) {
+              return py::make_tuple(self.enable_rotate(), self.num_chunk(),
+                                    self.num_bits(), self.fast_scan(),
+                                    self.opq_iter(), self.opq_pq_iter(), true);
+            }
             return py::make_tuple(self.enable_rotate(), self.num_chunk(),
                                   self.num_bits(), self.fast_scan(),
                                   self.opq_iter(), self.opq_pq_iter());
           },
           [](py::tuple t) {
-            if (t.size() != 1 && t.size() != 6)
+            if (t.size() != 1 && t.size() != 6 && t.size() != 7)
               throw std::runtime_error("Invalid state for QuantizerParam");
             if (t.size() == 1)
               return std::make_shared<QuantizerParam>(t[0].cast<bool>());
             return std::make_shared<QuantizerParam>(
                 t[0].cast<bool>(), t[1].cast<int>(), t[2].cast<int>(),
-                t[3].cast<bool>(), t[4].cast<uint32_t>(),
-                t[5].cast<uint32_t>());
+                t[3].cast<bool>(), t[4].cast<uint32_t>(), t[5].cast<uint32_t>(),
+                t.size() == 7 && t[6].cast<bool>());
           }));
 
   // binding base vector index params

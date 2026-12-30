@@ -38,6 +38,7 @@ constexpr uint32_t kNumBits = 3;
 constexpr uint32_t kFastScan = 4;
 constexpr uint32_t kOpqIter = 5;
 constexpr uint32_t kOpqPqIter = 6;
+constexpr uint32_t kUseResidual = 7;
 }  // namespace f_quantizer
 namespace f_base {
 constexpr uint32_t kMetricType = 1;
@@ -190,6 +191,9 @@ void EncodeBase(const BaseParams &base, std::string *out) {
                     false);
       qw.put_varint(f_quantizer::kOpqPqIter, base.quantizer_param.opq_pq_iter(),
                     false);
+      if (base.quantizer_param.use_residual()) {
+        qw.put_varint(f_quantizer::kUseResidual, true, false);
+      }
     }
     w.put_message(f_base::kQuantizerParam, quantizer);
   }
@@ -230,6 +234,9 @@ BaseParams DecodeBase(std::string_view buf) {
               break;
             case f_quantizer::kOpqPqIter:
               base.quantizer_param.set_opq_pq_iter(qr.uint32_value());
+              break;
+            case f_quantizer::kUseResidual:
+              base.quantizer_param.set_use_residual(qr.bool_value());
               break;
             default:
               break;

@@ -33,7 +33,9 @@
 #include "ivf_builder.h"
 #include "ivf_dumper.h"
 #include "ivf_streamer.h"
+#include "ivf_test_segment_storage.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
+#include "../streamer_layout_test_helper.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
 #pragma GCC diagnostic push
@@ -4615,6 +4617,7 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
     if (std::string(std::get<0>(GetParam())) == "PqInt4Quantizer") {
       quantizer_params.set("num_chunk", 3U);
       quantizer_params.set("use_zero_mean", true);
+      quantizer_params.set("use_residual", true);
       quantizer_params.set("thread_count", 1U);
     }
     meta_.set_quantizer(std::get<0>(GetParam()), 0, quantizer_params);
@@ -4667,13 +4670,15 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
     ASSERT_EQ(0, missing_state->close());
 
     // Independently compute list means from the persisted key assignment.
-    // Use the original input order to reproduce the FP32 reduction.
+    // Compare the stored FP32 centers with a double-precision reference.
     if (std::string(std::get<0>(GetParam())) == "PqInt4Quantizer") {
       auto storage = open_storage("MMapFileReadStorage");
       ASSERT_NE(nullptr, storage);
       IVFEntity entity;
       ASSERT_EQ(0, entity.load(storage));
       ASSERT_TRUE(entity.uses_residual_pq());
+      auto segment = storage->get(IVF_PQ_RESIDUAL_CENTERS_SEG_ID);
+      ASSERT_NE(nullptr, segment);
       centers_.resize(kVectorCount);
       for (size_t list = 0; list < entity.inverted_list_count(); ++list) {
         IndexStorage::MemoryBlock block;
@@ -4690,10 +4695,15 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
         }
         std::sort(ids.begin(), ids.end());
         std::vector<float> mean(kDimension);
-        for (auto i : ids) {
-          for (size_t j = 0; j < kDimension; ++j) mean[j] += vectors_[i][j];
+        for (size_t j = 0; j < kDimension; ++j) {
+          double sum = 0;
+          for (auto i : ids) sum += vectors_[i][j];
+          mean[j] = static_cast<float>(sum / ids.size());
         }
-        for (auto &v : mean) v *= 1.0f / ids.size();
+        std::vector<float> stored(kDimension);
+        const size_t bytes = kDimension * sizeof(float);
+        ASSERT_EQ(bytes, segment->fetch(list * bytes, stored.data(), bytes));
+        EXPECT_EQ(stored, mean);
         for (auto i : ids) centers_[i] = mean;
       }
     }
@@ -5000,7 +5010,62 @@ TEST_P(IVFTurboTest, ManyDistanceAcrossStoragePages) {
   }
 }
 
+// Overlay just the segment under test, preserving all persisted metadata.
+class ReadFailureStorage : public test::TestSegmentStorage {
+ public:
+  explicit ReadFailureStorage(IndexStorage::Pointer source) : source_(source) {}
+  Segment::Pointer get(const std::string &id, int level = -1) override {
+    return segments.count(id) ? segments.at(id) : source_->get(id, level);
+  }
+  bool has(const std::string &id) const override {
+    return segments.count(id) ? segments.at(id) != nullptr : source_->has(id);
+  }
+
+ private:
+  IndexStorage::Pointer source_;
+};
+
+class UnreadableSegment : public LayoutTestSegment {
+ public:
+  explicit UnreadableSegment(size_t size) : LayoutTestSegment(size) {
+    used = size;
+  }
+  size_t fetch(size_t, void *, size_t) const override {
+    return 0;
+  }
+  size_t read(size_t, IndexStorage::MemoryBlock &, size_t) override {
+    return 0;
+  }
+  int read_error() const override {
+    return IndexError_NoMemory;
+  }
+};
+
 TEST_P(IVFTurboTest, PostingFormatDetection) {
+  if (!centers_.empty()) {
+    auto disk = open_storage("MMapFileReadStorage");
+    ASSERT_NE(nullptr, disk);
+    auto storage = std::make_shared<ReadFailureStorage>(disk);
+    auto &centers = storage->segments[IVF_PQ_RESIDUAL_CENTERS_SEG_ID];
+    IVFEntity entity;
+    EXPECT_EQ(IndexError_InvalidFormat, entity.load(storage));
+    const size_t size = disk->get(IVF_PQ_RESIDUAL_CENTERS_SEG_ID)->data_size();
+    centers = std::make_shared<UnreadableSegment>(size - 1);
+    EXPECT_EQ(IndexError_InvalidFormat, entity.load(storage));
+    centers = std::make_shared<UnreadableSegment>(size);
+    EXPECT_EQ(IndexError_NoMemory, entity.load(storage));
+    storage->segments.clear();
+    ASSERT_EQ(0, entity.load(storage));
+    auto meta = disk->get(IVF_INVERTED_META_SEG_ID);
+    ASSERT_NE(nullptr, meta);
+    storage->segments[IVF_INVERTED_META_SEG_ID] =
+        std::make_shared<UnreadableSegment>(meta->data_size());
+    IVFEntity failing;
+    ASSERT_EQ(0, failing.load(storage));
+    std::string row(kDimension * sizeof(float), '\0');
+    EXPECT_EQ(IndexError_NoMemory, failing.restore_residual(0, &row));
+    EXPECT_EQ(0, entity.restore_residual(0, &row));
+  }
   for (bool future_version : {false, true}) {
     SCOPED_TRACE(future_version);
     auto posting_meta = quantizer_->meta();

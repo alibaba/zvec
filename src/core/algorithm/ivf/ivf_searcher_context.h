@@ -336,12 +336,17 @@ class IVFSearcherContext : public IndexSearcher::Context,
         if (scores) scores->push_back(score);
       } else if (fetch_vector_) {
         IndexStorage::MemoryBlock block;
-        const int ret = entity_->get_vector_by_key(key, block);
+        // Reuse the resolved posting ID for residual reconstruction.
+        uint32_t local_id;
+        const int ret = entity_->get_vector_by_key(key, block, &local_id);
         if (ret != 0) {
           for (auto &result : results_) result.clear();
           return ret;
         }
-        results_[idx].emplace_back(key, score, key, std::move(block));
+        results_[idx].emplace_back(
+            key, score,
+            entity_->uses_residual_pq() ? local_id : static_cast<uint32_t>(key),
+            std::move(block));
       } else {
         results_[idx].emplace_back(key, score);
       }

@@ -552,6 +552,8 @@ class IVFPqTest : public testing::TestWithParam<PqCase> {
       int mode = std::get<0>(GetParam());
       PqQuantizerParam quantizer(3, mode == 8 ? 8 : 4, std::get<1>(GetParam()));
       quantizer.fast_scan = mode == 0;
+      quantizer.use_residual =
+          mode == 4 && std::get<2>(GetParam()) == MetricType::kL2sq;
       quantizer.opq_iter = 2;
       quantizer.opq_pq_iter = 2;
       builder.with_quantizer_param(quantizer);
@@ -600,6 +602,9 @@ TEST_P(IVFPqTest, ScoresPersistenceCandidatesAndRefinement) {
       dynamic_cast<PqQuantizerParam *>(roundtrip.quantizer_param.get());
   ASSERT_NE(nullptr, pq);
   EXPECT_EQ(std::get<0>(GetParam()) == 0, pq->fast_scan);
+  EXPECT_EQ(std::get<0>(GetParam()) == 4 &&
+                std::get<2>(GetParam()) == MetricType::kL2sq,
+            pq->use_residual);
   EXPECT_EQ(std::get<1>(GetParam()), pq->enable_rotate);
   EXPECT_EQ(2u, pq->opq_iter);
   EXPECT_EQ(2u, pq->opq_pq_iter);

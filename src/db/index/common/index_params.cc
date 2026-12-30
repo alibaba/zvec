@@ -65,6 +65,10 @@ Status QuantizerParam::validate() const {
   if (num_bits_ != 4 && num_bits_ != 8) {
     return Status::InvalidArgument("num_bits must be 4 or 8; got ", num_bits_);
   }
+  if (use_residual_ && (num_bits_ != 4 || fast_scan_)) {
+    return Status::InvalidArgument(
+        "use_residual requires num_bits=4 and fast_scan=False");
+  }
   if (fast_scan_ && num_bits_ != 4) {
     return Status::InvalidArgument("fast_scan requires num_bits=4; got ",
                                    num_bits_);
@@ -81,6 +85,11 @@ Status QuantizerParam::validate() const {
 Status VectorIndexParams::validate() const {
   if (auto s = quantizer_param_.validate(); !s.ok()) {
     return s;
+  }
+  if (quantizer_param_.use_residual() &&
+      (type_ != IndexType::IVF || quantize_type_ != QuantizeType::PQ ||
+       metric_type_ != MetricType::L2)) {
+    return Status::InvalidArgument("use_residual requires IVF-PQ with L2");
   }
   const auto storage_type = flat_data_type();
   if (storage_type != DataType::UNDEFINED &&
@@ -205,6 +214,7 @@ std::string VectorIndexParams::vector_index_params_to_string(
         << ",fast_scan:" << quantizer_param_.fast_scan()
         << ",opq_iter:" << quantizer_param_.opq_iter()
         << ",opq_pq_iter:" << quantizer_param_.opq_pq_iter();
+    if (quantizer_param_.use_residual()) oss << ",use_residual:1";
   }
   return oss.str();
 }

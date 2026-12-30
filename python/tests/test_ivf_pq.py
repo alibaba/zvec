@@ -60,6 +60,10 @@ def test_legacy_quantizer_and_ivf_pickle():
     assert qp.enable_rotate
     assert qp.num_chunk == 8 and qp.num_bits == 8
     assert not qp.fast_scan
+    assert not qp.use_residual
+    qp = zvec.QuantizerParam.__new__(zvec.QuantizerParam)
+    qp.__setstate__((False, 4, 4, False, 5, 4))
+    assert not qp.use_residual
     for state in [
         (zvec.MetricType.L2, 4, 3, False, zvec.QuantizeType.INT8),
         (zvec.MetricType.L2, 4, 3, False, zvec.QuantizeType.INT8, True),
@@ -379,6 +383,15 @@ def test_hnsw_pq_incremental_writes_and_retraining(tmp_path, bits, enable_mmap):
             {"num_chunk": 17},
             "PQ num_chunk must not exceed dimension; got num_chunk=17, dimension=16",
         ),
+        (
+            {"use_residual": True},
+            "use_residual requires num_bits=4 and fast_scan=False",
+        ),
+        (
+            {"num_bits": 4, "use_residual": True, "fast_scan": True},
+            "use_residual requires num_bits=4 and fast_scan=False",
+        ),
+        ({"num_bits": 4, "use_residual": True}, "use_residual requires IVF-PQ with L2"),
         ({"num_bits": 6}, "num_bits must be 4 or 8; got 6"),
         (
             {"num_chunk": 3, "num_bits": 4},
@@ -456,18 +469,22 @@ def test_default_quantizer_configuration_is_valid(tmp_path):
     coll.close()
 
 
-def test_ivf_pq4_recall_across_shifted_clusters(tmp_path):
+@pytest.mark.parametrize("residual", [False, True])
+def test_ivf_pq4_recall_across_shifted_clusters(tmp_path, residual):
     # Each list has the same local geometry. Encoding the large offsets in
     # every chunk leaves too few of PQ4's 16 entries for the local variation.
     rng = np.random.default_rng(42)
     local = rng.normal(size=(512, 16)).astype(np.float32)
     data = np.vstack([local + offset for offset in (-150, -50, 50, 150)])
     rng.shuffle(data)
+    options = {"use_residual": True} if residual else {}
+    qp = zvec.QuantizerParam(num_chunk=4, num_bits=4, **options)
+    assert pickle.loads(pickle.dumps(qp)) == qp
     param = index_param(
         "ivf",
         metric_type=zvec.MetricType.L2,
         quantize_type=zvec.QuantizeType.PQ,
-        quantizer_param=zvec.QuantizerParam(num_chunk=4, num_bits=4, fast_scan=False),
+        quantizer_param=qp,
     )
     schema = zvec.CollectionSchema(
         "shifted",
@@ -490,12 +507,16 @@ def test_ivf_pq4_recall_across_shifted_clusters(tmp_path):
 
     coll = zvec.open(path)
     try:
+        assert coll.schema.vector("v").index_param.quantizer_param == qp
         # Probe every list, with no exact reranking to mask PQ errors.
         query = query_param("ivf", is_using_refiner=False)
         hits = 0
         for i in range(256):
             q = zvec.Query("v", vector=data[i].tolist(), param=query)
             hits += coll.query(q, topk=1, output_fields=[])[0].id == str(i)
-        assert hits >= 230
+        if residual:
+            assert hits >= 230
+        else:
+            assert hits > 0
     finally:
         coll.close()

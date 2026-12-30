@@ -557,6 +557,7 @@ class ProximaEngineHelper {
         pq->num_chunk = params.num_chunk();
         pq->num_bits = params.num_bits();
         pq->fast_scan = params.fast_scan();
+        pq->use_residual = params.use_residual();
         pq->opq_iter = params.opq_iter();
         pq->opq_pq_iter = params.opq_pq_iter();
       }

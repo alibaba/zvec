@@ -137,11 +137,13 @@ class ZVEC_API QuantizerParam {
       int num_bits = core_interface::kDefaultPqNumBits,
       bool fast_scan = core_interface::kDefaultPqFastScan,
       uint32_t opq_iter = core_interface::kDefaultOpqNumIterations,
-      uint32_t opq_pq_iter = core_interface::kDefaultOpqPqNumIterations)
+      uint32_t opq_pq_iter = core_interface::kDefaultOpqPqNumIterations,
+      bool use_residual = false)
       : enable_rotate_(enable_rotate),
         num_chunk_(num_chunk),
         num_bits_(num_bits),
         fast_scan_(fast_scan),
+        use_residual_(use_residual),
         opq_iter_(opq_iter),
         opq_pq_iter_(opq_pq_iter) {}
 
@@ -176,6 +178,13 @@ class ZVEC_API QuantizerParam {
     fast_scan_ = value;
   }
 
+  bool use_residual() const {
+    return use_residual_;
+  }
+  void set_use_residual(bool value) {
+    use_residual_ = value;
+  }
+
   uint32_t opq_iter() const {
     return opq_iter_;
   }
@@ -194,7 +203,8 @@ class ZVEC_API QuantizerParam {
     return enable_rotate_ == other.enable_rotate_ &&
            num_chunk_ == other.num_chunk_ && num_bits_ == other.num_bits_ &&
            fast_scan_ == other.fast_scan_ && opq_iter_ == other.opq_iter_ &&
-           opq_pq_iter_ == other.opq_pq_iter_;
+           opq_pq_iter_ == other.opq_pq_iter_ &&
+           use_residual_ == other.use_residual_;
   }
 
   bool operator!=(const QuantizerParam &other) const {
@@ -207,6 +217,7 @@ class ZVEC_API QuantizerParam {
   int num_chunk_{core_interface::kDefaultPqNumChunks};
   int num_bits_{core_interface::kDefaultPqNumBits};
   bool fast_scan_{core_interface::kDefaultPqFastScan};
+  bool use_residual_{false};
   uint32_t opq_iter_{core_interface::kDefaultOpqNumIterations};
   uint32_t opq_pq_iter_{core_interface::kDefaultOpqPqNumIterations};
 };

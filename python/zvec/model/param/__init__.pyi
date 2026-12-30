@@ -1464,6 +1464,7 @@ class QuantizerParam:
         fast_scan: bool = False,
         opq_iter: int = 5,
         opq_pq_iter: int = 4,
+        use_residual: bool = False,
     ) -> None:
         """
         Constructs a QuantizerParam instance.
@@ -1474,6 +1475,9 @@ class QuantizerParam:
                 divisible by this value.
             num_bits (int): PQ bits per code, 4 or 8; default 8.
             fast_scan (bool): Packed IVF PQ4 scan; default False.
+            use_residual (bool): Encode offsets from list centers in multi-list
+                FP32 L2 IVF-PQ4 without FastScan. Defaults to False. Enabling
+                this writes v2 postings that older readers cannot open.
             opq_iter (int): OPQ iterations; default 5. Must be positive even
                 when rotation is disabled.
             opq_pq_iter (int): PQ iterations per OPQ iteration; default 4.
@@ -1502,6 +1506,8 @@ class QuantizerParam:
     def num_bits(self) -> int: ...
     @property
     def fast_scan(self) -> bool: ...
+    @property
+    def use_residual(self) -> bool: ...
     @property
     def opq_iter(self) -> int: ...
     @property
