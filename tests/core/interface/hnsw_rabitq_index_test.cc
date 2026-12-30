@@ -228,6 +228,105 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param.name;
     });
 
+TEST(HnswRabitqBatchFilterTest, OneBitAndWideNeighborsMmapAndBufferPool) {
+  if (!rabitqlib::cpu::has_avx512_core() && !rabitqlib::cpu::has_avx2() &&
+      !rabitqlib::cpu::has_neon()) {
+    GTEST_SKIP() << "CPU does not support AVX2/FMA, AVX512F/BW/DQ, or NEON";
+  }
+
+  auto holder = std::make_shared<
+      core::MultiPassIndexProvider<core::IndexMeta::DataType::DT_FP32>>(
+      kDimension);
+  std::vector<ailego::NumericalVector<float>> vectors;
+  std::mt19937 generator(20260320);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+  for (uint32_t i = 0; i < kGraphDocCount; ++i) {
+    ailego::NumericalVector<float> vector(kDimension);
+    for (uint32_t j = 0; j < kDimension; ++j) {
+      vector[j] = distribution(generator);
+    }
+    vectors.push_back(vector);
+    ASSERT_TRUE(holder->emplace(i, vector));
+  }
+
+  core::IndexMeta meta(DataType::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore_budget = ailego::ScopeGuard::Make(
+      [&]() { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  // Use m=48 (up to 96 level-0 neighbors) so batch filtering spans >64
+  // neighbors across multiple chunks for both ex_bits==0 and ex_bits>0.
+  for (uint32_t total_bits : {1U, kTotalBits}) {
+    SCOPED_TRACE(total_bits);
+    const std::string path =
+        "hnsw_rabitq_batch_wide_" + std::to_string(total_bits) + "bit";
+    test_util::RemoveTestFiles(path + "*");
+    auto cleanup = ailego::ScopeGuard::Make(
+        [&]() { test_util::RemoveTestFiles(path + "*"); });
+
+    ailego::Params converter_params;
+    converter_params.set(core::PARAM_RABITQ_TOTAL_BITS, total_bits);
+    converter_params.set(core::PARAM_RABITQ_NUM_CLUSTERS, 1U);
+    core::RabitqConverter converter;
+    ASSERT_EQ(0, converter.init(meta, converter_params));
+    ASSERT_EQ(0, converter.train(holder));
+    core::IndexReformer::Pointer reformer;
+    ASSERT_EQ(0, converter.to_reformer(&reformer));
+
+    auto param = HNSWRabitqIndexParamBuilder()
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(kDimension)
+                     .with_m(48)
+                     .with_ef_construction(128)
+                     .with_total_bits(total_bits)
+                     .with_provider(holder)
+                     .with_reformer(reformer)
+                     .build();
+    size_t max_batch_mmap = 0;
+    {
+      TestableHnswRabitqIndex index(false);
+      ASSERT_EQ(0, index.init(*param));
+      ASSERT_EQ(0,
+                index.open(path, {StorageOptions::StorageType::kMMAP, true}));
+      auto close_guard =
+          ailego::ScopeGuard::Make([&]() { EXPECT_EQ(0, index.close()); });
+      for (uint32_t i = 0; i < kGraphDocCount; ++i) {
+        ASSERT_EQ(0, index.add(VectorData{DenseVector{vectors[i].data()}}, i));
+      }
+      CheckBatchSearchParity(index, VectorData{DenseVector{vectors[1].data()}},
+                             HNSWRabitqQueryParamBuilder()
+                                 .with_topk(10)
+                                 .with_ef_search(32)
+                                 .build(),
+                             &max_batch_mmap);
+    }
+    EXPECT_EQ(max_batch_mmap, 64u);
+
+    size_t max_batch_bp = 0;
+    {
+      TestableHnswRabitqIndex buffer_index(false);
+      ASSERT_EQ(0, buffer_index.init(*param));
+      ASSERT_EQ(
+          0, buffer_index.open(path, {StorageOptions::StorageType::kBufferPool,
+                                      false, true}));
+      auto close_buffer = ailego::ScopeGuard::Make(
+          [&]() { EXPECT_EQ(0, buffer_index.close()); });
+      CheckBatchSearchParity(buffer_index,
+                             VectorData{DenseVector{vectors[1].data()}},
+                             HNSWRabitqQueryParamBuilder()
+                                 .with_topk(10)
+                                 .with_ef_search(32)
+                                 .build(),
+                             &max_batch_bp);
+    }
+    EXPECT_EQ(max_batch_bp, 64u);
+  }
+}
+
 }  // namespace
 }  // namespace zvec::core_interface
 #else

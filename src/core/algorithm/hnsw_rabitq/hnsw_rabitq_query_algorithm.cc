@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "hnsw_rabitq_query_algorithm.h"
+#include <array>
 #include <chrono>
 #include <iostream>
+#include <optional>
 #include <ailego/internal/cpu_features.h>
 #include <rabitqlib/core/estimator.hpp>
 #include "zvec/ailego/internal/platform.h"
@@ -69,7 +71,11 @@ int HnswRabitqQueryAlgorithm::search(HnswRabitqQueryEntity *entity,
 
   auto &topk_heap = ctx->topk_heap();
   topk_heap.clear();
-  search_neighbors(0, &entry_point, &curest, topk_heap, ctx, entity);
+  const int ret =
+      search_neighbors(0, &entry_point, &curest, topk_heap, ctx, entity);
+  if (ailego_unlikely(ret != 0)) {
+    return ret;
+  }
 
   if (ctx->group_by_search()) {
     expand_neighbors_by_group(topk_heap, ctx, entity);
@@ -115,7 +121,7 @@ void HnswRabitqQueryAlgorithm::select_entry_point(
   return;
 }
 
-void HnswRabitqQueryAlgorithm::search_neighbors(
+int HnswRabitqQueryAlgorithm::search_neighbors(
     level_t level, node_id_t *entry_point, EstimateRecord *dist, TopkHeap &topk,
     HnswRabitqContext *ctx, HnswRabitqQueryEntity *query_entity) const {
   const auto &entity = ctx->get_entity();
@@ -124,6 +130,14 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
   std::function<bool(node_id_t)> filter = [](node_id_t) { return false; };
   if (ctx->filter().is_valid()) {
     filter = [&](node_id_t id) { return ctx->filter()(entity.get_key(id)); };
+  }
+
+  IndexStorage::MemoryBlock scratch_block;
+  std::optional<
+      std::array<IndexStorage::MemoryBlock, NeighborFilterBatch::kSize>>
+      vector_blocks;
+  if (ctx->filter().has_batch() && ex_bits_ > 0) {
+    vector_blocks.emplace();
   }
 
   candidates.clear();
@@ -199,52 +213,58 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
       EstimateRecord estimates[batch.kSize];
       for (uint32_t base = 0; base < size; base += batch.kSize) {
         const auto n = std::min(batch.kSize, size - base);
-        IndexStorage::MemoryBlock vector_blocks[batch.kSize];
         uint32_t pass = 0;
         for (uint32_t i = base; i < base + n; ++i) {
           const auto node = neighbor_ids[i];
-          IndexStorage::MemoryBlock block;
-          if (ailego_unlikely(entity_.get_vector(node, block) != 0 ||
-                              block.data() == nullptr)) {
-            continue;
+          IndexStorage::MemoryBlock &block =
+              ex_bits_ > 0 ? (*vector_blocks)[pass] : scratch_block;
+          const int ret = entity_.get_vector(node, block);
+          if (ailego_unlikely(ret != 0 || block.data() == nullptr)) {
+            return ret != 0 ? ret : IndexError_ReadData;
           }
           const void *vector = block.data();
           ailego_prefetch(vector);
           get_bin_est(vector, estimates[pass], *query_entity);
           if (promising(estimates[pass])) {
-            if (ex_bits_ > 0) {
-              vector_blocks[pass] = std::move(block);
+            if (ex_bits_ == 0) {
+              scratch_block.reset();
             }
             batch.positions[pass] = i;
             batch.keys[pass++] = entity.get_key(node);
+          } else {
+            block.reset();
           }
         }
         batch.filter(ctx->filter(), pass);
         // Recheck the original binary bound before computing a full estimate.
         for (uint32_t j = 0; j < pass; ++j) {
-          visit_neighbor(neighbor_ids[batch.positions[j]],
-                         vector_blocks[j].data(), estimates[j],
+          const void *vector =
+              ex_bits_ > 0 ? (*vector_blocks)[j].data() : nullptr;
+          visit_neighbor(neighbor_ids[batch.positions[j]], vector, estimates[j],
                          [&] { return batch.excluded[j]; });
+          if (ex_bits_ > 0) {
+            (*vector_blocks)[j].reset();
+          }
         }
       }
     } else {
       for (uint32_t i = 0; i < size; ++i) {
         const auto node = neighbor_ids[i];
         EstimateRecord candest;
-        IndexStorage::MemoryBlock block;
-        if (ailego_unlikely(entity_.get_vector(node, block) != 0 ||
-                            block.data() == nullptr)) {
-          continue;
+        const int ret = entity_.get_vector(node, scratch_block);
+        if (ailego_unlikely(ret != 0 || scratch_block.data() == nullptr)) {
+          return ret != 0 ? ret : IndexError_ReadData;
         }
-        const void *vector = block.data();
+        const void *vector = scratch_block.data();
         ailego_prefetch(vector);
         get_bin_est(vector, candest, *query_entity);
         visit_neighbor(node, vector, candest, [&] { return filter(node); });
+        scratch_block.reset();
       }
     }  // end scalar neighbor loop
   }  // while
 
-  return;
+  return 0;
 }
 
 void HnswRabitqQueryAlgorithm::expand_neighbors_by_group(
