@@ -175,8 +175,8 @@ TEST_F(QueryBudgetTest, CandidateGrowthIsChargedAndFailurePreservesHeap) {
         ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
     EXPECT_THROW(heap.offer({0, 0, 16, 16.0f}), std::bad_alloc);
     EXPECT_EQ(heap.rows().size(), 16u);
-    TopKCandidates small(4, true, true);
-    EXPECT_THROW(small.offer({0, 0, 1, 1.0f}), std::bad_alloc);
+    TopKCandidates small_heap(4, true, true);
+    EXPECT_THROW(small_heap.offer({0, 0, 1, 1.0f}), std::bad_alloc);
     TopKCandidates mmap(64, true, false);
     EXPECT_NO_THROW(mmap.offer({0, 0, 1, 1.0f}));
     EXPECT_EQ(pool.external_used(), held + pressure);
