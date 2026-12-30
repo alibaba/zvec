@@ -273,6 +273,28 @@ static void check_opq_kernels_match_scalar(CpuArchType arch) {
   }
 }
 
+TEST(OpqRotateKernels, InterleavedQueriesMatchIndividualRotations) {
+  using zvec::turbo::OpqRotator;
+  constexpr size_t width = OpqRotator::kTile;
+  std::mt19937 random(92);
+  std::uniform_real_distribution<float> value(-1.0f, 1.0f);
+  for (size_t dim : {7u, 8u, 17u, 128u}) {
+    SCOPED_TRACE(dim);
+    auto opq = OpqRotator::create(dim);
+    ASSERT_NE(nullptr, opq);
+    std::vector<float> tile(dim * width), result(tile.size());
+    std::vector<float> row(dim), expected(dim);
+    for (auto &v : tile) v = value(random);
+    opq->apply_tile(tile.data(), result.data());
+    for (size_t i = 0; i < width; ++i) {
+      for (size_t j = 0; j < dim; ++j) row[j] = tile[j * width + i];
+      opq->apply(row.data(), expected.data());
+      for (size_t j = 0; j < dim; ++j)
+        EXPECT_NEAR(expected[j], result[i * dim + j], 1e-5f);
+    }
+  }
+}
+
 TEST(OpqRotateKernels, Avx2MatchesScalar) {
   check_opq_kernels_match_scalar(CpuArchType::kAVX2);
 }

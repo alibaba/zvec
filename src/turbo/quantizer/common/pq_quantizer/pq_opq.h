@@ -87,6 +87,9 @@ class PqOpq {
   //! These two operations require enabled() and non-overlapping buffers.
   void rotate(const float *input, float *output) const;
   void rotate_inverse(const float *input, float *output) const;
+  void rotate_tile(const float *input, float *output) const {
+    preprocessor_->apply_tile(input, output);
+  }
 
   //! Retains the existing rotator blob format; disabled OPQ has an empty blob.
   int serialize(std::string *out) const;

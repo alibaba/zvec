@@ -463,9 +463,14 @@ class IVFEntity {
   int read_posting_vector(size_t id, IndexStorage::MemoryBlock &block) const;
 
   //! Distinguish missing keys from storage read failures.
-  int key_to_id(uint64_t key, uint32_t *id) const;
+  int key_to_id(uint64_t key, uint32_t *id, bool probe_rank = false) const;
 
-  int list_for_id(uint32_t id, size_t *list_id) const;
+  int score_keyed_row(uint32_t id, const float *lut, float *score) const;
+  int search_residual_keys(const std::vector<uint64_t> &keys,
+                           const IndexFilter &filter, IndexDocumentHeap *heap,
+                           IndexContext::Stats *stats) const;
+  int list_for_id(uint32_t id, size_t *list_id,
+                  uint32_t *list_end = nullptr) const;
   int prepare_residual_list(size_t list) const;
   int key_normalize_value(uint32_t id, float *value) const;
 

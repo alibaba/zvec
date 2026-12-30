@@ -14,11 +14,13 @@
 
 #include "quantizer/pq_int4_quantizer/pq_int4_quantizer.h"
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <vector>
 #include <turbo/norm/normalizer.h>
+#include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_factory.h>
 #include "quantizer/common/pq_training.h"
 
@@ -347,6 +349,40 @@ void PqInt4Quantizer::quantize_query(const void *input, void *output) const {
   PqModel::Vector<float> rotated_query_storage(model_.allocator<float>());
   query = model_.opq.apply(query, &rotated_query_storage);
 
+  build_query_lut(query, lut);
+}
+
+bool PqInt4Quantizer::supports_residual_tile() const {
+#if defined(AILEGO_ARM64_NEON)
+  // x86 OPQ kernels use a different reduction order. Keep those on their
+  // native single-list path so filtered and unfiltered scores agree.
+  return original_dim_ % 16 == 0 && model_.opq.enabled() && !use_zero_mean_ &&
+         input_data_type_ == DataType::kFp32 &&
+         meta_.metric_name() == "SquaredEuclidean";
+#else
+  return false;
+#endif
+}
+
+void PqInt4Quantizer::quantize_residual_tile(const float *query,
+                                             const float *const *centers,
+                                             size_t count, float *luts) const {
+  constexpr size_t width = OpqRotator::kTile;
+  assert(supports_residual_tile() && count <= width);
+  const size_t dim = original_dim_;
+  PqModel::Vector<float> scratch(2 * dim * width, model_.allocator<float>());
+  for (size_t i = 0; i < count; ++i) {
+    for (size_t j = 0; j < dim; ++j)
+      scratch[j * width + i] = query[j] - centers[i][j];
+  }
+  auto *rotated = scratch.data() + dim * width;
+  model_.opq.rotate_tile(scratch.data(), rotated);
+  for (size_t i = 0; i < count; ++i)
+    build_query_lut(rotated + i * dim, luts + i * num_chunk_ * kNumCentroids);
+}
+
+void PqInt4Quantizer::build_query_lut(const void *query, float *lut) const {
+  const uint32_t elem_size = element_size();
   // LUT[m][j] = distance(q_m, c_m[j]) via the metric-aware batch_fn_:
   // L2/Cosine: ||q_m - c_m[j]||^2   IP: -dot(q_m, c_m[j]).
   // The batch kernel does not modify the pointer array.

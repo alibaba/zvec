@@ -520,3 +520,69 @@ def test_ivf_pq4_recall_across_shifted_clusters(tmp_path, residual):
             assert hits > 0
     finally:
         coll.close()
+
+
+@pytest.mark.parametrize("enable_mmap", [True, False])
+def test_residual_opq_filtered_scores_match_full_scan(tmp_path, enable_mmap):
+    # The indexed predicate selects interleaved keys from many IVF lists.
+    # Compare the candidate-ID path with an independent scan of all lists.
+    data = np.random.default_rng(73).normal(size=(2048, 16)).astype(np.float32)
+    param = zvec.IVFIndexParam(
+        metric_type=zvec.MetricType.L2,
+        n_list=27,
+        n_iters=3,
+        quantize_type=zvec.QuantizeType.PQ,
+        quantizer_param=zvec.QuantizerParam(
+            num_chunk=4,
+            num_bits=4,
+            enable_rotate=True,
+            use_residual=True,
+            opq_iter=2,
+            opq_pq_iter=2,
+        ),
+    )
+    schema = zvec.CollectionSchema(
+        "filtered_pq4",
+        fields=[
+            zvec.FieldSchema(
+                "group_id", zvec.DataType.INT32, index_param=zvec.InvertIndexParam()
+            )
+        ],
+        vectors=[
+            zvec.VectorSchema("v", zvec.DataType.VECTOR_FP32, 16, index_param=param)
+        ],
+    )
+    path = str(tmp_path / "index")
+    coll = zvec.create_and_open(path, schema)
+    try:
+        for start in range(0, len(data), 512):
+            docs = [
+                zvec.Doc(
+                    id=str(i),
+                    fields={"group_id": i % 16},
+                    vectors={"v": data[i].tolist()},
+                )
+                for i in range(start, start + 512)
+            ]
+            assert all(status.ok() for status in coll.insert(docs))
+        coll.optimize()
+    finally:
+        coll.close()
+
+    coll = zvec.open(
+        path, zvec.CollectionOption(read_only=True, enable_mmap=enable_mmap)
+    )
+    try:
+        for i in (17, 103):
+            query = zvec.Query(
+                "v",
+                vector=data[i].tolist(),
+                param=zvec.IVFQueryParam(nprobe=27, is_using_refiner=False),
+            )
+            full = coll.query(query, topk=len(data), output_fields=[])
+            expected = {d.id: d.score for d in full if int(d.id) % 16 == 3}
+            assert len(expected) == 128
+            hits = coll.query(query, filter="group_id = 3", topk=128, output_fields=[])
+            assert {d.id: d.score for d in hits} == expected
+    finally:
+        coll.close()

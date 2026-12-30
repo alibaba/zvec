@@ -80,6 +80,11 @@ class OpqRotator : public Preprocessor {
   void apply(const float *in, float *out) const override;
   void apply_inverse(const float *in, float *out) const override;
 
+  // Multiply R by a tile of queries stored dimension-major. The output
+  // is query-major so each row can be used directly for PQ lookup.
+  static constexpr size_t kTile = 16;
+  void apply_tile(const float *in, float *out) const;
+
   //! No-op: OPQ cannot be trained from data alone, see the overload below.
   void train(const void *data, size_t num, size_t stride) override;
 
