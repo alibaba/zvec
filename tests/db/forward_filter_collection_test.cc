@@ -72,6 +72,16 @@ class ForwardAccessProbe final : public ailego::Logger {
     char text[4096];
     vsnprintf(text, sizeof(text), format, args);
     const std::string message(text);
+    if (message.find("query_params has bf_pks, but block_bf_pks[") !=
+        std::string::npos) {
+      ++skipped_vector_blocks;
+      return;
+    }
+    if (message.find("invert_to_forward_rewrite[applied]") !=
+        std::string::npos) {
+      ++forward_rewrites;
+      return;
+    }
     if (message.find("Fetch shared block layout scan") != std::string::npos) {
       ++fetch_shared_block_scans;
       return;
@@ -115,6 +125,7 @@ class ForwardAccessProbe final : public ailego::Logger {
   }
   std::atomic<int> fetch_shared_block_scans{0};
   std::atomic<int> direct_pending_ranges{0};
+  std::atomic<int> skipped_vector_blocks{0}, forward_rewrites{0};
   std::atomic<int> locked{0}, views{0}, row_interpreter{0}, arrow{0};
   std::mutex mutex;
   std::condition_variable cv;
@@ -141,7 +152,7 @@ class ForwardFilterCollectionTest : public testing::TestWithParam<bool> {
     ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
     FileHelper::RemoveDirectory(path_);
   }
-  void create(int segment_size = 1000) {
+  void create_empty(int segment_size) {
     CollectionSchema schema("forward_collection");
     schema.set_max_doc_count_per_segment(segment_size);
     schema.add_field(std::make_shared<FieldSchema>(
@@ -166,6 +177,9 @@ class ForwardFilterCollectionTest : public testing::TestWithParam<bool> {
         path_, schema, CollectionOptions{false, GetParam()});
     ASSERT_TRUE(created.has_value()) << created.error().message();
     collection_ = created.value();
+  }
+  void create(int segment_size = 1000) {
+    ASSERT_NO_FATAL_FAILURE(create_empty(segment_size));
     std::vector<Doc> docs;
     const int count = segment_size == 1000 ? 2096 : 96;
     for (int i = 0; i < count; ++i) {
@@ -241,6 +255,8 @@ class ForwardFilterCollectionTest : public testing::TestWithParam<bool> {
     }
   }
   void reset_probe() {
+    probe_->skipped_vector_blocks = 0;
+    probe_->forward_rewrites = 0;
     probe_->locked = 0;
     probe_->views = 0;
     probe_->row_interpreter = 0;
@@ -304,6 +320,86 @@ TEST_P(ForwardFilterCollectionTest,
       EXPECT_NE(item->pk(), "pk_61");
     }
   }
+}
+
+TEST_P(ForwardFilterCollectionTest, SealedVectorRangeAtZeroThreshold) {
+  // Only "value" builds range buckets. The constant "inverted" and the
+  // four-valued "bucket" have range optimization disabled.
+  ASSERT_NO_FATAL_FAILURE(create_empty(2048));
+  for (int base = 0; base < 6144; base += 512) {
+    std::vector<Doc> docs;
+    for (int i = base; i < base + 512; ++i) {
+      docs.push_back(doc(i));
+      docs.back().set<int32_t>("inverted", 7);
+    }
+    auto inserted = collection_->insert(docs);
+    ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+    for (const auto &status : inserted.value()) ASSERT_TRUE(status.ok());
+  }
+  ASSERT_TRUE(collection_->optimize().ok());
+  auto removed = collection_->delete_({"pk_59"});
+  ASSERT_TRUE(removed.has_value());
+  ASSERT_EQ(removed->size(), 1u);
+  ASSERT_TRUE(removed->front().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  // Retain live tombstones even when no candidate needs a range check.
+  const auto baseline = keys(collection_->query(query("")));
+  ASSERT_EQ(baseline.size(), 8u);
+  ASSERT_EQ(baseline.count("pk_59"), 0u);
+  for (const auto *predicate :
+       {"value >= 0", "value <= 6143", "inverted >= 7", "bucket <= 3"}) {
+    SCOPED_TRACE(predicate);
+    reset_probe();
+    EXPECT_EQ(keys(collection_->query(query(predicate))), baseline);
+    EXPECT_EQ(probe_->prepared(), 0);
+    EXPECT_EQ(probe_->skipped_vector_blocks.load(), 0);
+  }
+  // A proven empty segment never reaches the combined vector indexer's
+  // empty-key fallback, even when the rewrite threshold is zero.
+  for (const auto *predicate : {"value < 0", "value > 6143", "inverted < 7",
+                                "inverted > 7", "bucket < 0"}) {
+    SCOPED_TRACE(predicate);
+    reset_probe();
+    EXPECT_TRUE(keys(collection_->query(query(predicate))).empty());
+    EXPECT_EQ(probe_->prepared(), 0);
+    EXPECT_EQ(probe_->skipped_vector_blocks.load(), 0);
+  }
+  // A partial range still requires candidate checks on all three segments.
+  reset_probe();
+  auto partial = collection_->query(query("bucket >= 3"));
+  ASSERT_TRUE(partial.has_value()) << partial.error().message();
+  ASSERT_EQ(partial->size(), 8u);
+  for (const auto &hit : *partial) {
+    EXPECT_EQ(hit->get<int32_t>("bucket"), 3);
+    EXPECT_NE(hit->pk(), "pk_59");
+  }
+  EXPECT_EQ(probe_->prepared(), 3);
+  // Only the middle segment needs a candidate check. The first matches
+  // entirely and the last is empty.
+  reset_probe();
+  EXPECT_EQ(keys(collection_->query(query("value < 3000"))), baseline);
+  EXPECT_EQ(probe_->prepared(), 1);
+  EXPECT_EQ(probe_->skipped_vector_blocks.load(), 0);
+  // The histogram estimates zero even for the inclusive maximum. Only the
+  // first two segments are empty. The last follows the configured threshold.
+  reset_probe();
+  EXPECT_EQ(keys(collection_->query(query("value >= 6143"))),
+            (std::set<std::string>{"pk_6143"}));
+  EXPECT_EQ(probe_->prepared(), 1);
+  EXPECT_EQ(probe_->skipped_vector_blocks.load(), 0);
+  EXPECT_EQ(keys(collection_->query(query("value <= 6143 AND value = 58"))),
+            (std::set<std::string>{"pk_58"}));
+
+  // A scalar-only query keeps the original ratio rule on every segment.
+  SearchQuery scalar;
+  scalar.topk_ = 8;
+  scalar.filter_ = "value >= 6143";
+  scalar.output_fields_ = std::vector<std::string>{"value"};
+  reset_probe();
+  EXPECT_EQ(keys(collection_->query(scalar)),
+            (std::set<std::string>{"pk_6143"}));
+  EXPECT_EQ(probe_->forward_rewrites.load(), 3);
 }
 
 TEST_P(ForwardFilterCollectionTest, OptimizerBackendSelection) {

@@ -492,9 +492,8 @@ Status InvertedColumnIndexer::seal(const std::atomic<bool> *stop_flag) {
     return Status::InternalError("Failed to persist sealed index: ",
                                  rs.ToString());
   }
-  read_only_ = true;
   range_cache_ = std::move(cache);
-  sealed_.store(true, std::memory_order_release);
+  publish_sealed(read_term_bounds());
 
   return Status::OK();
 }
