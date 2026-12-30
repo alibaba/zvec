@@ -101,6 +101,12 @@ class Segment {
   // Count documents visible to an optional global-doc-ID filter.
   virtual uint64_t doc_count(const IndexFilter::Ptr filter = nullptr) = 0;
 
+  // A readable segment may still have inconsistent block counts. Never
+  // retire or rewrite such a segment based on its loaded document IDs.
+  virtual Status check_compaction_doc_ids() const {
+    return Status::OK();
+  }
+
   virtual bool has_record() = 0;
 
   // Only for a newly created, unpublished writer. Its predecessor can keep
