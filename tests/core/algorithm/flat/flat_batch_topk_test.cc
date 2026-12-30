@@ -26,6 +26,7 @@
 #include "quantizer/distance_quantizer.h"
 #include "tests/test_util.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
+#include "../streamer_layout_test_helper.h"
 
 using namespace zvec;
 using namespace zvec::core;
@@ -428,4 +429,61 @@ TEST(FlatBatchTopK, Fp32StreamerFilteringStatsAndVectors) {
 }
 TEST(FlatBatchTopK, Fp16StreamerFilteringStatsAndVectors) {
   CheckStreamer<IndexMeta::DT_FP16, ailego::Float16>();
+}
+
+TEST(FlatBatchTopK, WideScanReusesOwnedScratchOnlyWithinOneQuery) {
+  struct ScanSegment : LayoutTestSegment {
+    using LayoutTestSegment::LayoutTestSegment;
+    size_t read(size_t offset, IndexStorage::MemoryBlock &block,
+                size_t len) override {
+      if (len <= 64 * 1024) return LayoutTestSegment::read(offset, block, len);
+      ++reads;
+      if (!block.can_reuse_scratch(len, 0)) {
+        block = IndexStorage::MemoryBlock::AllocateOwned(len);
+        ++allocations;
+      }
+      return fetch(offset, block.data_, len);
+    }
+    size_t reads{0};
+    size_t allocations{0};
+  };
+  struct Storage : LayoutTestStorage {
+    int append(const std::string &id, size_t size) override {
+      int ret = LayoutTestStorage::append(id, size);
+      if (!ret && id == FLAT_SEGMENT_FEATURES_SEG_ID + "1") {
+        features = std::make_shared<ScanSegment>(segments[id]->capacity());
+        segments[id] = features;
+      }
+      return ret;
+    }
+    std::shared_ptr<ScanSegment> features;
+  };
+  constexpr size_t dim = 768;
+  auto storage = std::make_shared<Storage>();
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  IndexMeta meta(IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  meta.set_major_order(IndexMeta::MO_ROW);
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::vector<float> row(dim);
+  for (size_t i = 0; i < 99; ++i) {
+    row[0] = static_cast<float>(i);
+    ASSERT_EQ(0, streamer->add_impl(i, row.data(), qmeta, ctx));
+  }
+  ASSERT_NE(nullptr, storage->features);
+  auto &segment = *storage->features;
+  ctx->set_topk(1);
+  for (size_t id : {1U, 98U}) {
+    row[0] = static_cast<float>(id);
+    segment.reads = segment.allocations = 0;
+    ASSERT_EQ(0, streamer->search_bf_impl(row.data(), qmeta, ctx));
+    ASSERT_EQ(1u, ctx->result().size());
+    EXPECT_EQ(id, ctx->result()[0].key());
+    EXPECT_GT(segment.reads, 1u);
+    EXPECT_EQ(1u, segment.allocations);
+  }
+  EXPECT_EQ(0, streamer->close());
 }
