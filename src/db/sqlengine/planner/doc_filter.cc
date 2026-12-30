@@ -138,30 +138,43 @@ void DocFilter::attach_invert_lookup() {
   }
 }
 
-std::optional<std::vector<uint32_t>> DocFilter::try_extract_bf_ids(
-    uint64_t doc_count, float ratio) {
-  if (!invert_result_ || ratio < 0.0f) {
-    return std::nullopt;
+std::shared_ptr<QueryKeys> DocFilter::try_extract_bf_ids(
+    uint64_t doc_count, size_t match_count, float ratio,
+    QueryKeys::Admission admission) {
+  if (ratio < 0.0f || match_count > static_cast<uint64_t>(doc_count * ratio)) {
+    return nullptr;
   }
-  const uint64_t bf_threshold = static_cast<uint64_t>(doc_count * ratio);
-  const size_t match_count = invert_result_->count();
-  if (match_count > bf_threshold) {
-    LOG_DEBUG(
-        "Not use brute force by keys, doc_count[%zu] invert_result_count[%zu] "
-        "ratio[%.4f]",
-        static_cast<size_t>(doc_count), match_count, ratio);
-    return std::nullopt;
+
+  std::shared_ptr<QueryKeys> keys;
+  try {
+    keys = std::make_shared<QueryKeys>(match_count,
+                                       segment_->uses_buffer_storage(), admission);
+  } catch (const std::bad_alloc &) {
+    // Only enumeration is optional. Keep the original bitmap alive for FTS.
+    if (admission == QueryKeys::Admission::kOptional &&
+        invert_result_->roaring_bitmap()) {
+      return nullptr;
+    }
+    throw;
   }
-  std::vector<uint32_t> ids;
-  invert_result_->extract_ids(&ids);
-  invert_roaring_ = nullptr;
-  invert_filter_.reset();
+
+  auto append = [&](uint64_t id) {
+    if (keys->ids.size() >= match_count) return false;
+    keys->ids.push_back(id);
+    return true;
+  };
+  if (invert_result_->roaring_bitmap()) {
+    if (!invert_result_->visit_bitmap_ids(append)) throw std::bad_alloc();
+  } else {
+    auto iter = invert_result_->create_iterator();
+    if (!iter) throw std::bad_alloc();
+    for (; iter->valid(); iter->next()) {
+      if (!append(iter->doc_id())) throw std::bad_alloc();
+    }
+  }
+  if (keys->ids.size() != match_count) throw std::bad_alloc();
   invert_result_.reset();
-  LOG_INFO(
-      "Use brute force by keys, doc_count[%zu] invert_result_count[%zu] "
-      "ratio[%.4f]",
-      static_cast<size_t>(doc_count), match_count, ratio);
-  return ids;
+  return keys;
 }
 
 void DocFilter::record_callback_error(const Status &status) const {
@@ -267,10 +280,9 @@ Status DocFilter::prepare_per_candidate_forward(bool with_deletion) {
   return Status::OK();
 }
 
-Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
+Status DocFilter::filter_bf_candidates(std::vector<uint64_t> &ids,
                                        bool with_deletion,
-                                       size_t validated_doc_count,
-                                       std::vector<uint64_t> *surviving) {
+                                       size_t validated_doc_count) {
   // Evaluate forward filter only on these H BF candidates instead of scanning
   // all N segment rows, propagating any fetch/evaluation errors cleanly.
   auto s = prepare_per_candidate_forward(with_deletion);
@@ -279,7 +291,7 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
   }
   if ((interpreted_predicate_ || forward_view_) &&
       !(validated_doc_count > 0 && forward_rows_ >= validated_doc_count)) {
-    for (uint32_t id : ids) {
+    for (uint64_t id : ids) {
       if (id >= forward_rows_) {
         return Status::InternalError(
             "Inverted candidate row ID out of range: id=", id,
@@ -288,26 +300,28 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
     }
   }
 
-  surviving->reserve(std::min(ids.size(), kMaxBfFetchBatchRows));
+  // Each batch is read before its matches overwrite the consumed prefix.
+  // Keep charging the original capacity until the keys are destroyed.
+  size_t written = 0;
   if (interpreted_predicate_) {
     match_ids_with_compiled_predicate(
         *interpreted_predicate_,
         [&](auto &&emit) {
-          for (uint32_t id : ids) {
+          for (uint64_t id : ids) {
             emit(id);
           }
         },
-        [&](uint64_t id) { surviving->push_back(id); });
+        [&](uint64_t id) { ids[written++] = id; });
   } else if (forward_view_) {
     constexpr size_t kSmallBfScalarLimit = 16;
     if (ids.size() <= kSmallBfScalarLimit) {
-      for (uint32_t id : ids) {
+      for (uint64_t id : ids) {
         auto matched = is_matched_by_forward_filter(id);
         if (!matched.has_value()) {
           return matched.error();
         }
         if (matched.value()) {
-          surviving->push_back(id);
+          ids[written++] = id;
         }
       }
     } else {
@@ -315,7 +329,7 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
                              ? *bound_forward_filter_
                              : *forward_filter_expr_;
       auto bs = filter_candidates_via_forward_view(*forward_view_, expr, ids,
-                                                   surviving);
+                                                   &written);
       if (!bs.ok()) {
         return bs;
       }
@@ -326,10 +340,15 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
     // binding and adaptive byte-budget / retry state across batches.
     const auto &filter_cols = query_info_->get_forward_filter_field_names();
     const size_t initial_cap = std::min(ids.size(), kMaxBfFetchBatchRows);
-    std::vector<int> batch_ids;
-    batch_ids.reserve(initial_cap);
-    std::vector<int> batch_matched;
-    batch_matched.reserve(initial_cap);
+    ailego::MemoryReservation input_memory, match_memory;
+    std::vector<int> batch_ids, batch_matched;
+    if (segment_->uses_buffer_storage()) {
+      ailego::ReserveVectorCapacity(batch_ids, input_memory, initial_cap);
+      ailego::ReserveVectorCapacity(batch_matched, match_memory, initial_cap);
+    } else {
+      batch_ids.reserve(initial_cap);
+      batch_matched.reserve(initial_cap);
+    }
     size_t byte_budget_row_cap = kMaxBfFetchBatchRows;
     ArrowFilterBindState arrow_bind_state;
 
@@ -351,7 +370,7 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
         return bs;
       }
       for (int row : batch_matched) {
-        surviving->push_back(static_cast<uint64_t>(row));
+        ids[written++] = static_cast<uint64_t>(row);
       }
       off += chunk;
     }
@@ -365,7 +384,8 @@ Status DocFilter::filter_bf_candidates(const std::vector<uint32_t> &ids,
   bound_forward_filter_.reset();
   forward_rows_ = 0;
   forward_satisfied_in_bf_ = true;
-  if (surviving->empty()) {
+  ids.resize(written);
+  if (ids.empty()) {
     all_filtered_ = true;
   }
   return Status::OK();
@@ -558,7 +578,8 @@ Status DocFilter::prepare_precomputed_forward(bool with_deletion,
   return evaluate_precomputed_via_arrow();
 }
 
-Status DocFilter::compute_filter(float bf_ratio) {
+Status DocFilter::compute_filter(float bf_ratio,
+                                 QueryKeys::Admission admission) try {
   reset_state();
 
   size_t validated_doc_count = 0;
@@ -566,19 +587,19 @@ Status DocFilter::compute_filter(float bf_ratio) {
     InvertSearch search(segment_.get());
     auto invert_res = search.exec_invert_cond_tree(invert_cond_.get());
     if (!invert_res) {
+      if (invert_res.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+        return invert_res.error();
+      }
       return Status::InternalError("Execute invert search failed: ",
                                    invert_res.error().message());
     }
     invert_result_ = invert_res.value();
 
     // Zero inverted hits: short-circuit before scanning forward columns.
-    if (invert_result_->count() == 0) {
+    const size_t match_count = invert_result_->count();
+    if (match_count == 0) {
       all_filtered_ = true;
-      if (bf_ratio >= 0.0f) {
-        // Preserve empty-vector BF contract for FTS/Vector when 0 <= threshold.
-        precomputed_bf_keys_.emplace();
-        invert_result_.reset();
-      }
+      invert_result_.reset();
       return Status::OK();
     }
 
@@ -597,22 +618,22 @@ Status DocFilter::compute_filter(float bf_ratio) {
     // Early original-inverted BF routing check: preserve the exact original
     // threshold decision (invert_result->count() <= doc_count * bf_ratio), but
     // avoid scanning all N segment rows when only H sparse BF candidates exist.
-    if (auto bf_ids = try_extract_bf_ids(doc_count, bf_ratio)) {
+    if (auto keys =
+            try_extract_bf_ids(doc_count, match_count, bf_ratio, admission)) {
       if (forward_mode_ == ForwardFilterMode::kPrecomputed &&
           forward_filter_expr_) {
-        std::vector<uint64_t> surviving;
-        auto s = filter_bf_candidates(*bf_ids, has_live_deletions(),
-                                      validated_doc_count, &surviving);
+        auto s = filter_bf_candidates(keys->ids,
+                                      has_live_deletions(), validated_doc_count);
         if (!s.ok()) {
           return s;
         }
-        precomputed_bf_keys_ = std::move(surviving);
+        precomputed_bf_keys_ = std::move(keys);
         if (!all_filtered_) {
           refresh_live_deletion();
         }
         return Status::OK();
       }
-      precomputed_bf_keys_.emplace(bf_ids->begin(), bf_ids->end());
+      precomputed_bf_keys_ = std::move(keys);
     } else {
       attach_invert_lookup();
     }
@@ -642,6 +663,8 @@ Status DocFilter::compute_filter(float bf_ratio) {
     refresh_live_deletion();
   }
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
 bool DocFilter::empty() const {
@@ -694,26 +717,12 @@ bool DocFilter::is_filtered(uint64_t id) const {
   return false;
 }
 
-std::optional<std::vector<uint64_t>> DocFilter::get_bf_by_keys_and_update(
-    float ratio) {
+std::shared_ptr<QueryKeys> DocFilter::take_bf_keys() {
   if (all_filtered_) {
     precomputed_bf_keys_.reset();
-    return std::vector<uint64_t>{};
+    return std::make_shared<QueryKeys>(0, segment_->uses_buffer_storage());
   }
-  if (precomputed_bf_keys_.has_value()) {
-    auto out = std::move(precomputed_bf_keys_);
-    precomputed_bf_keys_.reset();
-    return out;
-  }
-  if (!invert_result_) {
-    return std::nullopt;
-  }
-  // Insert/flush() rewrite the block behind doc_count(), so read it locked.
-  auto ids = try_extract_bf_ids(segment_->doc_count_snapshot(), ratio);
-  if (!ids) {
-    return std::nullopt;
-  }
-  return std::vector<uint64_t>(ids->begin(), ids->end());
+  return std::move(precomputed_bf_keys_);
 }
 
 Result<bool> DocFilter::is_matched_by_forward_filter(uint64_t id) const {

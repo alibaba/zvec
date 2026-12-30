@@ -80,7 +80,7 @@ Status extract_batch_selected_offsets(
 // concatenation can exceed the byte budget or overflow 32-bit offsets.
 Status filter_candidates_via_forward_view(
     const ForwardReadView &view, const arrow::compute::Expression &bound_expr,
-    const std::vector<uint32_t> &ids, std::vector<uint64_t> *surviving);
+    std::vector<uint64_t> &ids, size_t *written);
 
 // Batch-evaluates `unbound_expr` over fetched Arrow Tables for `candidate_ids`
 // (Writing/Parquet fallback or predicates outside row_interpreter). Retries

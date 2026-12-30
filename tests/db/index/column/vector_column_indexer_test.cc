@@ -16,8 +16,10 @@
 #include "db/index/column/vector_column/vector_column_indexer.h"
 #include <cassert>
 #include <cstdint>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/core/framework/index_error.h>
 #include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "tests/test_util.h"
@@ -1360,6 +1362,82 @@ TEST(VectorColumnIndexerTest, SparseMerge) {
   }
 }
 
+
+#if RABITQ_SUPPORTED
+TEST(VectorColumnIndexerTest, MappedIvfRabitqReaderUsesQueryKeyBudget) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(256UL << 20));
+  const std::string path = "ivf_rabitq_query_keys.index";
+  test_util::RemoveTestFiles(path);
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  constexpr uint32_t count = 64;
+  constexpr size_t bytes = count * sizeof(uint64_t);
+  FieldSchema field(
+      "vec", DataType::VECTOR_FP32, 64, false,
+      std::make_shared<IvfRabitqIndexParams>(MetricType::L2, 1, 1, 0));
+  std::vector<float> values(64, 1.0f);
+  vector_column_params::VectorData vector{
+      vector_column_params::DenseVector{values.data()}};
+  {
+    VectorColumnIndexer writer(path, field);
+    ASSERT_TRUE(writer.open({true, true}).ok());
+    for (uint32_t i = 0; i < count; ++i) {
+      values[i] = 2.0f;
+      ASSERT_TRUE(writer.insert(vector, i).ok());
+      values[i] = 1.0f;
+    }
+    ASSERT_EQ(0, writer.debug_get_index()->train());
+    ASSERT_TRUE(writer.close().ok());
+  }
+  for (bool mmap : {false, true}) {
+    SCOPED_TRACE(mmap);
+    VectorColumnIndexer reader(path, field);
+    ASSERT_TRUE(reader.open({mmap, false, true}).ok());
+    vector_column_params::QueryParams params;
+    params.topk = 3;
+    params.query_params = std::make_shared<IvfRabitqQueryParams>(1);
+    const auto baseline = pool.external_used();
+    params.candidate_keys = std::make_shared<QueryKeys>(count, !mmap);
+    for (uint32_t i = 0; i < count; ++i)
+      params.candidate_keys->ids.push_back(i);
+    EXPECT_EQ(baseline + (mmap ? 0 : bytes), pool.external_used());
+    // The original keys are live. Only the streamer's single copy is pending.
+    for (size_t available : {size_t{0}, bytes - 1, bytes}) {
+      SCOPED_TRACE(available);
+      ASSERT_GE(pool.available(), available);
+      const auto pressure = pool.available() - available;
+      ASSERT_TRUE(pool.try_charge_external(pressure));
+      auto release =
+          ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+      auto result = reader.search(vector, params);
+      if (!mmap && available < bytes) {
+        ASSERT_FALSE(result.has_value())
+            << "Unexpected hits: " << (*result)->count();
+        EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, result.error().code());
+        // Direct Core queries inherit the mode requested at open().
+        auto query = std::make_shared<core_interface::IVFRabitqQueryParam>();
+        query->nprobe = 1;
+        query->bf_pks = std::shared_ptr<std::vector<uint64_t>>(
+            params.candidate_keys, &params.candidate_keys->ids);
+        core_interface::SearchResult hits;
+        core_interface::VectorData data{
+            core_interface::DenseVector{values.data()}};
+        EXPECT_EQ(core::IndexError_NoMemory,
+                  reader.debug_get_index()->search(data, query, &hits));
+      } else {
+        ASSERT_TRUE(result.has_value()) << result.error().message();
+        EXPECT_EQ(3u, (*result)->count());
+      }
+      EXPECT_EQ(available, pool.available());
+    }
+    ASSERT_TRUE(reader.close().ok());
+  }
+}
+#endif
 
 TEST(VectorColumnIndexerTest, BfPks) {
   auto func = [&](const IndexParams::Ptr index_params) {

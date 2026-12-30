@@ -1404,11 +1404,11 @@ TEST(PlanLifetimeTest, DocFilterBfFallbackBacksOffOnArrowCapacityError) {
   for (size_t i = 2; i < seg->batch_sizes.size(); ++i) {
     EXPECT_LE(seg->batch_sizes[i], 32u);
   }
-  auto keys = df.get_bf_by_keys_and_update(1.0f);
-  ASSERT_TRUE(keys.has_value());
-  ASSERT_EQ(keys->size(), kTotal / 2);
-  for (size_t i = 0; i < keys->size(); ++i) {
-    EXPECT_EQ((*keys)[i], i * 2);
+  auto keys = df.take_bf_keys();
+  ASSERT_TRUE(keys);
+  ASSERT_EQ(keys->ids.size(), kTotal / 2);
+  for (size_t i = 0; i < keys->ids.size(); ++i) {
+    EXPECT_EQ(keys->ids[i], i * 2);
   }
 }
 
@@ -5344,9 +5344,9 @@ TEST(PlanLifetimeTest,
     DocFilter zero_df(seg, qinfo, std::move(zero_expr),
                       ForwardFilterMode::kPrecomputed);
     ASSERT_TRUE(zero_df.compute_filter(0.1f).ok());
-    auto zero_bf = zero_df.get_bf_by_keys_and_update(0.1f);
-    ASSERT_TRUE(zero_bf.has_value());
-    EXPECT_TRUE(zero_bf->empty());
+    auto zero_bf = zero_df.take_bf_keys();
+    ASSERT_TRUE(zero_bf);
+    EXPECT_TRUE(zero_bf->ids.empty());
 
     auto hit_expr = std::make_unique<arrow::compute::Expression>(
         arrow::compute::greater(arrow::compute::field_ref("id"),
@@ -5354,7 +5354,7 @@ TEST(PlanLifetimeTest,
     DocFilter hit_df(seg, qinfo, std::move(hit_expr),
                      ForwardFilterMode::kPrecomputed);
     ASSERT_TRUE(hit_df.compute_filter(0.1f).ok());
-    EXPECT_FALSE(hit_df.get_bf_by_keys_and_update(0.1f).has_value());
+    EXPECT_FALSE(hit_df.take_bf_keys());
   }
 
   // 2. Optimized FLAT: matching filter still validates refine scale and
@@ -5907,11 +5907,11 @@ TEST(PlanLifetimeTest, BfArrowFallbackBoundsBuffersAndReusesStateAcrossChunks) {
   DocFilter df(seg, qinfo, std::move(expr), ForwardFilterMode::kPrecomputed);
   ASSERT_TRUE(df.compute_filter(1.0f).ok());
 
-  auto bf_keys = df.get_bf_by_keys_and_update(1.0f);
-  ASSERT_TRUE(bf_keys.has_value());
-  ASSERT_EQ(bf_keys->size(), kBfCandidates / 3);
-  for (size_t i = 0; i < bf_keys->size(); ++i) {
-    EXPECT_EQ((*bf_keys)[i], i * 3);
+  auto bf_keys = df.take_bf_keys();
+  ASSERT_TRUE(bf_keys);
+  ASSERT_EQ(bf_keys->ids.size(), kBfCandidates / 3);
+  for (size_t i = 0; i < bf_keys->ids.size(); ++i) {
+    EXPECT_EQ(bf_keys->ids[i], i * 3);
   }
 
   // First outer chunk backs off 4096 -> 2048 -> 1024 (2 OOMs total); all

@@ -166,7 +166,7 @@ int IVFRabitqIndex::open(const std::string &file_path,
   storage_ = std::move(storage);
   buffered_input_ = std::move(input);
   file_path_ = std::move(next_path);
-  is_read_only_ = storage_options.read_only;
+  set_open_options(storage_options);
   commit_open_session(std::move(next_session));
   is_open_ = true;
   return 0;

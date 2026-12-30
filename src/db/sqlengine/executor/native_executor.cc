@@ -218,10 +218,7 @@ Result<IndexResults::Ptr> NativeExecutor::recall_vector(
 
   IndexFilter::Ptr live_deletion;
   if (doc_filter) {
-    auto brute_force_keys = doc_filter->get_bf_by_keys_and_update(bf_ratio);
-    if (brute_force_keys) {
-      query_params.bf_pks.emplace_back(std::move(brute_force_keys.value()));
-    }
+    query_params.candidate_keys = doc_filter->take_bf_keys();
     // Set filter after brute force check so unfiltered fast paths stay nullptr.
     query_params.filter = doc_filter->empty() ? nullptr : doc_filter.get();
   } else {
@@ -291,18 +288,20 @@ Result<IndexResults::Ptr> NativeExecutor::recall_fts(
   const float bf_ratio =
       GlobalConfig::Instance().fts_brute_force_by_keys_ratio();
   if (doc_filter) {
-    auto filter_status = doc_filter->compute_filter(bf_ratio);
+    auto filter_status =
+        doc_filter->compute_filter(bf_ratio, QueryKeys::Admission::kOptional);
     if (!filter_status.ok()) {
       return tl::make_unexpected(filter_status);
     }
   }
 
+  // Keep the reservation alive until params and its borrowed iterators die.
+  std::shared_ptr<QueryKeys> keys;
   fts::FtsQueryParams params;
   params.topk = query_info->query_topn();
   if (doc_filter) {
-    if (auto bf_keys = doc_filter->get_bf_by_keys_and_update(bf_ratio)) {
-      params.candidate_ids = std::move(bf_keys.value());
-    }
+    keys = doc_filter->take_bf_keys();
+    if (keys) params.candidate_ids = std::move(keys->ids);
     params.filter = doc_filter->empty() ? nullptr : doc_filter;
   } else {
     // Re-check deletion state at execution time for concurrent first delete.

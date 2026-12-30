@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <zvec/ailego/encoding/json.h>
@@ -239,6 +240,9 @@ class ZVEC_CORE_API BaseIndexQueryParam {
   std::shared_ptr<std::vector<uint64_t>> bf_pks = nullptr;
   float radius = kDefaultQueryRadius;
   bool is_linear = kDefaultQueryIsLinear;
+  // DB queries follow the segment's budget, even with a mapped reader.
+  // Direct Core callers inherit the storage mode requested at open().
+  std::optional<bool> budget_candidate_keys;
   RefinerParam::Pointer refiner_param = nullptr;
   std::shared_ptr<GroupByParam> group_by_param = nullptr;
 

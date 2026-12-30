@@ -1317,6 +1317,44 @@ TEST(IndexInterface, DiskAnnBufferPoolSearchAcrossBudgets) {
 }
 #endif  // DISKANN_SUPPORTED
 
+TEST(IndexInterface, SparseCandidateKeysRespectQueryBudgetOnMappedIndex) {
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  const std::string path = "sparse_candidate_keys.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup = zvec::ailego::ScopeGuard::Make([&] {
+    zvec::test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  auto param = FlatIndexParamBuilder()
+                   .with_metric_type(MetricType::kInnerProduct)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_is_sparse(true)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_TRUE(index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  uint32_t feature = 1;
+  float value = 2.0f;
+  VectorData vector{SparseVector{1, &feature, &value}};
+  ASSERT_EQ(0, index->add(vector, 7));
+  auto query = FlatQueryParamBuilder().with_topk(1).build();
+  query->bf_pks = std::make_shared<std::vector<uint64_t>>(1, 7);
+  {
+    zvec::ailego::MemoryReservation pressure;
+    pressure.add(pool.available());
+    SearchResult result;
+    ASSERT_EQ(0, index->search(vector, query, &result));
+    ASSERT_EQ(1u, result.doc_list_.size());
+    EXPECT_EQ(7u, result.doc_list_.front().key());
+    query->budget_candidate_keys = true;
+    EXPECT_EQ(zvec::core::IndexError_NoMemory,
+              index->search(vector, query, &result));
+  }
+  ASSERT_EQ(0, index->close());
+}
+
 TEST(IndexInterface, SparseGeneral) {
   constexpr uint32_t kSparseCount = 3;
   const std::string index_name{"test.index"};

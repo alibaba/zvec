@@ -316,6 +316,10 @@ class SegmentImpl : public Segment,
   arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) override;
 
+  bool uses_buffer_storage() const override {
+    return !options_.enable_mmap_;
+  }
+
   bool has_identity_doc_ids() const override {
     return has_identity_doc_ids_;
   }
@@ -4324,6 +4328,12 @@ arrow::Result<TablePtr> SegmentImpl::fetch(
   return arrow::Status::OutOfMemory("Fetching segment rows");
 }
 
+arrow::MemoryPool *Segment::query_memory_pool() const {
+  // Returned arrays can outlive the segment that built them.
+  return uses_buffer_storage() ? detail::parquet_memory_pool()
+                               : arrow::default_memory_pool();
+}
+
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> Segment::fetch_record_batch(
     const std::vector<std::string> &columns,
     const std::vector<int> &segment_doc_ids) const {
@@ -6138,6 +6148,7 @@ VectorColumnIndexer::Ptr SegmentImpl::create_vector_indexer(
   auto vector_indexer =
       std::make_shared<VectorColumnIndexer>(index_file_path, field);
   vector_column_params::ReadOptions options{true, true};
+  options.buffered_segment = uses_buffer_storage();
   auto status = vector_indexer->open(options);
   if (!status.ok()) {
     LOG_ERROR("Failed to open vector indexer for field: %s, err: %s",

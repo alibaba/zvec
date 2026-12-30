@@ -307,7 +307,7 @@ bool estimate_selected_rows_within_budget(
 }
 
 arrow::Result<std::shared_ptr<arrow::Array>> gather_rows_from_forward_column(
-    const ForwardColumn &col, const uint32_t *ids, size_t n,
+    const ForwardColumn &col, const uint64_t *ids, size_t n,
     bool enforce_budget, size_t max_batch_bytes, cp::ExecContext *exec_ctx,
     uint64_t *out_effective_bytes) {
   if (col.layout() == ForwardColumn::Layout::kRowId) {
@@ -608,8 +608,8 @@ Status extract_batch_selected_offsets(const arrow::RecordBatch &batch,
 
 Status filter_candidates_via_forward_view(const ForwardReadView &view,
                                           const cp::Expression &bound_expr,
-                                          const std::vector<uint32_t> &ids,
-                                          std::vector<uint64_t> *surviving) {
+                                          std::vector<uint64_t> &ids,
+                                          size_t *written) {
   if (ids.empty()) {
     return Status::OK();
   }
@@ -629,7 +629,7 @@ Status filter_candidates_via_forward_view(const ForwardReadView &view,
                                         0, nullptr, ids.size(), &local_offsets);
     if (!s.ok()) return s;
     for (uint32_t off : local_offsets) {
-      surviving->push_back(ids[off]);
+      ids[(*written)++] = ids[off];
     }
     return Status::OK();
   }
@@ -695,7 +695,7 @@ Status filter_candidates_via_forward_view(const ForwardReadView &view,
                                              nullptr, n, &local_offsets);
     if (!s.ok()) return s;
     for (uint32_t local_off : local_offsets) {
-      surviving->push_back(ids[off + local_off]);
+      ids[(*written)++] = ids[off + local_off];
     }
 
     off += n;
