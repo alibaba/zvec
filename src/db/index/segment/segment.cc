@@ -15,6 +15,7 @@
 #include "segment.h"
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -99,6 +100,9 @@ class SegmentImpl : public Segment,
         : delete_store_(delete_store), impl_(impl) {}
 
     bool is_filtered(uint64_t id) const override;
+    bool collect_unfiltered_offsets_bounded(
+        uint64_t base_row, size_t count, size_t max_live,
+        std::vector<uint32_t> *out_offsets) const override;
 
    private:
     DeleteStore::Ptr delete_store_;
@@ -154,14 +158,16 @@ class SegmentImpl : public Segment,
 
   bool has_record() override;
 
-  bool has_sealed_indexer() const override {
+  void set_initial_doc_id(uint64_t min_doc_id) override;
+
+  bool requires_writer_switch() const override {
     std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-    return has_sealed_indexer_unsafe();
+    return requires_writer_switch_unsafe();
   }
 
-  bool is_dumped() const override {
+  bool is_frozen() const override {
     std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-    return sealed_;
+    return frozen_;
   }
 
   Status insert(Doc &doc) override;
@@ -295,7 +301,10 @@ class SegmentImpl : public Segment,
                           const SegmentMeta::Ptr &segment_meta,
                           const FtsIndexer::Ptr &new_fts_indexer) override;
 
-  Status dump() override;
+  Status dump(DumpMode mode) override;
+
+  Result<ReuseDecision> prepare_for_reuse(
+      std::atomic<bool> *stop_flag) override;
 
   void remove_writing_forward_block() override;
 
@@ -356,13 +365,13 @@ class SegmentImpl : public Segment,
   Status create(const SegmentOptions &options, uint64_t min_doc_id);
 
  private:
-  Status close();
+  Status close(bool retiring = false);
   // Caller holds seg_mtx_ exclusively (insert, dump, close, or public flush).
   Status flush_unsafe();
   Status cleanup();
   bool ready_for_dump_block();
-  bool has_sealed_indexer_unsafe() const {
-    return sealed_ ||
+  bool requires_writer_switch_unsafe() const {
+    return frozen_ ||
            (invert_indexers_ && invert_indexers_->has_sealed_column()) ||
            (fts_indexer_ && fts_indexer_->has_sealed_field());
   }
@@ -657,11 +666,11 @@ class SegmentImpl : public Segment,
   // Once the checkpoint is published, only removal may be retried.
   WalFilePtr retired_wal_{nullptr};
 
-  bool sealed_{false};
-  bool sealing_{false};
+  bool frozen_{false};
+  bool freezing_{false};
 
   // Segment-level lock for mutable segment state: the forward stores, the
-  // indexer maps, the column set, the block metadata, and sealing_/sealed_.
+  // indexer maps, the column set, the block metadata, and freezing_/frozen_.
   // Write paths take it exclusive, read accessors shared. Public entries lock;
   // the *_unsafe helpers and the memory-component rebuild assume the caller
   // holds it.
@@ -669,16 +678,16 @@ class SegmentImpl : public Segment,
   // Lock order: seg_mtx_ -> doc_ids_mtx_. Mutations to doc_ids_ hold both
   // exclusive seg_mtx_ and exclusive doc_ids_mtx_, while get_global_doc_id()
   // takes only shared doc_ids_mtx_ (never seg_mtx_). dump() releases seg_mtx_
-  // while sealing FTS indexers (with sealing_ == true blocking mutators) so
+  // while sealing FTS indexers (with freezing_ == true blocking mutators) so
   // in-flight FTS filter callbacks can safely acquire shared seg_mtx_.
   // Note: doc_count() reads doc_ids_ without locking and relies on caller
-  // synchronization (Collection::write_mtx_ or sealed-segment immutability).
+  // synchronization (Collection::write_mtx_ or frozen-segment immutability).
   mutable std::shared_mutex seg_mtx_;
 
   static constexpr size_t INVALID_CHUNK_LAYOUT_ID =
       std::numeric_limits<size_t>::max();
 
-  // Published as one snapshot. Sealed projections and read-only batch fetch
+  // Published as one snapshot. IPC projections and read-only batch fetch
   // share the same ChunkedArrays, including independently chunked DDL columns.
   struct PersistedReadState {
     struct Column {
@@ -688,8 +697,8 @@ class SegmentImpl : public Segment,
     };
 
     int64_t num_rows{0};
-    // Sealed IPC: projections get owning views. Otherwise (a read-only
-    // segment that still has a writing block) only batch fetch uses the state.
+    // Persisted IPC projections own their views. On a read-only segment
+    // with a writing block, only batch fetch uses the state.
     bool owning_views{false};
     arrow::Result<IndexFilter::Ptr> deletion_filter{IndexFilter::Ptr{}};
     std::unordered_map<std::string, Column> columns;
@@ -749,6 +758,61 @@ bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
   return false;
 }
 
+bool SegmentImpl::SegmentIndexFilter::collect_unfiltered_offsets_bounded(
+    uint64_t base_row, size_t count, size_t max_live,
+    std::vector<uint32_t> *out_offsets) const {
+  out_offsets->clear();
+  auto impl = impl_.lock();
+  if (!impl || !delete_store_ || delete_store_->empty()) {
+    if (count > max_live) return false;
+    out_offsets->resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      (*out_offsets)[i] = static_cast<uint32_t>(i);
+    }
+    return true;
+  }
+
+  // Copy local->global doc IDs in small stack chunks under the leaf
+  // `doc_ids_mtx_` lock (never nested with DeleteStore's lock), then test the
+  // chunk via DeleteStore's batched lookup so lock hold time stays bounded and
+  // no heap allocation happens while holding any lock.
+  constexpr size_t kChunk = 256;
+  uint64_t gids[kChunk];
+  bool valid[kChunk];
+  uint8_t deleted[kChunk];
+  for (size_t pos = 0; pos < count; pos += kChunk) {
+    const size_t n = std::min(kChunk, count - pos);
+    size_t valid_count = 0;
+    {
+      std::shared_lock<std::shared_mutex> lock(impl->doc_ids_mtx_);
+      const size_t total = impl->doc_ids_.size();
+      for (size_t i = 0; i < n; ++i) {
+        const uint64_t row = base_row + static_cast<uint64_t>(pos + i);
+        if (row < total) {
+          gids[valid_count++] = impl->doc_ids_[static_cast<size_t>(row)];
+          valid[i] = true;
+        } else {
+          valid[i] = false;
+        }
+      }
+    }
+    if (valid_count > 0) {
+      delete_store_->is_deleted_batch(gids, valid_count, deleted);
+    }
+    size_t v = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const bool is_del = valid[i] ? (deleted[v++] != 0) : false;
+      if (!is_del) {
+        if (out_offsets->size() >= max_live) {
+          return false;
+        }
+        out_offsets->push_back(static_cast<uint32_t>(pos + i));
+      }
+    }
+  }
+  return true;
+}
+
 Status SegmentImpl::Open(const SegmentOptions &options) {
   options_ = options;
   options_.enable_mmap_ = version_manager_->get_current_version().enable_mmap();
@@ -778,6 +842,8 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
         "No writing block found when in writing mode.");
   }
 
+  // A persisted input stays frozen even if its indexes need rebuilding.
+  frozen_ = !writing_block.has_value();
   if (writing_block.has_value()) {
     doc_id_allocator_ = writing_block.value().min_doc_id();
   }
@@ -832,7 +898,8 @@ Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
                  schema_forward_fields.end());
 
   segment_meta_->set_writing_forward_block(
-      {block_id, BlockType::SCALAR, min_doc_id, min_doc_id, 0, columns});
+      {block_id, BlockType::SCALAR, 0, 0, 0, columns});
+  set_initial_doc_id(min_doc_id);
   auto vector_fields = collection_schema_->vector_fields();
   for (auto &field : vector_fields) {
     if (field->index_params()->type() == IndexType::FLAT) {
@@ -845,19 +912,28 @@ Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
   s = open_fts_indexers(true);
   CHECK_RETURN_STATUS(s);
 
-  doc_id_allocator_.store(min_doc_id);
-
   return Status::OK();
 }
 
-Status SegmentImpl::close() {
+void SegmentImpl::set_initial_doc_id(uint64_t min_doc_id) {
+  assert(!has_record());
+  auto &block = segment_meta_->writing_forward_block().value();
+  block.set_min_doc_id(min_doc_id);
+  block.set_max_doc_id(min_doc_id);
+  doc_id_allocator_.store(min_doc_id);
+}
+
+Status SegmentImpl::close(bool retiring) {
   // Exclusive: flush() below rewrites the stores readers read; destroy()
   // reaches here without the lock.
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   closed_ = true;
   persisted_read_state_.reset();
   flush_unsafe();
-  if (invert_indexers_) {
+  // Closing RocksDB can flush partially built ranges after a cancelled seal.
+  // Keep the frozen input's handle until the destructor calls close() outside
+  // the collection locks, before cleanup removes the segment directory.
+  if (!retiring || segment_meta_->has_writing_forward_block()) {
     invert_indexers_.reset();
   }
   close_fts_indexers();
@@ -912,7 +988,7 @@ void SegmentImpl::doc_id_range(uint64_t *min_id, uint64_t *max_id) const {
 
 uint64_t SegmentImpl::doc_count_snapshot() const {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-  return segment_meta_->doc_count();
+  return doc_ids_.size();
 }
 
 uint64_t SegmentImpl::doc_count(const IndexFilter::Ptr filter) {
@@ -1319,7 +1395,7 @@ Status SegmentImpl::apply_wal(Doc &doc, uint64_t previous_id,
 
 Status SegmentImpl::insert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
-  if (sealing_) {
+  if (freezing_) {
     return Status::NotSupported("Segment is being dumped.");
   }
 
@@ -1344,7 +1420,7 @@ Status SegmentImpl::insert(Doc &doc) {
 
 Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
   std::lock_guard lock(seg_mtx_);
-  if (sealing_) {
+  if (freezing_) {
     return Status::NotSupported("Segment is being dumped.");
   }
   if (previous_id == INVALID_DOC_ID) {
@@ -1367,7 +1443,7 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
 
 Status SegmentImpl::upsert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
-  if (sealing_) {
+  if (freezing_) {
     return Status::NotSupported("Segment is being dumped.");
   }
 
@@ -1395,7 +1471,7 @@ Status SegmentImpl::upsert(Doc &doc) {
 
 Status SegmentImpl::Delete(const std::string &pk) {
   std::lock_guard lock(seg_mtx_);
-  if (sealing_) {
+  if (freezing_) {
     return Status::NotSupported("Segment is being dumped.");
   }
 
@@ -1425,7 +1501,7 @@ Status SegmentImpl::Delete(const std::string &pk) {
 // Note: Here we have no way to determine if g_doc_id is valid
 Status SegmentImpl::Delete(uint64_t g_doc_id) {
   std::lock_guard lock(seg_mtx_);
-  if (sealing_) {
+  if (freezing_) {
     return Status::NotSupported("Segment is being dumped.");
   }
   if (delete_store_->is_deleted(g_doc_id)) {
@@ -3007,7 +3083,7 @@ Status SegmentImpl::reload_vector_index(
     const std::unordered_map<std::string, VectorColumnIndexer::Ptr>
         &quant_vector_indexers) {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
-  if (sealing_) {
+  if (freezing_) {
     return Status::NotSupported("Segment is being dumped.");
   }
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
@@ -3294,7 +3370,7 @@ Status SegmentImpl::drop_scalar_index(
     CHECK_RETURN_STATUS(s);
   }
 
-  // Retained fields usually came from a sealed segment. Persist the metadata
+  // Retained fields are usually already sealed. Persist the metadata
   // deletes without forcing their existing postings through compaction again.
   std::vector<std::string> unsealed;
   for (const auto &name : field_names) {
@@ -3324,7 +3400,7 @@ Status SegmentImpl::reload_scalar_index(
     const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
     const InvertedIndexer::Ptr &scalar_indexer) {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
-  if (sealing_) {
+  if (freezing_) {
     return Status::NotSupported("Segment is being dumped.");
   }
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
@@ -3360,7 +3436,7 @@ Status SegmentImpl::reload_scalar_index(
   return Status::OK();
 }
 
-Status SegmentImpl::dump() {
+Status SegmentImpl::dump(DumpMode mode) {
   FtsIndexer::Ptr fts_to_seal;
   {
     // Exclusive: flush() below resets memory_store_ and rewrites
@@ -3369,7 +3445,7 @@ Status SegmentImpl::dump() {
     // write_mtx_).
     std::lock_guard<std::shared_mutex> lock(seg_mtx_);
 
-    if (sealed_ || sealing_) {
+    if (frozen_ || freezing_) {
       return Status::NotSupported("Segment has been dumped.");
     }
 
@@ -3386,34 +3462,34 @@ Status SegmentImpl::dump() {
       quant_memory_vector_block_ids_.clear();
     }
 
-    if (invert_indexers_) {
+    if (mode == DumpMode::kSealAll && invert_indexers_) {
       s = invert_indexers_->seal();
       CHECK_RETURN_STATUS(s);
     }
 
     if (!has_fts_ || !fts_indexer_) {
-      sealed_ = true;
+      frozen_ = true;
       return Status::OK();
     }
 
-    // Only set sealing_ right before releasing seg_mtx_ for FTS sealing:
+    // Only set freezing_ right before releasing seg_mtx_ for FTS sealing:
     // exclusive seg_mtx_ already serializes everything above, so an exception
-    // in flush_unsafe() or invert_indexers_->seal() cannot leave sealing_ set.
+    // in flush_unsafe() or invert_indexers_->seal() cannot leave freezing_ set.
     fts_to_seal = fts_indexer_;
-    sealing_ = true;
+    freezing_ = true;
   }
 
   // Seal FTS indexers outside seg_mtx_: FtsColumnIndexer::reset_side_cfs()
   // waits for active Roaring TermDocIterators (cf_counter_ == 0), whose
   // filter callbacks (e.g. DocFilter::is_matched_by_forward_filter() when
   // invert_to_forward_scan_ratio == 0) may acquire shared seg_mtx_ via
-  // Segment::fetch(). sealing_ remains true so mutators cannot write to this
+  // Segment::fetch(). freezing_ remains true so mutators cannot write to this
   // segment while sealing is in progress.
   bool finished = false;
-  auto reset_sealing = ailego::ScopeGuard::Make([&]() {
+  auto reset_freezing = ailego::ScopeGuard::Make([&]() {
     if (!finished) {
       std::lock_guard<std::shared_mutex> lock(seg_mtx_);
-      sealing_ = false;
+      freezing_ = false;
     }
   });
 
@@ -3421,22 +3497,56 @@ Status SegmentImpl::dump() {
 
   {
     std::lock_guard<std::shared_mutex> lock(seg_mtx_);
-    sealing_ = false;
+    freezing_ = false;
     finished = true;
     CHECK_RETURN_STATUS(s);
     if (closed_) {
       return Status::NotSupported("Segment is closed.");
     }
-    sealed_ = true;
+    frozen_ = true;
   }
 
   return Status::OK();
 }
 
+Result<Segment::ReuseDecision> SegmentImpl::prepare_for_reuse(
+    std::atomic<bool> *stop_flag) {
+  std::shared_lock lock(seg_mtx_);
+  if (!frozen_ || segment_meta_->has_writing_forward_block()) {
+    return tl::make_unexpected(
+        Status::NotSupported("Cannot optimize an active writer"));
+  }
+  if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+    return tl::make_unexpected(Status::Cancelled());
+  }
+
+  if (invert_indexers_ && invert_indexers_->needs_rebuild()) {
+    return ReuseDecision::kRebuild;
+  }
+  if (invert_indexers_ && invert_indexers_->can_seal_in_place()) {
+    // Maintenance excludes DDL and close. Leave seg_mtx_ free for readers
+    // while each column publishes its completed statistics and prefixes.
+    auto indexer = invert_indexers_;
+    lock.unlock();
+    auto s = indexer->seal({}, stop_flag);
+    CHECK_RETURN_STATUS_EXPECTED(s);
+    lock.lock();
+  }
+
+  // A persisted segment reopened after an interrupted seal is read-only.
+  // Missing seal markers there require a rebuild even for a single segment.
+  for (const auto &field : collection_schema_->invert_fields()) {
+    auto indexer = get_scalar_indexer(field->name());
+    if (!indexer || !indexer->is_sealed()) {
+      return ReuseDecision::kRebuild;
+    }
+  }
+  return ReuseDecision::kReuse;
+}
+
 void SegmentImpl::remove_writing_forward_block() {
-  // Exclusive: dump() has already released seg_mtx_ by the time the collection
-  // seals the switched-out segment. Queries cannot observe the segment
-  // between the two steps below.
+  // dump() has released seg_mtx_ by the time the collection switches
+  // writers. Readers must see the metadata and read state change together.
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   segment_meta_->remove_writing_forward_block();
   reserved_next_writing_block_id_.reset();
@@ -3445,7 +3555,7 @@ void SegmentImpl::remove_writing_forward_block() {
 
 Status SegmentImpl::flush() {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
-  if (sealing_) {
+  if (freezing_) {
     return Status::NotSupported("Segment is being dumped.");
   }
   return flush_unsafe();
@@ -3498,7 +3608,8 @@ Status SegmentImpl::flush_unsafe() {
     CHECK_RETURN_STATUS(s);
   }
 
-  // flush scalar indexer
+  // Keep terms durable before advancing the checkpoint and retiring the WAL.
+  // Range statistics and compaction can wait until after the writer switch.
   if (invert_indexers_) {
     s = invert_indexers_->flush();
     CHECK_RETURN_STATUS(s);
@@ -3623,12 +3734,8 @@ Status SegmentImpl::destroy() {
   }
   need_destroyed_ = true;
 
-  // destroy() may be called while the collection holds its exclusive schema
-  // lock. Release mapped files and other handles here, but defer recursive
-  // directory removal until the final reference is released outside the lock.
-  auto s = close();
-  CHECK_RETURN_STATUS(s);
-  return Status::OK();
+  // Release mapped files now. Retired inputs outlive the publish lock.
+  return close(/*retiring=*/true);
 }
 
 Status SegmentImpl::cleanup() {
@@ -3684,9 +3791,10 @@ arrow::Result<TablePtr> SegmentImpl::fetch_perf(
 
   // Parallel to segment_doc_ids: each pair is (chunk_index, row_index_in_chunk)
   std::vector<std::pair<int64_t, int64_t>> chunk_row_indices_for_ids;
+  const auto row_count = segment_meta_->doc_count();
   for (const auto segment_doc_id : segment_doc_ids) {
     if (segment_doc_id < 0 ||
-        static_cast<uint64_t>(segment_doc_id) >= segment_meta_->doc_count()) {
+        static_cast<uint64_t>(segment_doc_id) >= row_count) {
       LOG_ERROR("Segment doc ID %d is out of bounds", segment_doc_id);
       return arrow::Status::IndexError("Segment doc ID out of bounds");
     }
@@ -4473,15 +4581,15 @@ arrow::Result<TablePtr> SegmentImpl::fetch_unsafe(
 
 namespace {
 
-// Deletion check for a sealed IPC segment. It maps a segment-local row to its
+// Deletion check for a persisted IPC segment. It maps each local row to its
 // global doc ID through the immutable, owned GLOBAL_DOC_ID column, so a
 // candidate takes neither the segment lock nor a segment reference. The
 // delete bitmap is still consulted live, so deletes made during the query
 // remain visible exactly as with the segment's own filter.
-class SealedDeletionFilter final : public IndexFilter {
+class PersistedDeletionFilter final : public IndexFilter {
  public:
-  SealedDeletionFilter(ForwardColumn::Ptr doc_ids,
-                       std::shared_ptr<const DeleteStore> delete_store)
+  PersistedDeletionFilter(ForwardColumn::Ptr doc_ids,
+                          std::shared_ptr<const DeleteStore> delete_store)
       : doc_ids_(std::move(doc_ids)), delete_store_(std::move(delete_store)) {}
 
   // Requires a fixed-width uint64 column with one raw span per chunk.
@@ -4493,6 +4601,7 @@ class SealedDeletionFilter final : public IndexFilter {
   }
 
   bool is_filtered(uint64_t id) const override {
+    if (!delete_store_ || delete_store_->empty()) return false;
     const auto location = doc_ids_->locate(id);
     // An unknown row is not filtered, as with the segment's own filter.
     if (!location) return false;
@@ -4500,6 +4609,61 @@ class SealedDeletionFilter final : public IndexFilter {
     const auto doc_id = reinterpret_cast<const uint64_t *>(
         span.values)[span.offset + location->offset];
     return delete_store_->is_deleted(doc_id);
+  }
+
+  bool collect_unfiltered_offsets_bounded(
+      uint64_t base_row, size_t count, size_t max_live,
+      std::vector<uint32_t> *out_offsets) const override {
+    out_offsets->clear();
+    if (!delete_store_ || delete_store_->empty()) {
+      if (count > max_live) return false;
+      out_offsets->resize(count);
+      for (size_t i = 0; i < count; ++i) {
+        (*out_offsets)[i] = static_cast<uint32_t>(i);
+      }
+      return true;
+    }
+
+    constexpr size_t kChunk = 256;
+    uint8_t deleted[kChunk];
+    const auto &spans = doc_ids_->spans();
+    const auto &arrays = doc_ids_->arrays();
+    size_t pos = 0;
+    while (pos < count) {
+      const auto loc = doc_ids_->locate(base_row + static_cast<uint64_t>(pos));
+      if (!loc) {
+        // Unknown rows are not filtered, matching is_filtered().
+        const size_t remaining = count - pos;
+        if (out_offsets->size() + remaining > max_live) {
+          return false;
+        }
+        for (; pos < count; ++pos) {
+          out_offsets->push_back(static_cast<uint32_t>(pos));
+        }
+        return true;
+      }
+      const auto &span = spans[static_cast<size_t>(loc->chunk_index)];
+      const int64_t chunk_len =
+          arrays[static_cast<size_t>(loc->chunk_index)]->length();
+      const size_t avail = static_cast<size_t>(chunk_len - loc->offset);
+      const size_t take = std::min(count - pos, avail);
+      const auto *ids = reinterpret_cast<const uint64_t *>(span.values) +
+                        span.offset + loc->offset;
+      for (size_t off = 0; off < take; off += kChunk) {
+        const size_t n = std::min(kChunk, take - off);
+        delete_store_->is_deleted_batch(ids + off, n, deleted);
+        for (size_t j = 0; j < n; ++j) {
+          if (!deleted[j]) {
+            if (out_offsets->size() >= max_live) {
+              return false;
+            }
+            out_offsets->push_back(static_cast<uint32_t>(pos + off + j));
+          }
+        }
+      }
+      pos += take;
+    }
+    return true;
   }
 
  private:
@@ -4516,7 +4680,7 @@ arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
     std::shared_lock<std::shared_mutex> lock(seg_mtx_);
     state = persisted_read_state_;
     if (!state || !state->owning_views) {
-      // Locked fetch: writing segments, Parquet, and sealed IPC segments
+      // Locked fetch: writing segments, Parquet, and persisted IPC segments
       // whose read state could not be prepared.
       const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
       const auto rows = doc_ids_.size();
@@ -5350,7 +5514,7 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
   }
   {
     std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-    if (sealing_) {
+    if (freezing_) {
       return Status::NotSupported("Segment is being dumped.");
     }
   }
@@ -5470,7 +5634,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   }
   {
     std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-    if (sealing_) {
+    if (freezing_) {
       return Status::NotSupported("Segment is being dumped.");
     }
   }
@@ -5558,7 +5722,7 @@ Status SegmentImpl::drop_column(const std::string &column_name,
   }
   {
     std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-    if (sealing_) {
+    if (freezing_) {
       return Status::NotSupported("Segment is being dumped.");
     }
   }
@@ -5653,15 +5817,15 @@ void SegmentImpl::fresh_persist_block_offset() {
 
 Result<SegmentImpl::PersistedReadStatePtr>
 SegmentImpl::build_persisted_read_state() const {
-  const bool sealed =
+  const bool fully_persisted =
       !memory_store_ && !segment_meta_->has_writing_forward_block();
-  if (!options_.enable_mmap_ || (!sealed && !options_.read_only_)) {
+  if (!options_.enable_mmap_ || (!fully_persisted && !options_.read_only_)) {
     return PersistedReadStatePtr{};
   }
 
   const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
   if (blocks.size() != persist_stores_.size() ||
-      (sealed && blocks.empty() && !doc_ids_.empty())) {
+      (fully_persisted && blocks.empty() && !doc_ids_.empty())) {
     return tl::make_unexpected(
         Status::InternalError("Incomplete IPC forward stores"));
   }
@@ -5698,10 +5862,12 @@ SegmentImpl::build_persisted_read_state() const {
   }
 
   auto next = std::make_shared<PersistedReadState>();
-  next->owning_views = sealed;
+  next->owning_views = fully_persisted;
   next->num_rows = static_cast<int64_t>(doc_ids_.size());
   ForwardColumn::ChunkLayouts forward_layouts;
   std::map<std::vector<uint64_t>, size_t> layouts;
+  const auto fetch_row_count =
+      options_.read_only_ ? segment_meta_->doc_count() : 0;
   size_t fetchable = 0;
   for (size_t i = 0; i < fields.size(); ++i) {
     auto &column = next->columns[fields[i]->name()];
@@ -5711,15 +5877,14 @@ SegmentImpl::build_persisted_read_state() const {
     }
     column.data = std::make_shared<arrow::ChunkedArray>(std::move(chunks[i]),
                                                         fields[i]->type());
-    if (sealed) {
+    if (fully_persisted) {
       // Keep field errors local to projections that actually request them.
       column.forward = ForwardColumn::Make(fields[i], column.data,
                                            next->num_rows, forward_layouts);
     }
     if (!options_.read_only_ || !column.forward.ok() ||
         column.data->num_chunks() == 0 ||
-        static_cast<uint64_t>(column.data->length()) !=
-            segment_meta_->doc_count()) {
+        static_cast<uint64_t>(column.data->length()) != fetch_row_count) {
       continue;
     }
     std::vector<uint64_t> offsets{0};
@@ -5733,16 +5898,16 @@ SegmentImpl::build_persisted_read_state() const {
     ++fetchable;
   }
   next->common_fetch_layout = fetchable == fields.size() && layouts.size() == 1;
-  if (sealed) {
+  if (fully_persisted) {
     next->columns[LOCAL_ROW_ID].forward = ForwardColumn::MakeRowId(
         arrow::field(LOCAL_ROW_ID, arrow::uint64(), false), next->num_rows);
     if (delete_store_) {
       const auto &ids = next->columns.at(GLOBAL_DOC_ID).forward;
       if (!ids.ok()) {
         next->deletion_filter = ids.status();
-      } else if (SealedDeletionFilter::Supports(**ids)) {
+      } else if (PersistedDeletionFilter::Supports(**ids)) {
         next->deletion_filter =
-            std::make_shared<SealedDeletionFilter>(*ids, delete_store_);
+            std::make_shared<PersistedDeletionFilter>(*ids, delete_store_);
       }
     }
   }
@@ -6544,8 +6709,8 @@ Result<Doc::Ptr> SegmentImpl::read_wal_document(
 Status SegmentImpl::append_wal(const Doc &doc, PendingForward *prepared) {
   auto applied = check_wal_applied();
   CHECK_RETURN_STATUS(applied);
-  if (has_sealed_indexer_unsafe()) {
-    return Status::NotSupported("Segment has been sealed");
+  if (requires_writer_switch_unsafe()) {
+    return Status::NotSupported("Segment no longer accepts writes");
   }
   if (fts_indexer_) {
     auto s = fts_indexer_->prepare_write(doc);
@@ -7429,7 +7594,7 @@ Status SegmentImpl::reload_fts_index(const CollectionSchema &schema,
                                      const SegmentMeta::Ptr &segment_meta,
                                      const FtsIndexer::Ptr &new_fts_indexer) {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
-  if (sealing_) {
+  if (freezing_) {
     return Status::NotSupported("Segment is being dumped.");
   }
   collection_schema_ = std::make_shared<CollectionSchema>(schema);

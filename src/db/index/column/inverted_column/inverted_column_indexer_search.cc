@@ -168,6 +168,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_ne(
         return tl::make_unexpected(s);
       }
     }
+    if (auto read_status = iter->status(); !read_status.ok()) {
+      roaring_bitmap_free(bitmap);
+      return tl::make_unexpected(Status::InternalError(
+          "Failed to read terms for !=: ", read_status.ToString()));
+    }
     roaring_bitmap_repair_after_lazy(bitmap);
     return bitmap;
   }
@@ -1106,6 +1111,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_non_null() const {
         return tl::make_unexpected(s);
       }
     }
+    if (auto read_status = iter->status(); !read_status.ok()) {
+      roaring_bitmap_free(bitmap);
+      return tl::make_unexpected(Status::InternalError(
+          "Failed to read non-null entries: ", read_status.ToString()));
+    }
     roaring_bitmap_repair_after_lazy(bitmap);
     return bitmap;
   }
@@ -1286,6 +1296,43 @@ InvertedSearchResult::Ptr InvertedColumnIndexer::search_non_null() const {
               static_cast<int>(bitmap_res.error().code()));
     return nullptr;
   }
+}
+
+
+InvertedColumnIndexer::RangeMatch InvertedColumnIndexer::classify_range(
+    const std::string &value, CompareOp op, uint64_t rows) const {
+  if (!is_sealed() || term_bounds_.min.empty() ||
+      uint64_t(max_id_.load()) + 1 != rows ||
+      value.size() != term_bounds_.min.size()) {
+    return RangeMatch::Unknown;
+  }
+  const auto &first = term_bounds_.min;
+  const auto &last = term_bounds_.max;
+  const auto term = encode(value);
+  // NULL never satisfies an inequality, even when every indexed key passes.
+  const auto all =
+      term_bounds_.has_nulls ? RangeMatch::Unknown : RangeMatch::All;
+  switch (op) {
+    case CompareOp::LT:
+      if (first >= term) return RangeMatch::None;
+      if (last < term) return all;
+      break;
+    case CompareOp::LE:
+      if (first > term) return RangeMatch::None;
+      if (last <= term) return all;
+      break;
+    case CompareOp::GT:
+      if (last <= term) return RangeMatch::None;
+      if (first > term) return all;
+      break;
+    case CompareOp::GE:
+      if (last < term) return RangeMatch::None;
+      if (first >= term) return all;
+      break;
+    default:
+      break;
+  }
+  return RangeMatch::Unknown;
 }
 
 

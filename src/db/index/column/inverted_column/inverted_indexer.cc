@@ -132,6 +132,26 @@ Status InvertedIndexer::create_snapshot(const std::string &snapshot_dir) {
 
 Status InvertedIndexer::seal(const std::vector<std::string> &field_names,
                              std::atomic<bool> *stop_flag) {
+  if (!field_names.empty()) {
+    return seal_impl(field_names, stop_flag);
+  }
+
+  // Column markers can be visible before the final flush and compaction.
+  // Default to rebuilding on error or exception. A failed RocksDB handle
+  // can keep refusing writes even after the underlying problem is fixed.
+  full_seal_state_ = FullSealState::kFailed;
+  auto s = seal_impl(field_names, stop_flag);
+  if (s.ok()) {
+    full_seal_state_ = FullSealState::kIdle;
+  } else if (s.code() == StatusCode::CANCELLED) {
+    full_seal_state_ = FullSealState::kInterrupted;
+  }
+  return s;
+}
+
+
+Status InvertedIndexer::seal_impl(const std::vector<std::string> &field_names,
+                                  std::atomic<bool> *stop_flag) {
   std::vector<InvertedColumnIndexer *> selected;
   std::vector<std::string> column_families;
   // An empty field list selects all fields for sealing.

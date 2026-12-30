@@ -80,6 +80,25 @@ class InvertedIndexer {
   Status seal(const std::vector<std::string> &field_names = {},
               std::atomic<bool> *stop_flag = nullptr);
 
+  bool needs_rebuild() const {
+    return full_seal_state_ == FullSealState::kFailed;
+  }
+
+  bool can_seal_in_place() const {
+    if (rocksdb_context_.read_only() || needs_rebuild()) {
+      return false;
+    }
+    if (full_seal_state_ == FullSealState::kInterrupted) {
+      return true;
+    }
+    for (const auto &entry : indexers_) {
+      if (entry.second && !entry.second->is_sealed()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   bool has_sealed_column() const {
     for (const auto &entry : indexers_) {
       if (entry.second && entry.second->is_sealed()) {
@@ -112,6 +131,9 @@ class InvertedIndexer {
 
   Status open(bool create_dir_if_missing, bool read_only);
 
+  Status seal_impl(const std::vector<std::string> &field_names,
+                   std::atomic<bool> *stop_flag);
+
   void append_column_families(const FieldSchema &field,
                               std::vector<std::string> &names) const;
 
@@ -133,6 +155,9 @@ class InvertedIndexer {
 
   std::unordered_map<std::string, InvertedColumnIndexer::Ptr> indexers_;
   RocksdbContext rocksdb_context_{};
+  // Only accessed by serialized maintenance operations, never by readers.
+  enum class FullSealState { kIdle, kInterrupted, kFailed };
+  FullSealState full_seal_state_{FullSealState::kIdle};
 };
 
 

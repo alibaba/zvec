@@ -56,16 +56,16 @@ class Segment {
     std::shared_ptr<arrow::Schema> schema;
     uint64_t num_rows{0};
     ForwardReadView::Ptr view;
-    // Sealed IPC only, when requested: same results as get_filter() without a
+    // Persisted IPC only. Same results as get_filter() without a
     // per-candidate segment lock. The delete bitmap is still read live.
     // Null selects get_filter().
     IndexFilter::Ptr deletion_filter;
   };
 
-  // Captures how a query reads `columns` per candidate. Sealed IPC segments
-  // return an owning view over columns prepared at open/seal/DDL; writing,
-  // Parquet and segments whose preparation failed return a null view (locked
-  // fetch, which reads live rows and must be protected from close/DDL).
+  // Captures how a query reads `columns` per candidate. Persisted IPC segments
+  // return an owning view over columns prepared at open, switch or DDL.
+  // Writing, Parquet and segments whose preparation failed return a null view
+  // (locked fetch, which reads live rows and must be protected from close/DDL).
   // `with_deletion` also requests deletion_filter.
   virtual arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) = 0;
@@ -103,14 +103,19 @@ class Segment {
 
   virtual bool has_record() = 0;
 
-  // True when dump() has already persisted a seal marker on at least one
-  // column indexer, so the segment cannot accept further writes.
-  virtual bool has_sealed_indexer() const {
+  // Only for a newly created, unpublished writer. Its predecessor can keep
+  // accepting inserts until the collection commits the switch.
+  virtual void set_initial_doc_id(uint64_t min_doc_id) = 0;
+
+  // A writer must switch before accepting more writes if it is frozen or
+  // if an interrupted dump has already sealed any individual index.
+  virtual bool requires_writer_switch() const {
     return false;
   }
 
-  // True after dump() has completed sealing all indexers for this segment.
-  virtual bool is_dumped() const {
+  // A frozen segment is checkpointed and no longer accepts appends. Its
+  // indexes may still have work to do.
+  virtual bool is_frozen() const {
     return false;
   }
 
@@ -303,12 +308,24 @@ class Segment {
   virtual Status flush() = 0;
   virtual Status sync_wal() = 0;
 
-  virtual Status dump() = 0;
+  // Both modes freeze the writer and seal FTS. kFreeze defers ordinary
+  // inverted index sealing until optimize knows which inputs it can reuse.
+  enum class DumpMode { kSealAll, kFreeze };
+  virtual Status dump(DumpMode mode = DumpMode::kSealAll) = 0;
+
+  // Call under collection maintenance after the writer switch has removed
+  // the writing block. Finish in-place work on one frozen input and decide
+  // whether to keep it. Errors and cancellation abort the attempt.
+  // Merges and purges skip this step. They rebuild ordinary inverted indexes
+  // from forward data, while FTS requires BitPacked source postings.
+  enum class ReuseDecision { kReuse, kRebuild };
+  virtual Result<ReuseDecision> prepare_for_reuse(
+      std::atomic<bool> *stop_flag) = 0;
 
   // Drops the writing forward block under the exclusive segment lock. Callers
   // must use this instead of meta()->remove_writing_forward_block(): readers
   // copy that block out of the meta, so an unlocked reset can free it mid-copy.
-  // Also prepares the sealed read state.
+  // Also prepares the persisted read state.
   virtual void remove_writing_forward_block() = 0;
 
   virtual Status destroy() = 0;

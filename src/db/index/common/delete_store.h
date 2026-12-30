@@ -16,8 +16,10 @@
 
 
 #include <atomic>
+#include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include "db/common/concurrent_roaring_bitmap.h"
 #include "index_filter.h"
 
@@ -120,6 +122,20 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
 
   bool is_deleted(uint64_t doc_id) const {
     return bitmap_.contains(doc_id);
+  }
+
+  // Checks deletion status for `doc_ids[0..count)` in a single bitmap lock
+  // acquisition, writing 1/0 into `out_deleted[0..count)`.
+  void is_deleted_batch(const uint64_t *doc_ids, size_t count,
+                        uint8_t *out_deleted) const {
+    if (count == 0) {
+      return;
+    }
+    if (empty_.load(std::memory_order_acquire)) {
+      std::memset(out_deleted, 0, count);
+      return;
+    }
+    bitmap_.contains_batch(doc_ids, count, out_deleted);
   }
 
   // Count how many of `ids` are already deleted, in a single bitmap lock
