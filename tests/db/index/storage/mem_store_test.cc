@@ -97,6 +97,51 @@ class MemStoreTest : public testing::Test {
   std::shared_ptr<MemForwardStore> store_;
 };
 
+TEST_F(MemStoreTest, IpcCacheSurvivesCancelledAppendsAcrossChunks) {
+  store_->max_cache_size_ = 16u << 20;
+  ASSERT_TRUE(store_->insert(CreateDoc(0)).ok());
+  const auto *first = &store_->cache_[0];
+  for (int i = 1; i <= 8192; ++i) {
+    if (i == 63 || i == 64 || i == 65 || i == 1024 || i == 8192) {
+      auto cancelled = store_->prepare_insert(CreateDoc(9000), 9000);
+      ASSERT_TRUE(cancelled.has_value()) << cancelled.error().message();
+      EXPECT_EQ(store_->cache_.size(), i);
+      EXPECT_EQ(&store_->cache_[0], first);
+    }
+    ASSERT_TRUE(store_->insert(CreateDoc(i)).ok());
+  }
+  ASSERT_EQ(store_->cache_.size(), 8193u);
+  EXPECT_EQ(&store_->cache_[0], first);
+  uint64_t expected = 0;
+  for (const auto &doc : store_->cache_) EXPECT_EQ(doc.doc_id(), expected++);
+  EXPECT_EQ(expected, 8193u);
+}
+
+TEST_F(MemStoreTest, FlushAppendsTailAcrossBatchDirectoryBoundary) {
+  store_->max_cache_size_ = 1;
+  for (int i = 0; i < 128; ++i) {
+    if (i == 64) {
+      auto cancelled = store_->prepare_insert(CreateDoc(999), 999);
+      ASSERT_TRUE(cancelled.has_value()) << cancelled.error().message();
+    }
+    ASSERT_TRUE(store_->insert(CreateDoc(i)).ok());
+  }
+  ASSERT_EQ(store_->batches_.size(), 128u);
+  store_->max_cache_size_ = 1 << 20;
+  ASSERT_TRUE(store_->insert(CreateDoc(128)).ok());
+  ASSERT_EQ(store_->cache_.size(), 1u);
+  ASSERT_TRUE(store_->flush().ok());
+  EXPECT_TRUE(store_->cache_.empty());
+  ASSERT_EQ(store_->batches_.size(), 129u);
+  auto table = store_->get_table();
+  ASSERT_NE(table, nullptr);
+  ASSERT_EQ(table->num_rows(), 129);
+  auto ids = table->GetColumnByName("id");
+  ASSERT_NE(ids, nullptr);
+  for (int i = 0; i < 129; ++i)
+    EXPECT_EQ(ids->GetScalar(i).ValueOrDie()->ToString(), std::to_string(i));
+}
+
 TEST_F(MemStoreTest, ScanReportsConversionFailure) {
   ASSERT_TRUE(store_->insert(CreateDoc(1)).ok());
   // Force FromRecordBatches to reject the saved batch and the live cache.

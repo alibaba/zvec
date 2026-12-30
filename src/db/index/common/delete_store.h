@@ -69,8 +69,8 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
       return delete_store_->is_deleted(id);
     }
 
-    uint64_t count_filtered(const std::vector<uint64_t> &ids) const override {
-      return delete_store_->count_deleted(ids);
+    uint64_t count_filtered(const uint64_t *ids, size_t size) const override {
+      return delete_store_->count_deleted(ids, size);
     }
 
    private:
@@ -141,18 +141,18 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
   // Count how many of `ids` are already deleted, in a single bitmap lock
   // acquisition. Only ids present in the bitmap are counted; ids that belong to
   // other segments or were physically removed by compaction are ignored.
-  size_t count_deleted(const std::vector<uint64_t> &ids) const {
-    if (empty_.load(std::memory_order_acquire)) {
+  size_t count_deleted(const uint64_t *ids, size_t size) const {
+    if (size == 0 || empty_.load(std::memory_order_acquire)) {
       return 0;
     }
     // Fast path: ids form a contiguous ascending range [front, back] (no gaps,
     // no duplicates). This is the common case for a write segment's doc_ids_
     // (and streaming-prefix deletes); a single rank difference replaces the
     // O(N) per-id lookup with an O(N/65536) container walk.
-    if (!ids.empty() && ids.back() - ids.front() == ids.size() - 1) {
-      return range_count(ids.front(), ids.back());
+    if (ids[size - 1] - ids[0] == size - 1) {
+      return range_count(ids[0], ids[size - 1]);
     }
-    return bitmap_.count_present(ids);
+    return bitmap_.count_present(ids, size);
   }
 
   std::shared_ptr<IndexFilter> make_filter() const {

@@ -306,62 +306,61 @@ inline arrow::Status ConvertScalarVectorToArrayByType(
 }
 
 template <typename ArrowBuilderType, typename ValueType>
-inline arrow::Status AppendValue(ArrowBuilderType *builder, const Doc &doc,
-                                 std::shared_ptr<arrow::Field> field) {
-  auto value = doc.get<ValueType>(field->name());
-  if (!value.has_value()) {
-    return builder->AppendNull();
-  }
-  return builder->Append(value.value());
+inline arrow::Status AppendValue(ArrowBuilderType *builder,
+                                 const Doc::Value *field_value) {
+  const auto *value = std::get_if<ValueType>(field_value);
+  return value ? builder->Append(*value) : builder->AppendNull();
 }
 
 inline arrow::Status AppendFieldValueToBuilder(
-    const Doc &doc, const std::shared_ptr<arrow::Field> &field,
+    const Doc::Value *field_value, const std::shared_ptr<arrow::Field> &field,
     arrow::ArrayBuilder *builder) {
   auto type = field->type()->id();
   switch (type) {
     case arrow::Type::STRING: {
       auto string_builder = dynamic_cast<arrow::StringBuilder *>(builder);
-      return AppendValue<arrow::StringBuilder, std::string>(string_builder, doc,
-                                                            field);
+      return AppendValue<arrow::StringBuilder, std::string>(string_builder,
+                                                            field_value);
     }
     case arrow::Type::INT32: {
       auto int32_builder = dynamic_cast<arrow::Int32Builder *>(builder);
-      return AppendValue<arrow::Int32Builder, int32_t>(int32_builder, doc,
-                                                       field);
+      return AppendValue<arrow::Int32Builder, int32_t>(int32_builder,
+                                                       field_value);
     }
     case arrow::Type::INT64: {
       auto int64_builder = dynamic_cast<arrow::Int64Builder *>(builder);
-      return AppendValue<arrow::Int64Builder, int64_t>(int64_builder, doc,
-                                                       field);
+      return AppendValue<arrow::Int64Builder, int64_t>(int64_builder,
+                                                       field_value);
     }
     case arrow::Type::UINT32: {
       auto uint32_builder = dynamic_cast<arrow::UInt32Builder *>(builder);
-      return AppendValue<arrow::UInt32Builder, uint32_t>(uint32_builder, doc,
-                                                         field);
+      return AppendValue<arrow::UInt32Builder, uint32_t>(uint32_builder,
+                                                         field_value);
     }
     case arrow::Type::UINT64: {
       auto uint64_builder = dynamic_cast<arrow::UInt64Builder *>(builder);
-      return AppendValue<arrow::UInt64Builder, uint64_t>(uint64_builder, doc,
-                                                         field);
+      return AppendValue<arrow::UInt64Builder, uint64_t>(uint64_builder,
+                                                         field_value);
     }
     case arrow::Type::DOUBLE: {
       auto double_builder = dynamic_cast<arrow::DoubleBuilder *>(builder);
-      return AppendValue<arrow::DoubleBuilder, double>(double_builder, doc,
-                                                       field);
+      return AppendValue<arrow::DoubleBuilder, double>(double_builder,
+                                                       field_value);
     }
     case arrow::Type::FLOAT: {
       auto float_builder = dynamic_cast<arrow::FloatBuilder *>(builder);
-      return AppendValue<arrow::FloatBuilder, float>(float_builder, doc, field);
+      return AppendValue<arrow::FloatBuilder, float>(float_builder,
+                                                     field_value);
     }
     case arrow::Type::BOOL: {
       auto bool_builder = dynamic_cast<arrow::BooleanBuilder *>(builder);
-      return AppendValue<arrow::BooleanBuilder, bool>(bool_builder, doc, field);
+      return AppendValue<arrow::BooleanBuilder, bool>(bool_builder,
+                                                      field_value);
     }
     case arrow::Type::BINARY: {
       auto binary_builder = dynamic_cast<arrow::BinaryBuilder *>(builder);
-      return AppendValue<arrow::BinaryBuilder, std::string>(binary_builder, doc,
-                                                            field);
+      return AppendValue<arrow::BinaryBuilder, std::string>(binary_builder,
+                                                            field_value);
     }
     case arrow::Type::LIST: {
       auto list_builder = dynamic_cast<arrow::ListBuilder *>(builder);
@@ -374,12 +373,13 @@ inline arrow::Status AppendFieldValueToBuilder(
 
       switch (value_type) {
         case arrow::Type::BINARY: {
-          auto value = doc.get<std::vector<std::string>>(field->name());
-          if (!value.has_value()) {
+          const auto *value =
+              std::get_if<std::vector<std::string>>(field_value);
+          if (!value) {
             return list_builder->AppendNull();
           }
 
-          const auto &list_value = value.value();
+          const auto &list_value = *value;
           auto binary_builder = dynamic_cast<arrow::BinaryBuilder *>(
               list_builder->value_builder());
 
@@ -391,12 +391,12 @@ inline arrow::Status AppendFieldValueToBuilder(
         }
 
         case arrow::Type::BOOL: {
-          auto value = doc.get<std::vector<bool>>(field->name());
-          if (!value.has_value()) {
+          const auto *value = std::get_if<std::vector<bool>>(field_value);
+          if (!value) {
             return list_builder->AppendNull();
           }
 
-          const auto &list_value = value.value();
+          const auto &list_value = *value;
           auto bool_builder = dynamic_cast<arrow::BooleanBuilder *>(
               list_builder->value_builder());
 
@@ -408,12 +408,12 @@ inline arrow::Status AppendFieldValueToBuilder(
         }
 
         case arrow::Type::INT32: {
-          auto value = doc.get<std::vector<int32_t>>(field->name());
-          if (!value.has_value()) {
+          const auto *value = std::get_if<std::vector<int32_t>>(field_value);
+          if (!value) {
             return list_builder->AppendNull();
           }
 
-          const auto &list_value = value.value();
+          const auto &list_value = *value;
           auto int32_builder = dynamic_cast<arrow::Int32Builder *>(
               list_builder->value_builder());
 
@@ -425,12 +425,12 @@ inline arrow::Status AppendFieldValueToBuilder(
         }
 
         case arrow::Type::INT64: {
-          auto value = doc.get<std::vector<int64_t>>(field->name());
-          if (!value.has_value()) {
+          const auto *value = std::get_if<std::vector<int64_t>>(field_value);
+          if (!value) {
             return list_builder->AppendNull();
           }
 
-          const auto &list_value = value.value();
+          const auto &list_value = *value;
           auto int64_builder = dynamic_cast<arrow::Int64Builder *>(
               list_builder->value_builder());
 
@@ -442,12 +442,12 @@ inline arrow::Status AppendFieldValueToBuilder(
         }
 
         case arrow::Type::UINT32: {
-          auto value = doc.get<std::vector<uint32_t>>(field->name());
-          if (!value.has_value()) {
+          const auto *value = std::get_if<std::vector<uint32_t>>(field_value);
+          if (!value) {
             return list_builder->AppendNull();
           }
 
-          const auto &list_value = value.value();
+          const auto &list_value = *value;
           auto uint32_builder = dynamic_cast<arrow::UInt32Builder *>(
               list_builder->value_builder());
 
@@ -459,12 +459,12 @@ inline arrow::Status AppendFieldValueToBuilder(
         }
 
         case arrow::Type::UINT64: {
-          auto value = doc.get<std::vector<uint64_t>>(field->name());
-          if (!value.has_value()) {
+          const auto *value = std::get_if<std::vector<uint64_t>>(field_value);
+          if (!value) {
             return list_builder->AppendNull();
           }
 
-          const auto &list_value = value.value();
+          const auto &list_value = *value;
           auto uint64_builder = dynamic_cast<arrow::UInt64Builder *>(
               list_builder->value_builder());
 
@@ -476,12 +476,12 @@ inline arrow::Status AppendFieldValueToBuilder(
         }
 
         case arrow::Type::FLOAT: {
-          auto value = doc.get<std::vector<float>>(field->name());
-          if (!value.has_value()) {
+          const auto *value = std::get_if<std::vector<float>>(field_value);
+          if (!value) {
             return list_builder->AppendNull();
           }
 
-          const auto &list_value = value.value();
+          const auto &list_value = *value;
           auto float_builder = dynamic_cast<arrow::FloatBuilder *>(
               list_builder->value_builder());
 
@@ -493,12 +493,12 @@ inline arrow::Status AppendFieldValueToBuilder(
         }
 
         case arrow::Type::DOUBLE: {
-          auto value = doc.get<std::vector<double>>(field->name());
-          if (!value.has_value()) {
+          const auto *value = std::get_if<std::vector<double>>(field_value);
+          if (!value) {
             return list_builder->AppendNull();
           }
 
-          const auto &list_value = value.value();
+          const auto &list_value = *value;
           auto double_builder = dynamic_cast<arrow::DoubleBuilder *>(
               list_builder->value_builder());
 
@@ -510,12 +510,13 @@ inline arrow::Status AppendFieldValueToBuilder(
         }
 
         case arrow::Type::STRING: {
-          auto value = doc.get<std::vector<std::string>>(field->name());
-          if (!value.has_value()) {
+          const auto *value =
+              std::get_if<std::vector<std::string>>(field_value);
+          if (!value) {
             return list_builder->AppendNull();
           }
 
-          const auto &list_value = value.value();
+          const auto &list_value = *value;
           auto string_builder = dynamic_cast<arrow::StringBuilder *>(
               list_builder->value_builder());
 
@@ -927,12 +928,10 @@ inline arrow::Status WriteColumnInBlocks(
     if (!FileHelper::FileExists(path)) {
       artifacts->add_file(path);
     }
-    auto writer = ChunkedFileWriter::Open(
-        path, physic_schema,
-        use_parquet ? FileFormat::PARQUET : FileFormat::IPC);
-    if (!writer) {
-      return arrow::Status::IOError("Failed to open column writer: ", path);
-    }
+    ARROW_ASSIGN_OR_RAISE(
+        auto writer, ChunkedFileWriter::OpenChecked(
+                         path, physic_schema,
+                         use_parquet ? FileFormat::PARQUET : FileFormat::IPC));
     ARROW_RETURN_NOT_OK(writer->write(*table));
     ARROW_RETURN_NOT_OK(writer->close());
 

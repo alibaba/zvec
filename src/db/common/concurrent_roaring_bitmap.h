@@ -243,11 +243,12 @@ class ConcurrentRoaringBitmap64 {
 
   //! Count how many of `ids` are present in this bitmap. Acquires the shared
   //! lock once for the whole batch instead of once per id.
-  size_t count_present(const std::vector<uint64_t> &ids) const {
+  size_t count_present(const uint64_t *ids, size_t size) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     size_t count = 0;
     if (is_32bit_) {
-      for (auto id : ids) {
+      for (size_t i = 0; i < size; ++i) {
+        const uint64_t id = ids[i];
         // Skip ids a 32-bit bitmap can't hold; casting would truncate them to a
         // low id and produce a false positive.
         if (id > std::numeric_limits<uint32_t>::max()) {
@@ -256,8 +257,8 @@ class ConcurrentRoaringBitmap64 {
         if (bitmap32_->contains(static_cast<uint32_t>(id))) ++count;
       }
     } else {
-      for (auto id : ids)
-        if (bitmap64_->contains(static_cast<uint64_t>(id))) ++count;
+      for (size_t i = 0; i < size; ++i)
+        if (bitmap64_->contains(ids[i])) ++count;
     }
     return count;
   }

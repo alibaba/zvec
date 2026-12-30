@@ -13,11 +13,17 @@
 // limitations under the License.
 
 #include "db/index/storage/parquet_writer.h"
+#include <cstdio>
 #include <iostream>
+#include <arrow/array/builder_nested.h>
 #include <arrow/array/builder_primitive.h>
+#include <arrow/io/memory.h>
 #include <arrow/record_batch.h>
 #include <arrow/status.h>
 #include <gtest/gtest.h>
+#include <parquet/arrow/reader.h>
+#include <parquet/file_reader.h>
+#include "db/index/storage/parquet_encoder.h"
 
 using namespace zvec;
 
@@ -58,6 +64,74 @@ std::shared_ptr<arrow::RecordBatchReader> CreateTestReader(int start_id,
     return nullptr;
   }
   return *maybe_reader;
+}
+
+TEST(ParquetEncoder, RejectsRequiredListElementsBeforeWriting) {
+  // Nullable list + required element has max_def=2 and max_rep=1, just
+  // like a required list + nullable element. Empty has a different level.
+  auto type = arrow::list(arrow::field("item", arrow::int32(), false));
+  auto schema = arrow::schema({arrow::field("items", type, true)});
+  auto out = std::make_shared<arrow::io::MockOutputStream>();
+  detail::ParquetEncoder encoder;
+  auto status = encoder.open(out, *schema);
+  ASSERT_TRUE(status.IsInvalid()) << status.ToString();
+  EXPECT_NE(status.message().find("items"), std::string::npos);
+  auto position = out->Tell();
+  ASSERT_TRUE(position.ok());
+  EXPECT_EQ(*position, 0);
+}
+
+TEST(ParquetEncoder, RoundTripsEmptyAndNullListsWithArrow) {
+  for (bool nullable : {false, true}) {
+    SCOPED_TRACE(nullable);
+    auto values = std::make_shared<arrow::Int32Builder>();
+    arrow::ListBuilder lists(arrow::default_memory_pool(), values);
+    ASSERT_TRUE(lists.Append().ok());  // Empty, including for required lists.
+    if (nullable) ASSERT_TRUE(lists.AppendNull().ok());
+    ASSERT_TRUE(lists.Append().ok());
+    ASSERT_TRUE(values->Append(42).ok());
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(lists.Finish(&array).ok());
+    auto schema =
+        arrow::schema({arrow::field("items", array->type(), nullable)});
+    auto batch = arrow::RecordBatch::Make(schema, array->length(), {array});
+    auto out = arrow::io::BufferOutputStream::Create();
+    ASSERT_TRUE(out.ok());
+    detail::ParquetEncoder encoder;
+    ASSERT_TRUE(encoder.open(*out, *schema).ok());
+    ASSERT_TRUE(encoder.write(batch).ok());
+    ASSERT_TRUE(encoder.close().ok());
+
+    auto buffer = (*out)->Finish();
+    ASSERT_TRUE(buffer.ok());
+    auto reader = parquet::arrow::OpenFile(
+        std::make_shared<arrow::io::BufferReader>(*buffer),
+        arrow::default_memory_pool());
+    ASSERT_TRUE(reader.ok()) << reader.status().ToString();
+    std::shared_ptr<arrow::Table> table;
+    ASSERT_TRUE((*reader)->ReadTable(&table).ok());
+    ASSERT_EQ(table->num_rows(), array->length());
+    ASSERT_EQ(table->column(0)->num_chunks(), 1);
+    EXPECT_TRUE(table->column(0)->chunk(0)->Equals(*array));
+  }
+}
+
+TEST(ParquetWriter, CoalescesSmallBatchesWithoutExceedingRowLimit) {
+  const std::string path = "bounded.parquet";
+  ParquetWriter writer(path, 4);
+  for (int i = 0; i < 9; ++i) {
+    ASSERT_TRUE(writer.insert(CreateTestReader(i, 1)).ok());
+  }
+  ASSERT_TRUE(writer.finalize().ok());
+  auto file = parquet::ParquetFileReader::OpenFile(path, false);
+  auto meta = file->metadata();
+  ASSERT_EQ(meta->num_rows(), 9);
+  ASSERT_EQ(meta->num_row_groups(), 3);
+  EXPECT_EQ(meta->RowGroup(0)->num_rows(), 4);
+  EXPECT_EQ(meta->RowGroup(1)->num_rows(), 4);
+  EXPECT_EQ(meta->RowGroup(2)->num_rows(), 1);
+  file->Close();
+  std::remove(path.c_str());
 }
 
 TEST(ParquetWriter, General) {

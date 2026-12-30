@@ -35,7 +35,8 @@ class LocalWalFile : public WalFile {
 
   int append(std::string_view data) override;
   int prepare_for_read() override;
-  Result<std::optional<std::string>> next() override;
+  Result<std::optional<std::string>> next(
+      ailego::MemoryReservation *memory = nullptr) override;
 
   int open(const WalOptions &wal_option) override;
   int close() override;
@@ -69,7 +70,8 @@ class LocalWalFile : public WalFile {
 
   // The caller holds file_mutex_ for these operations.
   int start_read();
-  Result<std::optional<std::string>> read_record();
+  Result<std::optional<std::string>> read_record(
+      ailego::MemoryReservation *memory = nullptr);
   int start_append();
 
   void sync_loop();

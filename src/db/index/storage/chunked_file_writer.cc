@@ -18,6 +18,7 @@
 #include <parquet/arrow/writer.h>
 #include <parquet/exception.h>
 #include <zvec/ailego/logger/logger.h>
+#include "parquet_write_batch.h"
 
 
 namespace zvec {
@@ -69,14 +70,8 @@ class ParquetChunkedWriter : public ChunkedFileWriter {
     ARROW_ASSIGN_OR_RAISE(auto out_file,
                           arrow::io::FileOutputStream::Open(path));
 
-    parquet::WriterProperties::Builder builder;
-    auto properties = builder.build();
-
-    std::shared_ptr<parquet::arrow::FileWriter> writer;
-    ARROW_ASSIGN_OR_RAISE(writer, parquet::arrow::FileWriter::Open(
-                                      *schema, arrow::default_memory_pool(),
-                                      out_file, properties));
-
+    ARROW_ASSIGN_OR_RAISE(auto writer,
+                          detail::ParquetBatchWriter::Open(*schema, out_file));
     return std::make_unique<ParquetChunkedWriter>(schema, std::move(out_file),
                                                   std::move(writer));
   }
@@ -89,50 +84,47 @@ class ParquetChunkedWriter : public ChunkedFileWriter {
         writer_(std::move(writer)) {}
 
   arrow::Status write(const arrow::RecordBatch &batch) override {
-    return writer_->WriteRecordBatch(batch);
+    return batch_writer_.write(writer_.get(), batch);
   }
 
   arrow::Status write(const arrow::Table &table) override {
-    return writer_->WriteTable(table);
+    return batch_writer_.write(writer_.get(), table);
   }
 
   arrow::Status close() override {
-    ARROW_RETURN_NOT_OK(writer_->Close());
+    ARROW_RETURN_NOT_OK(batch_writer_.close(writer_.get()));
     return out_file_->Close();
   }
 
  private:
   std::shared_ptr<arrow::io::FileOutputStream> out_file_;
   std::shared_ptr<parquet::arrow::FileWriter> writer_;
+  detail::ParquetBatchWriter batch_writer_;
 };
 
 
-std::unique_ptr<ChunkedFileWriter> ChunkedFileWriter::Open(
+arrow::Result<ChunkedFileWriter::Ptr> ChunkedFileWriter::OpenChecked(
     const std::string &file_path, const std::shared_ptr<arrow::Schema> &schema,
     FileFormat format) {
   switch (format) {
-    case FileFormat::IPC: {
-      auto result = IpcChunkedWriter::Make(file_path, schema);
-      if (!result.ok()) {
-        LOG_ERROR("Failed to open IPC writer: %s",
-                  result.status().ToString().c_str());
-        return nullptr;
-      }
-      return std::move(result).ValueUnsafe();
-    }
-    case FileFormat::PARQUET: {
-      auto result = ParquetChunkedWriter::Make(file_path, schema);
-      if (!result.ok()) {
-        LOG_ERROR("Failed to open Parquet writer: %s",
-                  result.status().ToString().c_str());
-        return nullptr;
-      }
-      return std::move(result).ValueUnsafe();
-    }
+    case FileFormat::IPC:
+      return IpcChunkedWriter::Make(file_path, schema);
+    case FileFormat::PARQUET:
+      return ParquetChunkedWriter::Make(file_path, schema);
     default:
-      LOG_ERROR("Unsupported format");
-      return nullptr;
+      return arrow::Status::Invalid("Unsupported format");
   }
+}
+
+ChunkedFileWriter::Ptr ChunkedFileWriter::Open(
+    const std::string &file_path, const std::shared_ptr<arrow::Schema> &schema,
+    FileFormat format) {
+  auto writer = OpenChecked(file_path, schema, format);
+  if (!writer.ok()) {
+    LOG_ERROR("Failed to open writer: %s", writer.status().ToString().c_str());
+    return nullptr;
+  }
+  return std::move(writer).ValueOrDie();
 }
 
 }  // namespace zvec

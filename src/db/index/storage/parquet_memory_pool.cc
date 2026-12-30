@@ -68,7 +68,7 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     if (size < 0 || alignment <= 0 || (alignment & (alignment - 1)) || !out) {
       return arrow::Status::Invalid("Invalid Parquet buffer request");
     }
-    if (!size) return arrow::default_memory_pool()->Allocate(0, alignment, out);
+    if (!size) return empty_pool_->Allocate(0, alignment, out);
     alignment = std::max<int64_t>(alignment, arrow::kDefaultBufferAlignment);
     const uint64_t overhead = sizeof(Allocation) + uint64_t(alignment) - 1;
     constexpr auto limit = std::numeric_limits<size_t>::max();
@@ -162,7 +162,7 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
   void Free(uint8_t *ptr, int64_t size, int64_t alignment) override {
     if (!ptr) return;
     if (!size) {
-      arrow::default_memory_pool()->Free(ptr, 0, alignment);
+      empty_pool_->Free(ptr, 0, alignment);
       return;
     }
     const auto allocation = *header(ptr);
@@ -194,6 +194,9 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
   static Allocation *header(uint8_t *ptr) {
     return reinterpret_cast<Allocation *>(ptr - sizeof(Allocation));
   }
+  // Cached empty buffers can be released during static teardown, after
+  // Arrow's backend selection table is gone. Keep the original allocator.
+  arrow::MemoryPool *const empty_pool_ = arrow::default_memory_pool();
   arrow::internal::MemoryPoolStats &stats_ = shared_parquet_pool_stats();
 };
 
@@ -302,12 +305,12 @@ read_managed_parquet_footer(
     ailego::MemoryReservation reservation;
     std::shared_ptr<parquet::FileMetaData> metadata;
   };
-  constexpr size_t kOverhead = 8 * 1024;
-  constexpr size_t kExpansion = 4;
-  if (bytes > (std::numeric_limits<size_t>::max() - kOverhead) / kExpansion) {
+  if (bytes > (std::numeric_limits<size_t>::max() - kParquetFooterOverhead) /
+                  kParquetThriftExpansion) {
     return arrow::Status::CapacityError("Parquet footer is too large");
   }
-  const size_t charge = bytes * kExpansion + kOverhead;
+  const size_t charge =
+      bytes * kParquetThriftExpansion + kParquetFooterOverhead;
   reclaim_parquet_budget(charge);
   auto owner = std::make_shared<Footer>();
   properties.set_footer_read_size(bytes + footer.size());
