@@ -13,7 +13,11 @@
 // limitations under the License.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <type_traits>
+#include <utility>
 
 namespace zvec {
 namespace core {
@@ -22,6 +26,9 @@ namespace core {
  */
 class IndexFilter {
  public:
+  using BatchFilterFunc =
+      std::function<void(const uint64_t *, size_t, uint8_t *)>;
+
   //! Constructor
   IndexFilter() = default;
 
@@ -29,17 +36,13 @@ class IndexFilter {
   IndexFilter(const IndexFilter &rhs) = default;
 
   //! Constructor
-  IndexFilter(IndexFilter &&rhs)
-      : filter_(std::forward<decltype(filter_)>(rhs.filter_)) {}
+  IndexFilter(IndexFilter &&rhs) = default;
 
   //! Copy assignment operator
   IndexFilter &operator=(const IndexFilter &rhs) = default;
 
-  //! Copy assignment operator
-  IndexFilter &operator=(IndexFilter &&rhs) {
-    filter_ = std::forward<decltype(filter_)>(rhs.filter_);
-    return *this;
-  }
+  //! Move assignment operator
+  IndexFilter &operator=(IndexFilter &&rhs) = default;
 
   //! Function call
   bool operator()(uint64_t key) const {
@@ -49,12 +52,38 @@ class IndexFilter {
   //! Set the filter function
   template <typename T>
   void set(T &&func) {
-    filter_ = std::forward<T>(func);
+    // IndexContext forwards an entire filter through this setter.
+    if constexpr (std::is_same_v<std::decay_t<T>, IndexFilter>) {
+      *this = std::forward<T>(func);
+    } else {
+      filter_ = std::forward<T>(func);
+      batch_filter_ = nullptr;
+    }
+  }
+
+  // Optional acceleration for the same predicate installed by set().
+  void set_batch(BatchFilterFunc func) {
+    batch_filter_ = std::move(func);
+  }
+
+  bool has_batch() const {
+    return static_cast<bool>(batch_filter_);
+  }
+
+  void filter_batch(const uint64_t *keys, size_t count, uint8_t *out) const {
+    if (batch_filter_) {
+      batch_filter_(keys, count, out);
+      return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      out[i] = (*this)(keys[i]);
+    }
   }
 
   //! Reset the filter function
   void reset() {
     filter_ = nullptr;
+    batch_filter_ = nullptr;
   }
 
   //! Test if the function is valid
@@ -65,6 +94,7 @@ class IndexFilter {
  private:
   //! Members
   std::function<bool(uint64_t key)> filter_{};
+  BatchFilterFunc batch_filter_{};
 };
 
 }  // namespace core

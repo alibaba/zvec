@@ -19,6 +19,7 @@
 #include "zvec/ailego/internal/platform.h"
 #include "hnsw_rabitq_entity.h"
 #include "hnsw_rabitq_query_entity.h"
+#include "../neighbor_filter_batch.h"
 
 namespace zvec {
 namespace core {
@@ -166,29 +167,22 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
       continue;
     }
 
-    for (uint32_t i = 0; i < size; ++i) {
-      node_id_t node = neighbor_ids[i];
-      EstimateRecord candest;
-      auto *cand_vector = entity_.get_vector(node);
-      ailego_prefetch(cand_vector);
-      get_bin_est(cand_vector, candest, *query_entity);
-
+    auto promising = [&](const EstimateRecord &candest) {
       if (ex_bits_ > 0) {
         // Check preliminary score against current worst full estimate.
-        bool update_knns =
-            (!topk.full()) || candest.low_dist < topk[0].second.est_dist;
-
-        if (update_knns) {
-          // Compute the full estimate if promising.
-          get_full_est(cand_vector, candest, *query_entity);
-        } else {
-          continue;
-        }
-      } else {
-        // ex_bits_ == 0: est_dist is already the best estimate
-        if (topk.full() && candest.est_dist >= topk[0].second.est_dist) {
-          continue;
-        }
+        return !topk.full() || candest.low_dist < topk[0].second.est_dist;
+      }
+      // ex_bits_ == 0: est_dist is already the best estimate
+      return !(topk.full() && candest.est_dist >= topk[0].second.est_dist);
+    };
+    auto visit_neighbor = [&](node_id_t node, const void *cand_vector,
+                              EstimateRecord candest, auto excluded) {
+      if (!promising(candest)) {
+        return;
+      }
+      if (ex_bits_ > 0) {
+        // Compute the full estimate if promising.
+        get_full_est(cand_vector, candest, *query_entity);
       }
       candidates.emplace(node, ResultRecord(candest));
       // update entry_point for next level scan
@@ -196,10 +190,45 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
         *entry_point = node;
         *dist = candest;
       }
-      if (!filter(node)) {
+      if (!excluded()) {
         topk.emplace(node, ResultRecord(candest));
       }
-    }  // end for
+    };
+    if (ctx->filter().has_batch()) {
+      NeighborFilterBatch batch;
+      EstimateRecord estimates[batch.kSize];
+      const void *vectors[batch.kSize];
+      for (uint32_t base = 0; base < size; base += batch.kSize) {
+        const auto n = std::min(batch.kSize, size - base);
+        uint32_t pass = 0;
+        for (uint32_t i = base; i < base + n; ++i) {
+          const auto node = neighbor_ids[i];
+          const auto *vector = entity_.get_vector(node);
+          ailego_prefetch(vector);
+          get_bin_est(vector, estimates[pass], *query_entity);
+          if (promising(estimates[pass])) {
+            vectors[pass] = vector;
+            batch.positions[pass] = i;
+            batch.keys[pass++] = entity.get_key(node);
+          }
+        }
+        batch.filter(ctx->filter(), pass);
+        // Recheck the original binary bound before computing a full estimate.
+        for (uint32_t j = 0; j < pass; ++j) {
+          visit_neighbor(neighbor_ids[batch.positions[j]], vectors[j],
+                         estimates[j], [&] { return batch.excluded[j]; });
+        }
+      }
+    } else {
+      for (uint32_t i = 0; i < size; ++i) {
+        const auto node = neighbor_ids[i];
+        EstimateRecord candest;
+        const auto *vector = entity_.get_vector(node);
+        ailego_prefetch(vector);
+        get_bin_est(vector, candest, *query_entity);
+        visit_neighbor(node, vector, candest, [&] { return filter(node); });
+      }
+    }  // end scalar neighbor loop
   }  // while
 
   return;
@@ -237,10 +266,7 @@ void HnswRabitqQueryAlgorithm::expand_neighbors_by_group(
     VisitFilter &visit = ctx->visit_filter();
     CandidateHeap &candidates = ctx->candidates();
 
-    std::function<bool(node_id_t)> filter = [](node_id_t) { return false; };
-    if (ctx->filter().is_valid()) {
-      filter = [&](node_id_t id) { return ctx->filter()(entity.get_key(id)); };
-    }
+    NeighborFilterBatch batch;
 
     // refill to get enough groups
     candidates.clear();
@@ -289,7 +315,9 @@ void HnswRabitqQueryAlgorithm::expand_neighbors_by_group(
         ailego_prefetch(cand_vector);
         get_full_est(cand_vector, candest, *query_entity);
 
-        if (!filter(node)) {
+        if (!batch.group_excluded(ctx->filter(), i, size, [&](uint32_t j) {
+              return entity.get_key(neighbor_ids[j]);
+            })) {
           std::string group_id = group_by(node);
 
           auto &topk_heap = group_topk_heaps[group_id];

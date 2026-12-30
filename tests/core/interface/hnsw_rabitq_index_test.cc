@@ -31,6 +31,7 @@
 #include "zvec/core/framework/index_holder.h"
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_param_builders.h"
+#include "hnsw_batch_filter_check.h"
 
 namespace zvec::core_interface {
 namespace {
@@ -157,6 +158,11 @@ TEST_P(HnswRabitqIndexTest, EntryScoreMatchesFullEstimate) {
   const auto entry = entity.get_key(entity.entry_point());
   ASSERT_LT(entry, test_case.doc_count);
   const auto &direction = vectors[(entry + 1) % vectors.size()];
+  if (test_case.doc_count > 1) {
+    CheckBatchSearchParity(
+        index, VectorData{DenseVector{vectors[1].data()}},
+        HNSWRabitqQueryParamBuilder().with_topk(10).with_ef_search(32).build());
+  }
 
   auto query_param =
       HNSWRabitqQueryParamBuilder().with_topk(1).with_ef_search(100).build();

@@ -694,6 +694,75 @@ bool DocFilter::is_filtered(uint64_t id) const {
   return false;
 }
 
+void DocFilter::is_filtered_batch(const uint64_t *ids, size_t count,
+                                  uint8_t *out_filtered) const {
+  constexpr size_t kChunk = 64;
+  uint64_t candidates[kChunk];
+  uint8_t positions[kChunk], deleted[kChunk];
+  int64_t rows[kChunk];
+  bool matches[kChunk];
+  const auto &active_del = sealed_deletion_ ? sealed_deletion_ : delete_filter_;
+  std::fill_n(out_filtered, count, 1);
+  for (size_t pos = 0; pos < count; pos += kChunk) {
+    if (has_callback_error_.load(std::memory_order_acquire)) {
+      return;
+    }
+    const size_t n = std::min(count - pos, kChunk);
+    size_t live = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const uint64_t id = ids[pos + i];
+      if (has_static_mask_ && id >= static_mask_.size()) {
+        // Replay this exceptional chunk in order so the first error only
+        // rejects this row and subsequent rows, just like scalar callbacks.
+        IndexFilter::is_filtered_batch(ids + pos, n, out_filtered + pos);
+        live = 0;
+        break;
+      }
+      if (all_filtered_ ||
+          (forward_filter_expr_ && !forward_satisfied_in_bf_ &&
+           !forward_prepared_) ||
+          (per_candidate_active_ && forward_view_ && id >= forward_rows_) ||
+          (has_static_mask_ && !static_mask_.test(id)) ||
+          is_excluded_by_invert(id)) {
+        continue;
+      }
+      positions[live] = i;
+      candidates[live++] = id;
+    }
+    if (!live) {
+      continue;
+    }
+    if (delete_filter_) {
+      active_del->is_filtered_batch(candidates, live, deleted);
+    }
+    size_t pending = 0;
+    for (size_t i = 0; i < live; ++i) {
+      if (delete_filter_ && deleted[i]) {
+        continue;
+      }
+      if (!per_candidate_active_) {
+        out_filtered[pos + positions[i]] = 0;
+      } else if (interpreted_predicate_) {
+        positions[pending] = positions[i];
+        rows[pending++] = static_cast<int64_t>(candidates[i]);
+      } else {
+        auto matched = is_matched_by_forward_filter(candidates[i]);
+        if (!matched.has_value()) {
+          record_callback_error(matched.error());
+          return;
+        }
+        out_filtered[pos + positions[i]] = !matched.value();
+      }
+    }
+    if (pending) {
+      interpreted_predicate_->match_many(rows, pending, matches);
+      for (size_t i = 0; i < pending; ++i) {
+        out_filtered[pos + positions[i]] = !matches[i];
+      }
+    }
+  }
+}
+
 std::optional<std::vector<uint64_t>> DocFilter::get_bf_by_keys_and_update(
     float ratio) {
   if (all_filtered_) {

@@ -31,6 +31,7 @@
 #include <gtest/gtest.h>
 #include <zvec/db/config.h>
 #include "db/common/file_helper.h"
+#include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/group_key_reader.h"
@@ -1949,6 +1950,92 @@ TEST_P(ForwardFilterReadTest, LiteralPredicatesAreEvaluatedOnBothPaths) {
   }
 }
 
+namespace {
+void ExpectBatchParity(const IndexFilter &filter,
+                       const std::vector<uint64_t> &ids) {
+  ASSERT_TRUE(filter.has_fast_batch_filter());
+  std::vector<uint8_t> actual(ids.size(), 2);
+  filter.is_filtered_batch(nullptr, 0, nullptr);
+  filter.is_filtered_batch(ids.data(), ids.size(), actual.data());
+  for (size_t i = 0; i < ids.size(); ++i) {
+    ASSERT_EQ(actual[i], filter.is_filtered(ids[i])) << i << " row " << ids[i];
+  }
+}
+}  // namespace
+
+TEST_P(ForwardFilterReadTest, BatchForwardAndLiveDeletesMatchScalar) {
+  ASSERT_NO_FATAL_FAILURE(create(257));
+  ASSERT_TRUE(segment_->Delete(uint64_t{10003}).ok());
+  ASSERT_NO_FATAL_FAILURE(reopen_persisted());
+  std::vector<uint64_t> ids{3, 3, 7, 256, 1, 0};
+  for (size_t i = 0; i < 257; ++i) {
+    ids.push_back((i * 97) % 257);
+  }
+  auto interpreted =
+      filter({"i32"}, cp::less(cp::field_ref("i32"), cp::literal(int32_t{0})));
+  auto arrow_only =
+      filter({"f32"}, cp::call("is_finite", {cp::field_ref("f32")}));
+  ASSERT_TRUE(interpreted->compute_filter().ok());
+  ASSERT_TRUE(arrow_only->compute_filter().ok());
+  EXPECT_EQ(uses_row_interpreter(*interpreted), GetParam());
+  EXPECT_FALSE(uses_row_interpreter(*arrow_only));
+  auto engine =
+      ProximaEngineHelper::convert_to_engine_filter(interpreted.get());
+  ASSERT_TRUE(engine->has_batch());
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass) {
+      deletes_->mark_deleted(uint64_t{10007});
+    }
+    EXPECT_EQ((*engine)(7), pass != 0);
+    ExpectBatchParity(*interpreted, ids);
+    ExpectBatchParity(*arrow_only, ids);
+    std::vector<uint8_t> flags(ids.size());
+    engine->filter_batch(ids.data(), ids.size(), flags.data());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      EXPECT_EQ(flags[i], (*engine)(ids[i]));
+    }
+    EXPECT_TRUE(interpreted->callback_error().ok());
+    EXPECT_TRUE(arrow_only->callback_error().ok());
+  }
+  if (GetParam()) {
+    ExpectBatchParity(*interpreted, {UINT64_MAX, 257, 1});
+    EXPECT_TRUE(interpreted->callback_error().ok());
+  }
+}
+
+TEST(BatchFilter, ScalarFallbackCopyMoveAndReset) {
+  EasyIndexFilter scalar([](uint64_t id) { return id == 1; });
+  const uint64_t ids[] = {0, 1, 2};
+  uint8_t out[3]{};
+  scalar.is_filtered_batch(ids, 3, out);
+  EXPECT_EQ(out[1], 1);
+  auto engine = ProximaEngineHelper::convert_to_engine_filter(&scalar);
+  ASSERT_FALSE(engine->has_batch());
+  engine->filter_batch(ids, 3, out);
+  EXPECT_EQ(out[1], 1);
+  size_t calls = 0;
+  engine->set_batch([&](const uint64_t *keys, size_t n, uint8_t *flags) {
+    ++calls;
+    scalar.is_filtered_batch(keys, n, flags);
+  });
+  core::IndexFilter copy = *engine;
+  core::IndexFilter moved(std::move(copy));
+  core::IndexFilter target;
+  target = std::move(moved);
+  target.filter_batch(ids, 3, out);
+  EXPECT_EQ(calls, 1u);
+  EXPECT_TRUE(target(1));
+  target.reset();
+  EXPECT_FALSE(target.has_batch());
+  EXPECT_FALSE(target.is_valid());
+  target.filter_batch(ids, 3, out);
+  EXPECT_EQ(out[1], 0);
+  target.set(*engine);
+  EXPECT_TRUE(target.has_batch());
+  target.set([](uint64_t) { return false; });
+  EXPECT_FALSE(target.has_batch());
+}
+
 TEST_P(ForwardFilterReadTest, BitmapRejectsRowsInsertedAfterScan) {
   ASSERT_NO_FATAL_FAILURE(create(24));
   auto info = std::make_shared<sqlengine::QueryInfo>();
@@ -1960,6 +2047,17 @@ TEST_P(ForwardFilterReadTest, BitmapRejectsRowsInsertedAfterScan) {
   auto doc = TestHelper::CreateDoc(24, *schema_);
   doc.set<bool>("flag", false);
   ASSERT_TRUE(segment_->insert(doc).ok());
+  const uint64_t ids[] = {1, 2, 24, 1, 2};
+  const bool first = candidate.is_filtered(1);
+  const bool second = candidate.is_filtered(2);
+  uint8_t flags[5]{};
+  candidate.is_filtered_batch(ids, 5, flags);
+  EXPECT_EQ(flags[0], first);
+  EXPECT_EQ(flags[1], second);
+  EXPECT_EQ(flags[2], 1);
+  EXPECT_EQ(flags[3], 1);
+  EXPECT_EQ(flags[4], 1);
+  EXPECT_EQ(candidate.callback_error().code(), StatusCode::INTERNAL_ERROR);
   EXPECT_TRUE(candidate.is_filtered(24));
   EXPECT_EQ(candidate.callback_error().code(), StatusCode::INTERNAL_ERROR);
 }
@@ -1984,6 +2082,14 @@ TEST_P(ForwardFilterReadTest, ExpressionFailureClearsOnRecompute) {
                            {cp::field_ref("i32"), cp::literal(int32_t{0})});
   auto candidate =
       filter({"i32"}, cp::call("equal", {quotient, cp::literal(int32_t{1})}));
+  ASSERT_TRUE(candidate->compute_filter().ok());
+  const uint64_t ids[] = {2, 4, 6};
+  uint8_t flags[3]{};
+  candidate->is_filtered_batch(ids, 3, flags);
+  EXPECT_EQ(candidate->callback_error().code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_EQ(flags[0], 1);
+  EXPECT_EQ(flags[1], 1);
+  EXPECT_EQ(flags[2], 1);
   ASSERT_TRUE(candidate->compute_filter().ok());
   EXPECT_TRUE(candidate->is_filtered(2));
   EXPECT_EQ(candidate->callback_error().code(), StatusCode::INTERNAL_ERROR);
@@ -2026,6 +2132,17 @@ TEST_P(ForwardFilterReadTest, SealedDeletionMatchesSegmentFilter) {
     EXPECT_EQ(segment_->prepare_forward_read({}, false)->deletion_filter,
               nullptr);  // Only built on request.
     auto expect_parity = [&] {
+      std::vector<uint64_t> ids{2053, UINT64_MAX, 3, 4, 7, 7, 1024, 2052};
+      for (size_t i = 0; i < 135; ++i) {
+        ids.push_back(i);
+      }
+      ExpectBatchParity(*live, ids);
+      ExpectBatchParity(unfiltered, ids);
+      if (state->deletion_filter) {
+        ExpectBatchParity(*state->deletion_filter, ids);
+      }
+      ExpectBatchParity(*deletes_->make_filter(),
+                        {10000, 10003, 10007, 0, UINT64_MAX});
       for (uint64_t row = 0; row < 2053; ++row) {
         const bool deleted = live->is_filtered(row);
         ASSERT_EQ(filtered->is_filtered(row), deleted) << row;
@@ -2338,6 +2455,27 @@ TEST_P(IpcForwardFilterReadTest,
       *schema, {seg}, make_qinfo(false));
   ASSERT_FALSE(ids_res.has_value());
   EXPECT_EQ(ids_res.error().code(), StatusCode::INTERNAL_ERROR);
+
+  auto valid = std::make_shared<OobViewSegment>(
+      tbl, std::vector<uint32_t>{0, 5, 7, 42, 63, 99});
+  for (auto mode : {sqlengine::ForwardFilterMode::kPrecomputed,
+                    sqlengine::ForwardFilterMode::kPerCandidate}) {
+    sqlengine::DocFilter hybrid(
+        valid, make_qinfo(false),
+        std::make_unique<cp::Expression>(
+            cp::greater(cp::field_ref("val"), cp::literal(int32_t{6}))),
+        mode);
+    ASSERT_TRUE(hybrid.compute_filter().ok());
+    std::vector<uint64_t> ids{99, 0, 63, 42, 100, UINT64_MAX, 7};
+    for (int i = 0; i < kRows; ++i) {
+      ids.push_back(i);
+    }
+    ExpectBatchParity(hybrid, ids);
+    EXPECT_TRUE(hybrid.callback_error().ok());
+    EXPECT_FALSE(hybrid.is_filtered(7));
+    EXPECT_TRUE(hybrid.is_filtered(5));
+    EXPECT_TRUE(hybrid.is_filtered(8));
+  }
 
   // DocFilter precomputed IPC compiled predicate & early BF paths must also
   // reject out-of-range inverted candidate IDs.

@@ -60,6 +60,14 @@ class DocFilter : public IndexFilter {
 
   bool is_filtered(uint64_t id) const override;
 
+  bool has_fast_batch_filter() const override {
+    return interpreted_predicate_ || delete_filter_ || has_static_mask_ ||
+           invert_roaring_;
+  }
+
+  void is_filtered_batch(const uint64_t *ids, size_t count,
+                         uint8_t *out_filtered) const override;
+
   // Returns brute-force candidate local row IDs for the caller:
   //   - std::nullopt: run normal index search
   //   - empty vector: no surviving candidates; caller skips underlying index

@@ -41,6 +41,18 @@ class IndexFilter {
    */
   virtual bool is_filtered(uint64_t id) const = 0;
 
+  virtual bool has_fast_batch_filter() const {
+    return false;
+  }
+
+  // One exclusion flag per input ID, in request order.
+  virtual void is_filtered_batch(const uint64_t *ids, size_t count,
+                                 uint8_t *out_filtered) const {
+    for (size_t i = 0; i < count; ++i) {
+      out_filtered[i] = is_filtered(ids[i]);
+    }
+  }
+
   // Collects local offsets `off` in `[0, count)` whose row `base_row + off` is
   // NOT filtered, returning false early as soon as more than `max_live` live
   // rows are found. Returns true when at most `max_live` live rows exist.
