@@ -18,10 +18,12 @@
 #include "db/index/column/fts_column/iterator/fts_candidate_iterator.h"
 #include "db/index/segment/filtering_reader.h"
 #include "db/index/storage/memory_forward_store.h"
+#include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/forward_candidate_filter.h"
 #include "db/sqlengine/executor/native_executor.h"
 #include "db/sqlengine/executor/scalar_scan.h"
 #include "db/sqlengine/executor/segment_planner.h"
+#include "db/sqlengine/executor/topk_candidates.h"
 #include "db/sqlengine/planner/op_register.h"
 #include "db/sqlengine/planner/ops/in_op.h"
 #include "mock_segment.h"
@@ -159,6 +161,136 @@ class QueryBudgetTest : public testing::Test {
   ailego::MemoryLimitPool &pool = ailego::MemoryLimitPool::get_instance();
   size_t baseline{0};
 };
+
+TEST_F(QueryBudgetTest, CandidateGrowthIsChargedAndFailurePreservesHeap) {
+  TopKCandidates heap(64, true, true);
+  EXPECT_EQ(pool.external_used(), baseline);
+  for (int i = 0; i < 16; ++i) heap.offer({0, 0, i, static_cast<float>(i)});
+  const auto held = pool.external_used();
+  EXPECT_EQ(held, baseline + heap.rows().capacity() * sizeof(RankedDoc));
+  {
+    const auto pressure = pool.available();
+    ASSERT_TRUE(pool.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    EXPECT_THROW(heap.offer({0, 0, 16, 16.0f}), std::bad_alloc);
+    EXPECT_EQ(heap.rows().size(), 16u);
+    TopKCandidates small(4, true, true);
+    EXPECT_THROW(small.offer({0, 0, 1, 1.0f}), std::bad_alloc);
+    TopKCandidates mmap(64, true, false);
+    EXPECT_NO_THROW(mmap.offer({0, 0, 1, 1.0f}));
+    EXPECT_EQ(pool.external_used(), held + pressure);
+  }
+  heap.offer({0, 0, 16, 16.0f});
+  heap.finish();
+  EXPECT_EQ(heap.rows().front().row, 16);
+  EXPECT_EQ(pool.external_used(),
+            baseline + heap.rows().capacity() * sizeof(RankedDoc));
+}
+
+class RankedSegment : public MockSegment {
+ public:
+  explicit RankedSegment(bool buffered) : buffered_(buffered) {}
+  bool uses_buffer_storage() const override {
+    return buffered_;
+  }
+  arrow::Result<TablePtr> fetch(const std::vector<std::string> &,
+                                const std::vector<int> &rows) const override {
+    ++fetches;
+    arrow::StringBuilder ids(query_memory_pool());
+    for (int row : rows) {
+      ARROW_RETURN_NOT_OK(ids.Append(std::to_string(row)));
+    }
+    ARROW_ASSIGN_OR_RAISE(auto array, ids.Finish());
+    return arrow::Table::Make(
+        arrow::schema({arrow::field(USER_ID, arrow::utf8())}), {array});
+  }
+  mutable size_t fetches{0};
+
+ private:
+  bool buffered_;
+};
+
+TEST_F(QueryBudgetTest, RankedWorkspaceRefusalsReleaseAndRetry) {
+  auto buffered = std::make_shared<RankedSegment>(true);
+  auto mmap = std::make_shared<RankedSegment>(false);
+  QueryInfo query;
+  constexpr size_t n = 4;
+  query.set_query_topn(n);
+  auto run = [&](const std::vector<Segment::Ptr> &segments) {
+    std::vector<NativeExecutor::RecallTask> tasks(
+        segments.size(), []() -> Result<IndexResults::Ptr> {
+          return std::make_shared<MockIndexResult>(
+              std::vector<idx_t>{0, 1, 2, 3}, std::vector<float>{4, 3, 2, 1});
+        });
+    return NativeExecutor::execute_ranked_tasks(std::move(tasks), segments,
+                                                query, true, nullptr);
+  };
+  auto refuse = [&](const std::vector<Segment::Ptr> &segments,
+                    size_t available) {
+    SCOPED_TRACE(available);
+    const auto pressure = pool.available() - available;
+    ASSERT_TRUE(pool.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    auto denied = run(segments);
+    ASSERT_FALSE(denied);
+    EXPECT_EQ(denied.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(pool.external_used(), baseline + pressure);
+    EXPECT_TRUE(run({mmap}));
+  };
+
+  constexpr size_t rows_scores = n * (sizeof(int) + sizeof(float));
+  constexpr size_t ptrs = n * sizeof(Doc *);
+  refuse({buffered}, rows_scores);
+  EXPECT_EQ(buffered->fetches, 0u);
+  refuse({buffered}, rows_scores + ptrs);
+  EXPECT_EQ(buffered->fetches, 1u);
+
+  // A buffered segment in any position requires a charged global heap.
+  refuse({mmap, buffered}, 0);
+  constexpr size_t heap_and_ptrs = n * sizeof(RankedDoc) + ptrs;
+  refuse({buffered, buffered}, heap_and_ptrs);
+  // RowTargets fit. Segment bucketing needs more than the released heap.
+  refuse({buffered, buffered}, heap_and_ptrs + n * sizeof(RowTarget));
+  EXPECT_EQ(buffered->fetches, 1u);
+  auto single = run({buffered});
+  ASSERT_TRUE(single);
+  EXPECT_EQ(single->size(), n);
+  auto multi = run({mmap, buffered});
+  ASSERT_TRUE(multi);
+  ASSERT_EQ(multi->size(), n);
+  EXPECT_EQ((*multi)[0]->pk(), "0");
+  EXPECT_EQ((*multi)[1]->pk(), "0");
+  EXPECT_EQ((*multi)[2]->pk(), "1");
+  EXPECT_EQ((*multi)[3]->pk(), "1");
+  EXPECT_EQ(pool.external_used(), baseline);
+}
+
+TEST_F(QueryBudgetTest, MaterializerRefusesSortBufferBeforeFetch) {
+  RankedSegment segment(true);
+  QueryInfo query;
+  std::vector<int> rows(4097, 0);
+  rows.front() = 1;
+  Doc doc;
+  std::vector<Doc *> pointers(rows.size(), &doc);
+  {
+    // The permutation fits but the reordered rows do not.
+    const auto pressure = pool.available() - rows.size() * sizeof(size_t);
+    ASSERT_TRUE(pool.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    auto status = DocMaterializer::materialize_single_segment(
+        segment, query, rows, nullptr, pointers.data());
+    EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(segment.fetches, 0u);
+    EXPECT_EQ(pool.external_used(), baseline + pressure);
+  }
+  EXPECT_TRUE(DocMaterializer::materialize_single_segment(
+                  segment, query, rows, nullptr, pointers.data())
+                  .ok());
+  EXPECT_GT(segment.fetches, 1u);
+}
 
 TEST_F(QueryBudgetTest, RequiredKeyRefusalAndRetry) {
   auto segment = std::make_shared<QuerySegment>(true);

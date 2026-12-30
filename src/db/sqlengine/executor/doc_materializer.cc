@@ -30,6 +30,7 @@
 #include "db/index/segment/forward_read_view.h"
 #include "db/sqlengine/common/arrow_status.h"
 #include "db/sqlengine/common/fetch_retry.h"
+#include "db/sqlengine/executor/query_buffer.h"
 
 namespace zvec::sqlengine {
 namespace {
@@ -89,7 +90,7 @@ inline T load_typed(const void *values, int64_t abs_idx) {
 
 Status fill_user_id_from_column(
     const ForwardColumn &col, const std::vector<ForwardColumn::Location> &locs,
-    const std::vector<Doc *> &docs) {
+    Doc *const *docs) {
   if (!col.type() || (col.type()->id() != arrow::Type::STRING &&
                       col.type()->id() != arrow::Type::LARGE_STRING)) {
     return Status::InternalError(
@@ -153,7 +154,7 @@ Status fill_user_id_from_column(
 
 Status fill_doc_id_from_column(const ForwardColumn &col,
                                const std::vector<ForwardColumn::Location> &locs,
-                               const std::vector<Doc *> &docs) {
+                               Doc *const *docs) {
   if (!col.type() || col.type()->id() != arrow::Type::UINT64) {
     return Status::InternalError(
         "Invalid GLOBAL_DOC_ID column type in forward view: ",
@@ -190,8 +191,7 @@ Status fill_doc_id_from_column(const ForwardColumn &col,
 template <typename T>
 Status fill_fixed_field_from_column(
     const ForwardColumn &col, const std::string &name,
-    const std::vector<ForwardColumn::Location> &locs,
-    const std::vector<Doc *> &docs) {
+    const std::vector<ForwardColumn::Location> &locs, Doc *const *docs) {
   const auto &spans = col.spans();
   for (size_t i = 0; i < locs.size(); ++i) {
     const auto &span = spans[static_cast<size_t>(locs[i].chunk_index)];
@@ -206,8 +206,7 @@ Status fill_fixed_field_from_column(
 
 Status fill_binary_field_from_column(
     const ForwardColumn &col, const std::string &name,
-    const std::vector<ForwardColumn::Location> &locs,
-    const std::vector<Doc *> &docs) {
+    const std::vector<ForwardColumn::Location> &locs, Doc *const *docs) {
   const auto &spans = col.spans();
   if (col.layout() == ForwardColumn::Layout::kBinary) {
     for (size_t i = 0; i < locs.size(); ++i) {
@@ -246,8 +245,7 @@ Status fill_binary_field_from_column(
 
 Status fill_bool_field_from_column(
     const ForwardColumn &col, const std::string &name,
-    const std::vector<ForwardColumn::Location> &locs,
-    const std::vector<Doc *> &docs) {
+    const std::vector<ForwardColumn::Location> &locs, Doc *const *docs) {
   const auto &spans = col.spans();
   for (size_t i = 0; i < locs.size(); ++i) {
     const auto &span = spans[static_cast<size_t>(locs[i].chunk_index)];
@@ -264,8 +262,7 @@ Status fill_bool_field_from_column(
 
 Status fill_user_field_from_column(
     const ForwardColumn &col, const FieldSchema &field,
-    const std::vector<ForwardColumn::Location> &locs,
-    const std::vector<Doc *> &docs) {
+    const std::vector<ForwardColumn::Location> &locs, Doc *const *docs) {
   const auto &name = field.name();
   const auto col_type = col.type() ? col.type()->id() : arrow::Type::NA;
   if (col.supports_typed_cpu_reads() &&
@@ -312,7 +309,7 @@ Status fill_user_field_from_column(
   // Arrow Array fallback (ARRAY_* list columns and any non-typed layout):
   // single field-type dispatch per column, zero per-row slice allocations.
   return ConvertArrowChunkRowsToDocPtrs(col.arrays(), field, locs.data(),
-                                        locs.size(), docs.data());
+                                        locs.size(), docs);
 }
 
 // Compute locations once for a group of columns sharing identical chunk
@@ -339,7 +336,7 @@ Status locate_rows_for_column(const ForwardColumn &col,
 Status materialize_scalars_from_view(const ForwardReadView &view,
                                      const QueryInfo &query_info,
                                      const std::vector<int> &rows,
-                                     const std::vector<Doc *> &docs) {
+                                     Doc *const *docs) {
   const auto &selected_cols = query_info.get_selected_scalar_field_names();
   if (static_cast<size_t>(view.num_columns()) != selected_cols.size()) {
     return Status::InternalError("ForwardReadView column count mismatch");
@@ -379,7 +376,7 @@ Status materialize_scalars_from_view(const ForwardReadView &view,
   }
   accumulate_vector_reserve_counts(query_info, &guaranteed_fields,
                                    &partial_nullable_fields);
-  reserve_doc_fields(docs.data(), docs.size(), guaranteed_fields,
+  reserve_doc_fields(docs, rows.size(), guaranteed_fields,
                      partial_nullable_fields);
 
   // Group columns by identical ChunkLayout so each distinct layout locates
@@ -560,7 +557,7 @@ Status materialize_scalars_from_table(const arrow::Table &table,
 Status fetch_and_materialize_scalars_batched(
     const Segment &segment, const std::vector<std::string> &selected_cols,
     const QueryInfo &query_info, const std::vector<int> &rows,
-    const std::vector<Doc *> &docs) {
+    Doc *const *docs) {
   const size_t total = rows.size();
   if (total == 0) {
     return Status::OK();
@@ -572,34 +569,38 @@ Status fetch_and_materialize_scalars_batched(
   // monotonically without extra reordering copies, while preserving the
   // caller's exact output order.
   const std::vector<int> *ordered_rows = &rows;
-  Doc *const *ordered_docs = docs.data();
-  std::vector<int> sorted_rows;
-  std::vector<Doc *> sorted_docs;
+  Doc *const *ordered_docs = docs;
+  const bool buffered = segment.uses_buffer_storage();
+  QueryBuffer<int> sorted_rows(buffered);
+  QueryBuffer<Doc *> sorted_docs(buffered);
   bool sorted_applied = false;
   auto ensure_sorted = [&]() {
     if (sorted_applied || std::is_sorted(rows.begin(), rows.end())) {
       sorted_applied = true;
       return;
     }
-    std::vector<size_t> perm(total);
+    QueryBuffer<size_t> order(buffered, total);
+    auto &perm = order.values;
     std::iota(perm.begin(), perm.end(), 0);
-    std::stable_sort(perm.begin(), perm.end(),
-                     [&](size_t a, size_t b) { return rows[a] < rows[b]; });
+    // Break ties by input position without stable_sort's temporary buffer.
+    std::sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
+      return rows[a] != rows[b] ? rows[a] < rows[b] : a < b;
+    });
     sorted_rows.resize(total);
     sorted_docs.resize(total);
     for (size_t i = 0; i < total; ++i) {
-      sorted_rows[i] = rows[perm[i]];
-      sorted_docs[i] = docs[perm[i]];
+      sorted_rows.values[i] = rows[perm[i]];
+      sorted_docs.values[i] = docs[perm[i]];
     }
-    ordered_rows = &sorted_rows;
-    ordered_docs = sorted_docs.data();
+    ordered_rows = &sorted_rows.values;
+    ordered_docs = sorted_docs.values.data();
     sorted_applied = true;
   };
   if (total > kMaxFetchBatchRows) {
     ensure_sorted();
   }
 
-  std::vector<int> batch_rows;
+  QueryBuffer<int> batch_rows(segment.uses_buffer_storage());
   size_t max_batch_rows = kMaxFetchBatchRows;
   size_t batch_limit = std::min(total, max_batch_rows);
   size_t offset = 0;
@@ -609,10 +610,11 @@ Status fetch_and_materialize_scalars_batched(
     if (offset == 0 && count == total) {
       req_rows = ordered_rows;
     } else {
-      batch_rows.assign(
+      batch_rows.reserve(count);
+      batch_rows.values.assign(
           ordered_rows->begin() + static_cast<std::ptrdiff_t>(offset),
           ordered_rows->begin() + static_cast<std::ptrdiff_t>(offset + count));
-      req_rows = &batch_rows;
+      req_rows = &batch_rows.values;
     }
 
     auto table_res = segment.fetch(selected_cols, *req_rows);
@@ -659,7 +661,7 @@ Status fetch_and_materialize_scalars_batched(
 Status materialize_vectors_for_segment(const Segment &segment,
                                        const QueryInfo &query_info,
                                        const std::vector<int> &rows,
-                                       const std::vector<Doc *> &docs) {
+                                       Doc *const *docs) {
   if (!query_info.is_include_vector()) {
     if (!query_info.selected_vector_fields().empty()) {
       return Status::InternalError(
@@ -692,7 +694,7 @@ Status materialize_vectors_for_segment(const Segment &segment,
 Status materialize_segment_rows(const Segment &segment,
                                 const QueryInfo &query_info,
                                 const std::vector<int> &rows,
-                                const std::vector<Doc *> &docs) {
+                                Doc *const *docs) {
   if (rows.empty()) {
     return Status::OK();
   }
@@ -724,24 +726,25 @@ Status DocMaterializer::materialize_single_segment(const Segment &segment,
                                                    const QueryInfo &query_info,
                                                    const std::vector<int> &rows,
                                                    const float *scores,
-                                                   Doc *const *out_docs) {
+                                                   Doc *const *out_docs) try {
   if (rows.empty()) {
     return Status::OK();
   }
-  std::vector<Doc *> docs(rows.size());
-  for (size_t i = 0; i < rows.size(); ++i) {
-    docs[i] = out_docs[i];
-    if (scores) {
-      docs[i]->set_score(scores[i]);
+  if (scores) {
+    for (size_t i = 0; i < rows.size(); ++i) {
+      out_docs[i]->set_score(scores[i]);
     }
   }
-  return materialize_segment_rows(segment, query_info, rows, docs);
+  return materialize_segment_rows(segment, query_info, rows, out_docs);
+} catch (const QueryBufferAllocationError &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
 Status DocMaterializer::materialize(const std::vector<Segment::Ptr> &segments,
                                     const QueryInfo &query_info,
                                     const std::vector<RowTarget> &targets,
-                                    bool write_scores, Doc *const *out_docs) {
+                                    bool write_scores,
+                                    Doc *const *out_docs) try {
   if (targets.empty()) {
     return Status::OK();
   }
@@ -764,66 +767,84 @@ Status DocMaterializer::materialize(const std::vector<Segment::Ptr> &segments,
     if (first_seg >= segments.size() || !segments[first_seg]) {
       return Status::InternalError("Invalid segment index in materializer");
     }
-    std::vector<int> rows;
-    std::vector<Doc *> docs;
+    const bool buffered = segments[first_seg]->uses_buffer_storage();
+    QueryBuffer<int> rows(buffered);
+    QueryBuffer<Doc *> docs(buffered);
     rows.reserve(targets.size());
     docs.reserve(targets.size());
     for (const auto &t : targets) {
-      rows.push_back(t.row);
-      docs.push_back(out_docs[t.out_idx]);
+      rows.values.push_back(t.row);
+      docs.values.push_back(out_docs[t.out_idx]);
     }
-    return materialize_segment_rows(*segments[first_seg], query_info, rows,
-                                    docs);
+    return materialize_segment_rows(*segments[first_seg], query_info,
+                                    rows.values, docs.values.data());
   }
 
   // Group targets by segment so each segment is accessed once; output order is
   // preserved via direct out_docs[t.out_idx] pointers (no Arrow Take copy).
   constexpr size_t kNoGroup = std::numeric_limits<size_t>::max();
-  std::vector<size_t> seg_to_group(segments.size(), kNoGroup);
+  const bool buffered = any_buffered_segment(segments);
+  QueryBuffer<size_t> seg_to_group(buffered);
+  seg_to_group.reserve(segments.size());
+  seg_to_group.values.assign(segments.size(), kNoGroup);
   struct SegGroup {
     size_t segment;
-    std::vector<int> rows;
-    std::vector<Doc *> docs;
+    size_t count;
+    QueryBuffer<int> rows;
+    QueryBuffer<Doc *> docs;
   };
-  std::vector<SegGroup> groups;
+  QueryBuffer<SegGroup> groups(buffered);
   groups.reserve(std::min(targets.size(), segments.size()));
 
+  // Count first, so each segment's rows and pointers have one allocation.
   for (const auto &t : targets) {
     if (t.segment >= segments.size() || !segments[t.segment]) {
       return Status::InternalError("Invalid segment index in materializer");
     }
-    size_t g = seg_to_group[t.segment];
+    auto &g = seg_to_group.values[t.segment];
     if (g == kNoGroup) {
-      g = groups.size();
-      seg_to_group[t.segment] = g;
-      groups.push_back(SegGroup{t.segment, {}, {}});
+      g = groups.values.size();
+      const bool charge = segments[t.segment]->uses_buffer_storage();
+      groups.values.push_back(SegGroup{t.segment, 0, QueryBuffer<int>(charge),
+                                       QueryBuffer<Doc *>(charge)});
     }
-    groups[g].rows.push_back(t.row);
-    groups[g].docs.push_back(out_docs[t.out_idx]);
+    ++groups.values[g].count;
   }
+  for (auto &group : groups.values) {
+    group.rows.reserve(group.count);
+    group.docs.reserve(group.count);
+  }
+  for (const auto &t : targets) {
+    auto &group = groups.values[seg_to_group.values[t.segment]];
+    group.rows.values.push_back(t.row);
+    group.docs.values.push_back(out_docs[t.out_idx]);
+  }
+  seg_to_group.release();
 
-  for (const auto &group : groups) {
-    auto s = materialize_segment_rows(*segments[group.segment], query_info,
-                                      group.rows, group.docs);
+  for (const auto &group : groups.values) {
+    auto s =
+        materialize_segment_rows(*segments[group.segment], query_info,
+                                 group.rows.values, group.docs.values.data());
     if (!s.ok()) {
       return s;
     }
   }
   return Status::OK();
+} catch (const QueryBufferAllocationError &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
-Status DocMaterializer::materialize_batch_rows(const Segment &segment,
-                                               const QueryInfo &query_info,
-                                               const arrow::RecordBatch &batch,
-                                               uint64_t base_row,
-                                               const uint32_t *rows,
-                                               size_t count, DocPtrList *docs) {
+Status DocMaterializer::materialize_batch_rows(
+    const Segment &segment, const QueryInfo &query_info,
+    const arrow::RecordBatch &batch, uint64_t base_row, const uint32_t *rows,
+    size_t count, DocPtrList *docs) try {
   if (count == 0) {
     return Status::OK();
   }
   const size_t start_idx = docs->size();
   docs->resize(start_idx + count);
-  std::vector<Doc *> batch_docs(count);
+  QueryBuffer<Doc *> pointers(segment.uses_buffer_storage(), count);
+  auto &batch_docs = pointers.values;
   for (size_t i = 0; i < count; ++i) {
     auto doc = std::make_shared<Doc>();
     batch_docs[i] = doc.get();
@@ -923,12 +944,12 @@ Status DocMaterializer::materialize_batch_rows(const Segment &segment,
   }
 
   if (query_info.is_include_vector()) {
-    std::vector<int> local_rows(count);
+    QueryBuffer<int> local_rows(segment.uses_buffer_storage(), count);
     for (size_t i = 0; i < count; ++i) {
-      local_rows[i] = static_cast<int>(base_row + rows[i]);
+      local_rows.values[i] = static_cast<int>(base_row + rows[i]);
     }
-    auto s = materialize_vectors_for_segment(segment, query_info, local_rows,
-                                             batch_docs);
+    auto s = materialize_vectors_for_segment(
+        segment, query_info, local_rows.values, batch_docs.data());
     if (!s.ok()) {
       return s;
     }
@@ -938,11 +959,13 @@ Status DocMaterializer::materialize_batch_rows(const Segment &segment,
         query_info.selected_vector_fields().front().field_name, "]");
   }
   return Status::OK();
+} catch (const QueryBufferAllocationError &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
 Status DocMaterializer::materialize_global_doc_ids(
     const Segment &segment, const std::vector<int> &rows,
-    std::vector<uint64_t> *out_ids) {
+    std::vector<uint64_t> *out_ids) try {
   if (rows.empty()) {
     return Status::OK();
   }
@@ -1001,15 +1024,16 @@ Status DocMaterializer::materialize_global_doc_ids(
     return Status::OK();
   }
 
-  std::vector<int> batch_rows;
+  QueryBuffer<int> batch_rows(segment.uses_buffer_storage());
   for (size_t offset = 0; offset < rows.size(); offset += kMaxFetchBatchRows) {
     const size_t count = std::min(kMaxFetchBatchRows, rows.size() - offset);
     const std::vector<int> *req_rows = &rows;
     if (offset != 0 || count != rows.size()) {
-      batch_rows.assign(
+      batch_rows.reserve(count);
+      batch_rows.values.assign(
           rows.begin() + static_cast<std::ptrdiff_t>(offset),
           rows.begin() + static_cast<std::ptrdiff_t>(offset + count));
-      req_rows = &batch_rows;
+      req_rows = &batch_rows.values;
     }
 
     auto table_res = segment.fetch({GLOBAL_DOC_ID}, *req_rows);
@@ -1051,6 +1075,8 @@ Status DocMaterializer::materialize_global_doc_ids(
     }
   }
   return Status::OK();
+} catch (const QueryBufferAllocationError &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
 }  // namespace zvec::sqlengine

@@ -51,14 +51,14 @@ Status materialize_rows_into_docs(const Segment &segment,
   }
   const size_t start = out_docs->size();
   out_docs->resize(start + rows.size());
-  std::vector<Doc *> ptrs(rows.size());
+  QueryBuffer<Doc *> ptrs(segment.uses_buffer_storage(), rows.size());
   for (size_t i = 0; i < rows.size(); ++i) {
     auto doc = std::make_shared<Doc>();
-    ptrs[i] = doc.get();
+    ptrs.values[i] = doc.get();
     (*out_docs)[start + i] = std::move(doc);
   }
-  return DocMaterializer::materialize_single_segment(segment, query_info, rows,
-                                                     nullptr, ptrs.data());
+  return DocMaterializer::materialize_single_segment(
+      segment, query_info, rows, nullptr, ptrs.values.data());
 }
 
 // Bounded row collector shared across scalar scan paths.
