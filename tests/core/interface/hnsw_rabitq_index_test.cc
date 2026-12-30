@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
@@ -90,6 +91,54 @@ class HnswRabitqIndexTest : public testing::TestWithParam<EntryScoreCase> {
     return std::string("hnsw_rabitq_entry_score_") + GetParam().name;
   }
 };
+
+TEST(HnswRabitqMergeTest, FirstMergeFiltersEachRowOnce) {
+  if (!rabitqlib::cpu::has_avx512_core() && !rabitqlib::cpu::has_avx2() &&
+      !rabitqlib::cpu::has_neon()) {
+    GTEST_SKIP() << "RaBitQ requires AVX2/FMA, AVX512F/BW/DQ, or NEON";
+  }
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  const std::string path = "hnsw_rabitq_merge_filter";
+  auto cleanup =
+      ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path + "*"); });
+  auto flat = FlatIndexParamBuilder()
+                  .with_dimension(kDimension)
+                  .with_data_type(DataType::DT_FP32)
+                  .with_metric_type(MetricType::kL2sq)
+                  .build();
+  auto raw = IndexFactory::CreateAndInitIndex(*flat);
+  ASSERT_EQ(0, raw->open(path + ".flat", {mmap, true}));
+  constexpr uint32_t count = 32;
+  for (uint32_t i = 0; i < count; ++i) {
+    std::vector<float> v(kDimension);
+    v[i] = 1.0f;
+    ASSERT_EQ(0, raw->add({DenseVector{v.data()}}, i));
+  }
+  auto params =
+      HNSWRabitqIndexParamBuilder()
+          .with_dimension(kDimension)
+          .with_data_type(DataType::DT_FP32)
+          .with_metric_type(MetricType::kL2sq)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kRabitq))
+          .with_provider(raw->create_index_provider())
+          .build();
+  auto graph = IndexFactory::CreateAndInitIndex(*params);
+  ASSERT_EQ(0, graph->open(path, {mmap, true}));
+  std::set<uint64_t> seen;
+  size_t calls = 0;
+  IndexFilter filter;
+  filter.set([&](uint64_t key) {
+    ++calls;
+    return !seen.insert(key).second;
+  });
+  ASSERT_EQ(0, graph->merge({raw}, filter));
+  EXPECT_EQ(count, calls);
+  ASSERT_EQ(0, graph->close());
+  ASSERT_EQ(0, graph->open(path, {mmap, false, true}));
+  EXPECT_EQ(count, graph->get_doc_count());
+  EXPECT_EQ(0, graph->close());
+  EXPECT_EQ(0, raw->close());
+}
 
 TEST(HnswRabitqMergeTest, CosineTrainsOnOriginalDimensionAndReopens) {
   if (!rabitqlib::cpu::has_avx512_core() && !rabitqlib::cpu::has_avx2() &&

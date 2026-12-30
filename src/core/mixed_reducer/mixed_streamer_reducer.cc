@@ -272,6 +272,15 @@ int MixedStreamerReducer::feed_streamer_with_reformer_session(
   return 0;
 }
 
+int MixedStreamerReducer::reduce_merged(
+    std::shared_ptr<MergedProviderIndexHolder> holder) {
+  if (state_ != STATE_STREAMER_SET || !holder || target_builder_ || is_sparse_)
+    return IndexError_InvalidArgument;
+  merged_holder_ = std::move(holder);
+  state_ = STATE_FEED;
+  return reduce({});
+}
+
 int MixedStreamerReducer::reduce(const IndexFilter &filter) {
   if (state_ != STATE_FEED) {
     LOG_ERROR("Feed streamers first");
@@ -305,7 +314,7 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
   std::vector<int> add_results(num_of_add_threads_, -1);
   auto add_group = thread_pool_->make_group();
 
-  std::vector<int> read_results(streamers_.size(), -1);
+  std::vector<int> read_results(merged_holder_ ? 1 : streamers_.size(), -1);
   // TODO: use id instead of key
   // When merging into a non-empty target (e.g. reusing one input as base),
   // append new docs after the existing ones instead of overwriting from 0.
@@ -342,18 +351,23 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
       // add_vec(&add_results[i]);
     }
 
-    for (size_t i = 0; i < streamers_.size(); i++) {
-      auto provider = streamers_[i]->create_provider();
-      if (!provider) {
-        LOG_ERROR("Failed to create source provider, index=%zu", i);
-        read_results[i] = IndexError_Runtime;
-        break;
+    if (merged_holder_) {
+      stats_.set_filtered_count(merged_holder_->filtered_count());
+      read_results.front() = read_merged_vec(next_id);
+    } else {
+      for (size_t i = 0; i < streamers_.size(); i++) {
+        auto provider = streamers_[i]->create_provider();
+        if (!provider) {
+          LOG_ERROR("Failed to create source provider, index=%zu", i);
+          read_results[i] = IndexError_Runtime;
+          break;
+        }
+        read_results[i] = read_vec(i, provider, filter, id_offset, &next_id);
+        if (read_results[i] != 0) {
+          break;
+        }
+        id_offset += provider->count();
       }
-      read_results[i] = read_vec(i, provider, filter, id_offset, &next_id);
-      if (read_results[i] != 0) {
-        break;
-      }
-      id_offset += provider->count();
     }
 
     mt_list_.done();
@@ -413,6 +427,26 @@ int MixedStreamerReducer::dump(const IndexDumper::Pointer &dumper) {
   }
 
   return ret;
+}
+
+int MixedStreamerReducer::read_merged_vec(uint32_t next_id) try {
+  IndexHolder::Iterator::Pointer iter;
+  int ret = merged_holder_->create_sequential_iterator(&iter);
+  if (ret != 0) return ret;
+  const size_t size = merged_holder_->element_size();
+  for (; iter->is_valid(); iter->next()) {
+    if (cancelled()) return IndexError_Canceled;
+    const auto *data = static_cast<const uint8_t *>(iter->data());
+    if (iter->status() != 0) return iter->status();
+    if (!data) return IndexError_ReadData;
+    std::vector<uint8_t> bytes(data, data + size);
+    if (!mt_list_.produce(VectorItem(next_id++, std::move(bytes), true))) {
+      return cancelled() ? IndexError_Canceled : IndexError_Runtime;
+    }
+  }
+  return iter->status();
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int MixedStreamerReducer::read_vec(size_t source_streamer_index,
