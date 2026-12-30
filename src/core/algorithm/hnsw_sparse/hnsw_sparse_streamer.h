@@ -45,6 +45,10 @@ class HnswSparseStreamer : public IndexStreamer {
   IndexStreamer::SparseProvider::Pointer create_sparse_provider()
       const override;
 
+  size_t vector_count() const override {
+    return state_ == STATE_OPENED ? entity_.vector_count() : 0;
+  }
+
   int add_impl(uint64_t pkey, const uint32_t sparse_count,
                const uint32_t *sparse_indices, const void *sparse_query,
                const IndexQueryMeta &qmeta, Context::Pointer &context) override;
@@ -112,6 +116,8 @@ class HnswSparseStreamer : public IndexStreamer {
   int open(IndexStorage::Pointer stg) override;
 
   //! Close file
+  int reserve_slots(uint32_t count, bool require_growth = false) override;
+
   int close() override;
 
   //! flush file
@@ -216,6 +222,7 @@ class HnswSparseStreamer : public IndexStreamer {
   bool check_crc_enabled_{false};
   bool filter_same_key_{false};
   bool get_vector_enabled_{false};
+  bool use_id_map_{true};
   bool force_padding_topk_enabled_{false};
 
   //! avoid add vector while dumping index

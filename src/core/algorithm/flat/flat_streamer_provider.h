@@ -36,10 +36,7 @@ class FlatStreamerProvider : public StorageBackedIndexProvider,
   //! Constructor
   FlatStreamerProvider(const FlatStreamer<BATCH_SIZE> *owner,
                        bool budget_workspace)
-      : StorageBackedIndexProvider(budget_workspace) {
-    total_vector_count_ = owner->entity().vector_count();
-    owner_ = owner;
-  }
+      : StorageBackedIndexProvider(budget_workspace), owner_(owner) {}
 
   bool budget_workspace() const override {
     return StorageBackedIndexProvider::budget_workspace();
@@ -50,12 +47,18 @@ class FlatStreamerProvider : public StorageBackedIndexProvider,
     return owner_->is_open() ? owner_->entity().creater_iterator() : nullptr;
   }
 
+  IndexProvider::Iterator::Pointer create_slot_iterator() override {
+    return owner_->is_open() ? owner_->entity().creater_iterator(true)
+                             : nullptr;
+  }
+
   int create_sequential_iterator(IndexHolder::Iterator::Pointer *iter) override
       try {
     if (!iter) return IndexError_InvalidArgument;
     if (!owner_->is_open()) return IndexError_NoReady;
     auto candidate = owner_->entity().create_iterator_or_throw();
     if (!candidate) return IndexError_Runtime;
+    if (candidate->status() != 0) return candidate->status();
     *iter = std::move(candidate);
     return 0;
   } catch (const std::bad_alloc &) {
@@ -73,7 +76,11 @@ class FlatStreamerProvider : public StorageBackedIndexProvider,
 
   //! Retrieve count of vectors
   size_t count() const override {
-    return total_vector_count_;
+    return owner_->is_open() ? owner_->entity().live_count() : 0;
+  }
+
+  size_t slot_count() const override {
+    return owner_->is_open() ? owner_->entity().slot_count() : 0;
   }
 
   //! Retrieve dimension of vector
@@ -132,7 +139,6 @@ class FlatStreamerProvider : public StorageBackedIndexProvider,
  private:
   //! Members
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
-  uint32_t total_vector_count_{0};
 };
 
 }  // namespace core

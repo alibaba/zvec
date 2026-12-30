@@ -15,7 +15,7 @@
 #include <memory>
 #include <unordered_map>
 #include <turbo/quantizer/quantizer.h>
-#include <zvec/ailego/buffer/budgeted_allocator.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_searcher.h>
 #include "utility/legacy_read_buffer.h"
@@ -76,6 +76,8 @@ class FlatSearcher : public IndexSearcher {
     keys_block_.reset();
     keys_segment_.reset();
     key_id_mapping_.reset();
+    slot_positions_ = ailego::ConditionalBudgetedVector<uint32_t>{
+        ailego::ConditionalBudgetedAllocator<uint32_t>{false}};
     return 0;
   }
 
@@ -142,6 +144,16 @@ class FlatSearcher : public IndexSearcher {
   //! Retrieve block size of data read
   uint32_t read_block_size() const {
     return read_block_size_;
+  }
+
+  // Physical slots include gaps. Feature rows are stored compactly in slot
+  // order.
+  size_t slot_count() const {
+    return slot_positions_.empty() ? key_count() : slot_positions_.back();
+  }
+
+  size_t slot_position(size_t row) const {
+    return slot_positions_.empty() ? row : slot_positions_[row];
   }
 
   // Retrieve index id via primary key, distinguishing missing keys from read
@@ -245,6 +257,8 @@ class FlatSearcher : public IndexSearcher {
   }
 
   //! Members
+  ailego::ConditionalBudgetedVector<uint32_t> slot_positions_{
+      ailego::ConditionalBudgetedAllocator<uint32_t>{false}};
   IndexStorage::Segment::Pointer keys_segment_;
   IndexStorage::MemoryBlock keys_block_{};
   std::shared_ptr<KeyIdMap> key_id_mapping_;

@@ -478,14 +478,14 @@ class IndexRunner : public IndexModule {
     return IndexError_NotImplemented;
   }
 
-  //! Add a vector into index
+  //! Insert an external key. Writable streamers require the ID map enabled.
   virtual int add_impl(uint64_t /*key*/, const void * /*query*/,
                        const IndexQueryMeta & /*qmeta*/,
                        Context::Pointer & /*context*/) {
     return IndexError_NotImplemented;
   }
 
-  //! Add a vector with id into index
+  //! Write a physical row. Writable streamers require the ID map disabled.
   virtual int add_with_id_impl(uint32_t /*id*/, const void * /*query*/,
                                const IndexQueryMeta & /*qmeta*/,
                                Context::Pointer & /*context*/) {
@@ -563,7 +563,7 @@ class IndexRunner : public IndexModule {
     return IndexError_NotImplemented;
   }
 
-  //! Add a vector into index with dense and sparse inputs
+  //! Insert a sparse vector by external key with the ID map enabled.
   virtual int add_impl(uint64_t /* pkey */, const uint32_t /* sparse_count*/,
                        const uint32_t * /* sparse_indices */,
                        const void * /* sparse_query */,
@@ -572,7 +572,7 @@ class IndexRunner : public IndexModule {
     return IndexError_NotImplemented;
   }
 
-  //! Add a vector with id into index
+  //! Write a sparse vector by physical row with the ID map disabled.
   virtual int add_with_id_impl(uint32_t /* id */,
                                const uint32_t /* sparse_count*/,
                                const uint32_t * /* sparse_indices */,

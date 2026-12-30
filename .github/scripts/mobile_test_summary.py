@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 REQUIRED_DISKANN_COUNTS: dict[str, int] = {
-    "diskann_mobile_compat_test": 10,
+    "diskann_mobile_compat_test": 11,
     "diskann_mobile_collection_test": 4,
 }
 

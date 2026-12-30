@@ -18,7 +18,9 @@
 #include <ailego/pattern/defer.h>
 #include <ailego/utility/memory_helper.h>
 #include <zvec/core/interface/constants.h>
+#include "algorithm/hnsw_rabitq/rabitq_converter.h"
 #include "algorithm/hnsw_rabitq/rabitq_reformer.h"
+#include "utility/streamer_key_mode.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/ailego/logger/logger.h"
 #include "hnsw_rabitq_algorithm.h"
@@ -48,7 +50,9 @@ HnswRabitqStreamer::~HnswRabitqStreamer() {
 int HnswRabitqStreamer::init(const IndexMeta &imeta,
                              const ailego::Params &params) {
   meta_ = imeta;
-  meta_.set_streamer("HnswRabitqStreamer", HnswRabitqEntity::kRevision, params);
+  use_id_map_ = SetStreamerKeyMode(&meta_, "HnswRabitqStreamer",
+                                   HnswRabitqEntity::kRevision, params,
+                                   PARAM_HNSW_RABITQ_STREAMER_USE_ID_MAP);
 
   params.get(PARAM_HNSW_RABITQ_STREAMER_MAX_INDEX_SIZE, &max_index_size_);
 
@@ -84,7 +88,6 @@ int HnswRabitqStreamer::init(const IndexMeta &imeta,
   params.get(PARAM_HNSW_RABITQ_STREAMER_MIN_NEIGHBOR_COUNT, &min_neighbor_cnt_);
   params.get(PARAM_HNSW_RABITQ_STREAMER_FORCE_PADDING_RESULT_ENABLE,
              &force_padding_topk_enabled_);
-  params.get(PARAM_HNSW_RABITQ_STREAMER_USE_ID_MAP, &use_id_map_);
   entity_.set_use_key_info_map(use_id_map_);
 
   params.get(PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT, &docs_soft_limit_);
@@ -206,6 +209,7 @@ int HnswRabitqStreamer::init(const IndexMeta &imeta,
   entity_.set_filter_same_key(filter_same_key_);
   entity_.set_get_vector(get_vector_enabled_);
   entity_.set_min_neighbor_cnt(min_neighbor_cnt_);
+  entity_.set_docs_hard_limit(docs_hard_limit_);
 
   int ret = entity_.init(docs_hard_limit_);
   if (ret != 0) {
@@ -246,6 +250,8 @@ int HnswRabitqStreamer::cleanup() {
   }
 
   LOG_INFO("HnswRabitqStreamer cleanup");
+  training_storage_.reset();
+  query_alg_.reset();
 
   meta_.clear();
   metric_.reset();
@@ -288,8 +294,26 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
     return IndexError_NoReady;
   }
 
-  // try to load reformer
-  if (reformer_ == nullptr) {
+  IndexMeta index_meta;
+  bool new_index;
+  const int meta_error =
+      ReadStreamerMeta(stg.get(), PARAM_HNSW_RABITQ_STREAMER_USE_ID_MAP,
+                       use_id_map_, &index_meta, &new_index);
+  if (meta_error != 0) return meta_error;
+
+  meta_.mutable_attributes()->erase(kPendingModel);
+  if (new_index ? !reformer_ : NeedsTraining(index_meta)) {
+    if (!new_index) {
+      const auto &params = index_meta.streamer_params();
+      const auto bits = params.get_as_uint32(PARAM_RABITQ_TOTAL_BITS);
+      if (bits && bits != entity_.ex_bits() + 1u) return IndexError_Mismatch;
+      meta_.set_streamer(index_meta.streamer_name(),
+                         index_meta.streamer_revision(), params);
+    }
+    reformer_.reset();
+    training_storage_ = stg;
+    meta_.mutable_attributes()->set(kPendingModel, true);
+  } else if (!reformer_) {
     reformer_ = std::make_shared<RabitqReformer>();
     ailego::Params reformer_params;
     reformer_params.set(PARAM_RABITQ_METRIC_NAME, meta_.metric_name());
@@ -323,7 +347,7 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
   uses_buffer_pool_ = uses_buffer_pool;
 
   // Verify ex_bits consistency to avoid quantized data layout mismatch
-  if (reformer_->ex_bits() != entity_.ex_bits()) {
+  if (reformer_ && reformer_->ex_bits() != entity_.ex_bits()) {
     LOG_ERROR(
         "ex_bits mismatch between reformer(%zu) and entity(%zu). "
         "Reformer and entity must use the same total_bits configuration",
@@ -331,18 +355,13 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
     return IndexError_Mismatch;
   }
 
-  IndexMeta index_meta;
-  ret = entity_.get_index_meta(&index_meta);
-  if (ret == IndexError_NoExist) {
+  if (new_index) {
     // Set IndexMeta for the new index
     ret = entity_.set_index_meta(meta_);
     if (ret != 0) {
       LOG_ERROR("Failed to set index meta for %s", IndexError::What(ret));
       return ret;
     }
-  } else if (ret != 0) {
-    LOG_ERROR("Failed to get index meta for %s", IndexError::What(ret));
-    return ret;
   } else {
     if (index_meta.dimension() != meta_.dimension() ||
         index_meta.element_size() != meta_.element_size() ||
@@ -412,9 +431,41 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
   state_ = STATE_OPENED;
   magic_ = IndexContext::GenerateMagic();
 
-  query_alg_ = HnswRabitqQueryAlgorithm::UPointer(new HnswRabitqQueryAlgorithm(
-      entity_, reformer_->num_clusters(), reformer_->rabitq_metric_type()));
+  if (reformer_) {
+    query_alg_ = std::make_unique<HnswRabitqQueryAlgorithm>(
+        entity_, reformer_->num_clusters(), reformer_->rabitq_metric_type());
+  }
 
+  return 0;
+}
+
+int HnswRabitqStreamer::train(IndexHolder::Pointer holder) {
+  std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
+  if (!training_storage_ || !provider_ || state_ != STATE_OPENED)
+    return IndexError_NoReady;
+  RabitqConverter converter;
+  int ret = converter.init(meta_, meta_.streamer_params());
+  if (ret != 0) return ret;
+  ret = converter.train(std::move(holder));
+  if (ret != 0) return ret;
+  IndexReformer::Pointer result;
+  ret = converter.to_reformer(&result);
+  if (ret != 0) return ret;
+  auto model = std::dynamic_pointer_cast<RabitqReformer>(result);
+  if (!model || model->ex_bits() != entity_.ex_bits())
+    return IndexError_Mismatch;
+  auto query = std::make_unique<HnswRabitqQueryAlgorithm>(
+      entity_, model->num_clusters(), model->rabitq_metric_type());
+  ret = model->dump(training_storage_);
+  if (ret != 0) return ret;
+  auto trained = meta_;
+  trained.mutable_attributes()->erase(kPendingModel);
+  ret = entity_.set_index_meta(trained);
+  if (ret != 0) return ret;
+  meta_ = std::move(trained);
+  reformer_ = std::move(model);
+  query_alg_ = std::move(query);
+  training_storage_.reset();
   return 0;
 }
 
@@ -432,6 +483,7 @@ int HnswRabitqStreamer::close() {
     return ret;
   }
   uses_buffer_pool_ = false;
+  training_storage_.reset();
   state_ = STATE_INITED;
 
   return 0;
@@ -456,6 +508,7 @@ int HnswRabitqStreamer::dump(const IndexDumper::Pointer &dumper) {
     LOG_ERROR("Failed to serialize meta into dumper.");
     return ret;
   }
+  if (!reformer_) return entity_.dump(dumper);
   ret = reformer_->dump(dumper);
   if (ret != 0) {
     LOG_ERROR("Failed to dump reformer into dumper.");
@@ -501,9 +554,9 @@ IndexStreamer::Context::Pointer HnswRabitqStreamer::create_context() const {
   if (meta_.streamer_params().get(PARAM_HNSW_RABITQ_STREAMER_ESTIMATE_DOC_COUNT,
                                   &estimate_doc_count)) {
     LOG_DEBUG("HnswRabitqStreamer doc_count[%zu] estimate[%zu]",
-              (size_t)entity_.doc_cnt(), (size_t)estimate_doc_count);
+              (size_t)entity->doc_cnt(), (size_t)estimate_doc_count);
   }
-  ctx->check_need_adjuct_ctx(std::max(entity_.doc_cnt(), estimate_doc_count));
+  ctx->check_need_adjuct_ctx(std::max(entity->doc_cnt(), estimate_doc_count));
 
   return Context::Pointer(ctx);
 }
@@ -542,6 +595,9 @@ int HnswRabitqStreamer::update_context(HnswRabitqContext *ctx) const {
 int HnswRabitqStreamer::add_with_id_impl(
     uint32_t id, const void *query, const IndexQueryMeta &qmeta,
     IndexStreamer::Context::Pointer &context) {
+  if (!reformer_) return IndexError_NoReady;
+  if (use_id_map_) return IndexError_Unsupported;
+  if (id == kInvalidNodeId) return IndexError_InvalidArgument;
   if (!provider_) {
     LOG_ERROR("Provider is nullptr, cannot add vector");
     return IndexError_InvalidArgument;
@@ -565,19 +621,10 @@ int HnswRabitqStreamer::add_with_id_impl(
     }
   }
 
-  if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
-    if (entity_.doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %zu exceed [%s]",
-                static_cast<size_t>(entity_.doc_cnt()),
-                PARAM_HNSW_RABITQ_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %zu exceed [%s]",
-               static_cast<size_t>(entity_.doc_cnt()),
-               PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_.slot_count();
+  if (ailego_unlikely(id >= slots && slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed [%s]", slots,
+             PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -589,7 +636,7 @@ int HnswRabitqStreamer::add_with_id_impl(
   ctx->clear();
   ctx->update_dist_caculator_distance(add_distance_, add_batch_distance_);
   ctx->reset_query(query);
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
   ctx->set_provider(provider_);
 
   if (metric_->support_train()) {
@@ -638,6 +685,10 @@ int HnswRabitqStreamer::add_with_id_impl(
 int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
                                  const IndexQueryMeta &qmeta,
                                  IndexStreamer::Context::Pointer &context) {
+  if (!reformer_) return IndexError_NoReady;
+  if (!use_id_map_) return IndexError_Unsupported;
+  if (pkey == kInvalidKey) return IndexError_InvalidArgument;
+
   if (!provider_) {
     LOG_ERROR("Provider is nullptr, cannot add vector");
     return IndexError_InvalidArgument;
@@ -661,19 +712,10 @@ int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
     }
   }
 
-  if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
-    if (entity_.doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %zu exceed [%s]",
-                static_cast<size_t>(entity_.doc_cnt()),
-                PARAM_HNSW_RABITQ_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %zu exceed [%s]",
-               static_cast<size_t>(entity_.doc_cnt()),
-               PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_.slot_count();
+  if (ailego_unlikely(slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed [%s]", slots,
+             PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -685,7 +727,7 @@ int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
   ctx->clear();
   ctx->update_dist_caculator_distance(add_distance_, add_batch_distance_);
   ctx->reset_query(query);
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
   ctx->set_provider(provider_);
 
   if (metric_->support_train()) {
@@ -746,6 +788,10 @@ int HnswRabitqStreamer::search_impl(
   if (ailego_unlikely(ret != 0)) {
     return ret;
   }
+  if (!reformer_) {
+    if (context) context->reset();
+    return 0;
+  }
   HnswRabitqContext *ctx = dynamic_cast<HnswRabitqContext *>(context.get());
   ailego_do_if_false(ctx) {
     LOG_ERROR("Cast context to HnswRabitqContext failed");
@@ -794,7 +840,7 @@ int HnswRabitqStreamer::search_impl(
 
 void HnswRabitqStreamer::print_debug_info() {
   for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
-    if (entity_.get_key(id) == kInvalidKey) {
+    if (!entity_.contains_node(id)) {
       continue;
     }
     Neighbors neighbours = entity_.get_neighbors(0, id);
@@ -827,6 +873,10 @@ int HnswRabitqStreamer::search_bf_impl(
   if (ailego_unlikely(ret != 0)) {
     return ret;
   }
+  if (!reformer_) {
+    if (context) context->reset();
+    return 0;
+  }
   HnswRabitqContext *ctx = dynamic_cast<HnswRabitqContext *>(context.get());
   ailego_do_if_false(ctx) {
     LOG_ERROR("Cast context to HnswRabitqContext failed");
@@ -850,10 +900,6 @@ int HnswRabitqStreamer::search_bf_impl(
       return IndexError_InvalidArgument;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_.get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       HnswRabitqQueryEntity entity;
       ret = reformer_->transform_to_entity(query, &entity);
@@ -865,15 +911,16 @@ int HnswRabitqStreamer::search_bf_impl(
       ctx->group_topk_heaps().clear();
 
       for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
-        if (entity_.get_key(id) == kInvalidKey) {
-          continue;
-        }
+        key_t key;
+        const int key_status = entity_.read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
 
-        if (!ctx->filter().is_valid() || !ctx->filter()(entity_.get_key(id))) {
+        if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
           EstimateRecord dist;
           query_alg_->get_full_est(id, dist, entity);
 
-          std::string group_id = group_by(id);
+          std::string group_id = ctx->group_by()(key);
 
           auto &topk_heap = ctx->group_topk_heaps()[group_id];
           if (topk_heap.empty()) {
@@ -896,10 +943,11 @@ int HnswRabitqStreamer::search_bf_impl(
       ctx->reset_query(query);
       ctx->topk_heap().clear();
       for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
-        if (entity_.get_key(id) == kInvalidKey) {
-          continue;
-        }
-        if (!ctx->filter().is_valid() || !ctx->filter()(entity_.get_key(id))) {
+        key_t key;
+        const int key_status = entity_.read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
+        if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
           EstimateRecord dist;
           query_alg_->get_full_est(id, dist, entity);
           ctx->topk_heap().emplace(id, dist);
@@ -931,6 +979,10 @@ int HnswRabitqStreamer::search_bf_by_p_keys_impl(
     return IndexError_InvalidArgument;
   }
 
+  if (!reformer_) {
+    if (context) context->reset();
+    return 0;
+  }
   HnswRabitqContext *ctx = dynamic_cast<HnswRabitqContext *>(context.get());
   ailego_do_if_false(ctx) {
     LOG_ERROR("Cast context to HnswRabitqContext failed");
@@ -954,10 +1006,6 @@ int HnswRabitqStreamer::search_bf_by_p_keys_impl(
       return IndexError_InvalidArgument;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_.get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       HnswRabitqQueryEntity entity;
       ret = reformer_->transform_to_entity(query, &entity);
@@ -970,20 +1018,22 @@ int HnswRabitqStreamer::search_bf_by_p_keys_impl(
 
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
-        if (!ctx->filter().is_valid() || !ctx->filter()(pk)) {
-          node_id_t id = entity_.get_id(pk);
-          if (id != kInvalidNodeId) {
-            EstimateRecord dist;
-            query_alg_->get_full_est(id, dist, entity);
-            std::string group_id = group_by(id);
-
-            auto &topk_heap = ctx->group_topk_heaps()[group_id];
-            if (topk_heap.empty()) {
-              topk_heap.limit(ctx->group_topk());
-            }
-            topk_heap.emplace(id, dist);
-          }
+        node_id_t id;
+        const int key_status = entity_.get_id(pk, &id);
+        if (key_status != 0) return key_status;
+        if (id == kInvalidNodeId ||
+            (ctx->filter().is_valid() && ctx->filter()(pk))) {
+          continue;
         }
+        EstimateRecord dist;
+        query_alg_->get_full_est(id, dist, entity);
+        std::string group_id = ctx->group_by()(pk);
+
+        auto &topk_heap = ctx->group_topk_heaps()[group_id];
+        if (topk_heap.empty()) {
+          topk_heap.limit(ctx->group_topk());
+        }
+        topk_heap.emplace(id, dist);
       }
       ctx->topk_to_result(q);
       query = static_cast<const char *>(query) + qmeta.element_size();
@@ -1000,14 +1050,16 @@ int HnswRabitqStreamer::search_bf_by_p_keys_impl(
       ctx->topk_heap().clear();
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         key_t pk = p_keys[q][idx];
-        if (!ctx->filter().is_valid() || !ctx->filter()(pk)) {
-          node_id_t id = entity_.get_id(pk);
-          if (id != kInvalidNodeId) {
-            EstimateRecord dist;
-            query_alg_->get_full_est(id, dist, entity);
-            ctx->topk_heap().emplace(id, dist);
-          }
+        node_id_t id;
+        const int key_status = entity_.get_id(pk, &id);
+        if (key_status != 0) return key_status;
+        if (id == kInvalidNodeId ||
+            (ctx->filter().is_valid() && ctx->filter()(pk))) {
+          continue;
         }
+        EstimateRecord dist;
+        query_alg_->get_full_est(id, dist, entity);
+        ctx->topk_heap().emplace(id, dist);
       }
       ctx->topk_to_result(q);
       query = static_cast<const char *>(query) + qmeta.element_size();
@@ -1021,6 +1073,14 @@ int HnswRabitqStreamer::search_bf_by_p_keys_impl(
   return 0;
 }
 
+
+int HnswRabitqStreamer::reserve_slots(uint32_t count, bool require_growth) {
+  if (state_ != STATE_OPENED) return IndexError_NoReady;
+  if (!shared_mutex_.try_lock_shared()) return IndexError_Unsupported;
+  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
+  if (count == 0) return require_growth ? IndexError_InvalidArgument : 0;
+  return entity_.add_vector_with_id(0, count - 1, nullptr, require_growth);
+}
 
 }  // namespace core
 }  // namespace zvec

@@ -27,6 +27,8 @@ namespace core {
  */
 class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
  public:
+  size_t slot_count() const override;
+
   //! Constructor
   IVFBuilder();
 

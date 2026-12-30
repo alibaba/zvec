@@ -134,11 +134,21 @@ int DiskAnnStreamer::open(IndexStorage::Pointer storage) {
 
   auto start_time = ailego::Monotime::MilliSeconds();
 
-  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &meta_);
+  IndexMeta persisted;
+  int ret = IndexHelper::DeserializeFromStorage(storage.get(), &persisted);
   if (ret != 0) {
     LOG_ERROR("Failed to deserialize meta from storage");
     return ret;
   }
+  if (persisted.attributes().has(kNullDocumentSlots)) {
+    ret = ValidateNullDocumentRange(persisted, meta_, "DiskAnnBuilder");
+    if (ret != 0) return ret;
+    meta_ = std::move(persisted);
+    loaded = true;
+    state_ = STATE_LOADED;
+    return 0;
+  }
+  meta_ = std::move(persisted);
 
   ret = entity_.load(meta_, storage);
   if (ret != 0) {
@@ -261,6 +271,10 @@ int DiskAnnStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
     LOG_ERROR("Open DiskAnnStreamer before searching");
     return IndexError_NoReady;
   }
+  if (!diskann_indexer_) {
+    if (context) context->reset();
+    return 0;
+  }
   if (ailego_unlikely(!query || !context)) {
     LOG_ERROR("The context is not created by this searcher");
     return IndexError_Mismatch;
@@ -319,6 +333,10 @@ int DiskAnnStreamer::search_bf_impl(const void *query,
   if (ailego_unlikely(state_ != STATE_LOADED)) {
     LOG_ERROR("Open DiskAnnStreamer before searching");
     return IndexError_NoReady;
+  }
+  if (!diskann_indexer_) {
+    if (context) context->reset();
+    return 0;
   }
   if (ailego_unlikely(!query || !context)) {
     LOG_ERROR("The context is not created by this searcher");
@@ -379,6 +397,10 @@ int DiskAnnStreamer::search_bf_by_p_keys_impl(
   if (ailego_unlikely(state_ != STATE_LOADED)) {
     LOG_ERROR("Open DiskAnnStreamer before searching");
     return IndexError_NoReady;
+  }
+  if (!diskann_indexer_) {
+    if (context) context->reset();
+    return 0;
   }
   if (ailego_unlikely(!query || !context)) {
     LOG_ERROR("The context is not created by this searcher");
@@ -447,6 +469,7 @@ int DiskAnnStreamer::get_vector(uint64_t key, Context::Pointer &context,
     LOG_ERROR("Open DiskAnnStreamer before fetching vectors");
     return fail(IndexError_NoReady);
   }
+  if (!diskann_indexer_) return fail(IndexError_NoExist);
   if (!context) {
     LOG_ERROR("Invalid context for get_vector");
     return fail(IndexError_Mismatch);
@@ -479,6 +502,29 @@ const void *DiskAnnStreamer::get_vector_by_id(uint32_t /*id*/) const {
   // a const void* access requires sector I/O via create_context
   // Return nullptr to indicate this path is not supported.
   return nullptr;
+}
+
+int DiskAnnStreamer::get_vector_by_key(uint64_t key,
+                                       IndexStorage::MemoryBlock &block) const {
+  if (state_ != STATE_LOADED) {
+    LOG_ERROR("Open DiskAnnStreamer before fetching vectors");
+    return IndexError_NoReady;
+  }
+  if (!diskann_indexer_) return IndexError_NoExist;
+  // Dense document IDs retain their direct-access path. Nullable fields may
+  // have nonconsecutive keys after a builder compacts its physical vectors.
+  if (key < entity_.doc_cnt() && entity_.slot_count() == entity_.doc_cnt()) {
+    const auto id = static_cast<diskann_id_t>(key);
+    diskann_key_t stored_key;
+    const int ret = entity_.read_key(id, &stored_key);
+    if (ret != 0) return ret;
+    if (stored_key == key) return get_vector_by_id(id, block);
+  }
+  diskann_id_t id;
+  const int ret = diskann_indexer_->find_id(key, &id);
+  if (ret != 0) return ret;
+  if (id == kInvalidId) return IndexError_NoExist;
+  return get_vector_by_id(id, block);
 }
 
 int DiskAnnStreamer::get_vector_by_id(const uint32_t id,
@@ -524,6 +570,9 @@ IndexSearcher::Provider::Pointer DiskAnnStreamer::create_provider() const {
     LOG_ERROR("Load the index first before creating a provider");
     return nullptr;
   }
+  if (!diskann_indexer_)
+    return std::make_shared<DiskAnnIndexProvider>(
+        meta_, nullptr, nullptr, nullptr, "DiskAnnStreamer", false);
   const DiskAnnEntity::Pointer entity = entity_.clone();
   if (!entity) {
     LOG_ERROR("Failed to clone DiskAnn entity for provider");
@@ -552,6 +601,7 @@ int DiskAnnStreamer::create_context_with_status(Context::Pointer &context) const
     LOG_ERROR("Open DiskAnnStreamer before creating a context");
     return IndexError_NoReady;
   }
+  if (!diskann_indexer_) return IndexError_NoReady;
   const DiskAnnEntity::Pointer search_ctx_entity = entity_.clone();
   if (!search_ctx_entity) {
     LOG_ERROR("Failed to create search context entity");

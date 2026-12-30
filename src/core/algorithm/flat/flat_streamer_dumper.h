@@ -27,14 +27,16 @@ class FlatStreamerDumper {
  public:
   typedef std::unique_ptr<FlatStreamerDumper> Pointer;
 
-  FlatStreamerDumper(const FlatStreamer<BATCH_SIZE> *owner) {
-    owner_ = owner;
-    dump_size_ = 0;
-  }
+  explicit FlatStreamerDumper(const FlatStreamer<BATCH_SIZE> *owner)
+      : owner_(owner),
+        slot_positions_(ailego::ConditionalBudgetedAllocator<uint32_t>{
+            owner->entity().uses_buffer_pool()}) {}
 
   int dump(const IndexDumper::Pointer &dumper) try {
     ailego::ElapsedTime stamp;
 
+    slot_positions_.clear();
+    emitted_count_ = 0;
     std::vector<uint64_t> keys;
     if (owner_->meta().major_order() == IndexMeta::MO_COLUMN) {
       int error_code = this->write_column_index(dumper.get(), &keys);
@@ -58,6 +60,17 @@ class FlatStreamerDumper {
       return error_code;
     }
 
+    const size_t total_slots = owner_->entity().slot_count();
+    if (keys.size() != total_slots) {
+      if (slot_positions_.empty()) {
+        slot_positions_.resize(keys.size());
+        std::iota(slot_positions_.begin(), slot_positions_.end(), uint32_t{0});
+      }
+      slot_positions_.push_back(static_cast<uint32_t>(total_slots));
+      error_code = WriteFlatArray(*dumper, FLAT_SEGMENT_SLOTS_SEG_ID,
+                                  slot_positions_, &dump_size_);
+      if (error_code != 0) return error_code;
+    }
     error_code = IndexHelper::SerializeToDumper(owner_->meta(), dumper.get());
     if (error_code != 0) {
       return error_code;
@@ -90,35 +103,28 @@ class FlatStreamerDumper {
 
   template <typename Emit>
   int for_each_live_row(FlatStreamerEntity::Iterator &iter, Emit &&emit) {
-    uint32_t cached_segment_id = 0;
-    uint32_t cached_block_index = 0;
-    bool has_cached_deletion_map = false;
-    DeletionMap cached_deletion_map{};
     for (; iter.is_valid(); iter.next()) {
       const uint64_t key = iter.key();
       if (iter.status() != 0) return iter.status();
-      if (key == kInvalidKey) continue;
       const uint32_t seg_id = iter.segment_id();
       const uint32_t blk_idx = iter.block_index();
       const uint32_t slot = iter.slot();
-      if (!has_cached_deletion_map || seg_id != cached_segment_id ||
-          blk_idx != cached_block_index) {
-        const int del_status = owner_->entity().get_block_deletion_map_value(
-            seg_id, blk_idx, &cached_deletion_map);
-        if (del_status != 0) return del_status;
-        cached_segment_id = seg_id;
-        cached_block_index = blk_idx;
-        has_cached_deletion_map = true;
-      }
-      if (cached_deletion_map.test(slot)) continue;
-      bool live = false;
-      const int live_status = owner_->entity().is_authoritative_slot(
-          seg_id, blk_idx, slot, key, &live);
-      if (live_status != 0) return live_status;
-      if (!live) continue;
+      if (!owner_->entity().is_authoritative_slot(seg_id, blk_idx, slot, key))
+        continue;
       const void *data = iter.data();
       if (iter.status() != 0) return iter.status();
       if (!data) return IndexError_ReadData;
+      const uint32_t position =
+          owner_->entity().slot_position(seg_id, blk_idx, slot);
+      if (position != emitted_count_ || !slot_positions_.empty()) {
+        if (slot_positions_.empty()) {
+          slot_positions_.resize(emitted_count_);
+          std::iota(slot_positions_.begin(), slot_positions_.end(),
+                    uint32_t{0});
+        }
+        slot_positions_.push_back(position);
+      }
+      ++emitted_count_;
       const int emit_status = emit(key, data);
       if (emit_status != 0) return emit_status;
     }
@@ -290,6 +296,8 @@ class FlatStreamerDumper {
  private:
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   size_t dump_size_{0};
+  size_t emitted_count_{0};
+  ailego::ConditionalBudgetedVector<uint32_t> slot_positions_;
 };
 
 }  // namespace core

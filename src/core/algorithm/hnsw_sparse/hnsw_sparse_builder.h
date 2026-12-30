@@ -52,6 +52,10 @@ class HnswSparseBuilder : public IndexBuilder {
             const uint64_t *sparse_indptr, const uint32_t *sparse_indices,
             const void *sparse_data) override;
 
+  size_t slot_count() const override {
+    return entity_.doc_cnt();
+  }
+
   //! Dump index into storage
   int dump(const IndexDumper::Pointer &dumper) override;
 

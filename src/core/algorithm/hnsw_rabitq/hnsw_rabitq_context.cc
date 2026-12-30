@@ -259,18 +259,15 @@ int HnswRabitqContext::update_context(ContextType type, const IndexMeta &meta,
   return 0;
 }
 
-void HnswRabitqContext::fill_random_to_topk_full() {
-  static std::mt19937 mt(
+int HnswRabitqContext::pad_search_results(
+    const std::function<EstimateRecord(const void *)> &estimate) {
+  if (!force_padding_topk_) return 0;
+  if (topk_heap_.full() || topk_heap_.size() >= entity_->doc_cnt()) return 0;
+  static thread_local std::mt19937 mt(
       std::chrono::system_clock::now().time_since_epoch().count());
   std::uniform_int_distribution<node_id_t> dt(0, entity_->doc_cnt() - 1);
   std::function<node_id_t()> gen;
   node_id_t seqid;
-  std::function<bool(node_id_t)> myfilter = [](node_id_t) { return false; };
-  if (this->filter().is_valid()) {
-    myfilter = [&](node_id_t id) {
-      return this->filter()(entity_->get_key(id));
-    };
-  }
 
   if (topk_heap_.limit() < entity_->doc_cnt() / 2) {
     gen = [&]() { return dt(mt); };
@@ -285,12 +282,19 @@ void HnswRabitqContext::fill_random_to_topk_full() {
 
   for (size_t i = 0; !topk_heap_.full() && i < entity_->doc_cnt(); ++i) {
     const auto id = gen();
-    if (!visit_filter_.visited(id) && !myfilter(id)) {
+    if (visit_filter_.visited(id)) continue;
+    key_t key;
+    const int status = entity_->read_key(id, &key);
+    if (status != 0) return status;
+    if (key != kInvalidKey && (!filter().is_valid() || !filter()(key))) {
       visit_filter_.set_visited(id);
-      topk_heap_.emplace(id, dc().dist(id));
+      IndexStorage::MemoryBlock block;
+      const int ret = entity_->get_vector(id, block);
+      if (ret != 0) return ret;
+      topk_heap_.emplace(id, estimate(block.data()));
     }
   }
-  return;
+  return 0;
 }
 
 }  // namespace core

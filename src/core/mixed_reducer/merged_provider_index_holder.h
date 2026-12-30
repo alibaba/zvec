@@ -20,6 +20,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
@@ -36,6 +37,28 @@ namespace turbo {
 class Quantizer;
 }  // namespace turbo
 namespace core {
+
+// Document filters see the row position, including NULLs. Native filters
+// use the stored key of each value.
+struct MergeSlot {
+  enum class Input { kDocumentSlots, kNativeSlots, kNativeValues };
+
+  uint64_t key{};
+  uint64_t filter_id{};
+  bool is_null{};
+
+  template <typename Iterator>
+  int read(const Iterator &iter, size_t ordinal, uint64_t base, Input input) {
+    key = iter.key();
+    if (const int ret = iter.status(); ret != 0) return ret;
+    is_null = input != Input::kNativeValues && key == UINT64_MAX;
+    const uint64_t id =
+        input == Input::kDocumentSlots || is_null ? ordinal : key;
+    if (id > UINT64_MAX - base) return IndexError_Overflow;
+    filter_id = base + id;
+    return 0;
+  }
+};
 
 /*! A multi-pass holder that presents multiple source providers as one dense
  *  sequence. Ordinal readers fetch source rows on demand.
@@ -171,6 +194,8 @@ class MergedProviderIndexHolder final : public IndexHolder,
     FilterBlockDir filter_blocks{};
     // Exclusive merged end. Consecutive keys use the unfiltered rank.
     size_t output_end{0};
+    size_t output_slot_base{0};
+    bool has_retained_nulls{false};
     uint64_t first_key{0};
     // 128-bit digest of the planned (ordinal, key) sequence used to detect key
     // or row-order changes across ordinal-map rebuilds and sequential passes.
@@ -192,7 +217,8 @@ class MergedProviderIndexHolder final : public IndexHolder,
                             std::vector<Source> sources,
                             ailego::MemoryReservation source_memory = {},
                             bool prefer_ordinal_reads = false,
-                            bool budget_memory = true);
+                            bool budget_memory = true,
+                            std::optional<uint32_t> output_base = std::nullopt);
 
   //! Scan source keys once, cache the filter decisions and calculate count.
   int init(const IndexFilter &filter, std::atomic<bool> *stop_flag = nullptr);
@@ -215,6 +241,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
     return budget_memory_;
   }
 
+  bool keep(size_t source_index, size_t ordinal) const;
   size_t filtered_count() const;
   int status() const;
 
@@ -235,7 +262,8 @@ class MergedProviderIndexHolder final : public IndexHolder,
   int create_source_iterator(size_t source_index,
                              const IndexProvider::Pointer &provider,
                              IndexProvider::Iterator::Pointer *out_iter);
-  bool keep(size_t source_index, size_t ordinal) const;
+  int validate_source_keys(size_t source_index,
+                           const IndexProvider::Pointer &provider);
   bool source_session_active(size_t source_index) const;
   bool canceled() const;
   void set_status(int status);
@@ -249,6 +277,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   bool initialized_{false};
   bool prefer_ordinal_reads_{false};
   bool budget_memory_{true};
+  std::optional<uint32_t> output_base_;
   std::mutex ordinal_mutex_;
   // Weak reference lets concurrent live readers share one OrdinalMap while
   // releasing the key table as soon as the last reader is destroyed.

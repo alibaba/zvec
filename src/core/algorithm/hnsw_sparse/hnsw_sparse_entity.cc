@@ -148,12 +148,12 @@ int64_t HnswSparseEntity::dump_segments(
 
   //! Dump vectors
   int64_t sparse_vector_meta_size =
-      dump_sparse_vector_meta(dumper, n2o_mapping);
+      dump_sparse_vector_meta(dumper, keys, n2o_mapping);
   if (sparse_vector_meta_size < 0) {
     return sparse_vector_meta_size;
   }
 
-  int64_t sparse_vecs_size = dump_sparse_vector(dumper, n2o_mapping);
+  int64_t sparse_vecs_size = dump_sparse_vector(dumper, keys, n2o_mapping);
   if (sparse_vecs_size < 0) {
     return sparse_vecs_size;
   }
@@ -188,24 +188,23 @@ int64_t HnswSparseEntity::dump_segments(
 
 
 int64_t HnswSparseEntity::dump_sparse_vector_meta(
-    const IndexDumper::Pointer &dumper,
+    const IndexDumper::Pointer &dumper, const key_t *keys,
     const std::vector<node_id_t> &reorder_mapping) const {
-  const void *data = nullptr;
   uint32_t crc = 0U;
   size_t dump_size = 0UL;
 
   uint64_t sparse_data_offset = 0UL;
-  uint64_t sparse_data_len = 0UL;
 
   //! dump vectors
   for (node_id_t id = 0; id < doc_cnt(); ++id) {
-    data = get_vector_meta(reorder_mapping.empty() ? id : reorder_mapping[id]);
-    if (ailego_unlikely(!data)) {
-      return IndexError_ReadData;
+    uint64_t sparse_data_len = 0;
+    if (keys[id] != kInvalidKey) {
+      const auto *data = static_cast<const char *>(
+          get_vector_meta(reorder_mapping.empty() ? id : reorder_mapping[id]));
+      if (!data) return IndexError_ReadData;
+      sparse_data_len =
+          *reinterpret_cast<const uint32_t *>(data + sizeof(uint64_t));
     }
-
-    const char *data_ptr = reinterpret_cast<const char *>(data);
-    sparse_data_len = *((uint32_t *)(data_ptr + sizeof(uint64_t)));
 
     size_t len = dumper->write(&sparse_data_offset, sizeof(uint64_t));
     if (len != sizeof(uint64_t)) {
@@ -241,7 +240,7 @@ int64_t HnswSparseEntity::dump_sparse_vector_meta(
 }
 
 int64_t HnswSparseEntity::dump_sparse_vector(
-    const IndexDumper::Pointer &dumper,
+    const IndexDumper::Pointer &dumper, const key_t *keys,
     const std::vector<node_id_t> &reorder_mapping) const {
   uint32_t crc = 0U;
   size_t data_size = 0UL;
@@ -253,6 +252,7 @@ int64_t HnswSparseEntity::dump_sparse_vector(
 
   //! dump vectors
   for (node_id_t id = 0; id < doc_cnt(); ++id) {
+    if (keys[id] == kInvalidKey) continue;
     data = get_vector_meta(reorder_mapping.empty() ? id : reorder_mapping[id]);
     if (ailego_unlikely(!data)) {
       return IndexError_ReadData;

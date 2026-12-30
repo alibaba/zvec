@@ -118,20 +118,8 @@ static inline int FlatSearch(const uint32_t *sparse_count,
       if (ctx->fetch_vector()) {
         for (auto &group_doc : group_result) {
           for (auto &doc : *group_doc.mutable_docs()) {
-            node_id_t id = entity->get_id(doc.key());
-            if (id != kInvalidNodeId) {
-              IndexSparseDocument sparse_doc;
-              IndexStorage::MemoryBlock vec_block;
-              entity->get_sparse_vector(id, vec_block);
-              const void *sparse_data = vec_block.data();
-              if (sparse_data != nullptr) {
-                SparseUtility::ReverseSparseFormat(sparse_data, sparse_doc,
-                                                   entity->sparse_unit_size());
-              }
-              // Reconstruct doc with sparse vector data
-              doc = IndexDocument(doc.key(), doc.score(), id, nullptr,
-                                  sparse_doc);
-            }
+            ret = FlatSparseContext::fetch_result_vector(entity, &doc);
+            if (ret != 0) return ret;
           }
         }
       }
@@ -159,7 +147,8 @@ static inline int FlatSearch(const uint32_t *sparse_count,
         return ret;
       }
 
-      ctx->topk_to_result(q);
+      ret = ctx->topk_to_result(q);
+      if (ret != 0) return ret;
 
       sparse_indices_tmp += sparse_count[q];
       sparse_query_tmp = reinterpret_cast<const char *>(sparse_query_tmp) +

@@ -37,6 +37,9 @@ inline const std::string PARAM_DISKANN_BUILDER_TRAIN_SAMPLE_RATIO(
 inline const std::string PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM(
     "zvec.diskann.builder.max_pq_chunk_num");
 
+// Set on builders that map document IDs to postings.
+inline const std::string PARAM_DISKANN_SEARCHER_DOCUMENT_IDS(
+    "zvec.diskann.searcher.document_ids");
 inline const std::string PARAM_DISKANN_SEARCHER_LIST_SIZE(
     "zvec.diskann.searcher.list_size");
 inline const std::string PARAM_DISKANN_SEARCHER_CACHE_NODE_NUM(

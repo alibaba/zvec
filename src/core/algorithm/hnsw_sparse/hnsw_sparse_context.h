@@ -131,6 +131,8 @@ class HnswSparseContext : public IndexContext {
     }
   }
 
+  int pad_search_results();
+
   inline void topk_to_result() {
     return topk_to_result(0);
   }
@@ -156,10 +158,6 @@ class HnswSparseContext : public IndexContext {
   }
 
   inline void topk_to_single_result(uint32_t idx) {
-    if (force_padding_topk_ && !topk_heap_.full() &&
-        topk_heap_.size() < entity_->doc_cnt()) {
-      this->fill_random_to_topk_full();
-    }
     if (ailego_unlikely(topk_heap_.size() == 0)) {
       return;
     }
@@ -188,10 +186,11 @@ class HnswSparseContext : public IndexContext {
                                              entity_->sparse_unit_size());
         }
 
-        results_[idx].emplace_back(entity_->get_key(id), score, id,
+        results_[idx].emplace_back(entity_->key_of_existing_node(id), score, id,
                                    std::move(meta_block), sparse_doc);
       } else {
-        results_[idx].emplace_back(entity_->get_key(id), score, id);
+        results_[idx].emplace_back(entity_->key_of_existing_node(id), score,
+                                   id);
       }
     }
 
@@ -262,11 +261,11 @@ class HnswSparseContext : public IndexContext {
                                                entity_->sparse_unit_size());
           }
           group_results_[idx][i].mutable_docs()->emplace_back(
-              entity_->get_key(id), score, id, std::move(meta_block),
-              sparse_doc);
+              entity_->key_of_existing_node(id), score, id,
+              std::move(meta_block), sparse_doc);
         } else {
           group_results_[idx][i].mutable_docs()->emplace_back(
-              entity_->get_key(id), score, id);
+              entity_->key_of_existing_node(id), score, id);
         }
       }
     }
@@ -491,9 +490,6 @@ class HnswSparseContext : public IndexContext {
   }
 
  private:
-  // Filling random nodes if topk not full
-  void fill_random_to_topk_full();
-
   constexpr static uint32_t kTriggerReserveCnt = 4096UL;
   constexpr static uint32_t kMinReserveDocCnt = 4096UL;
   constexpr static uint32_t kMaxReserveDocCnt = 128 * 1024UL;
