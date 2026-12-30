@@ -114,7 +114,6 @@ Status FtsIndexer::open(const FieldSchemaPtrList &fts_fields, bool create,
     if (!term_freq_cf) {
       // $TF is removed first when sealing; this field cannot accept writes.
       indexer->reset_side_cfs();
-      has_sealed_field_ = true;
     }
     indexers_[name] = indexer;
   }
@@ -125,6 +124,17 @@ Status FtsIndexer::open(const FieldSchemaPtrList &fts_fields, bool create,
 fts::FtsColumnIndexerPtr FtsIndexer::get(const std::string &field_name) const {
   auto it = indexers_.find(field_name);
   return it != indexers_.end() ? it->second : nullptr;
+}
+
+Status FtsIndexer::prepare_wal_replay() {
+  if (!requires_writer_switch()) return Status::OK();
+  // A legacy writer can replay the same WAL into every field, including
+  // those whose postings were still entirely Roaring when sealing stopped.
+  for (const auto &[name, indexer] : indexers_) {
+    auto ret = indexer->prepare_legacy_replay();
+    if (!ret) return ret.error();
+  }
+  return Status::OK();
 }
 
 Status FtsIndexer::flush() {
@@ -260,6 +270,12 @@ Status FtsIndexer::remove_field_indexer(const std::string &field_name) {
           field_name.c_str(), rs.ToString().c_str());
       return Status::InternalError("delete total_tokens key failed");
     }
+    rs = fts_ctx_->db_->Delete(fts_ctx_->write_opts_, stat_cf,
+                               fts::make_seal_state_key(field_name));
+    if (!rs.ok()) {
+      return Status::InternalError("delete seal state failed for ", field_name,
+                                   " ", rs.ToString());
+    }
   }
 
   return Status::OK();
@@ -317,7 +333,6 @@ Status FtsIndexer::seal(const std::string &field_name) {
 
   // Drop $TF first: its absence identifies completed conversion on recovery.
   indexer->reset_side_cfs();
-  has_sealed_field_ = true;
   for (const auto &suffix : {kFtsTfSuffix, kFtsMaxTfSuffix, kFtsDocLenSuffix}) {
     if (auto status = fts_ctx_->drop_cf(field_name + suffix); !status.ok()) {
       return status;
@@ -328,6 +343,8 @@ Status FtsIndexer::seal(const std::string &field_name) {
 }
 
 Status FtsIndexer::seal_all() {
+  if (before_seal_for_test) before_seal_for_test(*fts_ctx_);
+
   // Flush all indexers first.
   for (const auto &[name, indexer] : indexers_) {
     auto ret = indexer->flush();
@@ -350,7 +367,6 @@ Status FtsIndexer::seal_all() {
   // and any failure must stop cleanup, preserving the recovery invariant.
   for (const auto &[name, indexer] : indexers_) {
     indexer->reset_side_cfs();
-    has_sealed_field_ = true;
   }
   for (const auto &[name, _] : indexers_) {
     for (const auto &suffix :

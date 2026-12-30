@@ -365,7 +365,7 @@ class SegmentImpl : public Segment,
   bool requires_writer_switch_unsafe() const {
     return frozen_ ||
            (invert_indexers_ && invert_indexers_->has_sealed_column()) ||
-           (fts_indexer_ && fts_indexer_->has_sealed_field());
+           (fts_indexer_ && fts_indexer_->requires_writer_switch());
   }
 
   // Helper functions for Open()
@@ -6382,6 +6382,10 @@ Status SegmentImpl::recover() {
   bool wal_has_write = false;
   for (bool replay : {false, true}) {
     if (replay) {
+      if (wal_has_write && fts_indexer_) {
+        auto s = fts_indexer_->prepare_wal_replay();
+        if (!s.ok()) return recovery_error(0, s);
+      }
       if (wal_has_write && !memory_store_ &&
           !collection_schema_->vector_fields().empty()) {
         // After validation, reclaim the previous writer's unpublished indexes
