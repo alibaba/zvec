@@ -134,7 +134,7 @@ class SegmentImpl : public Segment,
  public:
   using Ptr = std::shared_ptr<SegmentImpl>;
 
-  class SegmentIndexFilter : public IndexFilter {
+  class SegmentIndexFilter final : public DeletionFilter {
    public:
     SegmentIndexFilter(const DeleteStore::Ptr &delete_store,
                        SegmentImpl::Ptr impl)
@@ -282,7 +282,7 @@ class SegmentImpl : public Segment,
       const std::string &field_name, const fts::FtsAstNode &ast,
       const fts::FtsQueryParams &params) override;
 
-  const IndexFilter::Ptr get_filter() override;
+  DeletionFilter::Ptr get_filter() override;
 
   IndexFilter::Ptr get_snapshot_filter() override;
 
@@ -653,7 +653,7 @@ class SegmentImpl : public Segment,
       quant_vector_indexers_;
 
   // index filter
-  IndexFilter::Ptr filter_;
+  DeletionFilter::Ptr filter_;
   SegmentDeleteRange delete_range_;
 
   std::string path_;
@@ -2656,7 +2656,17 @@ IndexFilter::Ptr SegmentImpl::get_snapshot_filter() {
   return filter_;
 }
 
-const IndexFilter::Ptr SegmentImpl::get_filter() {
+Segment::DeletionFilter::Ptr Segment::prepare_deletion_filter() {
+  auto live = get_filter();
+  if (!live) return nullptr;
+  auto state = prepare_forward_read({}, true);
+  if (state.ok() && state->deletion_filter) {
+    return std::move(state->deletion_filter);
+  }
+  return live;
+}
+
+Segment::DeletionFilter::Ptr SegmentImpl::get_filter() {
   if (delete_store_->empty()) {
     return nullptr;
   }

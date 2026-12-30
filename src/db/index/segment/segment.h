@@ -50,14 +50,17 @@ class Segment {
  public:
   using Ptr = std::shared_ptr<Segment>;
 
-  // A sealed segment has immutable global ID bounds, but shares the live
-  // delete bitmap with writers. A clean range must be rechecked after recall.
+  // Evaluates live deletions by segment-local row ID. Only immutable views
+  // with validated ID bounds can prove the range clean.
   class DeletionFilter : public IndexFilter {
    public:
     using Ptr = std::shared_ptr<DeletionFilter>;
     // True when no retained row is deleted. Tombstones for rows removed
     // during compaction can still fall inside the sealed segment's range.
-    virtual bool range_is_clean() const = 0;
+    // Recheck after recall if this was used to skip row checks.
+    virtual bool range_is_clean() const {
+      return false;
+    }
   };
 
   // How one query reads forward columns. A null view selects locked
@@ -318,7 +321,11 @@ class Segment {
 
   // Returned filter is evaluated with segment-local row IDs. It translates the
   // local row ID to a global doc ID before consulting the delete store.
-  virtual const IndexFilter::Ptr get_filter() = 0;
+  virtual DeletionFilter::Ptr get_filter() = 0;
+
+  // Use when forward preparation did not already supply a deletion filter.
+  // Prefer the owning IPC view and fall back to the live segment lookup.
+  DeletionFilter::Ptr prepare_deletion_filter();
 
   // Only for a read-only collection after WAL recovery. The bitmap and
   // segment rows must remain fixed for the lifetime of the returned filter.

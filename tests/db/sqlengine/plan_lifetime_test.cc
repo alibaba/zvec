@@ -587,7 +587,7 @@ TEST(PlanLifetimeTest, ConcurrentFirstDeleteObservedByDocFilterAndUnfiltered) {
     seg->remove_writing_forward_block();
     ASSERT_EQ(seg->get_filter(), nullptr);
 
-    // Construct DocFilter BEFORE any deletion exists (delete_filter_ == null).
+    // Construct DocFilter before the first deletion.
     auto qinfo = std::make_shared<QueryInfo>();
     qinfo->add_forward_filter_schema_ptr("age", schema.get_field("age"));
     DocFilter df(
@@ -597,10 +597,8 @@ TEST(PlanLifetimeTest, ConcurrentFirstDeleteObservedByDocFilterAndUnfiltered) {
                                           arrow::compute::literal(int32_t{0}))),
         ForwardFilterMode::kPrecomputed);
 
-    // Inject the first delete right after planning observes get_filter() ==
-    // nullptr (leaving doc_filter == nullptr) and before recall executes,
-    // exercising the unfiltered concurrent-first-delete check through the
-    // public SQLEngine/NativeExecutor::execute() entry point.
+    // Inject the first deletion between planning and the unfiltered recall.
+    // Without a predicate there is no DocFilter to refresh the deletion state.
     class FirstDeleteAfterPlanningSegment final : public MockSegment {
      public:
       FirstDeleteAfterPlanningSegment(Segment::Ptr inner,
@@ -616,17 +614,13 @@ TEST(PlanLifetimeTest, ConcurrentFirstDeleteObservedByDocFilterAndUnfiltered) {
       uint64_t doc_count_snapshot() const override {
         return inner_->doc_count_snapshot();
       }
-      const IndexFilter::Ptr get_filter() override {
-        if (++get_filter_calls_ == 1) {
-          auto filter = inner_->get_filter();
-          EXPECT_EQ(filter, nullptr);
-          deletes_->mark_deleted(3);
-          return nullptr;
-        }
+      DeletionFilter::Ptr get_filter() override {
         return inner_->get_filter();
       }
       CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
           const std::string &field_name) const override {
+        EXPECT_EQ(inner_->get_filter(), nullptr);
+        deletes_->mark_deleted(3);
         return inner_->get_combined_vector_indexer(field_name);
       }
       arrow::Result<ForwardReadState> prepare_forward_read(
@@ -643,8 +637,6 @@ TEST(PlanLifetimeTest, ConcurrentFirstDeleteObservedByDocFilterAndUnfiltered) {
                                         int segment_doc_id) const override {
         return inner_->fetch(columns, segment_doc_id);
       }
-
-      size_t get_filter_calls_{0};
 
      private:
       Segment::Ptr inner_;
@@ -666,7 +658,7 @@ TEST(PlanLifetimeTest, ConcurrentFirstDeleteObservedByDocFilterAndUnfiltered) {
     auto vec_res = engine->execute(std::make_shared<CollectionSchema>(schema),
                                    vec_query, {wrapped_seg});
     ASSERT_TRUE(vec_res.has_value()) << vec_res.error().message();
-    EXPECT_GE(wrapped_seg->get_filter_calls_, 2u);
+    ASSERT_TRUE(deletes->is_deleted(3));
     ASSERT_EQ(vec_res.value().size(), 9u);
     for (const auto &doc : vec_res.value()) {
       EXPECT_NE(doc->pk(), "pk_3");
@@ -1325,7 +1317,7 @@ TEST(PlanLifetimeTest, DocFilterBfFallbackBacksOffOnArrowCapacityError) {
     size_t capacity_error_threshold{32};
     size_t payload_padding_bytes{1024 * 1024};
 
-    const IndexFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_filter() override {
       return nullptr;
     }
 
@@ -1549,7 +1541,7 @@ TEST(PlanLifetimeTest, HybridInvertedForwardFilterToleratesConcurrentInsert) {
 
 class NullScanSegment : public MockSegment {
  public:
-  class DummyFilter : public IndexFilter {
+  class DummyFilter : public Segment::DeletionFilter {
    public:
     bool is_filtered(uint64_t /*id*/) const override {
       return false;
@@ -1569,7 +1561,7 @@ class NullScanSegment : public MockSegment {
     return nullptr;
   }
 
-  const IndexFilter::Ptr get_filter() override {
+  DeletionFilter::Ptr get_filter() override {
     ++filter_calls;
     if (fail_on_second_scan_only && filter_calls >= 2) {
       return std::make_shared<DummyFilter>();
@@ -4174,7 +4166,7 @@ TEST(PlanLifetimeTest,
     mutable std::atomic<int> fetch_calls{0};
     mutable std::atomic<size_t> fetched_rows{0};
 
-    const IndexFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_filter() override {
       return nullptr;
     }
 
@@ -4434,7 +4426,7 @@ TEST(PlanLifetimeTest, InvertArrowFallbackExponentialRampAndByteBudgetCap) {
 
     mutable std::vector<size_t> fetch_sizes;
 
-    const IndexFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_filter() override {
       return nullptr;
     }
 
@@ -4913,7 +4905,7 @@ TEST(PlanLifetimeTest,
     mutable std::atomic<int> vec_indexer_calls{0};
     mutable std::atomic<int> doc_count_calls{0};
 
-    const IndexFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_filter() override {
       return nullptr;
     }
 
@@ -5049,7 +5041,7 @@ TEST(PlanLifetimeTest, SegmentPlannerAndMultiBatchArrowBindReuse) {
 
       mutable std::atomic<int> filter_fetches{0};
 
-      const IndexFilter::Ptr get_filter() override {
+      DeletionFilter::Ptr get_filter() override {
         return nullptr;
       }
 
@@ -5680,7 +5672,7 @@ TEST(PlanLifetimeTest, DocFilterOutOfBitmapAndInvertedMaxId) {
   //   is excluded cleanly with no callback error (concurrent insert parity).
   // - Pure forward (no invert_cond): deleted out-of-bitmap row is excluded
   //   cleanly, while live out-of-bitmap row records an INTERNAL_ERROR.
-  class SingleRowDelFilter : public IndexFilter {
+  class SingleRowDelFilter : public Segment::DeletionFilter {
    public:
     explicit SingleRowDelFilter(uint64_t deleted_row)
         : deleted_row_(deleted_row) {}
@@ -5695,7 +5687,7 @@ TEST(PlanLifetimeTest, DocFilterOutOfBitmapAndInvertedMaxId) {
   class FixedScanSegment : public MockSegment {
    public:
     FixedScanSegment(int rows, InvertedColumnIndexer::Ptr inv,
-                     IndexFilter::Ptr del)
+                     DeletionFilter::Ptr del)
         : rows_(rows), inv_(std::move(inv)), del_(std::move(del)) {}
 
     uint64_t doc_count_snapshot() const override {
@@ -5707,7 +5699,7 @@ TEST(PlanLifetimeTest, DocFilterOutOfBitmapAndInvertedMaxId) {
       return field_name == "tag" ? inv_ : nullptr;
     }
 
-    const IndexFilter::Ptr get_filter() override {
+    DeletionFilter::Ptr get_filter() override {
       return del_;
     }
 
@@ -5733,7 +5725,7 @@ TEST(PlanLifetimeTest, DocFilterOutOfBitmapAndInvertedMaxId) {
    private:
     int rows_;
     InvertedColumnIndexer::Ptr inv_;
-    IndexFilter::Ptr del_;
+    DeletionFilter::Ptr del_;
   };
 
   class FixedRoaringIndexer : public InvertedColumnIndexer {
