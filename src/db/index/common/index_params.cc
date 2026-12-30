@@ -148,6 +148,16 @@ Status HnswRabitqIndexParams::validate() const {
   if (auto s = VectorIndexParams::validate(); !s.ok()) {
     return s;
   }
+  if (num_clusters_ < 0) {
+    return Status::InvalidArgument(
+        "HNSW_RABITQ num_clusters must be greater than or equal to 0; got ",
+        num_clusters_);
+  }
+  if (sample_count_ < 0) {
+    return Status::InvalidArgument(
+        "HNSW_RABITQ sample_count must be greater than or equal to 0; got ",
+        sample_count_);
+  }
   return validate_rabitq_params(metric_type_, total_bits_);
 }
 

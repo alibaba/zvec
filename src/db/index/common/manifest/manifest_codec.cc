@@ -359,9 +359,14 @@ HnswRabitqIndexParams::OPtr DecodeHnswRabitq(std::string_view buf) {
         break;
       case f_hnsw_rabitq::kNumClusters:
         num_clusters = r.int32_value();
+        // Legacy negative counts became unsigned and K-means capped them
+        // at the sample size. INT32_MAX covers every supported segment.
+        if (num_clusters < 0) num_clusters = INT32_MAX;
         break;
       case f_hnsw_rabitq::kSampleCount:
         sample_count = r.int32_value();
+        // Older DB builds accepted negative counts and sampled all vectors.
+        if (sample_count < 0) sample_count = 0;
         break;
       default:
         break;
