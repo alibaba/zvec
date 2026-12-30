@@ -222,6 +222,44 @@ TEST_F(SegmentHelperTest, CompactTask_ScalarIndex) {
   ASSERT_TRUE(seg2->destroy().ok());
 }
 
+TEST_F(SegmentHelperTest, RebuildUnsealedBinaryIndexes) {
+  auto schema = std::make_shared<CollectionSchema>(col_name);
+  auto params = std::make_shared<InvertIndexParams>(false);
+  ASSERT_TRUE(schema
+                  ->add_field(std::make_shared<FieldSchema>(
+                      "bytes", DataType::BINARY, false, params))
+                  .ok());
+  ASSERT_TRUE(schema
+                  ->add_field(std::make_shared<FieldSchema>(
+                      "blobs", DataType::ARRAY_BINARY, false, params))
+                  .ok());
+  auto manager = create_version_manager(*schema);
+  auto input = Segment::CreateAndOpen(col_path, *schema, 0, 0, id_map,
+                                      delete_store, manager, write_options());
+  ASSERT_TRUE(input.has_value()) << input.error().message();
+  const std::string value("a\0b", 3);
+  Doc doc;
+  doc.set_pk("row");
+  ASSERT_TRUE(doc.set<std::string>("bytes", value));
+  ASSERT_TRUE(doc.set<std::vector<std::string>>("blobs", {"other", value}));
+  ASSERT_TRUE((*input)->insert(doc).ok());
+  ASSERT_TRUE((*input)->flush().ok());
+
+  // An interrupted seal sends even a single segment through compaction.
+  auto result = run_compact_and_open(schema, {*input}, 1, nullptr, manager);
+  ASSERT_NE(result.output_segment, nullptr);
+  auto bytes = result.output_segment->get_scalar_indexer("bytes");
+  auto blobs = result.output_segment->get_scalar_indexer("blobs");
+  ASSERT_NE(bytes, nullptr);
+  ASSERT_NE(blobs, nullptr);
+  auto scalar = bytes->search(value, CompareOp::EQ);
+  auto array = blobs->multi_search({value}, CompareOp::CONTAIN_ANY);
+  ASSERT_NE(scalar, nullptr);
+  ASSERT_NE(array, nullptr);
+  EXPECT_TRUE(scalar->contains(0));
+  EXPECT_TRUE(array->contains(0));
+}
+
 TEST_F(SegmentHelperTest, CompactTask_VectorIndex) {
   auto schema = test::TestHelper::CreateSchemaWithVectorIndex();
   auto version_manager = create_version_manager(*schema);

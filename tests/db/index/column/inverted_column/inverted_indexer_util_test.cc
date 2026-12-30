@@ -13,6 +13,7 @@
 // limitations under the License.
 
 
+#include <atomic>
 #include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <rocksdb/metadata.h>
@@ -85,9 +86,9 @@ TEST_F(InvertedIndexTest, COLLECTION_NAME) {
 
 namespace {
 
-class FailTermCompactionOnce : public rocksdb::StackableDB {
+class InterruptTermCompaction : public rocksdb::StackableDB {
  public:
-  FailTermCompactionOnce(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *terms)
+  InterruptTermCompaction(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *terms)
       : StackableDB(std::shared_ptr<rocksdb::DB>(db, [](rocksdb::DB *) {})),
         terms_(terms) {}
 
@@ -96,20 +97,23 @@ class FailTermCompactionOnce : public rocksdb::StackableDB {
                                rocksdb::ColumnFamilyHandle *cf,
                                const rocksdb::Slice *begin,
                                const rocksdb::Slice *end) override {
-    if (cf == terms_ &&
+    if (cf == terms_ && options.canceled &&
         options.bottommost_level_compaction ==
             rocksdb::BottommostLevelCompaction::kForceOptimized) {
-      if (fail_) {
-        fail_ = false;
-        return rocksdb::Status::IOError("injected TERMS compaction failure");
+      options.canceled->store(true);
+      if (cancel_once_) {
+        cancel_once_ = false;
+        return rocksdb::Status::Incomplete(
+            rocksdb::Status::SubCode::kManualCompactionPaused);
       }
+      return rocksdb::Status::IOError("injected TERMS compaction failure");
     }
     return StackableDB::CompactRange(options, cf, begin, end);
   }
 
  private:
   rocksdb::ColumnFamilyHandle *const terms_;
-  bool fail_{true};
+  bool cancel_once_{true};
 };
 
 }  // namespace
@@ -163,12 +167,24 @@ TEST(InvertedIndexerSealTest,
 
   {
     auto original = std::move(ctx.db_);
-    ctx.db_ = std::make_unique<FailTermCompactionOnce>(original.get(), terms);
+    ctx.db_ = std::make_unique<InterruptTermCompaction>(original.get(), terms);
     AILEGO_DEFER([&]() { ctx.db_ = std::move(original); });
-    EXPECT_FALSE(index->seal().ok());
+    // Cancellation after the seal marker still needs an in-place retry.
+    std::atomic<bool> stop{false};
+    EXPECT_EQ(index->seal({}, &stop).code(), StatusCode::CANCELLED);
     EXPECT_TRUE(column->is_sealed());
+    EXPECT_TRUE(index->can_seal_in_place());
+    EXPECT_FALSE(index->needs_rebuild());
+    // A concurrent cancellation must not mask a real I/O failure.
+    stop.store(false);
+    EXPECT_EQ(index->seal({}, &stop).code(), StatusCode::INTERNAL_ERROR);
+    EXPECT_FALSE(index->can_seal_in_place());
+    EXPECT_TRUE(index->needs_rebuild());
     EXPECT_EQ(pending_merges(), kDocuments);
+    // The test double leaves the underlying DB writable for a direct retry.
     ASSERT_TRUE(index->seal().ok());
+    EXPECT_FALSE(index->can_seal_in_place());
+    EXPECT_FALSE(index->needs_rebuild());
     EXPECT_EQ(pending_merges(), 0);
   }
 

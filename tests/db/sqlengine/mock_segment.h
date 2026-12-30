@@ -596,11 +596,17 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  Status dump() override {
+  Status dump(DumpMode = DumpMode::kSealAll) override {
     return Status::OK();
   }
 
+  Result<ReuseDecision> prepare_for_reuse(std::atomic<bool> *) override {
+    return ReuseDecision::kReuse;
+  }
+
   void remove_writing_forward_block() override {}
+
+  void set_initial_doc_id(uint64_t) override {}
 
   Status destroy() override {
     return Status::OK();
