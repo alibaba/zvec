@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "db/index/column/fts_column/tokenizer/code_token_filter.h"
+#include <algorithm>
 #include <limits>
 #include <gtest/gtest.h>
 #include "db/index/column/fts_column/tokenizer/tokenizer_factory.h"
@@ -59,6 +60,56 @@ TEST(CodeTokenFilterTest, SplitsUnicodeWordsAndPreservesByteOffsets) {
   EXPECT_TRUE(pipeline.value()->process("... __ ._.").empty());
 }
 
+TEST(CodeTokenFilterTest, ConsecutiveSubwordsStayInsideOneIdentifier) {
+  FtsIndexParams params;
+  params.filters = {"code", "lowercase", "code_ngrams"};
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  constexpr auto a = kAuxiliaryPosition;
+  check_tokens(pipeline.value()->process("setActiveCellRow next"),
+               {{"setactivecellrow", 0, 0}, {"set", 0, a}, {"active", 3, a},
+                {"cell", 9, a}, {"row", 13, a}, {"setactive", 0, a},
+                {"setactivecell", 0, a}, {"activecell", 3, a},
+                {"activecellrow", 3, a}, {"cellrow", 9, a}, {"next", 17, 1}});
+  check_tokens(pipeline.value()->process("cache_key"),
+               {{"cachekey", 0, 0}, {"cache", 0, a}, {"key", 6, a}});
+}
+
+TEST(CodeTokenFilterTest, CompoundRequiresOneVocabularySplit) {
+  FtsIndexParams params;
+  params.filters = {"code", "lowercase", "code_compound"};
+  EXPECT_FALSE(TokenizerFactory::create(params).has_value());
+  params.extra_params =
+      R"({"code_compound_words":"deep copy abc defg abcd efg"})";
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  check_tokens(pipeline.value()->process("deepcopy abcdefg deepfake"),
+               {{"deepcopy", 0, 0}, {"deep", 0, kAuxiliaryPosition},
+                {"copy", 4, kAuxiliaryPosition}, {"abcdefg", 9, 1},
+                {"deepfake", 17, 2}});
+  params.filters = {"code", "lowercase", "code_stem", "code_ngrams"};
+  EXPECT_FALSE(TokenizerFactory::create(params).has_value());
+  params.filters = {"code_stem"};
+  EXPECT_FALSE(TokenizerFactory::create(params).has_value());
+}
+
+TEST(CodeTokenFilterTest, CompoundKeepsOriginalByteOffsets) {
+  FtsIndexParams params;
+  params.tokenizer_name = "whitespace";
+  params.filters = {"code", "lowercase", "code_compound"};
+  params.extra_params = R"({"code_compound_words":"key word"})";
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  constexpr auto aux = kAuxiliaryPosition;
+  // U+212A (Kelvin sign) takes three bytes and lowercases to a single 'k'.
+  check_tokens(pipeline.value()->process("x __Keyword__"),
+               {{"x", 0, 0}, {"keyword", 4, 1}, {"key", 4, aux},
+                {"word", 9, aux}});
+  check_tokens(pipeline.value()->process("x __Keyword__"),
+               {{"x", 0, 0}, {"keyword", 4, 1}, {"key", 4, aux},
+                {"word", 7, aux}});
+}
+
 TEST(CodeTokenFilterTest, SplitsBeforeLowercasing) {
   FtsIndexParams params;
   params.filters = {"code", "lowercase"};
@@ -102,6 +153,22 @@ std::vector<std::string> terms(const std::vector<Token> &tokens) {
   std::vector<std::string> result;
   for (const auto &token : tokens) result.push_back(token.text);
   return result;
+}
+
+TEST(CodeTokenFilterTest, NgramsRespectUpstreamIdentifierBoundaries) {
+  for (const auto &tokenizer : {"standard", "jieba"}) {
+    SCOPED_TRACE(tokenizer);
+    FtsIndexParams params;
+    params.tokenizer_name = tokenizer;
+    params.filters = {"code", "lowercase", "code_ngrams"};
+    auto pipeline = TokenizerFactory::create(params);
+    ASSERT_TRUE(pipeline.has_value());
+    const auto words = terms(pipeline.value()->process("getRPCRequest_time"));
+    EXPECT_NE(std::find(words.begin(), words.end(), "rpcrequest"), words.end());
+    // Jieba already split at the underscore. Only Standard can join across it.
+    EXPECT_EQ(std::find(words.begin(), words.end(), "requesttime") != words.end(),
+              params.tokenizer_name == "standard");
+  }
 }
 
 TEST(CodeTokenFilterTest, AsciiPathMatchesUnicodeFallback) {

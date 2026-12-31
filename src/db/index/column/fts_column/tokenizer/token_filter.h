@@ -16,6 +16,8 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 #include <zvec/ailego/encoding/json/mod_json_plus.h>
 #include "tokenizer.h"
@@ -44,6 +46,12 @@ class TokenFilter {
    *  \return        processed token list
    */
   virtual std::vector<Token> filter(std::vector<Token> tokens) const = 0;
+
+  // Filters deriving new offsets after normalization may need the source.
+  virtual std::vector<Token> filter_with_source(
+      std::vector<Token> tokens, std::string_view /*source*/) const {
+    return filter(std::move(tokens));
+  }
 
   /*! Return filter name
    */

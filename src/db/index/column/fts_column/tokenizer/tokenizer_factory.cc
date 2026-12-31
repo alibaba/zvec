@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tokenizer_factory.h"
+#include <algorithm>
 #include <zvec/ailego/encoding/json/mod_json_plus.h>
 #include <zvec/ailego/logger/logger.h>
 #include "ascii_folding_token_filter.h"
@@ -69,6 +70,25 @@ Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
   }
 
   std::vector<TokenFilterPtr> filters;
+  std::vector<TokenFilterPtr> expansions;
+  // Expansions operate on groups of primary and auxiliary terms. A second
+  // split or a prior stemmer would invalidate the original part boundaries.
+  const auto &names = params.filters;
+  static const std::vector<std::string> stages{"code_compound", "code_ngrams",
+                                               "code_stem"};
+  const auto is_expansion = [&](const auto &name) {
+    return std::find(stages.begin(), stages.end(), name) != stages.end();
+  };
+  if (std::any_of(names.begin(), names.end(), is_expansion)) {
+    if (names.size() < 3 || names[0] != "code" || names[1] != "lowercase" ||
+        !std::is_sorted(names.begin() + 2, names.end()) ||
+        !std::includes(stages.begin(), stages.end(), names.begin() + 2,
+                       names.end())) {
+      return tl::make_unexpected(Status::InvalidArgument(
+          "Use code, lowercase, then optional code_compound, code_ngrams, "
+          "code_stem in that order"));
+    }
+  }
   for (const auto &filter_name : params.filters) {
     TokenFilterPtr filter = create_filter(filter_name);
     if (!filter) {
@@ -79,11 +99,12 @@ Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
       return tl::make_unexpected(Status::InvalidArgument(
           "TokenizerFactory: failed to init filter: ", filter_name));
     }
-    filters.push_back(std::move(filter));
+    auto &group = is_expansion(filter_name) ? expansions : filters;
+    group.push_back(std::move(filter));
   }
 
-  auto pipeline = std::make_shared<TokenizerPipeline>(std::move(tokenizer),
-                                                      std::move(filters));
+  auto pipeline = std::make_shared<TokenizerPipeline>(
+      std::move(tokenizer), std::move(filters), std::move(expansions));
   if (jieba && !jieba->is_valid()) {
     return std::async(std::launch::deferred,
                       [jieba, pipeline]() -> Result<TokenizerPipelinePtr> {
@@ -100,10 +121,16 @@ Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
   return ready.get_future().share();
 }
 
-std::vector<Token> TokenizerPipeline::process(const std::string &text) const {
+std::vector<Token> TokenizerPipeline::process(const std::string &text,
+                                              bool expand_code) const {
   std::vector<Token> tokens = tokenizer_->tokenize(text);
   for (const auto &filter : filters_) {
     tokens = filter->filter(std::move(tokens));
+  }
+  if (expand_code) {
+    for (const auto &filter : expansions_) {
+      tokens = filter->filter_with_source(std::move(tokens), text);
+    }
   }
   return tokens;
 }
@@ -133,6 +160,12 @@ Status TokenizerFactory::create_tokenizer(const std::string &tokenizer_name,
 TokenFilterPtr TokenizerFactory::create_filter(const std::string &filter_name) {
   if (filter_name == "code") {
     return std::make_shared<CodeTokenFilter>();
+  } else if (filter_name == "code_compound") {
+    return std::make_shared<CodeCompoundFilter>();
+  } else if (filter_name == "code_ngrams") {
+    return std::make_shared<CodeNgramsFilter>();
+  } else if (filter_name == "code_stem") {
+    return std::make_shared<StemmerTokenFilter>(true);
   } else if (filter_name == "lowercase") {
     return std::make_shared<LowercaseTokenFilter>();
   } else if (filter_name == "ascii_folding") {
