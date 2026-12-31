@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "hnsw_algorithm.h"
+#include "../neighbor_filter_batch.h"
 
 namespace zvec {
 namespace core {
@@ -463,7 +464,8 @@ void fast_search_neighbors_buffer(const EntityType &entity, HeapType &pool,
 // arbitrary levels, filters, and MemoryBlock types (BufferPool/Mmap).
 // Also updates entry_point/dist for next-level continuation.
 // ============================================================================
-template <typename EntityType, typename MemBlockType, typename FilterFn>
+template <typename EntityType, typename MemBlockType, bool HasBatchFilter,
+          typename FilterFn>
 void dual_heap_search_neighbors(const EntityType &entity, level_t level,
                                 node_id_t *entry_point, dist_t *dist,
                                 TopkHeap &topk, HnswContext *ctx,
@@ -590,10 +592,11 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
                   has_extra_values ? neighbor_extra_values.data() : nullptr);
     if (ailego_unlikely(dc.error())) return;
 
-    for (uint32_t i = 0; i < size; ++i) {
+    auto visit_neighbor = [&](uint32_t i, bool excluded) {
       node_id_t node = neighbor_ids[i];
       dist_t cur_dist = dists[i];
 
+      // Earlier insertions in this batch may have tightened the threshold.
       if ((!topk.full()) || cur_dist < topk[0].second) {
         candidates.emplace(node, cur_dist);
         // update entry_point for next level scan
@@ -601,9 +604,30 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
           *entry_point = node;
           *dist = cur_dist;
         }
-        if (!filter(node)) {
+        if (!(HasBatchFilter ? excluded : filter(node))) {
           topk.emplace(node, cur_dist);
         }
+      }
+    };
+    if constexpr (HasBatchFilter) {
+      NeighborFilterBatch batch;
+      for (uint32_t base = 0; base < size; base += batch.kSize) {
+        const auto n = std::min(batch.kSize, size - base);
+        uint32_t pass = 0;
+        for (uint32_t i = base; i < base + n; ++i) {
+          if (!topk.full() || dists[i] < topk[0].second) {
+            batch.positions[pass] = i;
+            batch.keys[pass++] = entity.get_key_typed(neighbor_ids[i]);
+          }
+        }
+        batch.filter(ctx->filter(), pass);
+        for (uint32_t j = 0; j < pass; ++j) {
+          visit_neighbor(batch.positions[j], batch.excluded[j]);
+        }
+      }
+    } else {
+      for (uint32_t i = 0; i < size; ++i) {
+        visit_neighbor(i, false);
       }
     }
   }
@@ -621,8 +645,9 @@ void HnswAlgorithm<EntityType>::search_neighbors(level_t level,
   const auto &entity = static_cast<const EntityType &>(ctx->get_entity());
   HnswDistCalculator &dc = ctx->dist_calculator();
 
-  auto run_with_filter = [&](auto &&filter) {
-    dual_heap_search_neighbors<EntityType, MemBlockType>(
+  auto run_with_filter = [&](auto batch, auto &&filter) {
+    dual_heap_search_neighbors<EntityType, MemBlockType,
+                               decltype(batch)::value>(
         entity, level, entry_point, dist, topk, ctx, dc,
         std::forward<decltype(filter)>(filter), lock_pool_.data(), kLockMask);
   };
@@ -631,9 +656,13 @@ void HnswAlgorithm<EntityType>::search_neighbors(level_t level,
     auto filter = [&](node_id_t id) {
       return ctx->filter()(entity.get_key_typed(id));
     };
-    run_with_filter(filter);
+    if (ctx->filter().has_batch()) {
+      run_with_filter(std::true_type{}, filter);
+    } else {
+      run_with_filter(std::false_type{}, filter);
+    }
   } else {
-    run_with_filter([](node_id_t) { return false; });
+    run_with_filter(std::false_type{}, [](node_id_t) { return false; });
   }
 }
 
@@ -702,12 +731,7 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
     CandidateHeap &candidates = ctx->candidates();
     HnswDistCalculator &dc = ctx->dist_calculator();
 
-    std::function<bool(node_id_t)> filter = [](node_id_t) { return false; };
-    if (ctx->filter().is_valid()) {
-      filter = [&](node_id_t id) {
-        return ctx->filter()(entity.get_key_typed(id));
-      };
-    }
+    NeighborFilterBatch batch;
 
     // refill to get enough groups
     candidates.clear();
@@ -783,7 +807,9 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
         node_id_t node = neighbor_ids[i];
         dist_t cur_dist = dists[i];
 
-        if (!filter(node)) {
+        if (!batch.group_excluded(ctx->filter(), i, size, [&](uint32_t j) {
+              return entity.get_key_typed(neighbor_ids[j]);
+            })) {
           std::string group_id = group_by(node);
 
           auto &topk_heap = group_topk_heaps[group_id];

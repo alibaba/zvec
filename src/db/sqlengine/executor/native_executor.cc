@@ -29,6 +29,7 @@
 #include "db/common/global_resource.h"
 #include "db/index/column/fts_column/fts_index_results.h"
 #include "db/index/column/vector_column/vector_column_params.h"
+#include "db/index/column/vector_column/vector_index_results.h"
 #include "db/sqlengine/executor/doc_materializer.h"
 #include "db/sqlengine/executor/group_key_reader.h"
 #include "db/sqlengine/executor/scalar_scan.h"
@@ -140,6 +141,17 @@ NativeExecutor::build_ranked_recall_tasks(
       return tl::make_unexpected(prepared_res.error());
     }
     auto prepared = std::move(prepared_res.value());
+    if (prepared.all_filtered) {
+      // Preserve the segment ordinal for TopK without querying either index.
+      const auto &vector = prepared.query_info->vector_cond_info();
+      tasks[idx] = [sparse = vector->vector_schema()->is_sparse_vector()]()
+          -> Result<IndexResults::Ptr> {
+        return std::make_shared<VectorIndexResults>(
+            sparse, core::IndexDocumentList{}, std::vector<std::string>{},
+            std::vector<std::string>{});
+      };
+      continue;
+    }
 
     std::unique_ptr<cp::Expression> forward_filter;
     ForwardFilterMode fwd_mode = ForwardFilterMode::kNone;

@@ -150,6 +150,8 @@ addopts = [
     "--strict-config",
     "--tb=short",
     "-n=auto",
+    "--dist=worksteal",
+    "--durations=20",
 ]
 xfail_strict = true
 log_cli_level = "INFO"

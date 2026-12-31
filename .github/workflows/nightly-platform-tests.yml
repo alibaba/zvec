@@ -1,0 +1,44 @@
+name: Nightly Platform Tests
+
+on:
+  workflow_run:
+    workflows: ["Main Cache Warmup (Build Only)"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  # Keep skipped runs after push warmups from displacing pending scheduled tests.
+  group: nightly-platform-tests-${{ github.event_name }}-${{ github.event.workflow_run.event || 'manual' }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  macos-15-arm64:
+    if: &run-nightly >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'schedule' &&
+       github.event.workflow_run.conclusion != 'cancelled')
+    name: Nightly Test (macos-15-arm64)
+    uses: ./.github/workflows/03-macos-linux-build.yml
+    with:
+      platform: macos-arm64
+      os: macos-15
+
+  linux-x64-clang:
+    if: *run-nightly
+    name: Nightly Test (linux-x64-clang)
+    uses: ./.github/workflows/03-macos-linux-build.yml
+    with:
+      platform: linux-x64-clang
+      os: ubuntu-24.04
+      compiler: clang
+
+  windows-2022:
+    if: *run-nightly
+    name: Nightly Test (windows-2022)
+    uses: ./.github/workflows/05-windows-build.yml
+    with:
+      platform: windows-2022

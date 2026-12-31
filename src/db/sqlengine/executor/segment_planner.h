@@ -19,11 +19,13 @@
 #include <utility>
 #include <arrow/compute/expression.h>
 #include <zvec/ailego/logger/logger.h>
+#include <zvec/db/config.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
 #include "db/index/segment/segment.h"
 #include "db/sqlengine/analyzer/query_info.h"
 #include "db/sqlengine/executor/filter_expr_builder.h"
+#include "db/sqlengine/planner/invert_search.h"
 #include "db/sqlengine/planner/optimizer.h"
 
 namespace zvec::sqlengine {
@@ -37,6 +39,7 @@ struct PreparedSegment {
   QueryInfo::Ptr query_info;
   std::optional<arrow::compute::Expression> forward_expr;
   bool inverted_only_to_forward_only{false};
+  bool all_filtered{false};
 };
 
 // Query-scoped helper shared by ranked (vector/FTS) and scalar executors to
@@ -59,8 +62,20 @@ class SegmentPlanner {
   Result<PreparedSegment> prepare(const Segment::Ptr &segment) {
     PreparedSegment out;
     out.segment = segment;
-    out.query_info =
-        clone_per_segment_ ? base_query_info_->clone() : base_query_info_;
+    const auto match = classify_vector_range(*segment);
+    if (match == Match::None) {
+      out.query_info = base_query_info_;
+      out.all_filtered = true;
+      return out;
+    }
+    out.query_info = (clone_per_segment_ || match == Match::All)
+                         ? base_query_info_->clone()
+                         : base_query_info_;
+    if (match == Match::All) {
+      // Only remove the scalar predicate. Recall still checks live deletions.
+      out.query_info->set_invert_cond(nullptr);
+      return out;
+    }
 
     const bool only_invert_before_opt =
         out.query_info->invert_cond() != nullptr &&
@@ -103,6 +118,39 @@ class SegmentPlanner {
   }
 
  private:
+  using Match = InvertedColumnIndexer::RangeMatch;
+
+  Match classify_vector_range(const Segment &segment) const {
+    // Only a standalone range can establish the whole vector filter.
+    if (!base_query_info_->vector_cond_info() ||
+        base_query_info_->filter_cond()) {
+      return Match::Unknown;
+    }
+    const auto cond = base_query_info_->invert_cond();
+    if (!cond || cond->type() != QueryNode::QueryNodeType::REL_EXPR ||
+        !cond->left() || cond->left()->op() != QueryNodeOp::Q_ID ||
+        !cond->right()) {
+      return Match::Unknown;
+    }
+    const auto op = InvertSearch::query_nodeop2search_op(cond->op());
+    if (op != CompareOp::LT && op != CompareOp::LE && op != CompareOp::GT &&
+        op != CompareOp::GE) {
+      return Match::Unknown;
+    }
+    auto index = segment.get_scalar_indexer(cond->left()->text());
+    if (!index || !index->is_sealed()) return Match::Unknown;
+    const auto rows = segment.doc_count_snapshot();
+    const auto match = index->classify_range(cond->right()->text(), op, rows);
+    // Preserve exact scoring when the brute-force limit covers every row.
+    if (match == Match::All &&
+        static_cast<uint64_t>(
+            rows * GlobalConfig::Instance().brute_force_by_keys_ratio()) >=
+            rows) {
+      return Match::Unknown;
+    }
+    return match;
+  }
+
   const CollectionSchema &schema_;
   QueryInfo::Ptr base_query_info_;
   bool clone_per_segment_{false};

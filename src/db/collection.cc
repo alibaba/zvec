@@ -262,8 +262,12 @@ class CollectionImpl : public Collection {
                           fts::FtsWritingSchema::Ptr *analysis) const;
   Status check_legacy_fts_index_change(const CollectionSchema &candidate,
                                        const std::string &column) const;
+  Result<Segment::Ptr> create_writing_segment(uint64_t min_doc_id,
+                                              bool upgrade_fts = false);
+
   Status switch_to_new_segment_for_writing(
-      const CollectionSchema::Ptr &schema = nullptr, bool upgrade_fts = false,
+      Segment::DumpMode mode = Segment::DumpMode::kSealAll,
+      Segment::Ptr *prepared = nullptr, bool upgrade_fts = false,
       const std::atomic<bool> *stop_flag = nullptr);
 
   bool has_pending_segment_switch() const;
@@ -272,7 +276,9 @@ class CollectionImpl : public Collection {
 
   Status publish_pending_segment_switch();
 
-  Status ensure_writing_segment_sealed_for_maintenance();
+  Status freeze_writer_for_maintenance(
+      Segment::DumpMode mode = Segment::DumpMode::kSealAll,
+      Segment::Ptr *prepared = nullptr);
 
   Status commit_schema_change_with_new_writing_segment(
       const CollectionSchema::Ptr &new_schema,
@@ -294,7 +300,7 @@ class CollectionImpl : public Collection {
   Result<std::vector<std::string>> build_iterator_columns(
       const IteratorOptions &options) const;
 
-  // Builds the iterator state (schema snapshot, sealed segment list, cloned
+  // Builds the iterator state (schema snapshot, frozen segment list, cloned
   // delete store, scan columns and delete filter) into a DocIterator::Impl.
   // The caller (create_iterator) holds schema_handle_mtx_ exclusively and
   // registers the active-iterator count.
@@ -321,13 +327,14 @@ class CollectionImpl : public Collection {
     return tmp_segment_id_allocator_.fetch_add(1);
   }
 
-  std::vector<SegmentTask::Ptr> build_compact_task(
+  Result<std::vector<SegmentTask::Ptr>> prepare_compact_tasks(
       const CollectionSchema::Ptr &schema,
       const std::vector<Segment::Ptr> &segments, int concurrency,
-      const IndexFilter::Ptr filter);
+      const IndexFilter::Ptr &filter, std::vector<SegmentID> *expired);
 
   Status commit_custom_optimize(
       std::vector<SegmentTask::Ptr> &tasks,
+      const std::vector<SegmentID> &expired,
       const std::vector<Segment::Ptr> &opened_segments,
       UnpublishedArtifactGuard &moved_artifacts, bool &publishing);
   std::vector<SegmentTask::Ptr> build_create_vector_index_task(
@@ -438,7 +445,7 @@ class CollectionImpl : public Collection {
   static_assert(std::atomic<bool>::is_always_lock_free);
   std::atomic<bool> optimize_stop_{true};
 
-  // Only this handle's unpublished outputs go here. Sealed segment and block
+  // Only this handle's unpublished outputs go here. Persisted segment and block
   // IDs allocated by this handle are never reused during its lifetime.
   std::list<std::string> pending_index_unlinks_;
 
@@ -1078,7 +1085,7 @@ Status CollectionImpl::create_index(const std::string &column_name,
   // forbidden writing until index is ready
   std::lock_guard write_lock(write_mtx_);
 
-  s = ensure_writing_segment_sealed_for_maintenance();
+  s = freeze_writer_for_maintenance();
   CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
@@ -1299,7 +1306,7 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   // forbidden writing until index is ready
   std::lock_guard write_lock(write_mtx_);
 
-  s = ensure_writing_segment_sealed_for_maintenance();
+  s = freeze_writer_for_maintenance();
   CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
@@ -1479,15 +1486,14 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
 Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
                                        bool &publishing) {
   std::vector<Segment::Ptr> persist_segments;
+  IndexFilter::Ptr compact_filter;
 
-  // Phase 1: exclusively seal the current writing segment and snapshot
-  // the persisted segment set.
+  // Phase 1: prepare a replacement, then checkpoint and switch writers.
   {
+    Segment::Ptr prepared;
+    AILEGO_DEFER([&]() { retire_writing_segment(prepared); });
     std::unique_lock schema_lock(schema_handle_mtx_);
-    // Nothing has been built yet, so failing fast leaves nothing to clean.
     CHECK_RETURN_STATUS(check_no_active_iterators("optimize"));
-    std::lock_guard write_lock(write_mtx_);
-
     CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
     CHECK_CLOSED_RETURN_STATUS(closed_, false);
     CHECK_RETURN_STATUS(check_write_state());
@@ -1497,33 +1503,51 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     }
     const bool upgrade =
         schema_->has_fts_field() && !version_manager_->use_fts_runs();
-    if (upgrade && !has_pending_segment_switch() &&
-        writing_segment_->doc_count() == 0) {
-      bool *final_publish =
-          get_all_persist_segments().empty() ? &publishing : nullptr;
-      auto status = migrate_legacy_fts_writer(&optimize_stop_, final_publish);
-      CHECK_RETURN_STATUS(status);
-    } else if (upgrade) {
+
+    // maintenance_mtx_ pins the schema and excludes close and new iterators.
+    // Inserts may roll the writer while RocksDB opens. Bind the document
+    // range to the actual writer only after reacquiring the lock.
+    if (writing_segment_->doc_count() > 0) {
+      schema_lock.unlock();
+      auto result = create_writing_segment(0, upgrade);
+      if (!result) {
+        return result.error();
+      }
+      prepared = std::move(result.value());
+      schema_lock.lock();
+    }
+
+    std::lock_guard write_lock(write_mtx_);
+    if (optimize_stop_.load(std::memory_order_relaxed)) {
+      return Status::Cancelled();
+    }
+    CHECK_RETURN_STATUS(check_write_state());
+    if (upgrade) {
       auto s = publish_pending_segment_switch();
       CHECK_RETURN_STATUS(s);
-      if (writing_segment_->has_record()) {
+      if (writing_segment_->doc_count() > 0) {
         // Seal the legacy index directly and publish the new run writer in
         // the same manifest. There is no intermediate run to import and copy.
-        s = switch_to_new_segment_for_writing(nullptr, true, &optimize_stop_);
-        CHECK_RETURN_STATUS(s);
+        s = switch_to_new_segment_for_writing(Segment::DumpMode::kFreeze,
+                                              &prepared, true, &optimize_stop_);
       } else {
         bool *final_publish =
             get_all_persist_segments().empty() ? &publishing : nullptr;
         s = migrate_legacy_fts_writer(&optimize_stop_, final_publish);
-        CHECK_RETURN_STATUS(s);
       }
+      CHECK_RETURN_STATUS(s);
     } else {
-      auto s = ensure_writing_segment_sealed_for_maintenance();
+      auto s =
+          freeze_writer_for_maintenance(Segment::DumpMode::kFreeze, &prepared);
       CHECK_RETURN_STATUS(s);
     }
 
-    persist_segments =
-        get_all_persist_segments();  // will not return writing segment
+    persist_segments = get_all_persist_segments();
+    // A later upsert may exist only in the new writer's unsynced WAL.
+    // Never purge its checkpointed predecessor during this compaction.
+    if (!persist_segments.empty() && !delete_store_->empty()) {
+      compact_filter = delete_store_->clone()->make_filter();
+    }
     if (persist_segments.empty() && schema_->has_fts_field() &&
         !version_manager_->prefer_sealed_fts()) {
       if (optimize_stop_.exchange(true, std::memory_order_relaxed)) {
@@ -1553,10 +1577,15 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     }
   }
   if (persist_segments.empty()) return Status::OK();
-  auto delete_store_clone = delete_store_->clone();
-  auto tasks =
-      build_compact_task(schema_, persist_segments, options.concurrency_,
-                         delete_store_clone->make_filter());
+
+  std::vector<SegmentID> expired;
+  auto plan =
+      prepare_compact_tasks(schema_, persist_segments, options.concurrency_,
+                            compact_filter, &expired);
+  if (!plan.has_value()) {
+    return plan.error();
+  }
+  auto &tasks = plan.value();
   // Bind custom containers to their final segment identity before writing
   // bytes; moving a private directory must not change that persisted identity.
   for (auto &task : tasks) {
@@ -1620,6 +1649,8 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     if (!new_segment.has_value()) {
       return new_segment.error();
     }
+    s = new_segment.value()->check_compaction_doc_ids();
+    CHECK_RETURN_STATUS(s);
     opened_segments.push_back(new_segment.value());
   }
 
@@ -1642,12 +1673,16 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
       custom_commit = custom_commit || task->requires_commit_record();
     }
     if (custom_commit) {
-      return commit_custom_optimize(tasks, opened_segments, moved_artifacts,
-                                    publishing);
+      return commit_custom_optimize(tasks, expired, opened_segments,
+                                    moved_artifacts, publishing);
     }
 
     Version new_version = version_manager_->get_current_version();
 
+    for (auto id : expired) {
+      s = new_version.remove_persisted_segment_meta(id);
+      CHECK_RETURN_STATUS(s);
+    }
     for (auto &task : tasks) {
       auto task_info = task->task_info();
 
@@ -1696,6 +1731,10 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
 
     // publish new segments, retire compacted inputs and reload rebuilt
     // vector indexes
+    for (auto id : expired) {
+      s = segment_manager_->destroy_segment(id);
+      CHECK_RETURN_STATUS(s);
+    }
     size_t opened_index = 0;
     for (auto &task : tasks) {
       auto task_info = task->task_info();
@@ -1727,11 +1766,8 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     }
   }
 
-  // segment_manager_->destroy_segment() / Segment::destroy() closes the retired
-  // segments while the task still hold the shared_ptr of them. Clear to drop
-  // the compaction snapshots after releasing the write_mtx so the segment
-  // destructors perform recursive directory cleanup without blocking readers
-  // and writers.
+  // Drop the final references outside the publish locks. Retired segments
+  // close their inverted indexes and remove their directories here.
   tasks.clear();
   persist_segments.clear();
 
@@ -1739,7 +1775,7 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
 }
 
 Status CollectionImpl::commit_custom_optimize(
-    std::vector<SegmentTask::Ptr> &tasks,
+    std::vector<SegmentTask::Ptr> &tasks, const std::vector<SegmentID> &expired,
     const std::vector<Segment::Ptr> &opened_segments,
     UnpublishedArtifactGuard &moved_artifacts, bool &publishing) {
   // The caller holds schema/write exclusion. Capture the latest writer and
@@ -1756,7 +1792,11 @@ Status CollectionImpl::commit_custom_optimize(
     candidate.set_prefer_sealed_fts(true);
   }
   std::vector<Segment::Ptr> additions = opened_segments;
-  std::vector<SegmentID> removals;
+  std::vector<SegmentID> removals = expired;
+  for (auto id : expired) {
+    status = candidate.remove_persisted_segment_meta(id);
+    CHECK_RETURN_STATUS(status);
+  }
   std::map<SegmentID, SegmentMeta::Ptr> changed;
   for (const auto &task : tasks) {
     const auto &info = task->task_info();
@@ -1852,36 +1892,82 @@ Status CollectionImpl::commit_custom_optimize(
   return Status::OK();
 }
 
-std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
+Result<std::vector<SegmentTask::Ptr>> CollectionImpl::prepare_compact_tasks(
     const CollectionSchema::Ptr &schema,
     const std::vector<Segment::Ptr> &segments, int concurrency,
-    const IndexFilter::Ptr filter) {
+    const IndexFilter::Ptr &filter, std::vector<SegmentID> *expired) {
   std::vector<SegmentTask::Ptr> tasks;
-  if (segments.empty()) return tasks;
 
-  size_t current_physical_doc_count = 0;
-  size_t current_live_doc_count = 0;
   bool custom_fts = schema->has_fts_field();
   const auto is_legacy_fts = [](const BlockMeta &block) {
     return block.type() == BlockType::FTS_INDEX && !block.fts_base_;
   };
-  for (auto &segment : segments) {
+  // Fully deleted segments can be retired without copying any data. Exclude
+  // them from the purge ratio and reuse the live counts for grouping below.
+  std::vector<uint64_t> live_counts;
+  live_counts.reserve(segments.size());
+  size_t physical_docs = 0;
+  size_t live_docs = 0;
+  for (const auto &segment : segments) {
     if (optimize_stop_.load(std::memory_order_relaxed)) {
-      return {};
+      return tl::make_unexpected(Status::Cancelled());
     }
-    current_physical_doc_count += segment->doc_count();
-    current_live_doc_count += segment->doc_count(filter);
+    auto s = segment->check_compaction_doc_ids();
+    CHECK_RETURN_STATUS_EXPECTED(s);
+    const auto live = segment->doc_count(filter);
+    live_counts.push_back(live);
+    if (live == 0) {
+      expired->push_back(segment->id());
+      continue;
+    }
+    physical_docs += segment->doc_count();
+    live_docs += live;
     for (const auto &block : segment->meta()->persisted_blocks()) {
       custom_fts = custom_fts || block.fts_base_.has_value();
     }
   }
+  if (physical_docs == 0) return tasks;
+
   const bool purge_deleted_docs =
-      current_live_doc_count <
-      current_physical_doc_count * (1 - COMPACT_DELETE_RATIO_THRESHOLD);
+      live_docs < physical_docs * (1 - COMPACT_DELETE_RATIO_THRESHOLD);
 
-  auto max_doc_count_per_segment = schema->max_doc_count_per_segment();
+  std::vector<Segment::Ptr> group;
+  auto prepare_group = [&]() -> Status {
+    // Merges and purges rebuild ordinary inverted indexes from forward
+    // data. ReduceFts reads postings directly from either source format.
+    if (group.size() == 1 && !purge_deleted_docs) {
+      const auto &segment = group.front();
+      auto decision = segment->prepare_for_reuse(&optimize_stop_);
+      if (!decision) {
+        return decision.error();
+      }
+      if (*decision == Segment::ReuseDecision::kReuse) {
+        if (!segment->all_vector_index_ready()) {
+          tasks.push_back(
+              SegmentTask::CreateCreateVectorIndexTask(CreateVectorIndexTask{
+                  segment, "", nullptr, concurrency,
+                  version_manager_->fts_retirement(),
+                  custom_fts || version_manager_->uses_commit_record()}));
+        }
+        // Only reused inputs need a standalone rewrite. Compaction already
+        // emits a custom container and expired inputs leave the manifest.
+        if (schema->has_fts_field()) {
+          const auto &blocks = segment->meta()->persisted_blocks();
+          if (std::any_of(blocks.begin(), blocks.end(), is_legacy_fts)) {
+            tasks.push_back(SegmentTask::CreateRewriteFtsTask({segment, {}}));
+          }
+        }
+        return Status::OK();
+      }
+    }
 
-  std::vector<Segment::Ptr> current_group;
+    tasks.push_back(SegmentTask::CreateCompactTask(
+        CompactTask{path_, schema, group, allocate_segment_id_for_tmp_segment(),
+                    purge_deleted_docs ? filter : nullptr,
+                    !options_.enable_mmap_, concurrency}));
+    return Status::OK();
+  };
+
   const auto fts_fields = schema->fts_fields();
   std::vector<fts::FtsCompactionBudget> field_budgets;
   std::vector<fts::FtsCompactionBudget::Estimate> estimates;
@@ -1902,26 +1988,28 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
     }
     return true;
   };
-  current_physical_doc_count = 0;
-  current_live_doc_count = 0;
 
-  for (const auto &seg : segments) {
+  const auto max_docs = schema->max_doc_count_per_segment();
+  size_t group_docs = 0;
+  for (size_t i = 0; i < segments.size(); ++i) {
     if (optimize_stop_.load(std::memory_order_relaxed)) {
-      return {};
+      return tl::make_unexpected(Status::Cancelled());
     }
-    const auto seg_physical_doc_count = seg->doc_count();
-    const auto seg_live_doc_count = seg->doc_count(filter);
+    if (live_counts[i] == 0) {
+      continue;
+    }
+    const auto &segment = segments[i];
     if (custom_fts) {
-      const auto &blocks = seg->meta()->persisted_blocks();
+      const auto &blocks = segment->meta()->persisted_blocks();
       const bool legacy =
           std::any_of(blocks.begin(), blocks.end(), is_legacy_fts);
       if (legacy && !fts_fields.empty()) {
         // Refine only the SST bound of a field whose budget would split the
         // group. Other fields need no dictionary scan for that decision.
         estimates.resize(fts_fields.size());
-        for (size_t i = 0; i < fts_fields.size(); ++i) {
-          auto field = seg->get_fts_indexer(fts_fields[i]->name());
-          auto &estimate = estimates[i];
+        for (size_t field_id = 0; field_id < fts_fields.size(); ++field_id) {
+          auto field = segment->get_fts_indexer(fts_fields[field_id]->name());
+          auto &estimate = estimates[field_id];
           estimate.bytes = fts::LegacyFtsWorkspaceBound(field);
           estimate.measure = [field] {
             return fts::MeasureLegacyFtsWorkspace(field);
@@ -1932,90 +2020,24 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
       }
     }
     // Do not scan a dictionary to join segments that must split by row count.
-    const auto group_rows =
-        purge_deleted_docs
-            ? current_live_doc_count + seg_live_doc_count
-            : current_physical_doc_count + seg_physical_doc_count;
-    const bool rows_full =
-        !current_group.empty() && group_rows > max_doc_count_per_segment;
-    if (rows_full || !add_to_group()) {
-      SegmentTask::Ptr task;
-      bool skip_task{false};
-      if (purge_deleted_docs) {
-        // Compaction physically removes deleted rows.
-        task = SegmentTask::CreateCompactTask(CompactTask{
-            path_, schema, current_group, allocate_segment_id_for_tmp_segment(),
-            filter, !options_.enable_mmap_, concurrency});
-      } else if (current_group.size() == 1) {
-        task = SegmentTask::CreateCreateVectorIndexTask(CreateVectorIndexTask{
-            current_group[0], "", nullptr, concurrency,
-            version_manager_->fts_retirement(),
-            custom_fts || version_manager_->uses_commit_record()});
-        skip_task = current_group[0]->all_vector_index_ready();
-      } else {
-        // Merge segments while preserving deleted rows.
-        task = SegmentTask::CreateCompactTask(CompactTask{
-            path_, schema, current_group, allocate_segment_id_for_tmp_segment(),
-            nullptr, !options_.enable_mmap_, concurrency});
-      }
-      current_group.clear();
+    const auto docs =
+        purge_deleted_docs ? live_counts[i] : segment->doc_count();
+    if ((!group.empty() && group_docs + docs > max_docs) || !add_to_group()) {
+      auto s = prepare_group();
+      CHECK_RETURN_STATUS_EXPECTED(s);
+      group.clear();
+      group_docs = 0;
       // A split discards all tentative field charges. Every field of one
       // source fits a fresh group, using any measurements just made.
       field_budgets.clear();
       (void)add_to_group();
-      current_physical_doc_count = 0;
-      current_live_doc_count = 0;
-      if (!skip_task) {
-        tasks.push_back(task);
-      }
     }
-
-    current_group.push_back(seg);
-    current_physical_doc_count += seg_physical_doc_count;
-    current_live_doc_count += seg_live_doc_count;
+    group.push_back(segment);
+    group_docs += docs;
   }
 
-  if (current_group.size() > 0) {
-    SegmentTask::Ptr task;
-    bool skip_task{false};
-    if (current_group.size() == 1 && !purge_deleted_docs) {
-      task = SegmentTask::CreateCreateVectorIndexTask(CreateVectorIndexTask{
-          current_group[0], "", nullptr, concurrency,
-          version_manager_->fts_retirement(),
-          custom_fts || version_manager_->uses_commit_record()});
-      skip_task = current_group[0]->all_vector_index_ready();
-    } else {
-      task = SegmentTask::CreateCompactTask(CompactTask{
-          path_, schema, current_group, allocate_segment_id_for_tmp_segment(),
-          purge_deleted_docs ? filter : nullptr, !options_.enable_mmap_,
-          concurrency});
-    }
-    if (!skip_task) {
-      tasks.push_back(task);
-    }
-  }
-
-  if (schema->has_fts_field()) {
-    std::set<SegmentID> compacted;
-    for (const auto &task : tasks) {
-      if (const auto *compact = std::get_if<CompactTask>(&task->task_info())) {
-        for (const auto &input : compact->input_segments_) {
-          compacted.insert(input->id());
-        }
-      }
-    }
-    for (const auto &segment : segments) {
-      if (compacted.count(segment->id()) != 0) {
-        continue;
-      }
-      for (const auto &block : segment->meta()->persisted_blocks()) {
-        if (is_legacy_fts(block)) {
-          tasks.push_back(SegmentTask::CreateRewriteFtsTask({segment, {}}));
-          break;
-        }
-      }
-    }
-  }
+  auto s = prepare_group();
+  CHECK_RETURN_STATUS_EXPECTED(s);
   return tasks;
 }
 
@@ -2170,7 +2192,7 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   s = new_schema->add_field(field_copy);
   CHECK_RETURN_STATUS(s);
 
-  s = ensure_writing_segment_sealed_for_maintenance();
+  s = freeze_writer_for_maintenance();
   CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
@@ -2236,7 +2258,7 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
   s = new_schema->drop_field(column_name);
   CHECK_RETURN_STATUS(s);
 
-  s = ensure_writing_segment_sealed_for_maintenance();
+  s = freeze_writer_for_maintenance();
   CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
@@ -2311,7 +2333,7 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   s = new_schema->alter_field(column_name, field_copy);
   CHECK_RETURN_STATUS(s);
 
-  s = ensure_writing_segment_sealed_for_maintenance();
+  s = freeze_writer_for_maintenance();
   CHECK_RETURN_STATUS(s);
 
   auto old_writing_segment = writing_segment_;
@@ -2695,7 +2717,7 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
 
 bool CollectionImpl::has_pending_segment_switch() const {
   return pending_segment_switch_version_.has_value() ||
-         (writing_segment_ && writing_segment_->has_sealed_indexer());
+         (writing_segment_ && writing_segment_->requires_writer_switch());
 }
 
 Status CollectionImpl::commit_pending_segment_switch() {
@@ -2711,23 +2733,33 @@ Status CollectionImpl::commit_pending_segment_switch() {
 Status CollectionImpl::publish_pending_segment_switch() {
   auto s = commit_pending_segment_switch();
   CHECK_RETURN_STATUS(s);
-  if (writing_segment_ && writing_segment_->has_sealed_indexer()) {
+  if (writing_segment_ && writing_segment_->requires_writer_switch()) {
     return switch_to_new_segment_for_writing();
   }
   return Status::OK();
 }
 
-Status CollectionImpl::ensure_writing_segment_sealed_for_maintenance() {
-  auto s = publish_pending_segment_switch();
-  CHECK_RETURN_STATUS(s);
-  if (writing_segment_->has_record()) {
-    return switch_to_new_segment_for_writing();
+Status CollectionImpl::freeze_writer_for_maintenance(Segment::DumpMode mode,
+                                                     Segment::Ptr *prepared) {
+  if (writing_segment_->has_record() ||
+      writing_segment_->requires_writer_switch()) {
+    return switch_to_new_segment_for_writing(mode, prepared);
   }
-  return Status::OK();
+  return commit_pending_segment_switch();
+}
+
+Result<Segment::Ptr> CollectionImpl::create_writing_segment(uint64_t min_doc_id,
+                                                            bool upgrade_fts) {
+  return Segment::CreateAndOpen(
+      path_, *schema_, allocate_segment_id(), min_doc_id, id_map_,
+      delete_store_, version_manager_,
+      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_,
+                     options_.wal_sync_interval_ms_},
+      upgrade_fts);
 }
 
 Status CollectionImpl::switch_to_new_segment_for_writing(
-    const CollectionSchema::Ptr &schema, bool upgrade_fts,
+    Segment::DumpMode mode, Segment::Ptr *prepared, bool upgrade_fts,
     const std::atomic<bool> *stop_flag) {
   CHECK_RETURN_STATUS(check_write_state());
   auto s = commit_pending_segment_switch();
@@ -2741,7 +2773,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
     auto admission = admit_fts_schema(schema_->fts_fields(), &analysis);
     CHECK_RETURN_STATUS(admission);
   }
-  if (!writing_segment_->has_sealed_indexer() &&
+  if (!writing_segment_->requires_writer_switch() &&
       writing_segment_->doc_count() == 0) {
     return writing_segment_->flush();
   }
@@ -2751,14 +2783,12 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
     auto switched = segment_manager_->switch_fts_writer(
         &writing_segment_, version_manager_,
         [&](uint64_t min_doc_id) -> Result<SegmentManager::FtsSuccessor> {
-          auto next = Segment::CreateAndOpen(
-              path_, schema == nullptr ? *schema_ : *schema,
-              allocate_segment_id(), min_doc_id, id_map_, delete_store_,
-              version_manager_,
-              SegmentOptions{false, options_.enable_mmap_,
-                             options_.max_buffer_size_,
-                             options_.wal_sync_interval_ms_},
-              upgrade_fts);
+          if (prepared && *prepared) {
+            (*prepared)->set_initial_doc_id(min_doc_id);
+            return SegmentManager::FtsSuccessor{std::move(*prepared),
+                                                segment_id_allocator_.load()};
+          }
+          auto next = create_writing_segment(min_doc_id, upgrade_fts);
           if (!next) {
             return tl::make_unexpected(next.error());
           }
@@ -2772,29 +2802,31 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
     return switched;
   }
 
-  if (!writing_segment_->is_dumped()) {
-    s = writing_segment_->dump();
+  if (!writing_segment_->is_frozen()) {
+    s = writing_segment_->dump(mode);
     CHECK_RETURN_STATUS(s);
   }
 
-  // when create new segment, segment meta should create a first new block
-  // meta
-  auto new_segment = Segment::CreateAndOpen(
-      path_, schema == nullptr ? *schema_ : *schema, allocate_segment_id(),
-      writing_segment_->meta()->max_doc_id() + 1, id_map_, delete_store_,
-      version_manager_,
-      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_,
-                     options_.wal_sync_interval_ms_});
-  if (!new_segment) {
-    return new_segment.error();
-  }
+  const auto min_doc_id = writing_segment_->meta()->max_doc_id() + 1;
+  Segment::Ptr local;
+  // optimize owns its prepared writer until we move it into writing_segment_.
   bool installed = false;
   AILEGO_DEFER([&]() {
     if (!installed) {
       pending_segment_switch_version_.reset();
-      retire_writing_segment(new_segment.value());
+      retire_writing_segment(local);
     }
   });
+  auto &next = prepared ? *prepared : local;
+  if (next) {
+    next->set_initial_doc_id(min_doc_id);
+  } else {
+    auto result = create_writing_segment(min_doc_id);
+    if (!result) {
+      return result.error();
+    }
+    next = std::move(result.value());
+  }
 
   Version version = version_manager_->get_current_version();
   auto persisted_meta =
@@ -2802,7 +2834,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   persisted_meta->remove_writing_forward_block();
   s = version.add_persisted_segment_meta(persisted_meta);
   CHECK_RETURN_STATUS(s);
-  version.reset_writing_segment_meta(new_segment.value()->meta());
+  version.reset_writing_segment_meta(next->meta());
   version.set_next_segment_id(segment_id_allocator_.load());
 
   // Moving Version into an empty optional can allocate on MSVC. Do it while
@@ -2811,7 +2843,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   s = segment_manager_->add_segment(writing_segment_);
   CHECK_RETURN_STATUS(s);
   writing_segment_->remove_writing_forward_block();
-  writing_segment_ = new_segment.value();
+  writing_segment_ = std::move(next);
   installed = true;
 
   return commit_pending_segment_switch();
@@ -3731,7 +3763,7 @@ Status CollectionImpl::recovery(
 
   // Finish an interrupted segment switch whose dump() already persisted a seal
   // marker on the writer before the switch manifest was saved.
-  if (!options_.read_only_ && writing_segment_->has_sealed_indexer()) {
+  if (!options_.read_only_ && writing_segment_->requires_writer_switch()) {
     s = switch_to_new_segment_for_writing();
     CHECK_RETURN_STATUS(s);
   }
@@ -3789,7 +3821,7 @@ void CollectionImpl::reclaim_before_wal_replay(const Version &version) {
   }
 }
 
-// Called only for sealed segments under exclusive collection ownership, with
+// Called only for persisted segments under exclusive collection ownership, with
 // no concurrent maintenance. The active writer can own unmanifested blocks.
 void CollectionImpl::cleanup_unpublished_indexes(const SegmentMeta &segment) {
   namespace fs = std::filesystem;
@@ -3836,7 +3868,7 @@ void CollectionImpl::cleanup_unpublished_indexes(const SegmentMeta &segment) {
     }
   }
   if (ec) {
-    LOG_WARN("Failed to scan sealed segment for unpublished indexes: %s: %s",
+    LOG_WARN("Failed to scan persisted segment for unpublished indexes: %s: %s",
              dir.c_str(), ec.message().c_str());
     return;
   }
@@ -4177,8 +4209,7 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
   impl->schema = schema_;
   impl->include_vector = options.include_vector_;
 
-  // Validate before sealing the writing segment so invalid options fail fast
-  // without leaving a sealed-segment side effect.
+  // Reject invalid iterator options before freezing the writer.
   auto columns = build_iterator_columns(options);
   if (!columns) {
     return tl::make_unexpected(columns.error());
@@ -4195,9 +4226,9 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
       // no concurrent writes exist.
       impl->segments = get_all_segments_unsafe();
     } else {
-      // Seal the writing segment so concurrent writes cannot mutate the
-      // snapshot; has_record() also covers delete-only segments.
-      auto s = ensure_writing_segment_sealed_for_maintenance();
+      // Freeze the writer to protect the snapshot from concurrent writes.
+      // has_record() also covers delete-only segments.
+      auto s = freeze_writer_for_maintenance();
       CHECK_RETURN_STATUS_EXPECTED(s);
       impl->segments = get_all_persist_segments();
     }

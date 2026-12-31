@@ -69,6 +69,15 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
       return delete_store_->is_deleted(id);
     }
 
+    bool has_fast_batch_filter() const override {
+      return true;
+    }
+
+    void is_filtered_batch(const uint64_t *ids, size_t count,
+                           uint8_t *out_filtered) const override {
+      delete_store_->is_deleted_batch(ids, count, out_filtered);
+    }
+
     uint64_t count_filtered(const std::vector<uint64_t> &ids) const override {
       return delete_store_->count_deleted(ids);
     }

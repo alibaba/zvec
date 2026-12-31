@@ -20,6 +20,8 @@ class PlanCacheWarmupTest(unittest.TestCase):
         assert not is_build_relevant("docs/design/cache.md")
         assert not is_build_relevant(".github/ISSUE_TEMPLATE/bug_report.yml")
         assert not is_build_relevant(".github/workflows/cache-warmup.yml")
+        assert not is_build_relevant(".github/workflows/gitleaks.yml")
+        assert not is_build_relevant(".github/workflows/nightly-platform-tests.yml")
         assert not is_build_relevant(".github/workflows/nightly_macos_wheel.yml")
 
         assert is_build_relevant("src/db/collection.cc")

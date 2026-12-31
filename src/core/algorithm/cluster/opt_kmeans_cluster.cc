@@ -203,7 +203,9 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
       }
       if (page_matrix && matrix_bytes != 0) {
         int ret = TemporaryBufferStorage::CreateWithDefault(
-            buffered_storage_path_, "zvec-kmeans", matrix_bytes, &storage);
+            buffered_storage_path_.empty() ? default_path_
+                                           : buffered_storage_path_,
+            "zvec-kmeans", matrix_bytes, &storage);
         if (ret != 0) return ret;
       }
       algorithm.prepare_features(
@@ -314,6 +316,7 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
   bool assumption_free_{false};
   bool budget_workspace_{false};
   std::string buffered_storage_path_;
+  std::string default_path_;
   uint32_t markov_chain_length_{32};
   IndexMeta meta_{};
   size_t record_dimension_{0u};
@@ -344,6 +347,7 @@ bool OptKmeansAlgorithm::check_centroids(
 void OptKmeansAlgorithm::update_params(const ailego::Params &params) {
   params.get(CLUSTER_BUDGET_WORKSPACE, &budget_workspace_);
   params.get(CLUSTER_TRAINING_STORAGE_PATH, &buffered_storage_path_);
+  params.get(CLUSTER_DEFAULT_STORAGE_PATH, &default_path_);
   params.get(GENERAL_THREAD_COUNT, &thread_count_);
   params.get(GENERAL_CLUSTER_COUNT, &cluster_count_);
   params.get(OPTKMEANS_CLUSTER_COUNT, &cluster_count_);
@@ -751,6 +755,7 @@ int OptKmeansAlgorithm::reset() {
 int OptKmeansAlgorithm::cleanup() {
   budget_workspace_ = false;
   buffered_storage_path_.clear();
+  default_path_.clear();
   features_.reset();
   shard_cluster_features_.clear();
 

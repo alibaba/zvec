@@ -922,6 +922,7 @@ int FlatStreamerEntity::search_batch_rows(
   IndexStorage::Segment::Pointer segment;
   uint32_t segment_id = 0;
   const uint8_t *base = nullptr;
+  IndexStorage::MemoryBlock data;
   while (is_valid_block(block)) {
     if (block.segment_id != segment_id) {
       segment_id = block.segment_id;
@@ -938,7 +939,6 @@ int FlatStreamerEntity::search_batch_rows(
         block_size > segment->data_size() - offset) {
       return IndexError_ReadData;
     }
-    IndexStorage::MemoryBlock data;
     const uint8_t *body = base ? base + offset : nullptr;
     BlockOverwriteInfo overwrite_info;
     if (!body) {
@@ -992,7 +992,12 @@ int FlatStreamerEntity::search_batch_rows(
     // Stable mappings are owned by the entity's segment cache. Other rows
     // must be consumed before this MemoryBlock is released; never copy them
     // into an arena just to fill a batch.
-    if (!base) flush();
+    if (!base) {
+      flush();
+      // Reuse exclusive scratch within this scan only. Drop page pins and
+      // non-reusable snapshots before admitting the next block.
+      if (!data.can_reuse_scratch(block_size, 0)) data.reset();
+    }
     block = header.next;
   }
   flush();

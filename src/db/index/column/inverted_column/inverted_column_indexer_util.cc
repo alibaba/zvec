@@ -28,6 +28,52 @@ InvertedColumnIndexer::~InvertedColumnIndexer() {
 }
 
 
+bool InvertedColumnIndexer::supports_term_bounds() const {
+  const auto type = field_.data_type();
+  return type == DataType::INT32 || type == DataType::INT64 ||
+         type == DataType::UINT32 || type == DataType::UINT64;
+}
+
+
+InvertedColumnIndexer::TermBounds InvertedColumnIndexer::read_term_bounds()
+    const noexcept try {
+  if (!supports_term_bounds()) return {};
+
+  auto options = ctx_.read_opts_;
+  options.fill_cache = false;
+  std::unique_ptr<rocksdb::Iterator> iter(
+      ctx_.db_->NewIterator(options, cf_terms_));
+  if (!iter) return {};
+  const auto width = field_.element_data_size();
+  iter->SeekToFirst();
+  if (!iter->Valid() || iter->key().size() != width) return {};
+  auto first = iter->key().ToString();
+  iter->SeekToLast();
+  if (!iter->Valid() || iter->key().size() != width) return {};
+  auto last = iter->key().ToString();
+
+  // Sealed indexes require dense local IDs. Reject contradictory posting
+  // counts when statistics are available, even without range buckets.
+  const auto rows = uint64_t(max_id_.load()) + 1;
+  const auto nulls = null_bitmap_.cardinality();
+  if (first > last || nulls >= rows ||
+      (doc_range_stat_ && doc_range_stat_->total_doc_count() != rows - nulls)) {
+    return {};
+  }
+  return {std::move(first), std::move(last), nulls != 0};
+} catch (...) {
+  // Bounds are optional. Leave the predicate to the normal query plan.
+  return {};
+}
+
+
+void InvertedColumnIndexer::publish_sealed(TermBounds bounds) {
+  term_bounds_ = std::move(bounds);
+  read_only_ = true;
+  sealed_.store(true, std::memory_order_release);
+}
+
+
 Status InvertedColumnIndexer::open() {
   if (field_.index_type() != IndexType::INVERT) {
     return Status::InvalidArgument();
@@ -66,6 +112,7 @@ Status InvertedColumnIndexer::open() {
 
   // Get max id if exists
   s = ctx_.db_->Get(ctx_.read_opts_, key_max_id(), &value);
+  const bool has_max_id = s.ok();
   if (s.ok()) {
     try {
       max_id_ = std::stoul(value);
@@ -134,8 +181,7 @@ Status InvertedColumnIndexer::open() {
   }
 
   if (has_seal_marker) {
-    read_only_ = true;
-    sealed_.store(true, std::memory_order_release);
+    publish_sealed(has_max_id ? read_term_bounds() : TermBounds{});
   }
 
   LOG_INFO("Opened %s", id().c_str());

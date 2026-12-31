@@ -22,6 +22,7 @@
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_error.h>
+#include "utility/budgeted_input_policy.h"
 
 namespace zvec {
 namespace core {
@@ -1871,6 +1872,13 @@ class MergedProviderIndexHolder::OrdinalReader final
     }
     if (ret != 0) return fail(ret);
     if (!raw) return fail(IndexError_Runtime);
+    if (source.need_revert) {
+      ret = DecodeRow(source, raw, owner_->element_size(),
+                      owner_->budget_memory_, decoded_);
+      block_ = {};
+      if (ret != 0) return fail(ret);
+      raw = decoded_.value.data();
+    }
     *data = raw;
     *key = ordinal;
     return 0;
@@ -1880,6 +1888,7 @@ class MergedProviderIndexHolder::OrdinalReader final
 
   void reset() override {
     block_ = {};
+    decoded_ = {};
     provider_.reset();
     source_index_ = std::numeric_limits<size_t>::max();
     group_cache_.reset();
@@ -1892,8 +1901,22 @@ class MergedProviderIndexHolder::OrdinalReader final
     if (provider_ && ordinal >= source_begin_ &&
         ordinal < owner_->sources_[source_index_].output_end)
       return 0;
-    reset();
+    // A later provider may need decoding even if the first one is FP32.
+    // Charge the row before the first page pin and optional dump buffers.
+    // Only an explicit reset ends this pass and releases the row.
     auto &sources = owner_->sources_;
+    if (!provider_) {
+      size_t begin = 0;
+      for (const auto &source : sources) {
+        if (source.need_revert && source.output_end > begin) {
+          decoded_.reserve(owner_->element_size());
+          break;
+        }
+        begin = source.output_end;
+      }
+    }
+    provider_.reset();
+    group_cache_.reset();
     auto it = std::upper_bound(
         sources.begin(), sources.end(), ordinal,
         [](size_t n, const Source &s) { return n < s.output_end; });
@@ -1922,6 +1945,7 @@ class MergedProviderIndexHolder::OrdinalReader final
   std::shared_ptr<const OrdinalMap> map_;
   IndexProvider::Pointer provider_{};
   IndexStorage::MemoryBlock block_{};
+  ailego::BudgetedStringWorkspace decoded_;
   size_t source_index_{std::numeric_limits<size_t>::max()};
   size_t source_begin_{0};
   OrdinalMap::GroupCache group_cache_{};
@@ -1935,9 +1959,8 @@ int MergedProviderIndexHolder::create_ordinal_reader(
   if (status() != 0) {
     return status();
   }
-  // Builders materialize decoded rows from the sequential iterator.
   for (const auto &source : sources_) {
-    if (source.need_revert) {
+    if (source.need_revert && !source.allow_ordinal_decode) {
       return IndexError_NotImplemented;
     }
   }
@@ -1945,6 +1968,7 @@ int MergedProviderIndexHolder::create_ordinal_reader(
     set_status(IndexError_Canceled);
     return status();
   }
+  if (requires_sequential_reads_) return IndexError_NotImplemented;
   std::shared_ptr<const OrdinalMap> map;
   int ret = acquire_ordinal_map(&map);
   if (ret != 0) {
@@ -2123,6 +2147,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     source.consecutive_keys = true;
     KeySeqHash key_hash;
     size_t ordinal = 0;
+    bool has_non_positional_key = false;
     bool data_validated = false;
     ailego::BudgetedStringWorkspace decoded;
     for (; iter->is_valid(); iter->next(), ++ordinal) {
@@ -2176,8 +2201,13 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         prev_kept = keep_item;
       }
       if (keep_item) {
+        if (key != ordinal) has_non_positional_key = true;
         if (key > std::numeric_limits<uint32_t>::max()) {
           source.has_wide_keys = true;
+          // A retained Flat hole has no lookup key, even with an ID map.
+          if (key == UINT64_MAX && source.owner->name() == "FlatStreamer") {
+            requires_sequential_reads_ = true;
+          }
         }
         if (!data_validated) {
           const void *source_data = iter->data();
@@ -2230,6 +2260,15 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       CommitChunkFilter(&source, chunk_begin, ordinal - chunk_begin, chunk_bits,
                         chunk_kept, chunk_runs, chunk_first_kept,
                         chunk_last_kept, source_kept);
+    }
+    // Without an ID map, Flat resolves a key as the physical row before
+    // filtering. A different key can silently retrieve another vector.
+    if (has_non_positional_key) {
+      const auto *storage =
+          dynamic_cast<const StorageBackedIndexProvider *>(provider.get());
+      if (storage && storage->requires_positional_keys()) {
+        requires_sequential_reads_ = true;
+      }
     }
     source.iterated_count = ordinal;
     source.output_end = count_;

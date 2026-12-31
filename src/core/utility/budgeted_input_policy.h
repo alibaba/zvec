@@ -48,6 +48,11 @@ class StorageBackedIndexProvider : public IndexProvider,
     return budget_workspace_;
   }
 
+  // True when get_vector(key) interprets key as a physical row number.
+  virtual bool requires_positional_keys() const {
+    return false;
+  }
+
  private:
   bool budget_workspace_;
 };

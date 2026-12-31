@@ -21,12 +21,16 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <random>
 #include <set>
@@ -132,6 +136,13 @@ class CollectionTest : public ::testing::Test {
       ASSERT_TRUE(status.ok()) << status.message();
     }
     ASSERT_NO_FATAL_FAILURE(reopen());
+  }
+
+  std::vector<SegmentMeta::Ptr> persisted_segments() {
+    auto manager = VersionManager::Recovery(col_path);
+    EXPECT_TRUE(manager.has_value()) << manager.error().message();
+    if (!manager) return {};
+    return manager.value()->get_current_version().persisted_segment_metas();
   }
 
   Doc make_doc(const std::string &id, int32_t value,
@@ -3776,6 +3787,662 @@ TEST_F(CollectionTest, Feature_Optimize_General) {
   }
 }
 
+namespace {
+class InvertedSealTest : public CollectionTest {
+ protected:
+  void prepare_writer(bool full = false) {
+    auto schema = make_schema();
+    if (full) {
+      schema.set_max_doc_count_per_segment(2000);
+    }
+    ASSERT_TRUE(
+        schema.add_index("value", std::make_shared<InvertIndexParams>()).ok());
+    ASSERT_NO_FATAL_FAILURE(create(schema));
+    // Two terms per range, so sealing retains the range index.
+    for (int start : {0, 1000}) {
+      std::vector<Doc> initial;
+      for (int i = start; i < start + 1000; ++i) {
+        initial.push_back(make_doc(std::to_string(i), i));
+      }
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1000));
+    }
+  }
+
+  void check_range(const std::vector<std::string> &expected = {"1998", "1999",
+                                                               "new"}) {
+    SearchQuery query;
+    query.filter_ = "value >= 1998";
+    query.topk_ = 10;
+    auto result = collection_->query(query);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    std::vector<std::string> ids;
+    for (const auto &doc : result.value()) {
+      ids.push_back(doc->pk());
+    }
+    std::sort(ids.begin(), ids.end());
+    EXPECT_EQ(ids, expected);
+  }
+
+  struct OptimizeLogger final : ailego::Logger {
+    OptimizeLogger(std::string_view message, std::function<void()> callback)
+        : trigger(message), on_match(std::move(callback)) {}
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format,
+             va_list args) override {
+      if (std::string_view(format) != trigger) return;
+      if (!path.empty()) {
+        char text[512];
+        std::vsnprintf(text, sizeof(text), format, args);
+        if (std::string_view(text).find(path) == std::string_view::npos) return;
+      }
+      if (++matches == 1) {
+        on_match();
+      }
+    }
+    std::string_view trigger;
+    std::string path;
+    std::atomic<size_t> matches{0};
+    std::function<void()> on_match;
+  };
+
+  // Pause the optimizer at a specific log message. The timeout releases it
+  // even if a regression blocks the insert or query on the collection lock.
+  void during_optimize(std::string_view message,
+                       const std::function<void()> &operation,
+                       StatusCode expected = StatusCode::OK,
+                       size_t expected_matches = 0,
+                       std::string_view path = {}) {
+    std::promise<void> paused;
+    std::promise<void> resume;
+    auto barrier = std::make_shared<OptimizeLogger>(message, [&] {
+      paused.set_value();
+      EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(10)),
+                std::future_status::ready);
+    });
+    barrier->path = path;
+    auto previous = ailego::LoggerBroker::Register(barrier);
+    int level = ailego::Logger::LEVEL_DEBUG;
+    while (level <= ailego::Logger::LEVEL_FATAL &&
+           !ailego::LoggerBroker::IsLevelEnabled(level)) {
+      ++level;
+    }
+    auto restore = ailego::ScopeGuard::Make([&] {
+      ailego::LoggerBroker::SetLevel(level);
+      ailego::LoggerBroker::Register(previous);
+    });
+    ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+    auto optimizer =
+        std::async(std::launch::async, [&] { return collection_->optimize(); });
+    {
+      auto release = ailego::ScopeGuard::Make([&] { resume.set_value(); });
+      ASSERT_EQ(paused.get_future().wait_for(std::chrono::seconds(10)),
+                std::future_status::ready);
+      operation();
+    }
+    auto status = optimizer.get();
+    ASSERT_EQ(status.code(), expected) << status.message();
+    if (expected_matches) {
+      EXPECT_EQ(barrier->matches.load(), expected_matches);
+    }
+  }
+
+  void write_during_optimize(std::string_view message,
+                             std::string_view path = {}) {
+    during_optimize(
+        message,
+        [&] {
+          std::vector<Doc> added{make_doc("new", 2000)};
+          ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+          ASSERT_NO_FATAL_FAILURE(check_range());
+        },
+        StatusCode::OK, /*expected_matches=*/0, path);
+  }
+
+  void fail_writer_switch() {
+    ASSERT_NO_FATAL_FAILURE(prepare_writer());
+    ASSERT_TRUE(collection_->flush().ok());
+    // Creation and the checkpoint installed manifests 0 and 1. Block
+    // installation of the writer switch, leaving the checkpoint readable.
+    auto path = FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, 2);
+    ASSERT_TRUE(FileHelper::CreateDirectory(path));
+    auto status = collection_->optimize();
+    ASSERT_FALSE(status.ok());
+    ASSERT_NE(status.message().find(path), std::string::npos);
+    // The pending switch retains the prepared writer, but the checkpoint
+    // must still point to the old writer until publication succeeds.
+    Version checkpoint;
+    auto previous =
+        FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, 1);
+    ASSERT_TRUE(Version::Load(previous, &checkpoint).ok());
+    ASSERT_TRUE(checkpoint.writing_segment_meta());
+    EXPECT_EQ(checkpoint.writing_segment_meta()->id(), 0u);
+    EXPECT_FALSE(collection_->sync_wal().ok());
+    ASSERT_NO_FATAL_FAILURE(expect_value("0", 0));
+
+    std::vector<Doc> updates{make_doc("0", 2000)};
+    EXPECT_FALSE(collection_->upsert(updates).has_value());
+    EXPECT_FALSE(collection_->delete_({"1"}).has_value());
+    EXPECT_FALSE(collection_->delete_by_filter("value = 2").ok());
+    ASSERT_TRUE(FileHelper::RemoveDirectory(path));
+  }
+};
+}  // namespace
+
+TEST_F(InvertedSealTest, RollOverDuringWriterPreparation) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer(/*full=*/true));
+  // Inserting while the replacement index opens rolls the full writer.
+  // The prepared writer must start after the row in the intervening segment.
+  ASSERT_NO_FATAL_FAILURE(write_during_optimize("Opened %s"));
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  auto writer = manager.value()->get_current_version().writing_segment_meta();
+  ASSERT_TRUE(writer && writer->has_writing_forward_block());
+  EXPECT_EQ(writer->writing_forward_block()->min_doc_id(), 2001u);
+  std::vector<Doc> added{make_doc("after", 2001)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  expect_value("1999", 1999);
+  expect_value("new", 2000);
+  expect_value("after", 2001);
+}
+
+TEST_F(InvertedSealTest, FailedPreparationKeepsWriterUsable) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  auto id = manager.value()->get_current_version().next_segment_id();
+  auto path = FileHelper::MakeSegmentPath(col_path, id);
+  ASSERT_TRUE(FileHelper::CreateDirectory(path));
+  EXPECT_FALSE(collection_->optimize().ok());
+  EXPECT_TRUE(FileHelper::DirectoryExists(path));
+  std::vector<Doc> added{make_doc("new", 2000)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check_range();
+}
+
+TEST_F(InvertedSealTest, CheckpointFailureDiscardsPreparedWriter) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  std::vector<Doc> updates{make_doc("0", 2000)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->upsert(updates), 1));
+
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  auto id = manager.value()->get_current_version().next_segment_id();
+  auto suffix = manager.value()->delete_snapshot_path_suffix() + 1;
+  auto next = FileHelper::MakeFilePath(col_path, FileID::DELETE_FILE, suffix);
+  auto pending = next + ".pending";
+  // Fail the old writer's checkpoint after the new directory was created.
+  ASSERT_TRUE(FileHelper::CreateDirectory(pending));
+  EXPECT_FALSE(collection_->optimize().ok());
+  auto prepared = FileHelper::MakeSegmentPath(col_path, id);
+  EXPECT_FALSE(FileHelper::DirectoryExists(prepared));
+  ASSERT_TRUE(FileHelper::RemoveDirectory(pending));
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  expect_value("0", 2000);
+}
+
+TEST_F(InvertedSealTest, CancelDuringWriterPreparation) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  auto id = manager.value()->get_current_version().next_segment_id();
+  ASSERT_NO_FATAL_FAILURE(during_optimize(
+      "Opened %s", [&] { EXPECT_TRUE(collection_->cancel_optimize()); },
+      StatusCode::CANCELLED));
+  EXPECT_FALSE(
+      FileHelper::DirectoryExists(FileHelper::MakeSegmentPath(col_path, id)));
+  std::vector<Doc> added{make_doc("new", 2000)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check_range();
+}
+
+TEST_F(InvertedSealTest, CancelDuringDeferredSeal) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_NO_FATAL_FAILURE(during_optimize(
+      "Generated statistical indexes in %s",
+      [&] { EXPECT_TRUE(collection_->cancel_optimize()); },
+      StatusCode::CANCELLED));
+
+  // The switch already committed. Queries work from terms, and the same
+  // writable index can finish sealing in place on the next optimize.
+  ASSERT_NO_FATAL_FAILURE(check_range({"1998", "1999"}));
+  auto before = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(before.has_value()) << before.error().message();
+  auto old = (*before)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(old.size(), 1u);
+  ASSERT_NO_FATAL_FAILURE(
+      during_optimize("Generated statistical indexes in %s",
+                      [&] { check_range({"1998", "1999"}); }));
+  auto after = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(after.has_value()) << after.error().message();
+  auto reused = (*after)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(reused.size(), 1u);
+  EXPECT_EQ(old.front()->id(), reused.front()->id());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check_range({"1998", "1999"});
+}
+
+TEST_F(InvertedSealTest, RebuildAfterDeferredFlushFailure) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_TRUE(collection_->flush().ok());
+  auto checkpoint = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(checkpoint.has_value()) << checkpoint.error().message();
+  auto writer = (*checkpoint)->get_current_version().writing_segment_meta();
+  ASSERT_TRUE(writer);
+  const auto &blocks = writer->persisted_blocks();
+  auto block = std::find_if(blocks.begin(), blocks.end(), [](const auto &b) {
+    return b.type() == BlockType::SCALAR_INDEX;
+  });
+  ASSERT_NE(block, blocks.end());
+
+  // A real SST creation failure can leave the RocksDB handle unable to
+  // accept writes even after the directory becomes writable again.
+  auto path =
+      FileHelper::MakeInvertIndexPath(col_path, writer->id(), block->id());
+  DirectoryWriteBlockerForTest blocker(path);
+  if (!blocker.enabled()) {
+    GTEST_SKIP() << blocker.skip_reason();
+  }
+  auto failed = collection_->optimize();
+  blocker.restore();
+  ASSERT_FALSE(failed.ok());
+  ASSERT_NE(failed.message().find("Failed to flush ranges"), std::string::npos)
+      << failed.message();
+
+  // The retry must rebuild without reopening the collection. Pause while
+  // closing the old handle to verify that publication has released both locks.
+  ASSERT_NO_FATAL_FAILURE(write_during_optimize("Closed %s", path));
+  auto after = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(after.has_value()) << after.error().message();
+  auto rebuilt = (*after)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(rebuilt.size(), 1u);
+  EXPECT_NE(rebuilt.front()->id(), writer->id());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check_range();
+}
+
+class ReplacedSealTest : public InvertedSealTest,
+                         public ::testing::WithParamInterface<bool> {};
+
+TEST_P(ReplacedSealTest, OnlySealCompactionOutputOnRetry) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_NO_FATAL_FAILURE(during_optimize(
+      "Generated statistical indexes in %s",
+      [&] { EXPECT_TRUE(collection_->cancel_optimize()); },
+      StatusCode::CANCELLED));
+
+  std::vector<std::string> expected{"1998", "1999"};
+  const bool purge = GetParam();
+  if (purge) {
+    ASSERT_TRUE(collection_->delete_by_filter("value < 1000").ok());
+  } else {
+    std::vector<Doc> added{make_doc("new", 2000)};
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+    expected.emplace_back("new");
+  }
+
+  // Both a purge and a merge rebuild the index from the forward store.
+  // Only the output should generate statistics, including on a retry.
+  ASSERT_NO_FATAL_FAILURE(during_optimize(
+      "Generated statistical indexes in %s", [&] { check_range(expected); },
+      StatusCode::OK, /*expected_matches=*/1));
+  auto after = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(after.has_value()) << after.error().message();
+  auto segments = (*after)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(segments.size(), 1u);
+  EXPECT_EQ(segments.front()->doc_count(), purge ? 1000u : 2001u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check_range(expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(Optimize, ReplacedSealTest, ::testing::Bool());
+
+TEST_F(InvertedSealTest, ReadsAndWritesDuringSeal) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_NO_FATAL_FAILURE(
+      write_during_optimize("Generated statistical indexes in %s"));
+  // The new row still belongs to the WAL. The optimize commit must preserve
+  // the checkpoint rather than counting the row again on WAL replay.
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  auto writer = manager.value()->get_current_version().writing_segment_meta();
+  ASSERT_TRUE(writer && writer->has_writing_forward_block());
+  EXPECT_EQ(writer->writing_forward_block()->doc_count(), 0u);
+
+  ASSERT_NO_FATAL_FAILURE(check_range());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check_range();
+}
+
+TEST_F(InvertedSealTest, UpsertsDuringSealKeepCheckpointedRows) {
+  options_.wal_sync_interval_ms_ = 0;
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_NO_FATAL_FAILURE(
+      during_optimize("Generated statistical indexes in %s", [&] {
+        // Replace half the rows to cross the physical purge threshold.
+        std::vector<Doc> updates;
+        for (int i = 0; i < 1000; ++i) {
+          updates.push_back(make_doc(std::to_string(i), i + 2000));
+        }
+        ASSERT_NO_FATAL_FAILURE(
+            expect_write(collection_->upsert(updates), 1000));
+      }));
+
+  // The new WAL may be lost on power failure. The persisted segment must
+  // still contain every row from the last checkpoint, including old values.
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  auto version = (*manager)->get_current_version();
+  auto segments = version.persisted_segment_metas();
+  ASSERT_EQ(segments.size(), 1u);
+  EXPECT_EQ(segments.front()->doc_count(), 2000u);
+  EXPECT_EQ(version.writing_segment_meta()->doc_count(), 0u);
+  ASSERT_NO_FATAL_FAILURE(expect_value("0", 2000));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("0", 2000));
+  ASSERT_NO_FATAL_FAILURE(expect_value("1000", 1000));
+}
+
+TEST_F(InvertedSealTest, RetryOptimizeAfterFailedWriterSwitch) {
+  ASSERT_NO_FATAL_FAILURE(fail_writer_switch());
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_EQ(collection_->stats().value().doc_count, 2000u);
+  ASSERT_NO_FATAL_FAILURE(expect_value("0", 0));
+  ASSERT_NO_FATAL_FAILURE(check_range({"1998", "1999"}));
+}
+
+TEST_F(InvertedSealTest, FailedMergeCommitKeepsBothInputs) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_TRUE(collection_->optimize().ok());
+  std::vector<Doc> added{make_doc("new", 2000)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+
+  // Only block the final manifest, after both input segments are committed.
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(during_optimize(
+      "Compacted scalar and scalar index",
+      [&] {
+        for (const auto &entry :
+             std::filesystem::directory_iterator(col_path)) {
+          if (entry.path().stem() == GetFileName(FileID::MANIFEST_FILE)) {
+            auto id = std::stoul(entry.path().extension().string().substr(1));
+            path = FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE,
+                                            id + 1);
+          }
+        }
+        ASSERT_FALSE(path.empty());
+        ASSERT_TRUE(FileHelper::CreateDirectory(path));
+      },
+      StatusCode::INTERNAL_ERROR));
+  ASSERT_TRUE(FileHelper::RemoveDirectory(path));
+
+  // A later checkpoint must not pick up the failed merge's output.
+  std::vector<Doc> after{make_doc("after", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(after), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  auto segments = (*manager)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(segments.size(), 2u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(expect_value("after", 1));
+  check_range();
+}
+
+TEST_F(InvertedSealTest, ReopenAfterFailedSynchronousSwitch) {
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  ASSERT_TRUE(collection_->flush().ok());
+  auto path = FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, 2);
+  ASSERT_TRUE(FileHelper::CreateDirectory(path));
+  // Iterators seal the inverted index synchronously, before the switch.
+  ASSERT_FALSE(collection_->create_iterator().has_value());
+  ASSERT_TRUE(FileHelper::RemoveDirectory(path));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  std::vector<Doc> added{make_doc("new", 2000)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check_range();
+}
+
+TEST_F(CollectionTest, ReopenAfterFailedFtsWriterSwitch) {
+  auto schema = make_schema();
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "content", DataType::STRING, false,
+                      std::make_shared<FtsIndexParams>()))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  auto insert = [&](const std::string &key) {
+    std::vector<Doc> batch{make_doc(key, 1)};
+    ASSERT_TRUE(batch.front().set<std::string>("content", "hello"));
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(batch), 1));
+  };
+  ASSERT_NO_FATAL_FAILURE(insert("old"));
+  ASSERT_TRUE(collection_->flush().ok());
+  auto path = FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, 2);
+  ASSERT_TRUE(FileHelper::CreateDirectory(path));
+  ASSERT_FALSE(collection_->optimize().ok());
+  ASSERT_TRUE(FileHelper::RemoveDirectory(path));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(insert("new"));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  SearchQuery query;
+  query.target_.field_name_ = "content";
+  FtsClause clause;
+  clause.query_string_ = "hello";
+  query.target_.clause_ = clause;
+  query.topk_ = 10;
+  auto docs = collection_->query(query);
+  ASSERT_TRUE(docs.has_value()) << docs.error().message();
+  EXPECT_EQ(docs->size(), 2u);
+}
+
+#if GTEST_HAS_DEATH_TEST
+TEST_F(InvertedSealTest, SyncedInsertSurvivesFailedWriterSwitch) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        fail_writer_switch();
+        if (HasFailure()) std::_Exit(1);
+        std::vector<Doc> added{make_doc("new", 2000)};
+        expect_write(collection_->insert(added), 1);
+        if (HasFailure() || !collection_->sync_wal().ok()) std::_Exit(2);
+        // No graceful close or checkpoint can rescue an unpublished writer.
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("new", 2000));
+  ASSERT_EQ(collection_->stats().value().doc_count, 2001u);
+  check_range();
+}
+
+class InterruptedSealTest : public InvertedSealTest,
+                            public ::testing::WithParamInterface<bool> {};
+
+TEST_P(InterruptedSealTest, ReopenAfterExitBeforeRangePublication) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        prepare_writer(/*full=*/true);
+        if (HasFatalFailure()) std::_Exit(1);
+        ailego::LoggerBroker::Register(std::make_shared<OptimizeLogger>(
+            "Generated statistical indexes in %s", [] { std::_Exit(0); }));
+        ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+        collection_->optimize();
+        std::_Exit(2);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  // The manifest has switched writers. The old segment must still answer
+  // range queries from its terms without a completed range index.
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  auto version = manager.value()->get_current_version();
+  ASSERT_EQ(version.persisted_segment_metas().size(), 1u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  // Exercise both a lone trailing segment and a full segment that cannot
+  // merge with its successor. Neither would otherwise need compaction.
+  std::vector<std::string> expected{"1998", "1999"};
+  if (GetParam()) {
+    std::vector<Doc> added{make_doc("new", 2000)};
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(added), 1));
+    expected.emplace_back("new");
+  }
+  ASSERT_NO_FATAL_FAILURE(check_range(expected));
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_TRUE(collection_->close().ok());
+
+  // Range queries also work via the fallback. Check publication on disk.
+  auto recovered = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+  auto segments = (*recovered)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(segments.size(), GetParam() ? 2u : 1u);
+  EXPECT_NE(segments.front()->id(),
+            version.persisted_segment_metas().front()->id());
+  const auto &blocks = segments.front()->persisted_blocks();
+  auto block = std::find_if(blocks.begin(), blocks.end(), [](const auto &b) {
+    return b.type() == BlockType::SCALAR_INDEX;
+  });
+  ASSERT_NE(block, blocks.end());
+  auto path = FileHelper::MakeInvertIndexPath(col_path, segments.front()->id(),
+                                              block->id());
+  rocksdb::DB *raw = nullptr;
+  auto status = rocksdb::DB::OpenForReadOnly(rocksdb::Options(), path, &raw);
+  ASSERT_TRUE(status.ok()) << status.ToString();
+  std::unique_ptr<rocksdb::DB> db(raw);
+  std::string marker;
+  ASSERT_TRUE(
+      db->Get(rocksdb::ReadOptions(), "value" + INVERT_KEY_SEALED, &marker)
+          .ok());
+  EXPECT_EQ(marker, "sealed");
+  db.reset();
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  check_range(expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(Optimize, InterruptedSealTest, ::testing::Bool());
+#endif
+
+TEST_F(CollectionTest, OptimizeExcludesEmptySegmentsFromPurgeRatio) {
+  auto schema = make_schema();
+  schema.set_max_doc_count_per_segment(1000);
+  auto hnsw = std::make_shared<HnswIndexParams>(MetricType::IP, 16, 100,
+                                                QuantizeType::INT8);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 16, false, hnsw))
+                  .ok());
+  for (bool enable_mmap : {true, false}) {
+    SCOPED_TRACE(enable_mmap);
+    options_.enable_mmap_ = enable_mmap;
+    ASSERT_NO_FATAL_FAILURE(create(schema));
+    auto append = [&](int first, int end) {
+      return TestHelper::CollectionInsertDoc(collection_, first, end, false,
+                                             false, true);
+    };
+    ASSERT_TRUE(append(0, 600).ok());
+    ASSERT_TRUE(collection_->optimize().ok());
+    auto segments = persisted_segments();
+    ASSERT_EQ(segments.size(), 1u);
+    const auto first_id = segments.front()->id();
+
+    // Overflow by one physical row so the new batch starts another graph.
+    ASSERT_TRUE(append(600, 1001).ok());
+    ASSERT_TRUE(collection_->optimize().ok());
+    segments = persisted_segments();
+    ASSERT_EQ(segments.size(), 2u);
+    EXPECT_EQ(segments[0]->id(), first_id);
+    EXPECT_EQ(segments[0]->doc_count(), 600u);
+    EXPECT_EQ(segments[1]->doc_count(), 401u);
+    EXPECT_TRUE(segments[1]->vector_indexed("vec"));
+
+    // Overall 700/1600 rows are deleted, but only 100/1000 remain deleted
+    // after retiring the first graph. Keep those rows in the tail merge.
+    ASSERT_TRUE(collection_->delete_by_filter("value < 700").ok());
+    ASSERT_TRUE(append(1001, 1600).ok());
+    ASSERT_TRUE(collection_->optimize().ok());
+    EXPECT_FALSE(std::filesystem::exists(
+        FileHelper::MakeSegmentPath(col_path, first_id)));
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    segments = persisted_segments();
+    ASSERT_EQ(segments.size(), 1u);
+    EXPECT_EQ(segments[0]->doc_count(), 1000u);
+    EXPECT_TRUE(segments[0]->vector_indexed("vec"));
+    auto stats = collection_->stats();
+    ASSERT_TRUE(stats.has_value());
+    EXPECT_EQ(stats->doc_count, 900u);
+    for (int id : {700, 1000, 1001, 1599}) {
+      ASSERT_NO_FATAL_FAILURE(expect_value(TestHelper::MakePK(id), id));
+    }
+
+    ASSERT_TRUE(collection_->delete_by_filter("value < 1600").ok());
+    ASSERT_TRUE(collection_->optimize().ok());
+    ASSERT_TRUE(persisted_segments().empty());
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    ASSERT_TRUE(append(0, 1).ok());
+    ASSERT_NO_FATAL_FAILURE(expect_value(TestHelper::MakePK(0), 0));
+    ASSERT_TRUE(collection_->destroy().ok());
+    collection_.reset();
+  }
+}
+
+TEST_F(CollectionTest, OptimizeRetainsLiveRowsAcrossGapsInDocumentIds) {
+  auto schema = TestHelper::CreateSchemaWithVectorIndex();
+  ASSERT_NO_FATAL_FAILURE(create(*schema));
+  ASSERT_TRUE(TestHelper::CollectionInsertDoc(collection_, 0, 16).ok());
+  // Purging leaves more tombstones inside the ID range than physical rows.
+  std::vector<std::string> keys;
+  for (int i = 1; i <= 10; ++i) keys.push_back(TestHelper::MakePK(i));
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->delete_(keys), 10));
+  ASSERT_TRUE(collection_->optimize().ok());
+  const auto segments = persisted_segments();
+  ASSERT_EQ(segments.size(), 1u);
+  ASSERT_EQ(segments.front()->doc_count(), 6u);
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_EQ(persisted_segments().size(), 1u);
+  ASSERT_NO_FATAL_FAILURE(expect_value(TestHelper::MakePK(15), 15, "int32"));
+}
+
+TEST_F(CollectionTest, OptimizeRetriesFailedRetirement) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> docs{make_doc("old", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  ASSERT_TRUE(collection_->optimize().ok());
+  const auto before = persisted_segments();
+  ASSERT_EQ(before.size(), 1u);
+  const auto path = FileHelper::MakeSegmentPath(col_path, before[0]->id());
+
+  // Checkpoint the delete so the next save publishes the retirement itself.
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->delete_({"old"}), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+  Version::before_save_for_test = [] { throw std::bad_alloc(); };
+  EXPECT_THROW(collection_->optimize(), std::bad_alloc);
+  Version::before_save_for_test = nullptr;
+  EXPECT_TRUE(std::filesystem::exists(path));
+  ASSERT_EQ(persisted_segments().size(), 1u);
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_TRUE(collection_->optimize().ok());
+  EXPECT_TRUE(persisted_segments().empty());
+  EXPECT_FALSE(std::filesystem::exists(path));
+}
+
 TEST_F(CollectionTest, Feature_Optimize_Cancel) {
   namespace fs = std::filesystem;
   constexpr int kRows = 8192;
@@ -4846,6 +5513,110 @@ TEST_F(CollectionTest, Feature_Optimize_Superseded_Index_File_Removed) {
     auto doc = fetched.value()[expect_doc.pk()];
     ASSERT_NE(doc, nullptr);
     ASSERT_EQ(*doc, expect_doc);
+  }
+}
+
+TEST_F(CollectionTest, InvalidManifestDocIdsCannotRetireLiveSegments) {
+  for (bool enable_mmap : {true, false}) {
+    SCOPED_TRACE(enable_mmap);
+    options_.enable_mmap_ = enable_mmap;
+    ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+    for (int i : {0, 2}) {
+      std::vector<Doc> docs{make_doc(std::to_string(i), i),
+                            make_doc(std::to_string(i + 1), i + 1)};
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 2));
+      ASSERT_TRUE(collection_->flush().ok());
+    }
+    ASSERT_TRUE(collection_->optimize().ok());
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+
+    const auto segments = persisted_segments();
+    ASSERT_EQ(segments.size(), 1u);
+    const auto &original = segments.front();
+    ASSERT_EQ(original->persisted_blocks().size(), 2u);
+    const auto path = FileHelper::MakeSegmentPath(col_path, original->id());
+    auto publish = [&](const SegmentMeta::Ptr &meta) {
+      auto manager = VersionManager::Recovery(col_path);
+      ASSERT_TRUE(manager.has_value());
+      auto version = manager.value()->get_current_version();
+      ASSERT_TRUE(version.update_persisted_segment_meta(meta).ok());
+      ASSERT_TRUE(manager.value()->commit(std::move(version)).ok());
+    };
+
+    auto expect_rejected = [&](const SegmentMeta::Ptr &bad) {
+      ASSERT_NO_FATAL_FAILURE(publish(bad));
+      auto opened = Collection::Open(col_path, options_);
+      ASSERT_FALSE(opened.has_value());
+      EXPECT_EQ(opened.error().code(), StatusCode::INTERNAL_ERROR);
+      EXPECT_NE(opened.error().message().find("global document IDs"),
+                std::string::npos);
+      const auto retained = persisted_segments();
+      ASSERT_EQ(retained.size(), 1u);
+      EXPECT_EQ(*retained.front(), *bad);
+      for (const auto &block : original->persisted_blocks()) {
+        EXPECT_TRUE(std::filesystem::is_regular_file(
+            FileHelper::MakeForwardBlockPath(path, block.id(), !enable_mmap)));
+      }
+    };
+
+    // Remove the ID declaration from one primary block, then simulate a
+    // nonempty segment with only auxiliary columns. Keep the data intact.
+    for (bool all : {false, true}) {
+      SCOPED_TRACE(all);
+      auto bad = std::make_shared<SegmentMeta>(*original);
+      for (auto &block : bad->persisted_blocks()) {
+        block.del_column(GLOBAL_DOC_ID);
+        if (!all) break;
+        block.del_column(USER_ID);
+      }
+      ASSERT_NO_FATAL_FAILURE(expect_rejected(bad));
+    }
+
+    // The total still matches. Reads can fall back to locked fetch, but
+    // optimize must reject an inconsistent count in either block.
+    auto bad = std::make_shared<SegmentMeta>(*original);
+    bad->persisted_blocks()[0].set_doc_count(3);
+    bad->persisted_blocks()[1].set_doc_count(1);
+    ASSERT_NO_FATAL_FAILURE(publish(bad));
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    const auto status = collection_->optimize();
+    EXPECT_EQ(status.code(), StatusCode::INTERNAL_ERROR);
+    EXPECT_NE(status.message().find("document ID count mismatch"),
+              std::string::npos);
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+    EXPECT_TRUE(std::filesystem::is_directory(path));
+
+    // Restoring only the metadata must make every original row readable.
+    ASSERT_NO_FATAL_FAILURE(publish(original));
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    ASSERT_TRUE(collection_->optimize().ok());
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_NO_FATAL_FAILURE(expect_value(std::to_string(i), i));
+    }
+
+    // Only the first block has live rows. If it were mistaken for an
+    // auxiliary column block, optimize would retire the entire segment.
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->delete_({"2", "3"}), 2));
+    ASSERT_TRUE(collection_->flush().ok());
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+    bad = std::make_shared<SegmentMeta>(*original);
+    auto &first = bad->persisted_blocks().front();
+    first.del_column(GLOBAL_DOC_ID);
+    first.del_column(USER_ID);
+    ASSERT_NO_FATAL_FAILURE(expect_rejected(bad));
+    first.set_doc_count(0);
+    ASSERT_NO_FATAL_FAILURE(expect_rejected(bad));
+
+    ASSERT_NO_FATAL_FAILURE(publish(original));
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    ASSERT_NO_FATAL_FAILURE(expect_value("0", 0));
+    ASSERT_NO_FATAL_FAILURE(expect_value("1", 1));
+    EXPECT_EQ(collection_->stats().value().doc_count, 2u);
+    ASSERT_TRUE(collection_->destroy().ok());
+    collection_.reset();
   }
 }
 
@@ -9329,6 +10100,80 @@ TEST_F(CollectionTest, FtsMergeUsesPrimaryRowCountAfterAddColumn) {
       ASSERT_NO_FATAL_FAILURE(check_results());
       ASSERT_NO_FATAL_FAILURE(reopen());
       ASSERT_NO_FATAL_FAILURE(check_results());
+      ASSERT_TRUE(collection_->destroy().ok());
+      collection_.reset();
+    }
+  }
+}
+
+TEST_F(CollectionTest, FtsMergeSkipsAuxiliaryRowsAfterSegmentRetirement) {
+  CollectionSchema schema("fts_retirement");
+  schema.set_max_doc_count_per_segment(1000);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "content", DataType::STRING, false,
+                      std::make_shared<FtsIndexParams>()))
+                  .ok());
+  for (bool mmap : {true, false}) {
+    SCOPED_TRACE(mmap);
+    for (int head_deletes : {0, 301}) {
+      SCOPED_TRACE(head_deletes);
+      options_.enable_mmap_ = mmap;
+      ASSERT_NO_FATAL_FAILURE(create(schema));
+      auto append = [&](int begin, int end, const std::string &term) {
+        std::vector<Doc> docs;
+        for (int i = begin; i < end; ++i) {
+          Doc doc;
+          doc.set_pk(std::to_string(i));
+          doc.set<std::string>("content", term);
+          docs.emplace_back(std::move(doc));
+        }
+        ASSERT_NO_FATAL_FAILURE(
+            expect_write(collection_->insert(docs), docs.size()));
+      };
+
+      // A has 800 primary rows and a separate 800-row DDL column. B does not
+      // fit in A. Retiring B lets C merge directly into A.
+      ASSERT_NO_FATAL_FAILURE(append(0, 800, "head"));
+      auto extra =
+          std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+      ASSERT_TRUE(collection_->add_column(extra, "", AddColumnOptions()).ok());
+      ASSERT_NO_FATAL_FAILURE(append(800, 1100, "middle"));
+      ASSERT_TRUE(collection_->optimize().ok());
+      ASSERT_EQ(persisted_segments().size(), 2u);
+      ASSERT_NO_FATAL_FAILURE(append(1100, 1300, "tail"));
+      std::vector<std::string> keys;
+      // Exercise both the plain merge and a purge of >30% of A+C.
+      for (int i = 800 - head_deletes; i < 1100; ++i) {
+        keys.push_back(std::to_string(i));
+      }
+      ASSERT_NO_FATAL_FAILURE(
+          expect_write(collection_->delete_(keys), keys.size()));
+
+      auto check_tail = [&] {
+        SearchQuery query;
+        query.target_.field_name_ = "content";
+        FtsClause fts;
+        fts.query_string_ = "tail";
+        query.target_.clause_ = fts;
+        query.topk_ = 200;
+        auto result = collection_->query(query);
+        ASSERT_TRUE(result.has_value()) << result.error().message();
+        ASSERT_EQ(result->size(), 200u);
+        std::set<std::string> hits;
+        for (const auto &doc : *result) hits.insert(doc->pk());
+        for (int i = 1100; i < 1300; ++i) {
+          ASSERT_EQ(hits.count(std::to_string(i)), 1u) << i;
+        }
+      };
+      ASSERT_NO_FATAL_FAILURE(check_tail());
+      ASSERT_TRUE(collection_->optimize().ok());
+      const auto merged = persisted_segments();
+      ASSERT_EQ(merged.size(), 1u);
+      EXPECT_EQ(merged.front()->doc_count(), 1000u - head_deletes);
+      ASSERT_NO_FATAL_FAILURE(check_tail());
+      ASSERT_NO_FATAL_FAILURE(reopen());
+      ASSERT_NO_FATAL_FAILURE(check_tail());
       ASSERT_TRUE(collection_->destroy().ok());
       collection_.reset();
     }

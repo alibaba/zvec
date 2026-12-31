@@ -152,9 +152,8 @@ struct CompactTask {
 
   const std::string collection_path_;
   const CollectionSchema::Ptr schema_;
-  const std::vector<Segment::Ptr>
-      input_segments_;  // size must > 1 when filter is nullptr; size could = 1
-                        // when filter is not nullptr
+  // A single input can require a rebuild even without a deletion filter.
+  const std::vector<Segment::Ptr> input_segments_;
   SegmentID output_segment_id_;
   // Allocated before building when the final path uses a different ID from
   // the temporary directory. Custom metadata binds this stable final ID.

@@ -685,6 +685,52 @@ TEST_P(FtsSegmentPublicationTest,
   ASSERT_TRUE((*collection)->close().ok());
 }
 
+TEST_P(FtsSegmentPublicationTest, UpgradeRetiresFullyDeletedLegacySegment) {
+  const auto dir = path_ + "/legacy";
+  const CollectionOptions options{false, GetParam()};
+  auto collection = internal::CreateLegacyFtsCollection(dir, schema_, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  std::vector<Doc> docs(1);
+  docs.front().set_pk("old");
+  ASSERT_TRUE(docs.front().set<std::string>("text", "needle"));
+  auto inserted = (*collection)->insert(docs);
+  ASSERT_TRUE(inserted && inserted->size() == 1 && inserted->front().ok());
+  auto deleted = (*collection)->delete_({"old"});
+  ASSERT_TRUE(deleted && deleted->size() == 1 && deleted->front().ok());
+
+  // No merge task produces an output. The commit must still remove the
+  // expired input and keep the run writer at the next document ID.
+  auto status = (*collection)->optimize();
+  ASSERT_TRUE(status.ok()) << status.message();
+  auto manifest = VersionManager::Recovery(dir);
+  ASSERT_TRUE(manifest) << manifest.error().message();
+  const auto version = (*manifest)->get_current_version();
+  EXPECT_TRUE(version.persisted_segment_metas().empty());
+  ASSERT_TRUE(version.use_fts_runs());
+  ASSERT_TRUE(version.writing_segment_meta()->has_writing_forward_block());
+  EXPECT_EQ(
+      1u,
+      version.writing_segment_meta()->writing_forward_block()->min_doc_id());
+
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  collection = Collection::Open(dir, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  docs.front().set_pk("new");
+  inserted = (*collection)->insert(docs);
+  ASSERT_TRUE(inserted && inserted->size() == 1 && inserted->front().ok());
+  SearchQuery query;
+  query.target_.field_name_ = "text";
+  FtsClause clause;
+  clause.match_string_ = "needle";
+  query.target_.clause_ = clause;
+  query.topk_ = 10;
+  auto hits = (*collection)->query(query);
+  ASSERT_TRUE(hits) << hits.error().message();
+  ASSERT_EQ(1u, hits->size());
+  EXPECT_EQ("new", hits->front()->pk_ref());
+}
+
 TEST_P(FtsSegmentPublicationTest, FirstOptimizeMergesLargeLegacyPostingTables) {
   const auto dir = path_ + "/legacy";
   auto schema = schema_;
@@ -2684,7 +2730,7 @@ TEST(FtsPublicationRegressionTest,
   }
 
   // Block creation of segment 1 after segment 0 seals during rollover so
-  // writing_segment_->has_sealed_indexer() stays true for the next write.
+  // writing_segment_->requires_writer_switch() stays true for the next write.
   const std::string seg1_path = FileHelper::MakeSegmentPath(path, 1);
   ASSERT_FALSE(std::filesystem::exists(seg1_path));
   {
