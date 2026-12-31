@@ -15,6 +15,8 @@
 #include "zvec_cached_sql_parser.h"
 #include <exception>
 #include <typeinfo>
+#include <ailego/pattern/scope_guard.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include "atn/ParserATNSimulator.h"
@@ -33,14 +35,110 @@ using namespace atn;
 
 namespace zvec::sqlengine {
 
+namespace {
+// Parser caches are optional and configuration-sized, not corpus storage.
+// Cap each input and reserve an AST/key allowance. This is deliberately a
+// planning estimate, not an allocator-level bound for the parser itself.
+constexpr size_t kMaxCachedSqlBytes = 32 * 1024;
+
+// Only count charged owners destroyed by the thread clearing the cache.
+thread_local bool *eviction_released = nullptr;
+}  // namespace
+
 std::unordered_map<std::string, SQLInfo::Ptr>
     ZVecCachedSQLParser::sql_info_map_{};
 std::unordered_map<std::string, Node::Ptr> ZVecCachedSQLParser::filter_map_;
-uint32_t ZVecCachedSQLParser::hit{0};
-uint32_t ZVecCachedSQLParser::miss{0};
+std::atomic<uint32_t> ZVecCachedSQLParser::hit{0};
+std::atomic<uint32_t> ZVecCachedSQLParser::miss{0};
+
+// Optional parser caches participate in the same pressure eviction as pages.
+// Trees already returned to callers keep their allowance through aliasing
+// shared ownership, even after the cache drops its reference.
+class ZVecCachedSQLParser::CacheReclaimer : public ailego::EvictableBlockOwner {
+ public:
+  CacheReclaimer() {
+    ailego::BlockEvictionQueue::get_instance().set_valid(this);
+  }
+  ~CacheReclaimer() override {
+    ailego::BlockEvictionQueue::get_instance().set_invalid(this);
+  }
+  bool is_dead_block(size_t, size_t version) override {
+    std::shared_lock guard(shared_mutex_);
+    return version != generation_;
+  }
+  bool evict_block(size_t) override {
+    std::unique_lock guard(shared_mutex_);
+    if (!generation_) return false;
+    bool released = false;
+    auto *previous = eviction_released;
+    auto restore =
+        ailego::ScopeGuard::Make([previous] { eviction_released = previous; });
+    eviction_released = &released;
+    clear_locked();
+    return released;
+  }
+  void eviction_requeue_failed(size_t, size_t version) override {
+    std::unique_lock guard(shared_mutex_);
+    if (generation_ == version) clear_locked();
+  }
+
+  // A nonzero generation covers both maps. Uncharged entries may only be
+  // reused while the pool is disabled, including across parser instances.
+  std::shared_lock<std::shared_mutex> lock_for_lookup() {
+    std::shared_lock guard(shared_mutex_);
+    if (stale_locked()) {
+      guard.unlock();
+      {
+        std::unique_lock write(shared_mutex_);
+        if (stale_locked()) clear_locked();
+      }
+      guard.lock();
+    }
+    return guard;
+  }
+  bool prepare_insert_locked(bool budgeted) {
+    // The pool may have started between lookup and insertion.
+    if (stale_locked()) clear_locked();
+    if (budgeted) return ensure_queued_locked();
+    if (ailego::MemoryLimitPool::get_instance().capacity()) return false;
+    // An earlier failed emplace may have left an empty queue membership.
+    generation_ = 0;
+    return true;
+  }
+
+ private:
+  bool stale_locked() const {
+    return !generation_ && (!sql_info_map_.empty() || !filter_map_.empty()) &&
+           ailego::MemoryLimitPool::get_instance().capacity();
+  }
+  void clear_locked() {
+    generation_ = 0;
+    sql_info_map_.clear();
+    filter_map_.clear();
+    hit = miss = 0;
+  }
+  bool ensure_queued_locked() {
+    if (generation_) return true;
+    auto &queue = ailego::BlockEvictionQueue::get_instance();
+    const auto version = queue.next_version();
+    if (!queue.add_single_block({0, version, this}, 0)) return false;
+    generation_ = version;
+    return true;
+  }
+
+  size_t generation_{0};
+};
+
+ZVecCachedSQLParser::CacheReclaimer &ZVecCachedSQLParser::cache_reclaimer() {
+  // Constructed after the static maps; unregisters before their destruction.
+  static CacheReclaimer reclaimer;
+  return reclaimer;
+}
 
 ZVecCachedSQLParser::ZVecCachedSQLParser(uint32_t cache_count)
-    : cache_count_(cache_count) {}
+    : cache_count_(cache_count) {
+  cache_reclaimer();
+}
 
 ZVecCachedSQLParser::~ZVecCachedSQLParser() = default;
 
@@ -59,31 +157,56 @@ SQLInfo::Ptr ZVecCachedSQLParser::parse(const std::string &query,
     return nullptr;
   }
 
-  put_into_cache(query_cache_key, new_sql_info);
-
-  return new_sql_info;
+  return put_into_cache(sql_info_map_, query_cache_key, new_sql_info,
+                        query.size());
 }
 
-void ZVecCachedSQLParser::put_into_cache(const std::string &query_cache_key,
-                                         const SQLInfo::Ptr &new_sql_info) {
-  {
+template <typename T>
+std::shared_ptr<T> ZVecCachedSQLParser::put_into_cache(
+    std::unordered_map<std::string, std::shared_ptr<T>> &cache,
+    const std::string &key, const std::shared_ptr<T> &tree, size_t bytes) {
+  if (!tree || !cache_count_ || key.empty() || bytes > kMaxCachedSqlBytes) {
+    return tree;
+  }
+  struct Owner {
+    ailego::MemoryReservation memory;
+    std::shared_ptr<T> tree;
+
+    ~Owner() {
+      if (eviction_released && memory.bytes()) *eviction_released = true;
+    }
+  };
+  try {
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    std::shared_ptr<T> cached = tree;
+    const bool budgeted = pool.capacity() != 0;
+    if (budgeted) {
+      auto owner = std::make_shared<Owner>();
+      // Never wait for or evict live pages to retain an optional tree.
+      owner->memory.template add_for_allocation<false>(
+          4096 + bytes * 128, [&] { owner->tree = tree; });
+      if (!owner->memory.bytes()) return tree;
+      cached = std::shared_ptr<T>(owner, tree.get());
+    }
     std::unique_lock guard(shared_mutex_);
-    if (sql_info_map_.size() >= cache_count_) {
-      // if full, clear to refresh new sql
-      sql_info_map_.clear();
+    if (!cache_reclaimer().prepare_insert_locked(budgeted)) return tree;
+    // Another parser may have populated the key while we parsed. A SQL
+    // cache key omits the vector, so keep our own result in this case.
+    if (cache.find(key) != cache.end()) return tree;
+    if (cache.size() >= cache_count_) {
+      cache.clear();
       hit = miss = 0;
     }
-    sql_info_map_.emplace(query_cache_key, new_sql_info);
+    cache.emplace(key, cached);
+    return cached;
+  } catch (const std::bad_alloc &) {
+    return tree;
   }
-
-  LOG_DEBUG("cache emplaced. [%s] [%s] ", query_cache_key.c_str(),
-            new_sql_info->to_string().c_str());
-
-  return;
 }
 
 SQLInfo::Ptr ZVecCachedSQLParser::get_from_cache(const std::string &query,
                                                  std::string *query_cache_key) {
+  if (!cache_count_ || query.size() > kMaxCachedSqlBytes) return nullptr;
   // find [ and ], must only one occurrence.
   std::string::size_type left_pos, right_pos;
   left_pos = query.find("[");
@@ -104,7 +227,7 @@ SQLInfo::Ptr ZVecCachedSQLParser::get_from_cache(const std::string &query,
   SQLInfo::Ptr cached_sql_info = nullptr;
   SQLInfo::Ptr copied_sql_info = nullptr;
   {  // lock only in this block. after sql_info is copied, just unlock.
-    std::shared_lock guard(shared_mutex_);
+    auto guard = cache_reclaimer().lock_for_lookup();
     auto iter = sql_info_map_.find(*query_cache_key);
     if (iter == sql_info_map_.end()) {
       ++miss;
@@ -207,8 +330,8 @@ int ZVecCachedSQLParser::traverse_to_replace(Node::Ptr ptr,
 
 Node::Ptr ZVecCachedSQLParser::parse_filter(const std::string &filter,
                                             bool need_formatted_tree) {
-  {
-    std::shared_lock guard(shared_mutex_);
+  if (cache_count_ && filter.size() <= kMaxCachedSqlBytes) {
+    auto guard = cache_reclaimer().lock_for_lookup();
     auto iter = filter_map_.find(filter);
     if (iter != filter_map_.end()) {
       ++hit;
@@ -219,16 +342,7 @@ Node::Ptr ZVecCachedSQLParser::parse_filter(const std::string &filter,
   auto node = real_parser_.parse_filter(filter, need_formatted_tree);
   err_msg_ = real_parser_.err_msg();
   formatted_tree_ = real_parser_.formatted_tree();
-  if (node != nullptr) {
-    std::unique_lock guard(shared_mutex_);
-    if (filter_map_.size() >= cache_count_) {
-      // clear cache if full
-      filter_map_.clear();
-      hit = miss = 0;
-    }
-    filter_map_.emplace(filter, node);
-  }
-  return node;
+  return put_into_cache(filter_map_, filter, node, filter.size());
 }
 
 }  // namespace zvec::sqlengine
