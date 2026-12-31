@@ -24,6 +24,7 @@
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
+#include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_error.h>
 #include "preprocessor/opq_rotator/opq_rotator.h"
 #include "zvec/turbo/turbo.h"
@@ -278,7 +279,7 @@ TEST(OpqRotateKernels, InterleavedQueriesMatchIndividualRotations) {
   constexpr size_t width = OpqRotator::kTile;
   std::mt19937 random(92);
   std::uniform_real_distribution<float> value(-1.0f, 1.0f);
-  for (size_t dim : {7u, 8u, 17u, 128u}) {
+  for (size_t dim : {7u, 8u, 16u, 17u, 128u}) {
     SCOPED_TRACE(dim);
     auto opq = OpqRotator::create(dim);
     ASSERT_NE(nullptr, opq);
@@ -289,8 +290,16 @@ TEST(OpqRotateKernels, InterleavedQueriesMatchIndividualRotations) {
     for (size_t i = 0; i < width; ++i) {
       for (size_t j = 0; j < dim; ++j) row[j] = tile[j * width + i];
       opq->apply(row.data(), expected.data());
-      for (size_t j = 0; j < dim; ++j)
+      for (size_t j = 0; j < dim; ++j) {
+#if defined(AILEGO_ARM64_NEON)
+        // Residual PQ uses tiles for these dimensions in filtered searches.
+        if (dim % 16 == 0) {
+          EXPECT_EQ(expected[j], result[i * dim + j]);
+          continue;
+        }
+#endif
         EXPECT_NEAR(expected[j], result[i * dim + j], 1e-5f);
+      }
     }
   }
 }

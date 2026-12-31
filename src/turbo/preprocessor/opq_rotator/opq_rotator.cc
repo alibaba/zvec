@@ -260,6 +260,10 @@ void OpqRotator::apply(const float *in, float *out) const {
                   ctx);
 }
 
+// Keep NEON multiply/add rounding consistent with scalar::opq_rotate.
+#if defined(AILEGO_ARM64_NEON) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
 void OpqRotator::apply_tile(const float *in, float *out) const {
 #if defined(__clang__)
 #pragma clang fp contract(off)
