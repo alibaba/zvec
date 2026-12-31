@@ -523,7 +523,7 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
  private:
   static constexpr uint64_t kUpperHashMemoryInflateRatio = 2.0f;
   IndexStreamer::Stats &stats_;
-  HNSWHeader header_{};
+  HNSWHeader configured_header_{};
   std::mutex mutex_{};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};

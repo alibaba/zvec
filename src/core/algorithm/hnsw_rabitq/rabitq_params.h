@@ -25,6 +25,8 @@ enum class RabitqMetricType {
   kIP = 1,
 };
 
+inline const std::string RABITQ_CONVERTER_SEG_ID{"rabitq.converter"};
+
 // RaBitQ Converter parameters
 inline const std::string PARAM_RABITQ_NUM_CLUSTERS(
     "proxima.rabitq.num_clusters");

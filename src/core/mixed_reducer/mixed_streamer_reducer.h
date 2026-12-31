@@ -65,6 +65,8 @@ class MixedStreamerReducer : public IndexStreamerReducer,
       IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
       const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
       const std::shared_ptr<const std::atomic<bool>> &session_active) override;
+  // Build a dense streamer from the prefiltered input used for training.
+  int reduce_merged(std::shared_ptr<MergedProviderIndexHolder> holder);
 
  private:
   bool cancelled() const {
@@ -72,6 +74,7 @@ class MixedStreamerReducer : public IndexStreamerReducer,
   }
 
   int reduce_with_builder(const IndexFilter &filter);
+  int read_merged_vec(uint32_t next_id);
   int read_vec(size_t source_streamer_index,
                const IndexProvider::Pointer &provider,
                const IndexFilter &filter, const uint32_t id_offset,

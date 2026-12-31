@@ -98,6 +98,13 @@ Status VectorIndexParams::validate() const {
         "VECTOR_UINT8 Flat reference storage only supports L2 metric; got ",
         MetricTypeCodeBook::AsString(metric_type_));
   }
+  if (quantize_type_ == QuantizeType::RABITQ &&
+      type_ != IndexType::HNSW_RABITQ && type_ != IndexType::IVF_RABITQ) {
+    return Status::InvalidArgument(
+        IndexTypeCodeBook::AsString(type_),
+        " index does not support RABITQ quantization, use the dedicated "
+        "IVF_RABITQ index or HNSW_RABITQ index instead");
+  }
   if (quantize_type_ == QuantizeType::PQ) {
     if (type_ != IndexType::IVF && type_ != IndexType::HNSW) {
       return Status::InvalidArgument(
@@ -141,6 +148,16 @@ Status HnswRabitqIndexParams::validate() const {
   if (auto s = VectorIndexParams::validate(); !s.ok()) {
     return s;
   }
+  if (num_clusters_ < 0) {
+    return Status::InvalidArgument(
+        "HNSW_RABITQ num_clusters must be greater than or equal to 0; got ",
+        num_clusters_);
+  }
+  if (sample_count_ < 0) {
+    return Status::InvalidArgument(
+        "HNSW_RABITQ sample_count must be greater than or equal to 0; got ",
+        sample_count_);
+  }
   return validate_rabitq_params(metric_type_, total_bits_);
 }
 
@@ -161,15 +178,7 @@ Status IvfRabitqIndexParams::validate() const {
 }
 
 Status IVFIndexParams::validate() const {
-  if (auto s = VectorIndexParams::validate(); !s.ok()) {
-    return s;
-  }
-  if (quantize_type_ == QuantizeType::RABITQ) {
-    return Status::InvalidArgument(
-        "IVF index does not support RABITQ quantization; use the dedicated "
-        "IVF_RABITQ index instead");
-  }
-  return Status::OK();
+  return VectorIndexParams::validate();
 }
 
 Status DiskAnnIndexParams::validate() const {

@@ -4202,7 +4202,8 @@ TEST_F(CollectionTest, Feature_Optimize_Cancel) {
     // neither queue a replacement build nor disarm cancellation.
     auto duplicate = collection_->optimize();
     ASSERT_EQ(duplicate.code(), StatusCode::FAILED_PRECONDITION);
-    EXPECT_NE(duplicate.message().find("already in progress"), std::string::npos);
+    EXPECT_NE(duplicate.message().find("already in progress"),
+              std::string::npos);
     ASSERT_NO_FATAL_FAILURE(check_search());
     if (merge) {
       ASSERT_NO_FATAL_FAILURE(
@@ -9006,6 +9007,57 @@ TEST_F(CollectionTest, Feature_Column_MixOperation_Empty) {
 }
 
 #if RABITQ_SUPPORTED
+TEST_F(CollectionTest, LegacyRabitqFieldAllowsIndexChangesOnOtherFields) {
+  auto schema = make_schema();
+  schema.add_field(std::make_shared<FieldSchema>(
+      "legacy", DataType::VECTOR_FP32, 128, false,
+      std::make_shared<FlatIndexParams>(MetricType::L2)));
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  collection_.reset();
+
+  // Restore the schema an older writer would have persisted.
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value());
+  auto version = manager.value()->get_current_version();
+  auto legacy =
+      std::make_shared<FlatIndexParams>(MetricType::L2, QuantizeType::RABITQ);
+  ASSERT_TRUE(schema.add_index("legacy", legacy).ok());
+  version.set_schema(schema);
+  ASSERT_TRUE(manager.value()->commit(version).ok());
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto status = collection_->create_index(
+      "value", std::make_shared<InvertIndexParams>(true));
+  ASSERT_TRUE(status.ok()) << status.message();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_TRUE(collection_->schema().value().has_index("value"));
+}
+
+TEST_F(CollectionTest, ReplaceHnswWithRabitqRebuildsFlat) {
+  CollectionSchema schema("demo");
+  schema.add_field(std::make_shared<FieldSchema>(
+      "v", DataType::VECTOR_FP32, 128, false,
+      std::make_shared<HnswIndexParams>(MetricType::L2)));
+  auto collection = TestHelper::CreateCollectionWithDoc(
+      col_path, schema, options_, 0, 128, false);
+  ASSERT_NE(nullptr, collection);
+  ASSERT_TRUE(collection->optimize().ok());
+  auto invalid =
+      std::make_shared<FlatIndexParams>(MetricType::L2, QuantizeType::RABITQ);
+  EXPECT_FALSE(collection->create_index("v", invalid).ok());
+  auto status = collection->create_index(
+      "v", std::make_shared<HnswRabitqIndexParams>(MetricType::L2));
+  ASSERT_TRUE(status.ok()) << status.message();
+  collection.reset();
+
+  auto reopened = Collection::Open(col_path, options_);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  const auto expected = TestHelper::CreateDoc(127, schema);
+  auto fetched = reopened.value()->fetch({expected.pk()});
+  ASSERT_TRUE(fetched.has_value());
+  ASSERT_EQ(*fetched.value().at(expected.pk()), expected);
+}
+
 TEST_F(CollectionTest, Feature_Optimize_HNSW_RABITQ) {
   auto func = [](MetricType metric_type, int concurrency) {
     FileHelper::RemoveDirectory(col_path);

@@ -52,6 +52,7 @@ int HnswRabitqStreamerEntity::init(size_t max_doc_cnt) {
 
   size = AlignSize(size);
   set_node_size(size);
+  configured_header_ = header();
   return 0;
 }
 
@@ -382,10 +383,10 @@ int HnswRabitqStreamerEntity::close() {
 
   std::lock_guard<std::mutex> lock(mutex_);
   flush_header();
-  mutable_header()->reset();
+  // init_chunks replaces the header with the opened file's graph layout.
+  *mutable_header() = configured_header_;
   upper_neighbor_index_->cleanup();
   keys_map_->clear();
-  header_.clear();
   node_chunks_.clear();
   upper_neighbor_chunks_.clear();
 

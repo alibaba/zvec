@@ -718,7 +718,9 @@ Status CollectionImpl::create_index(const std::string &column_name,
   auto new_schema = std::make_shared<CollectionSchema>(*schema_);
   auto s = new_schema->add_index(column_name, index_params);
   CHECK_RETURN_STATUS(s);
-  s = new_schema->validate();
+  // Only this field changed. Other fields may still use legacy parameters
+  // (e.g. FLAT + RABITQ) that are no longer accepted for new indexes.
+  s = new_schema->get_field(column_name)->validate();
   CHECK_RETURN_STATUS(s);
 
   auto field = schema_->get_field(column_name);

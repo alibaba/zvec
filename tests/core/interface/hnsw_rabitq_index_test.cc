@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
@@ -30,6 +31,7 @@
 #include "tests/test_util.h"
 #include "zvec/core/framework/index_holder.h"
 #include "zvec/core/interface/index.h"
+#include "zvec/core/interface/index_factory.h"
 #include "zvec/core/interface/index_param_builders.h"
 #include "hnsw_batch_filter_check.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
@@ -91,6 +93,140 @@ class HnswRabitqIndexTest : public testing::TestWithParam<EntryScoreCase> {
     return std::string("hnsw_rabitq_entry_score_") + GetParam().name;
   }
 };
+
+TEST(HnswRabitqMergeTest, FirstMergeFiltersEachRowOnce) {
+  if (!rabitqlib::cpu::has_avx512_core() && !rabitqlib::cpu::has_avx2() &&
+      !rabitqlib::cpu::has_neon()) {
+    GTEST_SKIP() << "RaBitQ requires AVX2/FMA, AVX512F/BW/DQ, or NEON";
+  }
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  const std::string path = "hnsw_rabitq_merge_filter";
+  auto cleanup =
+      ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path + "*"); });
+  auto flat = FlatIndexParamBuilder()
+                  .with_dimension(kDimension)
+                  .with_data_type(DataType::DT_FP32)
+                  .with_metric_type(MetricType::kL2sq)
+                  .build();
+  auto raw = IndexFactory::CreateAndInitIndex(*flat);
+  ASSERT_EQ(0, raw->open(path + ".flat", {mmap, true}));
+  constexpr uint32_t count = 32;
+  for (uint32_t i = 0; i < count; ++i) {
+    std::vector<float> v(kDimension);
+    v[i] = 1.0f;
+    ASSERT_EQ(0, raw->add({DenseVector{v.data()}}, i));
+  }
+  auto params =
+      HNSWRabitqIndexParamBuilder()
+          .with_dimension(kDimension)
+          .with_data_type(DataType::DT_FP32)
+          .with_metric_type(MetricType::kL2sq)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kRabitq))
+          .with_provider(raw->create_index_provider())
+          .build();
+  auto graph = IndexFactory::CreateAndInitIndex(*params);
+  ASSERT_EQ(0, graph->open(path, {mmap, true}));
+  std::set<uint64_t> seen;
+  size_t calls = 0;
+  IndexFilter filter;
+  filter.set([&](uint64_t key) {
+    ++calls;
+    return !seen.insert(key).second;
+  });
+  ASSERT_EQ(0, graph->merge({raw}, filter));
+  EXPECT_EQ(count, calls);
+  ASSERT_EQ(0, graph->close());
+  ASSERT_EQ(0, graph->open(path, {mmap, false, true}));
+  EXPECT_EQ(count, graph->get_doc_count());
+  EXPECT_EQ(0, graph->close());
+  EXPECT_EQ(0, raw->close());
+}
+
+TEST(HnswRabitqMergeTest, CosineTrainsOnOriginalDimensionAndReopens) {
+  if (!rabitqlib::cpu::has_avx512_core() && !rabitqlib::cpu::has_avx2() &&
+      !rabitqlib::cpu::has_neon()) {
+    GTEST_SKIP() << "RaBitQ requires AVX2/FMA, AVX512F/BW/DQ, or NEON";
+  }
+  // Appending the COSINE norm to either dimension would add a whole code block.
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  for (uint32_t dim : {64U, 128U}) {
+    SCOPED_TRACE(dim);
+    const auto path = "hnsw_rabitq_merge_" + std::to_string(dim);
+    auto cleanup = ailego::ScopeGuard::Make(
+        [&] { test_util::RemoveTestFiles(path + "*"); });
+    auto flat_params = FlatIndexParamBuilder()
+                           .with_dimension(dim)
+                           .with_data_type(DataType::DT_FP32)
+                           .with_metric_type(MetricType::kCosine)
+                           .build();
+    auto raw = IndexFactory::CreateAndInitIndex(*flat_params);
+    auto empty = IndexFactory::CreateAndInitIndex(*flat_params);
+    ASSERT_EQ(0, raw->open(path + ".flat", {mmap, true}));
+    ASSERT_EQ(0, empty->open(path + ".empty", {mmap, true}));
+    std::mt19937 rng(1927);
+    std::normal_distribution<float> sample;
+    static constexpr size_t kCount = 128;
+    std::vector<std::vector<float>> vectors(kCount, std::vector<float>(dim));
+    for (uint32_t i = 0; i < vectors.size(); ++i) {
+      // Large norms expose centroids trained on unnormalized coordinates.
+      float squared_norm = 0;
+      for (auto &value : vectors[i]) {
+        value = sample(rng);
+        squared_norm += value * value;
+      }
+      for (auto &value : vectors[i]) value *= 4096.f / std::sqrt(squared_norm);
+      ASSERT_EQ(0, raw->add({DenseVector{vectors[i].data()}}, i));
+    }
+
+    auto params =
+        HNSWRabitqIndexParamBuilder()
+            .with_dimension(dim)
+            .with_data_type(DataType::DT_FP32)
+            .with_metric_type(MetricType::kCosine)
+            .with_total_bits(kTotalBits)
+            .with_quantizer_param(QuantizerParam(QuantizerType::kRabitq))
+            .with_provider(raw->create_index_provider())
+            .build();
+    auto graph = IndexFactory::CreateAndInitIndex(*params);
+    const auto unused = path + ".unused";
+    ASSERT_EQ(0, graph->open(unused, {mmap, true}));
+    ASSERT_EQ(0, graph->merge({empty}, {}));
+    IndexFilter exclude_all;
+    exclude_all.set([](uint64_t) { return true; });
+    ASSERT_EQ(0, graph->merge({raw}, exclude_all));
+    EXPECT_FALSE(graph->is_trained());
+    EXPECT_EQ(core::IndexError_NoReady, graph->flush());
+    ASSERT_EQ(0, graph->close());
+    // Like HNSW PQ, an untrained target is not a persisted index.
+    EXPECT_NE(0, graph->open(unused, {mmap, false, true}));
+    ASSERT_EQ(0, graph->open(path, {mmap, true}));
+    EXPECT_EQ(core::IndexError_NoReady,
+              graph->add({DenseVector{vectors.front().data()}}, 0));
+    IndexFilter first_half, second_half;
+    first_half.set([](uint64_t i) { return i >= kCount / 2; });
+    second_half.set([](uint64_t i) { return i < kCount / 2; });
+    ASSERT_EQ(0, graph->merge({raw}, first_half));
+    EXPECT_TRUE(graph->is_trained());
+    ASSERT_EQ(0, graph->merge({raw}, second_half));
+    EXPECT_EQ(vectors.size(), graph->get_doc_count());
+    ASSERT_EQ(0, graph->close());
+    params->provider.reset();
+    graph = IndexFactory::CreateAndInitIndex(*params);
+    ASSERT_EQ(0, graph->open(path, {mmap, false, true}));
+    auto query = HNSWRabitqQueryParamBuilder().with_topk(1).build();
+    query->is_linear = true;
+    for (uint32_t i = 0; i < vectors.size(); ++i) {
+      SearchResult result;
+      ASSERT_EQ(
+          0, graph->search({DenseVector{vectors[i].data()}}, query, &result));
+      ASSERT_EQ(1U, result.doc_list_.size());
+      EXPECT_EQ(i, result.doc_list_.front().key());
+    }
+    EXPECT_EQ(0, graph->close());
+    EXPECT_EQ(0, empty->close());
+    EXPECT_EQ(0, raw->close());
+  }
+}
 
 TEST_P(HnswRabitqIndexTest, EntryScoreMatchesFullEstimate) {
   const auto &test_case = GetParam();

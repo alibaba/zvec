@@ -21,9 +21,10 @@
 #include "zvec/ailego/utility/file_helper.h"
 #include "zvec/core/framework/index_holder.h"
 #include "zvec/core/framework/index_streamer.h"
-#include "hnsw_rabitq_streamer.h"
 #include "rabitq_converter.h"
 #include "rabitq_reformer.h"
+#include "rabitq_utils.h"
+#include "../streamer_layout_test_helper.h"
 
 using namespace std;
 using namespace zvec::ailego;
@@ -81,6 +82,74 @@ TEST_F(HnswRabitqStreamerTest, TestFirstUpperNeighbor) {
   ASSERT_EQ(0, entity.add_vector(1, 0, vector.data(), &id));
   ASSERT_EQ(0U, id);
   ASSERT_EQ(0, entity.close());
+}
+
+TEST_F(HnswRabitqStreamerTest, TrainedModelsAreLocalToOneFile) {
+  auto holder =
+      make_shared<MultiPassIndexProvider<IndexMeta::DataType::DT_FP32>>(dim);
+  for (size_t i = 0; i < 4; ++i) {
+    NumericalVector<float> vec(dim);
+    for (size_t j = 0; j < dim; ++j) vec[j] = static_cast<float>(i + j);
+    ASSERT_TRUE(holder->emplace(i, vec));
+  }
+  IndexStreamer::Pointer streamer = make_shared<HnswRabitqStreamer>(holder);
+  ailego::Params params;
+  params.set(PARAM_HNSW_RABITQ_GENERAL_DIMENSION, dim);
+  params.set(PARAM_RABITQ_NUM_CLUSTERS, 1U);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  for (int i = 0; i < 3; ++i) {
+    SCOPED_TRACE(i);
+    if (i == 2) {
+      ASSERT_EQ(0, streamer->cleanup());
+      ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    }
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(dir_ + "/model" + std::to_string(i), true));
+    EXPECT_EQ(IndexError_NoReady, streamer->open(storage));
+    ASSERT_EQ(0, streamer->train(holder));
+    EXPECT_EQ(IndexError_NoReady, streamer->flush(0));
+    EXPECT_EQ(IndexError_NoReady, streamer->close());
+    EXPECT_FALSE(storage->has("IndexMeta"));
+    EXPECT_FALSE(storage->has(RABITQ_CONVERTER_SEG_ID));
+    ASSERT_EQ(0, streamer->open(storage));
+    EXPECT_TRUE(storage->has("IndexMeta"));
+    EXPECT_TRUE(storage->has(RABITQ_CONVERTER_SEG_ID));
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(HnswRabitqStreamerTest, LoadExternalModelBeforeCreatingGraph) {
+  auto holder = make_shared<MultiPassIndexProvider<IndexMeta::DT_FP32>>(dim);
+  NumericalVector<float> vec(dim);
+  for (size_t j = 0; j < dim; ++j) vec[j] = static_cast<float>(j);
+  ASSERT_TRUE(holder->emplace(0, vec));
+  ailego::Params params;
+  params.set(PARAM_HNSW_RABITQ_GENERAL_DIMENSION, dim);
+  params.set(PARAM_RABITQ_NUM_CLUSTERS, 1U);
+  RabitqConverter converter;
+  ASSERT_EQ(0, converter.init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, converter.train(holder));
+  IndexReformer::Pointer trained;
+  ASSERT_EQ(0, converter.to_reformer(&trained));
+  auto model = dynamic_pointer_cast<RabitqReformer>(trained);
+  ASSERT_NE(nullptr, model);
+
+  IndexStreamer::Pointer streamer = make_shared<HnswRabitqStreamer>(holder);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  auto incomplete = make_shared<LayoutTestStorage>();
+  ASSERT_EQ(0, model->dump(incomplete));
+  incomplete->get(RABITQ_CONVERTER_SEG_ID)
+      ->resize(sizeof(RabitqConverterHeader));
+  EXPECT_EQ(IndexError_InvalidFormat, streamer->open(incomplete));
+  EXPECT_FALSE(incomplete->has("IndexMeta"));
+
+  auto storage = make_shared<LayoutTestStorage>();
+  ASSERT_EQ(0, model->dump(storage));
+  ASSERT_EQ(0, streamer->open(storage));
+  EXPECT_TRUE(storage->has("IndexMeta"));
+  ASSERT_EQ(0, streamer->close());
 }
 
 TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {

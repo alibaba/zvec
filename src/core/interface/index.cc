@@ -27,7 +27,9 @@
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
 #include "indexes/buffered_input.h"
+#include "mixed_reducer/merged_provider_index_holder.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "mixed_reducer/mixed_streamer_reducer.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 
@@ -993,8 +995,11 @@ int Index::close() {
     buffered_input_.reset();
     restore_before_open_ = true;
   }
-  // The dedicated streamer returns to its uninitialized state on cleanup.
-  if (param_.index_type == IndexType::kIVFRabitq) restore_before_open_ = true;
+  // The dedicated RaBitQ streamers return to their uninitialized state on
+  // cleanup.
+  if (param_.index_type == IndexType::kIVFRabitq ||
+      param_.index_type == IndexType::kHNSWRabitq)
+    restore_before_open_ = true;
   open_file_identity_ = {};
   dumped_doc_count_.reset();
   is_open_ = false;
@@ -1876,8 +1881,45 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     LOG_ERROR("Failed to init reducer");
     return core::IndexError_Runtime;
   }
-  if (pending_quantizer_training_ ||
-      (converter_ != nullptr && reformer_ == nullptr)) {
+  core::MergedProviderIndexHolder::Pointer training_input;
+  if (pending_quantizer_training_ &&
+      param_.index_type == IndexType::kHNSWRabitq) {
+    // Train only on rows that will enter the graph. The bound Flat provider
+    // is for graph construction and may already contain other rows.
+    std::vector<core::MergedProviderIndexHolder::Source> sources;
+    sources.reserve(indexes.size());
+    for (const auto &index : indexes) {
+      if (index->is_sparse_ ||
+          index->input_vector_meta_.data_type() !=
+              input_vector_meta_.data_type() ||
+          index->input_vector_meta_.dimension() !=
+              input_vector_meta_.dimension())
+        return core::IndexError_Mismatch;
+      auto &source = sources.emplace_back();
+      source.owner = index->streamer_;
+      source.session_active = index->open_session_;
+      source.provider_meta = index->streamer_vector_meta_;
+      source.reformer = index->reformer_;
+      source.quantizer = index->turbo_quantizer_;
+      source.need_revert =
+          source.quantizer
+              ? source.quantizer->type() != turbo::QuantizeType::kFp32 ||
+                    source.provider_meta.extra_meta_size() != 0
+              : source.reformer != nullptr;
+    }
+    training_input = std::make_shared<core::MergedProviderIndexHolder>(
+        input_vector_meta_, std::move(sources), ailego::MemoryReservation{},
+        false, budget_build_input);
+    int ret = training_input->init(filter, options.stop_flag);
+    if (ret != 0) return ret;
+    if (training_input->count() == 0) return 0;
+    ret = streamer_->train(training_input);
+    if (ret != 0) return ret;
+    ret = streamer_->open(storage_);
+    if (ret != 0) return ret;
+    pending_quantizer_training_ = false;
+  } else if (pending_quantizer_training_ ||
+             (converter_ != nullptr && reformer_ == nullptr)) {
     std::vector<MergeSourceIndexHolder::Source> sources;
     sources.reserve(indexes.size());
     for (const auto &index : indexes) {
@@ -1951,22 +1993,32 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     return core::IndexError_Runtime;
   }
 
-  auto *session_reducer =
-      dynamic_cast<core::SourceSessionStreamerReducer *>(reducer.get());
-  for (const auto &index : indexes) {
-    const int feed_ret =
-        session_reducer
-            ? session_reducer->feed_streamer_with_reformer_session(
-                  index->streamer_, index->reformer_, index->turbo_quantizer_,
-                  index->open_session_)
-            : reducer->feed_streamer_with_reformer(
-                  index->streamer_, index->reformer_, index->turbo_quantizer_);
-    if (feed_ret != 0) {
-      LOG_ERROR("Failed to feed streamer");
-      return core::IndexError_Runtime;
+  int ret = 0;
+  if (training_input) {
+    // The filter can be stateful. Build from the exact rows selected for
+    // training, without running the callback a second time.
+    auto *mixed = dynamic_cast<core::MixedStreamerReducer *>(reducer.get());
+    if (!mixed) return core::IndexError_Cast;
+    ret = mixed->reduce_merged(std::move(training_input));
+  } else {
+    auto *session_reducer =
+        dynamic_cast<core::SourceSessionStreamerReducer *>(reducer.get());
+    for (const auto &index : indexes) {
+      const int feed_ret =
+          session_reducer
+              ? session_reducer->feed_streamer_with_reformer_session(
+                    index->streamer_, index->reformer_, index->turbo_quantizer_,
+                    index->open_session_)
+              : reducer->feed_streamer_with_reformer(index->streamer_,
+                                                     index->reformer_,
+                                                     index->turbo_quantizer_);
+      if (feed_ret != 0) {
+        LOG_ERROR("Failed to feed streamer");
+        return core::IndexError_Runtime;
+      }
     }
+    ret = reducer->reduce(filter);
   }
-  const int ret = reducer->reduce(filter);
   if (options.stop_flag && options.stop_flag->load(std::memory_order_relaxed))
     return core::IndexError_Canceled;
   if (ret != 0) {

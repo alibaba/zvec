@@ -24,7 +24,6 @@
 #include <zvec/db/config.h>
 #include <zvec/db/status.h>
 #include <zvec/db/type.h>
-#include "core/algorithm/hnsw_rabitq/rabitq_params.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
@@ -35,7 +34,6 @@
 #include "db/index/column/fts_column/fts_rocksdb_reducer.h"
 #include "db/index/column/fts_column/fts_types.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
-#include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/column/vector_column/vector_column_indexer.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/common/meta.h"
@@ -714,35 +712,28 @@ Status SegmentHelper::ReduceVectorIndex(
           segment_detail::FlatStorageDataTypeForField(
               field->data_type(), vector_index_params->flat_data_type())));
 
+      // Legacy FLAT + RABITQ fields never have a trained index to build.
+      const bool legacy_rabitq_flat =
+          vector_index_params->type() == IndexType::FLAT &&
+          vector_index_params->quantize_type() == QuantizeType::RABITQ;
       VectorColumnIndexer::Ptr vector_indexer;
       s = MergeWithOptionalReuse(
           vector_index_path, *field_without_quantize,
           collect_merge_indexers(&Segment::get_vector_indexer), filter,
           concurrency,
-          vector_index_params->type() == IndexType::IVF ? nullptr
-                                                        : &vector_indexer,
+          vector_index_params->type() == IndexType::IVF || legacy_rabitq_flat
+              ? nullptr
+              : &vector_indexer,
           stop_flag);
       CHECK_RETURN_STATUS(s);
 
       // IVF trains from the input segments' quantized indexers, not this new
       // raw Flat. Flush and close it inside MergeWithOptionalReuse so its
       // storage does not overlap the IVF training and dump working sets.
-      // HNSW_RABITQ training relies on the raw provider held by the flat
-      // indexer, so its Close() is deferred until after the quantize indexer
-      // is written.
+      // Keep the merged Flat open while HNSW RaBitQ builds its graph.
       AILEGO_DEFER([&] {
         if (vector_indexer && !s.ok()) vector_indexer->close();
       });
-      core::IndexProvider::Pointer raw_vector_provider;
-      if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
-        raw_vector_provider = vector_indexer->create_index_provider();
-      }
-
-      std::shared_ptr<FieldSchema> field_for_quantize;
-      s = PrepareQuantizeField(*field, raw_vector_provider,
-                               &field_for_quantize);
-      CHECK_RETURN_STATUS(s);
-
       BlockMeta new_block_meta;
       new_block_meta.set_id(vector_block_id);
       new_block_meta.set_type(BlockType::VECTOR_INDEX);
@@ -751,6 +742,11 @@ Status SegmentHelper::ReduceVectorIndex(
       new_block_meta.set_max_doc_id(max_doc_id);
       new_block_meta.set_doc_count(doc_count);
       output_block_metas->push_back(new_block_meta);
+      if (legacy_rabitq_flat) continue;
+
+      FieldSchema field_for_quantize(*field);
+      s = BindRawVectorProvider(field_for_quantize, vector_indexer);
+      CHECK_RETURN_STATUS(s);
 
       // create quantize index
       auto vector_quan_block_id = block_id_generator();
@@ -767,7 +763,7 @@ Status SegmentHelper::ReduceVectorIndex(
               ? collect_merge_indexers(&Segment::get_quant_vector_indexer)
               : collect_merge_indexers(&Segment::get_vector_indexer);
 
-      s = MergeWithOptionalReuse(vector_quan_index_path, *field_for_quantize,
+      s = MergeWithOptionalReuse(vector_quan_index_path, field_for_quantize,
                                  quant_merge_sources, filter, concurrency,
                                  nullptr, stop_flag);
       CHECK_RETURN_STATUS(s);
@@ -891,82 +887,21 @@ Status SegmentHelper::MergeWithOptionalReuse(
   return Status::OK();
 }
 
-Status SegmentHelper::PrepareQuantizeField(
-    const FieldSchema &field,
-    const core::IndexProvider::Pointer &raw_vector_provider,
-    std::shared_ptr<FieldSchema> *out_field) {
-  auto vector_index_params =
-      std::dynamic_pointer_cast<VectorIndexParams>(field.index_params());
-  if (!vector_index_params) {
-    return Status::InvalidArgument("field is not a vector field");
-  }
-
-  auto field_clone = std::make_shared<FieldSchema>(field);
-
-  if (vector_index_params->quantize_type() != QuantizeType::RABITQ) {
-    *out_field = field_clone;
-    return Status::OK();
-  }
-
-#if !RABITQ_SUPPORTED
-  (void)raw_vector_provider;
-  return Status::NotSupported(core::kRabitqUnsupportedPlatform);
-#else
-  if (vector_index_params->type() == IndexType::IVF_RABITQ) {
-    *out_field = field_clone;
-    return Status::OK();
-  }
-
-  if (raw_vector_provider == nullptr) {
-    return Status::InvalidArgument(
-        "raw_vector_provider is required for RABITQ training");
-  }
-
-  auto rabitq_params = std::dynamic_pointer_cast<HnswRabitqIndexParams>(
-      vector_index_params->clone());
-  if (!rabitq_params) {
-    return Status::InternalError("Expect HnswRabitqIndexParams");
-  }
-
-  auto converter = core::IndexFactory::CreateConverter("RabitqConverter");
-  if (!converter) {
-    return Status::NotSupported("RabitqConverter not found");
-  }
-  core::IndexMeta index_meta;
-  index_meta.set_meta(
-      ProximaEngineHelper::convert_to_engine_data_type(field.data_type())
-          .value(),
-      field.dimension());
-  index_meta.set_metric(core_interface::Index::get_metric_name(
-                            ProximaEngineHelper::convert_to_engine_metric_type(
-                                vector_index_params->metric_type())
-                                .value(),
-                            false),
-                        0, ailego::Params{});
-  ailego::Params converter_params;
-  converter_params.set(core::PARAM_RABITQ_TOTAL_BITS,
-                       rabitq_params->total_bits());
-  converter_params.set(core::PARAM_RABITQ_NUM_CLUSTERS,
-                       rabitq_params->num_clusters());
-  converter_params.set(core::PARAM_RABITQ_SAMPLE_COUNT,
-                       rabitq_params->sample_count());
-  if (int ret = converter->init(index_meta, converter_params); ret != 0) {
-    return Status::InternalError("Failed to init rabitq converter:", ret);
-  }
-  if (int ret = converter->train(raw_vector_provider); ret != 0) {
-    return Status::InternalError("Failed to train rabitq converter:", ret);
-  }
-  core::IndexReformer::Pointer reformer;
-  if (int ret = converter->to_reformer(&reformer); ret != 0) {
-    return Status::InternalError("Failed to to get rabitq reformer:", ret);
-  }
-  rabitq_params->set_rabitq_reformer(reformer);
-  rabitq_params->set_raw_vector_provider(raw_vector_provider);
-
-  field_clone->set_index_params(rabitq_params);
-  *out_field = field_clone;
+Status SegmentHelper::BindRawVectorProvider(
+    FieldSchema &field, const VectorColumnIndexer::Ptr &raw) {
+  // Older schemas can request RaBitQ on indexes without a RaBitQ builder.
+  const auto &index =
+      static_cast<const VectorIndexParams &>(*field.index_params());
+  if (index.quantize_type() != QuantizeType::RABITQ) return Status::OK();
+  if (index.type() != IndexType::HNSW_RABITQ) return index.validate();
+  auto params =
+      std::dynamic_pointer_cast<HnswRabitqIndexParams>(field.index_params());
+  if (!params) return Status::InvalidArgument("Invalid HNSW_RABITQ parameters");
+  auto provider = raw ? raw->create_index_provider() : nullptr;
+  if (!provider)
+    return Status::InternalError("Failed to open HNSW RaBitQ graph input");
+  params->set_raw_vector_provider(std::move(provider));
   return Status::OK();
-#endif
 }
 
 arrow::Status SegmentHelper::FilterRecordBatch(

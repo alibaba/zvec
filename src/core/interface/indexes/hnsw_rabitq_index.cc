@@ -25,6 +25,24 @@
 
 namespace zvec::core_interface {
 
+int HNSWRabitqIndex::open(const std::string &file_path,
+                          StorageOptions storage_options) {
+  int ret = restore_build_pipeline(param_);
+  if (ret != 0) return ret;
+  ret = Index::open(file_path, storage_options);
+  if (ret != 0) return ret;
+  is_trained_ = !pending_quantizer_training_;
+  return 0;
+}
+
+int HNSWRabitqIndex::prepare_streamer_open(const StorageOptions &options) {
+  // As with HNSW PQ, defer opening a new target until merge trains its model.
+  const bool has_model = storage_->has(core::RABITQ_CONVERTER_SEG_ID);
+  if (!has_model && !options.create_new) return core::IndexError_InvalidFormat;
+  pending_quantizer_training_ = !has_model && !param_.reformer;
+  return 0;
+}
+
 int HNSWRabitqIndex::create_and_init_streamer(const BaseIndexParam &param) {
 #if !RABITQ_SUPPORTED
   (void)param;
@@ -61,9 +79,10 @@ int HNSWRabitqIndex::create_and_init_streamer(const BaseIndexParam &param) {
   proxima_index_params_.set(core::PARAM_HNSW_RABITQ_GENERAL_DIMENSION,
                             input_vector_meta_.dimension());
   proxima_index_params_.set(core::PARAM_RABITQ_TOTAL_BITS, param_.total_bits);
-  // num_clusters, sample_count are parameters for rabitq converter
-  // proxima_index_params_.set(core::PARAM_RABITQ_NUM_CLUSTERS,
-  //                           param_.num_clusters);
+  proxima_index_params_.set(core::PARAM_RABITQ_NUM_CLUSTERS,
+                            param_.num_clusters);
+  proxima_index_params_.set(core::PARAM_RABITQ_SAMPLE_COUNT,
+                            param_.sample_count);
 
   auto streamer = std::make_shared<core::HnswRabitqStreamer>();
   streamer->set_provider(param_.provider);

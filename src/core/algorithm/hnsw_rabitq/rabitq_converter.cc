@@ -16,6 +16,7 @@
 #include <cstring>
 #include <memory>
 #include <rabitqlib/core/rotator.hpp>
+#include <turbo/norm/normalizer.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/utility/string_helper.h>
@@ -169,6 +170,15 @@ int RabitqConverter::train(IndexHolder::Pointer holder,
     return IndexError_InvalidLength;
   }
 
+  // Merge sources can decode COSINE records back to their original length.
+  // Normalize only the sample, leaving the source vectors untouched.
+  if (meta_.metric_name() == "Cosine") {
+    for (size_t i = 0; i < sampler->count(); ++i) {
+      float norm = 0;
+      turbo::Normalizer<float>::L2(static_cast<float *>(sampler->at(i)),
+                                   dimension_, &norm);
+    }
+  }
 
   // Create KmeansCluster for training centroids
   auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
