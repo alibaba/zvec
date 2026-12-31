@@ -13,14 +13,18 @@
 // limitations under the License.
 
 #include "hnsw_rabitq_streamer.h"
+#include <array>
 #include <memory>
 #include <string>
 #include <gtest/gtest.h>
 #include <rabitqlib/utils/cpu_features.hpp>
+#include "ailego/pattern/scope_guard.h"
+#include "tests/ailego/buffer/pool_payload_budget.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/ailego/utility/file_helper.h"
 #include "zvec/core/framework/index_holder.h"
 #include "zvec/core/framework/index_streamer.h"
+#include "hnsw_rabitq_params.h"
 #include "hnsw_rabitq_streamer.h"
 #include "rabitq_converter.h"
 #include "rabitq_reformer.h"
@@ -146,6 +150,84 @@ TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
       std::make_shared<HnswRabitqStreamer>(holder);
   ASSERT_EQ(0, new_streamer->init(*index_meta_ptr_, params));
   ASSERT_EQ(0, new_streamer->open(storage));
+}
+
+TEST_F(HnswRabitqStreamerTest, OneBitGroupExpansionAndLinearSearch) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous_capacity = pool.capacity();
+  auto restore_pool = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous_capacity)); });
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
+
+  // With both centroid and query at zero, the binary L2 estimates are the
+  // squared norms of the vectors, independent of the random rotation.
+  auto holder =
+      make_shared<MultiPassIndexProvider<IndexMeta::DataType::DT_FP32>>(dim);
+  constexpr std::array<float, 3> values = {1.0f, 2.0f, -3.0f};
+  for (size_t i = 0; i < values.size(); ++i) {
+    NumericalVector<float> vec(dim, 0.0f);
+    vec[0] = values[i];
+    ASSERT_TRUE(holder->emplace(i, vec));
+  }
+
+  ailego::Params params;
+  params.set(PARAM_RABITQ_TOTAL_BITS, 1U);
+  params.set(PARAM_RABITQ_NUM_CLUSTERS, 1U);
+  params.set(PARAM_HNSW_RABITQ_GENERAL_DIMENSION, dim);
+  params.set(PARAM_HNSW_RABITQ_STREAMER_BRUTE_FORCE_THRESHOLD, 0U);
+  params.set(PARAM_HNSW_RABITQ_STREAMER_EF, 2U);
+  RabitqConverter converter;
+  ASSERT_EQ(0, converter.init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, converter.train(holder));
+  IndexReformer::Pointer reformer;
+  ASSERT_EQ(0, converter.to_reformer(&reformer));
+
+  for (const auto *storage_name : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(storage_name);
+    IndexStreamer::Pointer streamer = std::make_shared<HnswRabitqStreamer>(
+        holder, std::dynamic_pointer_cast<RabitqReformer>(reformer));
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    auto storage = IndexFactory::CreateStorage(storage_name);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init(ailego::Params()));
+    ASSERT_EQ(0, storage->open(dir_ + "/" + storage_name, true));
+    ASSERT_EQ(0, streamer->open(storage));
+
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    IndexQueryMeta query_meta(IndexMeta::DataType::DT_FP32, dim);
+    for (auto it = holder->create_iterator(); it->is_valid(); it->next()) {
+      ASSERT_EQ(0,
+                streamer->add_impl(it->key(), it->data(), query_meta, context));
+    }
+
+    // Both initial candidates are in the first group. Only expansion scores
+    // the third vector for the second group.
+    NumericalVector<float> query(dim, 0.0f);
+    context->set_group_params(2, 1);
+    context->set_group_by(
+        [](uint64_t key) { return key < 2 ? "near" : "far"; });
+    ASSERT_EQ(0, streamer->search_impl(query.data(), query_meta, context));
+    const auto &groups = context->group_result();
+    ASSERT_EQ(2U, groups.size());
+    ASSERT_EQ(1U, groups[0].docs().size());
+    EXPECT_EQ(0U, groups[0].docs()[0].key());
+    EXPECT_NEAR(1.0f, groups[0].docs()[0].score(), 1e-4f);
+    ASSERT_EQ(1U, groups[1].docs().size());
+    EXPECT_EQ(2U, groups[1].docs()[0].key());
+    EXPECT_NEAR(9.0f, groups[1].docs()[0].score(), 1e-4f);
+
+    context->reset();
+    context->set_topk(values.size());
+    ASSERT_EQ(0, streamer->search_bf_impl(query.data(), query_meta, context));
+    const auto &result = context->result();
+    ASSERT_EQ(values.size(), result.size());
+    for (size_t i = 0; i < result.size(); ++i) {
+      EXPECT_EQ(i, result[i].key());
+      EXPECT_NEAR(values[i] * values[i], result[i].score(), 1e-4f);
+    }
+    ASSERT_EQ(0, streamer->close());
+  }
 }
 
 TEST_F(HnswRabitqStreamerTest, TestLinearSearch) {
