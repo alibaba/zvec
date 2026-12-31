@@ -18,6 +18,10 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <zvec/ailego/internal/platform.h>
+#if defined(AILEGO_ARM64_NEON)
+#include <arm_neon.h>
+#endif
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 // Eigen stays inside this translation unit (baseline ISA flags) to avoid the
 // ODR hazard described in src/core/quantizer/rotator/matrix_rotator.cc.
@@ -254,6 +258,38 @@ void OpqRotator::apply(const float *in, float *out) const {
   void *ctx = const_cast<float *>(matrix_.data());
   kernels_.rotate(in, out, static_cast<size_t>(dim_), static_cast<size_t>(dim_),
                   ctx);
+}
+
+// Keep NEON multiply/add rounding consistent with scalar::opq_rotate.
+#if defined(AILEGO_ARM64_NEON) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+void OpqRotator::apply_tile(const float *in, float *out) const {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const size_t dim = static_cast<size_t>(dim_);
+  // Accumulate each dot product in the same order as the scalar kernel.
+  // Vector lanes represent independent queries, not partial reductions.
+  for (size_t row = 0; row < dim; ++row) {
+    const float *weights = matrix_.data() + row * dim;
+    float sums[kTile]{};
+#if defined(AILEGO_ARM64_NEON)
+    float32x4_t acc[kTile / 4]{};
+    for (size_t col = 0; col < dim; ++col) {
+      const float *x = in + col * kTile;
+      const auto weight = vdupq_n_f32(weights[col]);
+      for (size_t i = 0; i < kTile / 4; ++i)
+        acc[i] = vaddq_f32(acc[i], vmulq_f32(vld1q_f32(x + 4 * i), weight));
+    }
+    for (size_t i = 0; i < kTile / 4; ++i) vst1q_f32(sums + 4 * i, acc[i]);
+#else
+    for (size_t col = 0; col < dim; ++col)
+      for (size_t i = 0; i < kTile; ++i)
+        sums[i] += weights[col] * in[col * kTile + i];
+#endif
+    for (size_t i = 0; i < kTile; ++i) out[i * dim + row] = sums[i];
+  }
 }
 
 void OpqRotator::apply_inverse(const float *in, float *out) const {

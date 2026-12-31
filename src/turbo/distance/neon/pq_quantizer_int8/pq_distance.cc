@@ -25,6 +25,7 @@
 #endif
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include "scalar/pq_quantizer_int8/pq_distance.h"
 
 namespace zvec::turbo::neon {
@@ -167,23 +168,22 @@ void pq_adc_int8_batch_distance_neon(const void **candidates_v,
       const float *t2 = lut + (m + 2) * kNumCentroids;
       const float *t3 = lut + (m + 3) * kNumCentroids;
 
-      const float lane0[4] = {t0[c0[m + 0]], t1[c0[m + 1]], t2[c0[m + 2]],
-                              t3[c0[m + 3]]};
-      const float lane1[4] = {t0[c1[m + 0]], t1[c1[m + 1]], t2[c1[m + 2]],
-                              t3[c1[m + 3]]};
-      const float lane2[4] = {t0[c2[m + 0]], t1[c2[m + 1]], t2[c2[m + 2]],
-                              t3[c2[m + 3]]};
-      const float lane3[4] = {t0[c3[m + 0]], t1[c3[m + 1]], t2[c3[m + 2]],
-                              t3[c3[m + 3]]};
-      float32x4_t d0 = vld1q_f32(lane0);
-      float32x4_t d1 = vld1q_f32(lane1);
-      float32x4_t d2 = vld1q_f32(lane2);
-      float32x4_t d3 = vld1q_f32(lane3);
-
-      acc0 = vaddq_f32(acc0, d0);
-      acc1 = vaddq_f32(acc1, d1);
-      acc2 = vaddq_f32(acc2, d2);
-      acc3 = vaddq_f32(acc3, d3);
+      // Load four byte codes at once. Keeping the four chunk accumulators
+      // independent preserves the scalar tail and the existing reduction.
+      auto gather = [&](const uint8_t *row) {
+        uint32_t word;
+        std::memcpy(&word, row + m, sizeof(word));
+#if defined(__AARCH64EB__)
+        word = __builtin_bswap32(word);
+#endif
+        const float values[4] = {t0[word & 255], t1[(word >> 8) & 255],
+                                 t2[(word >> 16) & 255], t3[word >> 24]};
+        return vld1q_f32(values);
+      };
+      acc0 = vaddq_f32(acc0, gather(c0));
+      acc1 = vaddq_f32(acc1, gather(c1));
+      acc2 = vaddq_f32(acc2, gather(c2));
+      acc3 = vaddq_f32(acc3, gather(c3));
     }
 
     float s0 = horizontal_sum_neon(acc0);

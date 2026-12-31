@@ -17,6 +17,7 @@
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/container/heap.h>
 #include <zvec/core/framework/index_framework.h>
 #include "ivf_distance_calculator.h"
 #include "ivf_index_format.h"
@@ -24,6 +25,38 @@
 
 namespace zvec {
 namespace core {
+
+// PQ postings already carry the final key and score. Keep only these two
+// fields in the hot loop, with the same score-only ordering as IndexDocument.
+struct IVFPqHit {
+  uint64_t key_;
+  float score_;
+
+  IVFPqHit(uint64_t key, float score) : key_(key), score_(score) {}
+  uint64_t key() const {
+    return key_;
+  }
+  float score() const {
+    return score_;
+  }
+  bool operator<(const IVFPqHit &other) const {
+    return score_ < other.score_;
+  }
+};
+
+class IVFPqHeap : public ailego::Heap<IVFPqHit> {
+ public:
+  void reset(size_t k, float threshold) {
+    clear();
+    limit_on_demand(k);
+    threshold_ = threshold;
+  }
+
+  void push_block(const uint64_t *keys, const float *scores, size_t count);
+
+ private:
+  float threshold_{std::numeric_limits<float>::max()};
+};
 
 /*! IVF Entity
  */
@@ -54,6 +87,13 @@ class IVFEntity {
     query_distance_ = {};
     packed_query_ = {};
     query_encoding_ = {};
+    residual_lut_.reset();
+    residual_query_ = decltype(residual_query_){};
+    residual_list_ = SIZE_MAX;
+  }
+
+  bool uses_residual_pq() const {
+    return residual_centers_ != nullptr;
   }
 
   const turbo::DistanceImpl &query_distance() const {
@@ -92,7 +132,8 @@ class IVFEntity {
 
   //! search in inverted list without filter
   int search(size_t inverted_list_id, const void *query, uint32_t *scan_count,
-             IndexDocumentHeap *heap, IndexContext::Stats *context_stats) const;
+             IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
+             IVFPqHeap *pq_heap = nullptr) const;
 
   //! search all inverted list with filter
   int search(const void *query, const IndexFilter &filter,
@@ -252,7 +293,9 @@ class IVFEntity {
   int get_vector(size_t id, IndexStorage::MemoryBlock &block) const;
 
   //! Retrieve vector by primary key
-  int get_vector_by_key(uint64_t key, IndexStorage::MemoryBlock &block) const;
+  int get_vector_by_key(uint64_t key, IndexStorage::MemoryBlock &block,
+                        uint32_t *local_id = nullptr) const;
+  int restore_residual(uint32_t id, std::string *decoded) const;
 
   uint32_t key_to_id(uint64_t key) const;
 
@@ -420,8 +463,15 @@ class IVFEntity {
   int read_posting_vector(size_t id, IndexStorage::MemoryBlock &block) const;
 
   //! Distinguish missing keys from storage read failures.
-  int key_to_id(uint64_t key, uint32_t *id) const;
+  int key_to_id(uint64_t key, uint32_t *id, bool probe_rank = false) const;
 
+  int score_keyed_row(uint32_t id, const float *lut, float *score) const;
+  int search_residual_keys(const std::vector<uint64_t> &keys,
+                           const IndexFilter &filter, IndexDocumentHeap *heap,
+                           IndexContext::Stats *stats) const;
+  int list_for_id(uint32_t id, size_t *list_id,
+                  uint32_t *list_end = nullptr) const;
+  int prepare_residual_list(size_t list) const;
   int key_normalize_value(uint32_t id, float *value) const;
 
   void query_features_distance(const void *query, const void *features,
@@ -459,6 +509,12 @@ class IVFEntity {
   // Each context owns its entity clone and therefore its query buffer/LUT.
   ailego::BudgetedStringBuffer query_encoding_;
   turbo::DistanceImpl query_distance_{};
+  // Clones share immutable list centers, but each query owns its mutable LUT.
+  using FloatBuffer = ailego::ConditionalBudgetedVector<float>;
+  std::shared_ptr<const FloatBuffer> residual_centers_;
+  std::shared_ptr<ailego::ConditionalBudgetedString> residual_lut_;
+  mutable FloatBuffer residual_query_;
+  mutable size_t residual_list_{SIZE_MAX};
   turbo::PackedCodeQuantizer *packed_quantizer_{nullptr};
   // Non-owning view into query_encoding_; both belong to this context.
   std::string_view packed_query_{};

@@ -549,13 +549,16 @@ int IVFIndex::_collect_dense_result(
       static_cast<const core::IVFSearcherContext &>(*context).entity();
   const size_t bytes = input_vector_meta_.element_size();
   pending.reverted_vector_list_.reserve(pending.doc_list_.size());
-  for (const auto &doc : pending.doc_list_) {
+  for (auto &doc : pending.doc_list_) {
     auto &vector = pending.reverted_vector_list_.emplace_back();
-    ret = core::IVFIndexProvider::CopyVector(entity, doc.vector(), bytes,
-                                             &vector);
+    ret = core::IVFIndexProvider::CopyVector(entity, doc.index(), doc.vector(),
+                                             bytes, &vector);
     if (ret != 0) return ret;
     if (vector.size() < bytes) return core::IndexError_InvalidFormat;
     vector.resize(bytes);
+    // Preserve the public result index after using the local posting ID.
+    if (entity->uses_residual_pq())
+      doc.set_index(static_cast<uint32_t>(doc.key()));
   }
   *result = std::move(pending);
   return 0;

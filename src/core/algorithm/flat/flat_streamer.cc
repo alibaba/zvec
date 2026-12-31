@@ -707,7 +707,7 @@ template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::search_by_p_keys_fast(
     const void *query, const std::vector<uint64_t> &keys, int64_t *output_ids,
     float *output_scores, size_t topk, const IndexQueryMeta &qmeta,
-    Context::UPointer &context) const {
+    Context::UPointer &context, bool require_unique_topk) const {
   if (state_ != STATE_OPENED) return IndexError_NoReady;
   if (use_external_vector_) return IndexError_NotImplemented;
   if (!query || !output_ids || topk == 0 || !context) {
@@ -733,7 +733,8 @@ int FlatStreamer<BATCH_SIZE>::search_by_p_keys_fast(
   if (flat_context->magic() != magic_) flat_context->reset(this);
   flat_context->clear_query_results();
   return entity_->search_by_p_keys_fast(query, keys, output_ids, output_scores,
-                                        topk, flat_context->search_scratch());
+                                        topk, flat_context->search_scratch(),
+                                        require_unique_topk);
 }
 
 template <size_t BATCH_SIZE>
@@ -862,10 +863,10 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
 // The direct operation is not virtual on the streamer.
 template int FlatStreamer<16>::search_by_p_keys_fast(
     const void *, const std::vector<uint64_t> &, int64_t *, float *, size_t,
-    const IndexQueryMeta &, Context::UPointer &) const;
+    const IndexQueryMeta &, Context::UPointer &, bool) const;
 template int FlatStreamer<32>::search_by_p_keys_fast(
     const void *, const std::vector<uint64_t> &, int64_t *, float *, size_t,
-    const IndexQueryMeta &, Context::UPointer &) const;
+    const IndexQueryMeta &, Context::UPointer &, bool) const;
 
 INDEX_FACTORY_REGISTER_STREAMER_ALIAS(LinearStreamer, FlatStreamer<32>);
 INDEX_FACTORY_REGISTER_STREAMER_ALIAS(FlatStreamer, FlatStreamer<32>);

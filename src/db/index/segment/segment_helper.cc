@@ -824,6 +824,7 @@ bool CanReuseFirstIndexer(const std::vector<VectorColumnIndexer::Ptr> &indexers,
     const auto &output =
         static_cast<const VectorIndexParams &>(*output_field.index_params());
     if (first.metric_type() != output.metric_type() ||
+        first.use_residual() != output.use_residual() ||
         first.quantizer_param() != output.quantizer_param())
       return false;
   }

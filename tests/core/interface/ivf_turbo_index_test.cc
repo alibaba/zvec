@@ -20,6 +20,7 @@
 #include <future>
 #include <limits>
 #include <map>
+#include <new>
 #include <random>
 #include <string>
 #include <thread>
@@ -550,8 +551,11 @@ class IVFPqTest : public testing::TestWithParam<PqCase> {
                        .with_n_iters(3);
     if (pq) {
       int mode = std::get<0>(GetParam());
-      PqQuantizerParam quantizer(3, mode == 8 ? 8 : 4, std::get<1>(GetParam()));
+      PqQuantizerParamV2 quantizer(3, mode == 8 ? 8 : 4,
+                                   std::get<1>(GetParam()));
       quantizer.fast_scan = mode == 0;
+      quantizer.use_residual =
+          mode == 4 && std::get<2>(GetParam()) == MetricType::kL2sq;
       quantizer.opq_iter = 2;
       quantizer.opq_pq_iter = 2;
       builder.with_quantizer_param(quantizer);
@@ -592,14 +596,33 @@ class IVFPqTest : public testing::TestWithParam<PqCase> {
   std::vector<std::vector<float>> vectors_;
 };
 
+TEST(IVFPqAbiTest, LegacyParametersNeverReadPaddingAsResidualFlag) {
+  alignas(PqQuantizerParam) unsigned char storage[sizeof(PqQuantizerParam)];
+  std::memset(storage, 1, sizeof(storage));
+  auto *legacy = new (storage) PqQuantizerParam(4, 4);
+  const auto json = legacy->serialize_to_json();
+  EXPECT_EQ(std::string::npos, json.find("use_residual"));
+  PqQuantizerParamV2 v2(4, 4);
+  v2.use_residual = true;
+  const auto residual_json = v2.clone()->serialize_to_json();
+  EXPECT_NE(std::string::npos, residual_json.find("use_residual"));
+  EXPECT_FALSE(legacy->deserialize_from_json(residual_json));
+  EXPECT_TRUE(v2.deserialize_from_json(json));
+  EXPECT_FALSE(v2.use_residual);
+  legacy->~PqQuantizerParam();
+}
+
 TEST_P(IVFPqTest, ScoresPersistenceCandidatesAndRefinement) {
   auto config = param();
   IVFIndexParam roundtrip;
   ASSERT_TRUE(roundtrip.deserialize_from_json(config->serialize_to_json()));
   const auto *pq =
-      dynamic_cast<PqQuantizerParam *>(roundtrip.quantizer_param.get());
+      dynamic_cast<PqQuantizerParamV2 *>(roundtrip.quantizer_param.get());
   ASSERT_NE(nullptr, pq);
   EXPECT_EQ(std::get<0>(GetParam()) == 0, pq->fast_scan);
+  EXPECT_EQ(std::get<0>(GetParam()) == 4 &&
+                std::get<2>(GetParam()) == MetricType::kL2sq,
+            pq->use_residual);
   EXPECT_EQ(std::get<1>(GetParam()), pq->enable_rotate);
   EXPECT_EQ(2u, pq->opq_iter);
   EXPECT_EQ(2u, pq->opq_pq_iter);
@@ -642,6 +665,25 @@ TEST_P(IVFPqTest, ScoresPersistenceCandidatesAndRefinement) {
   auto *packer = dynamic_cast<turbo::PackedCodeQuantizer *>(quantizer.get());
   for (const auto &doc : all.doc_list_) {
     ASSERT_LT(doc.key(), kPqCount);
+    if (std::get<0>(GetParam()) == 4 &&
+        std::get<2>(GetParam()) == MetricType::kL2sq) {
+      // The code alone describes a residual. Check the score against the
+      // reconstructed vector in the original space, including inverse OPQ.
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, index->fetch(doc.key(), &fetched));
+      const auto &bytes =
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+      ASSERT_EQ(kPqDimension * sizeof(float), bytes.size());
+      float distance = 0;
+      for (size_t j = 0; j < kPqDimension; ++j) {
+        float value;
+        std::memcpy(&value, bytes.data() + j * sizeof(float), sizeof(float));
+        const float delta = vectors_[7][j] - value;
+        distance += delta * delta;
+      }
+      EXPECT_NEAR(distance, doc.score(), 1e-4f * std::max(1.0f, distance));
+      continue;
+    }
     quantizer->quantize_data(vectors_[doc.key()].data(), code.data());
     float expected;
     if (packer) {
@@ -2731,6 +2773,64 @@ TEST(IVFPqStorage, BufferedTrainingAndHeapReloadShareCodebookFormat) {
   EXPECT_EQ(baseline, pool.external_used());
 }
 
+// Stay above the IVF brute-force threshold so both storage backends scan
+// multiple posting blocks. Cosine reserves additional space after each block.
+TEST(IVFPqStorage, CosineFastScanPaddedBlocks) {
+  const std::string path = "ivf_pq_cosine_padded.index";
+  struct Cleanup {
+    std::string path;
+    ~Cleanup() {
+      test_util::RemoveTestFiles(path);
+    }
+  } cleanup{path};
+  constexpr uint32_t count = 1300;
+  PqQuantizerParam pq(4, 4);
+  pq.fast_scan = true;
+  auto config = IVFIndexParamBuilder()
+                    .with_dimension(16)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kCosine)
+                    .with_n_list(8)
+                    .with_n_iters(3)
+                    .with_quantizer_param(pq)
+                    .build();
+  auto index = IndexFactory::CreateAndInitIndex(*config);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  std::mt19937 random(903);
+  std::normal_distribution<float> value;
+  std::vector<float> row(16);
+  for (uint32_t id = 0; id < count; ++id) {
+    for (auto &v : row) v = value(random);
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, index->train());
+  ASSERT_EQ(0, index->close());
+  for (auto storage : {StorageOptions::StorageType::kMMAP,
+                       StorageOptions::StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    auto reader = IndexFactory::CreateAndInitIndex(*config);
+    ASSERT_NE(nullptr, reader);
+    ASSERT_EQ(0, reader->open(path, {storage, false}));
+    auto param = IVFQueryParamBuilder().with_nprobe(8).with_topk(count).build();
+    const VectorData query{DenseVector{row.data()}};
+    SearchResult batched, per_block;
+    ASSERT_EQ(0, reader->search(query, param, &batched));
+    // The all-pass filter scores blocks individually, using the stored stride.
+    param->filter = std::make_shared<IndexFilter>();
+    param->filter->set([](uint64_t) { return false; });
+    ASSERT_EQ(0, reader->search(query, param, &per_block));
+    ASSERT_EQ(count, batched.doc_list_.size());
+    ASSERT_EQ(count, per_block.doc_list_.size());
+    std::map<uint64_t, float> scores;
+    for (const auto &doc : per_block.doc_list_)
+      scores.emplace(doc.key(), doc.score());
+    for (const auto &doc : batched.doc_list_)
+      ASSERT_FLOAT_EQ(scores.at(doc.key()), doc.score()) << doc.key();
+    ASSERT_EQ(0, reader->close());
+  }
+}
+
 TEST(IVFPqStorage, PackedBlocksAcrossPages) {
   const std::string path = "ivf_pq_cross_page.index";
   struct Cleanup {
@@ -2796,6 +2896,29 @@ TEST(IVFPqStorage, PackedBlocksAcrossPages) {
       for (int pass = 0; pass < 3; ++pass) {
         // Cold contiguous reads and warm resident page spans must agree.
         EXPECT_EQ(expected, run(pooled, nprobe, filtered));
+      }
+    }
+  }
+  // Compare the keys-only refiner path with regular document materialization.
+  // The small codebook produces ties, including at the selection boundary.
+  for (const auto &index : {mmap, pooled}) {
+    for (uint32_t k : {1u, 17u, 100u}) {
+      auto param = IVFQueryParamBuilder().with_nprobe(7).with_topk(k).build();
+      const VectorData query{DenseVector{vector.data()}};
+      SearchResult expected;
+      ASSERT_EQ(0, index->search(query, param, &expected));
+      ASSERT_EQ(k, expected.doc_list_.size());
+      std::vector<int64_t> ids(k);
+      std::vector<float> scores(k);
+      for (bool with_scores : {true, false}) {
+        std::fill(ids.begin(), ids.end(), -1);
+        ASSERT_EQ(0, index->search_internal_ids(
+                         query, param, ids.data(),
+                         with_scores ? scores.data() : nullptr));
+        for (uint32_t i = 0; i < k; ++i) {
+          EXPECT_EQ(expected.doc_list_[i].key(), static_cast<uint64_t>(ids[i]));
+          if (with_scores) EXPECT_EQ(expected.doc_list_[i].score(), scores[i]);
+        }
       }
     }
   }

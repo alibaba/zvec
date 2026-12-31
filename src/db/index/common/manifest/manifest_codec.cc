@@ -38,6 +38,7 @@ constexpr uint32_t kNumBits = 3;
 constexpr uint32_t kFastScan = 4;
 constexpr uint32_t kOpqIter = 5;
 constexpr uint32_t kOpqPqIter = 6;
+constexpr uint32_t kUseResidual = 7;
 }  // namespace f_quantizer
 namespace f_base {
 constexpr uint32_t kMetricType = 1;
@@ -164,6 +165,7 @@ struct BaseParams {
   // bytes identical.
   bool has_quantizer_param{false};
   QuantizerParam quantizer_param{};
+  bool use_residual{false};
 };
 
 void EncodeBase(const BaseParams &base, std::string *out) {
@@ -190,6 +192,9 @@ void EncodeBase(const BaseParams &base, std::string *out) {
                     false);
       qw.put_varint(f_quantizer::kOpqPqIter, base.quantizer_param.opq_pq_iter(),
                     false);
+      if (base.use_residual) {
+        qw.put_varint(f_quantizer::kUseResidual, true, false);
+      }
     }
     w.put_message(f_base::kQuantizerParam, quantizer);
   }
@@ -231,6 +236,9 @@ BaseParams DecodeBase(std::string_view buf) {
             case f_quantizer::kOpqPqIter:
               base.quantizer_param.set_opq_pq_iter(qr.uint32_value());
               break;
+            case f_quantizer::kUseResidual:
+              base.use_residual = qr.bool_value();
+              break;
             default:
               break;
           }
@@ -252,6 +260,7 @@ BaseParams MakeBase(const Params *params) {
   base.quantize_type = params->quantize_type();
   base.has_quantizer_param = true;
   base.quantizer_param = params->quantizer_param();
+  base.use_residual = params->use_residual();
   return base;
 }
 
@@ -491,6 +500,11 @@ IVFIndexParams::OPtr DecodeIvf(std::string_view buf) {
       default:
         break;
     }
+  }
+  if (base.use_residual) {
+    return std::make_shared<ResidualIVFIndexParams>(
+        base.metric_type, n_list, n_iters, use_soar, base.quantize_type,
+        base.quantizer_param);
   }
   return std::make_shared<IVFIndexParams>(base.metric_type, n_list, n_iters,
                                           use_soar, base.quantize_type,

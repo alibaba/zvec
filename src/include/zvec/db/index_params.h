@@ -27,6 +27,20 @@
 namespace zvec {
 
 namespace detail {
+// Only a versioned index object opts in. Legacy QuantizerParam objects are
+// passed by value and their padding can contain arbitrary bytes.
+struct ZVEC_API ResidualEncoding {};
+
+template <class Base>
+class ResidualIndexParams final : public Base, public ResidualEncoding {
+ public:
+  using Base::Base;
+
+  typename Base::Ptr clone() const override {
+    return std::make_shared<ResidualIndexParams>(*this);
+  }
+};
+
 struct FtsState;
 struct FtsPipelineHelper;
 }  // namespace detail
@@ -254,6 +268,10 @@ class ZVEC_API VectorIndexParams : public IndexParams {
 
   void set_quantizer_param(const QuantizerParam &quantizer_param) {
     quantizer_param_ = quantizer_param;
+  }
+
+  bool use_residual() const {
+    return dynamic_cast<const detail::ResidualEncoding *>(this) != nullptr;
   }
 
   // Convenience getter for internal use (engine_helper, segment, etc.)
@@ -712,6 +730,8 @@ class ZVEC_API IVFIndexParams : public VectorIndexParams {
     return type() == other.type() &&
            metric_type() ==
                static_cast<const IVFIndexParams &>(other).metric_type() &&
+           use_residual() ==
+               static_cast<const IVFIndexParams &>(other).use_residual() &&
            n_list_ == static_cast<const IVFIndexParams &>(other).n_list_ &&
            n_iters_ == static_cast<const IVFIndexParams &>(other).n_iters_ &&
            use_soar_ == static_cast<const IVFIndexParams &>(other).use_soar_ &&
@@ -726,6 +746,10 @@ class ZVEC_API IVFIndexParams : public VectorIndexParams {
   int n_iters_;
   bool use_soar_;
 };
+
+// Explicit V2 writer for multi-list FP32 L2 IVF-PQ4. Constructing the
+// original IVFIndexParams always preserves V1, including for old binaries.
+using ResidualIVFIndexParams = detail::ResidualIndexParams<IVFIndexParams>;
 
 class ZVEC_API DiskAnnIndexParams : public VectorIndexParams {
  public:

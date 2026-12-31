@@ -13,13 +13,48 @@
 // limitations under the License.
 
 #include "opq.h"
+#include <zvec/ailego/internal/platform.h>
 
 namespace zvec::turbo::scalar {
+
+#if defined(AILEGO_ARM64_NEON)
+namespace {
+
+// Match OpqRotator::apply_tile: round the product before adding it so
+// filtered queries and full scans produce identical scores.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+void RotateAligned(const float *in, float *out, size_t in_dim,
+                   const float *matrix) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  constexpr size_t kRows = 8;
+  for (size_t r = 0; r < in_dim; r += kRows) {
+    float sums[kRows]{};
+    const float *rows = matrix + r * in_dim;
+    for (size_t c = 0; c < in_dim; ++c) {
+      for (size_t j = 0; j < kRows; ++j)
+        sums[j] += rows[j * in_dim + c] * in[c];
+    }
+    for (size_t j = 0; j < kRows; ++j) out[r + j] = sums[j];
+  }
+}
+
+}  // namespace
+#endif
 
 void opq_rotate(const float *in, float *out, size_t in_dim, size_t /*out_dim*/,
                 void *ctx) {
   // ctx is the dim x dim row-major rotation matrix; out = R * in.
   const float *matrix = reinterpret_cast<const float *>(ctx);
+#if defined(AILEGO_ARM64_NEON)
+  if (in_dim % 16 == 0) {
+    RotateAligned(in, out, in_dim, matrix);
+    return;
+  }
+#endif
   for (size_t r = 0; r < in_dim; ++r) {
     const float *row = matrix + r * in_dim;
     float acc = 0.0f;

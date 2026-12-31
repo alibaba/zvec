@@ -29,6 +29,145 @@
 namespace zvec {
 namespace core {
 
+namespace {
+// Expose residuals in source order so PQ sampling, including workspace-backed
+// training, sees the same rows without materializing a second vector dataset.
+class ResidualHolder final : public IndexHolder,
+                             public SequentialIteratorHolder {
+ public:
+  using Centers = ailego::ConditionalBudgetedVector<float>;
+
+  ResidualHolder(IndexHolder::Pointer source, Centers &centers, bool budgeted)
+      : source_(std::move(source)),
+        centers_(centers),
+        lists_(source_->count(),
+               ailego::ConditionalBudgetedAllocator<uint32_t>(budgeted)) {}
+
+  // Recompute the mean over the actual postings. Coarse training may have
+  // used a sample, a different dataset or quantized routing centroids.
+  int init(const std::vector<std::vector<uint32_t>> &labels) {
+    const size_t dim = dimension();
+    if (!dim || labels.size() > centers_.max_size() / dim)
+      return IndexError_InvalidArgument;
+    // A large common offset can swamp the variation within a list in FP32.
+    // Charge the temporary sums to the same budget as the final FP32 centers.
+    ailego::ConditionalBudgetedVector<double> sums{
+        ailego::ConditionalBudgetedAllocator<double>(centers_.get_allocator())};
+    if (labels.size() > sums.max_size() / dim) return IndexError_Overflow;
+    sums.resize(labels.size() * dim);
+    size_t assigned = 0;
+    for (size_t list = 0; list < labels.size(); ++list) {
+      for (auto id : labels[list]) {
+        if (id >= count()) return IndexError_Mismatch;
+        lists_[id] = static_cast<uint32_t>(list);
+        ++assigned;
+      }
+    }
+    if (assigned != count()) return IndexError_Mismatch;
+    IndexHolder::Iterator::Pointer it;
+    int ret = CreateHolderIterator(source_.get(), &it);
+    ivf_check_error_code(ret);
+    size_t row = 0;
+    for (; it->is_valid(); it->next(), ++row) {
+      if (it->status() != 0) return it->status();
+      if (row >= count()) return IndexError_Mismatch;
+      const auto *data = static_cast<const float *>(it->data());
+      if (it->status() != 0) return it->status();
+      if (!data) return IndexError_ReadData;
+      auto *center = sums.data() + lists_[row] * dim;
+      for (size_t j = 0; j < dim; ++j) center[j] += data[j];
+    }
+    if (it->status() != 0) return it->status();
+    if (row != count()) return IndexError_Mismatch;
+    it.reset();
+    centers_.resize(sums.size());
+    for (size_t list = 0; list < labels.size(); ++list) {
+      if (labels[list].empty()) continue;
+      auto *center = centers_.data() + list * dim;
+      const auto *sum = sums.data() + list * dim;
+      const double n = static_cast<double>(labels[list].size());
+      for (size_t j = 0; j < dim; ++j)
+        center[j] = static_cast<float>(sum[j] / n);
+    }
+    return 0;
+  }
+
+  size_t count() const override {
+    return source_->count();
+  }
+  size_t dimension() const override {
+    return source_->dimension();
+  }
+  size_t element_size() const override {
+    return source_->element_size();
+  }
+  IndexMeta::DataType data_type() const override {
+    return source_->data_type();
+  }
+  bool multipass() const override {
+    return source_->multipass();
+  }
+
+  class Iterator final : public IndexHolder::Iterator {
+   public:
+    Iterator(const ResidualHolder &holder, IndexHolder::Iterator::Pointer it)
+        : holder_(holder),
+          it_(std::move(it)),
+          row_(holder.dimension(), holder.centers_.get_allocator()) {}
+    bool is_valid() const override {
+      return it_->is_valid();
+    }
+    int status() const override {
+      return it_->status();
+    }
+    uint64_t key() const override {
+      return it_->key();
+    }
+    void next() override {
+      it_->next();
+      ++id_;
+    }
+    const void *data() const override {
+      const auto *data = static_cast<const float *>(it_->data());
+      if (it_->status() != 0 || !data || id_ >= holder_.count()) return nullptr;
+      const auto *center =
+          holder_.centers_.data() + holder_.lists_[id_] * row_.size();
+      for (size_t j = 0; j < row_.size(); ++j) row_[j] = data[j] - center[j];
+      return row_.data();
+    }
+
+   private:
+    const ResidualHolder &holder_;
+    IndexHolder::Iterator::Pointer it_;
+    mutable Centers row_;
+    size_t id_{0};
+  };
+
+  IndexHolder::Iterator::Pointer create_iterator() override {
+    IndexHolder::Iterator::Pointer it;
+    if (create_sequential_iterator(&it) != 0) return nullptr;
+    return it;
+  }
+
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override
+      try {
+    if (!out) return IndexError_InvalidArgument;
+    IndexHolder::Iterator::Pointer it;
+    int ret = CreateHolderIterator(source_.get(), &it);
+    ivf_check_error_code(ret);
+    *out = std::make_unique<Iterator>(*this, std::move(it));
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
+ private:
+  IndexHolder::Pointer source_;
+  Centers &centers_;
+  ailego::ConditionalBudgetedVector<uint32_t> lists_;
+};
+}  // namespace
+
 /*! IndexHolder support filtered by vector labels
  */
 class LabelFilteredIndexHolder : public IndexHolder {
@@ -267,6 +406,7 @@ int IVFBuilder::cleanup() {
   cluster_params_.clear();
 
   labels_.clear();
+  residual_centers_ = decltype(residual_centers_){};
   centroid_index_.reset();
   searcher_centroid_index_.reset();
   holder_.reset();
@@ -518,6 +658,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   source_holder_.reset();
   stable_source_holder_.reset();
   labels_.clear();
+  residual_centers_ = decltype(residual_centers_){};
   quantizers_.clear();
   error_ = false;
   err_code_ = 0;
@@ -636,7 +777,11 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   }
 
-  ret = this->prepare_quantizer(threads.get(), budgeted);
+  try {
+    ret = this->prepare_quantizer(threads.get(), budgeted);
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
   ivf_check_error_code(ret);
 
   stats_.set_built_costtime(timer.milli_seconds());
@@ -1009,7 +1154,9 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
   posting_meta.mutable_attributes()->erase(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE);
   if (turbo_quantizer_) {
     posting_meta.mutable_attributes()->set(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE,
-                                           kIVFTurboFormatVersion);
+                                           residual_centers_.empty()
+                                               ? kIVFTurboFormatVersion
+                                               : kIVFResidualPqFormatVersion);
   }
   IVFDumper::Pointer ivf_dumper = std::make_shared<IVFDumper>(
       posting_meta, dumper, centroid_index_->centroids_count(),
@@ -1031,12 +1178,21 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
         turbo_quantizer_->quantized_datapoint_vector_length(), '\0',
         ailego::ConditionalBudgetedAllocator<char>(
             turbo_quantizer_->memory_policy()));
+    const size_t dim = residual_centers_.empty() ? 0 : meta_.dimension();
+    ailego::ConditionalBudgetedVector<float> residual(
+        dim, residual_centers_.get_allocator());
     for (size_t i = 0; i < labels_.size(); ++i) {
       for (auto id : labels_[i]) {
         uint64_t key = 0;
         const void *data = nullptr;
         ret = read_vector(id, &key, &data);
         ivf_check_error_code(ret);
+        if (dim) {
+          const auto *vector = static_cast<const float *>(data);
+          const auto *center = residual_centers_.data() + i * dim;
+          for (size_t j = 0; j < dim; ++j) residual[j] = vector[j] - center[j];
+          data = residual.data();
+        }
         turbo_quantizer_->quantize_data(data, &code[0]);
         record_dumped_id(id);
         ret = ivf_dumper->dump_inverted_vector(i, key, code.data());
@@ -1105,6 +1261,11 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) try {
   ivf_check_error_code(ret);
 
   if (turbo_quantizer_) {
+    if (!residual_centers_.empty()) {
+      ret = ivf_dumper->dump_residual_centers(
+          residual_centers_.data(), residual_centers_.size() * sizeof(float));
+      ivf_check_error_code(ret);
+    }
     ret = ivf_dumper->dump_turbo_quantizer(turbo_quantizer_);
     ivf_check_error_code(ret);
   }
@@ -1140,6 +1301,21 @@ int IVFBuilder::prepare_quantizer(IndexThreads *threads, bool budgeted) {
       int ret;
       if (turbo_quantizer_->type() == turbo::QuantizeType::kPQ ||
           turbo_quantizer_->type() == turbo::QuantizeType::kPQFast) {
+        // Older readers cannot interpret residual postings. Only an explicit
+        // build option may upgrade a multi-list index to format v2.
+        if (meta_.quantizer_params().get_as_bool("use_residual") &&
+            turbo_quantizer_->type() == turbo::QuantizeType::kPQ &&
+            turbo_quantizer_->meta().data_type() == IndexMeta::DT_INT4 &&
+            meta_.data_type() == IndexMeta::DT_FP32 &&
+            meta_.metric_name() == "SquaredEuclidean" && labels_.size() > 1) {
+          residual_centers_ = decltype(residual_centers_)(
+              ailego::ConditionalBudgetedAllocator<float>(budgeted));
+          auto residual = std::make_shared<ResidualHolder>(
+              input, residual_centers_, budgeted);
+          ret = residual->init(labels_);
+          ivf_check_error_code(ret);
+          input = std::move(residual);
+        }
         ret = turbo::PqTraining::TrainForBuild(
             *turbo_quantizer_, std::move(input), thread_count_,
             budgeted ? ailego::AllocationBudget::kWorkspace

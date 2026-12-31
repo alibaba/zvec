@@ -33,7 +33,9 @@
 #include "ivf_builder.h"
 #include "ivf_dumper.h"
 #include "ivf_streamer.h"
+#include "ivf_test_segment_storage.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
+#include "../streamer_layout_test_helper.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
 #pragma GCC diagnostic push
@@ -62,6 +64,64 @@ void operator delete(void *ptr, std::size_t) noexcept {
 using namespace zvec::core;
 using namespace zvec::ailego;
 using namespace std;
+
+TEST(IVFPqHeapTest, MatchesDocumentHeapAcrossBlocksAndTies) {
+  IVFPqHeap actual;
+  std::mt19937 rng(17);
+  for (size_t limit : {1, 7, 32, 100, 513}) {
+    for (float threshold : {0.0f, 8.0f, 100.0f}) {
+      actual.reset(limit, threshold);
+      IndexDocumentHeap expected(limit, threshold);
+      for (size_t batch = 0; batch < 25; ++batch) {
+        const size_t count = batch % 2 == 0 ? 32 : batch;
+        std::vector<uint64_t> keys(count);
+        std::vector<float> scores(count);
+        for (size_t i = 0; i < count; ++i) {
+          keys[i] = (uint64_t{1} << 35) + 32 * batch + i;
+          scores[i] = static_cast<float>(rng() % 16) - 3.0f;
+          if (i == 5) keys[i] = kInvalidKey;
+          if (i == 7) scores[i] = std::numeric_limits<float>::quiet_NaN();
+          if (keys[i] != kInvalidKey) expected.emplace(keys[i], scores[i], i);
+        }
+        actual.push_block(keys.data(), scores.data(), count);
+        ASSERT_EQ(expected.size(), actual.size());
+        for (size_t i = 0; i < actual.size(); ++i) {
+          EXPECT_EQ(expected[i].key(), actual[i].key());
+          EXPECT_EQ(expected[i].score(), actual[i].score());
+        }
+      }
+    }
+  }
+}
+
+TEST(IVFPqHeapTest, PreservesPostingOrderAtHeapDepthBoundaries) {
+  IVFPqHeap actual;
+  std::mt19937 rng(231);
+  // Straddle each size dispatch, including incomplete levels, a single
+  // left child and full trees. Force replacements even for the largest k.
+  for (size_t k : {6,  7,   8,   14,  15,  16,  30,  31,  32,  62,  63,
+                   64, 110, 126, 127, 128, 254, 255, 256, 510, 511, 512}) {
+    SCOPED_TRACE(k);
+    actual.reset(k, 100.0f);
+    IndexDocumentHeap expected(k, 100.0f);
+    for (size_t block = 0; block < 12; ++block) {
+      constexpr size_t count = 317;
+      uint64_t keys[count];
+      float scores[count];
+      for (size_t i = 0; i < count; ++i) {
+        keys[i] = (uint64_t{1} << 40) + block * count + i;
+        scores[i] = static_cast<float>(rng() % 29) - 5.0f * block;
+        expected.emplace(keys[i], scores[i], i);
+      }
+      actual.push_block(keys, scores, count);
+      ASSERT_EQ(expected.size(), actual.size());
+      for (size_t i = 0; i < actual.size(); ++i) {
+        ASSERT_EQ(expected[i].key(), actual[i].key());
+        ASSERT_EQ(expected[i].score(), actual[i].score());
+      }
+    }
+  }
+}
 
 class FixedCentroidTrainer : public IndexTrainer {
  public:
@@ -4557,6 +4617,7 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
     if (std::string(std::get<0>(GetParam())) == "PqInt4Quantizer") {
       quantizer_params.set("num_chunk", 3U);
       quantizer_params.set("use_zero_mean", true);
+      quantizer_params.set("use_residual", true);
       quantizer_params.set("thread_count", 1U);
     }
     meta_.set_quantizer(std::get<0>(GetParam()), 0, quantizer_params);
@@ -4608,9 +4669,52 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
     ASSERT_EQ(0, builder.dump(missing_state));
     ASSERT_EQ(0, missing_state->close());
 
-    for (const auto &row : vectors_) {
+    // Independently compute list means from the persisted key assignment.
+    // Compare the stored FP32 centers with a double-precision reference.
+    if (std::string(std::get<0>(GetParam())) == "PqInt4Quantizer") {
+      auto storage = open_storage("MMapFileReadStorage");
+      ASSERT_NE(nullptr, storage);
+      IVFEntity entity;
+      ASSERT_EQ(0, entity.load(storage));
+      ASSERT_TRUE(entity.uses_residual_pq());
+      auto segment = storage->get(IVF_PQ_RESIDUAL_CENTERS_SEG_ID);
+      ASSERT_NE(nullptr, segment);
+      centers_.resize(kVectorCount);
+      for (size_t list = 0; list < entity.inverted_list_count(); ++list) {
+        IndexStorage::MemoryBlock block;
+        const auto *posting = entity.inverted_list_meta(list, block);
+        ASSERT_NE(nullptr, posting);
+        if (!posting->vector_count) continue;
+        std::vector<size_t> ids;
+        for (size_t j = 0; j < posting->vector_count; ++j) {
+          const auto key = entity.get_key(posting->id_offset + j);
+          const size_t id = (key - Key(0)) / (Key(1) - Key(0));
+          ASSERT_LT(id, kVectorCount);
+          ASSERT_EQ(Key(id), key);
+          ids.push_back(id);
+        }
+        std::sort(ids.begin(), ids.end());
+        std::vector<float> mean(kDimension);
+        for (size_t j = 0; j < kDimension; ++j) {
+          double sum = 0;
+          for (auto i : ids) sum += vectors_[i][j];
+          mean[j] = static_cast<float>(sum / ids.size());
+        }
+        std::vector<float> stored(kDimension);
+        const size_t bytes = kDimension * sizeof(float);
+        ASSERT_EQ(bytes, segment->fetch(list * bytes, stored.data(), bytes));
+        EXPECT_EQ(stored, mean);
+        for (auto i : ids) centers_[i] = mean;
+      }
+    }
+    for (size_t i = 0; i < vectors_.size(); ++i) {
       codes_.emplace_back(quantizer_->quantized_datapoint_vector_length(),
                           '\0');
+      auto row = vectors_[i];
+      if (!centers_.empty()) {
+        ASSERT_EQ(kDimension, centers_[i].size());
+        for (size_t j = 0; j < kDimension; ++j) row[j] -= centers_[i][j];
+      }
       quantizer_->quantize_data(row.data(), codes_.back().data());
     }
   }
@@ -4648,9 +4752,13 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
       if (filtered && Key(i) % 2 == 0) {
         continue;
       }
+      std::vector<float> residual(query, query + kDimension);
+      if (!centers_.empty()) {
+        for (size_t j = 0; j < kDimension; ++j) residual[j] -= centers_[i][j];
+      }
       expected.emplace_back(Key(i),
                             quantizer_->calc_distance_dp_query_unquantized(
-                                codes_[i].data(), query));
+                                codes_[i].data(), residual.data()));
     }
     std::sort(expected.begin(), expected.end(),
               [](const auto &left, const auto &right) {
@@ -4730,6 +4838,10 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
       ASSERT_EQ(
           0, quantizer_->dequantize(codes_[i].data(), encoded_meta, &decoded));
       ASSERT_EQ(provider->element_size(), decoded.size());
+      if (!centers_.empty()) {
+        auto *row = reinterpret_cast<float *>(decoded.data());
+        for (size_t j = 0; j < kDimension; ++j) row[j] += centers_[i][j];
+      }
       EXPECT_EQ(0,
                 std::memcmp(decoded.data(), iterator->data(), decoded.size()));
       iterator->next();
@@ -4742,6 +4854,7 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
   std::vector<std::vector<float>> vectors_;
   std::vector<float> queries_;
   std::vector<std::string> codes_;
+  std::vector<std::vector<float>> centers_;
   std::string path_;
 };
 
@@ -4897,7 +5010,137 @@ TEST_P(IVFTurboTest, ManyDistanceAcrossStoragePages) {
   }
 }
 
+// Overlay just the segment under test, preserving all persisted metadata.
+class ReadFailureStorage : public test::TestSegmentStorage {
+ public:
+  explicit ReadFailureStorage(IndexStorage::Pointer source) : source_(source) {}
+  Segment::Pointer get(const std::string &id, int level = -1) override {
+    return segments.count(id) ? segments.at(id) : source_->get(id, level);
+  }
+  bool has(const std::string &id) const override {
+    return segments.count(id) ? segments.at(id) != nullptr : source_->has(id);
+  }
+
+ private:
+  IndexStorage::Pointer source_;
+};
+
+class UnreadableSegment : public LayoutTestSegment {
+ public:
+  explicit UnreadableSegment(size_t size) : LayoutTestSegment(size) {
+    used = size;
+  }
+  size_t fetch(size_t, void *, size_t) const override {
+    return 0;
+  }
+  size_t read(size_t, IndexStorage::MemoryBlock &, size_t) override {
+    return 0;
+  }
+  int read_error() const override {
+    return IndexError_NoMemory;
+  }
+};
+
+class IVFResidualKeysTest : public IVFTurboTest {};
+
+TEST_P(IVFResidualKeysTest, InterleavedKeysPreserveScoresAndInsertionOrder) {
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, kDimension);
+  std::vector<uint64_t> keys{kInvalidKey, 1, Key(0), Key(kVectorCount)};
+  for (size_t i = 0; i < 2 * kVectorCount; ++i)
+    keys.push_back(Key((i * 17) % kVectorCount));
+  for (const auto *backend :
+       {"MMapFileReadStorage", "BufferReadStorage", "FileReadStorage"}) {
+    SCOPED_TRACE(backend);
+    IVFEntity entity;
+    ASSERT_EQ(0, entity.load(open_storage(backend)));
+    ASSERT_TRUE(entity.uses_residual_pq());
+    for (size_t q = 0; q < kQueryCount; ++q) {
+      ASSERT_EQ(0, entity.bind_query(queries_.data() + q * kDimension, meta));
+      IndexDocumentHeap reference(kTopK), grouped(kTopK);
+      IndexContext::Stats expected, actual;
+      IndexFilter filter;
+      std::vector<uint64_t> calls;
+      filter.set([&](uint64_t key) {
+        calls.push_back(key);
+        return key % 5 == 0;
+      });
+      // Single-key calls force the direct path. Repeated keys deliberately
+      // tie, so check the heap layout before sorting as well as the counts.
+      for (const auto key : keys)
+        ASSERT_EQ(0,
+                  entity.search_by_keys({key}, filter, &reference, &expected));
+      const auto original = calls;
+      calls.clear();
+      ASSERT_EQ(0, entity.search_by_keys(keys, filter, &grouped, &actual));
+      EXPECT_EQ(original, calls);
+      EXPECT_EQ(expected.filtered_count(), actual.filtered_count());
+      EXPECT_EQ(expected.dist_calced_count(), actual.dist_calced_count());
+      ASSERT_EQ(kTopK, grouped.size());
+      ASSERT_EQ(reference.size(), grouped.size());
+      for (size_t i = 0; i < grouped.size(); ++i) {
+        EXPECT_EQ(reference[i].key(), grouped[i].key());
+        EXPECT_EQ(reference[i].index(), grouped[i].index());
+        EXPECT_EQ(reference[i].score(), grouped[i].score());
+      }
+    }
+  }
+}
+
+TEST_P(IVFResidualKeysTest, ReadFailureLeavesNoPartialHits) {
+  auto disk = open_storage("MMapFileReadStorage");
+  ASSERT_NE(nullptr, disk);
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, kDimension);
+  std::vector<uint64_t> keys;
+  for (size_t i = 0; i < kVectorCount; ++i) keys.push_back(Key(i));
+  for (const auto &name :
+       {IVF_MAPPING_SEG_ID, IVF_KEYS_SEG_ID, IVF_INVERTED_META_SEG_ID,
+        IVF_OFFSETS_SEG_ID, IVF_INVERTED_BODY_SEG_ID}) {
+    SCOPED_TRACE(name);
+    auto storage = std::make_shared<ReadFailureStorage>(disk);
+    auto segment = disk->get(name);
+    ASSERT_NE(nullptr, segment);
+    storage->segments[name] =
+        std::make_shared<UnreadableSegment>(segment->data_size());
+    IVFEntity entity;
+    ASSERT_EQ(0, entity.load(storage));
+    ASSERT_EQ(0, entity.bind_query(queries_.data(), meta));
+    IndexDocumentHeap heap(kTopK);
+    IndexContext::Stats stats;
+    EXPECT_EQ(IndexError_NoMemory,
+              entity.search_by_keys(keys, {}, &heap, &stats));
+    EXPECT_EQ(0u, heap.size());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(TrainedCodebook, IVFResidualKeysTest,
+                         testing::Values(TurboCase{"PqInt4Quantizer",
+                                                   "SquaredEuclidean"}));
+
 TEST_P(IVFTurboTest, PostingFormatDetection) {
+  if (!centers_.empty()) {
+    auto disk = open_storage("MMapFileReadStorage");
+    ASSERT_NE(nullptr, disk);
+    auto storage = std::make_shared<ReadFailureStorage>(disk);
+    auto &centers = storage->segments[IVF_PQ_RESIDUAL_CENTERS_SEG_ID];
+    IVFEntity entity;
+    EXPECT_EQ(IndexError_InvalidFormat, entity.load(storage));
+    const size_t size = disk->get(IVF_PQ_RESIDUAL_CENTERS_SEG_ID)->data_size();
+    centers = std::make_shared<UnreadableSegment>(size - 1);
+    EXPECT_EQ(IndexError_InvalidFormat, entity.load(storage));
+    centers = std::make_shared<UnreadableSegment>(size);
+    EXPECT_EQ(IndexError_NoMemory, entity.load(storage));
+    storage->segments.clear();
+    ASSERT_EQ(0, entity.load(storage));
+    auto meta = disk->get(IVF_INVERTED_META_SEG_ID);
+    ASSERT_NE(nullptr, meta);
+    storage->segments[IVF_INVERTED_META_SEG_ID] =
+        std::make_shared<UnreadableSegment>(meta->data_size());
+    IVFEntity failing;
+    ASSERT_EQ(0, failing.load(storage));
+    std::string row(kDimension * sizeof(float), '\0');
+    EXPECT_EQ(IndexError_NoMemory, failing.restore_residual(0, &row));
+    EXPECT_EQ(0, entity.restore_residual(0, &row));
+  }
   for (bool future_version : {false, true}) {
     SCOPED_TRACE(future_version);
     auto posting_meta = quantizer_->meta();

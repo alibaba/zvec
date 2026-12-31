@@ -60,6 +60,10 @@ def test_legacy_quantizer_and_ivf_pickle():
     assert qp.enable_rotate
     assert qp.num_chunk == 8 and qp.num_bits == 8
     assert not qp.fast_scan
+    assert not qp.use_residual
+    qp = zvec.QuantizerParam.__new__(zvec.QuantizerParam)
+    qp.__setstate__((False, 4, 4, False, 5, 4))
+    assert not qp.use_residual
     for state in [
         (zvec.MetricType.L2, 4, 3, False, zvec.QuantizeType.INT8),
         (zvec.MetricType.L2, 4, 3, False, zvec.QuantizeType.INT8, True),
@@ -190,6 +194,94 @@ def test_pq_collection_reopen_and_refine(
         coll.close()
 
 
+@pytest.mark.parametrize(
+    "metric", [zvec.MetricType.L2, zvec.MetricType.IP, zvec.MetricType.COSINE]
+)
+def test_ivf_pq_id_score_projection(tmp_path, metric):
+    """The ID/score shortcut matches a materialized query, including ties."""
+    data = np.random.default_rng(22).normal(size=(550, 16)).astype(np.float32)
+    data = np.repeat(data, 2, axis=0)
+    index = index_param(
+        "ivf",
+        metric_type=metric,
+        quantize_type=zvec.QuantizeType.PQ,
+        quantizer_param=zvec.QuantizerParam(num_chunk=4, num_bits=4, fast_scan=True),
+    )
+    schema = zvec.CollectionSchema(
+        "fastscan",
+        fields=[zvec.FieldSchema("num", zvec.DataType.INT64)],
+        vectors=[
+            zvec.VectorSchema("v", zvec.DataType.VECTOR_FP32, 16, index_param=index)
+        ],
+    )
+    path = str(tmp_path / "index")
+    coll = zvec.create_and_open(path, schema)
+    try:
+        docs = [
+            zvec.Doc(id=f"商品-{i}", vectors={"v": v.tolist()}, fields={"num": i})
+            for i, v in enumerate(data)
+        ]
+        for start in range(0, len(docs), 512):
+            assert all(status.ok() for status in coll.insert(docs[start : start + 512]))
+        coll.optimize()
+    finally:
+        coll.close()
+
+    for read_only in (True, False):
+        coll = zvec.open(path, zvec.CollectionOption(read_only=read_only))
+        try:
+
+            def compare(vector, refine, **kwargs):
+                param = query_param("ivf", is_using_refiner=refine, scale_factor=4)
+                query = zvec.Query("v", vector=vector, param=param)
+                expected = coll.query(query, topk=9, output_fields=["num"], **kwargs)
+                hits = coll.query(query, topk=9, output_fields=[], **kwargs)
+                assert len(hits) == 9
+                assert [(d.id, d.score) for d in hits] == [
+                    (d.id, d.score) for d in expected
+                ]
+                assert all(
+                    isinstance(d, zvec.Doc) and not d.fields and not d.vectors
+                    for d in hits
+                )
+                hits[0].fields["num"] = -1
+                assert not hits[1].fields
+                return hits
+
+            for refine in (False, True):
+                for vector in (data[0], data[0].tolist(), data[0].astype(np.float64)):
+                    compare(vector, refine)
+                # A dense view with negative strides must gather its values.
+                view = data[0, ::-1]
+                assert [d.id for d in compare(view, refine)] == [
+                    d.id for d in compare(view.copy(), refine)
+                ]
+            compare(data[0], True, filter="num >= 20")
+            if read_only:
+                # Both projections must respect NumPy's overflow policy.
+                for value in (1e40, -1e40):
+                    vector = data[0].tolist()
+                    vector[0] = value
+                    query = zvec.Query("v", vector=vector, param=query_param("ivf"))
+                    with np.errstate(over="raise"):
+                        for fields in (["num"], []):
+                            with pytest.raises(FloatingPointError):
+                                coll.query(query, topk=9, output_fields=fields)
+
+                # A failed direct search should surface the original error
+                # without retrying and wrapping it in a SQL execution error.
+                invalid = query_param("ivf", is_using_refiner=True, scale_factor=-1)
+                query = zvec.Query("v", vector=data[0], param=invalid)
+                with pytest.raises(RuntimeError, match="^Failed to search vector"):
+                    coll.query(query, topk=9, output_fields=[])
+            else:
+                first = compare(data[0], True)[0].id
+                assert coll.delete(first).ok()
+                assert all(d.id != first for d in compare(data[0], True))
+        finally:
+            coll.close()
+
+
 def test_legacy_hnsw_pickle():
     for state in [
         (zvec.MetricType.L2, 16, 100, zvec.QuantizeType.INT8, False),
@@ -291,6 +383,15 @@ def test_hnsw_pq_incremental_writes_and_retraining(tmp_path, bits, enable_mmap):
             {"num_chunk": 17},
             "PQ num_chunk must not exceed dimension; got num_chunk=17, dimension=16",
         ),
+        (
+            {"use_residual": True},
+            "use_residual requires num_bits=4 and fast_scan=False",
+        ),
+        (
+            {"num_bits": 4, "use_residual": True, "fast_scan": True},
+            "use_residual requires num_bits=4 and fast_scan=False",
+        ),
+        ({"num_bits": 4, "use_residual": True}, "use_residual requires IVF-PQ with L2"),
         ({"num_bits": 6}, "num_bits must be 4 or 8; got 6"),
         (
             {"num_chunk": 3, "num_bits": 4},
@@ -366,3 +467,126 @@ def test_default_quantizer_configuration_is_valid(tmp_path):
     )
     coll = zvec.create_and_open(str(tmp_path / "index"), schema)
     coll.close()
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_ivf_pq4_recall_across_shifted_clusters(tmp_path, residual):
+    # Each list has the same local geometry. Encoding the large offsets in
+    # every chunk leaves too few of PQ4's 16 entries for the local variation.
+    rng = np.random.default_rng(42)
+    local = rng.normal(size=(512, 16)).astype(np.float32)
+    data = np.vstack([local + offset for offset in (-150, -50, 50, 150)])
+    rng.shuffle(data)
+    options = {"use_residual": True} if residual else {}
+    qp = zvec.QuantizerParam(num_chunk=4, num_bits=4, **options)
+    assert pickle.loads(pickle.dumps(qp)) == qp
+    param = index_param(
+        "ivf",
+        metric_type=zvec.MetricType.L2,
+        quantize_type=zvec.QuantizeType.PQ,
+        quantizer_param=qp,
+    )
+    schema = zvec.CollectionSchema(
+        "shifted",
+        vectors=[
+            zvec.VectorSchema("v", zvec.DataType.VECTOR_FP32, 16, index_param=param)
+        ],
+    )
+    path = str(tmp_path / "pq4")
+    coll = zvec.create_and_open(path, schema)
+    try:
+        for start in range(0, len(data), 512):
+            docs = [
+                zvec.Doc(id=str(i), vectors={"v": row.tolist()})
+                for i, row in enumerate(data[start : start + 512], start)
+            ]
+            assert all(status.ok() for status in coll.insert(docs))
+        coll.optimize()
+    finally:
+        coll.close()
+
+    coll = zvec.open(path)
+    try:
+        restored = coll.schema.vector("v").index_param
+        assert type(restored) is zvec.IVFIndexParam
+        assert restored.quantizer_param == qp
+        assert restored.to_dict()["quantizer_param"] == qp.to_dict()
+        assert pickle.loads(pickle.dumps(restored)).quantizer_param == qp
+        # Probe every list, with no exact reranking to mask PQ errors.
+        query = query_param("ivf", is_using_refiner=False)
+        hits = 0
+        for i in range(256):
+            q = zvec.Query("v", vector=data[i].tolist(), param=query)
+            hits += coll.query(q, topk=1, output_fields=[])[0].id == str(i)
+        if residual:
+            assert hits >= 230
+        else:
+            assert hits > 0
+    finally:
+        coll.close()
+
+
+@pytest.mark.parametrize("enable_mmap", [True, False])
+def test_residual_opq_filtered_scores_match_full_scan(tmp_path, enable_mmap):
+    # The indexed predicate selects interleaved keys from many IVF lists.
+    # Compare the candidate-ID path with an independent scan of all lists.
+    data = np.random.default_rng(73).normal(size=(2048, 16)).astype(np.float32)
+    param = zvec.IVFIndexParam(
+        metric_type=zvec.MetricType.L2,
+        n_list=27,
+        n_iters=3,
+        quantize_type=zvec.QuantizeType.PQ,
+        quantizer_param=zvec.QuantizerParam(
+            num_chunk=4,
+            num_bits=4,
+            enable_rotate=True,
+            use_residual=True,
+            opq_iter=2,
+            opq_pq_iter=2,
+        ),
+    )
+    schema = zvec.CollectionSchema(
+        "filtered_pq4",
+        fields=[
+            zvec.FieldSchema(
+                "group_id", zvec.DataType.INT32, index_param=zvec.InvertIndexParam()
+            )
+        ],
+        vectors=[
+            zvec.VectorSchema("v", zvec.DataType.VECTOR_FP32, 16, index_param=param)
+        ],
+    )
+    path = str(tmp_path / "index")
+    coll = zvec.create_and_open(path, schema)
+    try:
+        for start in range(0, len(data), 512):
+            docs = [
+                zvec.Doc(
+                    id=str(i),
+                    fields={"group_id": i % 16},
+                    vectors={"v": data[i].tolist()},
+                )
+                for i in range(start, start + 512)
+            ]
+            assert all(status.ok() for status in coll.insert(docs))
+        coll.optimize()
+    finally:
+        coll.close()
+
+    coll = zvec.open(
+        path, zvec.CollectionOption(read_only=True, enable_mmap=enable_mmap)
+    )
+    try:
+        for i in (17, 103):
+            query = zvec.Query(
+                "v",
+                vector=data[i].tolist(),
+                param=zvec.IVFQueryParam(nprobe=27, is_using_refiner=False),
+            )
+            full = coll.query(query, topk=len(data), output_fields=[])
+            expected = {d.id: d.score for d in full if int(d.id) % 16 == 3}
+            assert len(expected) == 128
+            hits = coll.query(query, filter="group_id = 3", topk=128, output_fields=[])
+            assert {d.id: d.score for d in hits} == expected
+    finally:
+        coll.close()

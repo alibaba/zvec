@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "ivf_entity.h"
+#include <zvec/ailego/internal/platform.h>
+#if defined(AILEGO_ARM64_NEON)
+#include <arm_neon.h>
+#endif
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -19,6 +24,7 @@
 #include <core/quantizer/distance_quantizer.h>
 #include <core/quantizer/quantizer_params.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
+#include <turbo/quantizer/pq_int4_quantizer/pq_int4_quantizer.h>
 #include "metric/metric_params.h"
 #include "ivf_utility.h"
 namespace zvec {
@@ -631,18 +637,22 @@ int IVFEntity::load_header(const IndexStorage::Pointer &container) {
 
   distance_quantizer_.reset();
   packed_quantizer_ = nullptr;
-  packed_query_ = {};
+  residual_centers_.reset();
+  reset_query();
+  const bool residual = container->has(IVF_PQ_RESIDUAL_CENTERS_SEG_ID);
   const auto &attributes = meta_.attributes();
   if (attributes.has(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE)) {
     uint32_t version = 0;
     if (!attributes.get(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE, &version) ||
-        version != kIVFTurboFormatVersion) {
+        version !=
+            (residual ? kIVFResidualPqFormatVersion : kIVFTurboFormatVersion)) {
       LOG_ERROR("Unsupported Turbo IVF posting format");
       return IndexError_InvalidFormat;
     }
     // A marked Turbo index must have its state segment, even for FP32.
     return load_quantizer(container);
   }
+  if (residual) return IndexError_InvalidFormat;
   // Earlier Turbo indexes have no version attribute but always contain this
   // segment. Legacy indexes may have a quantizer descriptor without Turbo
   // codes.
@@ -781,12 +791,54 @@ int IVFEntity::load_quantizer(const IndexStorage::Pointer &container) {
            uint64_t{header_.block_count} * header_.block_size)) {
     return IndexError_InvalidFormat;
   }
+  if (container->has(IVF_PQ_RESIDUAL_CENTERS_SEG_ID)) {
+    const size_t dim = raw_meta.dimension();
+    const size_t count = header_.inverted_list_count;
+    auto centers = container->get(IVF_PQ_RESIDUAL_CENTERS_SEG_ID);
+    if (!centers || !dim || !count || count > SIZE_MAX / sizeof(float) / dim ||
+        quantizer->type() != turbo::QuantizeType::kPQ ||
+        raw_meta.data_type() != IndexMeta::DT_FP32 ||
+        raw_meta.metric_name() != "SquaredEuclidean" ||
+        meta_.data_type() != IndexMeta::DT_INT4 ||
+        centers->data_size() != dim * count * sizeof(float)) {
+      return IndexError_InvalidFormat;
+    }
+    try {
+      auto values = std::make_shared<FloatBuffer>(
+          dim * count, ailego::ConditionalBudgetedAllocator<float>(
+                           quantizer->memory_policy()));
+      const auto bytes = centers->data_size();
+      if (centers->fetch(0, values->data(), bytes) != bytes)
+        return centers->read_error();
+      residual_centers_ = std::move(values);
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
+  }
   quantizer_ = std::move(quantizer);
   packed_query_ = {};
   query_distance_ = turbo::DistanceImpl{};
   calculator_ = std::make_shared<IVFDistanceCalculator>(
       meta_, nullptr, header_.block_vector_count);
   return 0;
+}
+
+// For a posting encoded as x - c, score ||(q - c) - PQ(x - c)||^2.
+// Fill the bound LUT in place, once per list, including keyed searches.
+int IVFEntity::prepare_residual_list(size_t list) const try {
+  if (list >= inverted_list_count() || !residual_lut_)
+    return IndexError_InvalidArgument;
+  if (list == residual_list_) return 0;
+  residual_list_ = SIZE_MAX;
+  const size_t dim = quantizer_->dim();
+  const auto *center = residual_centers_->data() + list * dim;
+  auto *scratch = residual_query_.data() + dim;
+  for (size_t j = 0; j < dim; ++j) scratch[j] = residual_query_[j] - center[j];
+  quantizer_->quantize_query(scratch, residual_lut_->data());
+  residual_list_ = list;
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) try {
@@ -811,7 +863,18 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) try {
         bytes, '\0',
         ailego::ConditionalBudgetedAllocator<char>(
             quantizer_->memory_policy()));
-    quantizer_->quantize_query(query, lut->data());
+    if (residual_centers_) {
+      const size_t dim = quantizer_->dim();
+      if (qmeta.dimension() != dim || !query) return IndexError_InvalidArgument;
+      residual_query_ =
+          FloatBuffer(2 * dim, ailego::ConditionalBudgetedAllocator<float>(
+                                   quantizer_->memory_policy()));
+      std::memcpy(residual_query_.data(), query, dim * sizeof(float));
+      residual_lut_ = lut;
+      residual_list_ = SIZE_MAX;
+    } else {
+      quantizer_->quantize_query(query, lut->data());
+    }
     query_distance_ = quantizer_->distance_owned(std::move(lut), qmeta);
     return query_distance_.valid() ? 0 : IndexError_Unsupported;
   }
@@ -960,6 +1023,10 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   IndexStorage::MemoryBlock meta_block;
   auto list_meta = this->inverted_list_meta(inverted_list_id, meta_block);
   ivf_assert(list_meta, inverted_meta_->read_error());
+  if (residual_centers_ && list_meta->vector_count) {
+    const int rc = prepare_residual_list(inverted_list_id);
+    ivf_check_error_code(rc);
+  }
 
   IndexStorage::MemoryBlock data;
   const size_t block_vecs = header_.block_vector_count;
@@ -1080,10 +1147,118 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   return 0;
 }
 
+#if defined(AILEGO_ARM64_NEON) && !defined(__AARCH64EB__)
+// Sift through FullLevels complete levels below the root and at most two
+// more levels. Near the leaves both the stopping point and the presence
+// of children are unpredictable, so use conditional selects there.
+template <size_t FullLevels>
+static inline void replace_pq_root(IVFPqHit *hits, size_t n, IVFPqHit value) {
+  size_t hole = 0;
+  for (size_t level = 0; level < FullLevels; ++level) {
+    const size_t left = 2 * hole + 1;
+    const float a = hits[left].score(), b = hits[left + 1].score();
+    if (!(value.score() < std::max(a, b))) {
+      hits[hole] = value;
+      return;
+    }
+    const size_t child = left + (a < b);
+    hits[hole] = hits[child];
+    hole = child;
+  }
+  // Clamp both loads. A missing right child compares equal to the left
+  // one. With no child, or after stopping, the hole stays put.
+  for (size_t i = 0; i < 2; ++i) {
+    const size_t left = 2 * hole + 1;
+    const float a = hits[std::min(left, n - 1)].score();
+    const float b = hits[std::min(left + 1, n - 1)].score();
+    const size_t child = left < n ? left + (a < b) : hole;
+    const size_t next = value.score() < std::max(a, b) ? child : hole;
+    hits[hole] = hits[next];
+    hole = next;
+  }
+  hits[hole] = value;
+}
+#endif
+
+void IVFPqHeap::push_block(const uint64_t *keys, const float *scores,
+                           size_t count) {
+  size_t i = 0;
+#if defined(AILEGO_ARM64_NEON) && !defined(__AARCH64EB__)
+  if (!full()) {
+    auto &heap = mutable_container();
+    const size_t target = limit();
+    while (i < count && heap.size() < target) {
+      if (scores[i] <= threshold_ && keys[i] != kInvalidKey) {
+        heap.emplace_back(keys[i], scores[i]);
+        std::push_heap(heap.begin(), heap.end());
+      }
+      ++i;
+    }
+  }
+  // After the heap fills the bound can only tighten. Visit surviving lanes
+  // in posting order, rechecking the bound after each replacement.
+  if (full()) {
+    auto *const hits = mutable_container().data();
+    const size_t n = size();
+    for (; i + 16 <= count; i += 16) {
+      // For small top-k most blocks contribute no hits. A numeric min
+      // ignores NaNs, which must never hide a valid candidate.
+      if (n <= 32 && i + 32 <= count) {
+        const auto *p = scores + i;
+        auto min8 = [](const float *x) {
+          return vminnmq_f32(vld1q_f32(x), vld1q_f32(x + 4));
+        };
+        const auto m0 = vminnmq_f32(min8(p), min8(p + 8));
+        const auto m1 = vminnmq_f32(min8(p + 16), min8(p + 24));
+        if (vminnmvq_f32(vminnmq_f32(m0, m1)) >= hits[0].score()) {
+          i += 16;
+          continue;
+        }
+      }
+      const auto bound = vdupq_n_f32(hits[0].score());
+      auto mask8 = [&](const float *p) {
+        return vcombine_u16(vmovn_u32(vcltq_f32(vld1q_f32(p), bound)),
+                            vmovn_u32(vcltq_f32(vld1q_f32(p + 4), bound)));
+      };
+      const auto lanes = vcombine_u8(vmovn_u16(mask8(scores + i)),
+                                     vmovn_u16(mask8(scores + i + 8)));
+      // Pack the 16 comparisons into one bit per nibble.
+      const auto bits = vshrn_n_u16(vreinterpretq_u16_u8(lanes), 4);
+      uint64_t mask =
+          vget_lane_u64(vreinterpret_u64_u8(bits), 0) & 0x1111111111111111ULL;
+      while (mask) {
+        const size_t j = i + ailego_ctz64(mask) / 4;
+        if (scores[j] < hits[0].score() && keys[j] != kInvalidKey) {
+          const IVFPqHit value(keys[j], scores[j]);
+          // A heap with L full levels below the root needs 2^(L+1)-1
+          // slots. Specialize in pairs of levels for common search sizes.
+          if (n >= 31 && n < 127) {
+            replace_pq_root<4>(hits, n, value);
+          } else if (n >= 7 && n < 31) {
+            replace_pq_root<2>(hits, n, value);
+          } else if (n >= 127 && n < 511) {
+            replace_pq_root<6>(hits, n, value);
+          } else {
+            emplace(keys[j], scores[j]);
+          }
+        }
+        mask &= mask - 1;
+      }
+    }
+  }
+#endif
+  for (; i < count; ++i) {
+    if (scores[i] <= threshold_ && (!full() || scores[i] < front().score()) &&
+        keys[i] != kInvalidKey)
+      emplace(keys[i], scores[i]);
+  }
+}
+
 //! search in inverted list without filter
 int IVFEntity::search(size_t inverted_list_id, const void *query,
                       uint32_t *scan_count, IndexDocumentHeap *heap,
-                      IndexContext::Stats *context_stats) const {
+                      IndexContext::Stats *context_stats,
+                      IVFPqHeap *pq_heap) const {
   if ((quantizer_ || distance_quantizer_) && !query_distance_.valid() &&
       packed_query_.empty()) {
     return IndexError_InvalidArgument;
@@ -1093,13 +1268,55 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
   IndexStorage::MemoryBlock meta_block;
   auto list_meta = inverted_list_meta(inverted_list_id, meta_block);
   ivf_assert(list_meta, inverted_meta_->read_error());
+  if (residual_centers_ && list_meta->vector_count) {
+    const int rc = prepare_residual_list(inverted_list_id);
+    ivf_check_error_code(rc);
+  }
 
   IndexStorage::MemoryBlock data;
   const size_t block_vecs = header_.block_vector_count;
-  scatter_distances_.resize(block_vecs);
+  // The multi-block kernel advances by packed code bytes only. Cosine
+  // reserves extra metadata space in the persisted stride, so read those
+  // blocks individually on both mapped and scatter paths.
+  const bool packed_batch =
+      pq_heap && packed_quantizer_ && meta_.extra_meta_size() == 0;
+  scatter_distances_.resize(block_vecs * (packed_batch ? kBatchBlocks : 1));
   auto &distances = scatter_distances_;
   const size_t batch_size = kBatchBlocks;
   const size_t block_size = header_.block_size;
+
+  // Packed lists consist of complete, padded blocks. On stable mappings
+  // the entire list is directly addressable, including the last block.
+  // Keep small batches so the distance buffer stays hot in L1.
+  if (packed_batch) {
+    const auto *codes = inverted_->base_data();
+    const auto *key_data = keys_->base_data();
+    if (codes && key_data &&
+        reinterpret_cast<uintptr_t>(key_data) % alignof(uint64_t) == 0) {
+      const size_t count = list_meta->vector_count;
+      const size_t start = list_meta->id_offset;
+      const size_t offset = list_meta->offset;
+      const size_t blocks = list_meta->block_count;
+      const size_t key_count = keys_->data_size() / sizeof(uint64_t);
+      const size_t bytes = inverted_->data_size();
+      if (start > key_count || count > key_count - start || offset > bytes ||
+          blocks > (bytes - offset) / block_size ||
+          blocks != (count + block_vecs - 1) / block_vecs)
+        return IndexError_InvalidFormat;
+      const auto *ids = reinterpret_cast<const uint64_t *>(key_data) + start;
+      for (size_t i = 0; i < blocks; i += batch_size) {
+        const size_t items =
+            std::min(batch_size * block_vecs, count - i * block_vecs);
+        packed_quantizer_->calc_distance_packed_block(
+            codes + offset + i * block_size, items, packed_query_.data(),
+            distances.data());
+        pq_heap->push_block(ids + i * block_vecs, distances.data(), items);
+      }
+      *(context_stats->mutable_dist_calced_count()) += count;
+      *scan_count = count;
+      return 0;
+    }
+  }
   const size_t element_size = meta_.element_size();
   const auto distance = [this, query](const void *features, size_t count,
                                       float *out) {
@@ -1140,6 +1357,17 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
     }
     ScatterCursor scatter_cursor(scatter_data);
 
+    // One packed LUT serves the entire contiguous run. Keep the per-block
+    // gather path for split pages and never read an incomplete padded tail.
+    if (packed_batch && row_major && size == blocks * block_size &&
+        scatter_cursor.contiguous_size() >= size) {
+      packed_quantizer_->calc_distance_packed_block(
+          scatter_cursor.data(), items, packed_query_.data(), distances.data());
+      pq_heap->push_block(keys, distances.data(), items);
+      *(context_stats->mutable_dist_calced_count()) += items;
+      continue;
+    }
+
     //! Compute distances for each block
     for (size_t b = 0; b < blocks; ++b) {
       const size_t vecs_count =
@@ -1172,10 +1400,14 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
         query_features_distance(query, block_data, vecs_count,
                                 distances.data());
       }
-      for (size_t k = 0; k < vecs_count; ++k) {
-        if (block_keys[k] != kInvalidKey) {
-          uint32_t id = list_meta->id_offset + (i + b) * block_vecs + k;
-          heap->emplace(block_keys[k], distances[k] * norm_val, id);
+      if (pq_heap) {
+        pq_heap->push_block(block_keys, distances.data(), vecs_count);
+      } else {
+        for (size_t k = 0; k < vecs_count; ++k) {
+          if (block_keys[k] != kInvalidKey) {
+            uint32_t id = list_meta->id_offset + (i + b) * block_vecs + k;
+            heap->emplace(block_keys[k], distances[k] * norm_val, id);
+          }
         }
       }
       *(context_stats->mutable_dist_calced_count()) += vecs_count;
@@ -1294,6 +1526,124 @@ int IVFEntity::search_many(
   return 0;
 }
 
+// A tile owns its LUTs separately. Do not overwrite the bound query's
+// single-list cache when scoring a row from a tile.
+int IVFEntity::score_keyed_row(uint32_t id, const float *lut,
+                               float *score) const {
+  InvertedVecLocation loc(0, false);
+  if (offsets_->fetch(id * sizeof(loc), &loc, sizeof(loc)) != sizeof(loc))
+    return offsets_->read_error();
+  if (loc.column_major) return IndexError_InvalidFormat;
+  IndexStorage::MemoryBlock data;
+  if (inverted_->read(loc.offset, data, meta_.element_size()) !=
+      meta_.element_size())
+    return inverted_->read_error();
+  const void *code = data.data();
+  if (lut) {
+    quantizer_->calc_distance_dp_query_batch(&code, 1, lut, score);
+  } else {
+    query_features_distance(nullptr, code, 1, score);
+  }
+  return 0;
+}
+
+// Local IDs are contiguous per list. Visit them in posting order so that
+// even interleaved keys need only one query rotation and LUT per touched list.
+int IVFEntity::search_residual_keys(const std::vector<uint64_t> &keys,
+                                    const IndexFilter &filter,
+                                    IndexDocumentHeap *heap,
+                                    IndexContext::Stats *stats) const try {
+  struct Candidate {
+    uint32_t id;
+    uint32_t position;
+  };
+  struct Result {
+    uint32_t id{UINT32_MAX};
+    float score{0};
+  };
+  const auto budget = quantizer_->memory_policy();
+  ailego::ConditionalBudgetedVector<Candidate> order{
+      ailego::ConditionalBudgetedAllocator<Candidate>(budget)};
+  ailego::ConditionalBudgetedVector<Result> results{
+      ailego::ConditionalBudgetedAllocator<Result>(budget)};
+  if (keys.size() > order.max_size() || keys.size() > results.max_size())
+    return IndexError_Overflow;
+  order.reserve(keys.size());
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const auto key = keys[i];
+    if (key == kInvalidKey) continue;
+    if (filter.is_valid() && filter(key)) {
+      ++(*stats->mutable_filtered_count());
+      continue;
+    }
+    uint32_t id;
+    int ret = key_to_id(key, &id, /*probe_rank=*/true);
+    ivf_check_error_code(ret);
+    if (id < vector_count()) order.push_back({id, static_cast<uint32_t>(i)});
+  }
+  if (order.empty()) return 0;
+  std::sort(order.begin(), order.end(),
+            [](const Candidate &a, const Candidate &b) { return a.id < b.id; });
+  results.resize(keys.size());
+  // The tile contains different lists for this query. Keep the original
+  // per-list arithmetic for quantizers without a matching batch kernel.
+  constexpr size_t width = turbo::OpqRotator::kTile;
+  const auto *pq =
+      dynamic_cast<const turbo::PqInt4Quantizer *>(quantizer_.get());
+  const bool tile =
+      pq && pq->supports_residual_tile() && inverted_list_count() >= width / 2;
+  const size_t stride = residual_lut_->size() / sizeof(float);
+  FloatBuffer luts{ailego::ConditionalBudgetedAllocator<float>(budget)};
+  size_t first = 0;
+  while (first < order.size()) {
+    size_t lists[width];
+    const float *centers[width];
+    size_t ends[width];
+    size_t count = 0;
+    size_t end = first;
+    do {
+      uint32_t list_end;
+      int ret = list_for_id(order[end].id, &lists[count], &list_end);
+      ivf_check_error_code(ret);
+      centers[count] =
+          residual_centers_->data() + lists[count] * quantizer_->dim();
+      do {
+        ++end;
+      } while (end < order.size() && order[end].id < list_end);
+      ends[count++] = end;
+    } while (tile && count < width && end < order.size());
+    const bool batched = tile && count >= width / 2;
+    if (batched) {
+      luts.resize(count * stride);
+      pq->quantize_residual_tile(residual_query_.data(), centers, count,
+                                 luts.data());
+    }
+    for (size_t i = 0; i < count; ++i) {
+      if (!batched) {
+        int ret = prepare_residual_list(lists[i]);
+        ivf_check_error_code(ret);
+      }
+      const float *lut = batched ? luts.data() + i * stride : nullptr;
+      for (; first < ends[i]; ++first) {
+        const auto &candidate = order[first];
+        auto &result = results[candidate.position];
+        result.id = candidate.id;
+        int ret = score_keyed_row(candidate.id, lut, &result.score);
+        ivf_check_error_code(ret);
+        ++(*stats->mutable_dist_calced_count());
+      }
+    }
+  }
+  // Replay in input order, including duplicates, to preserve tie breaking.
+  for (size_t i = 0; i < results.size(); ++i) {
+    if (results[i].id != UINT32_MAX)
+      heap->emplace(keys[i], results[i].score, results[i].id);
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
 int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
                               const IndexFilter &filter,
                               IndexDocumentHeap *heap,
@@ -1302,7 +1652,11 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
   if (!query_distance_.valid() && packed_query_.empty()) {
     return IndexError_InvalidArgument;
   }
-  scatter_distances_.resize(header_.block_vector_count);
+  // Keep tiny selections on the direct path. Group positions use 32 bits.
+  if (residual_centers_ && keys.size() > 8 && keys.size() <= UINT32_MAX) {
+    return search_residual_keys(keys, filter, heap, stats);
+  }
+  if (packed_quantizer_) scatter_distances_.resize(header_.block_vector_count);
   auto &distances = scatter_distances_;
   // Consecutive candidates in the same packed block reuse its distance scan.
   uint64_t cached_block = std::numeric_limits<uint64_t>::max();
@@ -1313,17 +1667,24 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
       continue;
     }
     uint32_t id;
-    int ret = key_to_id(key, &id);
+    int ret = key_to_id(key, &id, /*probe_rank=*/true);
     ivf_check_error_code(ret);
     if (id >= vector_count()) continue;
-    InvertedVecLocation loc(0, false);
-    if (offsets_->fetch(id * sizeof(loc), &loc, sizeof(loc)) != sizeof(loc)) {
-      return offsets_->read_error();
+    if (residual_centers_) {
+      size_t list;
+      ret = list_for_id(id, &list);
+      ivf_check_error_code(ret);
+      ret = prepare_residual_list(list);
+      ivf_check_error_code(ret);
     }
-    if (loc.column_major) return IndexError_InvalidFormat;
     float score = 0;
-    IndexStorage::MemoryBlock data;
     if (packed_quantizer_) {
+      InvertedVecLocation loc(0, false);
+      if (offsets_->fetch(id * sizeof(loc), &loc, sizeof(loc)) != sizeof(loc)) {
+        return offsets_->read_error();
+      }
+      if (loc.column_major) return IndexError_InvalidFormat;
+      IndexStorage::MemoryBlock data;
       // Packed offsets retain logical row positions for locating block/lane.
       const uint64_t block =
           loc.offset / header_.block_size * header_.block_size;
@@ -1341,11 +1702,8 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
       }
       score = distances[lane];
     } else {
-      if (inverted_->read(loc.offset, data, meta_.element_size()) !=
-          meta_.element_size()) {
-        return inverted_->read_error();
-      }
-      query_features_distance(nullptr, data.data(), 1, &score);
+      ret = score_keyed_row(id, nullptr, &score);
+      ivf_check_error_code(ret);
       ++(*stats->mutable_dist_calced_count());
     }
     heap->emplace(key, score, id);
@@ -1434,8 +1792,21 @@ int IVFEntity::key_normalize_value(uint32_t id, float *value) const {
     *value = quantizer_ ? 1.0f : norm_value_;
     return 0;
   }
-  // Legacy per-centroid integer quantization uses a different posting scale
-  // for each list. Local IDs are contiguous within each inverted list.
+  size_t list_id;
+  int ret = list_for_id(id, &list_id);
+  ivf_check_error_code(ret);
+  InvertedIntegerQuantizerParams params;
+  if (integer_quantizer_params_->fetch(list_id * sizeof(params), &params,
+                                       sizeof(params)) != sizeof(params)) {
+    return IndexError_ReadData;
+  }
+  *value = convert_to_normalize_value(params.scale);
+  return 0;
+}
+
+// Local IDs are contiguous within each inverted list.
+int IVFEntity::list_for_id(uint32_t id, size_t *result,
+                           uint32_t *list_end) const {
   size_t begin = 0;
   size_t end = inverted_list_count();
   while (begin < end) {
@@ -1449,7 +1820,7 @@ int IVFEntity::key_normalize_value(uint32_t id, float *value) const {
       list = inverted_list_meta(--list_id, meta_block);
     }
     if (!list) {
-      return IndexError_ReadData;
+      return inverted_meta_->read_error();
     }
     if (list->vector_count == 0) {
       begin = mid + 1;
@@ -1460,12 +1831,12 @@ int IVFEntity::key_normalize_value(uint32_t id, float *value) const {
     } else if (id - list->id_offset >= list->vector_count) {
       begin = mid + 1;
     } else {
-      InvertedIntegerQuantizerParams params;
-      if (integer_quantizer_params_->fetch(list_id * sizeof(params), &params,
-                                           sizeof(params)) != sizeof(params)) {
-        return IndexError_ReadData;
+      if (list_end) {
+        if (list->vector_count > vector_count() - list->id_offset)
+          return IndexError_InvalidFormat;
+        *list_end = list->id_offset + list->vector_count;
       }
-      *value = convert_to_normalize_value(params.scale);
+      *result = list_id;
       return 0;
     }
   }
@@ -1483,8 +1854,21 @@ int IVFEntity::get_vector(size_t id, IndexStorage::MemoryBlock &block) const {
     return 0;
   }
 
-
   return read_posting_vector(id, block);
+}
+
+int IVFEntity::restore_residual(uint32_t id, std::string *decoded) const {
+  if (!residual_centers_ || id >= vector_count() || !decoded)
+    return IndexError_InvalidArgument;
+  size_t list;
+  int ret = list_for_id(id, &list);
+  ivf_check_error_code(ret);
+  const size_t dim = quantizer_->dim();
+  if (decoded->size() != dim * sizeof(float)) return IndexError_InvalidFormat;
+  const auto *center = residual_centers_->data() + list * dim;
+  auto *row = reinterpret_cast<float *>(decoded->data());
+  for (size_t j = 0; j < dim; ++j) row[j] += center[j];
+  return 0;
 }
 
 int IVFEntity::read_posting_vector(size_t id,
@@ -1539,15 +1923,16 @@ uint32_t IVFEntity::key_to_id(uint64_t key) const {
   return id;
 }
 
-int IVFEntity::key_to_id(uint64_t key, uint32_t *id) const {
+int IVFEntity::key_to_id(uint64_t key, uint32_t *id, bool probe_rank) const {
   *id = std::numeric_limits<uint32_t>::max();
   //! Do binary search
   uint32_t start = 0UL;
   uint32_t end = vector_count();
   IndexStorage::MemoryBlock data;
-  uint32_t idx = 0u;
+  // Dense segment keys normally equal their sorted rank. Verify the key
+  // before using the posting ID, and keep binary search for sparse keys.
+  uint32_t idx = probe_rank && key < end ? static_cast<uint32_t>(key) : end / 2;
   while (start < end) {
-    idx = start + (end - start) / 2;
     if (ailego_unlikely(mapping_->read(idx * sizeof(uint32_t), data,
                                        sizeof(uint32_t)) != sizeof(uint32_t))) {
       LOG_ERROR("Failed to read mapping segment, idx=%u", idx);
@@ -1572,16 +1957,18 @@ int IVFEntity::key_to_id(uint64_t key, uint32_t *id) const {
       *id = local_id;
       return 0;
     }
+    idx = start + (end - start) / 2;
   }
   return 0;
 }
 
-int IVFEntity::get_vector_by_key(uint64_t key,
-                                 IndexStorage::MemoryBlock &block) const {
+int IVFEntity::get_vector_by_key(uint64_t key, IndexStorage::MemoryBlock &block,
+                                 uint32_t *local_id) const {
   uint32_t id;
   int ret = key_to_id(key, &id);
   if (ret != 0) return ret;
   if (id == std::numeric_limits<uint32_t>::max()) return IndexError_NoExist;
+  if (local_id) *local_id = id;
   return get_vector(id, block);
 }
 
@@ -1634,9 +2021,9 @@ IVFEntity::Pointer IVFEntity::clone(const IVFEntity::Pointer &entity) const {
   entity->calculator_ = this->calculator_;
   entity->quantizer_ = this->quantizer_;
   entity->distance_quantizer_ = this->distance_quantizer_;
-  entity->query_distance_ = turbo::DistanceImpl{};
+  entity->residual_centers_ = residual_centers_;
+  entity->reset_query();
   entity->packed_quantizer_ = packed_quantizer_;
-  entity->packed_query_ = {};
   entity->header_ = this->header_;
   entity->container_ = this->container_;
 

@@ -21,6 +21,7 @@
 #include <ailego/internal/cpu_features.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/container/params.h>
+#include <zvec/ailego/internal/platform.h>
 #include <zvec/turbo/turbo.h>
 #include "distance/avx2/pq_quantizer_fast/pq_distance.h"
 #include "distance/avx512/pq_quantizer_fast/pq_distance.h"
@@ -389,6 +390,9 @@ static void check_kernel_all_sizes(zvec::turbo::CodebookFastScanFunc fn,
   check_kernel_equivalence_fn(fn, 33, seed + 5);
   check_kernel_equivalence_fn(fn, 300, seed + 6);
   check_kernel_equivalence_fn(fn, 513, seed + 7);
+  check_kernel_equivalence_fn(fn, 127, seed + 8);
+  check_kernel_equivalence_fn(fn, 128, seed + 9);
+  check_kernel_equivalence_fn(fn, 129, seed + 10);
 }
 
 TEST(PqFastScanKernel, Avx2MatchesScalar) {
@@ -409,6 +413,34 @@ TEST(PqFastScanKernel, NeonMatchesScalar) {
   }
   check_kernel_all_sizes(zvec::turbo::neon::pq_adc_fast_scan_neon, 300);
 }
+
+#if defined(AILEGO_ARM64_NEON)
+TEST(PqFastScanKernel, NeonFusedBlocksPreserveTailAndSpillBoundary) {
+  std::mt19937 rng(42);
+  for (size_t chunks : {1, 7, 16, 127, 128, 129}) {
+    const size_t stride = fast_scan_packed_block_size(chunks);
+    std::vector<uint8_t> codes(3 * stride),
+        lut(fast_scan_packed_lut_size(chunks));
+    for (auto &byte : codes) byte = static_cast<uint8_t>(rng());
+    for (size_t i = 0; i < chunks * 16; ++i)
+      lut[i] = static_cast<uint8_t>(rng());
+    for (size_t count : {31, 32, 63, 64, 97}) {
+      std::vector<float> scores(count, -100.0f);
+      const size_t done = zvec::turbo::neon::pq_adc_fast_scan_blocks_neon(
+          codes.data(), lut.data(), chunks, count, 0.25f, -1.0f, scores.data());
+      ASSERT_EQ(chunks > 128 ? 0 : count / 32 * 32, done);
+      for (size_t i = 0; i < done; i += 32) {
+        int32_t ref[32];
+        zvec::turbo::scalar::pq_adc_fast_scan(codes.data() + i / 32 * stride,
+                                              lut.data(), chunks, ref);
+        for (size_t j = 0; j < 32; ++j)
+          EXPECT_EQ(ref[j] * 0.25f - 1.0f, scores[i + j]);
+      }
+      for (size_t i = done; i < count; ++i) EXPECT_EQ(-100.0f, scores[i]);
+    }
+  }
+}
+#endif
 
 TEST(PqFastScanKernel, DispatchTableIsFamilyExclusive) {
   using zvec::turbo::DataType;

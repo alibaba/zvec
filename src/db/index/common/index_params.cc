@@ -82,6 +82,16 @@ Status VectorIndexParams::validate() const {
   if (auto s = quantizer_param_.validate(); !s.ok()) {
     return s;
   }
+  if (use_residual()) {
+    if (quantizer_param_.num_bits() != 4 || quantizer_param_.fast_scan()) {
+      return Status::InvalidArgument(
+          "use_residual requires num_bits=4 and fast_scan=False");
+    }
+    if (type_ != IndexType::IVF || quantize_type_ != QuantizeType::PQ ||
+        metric_type_ != MetricType::L2) {
+      return Status::InvalidArgument("use_residual requires IVF-PQ with L2");
+    }
+  }
   const auto storage_type = flat_data_type();
   if (storage_type != DataType::UNDEFINED &&
       storage_type != DataType::VECTOR_FP32 &&
@@ -205,6 +215,7 @@ std::string VectorIndexParams::vector_index_params_to_string(
         << ",fast_scan:" << quantizer_param_.fast_scan()
         << ",opq_iter:" << quantizer_param_.opq_iter()
         << ",opq_pq_iter:" << quantizer_param_.opq_pq_iter();
+    if (use_residual()) oss << ",use_residual:1";
   }
   return oss.str();
 }

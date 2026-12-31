@@ -97,8 +97,8 @@ class FlatStreamerEntity {
   virtual int search_by_p_keys_fast(const void *query,
                                     const std::vector<uint64_t> &keys,
                                     int64_t *output_ids, float *output_scores,
-                                    size_t topk,
-                                    FlatSearchScratch *scratch) const;
+                                    size_t topk, FlatSearchScratch *scratch,
+                                    bool require_unique_topk = false) const;
 
   //! Search in a block
   int search_block(const void *query, const BlockLocation &bl,
@@ -343,6 +343,10 @@ class FlatStreamerEntity {
  private:
   template <size_t BATCH_SIZE>
   friend class FlatStreamerDumper;
+
+  bool mmap_batch_distances(const void *query,
+                            const std::vector<uint64_t> &keys,
+                            FlatSearchScratch *scratch) const;
 
   struct OverwriteState;
 
@@ -1056,8 +1060,8 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
   int search_by_p_keys_fast(const void *query,
                             const std::vector<uint64_t> &keys,
                             int64_t *output_ids, float *output_scores,
-                            size_t topk,
-                            FlatSearchScratch *scratch) const override;
+                            size_t topk, FlatSearchScratch *scratch,
+                            bool require_unique_topk = false) const override;
 
   bool is_contiguous() const {
     return !!load_contiguous_storage();

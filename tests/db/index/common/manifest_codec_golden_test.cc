@@ -1146,6 +1146,31 @@ TEST(ManifestCodecGolden, WireReaderRejectsGroups) {
   }
 }
 
+TEST(ManifestCodecTest, ResidualIvfRequiresDistinctIndexParams) {
+  const QuantizerParam qp(true, 4, 4);
+  const IVFIndexParams legacy(MetricType::L2, 4, 3, false, QuantizeType::PQ,
+                              qp);
+  const ResidualIVFIndexParams residual(MetricType::L2, 4, 3, false,
+                                        QuantizeType::PQ, qp);
+  EXPECT_TRUE(legacy.validate().ok());
+  EXPECT_TRUE(residual.validate().ok());
+  EXPECT_FALSE(legacy.use_residual());
+  EXPECT_NE(legacy, residual);
+  EXPECT_NE(residual, legacy);
+  auto clone = residual.clone();
+  ASSERT_EQ(*clone, residual);
+  std::string encoded;
+  ManifestCodec::EncodeIndexParams(clone.get(), &encoded);
+  auto restored = std::dynamic_pointer_cast<IVFIndexParams>(
+      ManifestCodec::DecodeIndexParams(encoded));
+  ASSERT_NE(nullptr, restored);
+  EXPECT_TRUE(restored->use_residual());
+  EXPECT_EQ(*restored, residual);
+  EXPECT_EQ(restored->quantizer_param(), qp);
+  restored->set_quantizer_param(QuantizerParam(false, 4, 8));
+  EXPECT_FALSE(restored->validate().ok());
+}
+
 TEST(ManifestCodecTest, IvfPqParametersSurvivePersistence) {
   for (bool rotate : {false, true}) {
     for (int mode = 0; mode < 3; ++mode) {

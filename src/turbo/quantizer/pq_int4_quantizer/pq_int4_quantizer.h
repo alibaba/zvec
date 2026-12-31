@@ -88,6 +88,11 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
 
   void quantize_query(const void *input, void *output) const override;
 
+  bool supports_residual_tile() const;
+  // Requires supports_residual_tile() and at most OpqRotator::kTile centers.
+  void quantize_residual_tile(const float *query, const float *const *centers,
+                              size_t count, float *luts) const;
+
   float calc_distance_dp_query(const void *dp,
                                const void *query) const override;
 
@@ -158,6 +163,7 @@ class PqInt4Quantizer : public Quantizer, public PrecomputeTableQuantizer {
   int deserialize(const void *data, size_t len) override;
 
  private:
+  void build_query_lut(const void *query, float *lut) const;
   friend struct PqTraining;
   friend struct PqSdc;
   int load_model(const void *data, size_t len);

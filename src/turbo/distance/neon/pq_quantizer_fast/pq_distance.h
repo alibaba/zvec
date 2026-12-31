@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <zvec/ailego/internal/platform.h>
 
 namespace zvec::turbo::neon {
 
@@ -27,5 +28,13 @@ namespace zvec::turbo::neon {
 // See scalar/pq_quantizer_fast/pq_distance.h for the operand layout.
 void pq_adc_fast_scan_neon(const void *packed_codes, const void *packed_lut,
                            size_t num_chunk, int32_t *accu32);
+
+#if defined(AILEGO_ARM64_NEON)
+// Dequantize full blocks directly from registers. The caller handles
+// remaining rows and chunks requiring multiple accumulator spills.
+size_t pq_adc_fast_scan_blocks_neon(const uint8_t *codes, const uint8_t *lut,
+                                    size_t num_chunk, size_t count, float delta,
+                                    float bias, float *out);
+#endif
 
 }  // namespace zvec::turbo::neon

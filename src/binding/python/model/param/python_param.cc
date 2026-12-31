@@ -14,6 +14,7 @@
 
 #include "python_param.h"
 #include <limits>
+#include <utility>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <zvec/db/index_params.h>
@@ -60,12 +61,46 @@ static std::string metric_type_to_string(const MetricType type) {
   }
 }
 
-static py::dict quantizer_param_to_dict(const QuantizerParam &params) {
+// Python owns this value. Never add the opt-in flag to the by-value C++
+// QuantizerParam, whose padding is uninitialized in existing clients.
+struct PyQuantizerParam : QuantizerParam {
+  using QuantizerParam::QuantizerParam;
+  PyQuantizerParam(bool rotate, int chunks, int bits, bool fast,
+                   uint32_t iterations, uint32_t pq_iterations, bool residual)
+      : QuantizerParam(rotate, chunks, bits, fast, iterations, pq_iterations),
+        residual_(residual) {}
+  explicit PyQuantizerParam(const VectorIndexParams &index)
+      : QuantizerParam(index.quantizer_param()),
+        residual_(index.use_residual()) {}
+
+  bool use_residual() const {
+    return residual_;
+  }
+  bool operator==(const PyQuantizerParam &other) const {
+    return residual_ == other.residual_ && QuantizerParam::operator==(other);
+  }
+
+ private:
+  bool residual_{false};
+};
+
+// Carry the requested option through schema validation, including invalid
+// non-IVF combinations, so construction and pickle retain their semantics.
+template <class Base, class... Args>
+static std::shared_ptr<Base> make_vector_params(bool residual, Args &&...args) {
+  if (residual)
+    return std::make_shared<detail::ResidualIndexParams<Base>>(
+        std::forward<Args>(args)...);
+  return std::make_shared<Base>(std::forward<Args>(args)...);
+}
+
+static py::dict quantizer_param_to_dict(const PyQuantizerParam &params) {
   py::dict result;
   result["enable_rotate"] = params.enable_rotate();
   result["num_chunk"] = params.num_chunk();
   result["num_bits"] = params.num_bits();
   result["fast_scan"] = params.fast_scan();
+  if (params.use_residual()) result["use_residual"] = true;
   result["opq_iter"] = params.opq_iter();
   result["opq_pq_iter"] = params.opq_pq_iter();
   return result;
@@ -166,7 +201,7 @@ void ZVecPyParams::Initialize(pybind11::module_ &parent) {
 
 void ZVecPyParams::bind_index_params(pybind11::module_ &m) {
   const InvertIndexParams invert_defaults;
-  const QuantizerParam quantizer_defaults;
+  const PyQuantizerParam quantizer_defaults;
   const HnswIndexParams hnsw_defaults(MetricType::IP);
   const HnswRabitqIndexParams hnsw_rabitq_defaults(MetricType::IP);
   const IvfRabitqIndexParams ivf_rabitq_defaults(MetricType::IP);
@@ -446,8 +481,8 @@ Args:
           }));
 
   // binding QuantizerParam
-  py::class_<QuantizerParam, std::shared_ptr<QuantizerParam>> quantizer_param(
-      m, "QuantizerParam", R"pbdoc(
+  py::class_<PyQuantizerParam, std::shared_ptr<PyQuantizerParam>>
+      quantizer_param(m, "QuantizerParam", R"pbdoc(
 Parameters for quantizer configuration.
 
 For HNSW/IVF PQ, configure subquantizers, code width, FastScan and learned OPQ.
@@ -462,6 +497,9 @@ Attributes:
         divisible by this value.
     num_bits (int): Bits per PQ code, 4 or 8; default 8.
     fast_scan (bool): Enable packed IVF PQ4 scans; default False.
+    use_residual (bool): Encode offsets from list centers for multi-list
+        FP32 L2 IVF-PQ4 without FastScan. Defaults to False. Enabling this
+        writes v2 postings that older readers cannot open.
     opq_iter (int): OPQ training iterations; default 5. Must be positive even
         when rotation is disabled.
     opq_pq_iter (int): PQ iterations per OPQ iteration; default 4.
@@ -473,64 +511,72 @@ Examples:
     True
 )pbdoc");
   quantizer_param
-      .def(py::init<bool, int, int, bool, uint32_t, uint32_t>(),
+      .def(py::init<bool, int, int, bool, uint32_t, uint32_t, bool>(),
            py::arg("enable_rotate") = quantizer_defaults.enable_rotate(),
            py::arg("num_chunk") = quantizer_defaults.num_chunk(),
            py::arg("num_bits") = quantizer_defaults.num_bits(),
            py::arg("fast_scan") = quantizer_defaults.fast_scan(),
            py::arg("opq_iter") = quantizer_defaults.opq_iter(),
-           py::arg("opq_pq_iter") = quantizer_defaults.opq_pq_iter())
-      .def_property_readonly("num_chunk", &QuantizerParam::num_chunk)
-      .def_property_readonly("num_bits", &QuantizerParam::num_bits)
-      .def_property_readonly("fast_scan", &QuantizerParam::fast_scan)
-      .def_property_readonly("opq_iter", &QuantizerParam::opq_iter)
-      .def_property_readonly("opq_pq_iter", &QuantizerParam::opq_pq_iter)
+           py::arg("opq_pq_iter") = quantizer_defaults.opq_pq_iter(),
+           py::arg("use_residual") = quantizer_defaults.use_residual())
+      .def_property_readonly("use_residual", &PyQuantizerParam::use_residual)
+      .def_property_readonly("num_chunk", &PyQuantizerParam::num_chunk)
+      .def_property_readonly("num_bits", &PyQuantizerParam::num_bits)
+      .def_property_readonly("fast_scan", &PyQuantizerParam::fast_scan)
+      .def_property_readonly("opq_iter", &PyQuantizerParam::opq_iter)
+      .def_property_readonly("opq_pq_iter", &PyQuantizerParam::opq_pq_iter)
       .def_property_readonly(
           "enable_rotate",
-          [](const QuantizerParam &self) -> bool {
+          [](const PyQuantizerParam &self) -> bool {
             return self.enable_rotate();
           },
           "bool: Enable random rotation for scalar quantizers or learned OPQ "
           "for PQ.")
       .def(
           "to_dict",
-          [](const QuantizerParam &self) -> py::dict {
+          [](const PyQuantizerParam &self) -> py::dict {
             return quantizer_param_to_dict(self);
           },
           "Convert to dictionary with all fields")
       .def("__repr__",
-           [](const QuantizerParam &self) -> std::string {
+           [](const PyQuantizerParam &self) -> std::string {
              return "{\"enable_rotate\":" +
                     std::string(self.enable_rotate() ? "true" : "false") +
                     ", \"num_chunk\":" + std::to_string(self.num_chunk()) +
                     ", \"num_bits\":" + std::to_string(self.num_bits()) +
                     ", \"fast_scan\":" + std::to_string(self.fast_scan()) +
+                    (self.use_residual() ? ", \"use_residual\":true" : "") +
                     ", \"opq_iter\":" + std::to_string(self.opq_iter()) +
                     ", \"opq_pq_iter\":" + std::to_string(self.opq_pq_iter()) +
                     "}";
            })
       .def(
           "__eq__",
-          [](const QuantizerParam &self, const py::object &other) {
-            if (!py::isinstance<QuantizerParam>(other)) return false;
-            return self == other.cast<const QuantizerParam &>();
+          [](const PyQuantizerParam &self, const py::object &other) {
+            if (!py::isinstance<PyQuantizerParam>(other)) return false;
+            return self == other.cast<const PyQuantizerParam &>();
           },
           py::is_operator())
       .def(py::pickle(
-          [](const QuantizerParam &self) {
+          [](const PyQuantizerParam &self) -> py::tuple {
+            if (self.use_residual()) {
+              return py::make_tuple(self.enable_rotate(), self.num_chunk(),
+                                    self.num_bits(), self.fast_scan(),
+                                    self.opq_iter(), self.opq_pq_iter(), true);
+            }
             return py::make_tuple(self.enable_rotate(), self.num_chunk(),
                                   self.num_bits(), self.fast_scan(),
                                   self.opq_iter(), self.opq_pq_iter());
           },
           [](py::tuple t) {
-            if (t.size() != 1 && t.size() != 6)
+            if (t.size() != 1 && t.size() != 6 && t.size() != 7)
               throw std::runtime_error("Invalid state for QuantizerParam");
             if (t.size() == 1)
-              return std::make_shared<QuantizerParam>(t[0].cast<bool>());
-            return std::make_shared<QuantizerParam>(
+              return std::make_shared<PyQuantizerParam>(t[0].cast<bool>());
+            return std::make_shared<PyQuantizerParam>(
                 t[0].cast<bool>(), t[1].cast<int>(), t[2].cast<int>(),
-                t[3].cast<bool>(), t[4].cast<uint32_t>(),
-                t[5].cast<uint32_t>());
+                t[3].cast<bool>(), t[4].cast<uint32_t>(), t[5].cast<uint32_t>(),
+                t.size() == 7 && t[6].cast<bool>());
           }));
 
   // binding base vector index params
@@ -561,8 +607,8 @@ Attributes:
           "QuantizeType: Vector quantization type (e.g., FP16, INT8).")
       .def_property_readonly(
           "quantizer_param",
-          [](const VectorIndexParams &self) -> QuantizerParam {
-            return self.quantizer_param();
+          [](const VectorIndexParams &self) -> PyQuantizerParam {
+            return PyQuantizerParam(self);
           },
           "QuantizerParam: Quantizer configuration including enable_rotate.")
       .def(
@@ -574,7 +620,7 @@ Attributes:
             dict["quantize_type"] =
                 quantize_type_to_string(self.quantize_type());
             dict["quantizer_param"] =
-                quantizer_param_to_dict(self.quantizer_param());
+                quantizer_param_to_dict(PyQuantizerParam(self));
             return dict;
           },
           "Convert to dictionary with all fields")
@@ -636,20 +682,20 @@ Examples:
   hnsw_params
       .def(py::init([](MetricType metric_type, int m, int ef_construction,
                        QuantizeType quantize_type, bool use_contiguous_memory,
-                       QuantizerParam quantizer_param,
+                       PyQuantizerParam quantizer_param,
                        bool use_flat_contiguous_memory,
                        DataType flat_data_type) {
-             return std::make_shared<HnswIndexParams>(
-                 metric_type, m, ef_construction, quantize_type,
-                 use_contiguous_memory, quantizer_param,
-                 use_flat_contiguous_memory, flat_data_type);
+             return make_vector_params<HnswIndexParams>(
+                 quantizer_param.use_residual(), metric_type, m,
+                 ef_construction, quantize_type, use_contiguous_memory,
+                 quantizer_param, use_flat_contiguous_memory, flat_data_type);
            }),
            py::arg("metric_type") = MetricType::IP,
            py::arg("m") = hnsw_defaults.m(),
            py::arg("ef_construction") = hnsw_defaults.ef_construction(),
            py::arg("quantize_type") = QuantizeType::UNDEFINED,
            py::arg("use_contiguous_memory") = false,
-           py::arg("quantizer_param") = QuantizerParam(),
+           py::arg("quantizer_param") = PyQuantizerParam(),
            py::arg("use_flat_contiguous_memory") = false,
            py::arg("flat_data_type") = DataType::VECTOR_FP32)
       .def_property_readonly(
@@ -686,7 +732,7 @@ Examples:
                 self.use_flat_contiguous_memory();
             dict["flat_data_type"] = data_type_to_string(self.flat_data_type());
             dict["quantizer_param"] =
-                quantizer_param_to_dict(self.quantizer_param());
+                quantizer_param_to_dict(PyQuantizerParam(self));
             return dict;
           },
           "Convert to dictionary with all fields")
@@ -707,7 +753,7 @@ Examples:
                     ", \"flat_data_type\":\"" +
                     data_type_to_string(self.flat_data_type()) + "\"" +
                     ", \"quantizer_param\":" +
-                    py::str(py::cast(self.quantizer_param()))
+                    py::str(py::cast(PyQuantizerParam(self)))
                         .cast<std::string>() +
                     "}";
            })
@@ -718,19 +764,19 @@ Examples:
                 self.quantize_type(), self.use_contiguous_memory(),
                 self.quantizer_param().enable_rotate(),
                 self.use_flat_contiguous_memory(), self.flat_data_type(),
-                self.quantizer_param());
+                PyQuantizerParam(self));
           },
           [](py::tuple t) {
             if (t.size() < 5 || t.size() > 9)
               throw std::runtime_error("Invalid state for HnswIndexParams");
-            QuantizerParam qp =
-                t.size() == 9
-                    ? t[8].cast<QuantizerParam>()
-                    : QuantizerParam(t.size() >= 6 ? t[5].cast<bool>() : false);
-            return std::make_shared<HnswIndexParams>(
-                t[0].cast<MetricType>(), t[1].cast<int>(), t[2].cast<int>(),
-                t[3].cast<QuantizeType>(), t[4].cast<bool>(), qp,
-                t.size() >= 7 ? t[6].cast<bool>() : false,
+            PyQuantizerParam qp =
+                t.size() == 9 ? t[8].cast<PyQuantizerParam>()
+                              : PyQuantizerParam(
+                                    t.size() >= 6 ? t[5].cast<bool>() : false);
+            return make_vector_params<HnswIndexParams>(
+                qp.use_residual(), t[0].cast<MetricType>(), t[1].cast<int>(),
+                t[2].cast<int>(), t[3].cast<QuantizeType>(), t[4].cast<bool>(),
+                qp, t.size() >= 7 ? t[6].cast<bool>() : false,
                 t.size() >= 8 ? t[7].cast<DataType>() : DataType::VECTOR_FP32);
           }));
 
@@ -981,12 +1027,13 @@ Examples:
                [](MetricType metric_type, int max_degree, int search_list_size,
                   float alpha, bool saturate_graph, bool use_contiguous_memory,
                   bool use_id_map, QuantizeType quantize_type,
-                  QuantizerParam quantizer_param, bool two_pass_build,
+                  PyQuantizerParam quantizer_param, bool two_pass_build,
                   bool use_flat_contiguous_memory, DataType flat_data_type) {
-                 return std::make_shared<VamanaIndexParams>(
-                     metric_type, max_degree, search_list_size, alpha,
-                     saturate_graph, use_contiguous_memory, use_id_map,
-                     quantize_type, quantizer_param, two_pass_build,
+                 return make_vector_params<VamanaIndexParams>(
+                     quantizer_param.use_residual(), metric_type, max_degree,
+                     search_list_size, alpha, saturate_graph,
+                     use_contiguous_memory, use_id_map, quantize_type,
+                     quantizer_param, two_pass_build,
                      use_flat_contiguous_memory, flat_data_type);
                }),
            py::arg("metric_type") = MetricType::IP,
@@ -997,7 +1044,7 @@ Examples:
            py::arg("use_contiguous_memory") = false,
            py::arg("use_id_map") = false,
            py::arg("quantize_type") = QuantizeType::UNDEFINED,
-           py::arg("quantizer_param") = QuantizerParam(),
+           py::arg("quantizer_param") = PyQuantizerParam(),
            py::arg("two_pass_build") = vamana_defaults.two_pass_build(),
            py::arg("use_flat_contiguous_memory") = false,
            py::arg("flat_data_type") = DataType::VECTOR_FP32)
@@ -1053,7 +1100,7 @@ Examples:
             dict["quantize_type"] =
                 quantize_type_to_string(self.quantize_type());
             dict["quantizer_param"] =
-                quantizer_param_to_dict(self.quantizer_param());
+                quantizer_param_to_dict(PyQuantizerParam(self));
             return dict;
           },
           "Convert to dictionary with all fields")
@@ -1102,7 +1149,7 @@ Examples:
           [](py::tuple t) {
             if (t.size() < 8 || t.size() > 12)
               throw std::runtime_error("Invalid state for VamanaIndexParams");
-            QuantizerParam qp(t.size() >= 9 ? t[8].cast<bool>() : false);
+            PyQuantizerParam qp(t.size() >= 9 ? t[8].cast<bool>() : false);
             // Legacy pickles without this flag used one-pass construction.
             bool two_pass_build = t.size() >= 10 ? t[9].cast<bool>() : false;
             return std::make_shared<VamanaIndexParams>(
@@ -1142,15 +1189,15 @@ Examples:
 )pbdoc");
   flat_params
       .def(py::init([](MetricType metric_type, QuantizeType quantize_type,
-                       QuantizerParam quantizer_param,
+                       PyQuantizerParam quantizer_param,
                        bool use_contiguous_memory) {
-             return std::make_shared<FlatIndexParams>(
-                 metric_type, quantize_type, quantizer_param,
-                 use_contiguous_memory);
+             return make_vector_params<FlatIndexParams>(
+                 quantizer_param.use_residual(), metric_type, quantize_type,
+                 quantizer_param, use_contiguous_memory);
            }),
            py::arg("metric_type") = MetricType::IP,
            py::arg("quantize_type") = QuantizeType::UNDEFINED,
-           py::arg("quantizer_param") = QuantizerParam(),
+           py::arg("quantizer_param") = PyQuantizerParam(),
            py::arg("use_contiguous_memory") = false,
            R"pbdoc(
 Constructs a FlatIndexParam instance.
@@ -1173,7 +1220,7 @@ Args:
             dict["quantize_type"] =
                 quantize_type_to_string(self.quantize_type());
             dict["quantizer_param"] =
-                quantizer_param_to_dict(self.quantizer_param());
+                quantizer_param_to_dict(PyQuantizerParam(self));
             dict["use_contiguous_memory"] = self.use_contiguous_memory();
             return dict;
           },
@@ -1200,7 +1247,7 @@ Args:
           [](py::tuple t) {
             if (t.size() < 2 || t.size() > 4)
               throw std::runtime_error("Invalid state for FlatIndexParams");
-            QuantizerParam qp(t.size() >= 3 ? t[2].cast<bool>() : false);
+            PyQuantizerParam qp(t.size() >= 3 ? t[2].cast<bool>() : false);
             return std::make_shared<FlatIndexParams>(
                 t[0].cast<MetricType>(), t[1].cast<QuantizeType>(), qp,
                 t.size() >= 4 ? t[3].cast<bool>() : false);
@@ -1242,17 +1289,17 @@ Examples:
   ivf_params
       .def(py::init([](MetricType metric_type, int n_list, int n_iters,
                        bool use_soar, QuantizeType quantize_type,
-                       QuantizerParam quantizer_param) {
-             return std::make_shared<IVFIndexParams>(
-                 metric_type, n_list, n_iters, use_soar, quantize_type,
-                 quantizer_param);
+                       PyQuantizerParam quantizer_param) {
+             return make_vector_params<IVFIndexParams>(
+                 quantizer_param.use_residual(), metric_type, n_list, n_iters,
+                 use_soar, quantize_type, quantizer_param);
            }),
            py::arg("metric_type") = MetricType::IP,
            py::arg("n_list") = ivf_defaults.n_list(),
            py::arg("n_iters") = ivf_defaults.n_iters(),
            py::arg("use_soar") = ivf_defaults.use_soar(),
            py::arg("quantize_type") = QuantizeType::UNDEFINED,
-           py::arg("quantizer_param") = QuantizerParam(),
+           py::arg("quantizer_param") = PyQuantizerParam(),
            R"pbdoc(
 Constructs an IVFIndexParam instance.
 
@@ -1287,7 +1334,7 @@ Args:
             dict["quantize_type"] =
                 quantize_type_to_string(self.quantize_type());
             dict["quantizer_param"] =
-                quantizer_param_to_dict(self.quantizer_param());
+                quantizer_param_to_dict(PyQuantizerParam(self));
             return dict;
           },
           "Convert to dictionary with all fields")
@@ -1302,7 +1349,7 @@ Args:
                     ", \"quantize_type\":" +
                     quantize_type_to_string(self.quantize_type()) +
                     ", \"quantizer_param\":" +
-                    py::str(py::cast(self.quantizer_param()))
+                    py::str(py::cast(PyQuantizerParam(self)))
                         .cast<std::string>() +
                     "}";
            })
@@ -1311,18 +1358,19 @@ Args:
             return py::make_tuple(
                 self.metric_type(), self.n_list(), self.n_iters(),
                 self.use_soar(), self.quantize_type(),
-                self.quantizer_param().enable_rotate(), self.quantizer_param());
+                self.quantizer_param().enable_rotate(), PyQuantizerParam(self));
           },
           [](py::tuple t) {
             if (t.size() != 5 && t.size() != 6 && t.size() != 7)
               throw std::runtime_error("Invalid state for IVFIndexParams");
-            QuantizerParam qp =
-                t.size() == 7
-                    ? t[6].cast<QuantizerParam>()
-                    : QuantizerParam(t.size() >= 6 ? t[5].cast<bool>() : false);
-            return std::make_shared<IVFIndexParams>(
-                t[0].cast<MetricType>(), t[1].cast<int>(), t[2].cast<int>(),
-                t[3].cast<bool>(), t[4].cast<QuantizeType>(), qp);
+            PyQuantizerParam qp =
+                t.size() == 7 ? t[6].cast<PyQuantizerParam>()
+                              : PyQuantizerParam(
+                                    t.size() >= 6 ? t[5].cast<bool>() : false);
+            return make_vector_params<IVFIndexParams>(
+                qp.use_residual(), t[0].cast<MetricType>(), t[1].cast<int>(),
+                t[2].cast<int>(), t[3].cast<bool>(), t[4].cast<QuantizeType>(),
+                qp);
           }));
 
   // DiskAnnIndexParams
@@ -1364,17 +1412,17 @@ Examples:
   diskann_params
       .def(py::init([](MetricType metric_type, int max_degree, int list_size,
                        int pq_chunk_num, QuantizeType quantize_type,
-                       QuantizerParam quantizer_param) {
-             return std::make_shared<DiskAnnIndexParams>(
-                 metric_type, max_degree, list_size, pq_chunk_num,
-                 quantize_type, quantizer_param);
+                       PyQuantizerParam quantizer_param) {
+             return make_vector_params<DiskAnnIndexParams>(
+                 quantizer_param.use_residual(), metric_type, max_degree,
+                 list_size, pq_chunk_num, quantize_type, quantizer_param);
            }),
            py::arg("metric_type") = MetricType::IP,
            py::arg("max_degree") = diskann_defaults.max_degree(),
            py::arg("list_size") = diskann_defaults.list_size(),
            py::arg("pq_chunk_num") = diskann_defaults.pq_chunk_num(),
            py::arg("quantize_type") = QuantizeType::UNDEFINED,
-           py::arg("quantizer_param") = QuantizerParam(),
+           py::arg("quantizer_param") = PyQuantizerParam(),
            R"pbdoc(
 Constructs an DiskAnnIndexParams instance.
 
@@ -1414,7 +1462,7 @@ Args:
             dict["quantize_type"] =
                 quantize_type_to_string(self.quantize_type());
             dict["quantizer_param"] =
-                quantizer_param_to_dict(self.quantizer_param());
+                quantizer_param_to_dict(PyQuantizerParam(self));
             return dict;
           },
           "Convert to dictionary with all fields")
@@ -1443,7 +1491,7 @@ Args:
           [](py::tuple t) {
             if (t.size() != 5 && t.size() != 6)
               throw std::runtime_error("Invalid state for DiskAnnIndexParams");
-            QuantizerParam qp(t.size() >= 6 ? t[5].cast<bool>() : false);
+            PyQuantizerParam qp(t.size() >= 6 ? t[5].cast<bool>() : false);
             return std::make_shared<DiskAnnIndexParams>(
                 t[0].cast<MetricType>(), t[1].cast<int>(), t[2].cast<int>(),
                 t[3].cast<int>(), t[4].cast<QuantizeType>(), qp);

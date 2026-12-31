@@ -191,6 +191,17 @@ struct PqQuantizerParam : public QuantizerParam {
       const ailego::JsonObject &json_obj) override;
 };
 
+// Keep the legacy PQ layout and vtable intact. Only V2 objects carry the
+// residual flag, including when a quantizer is cloned by an index builder.
+struct PqQuantizerParamV2 final : public PqQuantizerParam {
+  using PqQuantizerParam::PqQuantizerParam;
+  bool use_residual{false};
+
+  QuantizerParam::Pointer clone() const override {
+    return std::make_shared<PqQuantizerParamV2>(*this);
+  }
+};
+
 // preprocessor
 enum class PreprocessorType {
   kNone,

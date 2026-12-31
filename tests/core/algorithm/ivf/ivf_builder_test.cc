@@ -18,8 +18,8 @@
 #include <iostream>
 #include <limits>
 #include <vector>
-#include <gtest/gtest.h>
 #include <ailego/pattern/scope_guard.h>
+#include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
@@ -28,6 +28,7 @@
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "ivf_entity.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec::core;
@@ -483,6 +484,110 @@ class OrdinalTestHolder : public IndexHolder, public OrdinalAccessHolder {
   std::vector<uint64_t> keys_;
   std::vector<std::string> vectors_;
 };
+
+TEST_F(IVFBuilderTest, ResidualPostingsRequireOptInAndPreserveLargeOffsets) {
+  auto rows =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
+  // Even with exact FP32 inputs, summing this common offset in FP32 loses
+  // more than the entire variation within a list.
+  for (uint32_t i = 0; i < 30000; ++i) {
+    NumericalVector<float> row(dimension_);
+    for (size_t j = 0; j < dimension_; ++j) {
+      row[j] = j % 2
+                   ? 1000000.0f
+                   : (i < 10000 ? -1000.0f : 1000.0f) + (i % 2 ? 1.0f : -1.0f);
+    }
+    rows->emplace(i, row);
+  }
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "2");
+  params_.set(PARAM_IVF_BUILDER_THREAD_COUNT, 1U);
+  for (bool residual : {false, true}) {
+    SCOPED_TRACE(residual);
+    Params pq;
+    pq.set("num_chunk", 4U);
+    if (residual) pq.set("use_residual", true);
+    index_meta_.set_quantizer("PqInt4Quantizer", 0, pq);
+    auto quantizer = IndexFactory::CreateQuantizer("PqInt4Quantizer");
+    ASSERT_NE(nullptr, quantizer);
+    ASSERT_EQ(0, quantizer->init(index_meta_, pq));
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_, quantizer));
+    ASSERT_EQ(0, builder.train(nullptr, rows));
+    ASSERT_EQ(0, builder.build(nullptr, rows));
+    const std::string path = "pq4_posting_version.index";
+    auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, builder.dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(path, false));
+    IVFEntity entity;
+    ASSERT_EQ(0, entity.load(storage));
+    EXPECT_EQ(residual, entity.uses_residual_pq());
+    uint32_t version = 0;
+    ASSERT_TRUE(entity.meta().attributes().get(
+        IVF_TURBO_FORMAT_VERSION_ATTRIBUTE, &version));
+    EXPECT_EQ(residual ? 2u : 1u, version);
+    if (!residual) continue;
+    auto centers = storage->get(IVF_PQ_RESIDUAL_CENTERS_SEG_ID);
+    ASSERT_NE(nullptr, centers);
+    std::vector<float> values(2 * dimension_);
+    const size_t bytes = values.size() * sizeof(float);
+    ASSERT_EQ(bytes, centers->fetch(0, values.data(), bytes));
+    // Initialization may leave an empty list. Only populated lists have a
+    // mean, and the constant coordinates are independent of the assignment.
+    size_t total = 0;
+    for (size_t list = 0; list < entity.inverted_list_count(); ++list) {
+      IndexStorage::MemoryBlock block;
+      const auto *posting = entity.inverted_list_meta(list, block);
+      ASSERT_NE(nullptr, posting);
+      total += posting->vector_count;
+      if (!posting->vector_count) continue;
+      for (size_t j = 1; j < dimension_; j += 2)
+        EXPECT_EQ(1000000.0f, values[list * dimension_ + j]);
+    }
+    EXPECT_EQ(rows->count(), total);
+  }
+}
+
+TEST_F(IVFBuilderTest, ResidualIteratorCreationErrorsCanBeRetried) {
+  class FailingSource : public OrdinalTestHolder {
+   public:
+    using OrdinalTestHolder::OrdinalTestHolder;
+    int create_sequential_iterator(
+        IndexHolder::Iterator::Pointer *out) override {
+      if (++pass == fail_on) return IndexError_NoMemory;
+      *out = create_iterator();
+      return 0;
+    }
+    size_t pass{0}, fail_on{0};
+  };
+
+  prepare_index_holder(100, 256);
+  auto source = std::make_shared<FailingSource>(holder_);
+  Params pq;
+  pq.set("num_chunk", 4U);
+  pq.set("use_residual", true);
+  index_meta_.set_quantizer("PqInt4Quantizer", 0, pq);
+  auto quantizer = IndexFactory::CreateQuantizer("PqInt4Quantizer");
+  ASSERT_NE(nullptr, quantizer);
+  ASSERT_EQ(0, quantizer->init(index_meta_, pq));
+  IVFBuilder builder;
+  params_.set(PARAM_IVF_BUILDER_THREAD_COUNT, 1U);
+  ASSERT_EQ(0, builder.init(index_meta_, params_, quantizer));
+  ASSERT_EQ(0, builder.train(nullptr, holder_));
+  // After labeling, the center and PQ sampling passes each open the source.
+  for (size_t pass : {2U, 3U}) {
+    source->pass = 0;
+    source->fail_on = pass;
+    EXPECT_EQ(IndexError_NoMemory, builder.build(nullptr, source));
+    EXPECT_EQ(pass, source->pass);
+  }
+  source->fail_on = 0;
+  EXPECT_EQ(0, builder.build(nullptr, source));
+}
 
 TEST_F(IVFBuilderTest, HalfFloatOrdinalReaderConvertsLazilyAndRetainsSource) {
   // Exercise vectorized conversion plus a tail, negative/fractional values,

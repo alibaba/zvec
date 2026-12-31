@@ -62,6 +62,16 @@ class Segment {
     IndexFilter::Ptr deletion_filter;
   };
 
+  // Hold the index and primary keys from one persisted segment generation.
+  struct DenseRead {
+    VectorColumnIndexer::Ptr primary;
+    VectorColumnIndexer::Ptr reference;
+    ForwardColumn::Ptr keys;
+  };
+  virtual DenseRead prepare_dense_read(const std::string &) const {
+    return {};
+  }
+
   // Captures how a query reads `columns` per candidate. Persisted IPC segments
   // return an owning view over columns prepared at open, switch or DDL.
   // Writing, Parquet and segments whose preparation failed return a null view

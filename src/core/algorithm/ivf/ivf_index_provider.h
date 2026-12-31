@@ -77,10 +77,11 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
       auto &buffer = thread_result_buffer();
       std::lock_guard<std::mutex> lock(*read_mutex_);
       IndexStorage::MemoryBlock data;
-      if (entity_->get_vector_by_key(key, data) != 0) {
+      uint32_t id;
+      if (entity_->get_vector_by_key(key, data, &id) != 0) {
         return nullptr;
       }
-      return CopyVector(entity_, data.data(), element_size(), &buffer) == 0
+      return CopyVector(entity_, id, data.data(), element_size(), &buffer) == 0
                  ? buffer.data()
                  : nullptr;
     } catch (const std::bad_alloc &) {
@@ -94,9 +95,10 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
     auto buffer = std::make_shared<std::string>();
     std::lock_guard<std::mutex> lock(*read_mutex_);
     IndexStorage::MemoryBlock data;
-    int ret = entity_->get_vector_by_key(key, data);
+    uint32_t id;
+    int ret = entity_->get_vector_by_key(key, data, &id);
     if (ret != 0) return ret;
-    ret = CopyVector(entity_, data.data(), element_size(), buffer.get());
+    ret = CopyVector(entity_, id, data.data(), element_size(), buffer.get());
     if (ret != 0) return ret;
     block = IndexStorage::MemoryBlock::MakeSharedView(buffer->data(), buffer);
     return 0;
@@ -136,8 +138,8 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
  public:
   // Convert an already fetched row to the provider's output layout.
   // Callers using column-major scratch must hold the read lock until copied.
-  static int CopyVector(const IVFEntity::Pointer &entity, const void *data,
-                        size_t size, std::string *buffer) {
+  static int CopyVector(const IVFEntity::Pointer &entity, uint32_t local_id,
+                        const void *data, size_t size, std::string *buffer) {
     if (!data) return IndexError_ReadData;
     if (!entity->quantizer() || entity->has_orignal_feature()) {
       buffer->assign(static_cast<const char *>(data), size);
@@ -150,6 +152,8 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
                    meta.extra_meta_size());
     int ret = entity->quantizer()->dequantize(data, qmeta, buffer);
     if (ret != 0) return ret;
+    if (entity->uses_residual_pq())
+      return entity->restore_residual(local_id, buffer);
     const size_t dim = entity->quantizer()->dim();
     if (entity->quantizer()->input_data_type() == turbo::DataType::kFp16 &&
         buffer->size() == dim * sizeof(float)) {
@@ -203,7 +207,8 @@ class IVFIndexProvider : public StorageBackedIndexProvider {
         IndexStorage::MemoryBlock data;
         status_ = entity_->get_vector(local_id, data);
         if (status_ != 0) return nullptr;
-        status_ = CopyVector(entity_, data.data(), element_size_, &vector_);
+        status_ =
+            CopyVector(entity_, local_id, data.data(), element_size_, &vector_);
         if (status_ != 0) return nullptr;
         vector_loaded_ = true;
       }

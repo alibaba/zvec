@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include "python_collection.h"
+#include <cmath>
+#include <limits>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <zvec/db/collection.h>
@@ -100,6 +102,62 @@ py::list execute_for_python(const Collection &collection, const Query &query) {
   // GIL restored, schema read lock already released.
   auto snapshot = unwrap_expected(std::move(result));
   return docs_to_tuples(snapshot.docs, *snapshot.schema);
+}
+
+// One crossing for a dense float query with no projection. A non-matching
+// representation goes back to the standard NumPy conversion path.
+py::object query_float_hits(const Collection &self,
+                            const CollectionSchema &schema,
+                            const std::string &name, const py::object &values,
+                            QueryParams::Ptr params, int topk) {
+  const auto *field = schema.get_vector_field(name);
+  if (!field || field->data_type() != DataType::VECTOR_FP32) return py::none();
+  const float *data = nullptr;
+  std::vector<float> owned;
+  const size_t n = field->dimension();
+  if (PyList_CheckExact(values.ptr())) {
+    if (static_cast<size_t>(PyList_GET_SIZE(values.ptr())) != n)
+      return py::none();
+    owned.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      PyObject *value = PyList_GET_ITEM(values.ptr(), i);
+      if (!PyFloat_CheckExact(value)) return py::none();
+      const double number = PyFloat_AS_DOUBLE(value);
+      // Let NumPy apply its configured overflow policy before narrowing.
+      if (std::abs(number) > std::numeric_limits<float>::max())
+        return py::none();
+      owned[i] = static_cast<float>(number);
+    }
+    data = owned.data();
+  } else if (py::array_t<float, py::array::c_style>::check_(values)) {
+    const auto array = py::reinterpret_borrow<py::array>(values);
+    if (array.ndim() != 1 || static_cast<size_t>(array.size()) != n)
+      return py::none();
+    data = static_cast<const float *>(array.data());
+    if (reinterpret_cast<uintptr_t>(data) % alignof(float)) return py::none();
+  } else {
+    return py::none();
+  }
+  SearchQuery query;
+  query.target_.field_name_ = name;
+  query.target_.query_params_ = std::move(params);
+  query.target_.clause_ = VectorViewClause{
+      std::string_view(reinterpret_cast<const char *>(data), n * sizeof(float)),
+      {},
+      {}};
+  query.topk_ = topk;
+  query.output_fields_.emplace();
+  Result<internal::ScoredKeys> result;
+  {
+    py::gil_scoped_release release;
+    result = internal::query_scored_keys(self, query);
+  }
+  auto hits = unwrap_expected(std::move(result));
+  py::list out(hits.size());
+  for (size_t i = 0; i < hits.size(); ++i) {
+    out[i] = py::make_tuple(hits[i].first, hits[i].second);
+  }
+  return out;
 }
 
 // Transfer ownership of the native buffer without a per-result Python loop.
@@ -367,6 +425,7 @@ void ZVecPyCollection::bind_dql_methods(
           "Execute a multi query with re-ranking and return results as a "
           "list of (id, score, fields, vectors) tuples materialized in one "
           "batch.")
+      .def("_QueryFloatHits", &query_float_hits)
       .def(
           "QueryInternalIds",
           [](const Collection &self, const SearchQuery &query,

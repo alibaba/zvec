@@ -44,5 +44,10 @@ Result<QueryResultSnapshot> query_result_snapshot(const Collection &collection,
 Result<QueryResultSnapshot> query_result_snapshot(const Collection &collection,
                                                   const MultiQuery &query);
 
+// ID/score projection for bindings. Keys own their storage after unlocking.
+using ScoredKeys = std::vector<std::pair<std::string, float>>;
+Result<ScoredKeys> query_scored_keys(const Collection &collection,
+                                     const SearchQuery &query);
+
 }  // namespace internal
 }  // namespace zvec
