@@ -22,6 +22,7 @@
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_error.h>
+#include "utility/budgeted_input_policy.h"
 
 namespace zvec {
 namespace core {
@@ -1967,7 +1968,7 @@ int MergedProviderIndexHolder::create_ordinal_reader(
     set_status(IndexError_Canceled);
     return status();
   }
-  if (has_retained_flat_hole_) return IndexError_NotImplemented;
+  if (requires_sequential_reads_) return IndexError_NotImplemented;
   std::shared_ptr<const OrdinalMap> map;
   int ret = acquire_ordinal_map(&map);
   if (ret != 0) {
@@ -2146,6 +2147,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     source.consecutive_keys = true;
     KeySeqHash key_hash;
     size_t ordinal = 0;
+    bool has_non_positional_key = false;
     bool data_validated = false;
     ailego::BudgetedStringWorkspace decoded;
     for (; iter->is_valid(); iter->next(), ++ordinal) {
@@ -2199,13 +2201,13 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         prev_kept = keep_item;
       }
       if (keep_item) {
-        // Flat holes have a physical row but no lookup key, even when
-        // the source needs no decoding. Sequential reads keep their IDs.
-        if (key == UINT64_MAX && source.owner->name() == "FlatStreamer") {
-          has_retained_flat_hole_ = true;
-        }
+        if (key != ordinal) has_non_positional_key = true;
         if (key > std::numeric_limits<uint32_t>::max()) {
           source.has_wide_keys = true;
+          // A retained Flat hole has no lookup key, even with an ID map.
+          if (key == UINT64_MAX && source.owner->name() == "FlatStreamer") {
+            requires_sequential_reads_ = true;
+          }
         }
         if (!data_validated) {
           const void *source_data = iter->data();
@@ -2258,6 +2260,15 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       CommitChunkFilter(&source, chunk_begin, ordinal - chunk_begin, chunk_bits,
                         chunk_kept, chunk_runs, chunk_first_kept,
                         chunk_last_kept, source_kept);
+    }
+    // Without an ID map, Flat resolves a key as the physical row before
+    // filtering. A different key can silently retrieve another vector.
+    if (has_non_positional_key) {
+      const auto *storage =
+          dynamic_cast<const StorageBackedIndexProvider *>(provider.get());
+      if (storage && storage->requires_positional_keys()) {
+        requires_sequential_reads_ = true;
+      }
     }
     source.iterated_count = ordinal;
     source.output_end = count_;

@@ -27,12 +27,14 @@
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/utility/file_helper.h>
+#include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_meta.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include "algorithm/ivf/ivf_build_records.h"
 #include "interface/indexes/buffered_input.h"
+#include "mixed_reducer/merged_provider_index_holder.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 #if !defined(_WIN32)
 #include <sys/stat.h>
@@ -663,6 +665,87 @@ TEST_F(SharedBuildInputTest, IvfMergeFitsSmallBudgetForInt8AndInt4Flat) {
       }
       ASSERT_EQ(0, reader->close());
     }
+  }
+}
+
+TEST_F(SharedBuildInputTest, IvfMergePreservesFlatRowsWithSwappedKeys) {
+  using namespace core_interface;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t dim = 16;
+  auto source = build_flat_source(
+      directory_ / "swapped.flat", dim, 0, 0.f, bp, false, true,
+      std::make_shared<QuantizerParam>(QuantizerType::kFP16));
+  auto streamer = source->index_searcher();
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  const IndexQueryMeta meta(IndexMeta::DT_FP16, dim);
+  // add_impl appends in physical order even with the ID map disabled.
+  for (uint32_t i = 0; i < 2; ++i) {
+    const auto row = make_row(dim, i);
+    std::array<uint16_t, dim> encoded;
+    ailego::FloatHelper::ToFP16(row.data(), dim, encoded.data());
+    ASSERT_EQ(0, streamer->add_impl(1 - i, encoded.data(), meta, context));
+  }
+
+  auto param = IVFIndexParamBuilder()
+                   .with_data_type(DataType::DT_FP32)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_dimension(dim)
+                   .with_n_list(1)
+                   .with_n_iters(1)
+                   .build();
+  const auto dst = directory_ / "swapped.ivf";
+  auto target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst), {bp, true}));
+  ASSERT_EQ(0, target->merge({source}, {}));
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, source->close());
+  verify_reopened(*param, dst, bp, dim, 2, 0.f);
+}
+
+TEST_F(SharedBuildInputTest, FlatOrdinalReadsRequireLookupForKeptRowsOnly) {
+  using namespace core_interface;
+  constexpr uint32_t dim = 16;
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dim);
+  for (bool mapped : {false, true}) {
+    SCOPED_TRACE(mapped);
+    auto source = build_flat_source(
+        directory_ / (mapped ? "mapped.flat" : "positional.flat"), dim, 0, 0.f,
+        StorageOptions::StorageType::kMMAP, mapped, true);
+    core::MergedProviderIndexHolder::Source input;
+    input.owner = source->index_searcher();
+    input.provider_meta = meta;
+    auto context = input.owner->create_context();
+    ASSERT_NE(nullptr, context);
+    for (uint32_t i = 0; i < 3; ++i) {
+      const auto row = make_row(dim, i);
+      ASSERT_EQ(0, input.owner->add_impl(i < 2 ? 1 - i : i, row.data(), meta,
+                                         context));
+    }
+    for (bool filtered : {false, true}) {
+      SCOPED_TRACE(filtered);
+      core::IndexFilter filter;
+      if (filtered) filter.set([](uint64_t key) { return key < 2; });
+      core::MergedProviderIndexHolder holder(meta, {input});
+      ASSERT_EQ(0, holder.init(filter));
+      core::OrdinalAccessHolder::Reader::Pointer reader;
+      if (!mapped && !filtered) {
+        EXPECT_EQ(core::IndexError_NotImplemented,
+                  holder.create_ordinal_reader(&reader));
+        EXPECT_EQ(0, holder.status());
+        continue;
+      }
+      ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+      uint64_t key = 42;
+      const void *data = nullptr;
+      ASSERT_EQ(0, reader->read(0, &key, &data));
+      EXPECT_EQ(0u, key);
+      ASSERT_NE(nullptr, data);
+      EXPECT_EQ(0, std::memcmp(data, make_row(dim, filtered ? 2 : 0).data(),
+                               dim * sizeof(float)));
+    }
+    ASSERT_EQ(0, source->close());
   }
 }
 
