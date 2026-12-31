@@ -28,18 +28,34 @@ inline float horizontal_sum(__m256 value) {
   const __m128 high = _mm256_extractf128_ps(value, 1);
   const __m128 low = _mm256_castps256_ps128(value);
   __m128 sum = _mm_add_ps(low, high);
-  sum = _mm_hadd_ps(sum, sum);
-  sum = _mm_hadd_ps(sum, sum);
+  sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+  sum = _mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 0x55));
   return _mm_cvtss_f32(sum);
 }
 
 float dot_product(const float *a, const float *b, size_t dim) {
-  __m256 accumulator = _mm256_setzero_ps();
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  __m256 acc2 = _mm256_setzero_ps();
+  __m256 acc3 = _mm256_setzero_ps();
   size_t i = 0;
+  for (; i + 32 <= dim; i += 32) {
+    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i),
+                           acc0);
+    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8),
+                           _mm256_loadu_ps(b + i + 8), acc1);
+    acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16),
+                           _mm256_loadu_ps(b + i + 16), acc2);
+    acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24),
+                           _mm256_loadu_ps(b + i + 24), acc3);
+  }
+
+  __m256 accumulator =
+      _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
   for (; i + 8 <= dim; i += 8) {
     const __m256 lhs = _mm256_loadu_ps(a + i);
     const __m256 rhs = _mm256_loadu_ps(b + i);
-    accumulator = _mm256_add_ps(accumulator, _mm256_mul_ps(lhs, rhs));
+    accumulator = _mm256_fmadd_ps(lhs, rhs, accumulator);
   }
 
   float sum = horizontal_sum(accumulator);
