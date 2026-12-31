@@ -47,7 +47,6 @@ def test_uniform_quantization_rejects_unsupported_index(
     graph_param = HnswIndexParam(
         metric_type=MetricType.L2,
         quantize_type=quantize_type,
-        flat_data_type=DataType.VECTOR_FP16,
     )
     schema = CollectionSchema(
         name="uniform_index_validation",
@@ -144,13 +143,13 @@ def test_uniform_quantization_rejects_non_l2(
 )
 @pytest.mark.parametrize("index_type", ["vamana", "hnsw"])
 @pytest.mark.parametrize(
-    "flat_data_type",
-    [DataType.VECTOR_FP32, DataType.VECTOR_FP16, DataType.VECTOR_UINT8],
-    ids=["flat_fp32", "flat_fp16", "flat_uint8"],
+    "data_type",
+    [DataType.VECTOR_FP32, DataType.VECTOR_FP16],
+    ids=["flat_fp32", "flat_fp16"],
 )
 @pytest.mark.parametrize("use_refiner", [False, True])
 def test_uniform_quantization_queries_untrained_segments(
-    tmp_path, quantize_type, index_type, flat_data_type, use_refiner
+    tmp_path, quantize_type, index_type, data_type, use_refiner
 ):
     """Raw-only writes stay searchable alongside trained graph segments."""
     dimension = 32
@@ -163,8 +162,6 @@ def test_uniform_quantization_queries_untrained_segments(
     index_options = dict(
         metric_type=MetricType.L2,
         quantize_type=quantize_type,
-        flat_data_type=flat_data_type,
-        use_flat_contiguous_memory=True,
     )
     if index_type == "vamana":
         index_param = VamanaIndexParam(
@@ -188,7 +185,11 @@ def test_uniform_quantization_queries_untrained_segments(
         fields=[FieldSchema("ordinal", DataType.INT32)],
         vectors=[
             VectorSchema(
-                "dense", DataType.VECTOR_FP32, dimension, index_param=index_param
+                "dense",
+                data_type,
+                dimension,
+                index_param=index_param,
+                flat_contiguous_memory=True,
             )
         ],
     )
@@ -337,7 +338,7 @@ def test_uniform_quantization_survives_reopen(tmp_path, quantize_type, index_typ
 
 
 @pytest.mark.parametrize(
-    "use_flat_contiguous_memory", [False, True], ids=["regular", "contiguous"]
+    "flat_contiguous_memory", [False, True], ids=["regular", "contiguous"]
 )
 @pytest.mark.parametrize(
     "quantize_type",
@@ -348,13 +349,8 @@ def test_uniform_quantization_survives_reopen(tmp_path, quantize_type, index_typ
     ],
 )
 @pytest.mark.parametrize("index_type", ["vamana", "hnsw"])
-@pytest.mark.parametrize(
-    "flat_data_type",
-    [DataType.VECTOR_FP16, DataType.VECTOR_UINT8],
-    ids=["flat_fp16", "flat_uint8"],
-)
 def test_uniform_quantizer_uses_flat_storage_vectors(
-    tmp_path, quantize_type, index_type, flat_data_type, use_flat_contiguous_memory
+    tmp_path, quantize_type, index_type, flat_contiguous_memory
 ):
     """Uniform training and encoding must consume the configured Flat type."""
     dimension = 32
@@ -366,14 +362,11 @@ def test_uniform_quantizer_uses_flat_storage_vectors(
         np.remainder(coordinates * 37.0, 241.0)
         + np.remainder(coordinates * 13.0, 11.0) * 0.071
     ).astype(np.float32)
-    if flat_data_type == DataType.VECTOR_FP16:
-        flat_vectors = input_vectors.astype(np.float16).astype(np.float32)
-    else:
-        flat_vectors = input_vectors.astype(np.uint8).astype(np.float32)
+    flat_vectors = input_vectors.astype(np.float16).astype(np.float32)
     assert np.any(input_vectors != flat_vectors)
     query_vector = flat_vectors[37]
 
-    def build_and_search(label, vectors, flat_data_type):
+    def build_and_search(label, vectors, data_type):
         if index_type == "vamana":
             index_param = VamanaIndexParam(
                 metric_type=MetricType.L2,
@@ -381,8 +374,6 @@ def test_uniform_quantizer_uses_flat_storage_vectors(
                 search_list_size=64,
                 quantize_type=quantize_type,
                 use_contiguous_memory=True,
-                use_flat_contiguous_memory=use_flat_contiguous_memory,
-                flat_data_type=flat_data_type,
             )
             query_param = VamanaQueryParam(
                 ef_search=doc_count,
@@ -394,8 +385,6 @@ def test_uniform_quantizer_uses_flat_storage_vectors(
                 m=16,
                 ef_construction=64,
                 quantize_type=quantize_type,
-                use_flat_contiguous_memory=use_flat_contiguous_memory,
-                flat_data_type=flat_data_type,
             )
             query_param = HnswQueryParam(ef=doc_count, is_linear=True)
 
@@ -404,7 +393,8 @@ def test_uniform_quantizer_uses_flat_storage_vectors(
             vectors=[
                 VectorSchema(
                     "dense",
-                    DataType.VECTOR_FP32,
+                    data_type,
+                    flat_contiguous_memory=flat_contiguous_memory,
                     dimension=dimension,
                     index_param=index_param,
                 )
@@ -423,8 +413,7 @@ def test_uniform_quantizer_uses_flat_storage_vectors(
 
             # Discard all writer state so optimize can only consume the
             # persisted Flat representation.
-            collection = None
-            gc.collect()
+            collection.close()
             collection = zvec.open(path=path)
             collection.optimize()
 
@@ -443,9 +432,9 @@ def test_uniform_quantizer_uses_flat_storage_vectors(
             if collection is not None:
                 collection.destroy()
 
-    name = f"{index_type}_{quantize_type.name.lower()}_{flat_data_type.name.lower()}"
+    name = f"{index_type}_{quantize_type.name.lower()}"
     native_ids, native_scores = build_and_search(
-        f"{name}_native", input_vectors, flat_data_type
+        f"{name}_native", input_vectors, DataType.VECTOR_FP16
     )
     reference_ids, reference_scores = build_and_search(
         f"{name}_rounded_fp32", flat_vectors, DataType.VECTOR_FP32

@@ -426,12 +426,13 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
   const IndexQueryMeta source_streamer_query_meta{streamer->meta().data_type(),
                                                   streamer->meta().dimension()};
 
-  bool need_revert = (target_streamer_->meta().reformer_name() !=
-                          streamer->meta().reformer_name() &&
-                      reformer != nullptr);
-  if (target_builder_ && reformer) {
-    need_revert = true;
-  }
+  // A merge may supply a decoder that also converts the source input type.
+  const auto &source_reformer_name = streamer->meta().reformer_name();
+  const bool need_revert =
+      reformer &&
+      (target_builder_ ||
+       target_streamer_->meta().reformer_name() != source_reformer_name ||
+       reformer->name() != source_reformer_name);
 
   // Whether the bytes handed to add_vec are still in the original input
   // format and must be re-encoded (quantized/converted) by the target.

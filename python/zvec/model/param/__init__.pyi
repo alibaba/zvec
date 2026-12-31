@@ -370,11 +370,6 @@ class HnswIndexParam(VectorIndexParam):
             single contiguous memory arena for all graph nodes, improving cache
             locality and search throughput at the cost of peak memory usage.
             Default is False.
-        use_flat_contiguous_memory (bool): If True, the refine Flat reference
-            index uses contiguous vector memory. Default is False.
-        flat_data_type (DataType): Physical type stored by the refine Flat
-            reference index. Defaults to ``VECTOR_FP32``; ``VECTOR_FP16`` and
-            ``VECTOR_UINT8`` are also supported.
 
     PQ learns its codebook during Collection.optimize(). Before optimization,
     writes remain searchable through Flat. Configure PQ4/PQ8 and optional OPQ
@@ -402,8 +397,6 @@ class HnswIndexParam(VectorIndexParam):
         quantize_type: zvec._zvec.typing.QuantizeType = ...,
         use_contiguous_memory: bool = False,
         quantizer_param: QuantizerParam = ...,
-        use_flat_contiguous_memory: bool = False,
-        flat_data_type: zvec._zvec.typing.DataType = ...,
     ) -> None: ...
     def __repr__(self) -> str: ...
     def __setstate__(self, arg0: tuple) -> None: ...
@@ -431,14 +424,6 @@ class HnswIndexParam(VectorIndexParam):
         HNSW graph nodes. Improves cache locality and search throughput at
         the cost of peak memory usage. Defaults to False.
         """
-
-    @property
-    def use_flat_contiguous_memory(self) -> bool:
-        """bool: Whether the refine Flat reference index uses contiguous memory."""
-
-    @property
-    def flat_data_type(self) -> zvec._zvec.typing.DataType:
-        """DataType: Physical data type of the refine Flat reference index."""
 
 class HnswQueryParam(QueryParam):
     """
@@ -876,11 +861,6 @@ class VamanaIndexParam(VectorIndexParam):
         quantize_type (QuantizeType): Vector quantization type. Default is ``QuantizeType.UNDEFINED``.
         quantizer_param (QuantizerParam): Optional quantizer configuration.
         two_pass_build (bool): Run a full-graph second Vamana construction pass. Default is True.
-        use_flat_contiguous_memory (bool): Allocate contiguous memory for the
-            refine Flat reference index. Default is False.
-        flat_data_type (DataType): Physical type stored by the refine Flat
-            reference index. Defaults to ``VECTOR_FP32``; ``VECTOR_FP16`` and
-            ``VECTOR_UINT8`` are also supported.
 
     Examples:
         >>> params = VamanaIndexParam(metric_type=MetricType.COSINE, max_degree=64)
@@ -899,8 +879,6 @@ class VamanaIndexParam(VectorIndexParam):
         quantize_type: zvec._zvec.typing.QuantizeType = ...,
         quantizer_param: QuantizerParam = ...,
         two_pass_build: bool = True,
-        use_flat_contiguous_memory: bool = False,
-        flat_data_type: zvec._zvec.typing.DataType = ...,
     ) -> None: ...
     def __repr__(self) -> str: ...
     def __setstate__(self, arg0: tuple) -> None: ...
@@ -932,14 +910,6 @@ class VamanaIndexParam(VectorIndexParam):
     @property
     def two_pass_build(self) -> bool:
         """bool: Whether full-graph two-pass Vamana construction is enabled."""
-
-    @property
-    def use_flat_contiguous_memory(self) -> bool:
-        """bool: Whether the refine Flat reference index uses contiguous memory."""
-
-    @property
-    def flat_data_type(self) -> zvec._zvec.typing.DataType:
-        """DataType: Physical data type of the refine Flat reference index."""
 
 class VamanaQueryParam(QueryParam):
     """

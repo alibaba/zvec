@@ -41,7 +41,7 @@ int IVFIndex::create_and_init_converter_reformer(
   // inverted lists are encoded, after their centroid assignments are known.
   if (index_param.is_sparse ||
       (param.enable_rotate && param.type != QuantizerType::kPQ) ||
-      index_param.data_type != DataType::DT_FP32 ||
+      input_vector_meta_.data_type() != DataType::DT_FP32 ||
       (index_param.metric_type != MetricType::kL2sq &&
        index_param.metric_type != MetricType::kInnerProduct &&
        index_param.metric_type != MetricType::kCosine)) {
@@ -152,7 +152,8 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
         if (ret != 0) return ret;
       }
     } else {
-      loaded.proxima_index_meta_.set_meta(param_.data_type, param_.dimension);
+      loaded.proxima_index_meta_.set_meta(input_vector_meta_.data_type(),
+                                          input_vector_meta_.dimension());
       ret = loaded.parse_metric_name(param_);
       if (ret != 0) return ret;
       const QuantizerParam fallback;
@@ -297,9 +298,9 @@ int IVFIndex::open(const std::string &file_path,
 
 int IVFIndex::generate_holder() {
   if (!buffered_input_) {
-    return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                                converter_, &holder_,
-                                doc_cache_.get_allocator().enabled());
+    return BuildMultiPassHolder(input_vector_meta_.data_type(),
+                                param_.dimension, doc_cache_, converter_,
+                                &holder_, doc_cache_.get_allocator().enabled());
   }
   int ret = buffered_input_->prepare();
   if (ret != 0) return ret;
@@ -328,9 +329,11 @@ int IVFIndex::add(const VectorData &vector, uint32_t doc_id) try {
   }
   const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
   if (!dense_vector.data) return core::IndexError_InvalidArgument;
+  std::string fp32_buffer;
+  const void *input = prepare_dense_input(dense_vector.data, &fp32_buffer);
   std::lock_guard<std::mutex> lock(mutex_);
-  if (buffered_input_) return buffered_input_->add(doc_id, dense_vector.data);
-  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, dense_vector.data,
+  if (buffered_input_) return buffered_input_->add(doc_id, input);
+  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, input,
                        input_vector_meta_.element_size());
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
@@ -573,6 +576,8 @@ int IVFIndex::_collect_dense_result(
     if (ret != 0) return ret;
     if (vector.size() < bytes) return core::IndexError_InvalidFormat;
     vector.resize(bytes);
+    ret = restore_dense_output(&vector);
+    if (ret != 0) return ret;
   }
   *result = std::move(pending);
   return 0;

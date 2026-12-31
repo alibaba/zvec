@@ -30,14 +30,14 @@ def _query_internal_ids(
 
 
 @pytest.mark.parametrize(
-    "quantizer,flat_type",
+    "quantizer,data_type",
     [
         (QuantizeType.INT8, DataType.VECTOR_FP16),
-        (QuantizeType.FP16, DataType.VECTOR_FP16),
+        (QuantizeType.FP16, DataType.VECTOR_FP32),
         (QuantizeType.INT4, DataType.VECTOR_FP16),
-        (QuantizeType.UNIFORM_UINT4, DataType.VECTOR_UINT8),
-        (QuantizeType.UNIFORM_UINT7, DataType.VECTOR_UINT8),
-        (QuantizeType.UNIFORM_UINT8, DataType.VECTOR_UINT8),
+        (QuantizeType.UNIFORM_UINT4, DataType.VECTOR_FP16),
+        (QuantizeType.UNIFORM_UINT7, DataType.VECTOR_FP16),
+        (QuantizeType.UNIFORM_UINT8, DataType.VECTOR_FP16),
     ],
     ids=[
         "record_int8",
@@ -51,18 +51,16 @@ def _query_internal_ids(
 @pytest.mark.parametrize("deleted", [False, True], ids=["direct", "delete_fallback"])
 @pytest.mark.parametrize("index_kind", ["vamana", "hnsw"])
 def test_refine_candidate_counts_and_parameter_switches(
-    tmp_path, quantizer, flat_type, deleted, index_kind
+    tmp_path, quantizer, data_type, deleted, index_kind
 ):
     rng = np.random.default_rng(20260911)
     vectors = rng.integers(0, 128, size=(1400, 128)).astype(np.float32)
-    if flat_type == DataType.VECTOR_FP16:
+    if data_type == DataType.VECTOR_FP16:
         vectors = vectors / 129.3
     index_params = dict(
         metric_type=MetricType.L2,
         quantize_type=quantizer,
         use_contiguous_memory=True,
-        use_flat_contiguous_memory=True,
-        flat_data_type=flat_type,
     )
     if index_kind == "vamana":
         index = VamanaIndexParam(
@@ -77,8 +75,9 @@ def test_refine_candidate_counts_and_parameter_switches(
         vectors=[
             VectorSchema(
                 "vector",
-                DataType.VECTOR_FP32,
+                data_type,
                 dimension=128,
+                flat_contiguous_memory=True,
                 index_param=index,
             )
         ],
@@ -154,7 +153,7 @@ def test_refine_candidate_counts_and_parameter_switches(
                 )
                 if refine:
                     native_dtype = (
-                        np.float16 if flat_type == DataType.VECTOR_FP16 else np.uint8
+                        np.float16 if data_type == DataType.VECTOR_FP16 else np.float32
                     )
                     native_query = query.astype(native_dtype).astype(np.float32)
                     native_rows = (

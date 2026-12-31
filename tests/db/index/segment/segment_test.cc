@@ -35,6 +35,7 @@
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
 #include "db/index/common/version_manager.h"
@@ -240,6 +241,47 @@ TEST_P(SegmentTest, InsertVectorTypes) {
     EXPECT_GT(segment->get_vector_indexer("dense_fp32").size(), 0);
     EXPECT_GT(segment->get_quant_vector_indexer("dense_fp32").size(), 0);
   }
+}
+
+TEST_P(SegmentTest, FlatWriterMemoryLayout) {
+  CollectionSchema schema(col_name_);
+  auto add_flat = [&](const std::string &name, QuantizeType quantize,
+                      bool field_memory, bool index_memory) {
+    auto params = std::make_shared<FlatIndexParams>(
+        MetricType::L2, quantize, QuantizerParam(), index_memory);
+    ASSERT_TRUE(
+        schema
+            .add_field(std::make_shared<FieldSchema>(
+                name, DataType::VECTOR_FP32, 32, false, params, field_memory))
+            .ok());
+  };
+  add_flat("plain", QuantizeType::UNDEFINED, false, true);
+  add_flat("shared", QuantizeType::UNDEFINED, true, false);
+  add_flat("raw_only", QuantizeType::INT8, true, false);
+  add_flat("codes_only", QuantizeType::INT8, false, true);
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, schema, 0, 0, id_map_, delete_store_, version_manager_,
+      options_, 0, 2);
+  ASSERT_NE(segment, nullptr);
+  ASSERT_TRUE(segment->flush().ok());
+
+  auto check = [](const auto &blocks, bool contiguous) {
+    ASSERT_EQ(blocks.size(), 1u);
+    auto engine = ProximaEngineHelper::convert_to_engine_index_param(
+        blocks.front()->field_schema());
+    ASSERT_TRUE(engine.has_value());
+    auto *flat = dynamic_cast<core_interface::FlatIndexParam *>(engine->get());
+    ASSERT_NE(flat, nullptr);
+    EXPECT_EQ(flat->use_contiguous_memory, contiguous);
+  };
+  for (const auto *name : {"plain", "shared"}) {
+    check(segment->get_vector_indexer(name), true);
+    EXPECT_TRUE(segment->get_quant_vector_indexer(name).empty());
+  }
+  check(segment->get_vector_indexer("raw_only"), true);
+  check(segment->get_quant_vector_indexer("raw_only"), false);
+  check(segment->get_vector_indexer("codes_only"), false);
+  check(segment->get_quant_vector_indexer("codes_only"), true);
 }
 
 TEST_P(SegmentTest, FetchByGlobalDocID) {

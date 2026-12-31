@@ -220,23 +220,22 @@ def test_readonly_pq_query_matches_general_with_ties(tmp_path, bits, rotate, met
         reader.close()
 
 
-def test_readonly_uint8_refiner_preserves_tied_cutoffs(tmp_path):
+def test_readonly_fp16_refiner_preserves_tied_cutoffs(tmp_path):
     rng = np.random.default_rng(20261125)
     vectors = rng.integers(0, 8, size=(1100, 128)).astype(np.float32)
     queries = rng.integers(0, 8, size=(32, 128)).astype(np.float32)
     schema = zvec.CollectionSchema(
-        "uint8_refiner_ties",
+        "fp16_refiner_ties",
         fields=[zvec.FieldSchema("number", zvec.DataType.INT64)],
         vectors=[
             zvec.VectorSchema(
                 "vector",
-                zvec.DataType.VECTOR_FP32,
+                zvec.DataType.VECTOR_FP16,
                 128,
+                flat_contiguous_memory=True,
                 index_param=zvec.VamanaIndexParam(
                     metric_type=zvec.MetricType.L2,
                     quantize_type=zvec.QuantizeType.UNIFORM_UINT4,
-                    flat_data_type=zvec.DataType.VECTOR_UINT8,
-                    use_flat_contiguous_memory=True,
                     use_contiguous_memory=True,
                     max_degree=16,
                     search_list_size=64,

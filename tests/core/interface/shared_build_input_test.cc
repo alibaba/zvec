@@ -202,6 +202,46 @@ TEST_F(SharedBuildInputTest, BufferedInputOrdersSparseKeysAndKeepsLatestValue) {
   EXPECT_TRUE(fs::is_empty(directory_));
 }
 
+TEST_F(SharedBuildInputTest, IvfInt8BuildsFromBufferedFp16Input) {
+  using namespace core_interface;
+  const std::array<ailego::Float16, 4> first{0.25F, 1.5F, -0.75F, 3.0F};
+  const std::array<ailego::Float16, 4> second{8.0F, 4.5F, 6.75F, 12.0F};
+  auto param = IVFIndexParamBuilder()
+                   .with_data_type(DataType::DT_FP16)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_dimension(first.size())
+                   .with_n_list(1)
+                   .with_quantizer_param(QuantizerParam(QuantizerType::kInt8))
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const auto path = ailego::FileHelper::PathToUtf8(directory_ / "fp16.ivf");
+  ASSERT_EQ(
+      0, index->open(path, {StorageOptions::StorageType::kBufferPool, true}));
+  const VectorData query{DenseVector{first.data()}};
+  ASSERT_EQ(0, index->add(query, 0));
+  ASSERT_EQ(0, index->add(VectorData{DenseVector{second.data()}}, 1));
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, index->fetch(0, &fetched));
+  const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+  ASSERT_EQ(sizeof(first), bytes.size());
+  EXPECT_EQ(0, std::memcmp(first.data(), bytes.data(), bytes.size()));
+
+  ASSERT_EQ(0, index->train());
+  SearchResult hits;
+  auto search_param = IVFQueryParamBuilder()
+                          .with_nprobe(1)
+                          .with_topk(1)
+                          .with_fetch_vector(true)
+                          .build();
+  ASSERT_EQ(0, index->search(query, search_param, &hits));
+  ASSERT_EQ(1u, hits.doc_list_.size());
+  EXPECT_EQ(0u, hits.doc_list_[0].key());
+  ASSERT_EQ(1u, hits.reverted_vector_list_.size());
+  EXPECT_EQ(sizeof(first), hits.reverted_vector_list_[0].size());
+  EXPECT_EQ(0, index->close());
+}
+
 TEST_F(SharedBuildInputTest, FailedMergePreservesDirectInputAndRetriesCleanly) {
   using namespace core_interface;
   static constexpr uint32_t kDim = 16;

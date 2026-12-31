@@ -82,10 +82,16 @@ def test_legacy_quantizer_and_ivf_pickle():
 )
 @pytest.mark.parametrize("rotate", [False, True])
 @pytest.mark.parametrize(
-    "metric", [zvec.MetricType.L2, zvec.MetricType.IP, zvec.MetricType.COSINE]
+    "metric,data_type",
+    [
+        (zvec.MetricType.L2, zvec.DataType.VECTOR_FP32),
+        (zvec.MetricType.IP, zvec.DataType.VECTOR_FP32),
+        (zvec.MetricType.COSINE, zvec.DataType.VECTOR_FP32),
+        (zvec.MetricType.L2, zvec.DataType.VECTOR_FP16),
+    ],
 )
 def test_pq_collection_reopen_and_refine(
-    tmp_path, kind, bits, fast_scan, rotate, metric
+    tmp_path, kind, bits, fast_scan, rotate, metric, data_type
 ):
     rng = np.random.default_rng(903)
     vectors = rng.normal(size=(1100, 16)).astype(np.float32)
@@ -103,7 +109,7 @@ def test_pq_collection_reopen_and_refine(
         vectors=[
             zvec.VectorSchema(
                 "vector",
-                zvec.DataType.VECTOR_FP32,
+                data_type,
                 dimension=16,
                 index_param=index_param(
                     kind,
@@ -170,6 +176,9 @@ def test_pq_collection_reopen_and_refine(
         )
         ids = np.array([int(doc.id) for doc in coarse])
         candidates = vectors[ids]
+        if data_type == zvec.DataType.VECTOR_FP16:
+            candidates = candidates.astype(np.float16).astype(np.float32)
+            query = query.astype(np.float16).astype(np.float32)
         if metric == zvec.MetricType.L2:
             scores = np.sum((candidates - query) ** 2, axis=1)
             order = np.argsort(scores)[:10]
@@ -190,26 +199,6 @@ def test_pq_collection_reopen_and_refine(
         coll.close()
 
 
-def test_legacy_hnsw_pickle():
-    for state in [
-        (zvec.MetricType.L2, 16, 100, zvec.QuantizeType.INT8, False),
-        (
-            zvec.MetricType.L2,
-            16,
-            100,
-            zvec.QuantizeType.INT8,
-            False,
-            True,
-            True,
-            zvec.DataType.VECTOR_FP16,
-        ),
-    ]:
-        param = zvec.HnswIndexParam.__new__(zvec.HnswIndexParam)
-        param.__setstate__(state)
-        assert param.quantizer_param.enable_rotate == (len(state) == 8)
-        assert param.quantizer_param.num_bits == 8
-
-
 @pytest.mark.parametrize("bits", [4, 8])
 @pytest.mark.parametrize("enable_mmap", [False, True])
 def test_hnsw_pq_incremental_writes_and_retraining(tmp_path, bits, enable_mmap):
@@ -223,13 +212,12 @@ def test_hnsw_pq_incremental_writes_and_retraining(tmp_path, bits, enable_mmap):
         ef_construction=100,
         quantize_type=zvec.QuantizeType.PQ,
         quantizer_param=qp,
-        flat_data_type=zvec.DataType.VECTOR_FP16,
     )
     schema = zvec.CollectionSchema(
         name="pq_writes",
         vectors=[
             zvec.VectorSchema(
-                "vector", zvec.DataType.VECTOR_FP32, 16, index_param=param
+                "vector", zvec.DataType.VECTOR_FP16, 16, index_param=param
             )
         ],
     )

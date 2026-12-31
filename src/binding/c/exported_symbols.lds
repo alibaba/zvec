@@ -143,6 +143,7 @@
     zvec_field_schema_get_dimension;
     zvec_field_schema_get_element_data_size;
     zvec_field_schema_get_element_data_type;
+    zvec_field_schema_get_flat_contiguous_memory;
     zvec_field_schema_get_index_params;
     zvec_field_schema_get_index_type;
     zvec_field_schema_get_name;
@@ -155,6 +156,7 @@
     zvec_field_schema_is_vector_field;
     zvec_field_schema_set_data_type;
     zvec_field_schema_set_dimension;
+    zvec_field_schema_set_flat_contiguous_memory;
     zvec_field_schema_set_index_params;
     zvec_field_schema_set_name;
     zvec_field_schema_set_nullable;

@@ -82,22 +82,6 @@ Status VectorIndexParams::validate() const {
   if (auto s = quantizer_param_.validate(); !s.ok()) {
     return s;
   }
-  const auto storage_type = flat_data_type();
-  if (storage_type != DataType::UNDEFINED &&
-      storage_type != DataType::VECTOR_FP32 &&
-      storage_type != DataType::VECTOR_FP16 &&
-      storage_type != DataType::VECTOR_UINT8) {
-    return Status::InvalidArgument(
-        "flat_data_type must be VECTOR_FP32, VECTOR_FP16, or VECTOR_UINT8, "
-        "but got ",
-        DataTypeCodeBook::AsString(storage_type));
-  }
-  if (storage_type == DataType::VECTOR_UINT8 &&
-      metric_type_ != MetricType::L2) {
-    return Status::InvalidArgument(
-        "VECTOR_UINT8 Flat reference storage only supports L2 metric; got ",
-        MetricTypeCodeBook::AsString(metric_type_));
-  }
   if (quantize_type_ == QuantizeType::PQ) {
     if (type_ != IndexType::IVF && type_ != IndexType::HNSW) {
       return Status::InvalidArgument(

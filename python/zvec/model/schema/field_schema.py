@@ -200,21 +200,32 @@ class VectorSchema:
 
     Args:
         name (str): Name of the vector field. Must be unique within the collection.
-        data_type (DataType): Vector data type (e.g., VECTOR_FP32, VECTOR_INT8).
+        data_type (DataType): Type used for input, Flat storage, and refinement.
+            For ``VECTOR_FP16``, Python converts vectors and queries to FP16
+            before the index quantizer runs.
         dimension (int, optional): Dimensionality of the vector. Must be > 0 for dense vectors;
          may be `None` for sparse vectors.
         index_param (Union[HnswIndexParam, HnswRabitqIndexParam, IvfRabitqIndexParam, IVFIndexParam, FlatIndexParam], optional):
             Index configuration for this vector field. Defaults to
             ``FlatIndexParam()``.
+        flat_contiguous_memory (bool, optional): Request contiguous memory for
+            unquantized Flat vectors used for writes, retrieval and refinement.
+            An unquantized Flat index searches those same vectors, so either
+            this flag or ``FlatIndexParam.use_contiguous_memory`` enables the
+            request. With quantization, the index flag controls only the
+            quantized search data. Defaults to False.
 
     Examples:
-        >>> from zvec.typing import DataType
+        >>> from zvec.typing import DataType, MetricType, QuantizeType
         >>> from zvec.model.param import HnswIndexParam
         >>> emb_field = VectorSchema(
         ...     name="embedding",
-        ...     data_type=DataType.VECTOR_FP32,
+        ...     data_type=DataType.VECTOR_FP16,
         ...     dimension=128,
-        ...     index_param=HnswIndexParam(ef_construction=200, m=16)
+        ...     flat_contiguous_memory=True,
+        ...     index_param=HnswIndexParam(
+        ...         metric_type=MetricType.L2, quantize_type=QuantizeType.INT8
+        ...     ),
         ... )
     """
 
@@ -232,6 +243,8 @@ class VectorSchema:
                 IVFIndexParam,
             ]
         ] = None,
+        *,
+        flat_contiguous_memory: bool = False,
     ):
         if name is None or not isinstance(name, str):
             raise ValueError(
@@ -258,6 +271,7 @@ class VectorSchema:
                 dimension=dimension,
                 nullable=False,
                 index_param=index_param,
+                flat_contiguous_memory=flat_contiguous_memory,
             )
         except TypeError:
             explain_utf8_conversion_error(name, "Invalid schema: field name")
@@ -271,6 +285,9 @@ class VectorSchema:
 
     def _get_object(self) -> _FieldSchema:
         return self._cpp_obj
+
+    def __reduce__(self):
+        return type(self)._from_core, (self._cpp_obj,)
 
     @property
     def name(self) -> str:
@@ -286,6 +303,11 @@ class VectorSchema:
     def dimension(self) -> int:
         """int: The dimensionality of the vector."""
         return self._cpp_obj.dimension
+
+    @property
+    def flat_contiguous_memory(self) -> bool:
+        """bool: Whether the schema requests contiguous Flat storage."""
+        return self._cpp_obj.flat_contiguous_memory
 
     @property
     def index_param(
@@ -309,6 +331,7 @@ class VectorSchema:
                 else str(self.data_type)
             ),
             "dimension": self.dimension,
+            "flat_contiguous_memory": self.flat_contiguous_memory,
             "index_param": (
                 self.index_param.to_dict() if self.index_param is not None else None
             ),

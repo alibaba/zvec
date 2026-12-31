@@ -90,9 +90,10 @@ class _FieldSchema:
         self,
         name: str,
         data_type: zvec._zvec.typing.DataType,
-        nullable: bool = False,
         dimension: typing.SupportsInt = 0,
-        index_param: zvec._zvec.param.IndexParam = None,
+        nullable: bool = False,
+        index_param: zvec._zvec.param.IndexParam | None = None,
+        flat_contiguous_memory: bool = False,
     ) -> None: ...
     def __ne__(self, arg0: _FieldSchema) -> bool: ...
     @property
@@ -111,3 +112,5 @@ class _FieldSchema:
     def name(self) -> str: ...
     @property
     def nullable(self) -> bool: ...
+    @property
+    def flat_contiguous_memory(self) -> bool: ...
