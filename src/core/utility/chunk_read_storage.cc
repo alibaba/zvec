@@ -665,7 +665,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     // Never count a resident list or race a concurrent fill's publish().
     int expected = kUnloaded;
     if (!item.refs.compare_exchange_strong(expected, kLoading,
-                                            std::memory_order_acq_rel))
+                                           std::memory_order_acq_rel))
       return;
     record_miss(item);
     item.refs.store(kUnloaded, std::memory_order_release);
@@ -695,8 +695,8 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
     // At the shared watermark, avoid aging this query's just-used lists.
     // Multiple local CLOCK passes are reserved for a hard per-reader limit.
     if (layout && pool.can_reuse_cache_backing()) {
-      if (auto *buffer = reuse_backing(*layout, capacity,
-                                       speculative || claimed)) {
+      if (auto *buffer =
+              reuse_backing(*layout, capacity, speculative || claimed)) {
         if (claimed) cache_bytes.fetch_sub(capacity, std::memory_order_relaxed);
         return buffer;
       }
@@ -847,8 +847,7 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
             ailego::BlockEvictionQueue::kProbationPriority))
       workspaces.reclaim();
   }
-  std::shared_ptr<Lease> lease(Segment::ScatterBlock &out,
-                               ScanWorkspace *view,
+  std::shared_ptr<Lease> lease(Segment::ScatterBlock &out, ScanWorkspace *view,
                                Entry *single = nullptr) {
     try {
       auto result = std::dynamic_pointer_cast<Lease>(out.workspace);
@@ -923,9 +922,9 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
       }
       if (item) {
         out.lease = lease(out, nullptr, item);
-        out.spans.push_back(
-            {item->data.load(std::memory_order_relaxed) + (offset - item->offset),
-             len});
+        out.spans.push_back({item->data.load(std::memory_order_relaxed) +
+                                 (offset - item->offset),
+                             len});
         out.size = len;
         return len;
       }
@@ -977,9 +976,9 @@ struct ChunkReadStorage::State : ailego::EvictableBlockOwner,
           out.reset();
           return 0;
         }
-        spans.push_back(
-            {item->data.load(std::memory_order_relaxed) + (begin - item->offset),
-             end - begin});
+        spans.push_back({item->data.load(std::memory_order_relaxed) +
+                             (begin - item->offset),
+                         end - begin});
       } else {
         if (run_first == run_end) run_first = begin;
         run_end = end;
@@ -1231,7 +1230,8 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment {
     auto &pool = Pool::get_instance();
     const size_t room = pool.available() + pool.evictable_cache_used();
     const bool resident = item->refs.load(std::memory_order_acquire) >= 0;
-    if (room >= reserved_bytes && item->allocation_bytes <= room - reserved_bytes &&
+    if (room >= reserved_bytes &&
+        item->allocation_bytes <= room - reserved_bytes &&
         (resident || state_->can_cache_chunk(item->allocation_bytes))) {
       chunk_read_error = IndexError_NoMemory;
       if (read_impl(offset, scan.whole, len, item) == len) {
@@ -1249,9 +1249,8 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment {
     }
 
     // Only the smallest read unit can wait for mandatory admission.
-    size_t n = std::min(
-        preferred_bytes / unit_bytes,
-        std::max(size_t{1}, state_->stream_bytes / unit_bytes));
+    size_t n = std::min(preferred_bytes / unit_bytes,
+                        std::max(size_t{1}, state_->stream_bytes / unit_bytes));
     const auto range = state_->reader.range(item->offset, len);
     auto request = [&](size_t count) {
       // No subrange can start before the aligned list or end past its tail.

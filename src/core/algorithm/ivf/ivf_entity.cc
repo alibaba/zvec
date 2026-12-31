@@ -1081,8 +1081,7 @@ int IVFEntity::search_lists(const IndexDocumentList &centroids,
   return 0;
 }
 
-int IVFEntity::read_list(const InvertedListMeta &list,
-                         RangeScan &scan) const {
+int IVFEntity::read_list(const InvertedListMeta &list, RangeScan &scan) const {
   if (!chunk_reader_ || !list.block_count ||
       meta_.major_order() != IndexMeta::MO_ROW)
     return 0;

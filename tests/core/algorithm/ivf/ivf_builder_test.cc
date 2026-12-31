@@ -516,10 +516,10 @@ TEST_F(IVFBuilderTest, BudgetedSegmentMetadataSurvivesChunkReopen) {
   ASSERT_EQ(0, storage->init({}));
   ASSERT_EQ(0, storage->open(path, false));
   size_t total = 0;
-  for (const auto &id : {IVF_INVERTED_BODY_SEG_ID, IVF_INVERTED_HEADER_SEG_ID,
-                         IVF_INVERTED_META_SEG_ID, IVF_KEYS_SEG_ID,
-                         IVF_MAPPING_SEG_ID, IVF_OFFSETS_SEG_ID,
-                         IVF_CENTROID_SEG_ID}) {
+  for (const auto &id :
+       {IVF_INVERTED_BODY_SEG_ID, IVF_INVERTED_HEADER_SEG_ID,
+        IVF_INVERTED_META_SEG_ID, IVF_KEYS_SEG_ID, IVF_MAPPING_SEG_ID,
+        IVF_OFFSETS_SEG_ID, IVF_CENTROID_SEG_ID}) {
     SCOPED_TRACE(id);
     auto segment = storage->get(id);
     ASSERT_NE(nullptr, segment);

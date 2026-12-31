@@ -449,7 +449,8 @@ class IVFEntity {
   template <bool Filtered>
   int scan_list(size_t inverted_list_id, const void *query,
                 const IndexFilter *filter, uint32_t *scan_count,
-                IndexDocumentHeap *heap, IndexContext::Stats *context_stats) const;
+                IndexDocumentHeap *heap,
+                IndexContext::Stats *context_stats) const;
 
   int read_list(const InvertedListMeta &list, RangeScan &scan) const;
   size_t scan_batch_blocks(const RangeScan &scan) const;

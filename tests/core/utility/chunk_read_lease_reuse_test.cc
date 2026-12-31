@@ -341,13 +341,13 @@ TEST_F(ChunkReadLeaseReuseTest, WholePostingCacheRespectsSharedWatermark) {
   // A list above the former 8 MiB limit is cached on its first read.
   {
     RangeScan scan;
-    ASSERT_EQ(0, reader->open_range(page + 4 * mib, 9 * mib, page, 2 * page,
-                                    scan));
+    ASSERT_EQ(
+        0, reader->open_range(page + 4 * mib, 9 * mib, page, 2 * page, scan));
     ASSERT_NE(nullptr, scan.whole.data());
     EXPECT_GT(storage->stats().cache_bytes, cached);
     const auto calls = storage->stats().io_calls;
-    ASSERT_EQ(0, reader->open_range(page + 4 * mib, 9 * mib, page, 2 * page,
-                                    scan));
+    ASSERT_EQ(
+        0, reader->open_range(page + 4 * mib, 9 * mib, page, 2 * page, scan));
     EXPECT_EQ(calls, storage->stats().io_calls);
   }
   auto &queue = ailego::BlockEvictionQueue::get_instance();
@@ -396,12 +396,12 @@ TEST_F(ChunkReadLeaseReuseTest, At128MiBReplacementAndTemporaryWholeStillWork) {
 TEST_F(ChunkReadLeaseReuseTest, LargePostingRequiresRecentMissAtLocalLimit) {
   const size_t len = (128UL << 20) + page;
   constexpr size_t bypass = 200UL << 20;
-  ASSERT_NO_FATAL_FAILURE(open_large_postings(2 * len + bypass, 384UL << 20,
-                                             192UL << 20));
+  ASSERT_NO_FATAL_FAILURE(
+      open_large_postings(2 * len + bypass, 384UL << 20, 192UL << 20));
   auto reader = std::dynamic_pointer_cast<ChunkReadSegment>(segment);
   ASSERT_TRUE(reader);
-  ASSERT_EQ(0, reader->set_read_chunks(
-                   {{0, len}, {len, len}, {2 * len, bypass}}));
+  ASSERT_EQ(0,
+            reader->set_read_chunks({{0, len}, {len, len}, {2 * len, bypass}}));
   RangeScan scan;
   ASSERT_EQ(0, reader->open_range(0, len, page, 2 * page, scan));
   ASSERT_TRUE(scan.whole.data());
@@ -755,8 +755,8 @@ TEST_F(ChunkReadLeaseReuseTest, ShortPostingFitsOneAlignedPage) {
     const size_t n = length - skip;
     ASSERT_EQ(0, reader->read_stream(scan, offset + skip, n, batch));
     ASSERT_EQ(1u, batch.spans.size());
-    EXPECT_EQ(0, std::memcmp(batch.spans[0].data,
-                             payload.data() + offset + skip, n));
+    EXPECT_EQ(
+        0, std::memcmp(batch.spans[0].data, payload.data() + offset + skip, n));
   }
 }
 
@@ -1030,8 +1030,8 @@ TEST_F(ChunkReadLeaseReuseTest, NestedReadsDoNotBorrowPostingSlots) {
   std::array<char, 32> copied;
   ASSERT_EQ(copied.size(),
             reader->fetch(2 * page, copied.data(), copied.size()));
-  EXPECT_EQ(0, std::memcmp(copied.data(), payload.data() + 2 * page,
-                           copied.size()));
+  EXPECT_EQ(
+      0, std::memcmp(copied.data(), payload.data() + 2 * page, copied.size()));
   EXPECT_EQ(0u, storage->stats().workspace_waits);
   EXPECT_EQ(0u, storage->stats().cache_bytes);
   reader.reset();

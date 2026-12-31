@@ -465,8 +465,7 @@ void IVFSearcherTest::build_single_list(IndexMeta::MajorOrder order,
   prepare_index_holder(0, count);
   IVFBuilder builder;
   ASSERT_EQ(0, builder.init(index_meta_, params_));
-  ASSERT_EQ(0,
-            builder.train(CreateFixedCentroidTrainer(index_meta_, {0.0f})));
+  ASSERT_EQ(0, builder.train(CreateFixedCentroidTrainer(index_meta_, {0.0f})));
   ASSERT_EQ(0, builder.build(threads_, holder_));
   auto dumper = IndexFactory::CreateDumper("FileDumper");
   ASSERT_EQ(0, dumper->create(index_path_));
@@ -1246,7 +1245,7 @@ TEST_F(IVFSearcherTest, UncachedPointReadsReuseOutputBlock) {
   EXPECT_EQ(entity.block_vector_count(), count);
   block.reset();
   EXPECT_NE(nullptr, entity.read_block(0, 64 / entity.block_vector_count(),
-                                      &count, block));
+                                       &count, block));
   EXPECT_EQ(1u, count);
   EXPECT_EQ(0u, storage->stats().workspace_waits);
 
