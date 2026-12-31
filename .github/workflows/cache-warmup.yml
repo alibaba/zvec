@@ -6,8 +6,8 @@ name: Main Cache Warmup (Build Only)
 # The nightly Intel macOS wheel build warms its own caches.
 #
 # Execution strategy:
-# - Daily at 03:17 CST (19:17 UTC): prune superseded main compiler caches first,
-#   even when the build warmup itself is skipped. If a cleanup step fails,
+# - Daily at 03:17 CST (19:17 UTC): prune superseded main compiler and Arrow
+#   caches even when the build warmup itself is skipped. If a cleanup step fails,
 #   subsequent waves are blocked so uploads cannot push cache usage over 10 GB.
 # - Force a full warmup every Monday & Thursday (CST) to stay well within
 #   GitHub's 7-day unused-cache TTL; on other days, run when the previous
@@ -44,7 +44,7 @@ on:
 
 concurrency:
   group: cache-warmup-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -68,13 +68,14 @@ jobs:
           sparse-checkout: |
             .github/scripts
 
-      - name: Prune superseded main compiler caches and check Wave 1 budget
+      - name: Prune superseded main compiler and Arrow caches and check Wave 1 budget
         id: prune
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
           python3 .github/scripts/prune_actions_caches.py
           --group all
+          --prune-stale-arrow
           --plan-next-wave wave1
           --summary
 
