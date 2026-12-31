@@ -30,6 +30,7 @@
 #include "algorithm/hnsw/hnsw_context.h"
 #include "algorithm/hnsw/hnsw_streamer.h"
 #include "tests/test_util.h"
+#include "hnsw_batch_filter_check.h"
 
 namespace {
 
@@ -126,6 +127,9 @@ TEST_P(HnswFp16IndexTest, NativeHalfStorageGraphFilterAndReopen) {
     ASSERT_EQ(0, metric->init(meta, zvec::ailego::Params{}));
     auto one_to_one = metric->distance();
     ASSERT_TRUE(one_to_one);
+    CheckBatchSearchParity(
+        *index, VectorData{DenseVector{inputs[37].data()}},
+        HNSWQueryParamBuilder().with_topk(10).with_ef_search(32).build());
     size_t search_number = 0;
     for (uint32_t query_id : {37U, 913U}) {
       SCOPED_TRACE(query_id);

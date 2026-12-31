@@ -99,6 +99,11 @@ class SegmentImpl : public Segment,
         : delete_store_(delete_store), impl_(impl) {}
 
     bool is_filtered(uint64_t id) const override;
+    bool has_fast_batch_filter() const override {
+      return true;
+    }
+    void is_filtered_batch(const uint64_t *ids, size_t count,
+                           uint8_t *out_filtered) const override;
     bool collect_unfiltered_offsets_bounded(
         uint64_t base_row, size_t count, size_t max_live,
         std::vector<uint32_t> *out_offsets) const override;
@@ -736,6 +741,51 @@ bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
     return true;
   }
   return false;
+}
+
+namespace {
+// Finish mapping a chunk (including releasing any mapping lock) before
+// acquiring the delete bitmap lock. Unknown rows are never excluded.
+template <typename MapRows>
+void FilterDeletedRows(const DeleteStore *store, const uint64_t *ids,
+                       size_t count, uint8_t *out, MapRows map_rows) {
+  std::fill_n(out, count, 0);
+  if (!store || store->empty()) {
+    return;
+  }
+  constexpr size_t kChunk = 64;
+  uint64_t global_ids[kChunk];
+  uint8_t positions[kChunk], deleted[kChunk];
+  for (size_t pos = 0; pos < count; pos += kChunk) {
+    size_t valid = 0;
+    map_rows(ids + pos, std::min(count - pos, kChunk),
+             [&](size_t i, uint64_t global_id) {
+               positions[valid] = i;
+               global_ids[valid++] = global_id;
+             });
+    store->is_deleted_batch(global_ids, valid, deleted);
+    for (size_t i = 0; i < valid; ++i) {
+      out[pos + positions[i]] = deleted[i];
+    }
+  }
+}
+}  // namespace
+
+void SegmentImpl::SegmentIndexFilter::is_filtered_batch(
+    const uint64_t *ids, size_t count, uint8_t *out_filtered) const {
+  auto impl = impl_.lock();
+  FilterDeletedRows(
+      impl ? delete_store_.get() : nullptr, ids, count, out_filtered,
+      [&](const uint64_t *rows, size_t n, auto emit) {
+        std::shared_lock<std::shared_mutex> lock(impl->doc_ids_mtx_);
+        for (size_t i = 0; i < n; ++i) {
+          // Match get_global_doc_id's local ID type.
+          const auto row = static_cast<uint32_t>(rows[i]);
+          if (row < impl->doc_ids_.size()) {
+            emit(i, impl->doc_ids_[row]);
+          }
+        }
+      });
 }
 
 bool SegmentImpl::SegmentIndexFilter::collect_unfiltered_offsets_bounded(
@@ -4501,14 +4551,32 @@ class PersistedDeletionFilter final : public IndexFilter {
   }
 
   bool is_filtered(uint64_t id) const override {
-    if (!delete_store_ || delete_store_->empty()) return false;
-    const auto location = doc_ids_->locate(id);
+    if (!delete_store_ || delete_store_->empty()) {
+      return false;
+    }
+    uint64_t doc_id = 0;
     // An unknown row is not filtered, as with the segment's own filter.
-    if (!location) return false;
-    const auto &span = doc_ids_->spans()[location->chunk_index];
-    const auto doc_id = reinterpret_cast<const uint64_t *>(
-        span.values)[span.offset + location->offset];
+    if (!lookup_global_doc_id(id, &doc_id)) {
+      return false;
+    }
     return delete_store_->is_deleted(doc_id);
+  }
+
+  bool has_fast_batch_filter() const override {
+    return true;
+  }
+
+  void is_filtered_batch(const uint64_t *ids, size_t count,
+                         uint8_t *out_filtered) const override {
+    FilterDeletedRows(delete_store_.get(), ids, count, out_filtered,
+                      [&](const uint64_t *rows, size_t n, auto emit) {
+                        for (size_t i = 0; i < n; ++i) {
+                          uint64_t doc_id = 0;
+                          if (lookup_global_doc_id(rows[i], &doc_id)) {
+                            emit(i, doc_id);
+                          }
+                        }
+                      });
   }
 
   bool collect_unfiltered_offsets_bounded(
@@ -4567,6 +4635,17 @@ class PersistedDeletionFilter final : public IndexFilter {
   }
 
  private:
+  bool lookup_global_doc_id(uint64_t row_id, uint64_t *doc_id) const {
+    const auto location = doc_ids_->locate(row_id);
+    if (!location) {
+      return false;
+    }
+    const auto &span = doc_ids_->spans()[location->chunk_index];
+    *doc_id = reinterpret_cast<const uint64_t *>(
+        span.values)[span.offset + location->offset];
+    return true;
+  }
+
   const ForwardColumn::Ptr doc_ids_;
   const std::shared_ptr<const DeleteStore> delete_store_;
 };
