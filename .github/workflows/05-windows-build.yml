@@ -4,7 +4,12 @@ on:
   workflow_call:
     inputs:
       build_only:
-        description: 'Only compile libraries and tests to warm caches (skip test/example/SDE execution)'
+        description: 'Compile libraries, Python bindings and C++ tests. Skip tests, examples and SDE.'
+        required: false
+        type: boolean
+        default: false
+      build_only_2022:
+        description: 'Skip test suites and examples on windows-2022 while keeping the static AVX and Intel SDE checks.'
         required: false
         type: boolean
         default: false
@@ -21,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       build_only:
-        description: 'Only compile libraries and tests to warm caches (skip test/example/SDE execution)'
+        description: 'Compile libraries, Python bindings and C++ tests. Skip tests, examples and SDE.'
         required: false
         type: boolean
         default: false
@@ -54,6 +59,7 @@ jobs:
         include: ${{ fromJSON(inputs.platform == 'windows-2022' && '[{"platform":"windows-2022","vs_version":"17.0","msvc_arch":"x64","python_version":"3.10"}]' || inputs.platform == 'windows-2025-vs2026' && '[{"platform":"windows-2025-vs2026","vs_version":"18.0","msvc_arch":"x64","python_version":"3.10"}]' || inputs.platform == 'windows-11-vs2026-arm' && '[{"platform":"windows-11-vs2026-arm","vs_version":"18.0","msvc_arch":"arm64","python_version":"3.11"}]' || '[{"platform":"windows-2022","vs_version":"17.0","msvc_arch":"x64","python_version":"3.10"},{"platform":"windows-2025-vs2026","vs_version":"18.0","msvc_arch":"x64","python_version":"3.10"},{"platform":"windows-11-vs2026-arm","vs_version":"18.0","msvc_arch":"arm64","python_version":"3.11"}]') }}
 
     env:
+      RUN_TESTS: ${{ !inputs.build_only && !(inputs.build_only_2022 && matrix.platform == 'windows-2022') }}
       # Use a local disk sccache persisted via a single actions/cache archive
       # instead of SCCACHE_GHA_ENABLED (which creates ~2,000 GHA cache entries
       # per Windows job, thrashing the 10 GB repo quota and adding HTTP latency).
@@ -70,6 +76,16 @@ jobs:
           Get-CimInstance -ClassName Win32_Processor
           & "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -prerelease -format json
         shell: powershell
+
+      - name: Exclude build directories from Windows Defender
+        shell: powershell
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP -ErrorAction Stop
+            Write-Host "Excluded the workspace and runner temp directory from Windows Defender."
+          } catch {
+            Write-Warning "Could not configure Windows Defender exclusions: $_"
+          }
 
       - name: Checkout code
         uses: actions/checkout@v7
@@ -188,7 +204,11 @@ jobs:
           $env:CMAKE_GENERATOR = "Ninja"
           $env:CMAKE_BUILD_PARALLEL_LEVEL = "$env:NPROC"
 
-          $buildBenchmarks = if ("${{ matrix.platform }}" -eq "windows-2022") { "ON" } else { "OFF" }
+          $buildBenchmarks = "${{
+            matrix.platform == 'windows-2022' &&
+            github.event_name != 'pull_request' && github.event_name != 'merge_group' &&
+            !inputs.build_only && 'ON' || 'OFF'
+          }}"
           $arrowDirCMake = $env:ARROW_CACHE_DIR -replace '\\', '/'
 
           # Prefer lld-link on x64 to accelerate linking 265 static test binaries.
@@ -248,6 +268,8 @@ jobs:
         shell: powershell
 
       - name: Check loading and search on CPUs without AVX
+        # Keep SDE on Windows 2022 even when PRs skip its full test suites.
+        # Cache warmups skip both AVX checks.
         if: matrix.platform == 'windows-2022' && !inputs.build_only
         timeout-minutes: 10
         run: |
@@ -296,27 +318,27 @@ jobs:
         shell: powershell
 
       - name: Run C++ Tests
-        if: ${{ !inputs.build_only }}
+        if: env.RUN_TESTS == 'true'
         run: |
           cd "$env:GITHUB_WORKSPACE\build"
           ctest -C Release --output-on-failure --parallel $env:NPROC
         shell: powershell
 
       - name: Show sccache statistics after tests
-        if: always() && !inputs.build_only
+        if: always() && env.RUN_TESTS == 'true'
         continue-on-error: true
         run: sccache --show-stats
         shell: powershell
 
       - name: Run Python Tests
-        if: ${{ !inputs.build_only }}
+        if: env.RUN_TESTS == 'true'
         run: |
           cd "$env:GITHUB_WORKSPACE"
           python -m pytest python/tests/ --basetemp=./.pytest_tmp
         shell: powershell
 
       - name: Run C++ Examples
-        if: ${{ !inputs.build_only }}
+        if: env.RUN_TESTS == 'true'
         run: |
           cd "$env:GITHUB_WORKSPACE\examples\c++"
           mkdir build

@@ -92,6 +92,12 @@ class ProximaEngineHelper {
     if (filter != nullptr) {
       engine_filter->set(
           [filter](uint64_t id) { return filter->is_filtered(id); });
+      if (filter->has_fast_batch_filter()) {
+        engine_filter->set_batch(
+            [filter](const uint64_t *ids, size_t count, uint8_t *out) {
+              filter->is_filtered_batch(ids, count, out);
+            });
+      }
     }
     return engine_filter;
   }

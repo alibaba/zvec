@@ -22,6 +22,7 @@
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/ivf/ivf_builder.h"
 #include "algorithm/ivf/ivf_index_provider.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
@@ -240,6 +241,8 @@ int IVFIndex::open(const std::string &file_path,
   ret = restore_build_pipeline(param_);
   if (ret != 0) return ret;
   std::shared_ptr<BufferedInput> input;
+  const bool target_uses_buffer_pool =
+      storage_options.type == StorageOptions::StorageType::kBufferPool;
   bool budget_doc_cache = false;
   if (!storage_options.create_new) {
     ret = storage->open(next_path, false);
@@ -252,7 +255,7 @@ int IVFIndex::open(const std::string &file_path,
     if (ret != 0) return ret;
     is_trained_ = true;
   } else {
-    if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
+    if (target_uses_buffer_pool &&
         ailego::MemoryLimitPool::get_instance().capacity() != 0) {
       if (!TargetPathExistsForOverwrite(next_path)) {
         input = std::make_shared<BufferedInput>(input_vector_meta_,
@@ -344,7 +347,7 @@ int IVFIndex::train() try {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (buffered_input_) buffered_input_->reset_status();
   if (build_stage_ == BuildStage::kCollecting) {
-    if (!builder_) {
+    if (!builder_ || (storage_ && storage_->name() == "BufferReadStorage")) {
       const int ret = reset_builder();
       if (ret != 0) return ret;
     }
@@ -395,7 +398,18 @@ int IVFIndex::reset_builder() {
     int ret = quantizer->configure(meta, meta.quantizer_params());
     if (ret != 0) return ret;
   }
-  int ret = next_builder->init(meta, proxima_index_params_, quantizer);
+  ailego::Params params = proxima_index_params_;
+  if (storage_ && storage_->name() == "BufferReadStorage" &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+    params.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+    // Training scratch dies before publication. A paged build can still
+    // need its files after FileDumper truncates an existing target.
+    if (!file_path_.empty())
+      params.set(core::CLUSTER_DEFAULT_STORAGE_PATH, file_path_ + ".train");
+    params.set(core::PARAM_IVF_BUILDER_PAGED_BUILD,
+               !TargetPathExistsForOverwrite(file_path_));
+  }
+  int ret = next_builder->init(meta, params, quantizer);
   if (ret != 0) {
     return ret;
   }
@@ -405,24 +419,27 @@ int IVFIndex::reset_builder() {
 
 int IVFIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
-    int ret = PublishDumpedIndex(
-        file_path_, [&](const core::IndexDumper::Pointer &dumper) -> int {
-          int dump_ret = builder_->dump(dumper);
-          if (const int status =
-                  buffered_input_ ? buffered_input_->status() : 0;
-              status != 0) {
-            return status;
-          }
-          if (dump_ret != 0) {
-            return dump_ret;
-          }
-          // Dump converter state (e.g., rotator for INT8+rotate) to dumper
-          if (converter_ && converter_->dump(dumper) != 0) {
-            LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
-            return core::IndexError_Runtime;
-          }
-          return 0;
-        });
+    auto *ivf = dynamic_cast<core::IVFBuilder *>(builder_.get());
+    const bool overwrite = ivf && ivf->budgeted_overwrite();
+    auto write_contents = [&](const core::IndexDumper::Pointer &dumper) -> int {
+      int dump_ret =
+          overwrite ? ivf->dump(dumper, &file_path_) : builder_->dump(dumper);
+      if (const int status = buffered_input_ ? buffered_input_->status() : 0;
+          status != 0) {
+        return status;
+      }
+      if (dump_ret != 0) {
+        return dump_ret;
+      }
+      // Dump converter state (e.g., rotator for INT8+rotate) to dumper
+      if (converter_ && converter_->dump(dumper) != 0) {
+        LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
+        return core::IndexError_Runtime;
+      }
+      return 0;
+    };
+    int ret = overwrite ? WithFileDumper(write_contents)
+                        : PublishDumpedIndex(file_path_, write_contents);
     if (ret != 0) {
       core::ReleaseBuilderDeferredDumpCache(builder_.get());
       return ret;

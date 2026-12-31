@@ -31,7 +31,8 @@ class PagedKmeansWorkspace {
   using Scratch = ailego::BudgetedVector<uint8_t>;
 
   int init(const std::string &path, size_t staged_count, size_t width,
-           size_t priors, size_t shards, size_t accumulator_bytes) {
+           size_t priors, size_t shards, size_t accumulator_bytes,
+           const std::string &default_path = {}) {
     if (!width || !shards) return IndexError_InvalidArgument;
     if (staged_count > SIZE_MAX / width || priors > SIZE_MAX - shards ||
         accumulator_bytes > SIZE_MAX - sizeof(size_t))
@@ -47,8 +48,8 @@ class PagedKmeansWorkspace {
         total <= TemporaryBufferStorage::EstimatedOverheadBytes(total)) {
       resident_.resize(total);
     } else {
-      int ret = TemporaryBufferStorage::CreateWithDefault(path, "zvec-kmeans",
-                                                          total, &storage_);
+      int ret = TemporaryBufferStorage::CreateWithDefault(
+          path.empty() ? default_path : path, "zvec-kmeans", total, &storage_);
       if (ret != 0) return ret;
     }
     source_holder_.reset();

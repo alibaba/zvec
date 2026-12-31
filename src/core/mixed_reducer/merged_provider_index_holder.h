@@ -178,6 +178,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
     uint64_t key_seq_hash_hi{0};
     // Decode with the quantizer (preferred) or the legacy reformer.
     bool need_revert{false};
+    bool allow_ordinal_decode{false};
     bool wide_ordinals{false};
     // True when at least one retained source key exceeds UINT32_MAX, requiring
     // 64-bit entries if this source uses a per-row key table in OrdinalMap.
@@ -246,6 +247,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   size_t count_{0};
   size_t filtered_count_{0};
   bool has_filter_{false};
+  bool requires_sequential_reads_{false};
   bool initialized_{false};
   bool prefer_ordinal_reads_{false};
   bool budget_memory_{true};

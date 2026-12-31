@@ -19,10 +19,12 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <new>
 #include <type_traits>
 #include <vector>
 #include <turbo/algorithm/kmeans.h>
 #include <turbo/norm/normalizer.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_threads.h>
 #include "core/utility/lloyd_status.h"
 #include "pq_quantizer/pq_opq.h"
@@ -218,17 +220,30 @@ struct PqBufferedTraining {
             num, std::make_shared<MatrixStorageSlice>(
                      file, 2 * samples_bytes + offset, bytes));
         {
-          const size_t batch =
+          // Parallel workers compete with cached scratch pages. Only a
+          // single row is required to feed Lloyd, so never wait for a batch.
+          size_t batch =
               TrainingTileRows(num, width * sizeof(T), lanes, 64 * 1024);
-          Workspace rows(batch * width);
+          ailego::OptionalBudgetedVector<T> window;
+          while (batch > 1) {
+            try {
+              window.resize(batch * width);
+              break;
+            } catch (const std::bad_alloc &) {
+              batch /= 2;
+            }
+          }
+          Workspace row;
+          if (batch == 1) row.resize(width);
+          T *rows = batch == 1 ? row.data() : window.data();
           for (size_t first = 0; first < num; first += batch) {
             const size_t count = std::min(batch, num - first);
             int status =
                 file->read(samples_bytes + offset + first * width * sizeof(T),
-                           rows.data(), count * width * sizeof(T));
+                           rows, count * width * sizeof(T));
             if (status != 0) return status;
             for (size_t i = 0; i < count; ++i)
-              algorithm.append(rows.data() + i * width, width);
+              algorithm.append(rows + i * width, width);
             if (algorithm.matrix_status()) return algorithm.matrix_status();
           }
         }

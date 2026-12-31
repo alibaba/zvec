@@ -771,6 +771,10 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
   std::vector<MergedProviderIndexHolder::Source> sources;
   sources.reserve(streamers_.size());
 
+  // Index::merge requires stable inputs through dump and any retry,
+  // regardless of how the caller opened the source.
+  const bool buffered_ivf = prefer_ordinal_input && budget_build_input &&
+                            target_builder_->name() == "IVFBuilder";
   for (size_t i = 0; i < streamers_.size(); ++i) {
     MergedProviderIndexHolder::Source source;
     source.owner = streamers_[i];
@@ -793,6 +797,12 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
             ? source.quantizer->type() != turbo::QuantizeType::kFp32 ||
                   meta.extra_meta_size() != 0
             : source.reformer != nullptr;
+    source.allow_ordinal_decode =
+        source.need_revert && buffered_ivf &&
+        source.owner->name() == "FlatStreamer" && source.quantizer &&
+        (source.quantizer->type() == turbo::QuantizeType::kFp32 ||
+         source.quantizer->type() == turbo::QuantizeType::kFp16 ||
+         source.quantizer->type() == turbo::QuantizeType::kRecord);
     sources.emplace_back(std::move(source));
   }
 

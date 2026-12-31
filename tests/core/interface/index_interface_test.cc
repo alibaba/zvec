@@ -2337,7 +2337,7 @@ TEST(IndexInterface, BufferedDirectBuildRetriesAndAbandonsInput) {
   }
 }
 
-TEST(IndexInterface, IvfDumpRetryRetainsDecodedFlatInput) {
+TEST(IndexInterface, IvfDumpRetryReadsDecodedFlatInSameSession) {
   const auto bp = StorageOptions::StorageType::kBufferPool;
   auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
   const auto old_budget = budget.capacity();
@@ -2345,7 +2345,7 @@ TEST(IndexInterface, IvfDumpRetryRetainsDecodedFlatInput) {
   auto restore = zvec::ailego::ScopeGuard::Make(
       [&] { EXPECT_EQ(0, budget.init(old_budget)); });
 
-  const std::string root = "ivf_retry_writable_flat";
+  const std::string root = "ivf_retry_decoded_flat";
   zvec::test_util::RemoveTestFiles(root);
   auto cleanup = zvec::ailego::ScopeGuard::Make(
       [&] { zvec::test_util::RemoveTestFiles(root); });
@@ -2372,11 +2372,7 @@ TEST(IndexInterface, IvfDumpRetryRetainsDecodedFlatInput) {
   ASSERT_TRUE(std::filesystem::create_directory(target_path));
   auto target = IndexFactory::CreateAndInitIndex(*ivf);
   ASSERT_EQ(0, target->open(target_path, {bp, true}));
-  ASSERT_NE(0, target->merge({source}, {}));
-  // Mutate and append to source; retry must publish the retained decoded input.
-  row.fill(99.0F);
-  ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, 2));
-  ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, 8));
+  ASSERT_EQ(zvec::core::IndexError_CreateFile, target->merge({source}, {}));
   zvec::test_util::RemoveTestFiles(target_path);
   ASSERT_EQ(0, target->train());
   ASSERT_EQ(8u, target->get_doc_count());

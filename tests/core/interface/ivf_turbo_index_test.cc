@@ -39,6 +39,7 @@
 #include "algorithm/ivf/ivf_builder.h"
 #include "algorithm/ivf/ivf_dumper.h"
 #include "algorithm/ivf/ivf_searcher.h"
+#include "algorithm/ivf/ivf_streamer.h"
 #include "interface/indexes/buffered_input.h"
 #include "tests/ailego/buffer/pool_payload_budget.h"
 #include "tests/lloyd_allocation_probe.h"
@@ -1717,7 +1718,7 @@ void RejectCoarseTraining(const Index::Pointer &index, size_t room) {
       pool.capacity() - pool.external_used() - pool.metadata_used();
   ASSERT_GT(headroom, room);
   ailego::MemoryReservation filler;
-  filler.add(headroom - room);
+  ASSERT_NO_THROW(filler.add(headroom - room));
   ASSERT_EQ(core::IndexError_NoMemory, index->train());
   EXPECT_FALSE(index->is_trained());
 }
@@ -1754,8 +1755,31 @@ TEST(IVFTraining, CosineUsesAutomaticBudgetBeforePostingTraining) {
       for (float &v : row) v = value(rng);
       ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
     }
-    ASSERT_NO_FATAL_FAILURE(RejectCoarseTraining(index, 64UL << 10));
-    ASSERT_EQ(0, index->train());
+    // Reclaim input pages before measuring the sub-page budget. Reclaim
+    // can itself grow the eviction queue and change the metadata charge.
+    ASSERT_EQ(0, index->flush());
+    auto &queue = ailego::BlockEvictionQueue::get_instance();
+    for (int i = 0; i < 16 && pool.stats().page_used != 0; ++i) {
+      queue.reclaim_for_allocation(pool.capacity());
+    }
+    ASSERT_EQ(0U, pool.stats().page_used);
+    // A normalized training matrix no longer needs to fit. Force a real
+    // refusal with less than one source page, then retry the same index.
+    ASSERT_NO_FATAL_FAILURE(
+        RejectCoarseTraining(index, ailego::kVectorPageSize / 2));
+    {
+      ailego::MemoryReservation filler;
+      if (!pq) {
+        // Enough for a reader and centroids, below the 163 KiB input.
+        auto &budget = ailego::MemoryLimitPool::get_instance();
+        const size_t room = 128UL << 10;
+        const size_t headroom = budget.capacity() - budget.external_used() -
+                                budget.metadata_used();
+        ASSERT_GT(headroom, room);
+        ASSERT_NO_THROW(filler.add(headroom - room));
+      }
+      ASSERT_EQ(0, index->train());
+    }
     auto query = IVFQueryParamBuilder().with_nprobe(3).with_topk(3).build();
     SearchResult before, after;
     ASSERT_EQ(
@@ -1975,6 +1999,244 @@ TEST(IVFTraining, MipsRetryAfterOverwriteMatchesFreshBuild) {
   }
   ASSERT_EQ(0, retried->close());
   ASSERT_EQ(0, fresh->close());
+}
+
+TEST(IVFPqStorage, NewIndexReusesEncodingWorkspaceUnderTightBudget) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  const std::string path = "ivf_pq_new_workspace.index";
+  test_util::RemoveTestFiles(path);
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  ASSERT_EQ(0, pool.init(32UL << 20));
+
+  constexpr uint32_t dim = 96, rows = 65;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("Cosine", 0, ailego::Params());
+  ailego::Params params;
+  params.set("num_chunk", 8U);
+  params.set("thread_count", 1U);
+  meta.set_quantizer("PqFastQuantizer", 0, params);
+  auto pq = core::IndexFactory::CreateQuantizer(meta.quantizer_name());
+  ASSERT_TRUE(pq);
+  ASSERT_EQ(0, pq->init(meta, params));
+  auto input =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          dim);
+  std::mt19937 rng(1043);
+  std::normal_distribution<float> value;
+  ailego::NumericalVector<float> row(dim);
+  for (uint32_t i = 0; i < rows; ++i) {
+    for (uint32_t j = 0; j < dim; ++j) row[j] = value(rng);
+    input->emplace(i, row);
+  }
+
+  ailego::Params options;
+  options.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  options.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+  core::IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(meta, options, pq));
+  ASSERT_EQ(0, builder.train({}, input));
+  ASSERT_EQ(0, builder.build({}, input));
+  ASSERT_EQ(ailego::AllocationBudget::kWorkspace, pq->memory_policy());
+  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+  ASSERT_TRUE(dumper);
+  ASSERT_EQ(0, dumper->create(path));
+
+  // One cosine scratch row must serve both full blocks and the final tail.
+  const auto scratch = AllocationProbe::Measure<turbo::PqModel::Vector<uint8_t>>(
+      [&](auto &v) { v.resize(dim * sizeof(float)); });
+  AllocationProbe probe{scratch, false, 0};
+  probe.aligned = true;
+  constexpr size_t room = 32UL << 10;
+  ASSERT_GT(pool.available(), room);
+  ailego::MemoryReservation pressure;
+  pressure.add(pool.available() - room);
+  ASSERT_EQ(0, probe.run([&] { return builder.dump(dumper); }));
+  EXPECT_EQ(1, probe.hits.load());
+  EXPECT_EQ(rows, builder.stats().dumped_count());
+  ASSERT_EQ(0, dumper->close());
+}
+
+TEST(IVFPqStorage, OverwriteReservesEncodingWorkspaceBeforeTruncate) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  static constexpr uint32_t dim = 24, rows = 4099;
+  const std::string path = "ivf_pq_overwrite_retry.index";
+  auto contents = [&] {
+    std::ifstream file(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  auto add_rows = [&](const Index::Pointer &index, uint32_t count) {
+    std::mt19937 random(963);
+    std::normal_distribution<float> value;
+    std::array<float, dim> row;
+    for (uint32_t i = 0; i < count; ++i) {
+      for (auto &v : row) v = value(random);
+      ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
+    }
+  };
+  struct Case {
+    const char *name;
+    int bits;
+    bool fast_scan;
+    bool opq;
+    MetricType metric;
+  };
+  for (const auto &item : {
+           Case{"Cosine PQ8", 8, false, false, MetricType::kCosine},
+           Case{"Cosine PQ4", 4, false, false, MetricType::kCosine},
+           Case{"Cosine FastScan", 4, true, false, MetricType::kCosine},
+           Case{"OPQ", 4, false, true, MetricType::kL2sq},
+           Case{"Cosine OPQ", 8, false, true, MetricType::kCosine},
+       }) {
+    SCOPED_TRACE(item.name);
+    test_util::RemoveTestFiles(path);
+    auto cleanup =
+        ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+    PqQuantizerParam pq(6, item.bits, item.opq);
+    pq.fast_scan = item.fast_scan;
+    pq.opq_iter = pq.opq_pq_iter = 1;
+    auto params = IVFIndexParamBuilder()
+                      .with_dimension(dim)
+                      .with_data_type(DataType::DT_FP32)
+                      .with_metric_type(item.metric)
+                      .with_n_list(1)
+                      .with_n_iters(1)
+                      .with_quantizer_param(pq)
+                      .build();
+    auto seed = IndexFactory::CreateAndInitIndex(*params);
+    ASSERT_TRUE(seed);
+    ASSERT_EQ(0, seed->open(path, {mmap, true}));
+    ASSERT_NO_FATAL_FAILURE(add_rows(seed, kPqCount));
+    ASSERT_EQ(0, seed->train());
+    auto quantizer = std::static_pointer_cast<core::IVFStreamer>(
+                         seed->index_searcher())->quantizer();
+    ASSERT_TRUE(quantizer);
+    ASSERT_EQ(0, seed->close());
+    const auto original = contents();
+    ASSERT_FALSE(original.empty());
+
+    auto target = IndexFactory::CreateAndInitIndex(*params);
+    ASSERT_TRUE(target);
+    ASSERT_EQ(0, target->open(path, {bp, true}));
+    ASSERT_NO_FATAL_FAILURE(add_rows(target, rows));
+    // The first record table holds labels. Reject the second (dump keys)
+    // to isolate the completed build from training's higher memory peak.
+    using Records = ailego::BudgetedVector<core::IVFBuildRecords::Record>;
+    AllocationProbe stop{AllocationProbe::Measure<Records>(
+                             [&](auto &v) { v.resize(rows); }),
+                         false, 2};
+    stop.aligned = true;
+    ASSERT_EQ(core::IndexError_NoMemory,
+              stop.run([&] { return target->train(); }));
+    ASSERT_EQ(2, stop.hits.load());
+    ASSERT_TRUE(original == contents());
+    {
+      // Measure actual charges, including allocator headers and packing.
+      // For Cosine + OPQ allow one input copy but no rotation buffer.
+      ailego::MemoryReservation pressure;
+      {
+        core::IVFDumper buffers(quantizer->meta(), nullptr, 1, 32, quantizer,
+                                true, rows);
+        ASSERT_EQ(0, buffers.reserve_keys(rows, {}));
+        buffers.prepare_overwrite(rows, 0);
+        ailego::BudgetedVector<char> code(
+            quantizer->quantized_datapoint_vector_length());
+        ailego::BudgetedVector<float> input;
+        if (item.opq && item.metric == MetricType::kCosine) input.resize(dim);
+        pressure.add(pool.capacity() - pool.used());
+      }
+      EXPECT_EQ(core::IndexError_NoMemory, target->train());
+      EXPECT_TRUE(original == contents());
+    }
+    auto reader = IndexFactory::CreateAndInitIndex(*params);
+    ASSERT_TRUE(reader);
+    const int status = reader->open(path, {mmap, false, true});
+    EXPECT_EQ(0, status);
+    if (status == 0) {
+      EXPECT_EQ(kPqCount, reader->get_doc_count());
+      ASSERT_EQ(0, reader->close());
+    }
+    ASSERT_EQ(0, target->train());
+    EXPECT_EQ(rows, target->get_doc_count());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, reader->open(path, {bp, false, true}));
+    EXPECT_EQ(rows, reader->get_doc_count());
+    ASSERT_EQ(0, reader->close());
+  }
+}
+
+TEST(IVFPqStorage, LabelAllocationFailureReleasesEarlyCodebook) {
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  const std::string path = "ivf_pq_label_retry.index";
+  test_util::RemoveTestFiles(path);
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  ASSERT_EQ(0, pool.init(8UL << 20));
+
+  constexpr uint32_t dim = 256, count = 641;
+  constexpr auto storage = StorageOptions::StorageType::kBufferPool;
+  PqQuantizerParam pq(2, 8, false);
+  pq.fast_scan = false;
+  auto params = IVFIndexParamBuilder()
+                    .with_dimension(dim)
+                    .with_data_type(DataType::DT_FP32)
+                    .with_metric_type(MetricType::kL2sq)
+                    .with_n_list(1)
+                    .with_n_iters(1)
+                    .with_quantizer_param(pq)
+                    .build();
+  auto index = IndexFactory::CreateAndInitIndex(*params);
+  ASSERT_TRUE(index);
+  ASSERT_EQ(0, index->open(path, {storage, true}));
+  for (uint32_t i = 0; i < count; ++i) {
+    float row[dim];
+    for (uint32_t j = 0; j < dim; ++j)
+      row[j] = static_cast<float>((i * 13 + j * 7) % 1009) * 0.0005f;
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row}}, i));
+  }
+
+  // Skip BufferedInput's ordinal table when its entries match the label
+  // record size. Only reject the labels, after PQ has published its model.
+  using Record = core::IVFBuildRecords::Record;
+  using Ordinal = std::pair<uint32_t, size_t>;
+  constexpr int label_hit = sizeof(Ordinal) == sizeof(Record) ? 2 : 1;
+  using Records = ailego::BudgetedVector<Record>;
+  const auto bytes =
+      AllocationProbe::Measure<Records>([&](auto &v) { v.resize(count); });
+  AllocationProbe fault{bytes, false, label_hit};
+  fault.aligned = true;
+  const size_t before = pool.external_used();
+  ASSERT_EQ(core::IndexError_NoMemory,
+            fault.run([&] { return index->train(); }));
+  ASSERT_EQ(label_hit, fault.hits.load());
+  EXPECT_FALSE(index->is_trained());
+  EXPECT_FALSE(std::ifstream(path).good());
+  // The prepared input and IVF centroids survive, but a full PQ8 codebook
+  // must not overlap the next training attempt.
+  EXPECT_LT(pool.external_used(), before + 256 * dim * sizeof(float));
+
+  ASSERT_EQ(0, index->train());
+  ASSERT_TRUE(index->is_trained());
+  VectorDataBuffer expected, actual;
+  ASSERT_EQ(0, index->fetch(count - 1, &expected));
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, index->open(path, {storage, false}));
+  ASSERT_EQ(0, index->fetch(count - 1, &actual));
+  EXPECT_EQ(std::get<DenseVectorBuffer>(expected.vector_buffer).data,
+            std::get<DenseVectorBuffer>(actual.vector_buffer).data);
+  ASSERT_EQ(0, index->close());
 }
 
 TEST(IVFPqStorage, BufferedOpqRetryAndQueryLifetime) {

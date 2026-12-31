@@ -177,6 +177,7 @@ class KmeansCluster : public WorkspaceCluster, public HolderCluster {
   uint32_t thread_count_{0u};
   bool budget_workspace_{false};
   std::string training_path_;
+  std::string default_path_;
   bool batch_{false};
   bool purge_empty_{false};
 };
@@ -410,6 +411,7 @@ int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
   meta_ = meta;
   budget_workspace_ = false;
   training_path_.clear();
+  default_path_.clear();
   this->update_params(params);
 
   return this->init_seeker();
@@ -626,7 +628,8 @@ int KmeansCluster::train_budgeted(IndexThreads::Pointer threads,
   }
 
   PagedKmeansWorkspace pages;
-  int ret = pages.init(training_path_, staged, width, batch_ ? k : 0, k, sums);
+  int ret = pages.init(training_path_, staged, width, batch_ ? k : 0, k, sums,
+                       default_path_);
   if (ret) return ret;
 
   // 2. Materialize real input access on the single mandatory worker before
@@ -1063,6 +1066,7 @@ void KmeansCluster::update_params(const ailego::Params &params) {
   params.get(KMEANS_CLUSTER_MAX_ITERATIONS, &max_iterations_);
   params.get(CLUSTER_BUDGET_WORKSPACE, &budget_workspace_);
   params.get(CLUSTER_TRAINING_STORAGE_PATH, &training_path_);
+  params.get(CLUSTER_DEFAULT_STORAGE_PATH, &default_path_);
   params.get(KMEANS_CLUSTER_BATCH, &batch_);
   params.get(KMEANS_CLUSTER_PURGE_EMPTY, &purge_empty_);
 }

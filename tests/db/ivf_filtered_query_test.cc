@@ -26,8 +26,7 @@ constexpr uint32_t kDocCount = 2000;
 constexpr uint32_t kDimension = 8;
 constexpr int kCentroidCount = 8;
 
-class IVFFilteredQueryTest
-    : public testing::TestWithParam<std::tuple<bool, QuantizeType>> {
+class IVFCollectionTest : public testing::Test {
  public:
   static void SetUpTestSuite() {
     GlobalConfig::ConfigData config;
@@ -47,6 +46,13 @@ class IVFFilteredQueryTest
     ailego::FileHelper::RemoveDirectory(kCollectionPath);
   }
 
+  Collection::Ptr collection_;
+};
+
+class IVFFilteredQueryTest
+    : public IVFCollectionTest,
+      public testing::WithParamInterface<std::tuple<bool, QuantizeType>> {
+ protected:
   static std::vector<float> Vector(uint32_t id) {
     // Exactly representable in both FP32 and FP16, with no distance ties.
     return std::vector<float>(kDimension, static_cast<float>(id + 1) / 16);
@@ -145,8 +151,6 @@ class IVFFilteredQueryTest
                                          {503, 523, 543, 563, 583}, 1));
     ASSERT_NO_FATAL_FAILURE(expect_query("", {0, 1, 2, 3, 4}));
   }
-
-  Collection::Ptr collection_;
 };
 
 TEST_P(IVFFilteredQueryTest, PreservesFiltersBeforeBuildAfterBuildAndReopen) {
@@ -176,6 +180,83 @@ INSTANTIATE_TEST_SUITE_P(
     StorageAndQuantization, IVFFilteredQueryTest,
     testing::Combine(testing::Bool(), testing::Values(QuantizeType::UNDEFINED,
                                                       QuantizeType::FP16)));
+
+class IVFNullableFlatTest : public IVFCollectionTest,
+                            public testing::WithParamInterface<MetricType> {};
+
+TEST_P(IVFNullableFlatTest, PreservesDocumentIdsAfterCreateIndexAndReopen) {
+  constexpr uint32_t dim = 16, count = 2 * dim, hole = 5;
+  // The positive and negative unit vectors each have a unique top-1 match
+  // for both inner product and cosine.
+  auto vector_for = [=](uint32_t id) {
+    std::vector<float> row(dim);
+    row[id % dim] = id < dim ? 1.f : -1.f;
+    return row;
+  };
+  CollectionSchema schema("nullable_flat");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "embedding", DataType::VECTOR_FP32, dim, true,
+                      std::make_shared<FlatIndexParams>(MetricType::L2)))
+                  .ok());
+  auto created = Collection::CreateAndOpen(kCollectionPath, schema,
+                                           CollectionOptions{false, false});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  collection_ = std::move(created.value());
+  std::vector<Doc> docs(count);
+  for (uint32_t id = 0; id < count; ++id) {
+    docs[id].set_pk("doc_" + std::to_string(id));
+    if (id != hole)
+      ASSERT_TRUE(
+          docs[id].set<std::vector<float>>("embedding", vector_for(id)));
+  }
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+  ASSERT_EQ(count, inserted->size());
+  for (const auto &status : inserted.value())
+    ASSERT_TRUE(status.ok()) << status.message();
+  auto status = collection_->create_index(
+      "embedding", std::make_shared<IVFIndexParams>(GetParam(), 2, 2),
+      CreateIndexOptions{1});
+  ASSERT_TRUE(status.ok()) << status.message();
+
+  for (bool reopen : {false, true}) {
+    SCOPED_TRACE(reopen);
+    if (reopen) {
+      collection_.reset();
+      auto opened =
+          Collection::Open(kCollectionPath, CollectionOptions{true, false});
+      ASSERT_TRUE(opened.has_value()) << opened.error().message();
+      collection_ = std::move(opened.value());
+    }
+    auto stats = collection_->stats();
+    ASSERT_TRUE(stats.has_value()) << stats.error().message();
+    ASSERT_EQ(count, stats->doc_count);
+    ASSERT_FLOAT_EQ(1.0f, stats->index_completeness.at("embedding"));
+    for (uint32_t id = 0; id < count; ++id) {
+      if (id == hole) continue;
+      SCOPED_TRACE(id);
+      const auto row = vector_for(id);
+      SearchQuery query;
+      query.topk_ = 1;
+      query.include_vector_ = true;
+      query.target_.field_name_ = "embedding";
+      query.target_.query_params_ = std::make_shared<IVFQueryParams>(2);
+      query.target_.set_vector(
+          std::string(reinterpret_cast<const char *>(row.data()),
+                      row.size() * sizeof(float)));
+      auto result = collection_->query(query);
+      ASSERT_TRUE(result.has_value()) << result.error().message();
+      ASSERT_EQ(1u, result->size());
+      ASSERT_NE(nullptr, result->front());
+      EXPECT_EQ("doc_" + std::to_string(id), result->front()->pk());
+      EXPECT_EQ(row, result->front()->get<std::vector<float>>("embedding"));
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Buffered, IVFNullableFlatTest,
+                         testing::Values(MetricType::IP, MetricType::COSINE));
 
 }  // namespace
 }  // namespace zvec

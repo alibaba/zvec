@@ -1,4 +1,4 @@
-"""Targeted GitHub Actions compiler cache pruner and wave space planner for ``main``.
+"""Targeted GitHub Actions cache pruner and wave space planner for ``main``.
 
 Keeps only the newest cache entry per known compiler-cache platform prefix on
 ``refs/heads/main`` so nightly warmups never accumulate multi-generation
@@ -9,8 +9,8 @@ the next warmup wave's worst-case upload budget (compiler cap + Arrow + pip
 headroom) so tight-space runs automatically split Wave 1 into per-platform
 batches or defer waves/jobs instead of exceeding GitHub's 10 GiB quota.
 
-Never touches PR caches, ``arrow-*`` caches, or ``pip-*`` / ``setup-python-*``
-caches.
+Only prunes superseded Arrow releases with ``--group all --prune-stale-arrow``.
+Never deletes PR caches or ``pip-*`` / ``setup-python-*`` caches.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -84,6 +85,7 @@ _API_VERSION = "2022-11-28"
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _HTTP_NOT_FOUND = 404
 _MAIN_REF = "refs/heads/main"
+_ARROW_PREFIX_RE = re.compile(r"^(arrow-v\d+-.+?-Release-)")
 _MIB = 1024 * 1024
 _PER_PAGE = 100
 REPO_CACHE_QUOTA_BYTES = 10 * 1024 * _MIB  # GitHub Actions 10 GiB repo limit
@@ -231,6 +233,41 @@ def select_caches_to_delete(
     deleted alongside itself. Within each prefix group, the ``keep`` newest
     entries (by ``created_at``, tie-broken by numeric ``id``) are preserved.
     """
+    return _select_superseded_caches(
+        caches, lambda key: match_prefix(key, prefixes), ref=ref, keep=keep
+    )
+
+
+def select_stale_arrow_caches(
+    caches: list[dict[str, Any]],
+    *,
+    ref: str = _MAIN_REF,
+    keep: int = 1,
+) -> list[dict[str, Any]]:
+    """Keep the most recently used Arrow revisions per release prefix on main.
+
+    A rollback can restore an older revision without changing its creation time.
+    """
+    if ref != _MAIN_REF:
+        return []
+
+    def arrow_prefix(key: str) -> str | None:
+        match = _ARROW_PREFIX_RE.match(key)
+        return match[1] if match else None
+
+    return _select_superseded_caches(
+        caches, arrow_prefix, ref=ref, keep=keep, prefer_last_access=True
+    )
+
+
+def _select_superseded_caches(
+    caches: list[dict[str, Any]],
+    prefix_for_key: Callable[[str], str | None],
+    *,
+    ref: str,
+    keep: int,
+    prefer_last_access: bool = False,
+) -> list[dict[str, Any]]:
     if keep < 1:
         msg = f"keep must be >= 1, got {keep}"
         raise ValueError(msg)
@@ -244,21 +281,19 @@ def select_caches_to_delete(
         if cache_id in seen_ids:
             continue
         seen_ids.add(cache_id)
-        key = str(entry.get("key", ""))
-        prefix = match_prefix(key, prefixes)
+        prefix = prefix_for_key(str(entry.get("key", "")))
         if prefix is not None:
             grouped[prefix].append(entry)
 
+    def recency(entry: dict[str, Any]) -> tuple[datetime, datetime, int]:
+        created = _parse_iso_timestamp(str(entry["created_at"]))
+        accessed = entry.get("last_accessed_at") if prefer_last_access else None
+        primary = _parse_iso_timestamp(str(accessed)) if accessed else created
+        return primary, created, int(entry["id"])
+
     to_delete: list[dict[str, Any]] = []
     for prefix in sorted(grouped):
-        entries = sorted(
-            grouped[prefix],
-            key=lambda e: (
-                _parse_iso_timestamp(str(e["created_at"])),
-                int(e["id"]),
-            ),
-            reverse=True,
-        )
+        entries = sorted(grouped[prefix], key=recency, reverse=True)
         to_delete.extend(entries[keep:])
     return to_delete
 
@@ -606,12 +641,13 @@ def _execute_pruning(
         cache_id = int(entry["id"])
         key = str(entry["key"])
         size_str = format_mib(int(entry.get("size_in_bytes", 0)))
+        # Include projected removals so dry-run plans and summaries agree.
+        removed_ids.add(cache_id)
         if dry_run:
             _emit(f"  [dry-run] would delete id={cache_id} ({size_str}): {key}")
             deleted.append(entry)
             continue
         removed = delete_cache_by_id(repo, cache_id, token)
-        removed_ids.add(cache_id)
         if removed:
             _emit(f"  deleted id={cache_id} ({size_str}): {key}")
             deleted.append(entry)
@@ -656,7 +692,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--keep",
         type=int,
         default=1,
-        help="Number of newest entries to keep per platform prefix (default: 1)",
+        help="Number of entries to keep per platform prefix (default: 1)",
+    )
+    parser.add_argument(
+        "--prune-stale-arrow",
+        action="store_true",
+        help="Also prune superseded Arrow release caches on main (requires --group all)",
     )
     parser.add_argument(
         "--dry-run",
@@ -684,6 +725,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.prune_stale_arrow and args.group != "all":
+        _emit("ERROR: --prune-stale-arrow requires --group all")
+        return 1
 
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", "")
     if not args.repo or not token:
@@ -705,6 +749,10 @@ def main(argv: list[str] | None = None) -> int:
         ref=args.ref,
         keep=args.keep,
     )
+    if args.prune_stale_arrow:
+        to_delete.extend(
+            select_stale_arrow_caches(caches, ref=args.ref, keep=args.keep)
+        )
 
     _emit(
         f"Scanned {len(caches)} active caches in {args.repo}; "
@@ -722,11 +770,8 @@ def main(argv: list[str] | None = None) -> int:
 
     wave_plan: WavePlan | None = None
     if args.plan_next_wave:
-        # In dry-run mode, evaluate next-wave headroom against projected post-prune
-        # usage so feature-branch runs preview the same split/defer decisions as main.
-        projected_ids = {int(e["id"]) for e in to_delete} if dry_run else removed_ids
-        plan_caches = [c for c in caches if int(c["id"]) not in projected_ids]
-        wave_plan = plan_next_wave(args.plan_next_wave, plan_caches)
+        # Feature-branch dry runs preview the same split/defer decisions as main.
+        wave_plan = plan_next_wave(args.plan_next_wave, remaining)
         _emit(
             f"Wave plan for '{wave_plan.target}': mode={wave_plan.mode}, "
             f"used={format_mib(wave_plan.used_bytes)}, "
