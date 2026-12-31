@@ -18,12 +18,15 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <set>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
-#include <gtest/gtest.h>
 #include <ailego/pattern/scope_guard.h>
+#include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_framework.h>
@@ -237,8 +240,14 @@ size_t expected_fetch_buffer_size(const DiskAnnContext &context) {
 
 class DiskAnnSearcherTest : public testing::Test {
  protected:
+  static void SetUpTestSuite();
+  static void TearDownTestSuite();
   void SetUp() override;
   void TearDown() override;
+
+  enum class IndexVariant { kDefault, kTurbo };
+  static constexpr size_t kSharedDocCount = 10000;
+  void prepare_search_index(const std::string &path, IndexVariant variant);
 
   //! Create an initialized turbo quantizer matching the index meta, used by
   //! the *Turbo test variants to inject an externally constructed quantizer
@@ -256,14 +265,40 @@ class DiskAnnSearcherTest : public testing::Test {
     return quantizer;
   }
 
-  static std::string _dir;
-  static shared_ptr<IndexMeta> _index_meta_ptr;
+  std::string _dir;
+  shared_ptr<IndexMeta> _index_meta_ptr;
+
+ private:
+  inline static std::string _suite_dir;
+  void build_search_index(const std::string &path, IndexVariant variant);
 };
 
-std::string DiskAnnSearcherTest::_dir("DiskAnnSearcherTest/");
-shared_ptr<IndexMeta> DiskAnnSearcherTest::_index_meta_ptr;
+void DiskAnnSearcherTest::SetUpTestSuite() {
+  // Concurrent processes and shards may share a working directory.
+  for (size_t i = 0;; ++i) {
+    const auto dir = "DiskAnnSearcherTest." + std::to_string(i);
+    std::error_code ec;
+    if (std::filesystem::create_directory(dir, ec)) {
+      _suite_dir = dir;
+      return;
+    }
+    ASSERT_TRUE(!ec || ec == std::errc::file_exists) << ec.message();
+  }
+}
+
+void DiskAnnSearcherTest::TearDownTestSuite() {
+  if (!_suite_dir.empty()) {
+    std::filesystem::remove_all(_suite_dir);
+    _suite_dir.clear();
+  }
+}
 
 void DiskAnnSearcherTest::SetUp() {
+  ASSERT_FALSE(_suite_dir.empty());
+  _dir = _suite_dir + "/" +
+         testing::UnitTest::GetInstance()->current_test_info()->name();
+  ASSERT_TRUE(std::filesystem::create_directory(_dir));
+
   LoggerBroker::SetLevel(Logger::LEVEL_INFO);
 
   _index_meta_ptr.reset(new (nothrow)
@@ -272,17 +307,19 @@ void DiskAnnSearcherTest::SetUp() {
 }
 
 void DiskAnnSearcherTest::TearDown() {
-  std::filesystem::remove_all(_dir);
+  if (!_dir.empty()) {
+    std::filesystem::remove_all(_dir);
+  }
 }
 
-TEST_F(DiskAnnSearcherTest, TestGeneral) {
+void DiskAnnSearcherTest::build_search_index(const std::string &path,
+                                             IndexVariant variant) {
   IndexBuilder::Pointer builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
   ASSERT_NE(builder, nullptr);
 
   auto holder =
       make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(dim);
-  size_t doc_cnt = 10000UL;
-  for (size_t i = 0; i < doc_cnt; i++) {
+  for (size_t i = 0; i < kSharedDocCount; i++) {
     NumericalVector<float> vec(dim);
     for (size_t j = 0; j < dim; ++j) {
       vec[j] = i;
@@ -297,7 +334,12 @@ TEST_F(DiskAnnSearcherTest, TestGeneral) {
   params.set("zvec.diskann.builder.max_pq_chunk_num", 32);
   params.set("zvec.diskann.builder.threads", 4);
 
-  ASSERT_EQ(0, builder->init(*_index_meta_ptr, params));
+  if (variant == IndexVariant::kTurbo) {
+    ASSERT_EQ(0, builder->init(*_index_meta_ptr, params,
+                               make_turbo_quantizer(*_index_meta_ptr)));
+  } else {
+    ASSERT_EQ(0, builder->init(*_index_meta_ptr, params));
+  }
 
   ASSERT_EQ(0, builder->train(holder));
 
@@ -306,10 +348,38 @@ TEST_F(DiskAnnSearcherTest, TestGeneral) {
   auto dumper = IndexFactory::CreateDumper("FileDumper");
   ASSERT_NE(dumper, nullptr);
 
-  string path = _dir + "/TestGeneral";
   ASSERT_EQ(0, dumper->create(path));
   ASSERT_EQ(0, builder->dump(dumper));
   ASSERT_EQ(0, dumper->close());
+
+  auto &stats = builder->stats();
+  ASSERT_EQ(kSharedDocCount, stats.trained_count());
+  ASSERT_EQ(kSharedDocCount, stats.built_count());
+  ASSERT_EQ(kSharedDocCount, stats.dumped_count());
+  ASSERT_EQ(0UL, stats.discarded_count());
+  ASSERT_GT(stats.trained_costtime(), 0UL);
+  ASSERT_GT(stats.built_costtime(), 0UL);
+}
+
+void DiskAnnSearcherTest::prepare_search_index(const std::string &path,
+                                               IndexVariant variant) {
+  // Build lazily so filtered and shuffled runs need no particular test order.
+  const auto shared =
+      _suite_dir + (variant == IndexVariant::kTurbo ? "/turbo" : "/default");
+  if (!std::filesystem::exists(shared)) {
+    const auto staging = _dir + "/building";
+    build_search_index(staging, variant);
+    ASSERT_FALSE(HasFailure());
+    std::filesystem::rename(staging, shared);
+  }
+
+  // Only share a closed dump. Each test opens its own file and reader handles.
+  ASSERT_TRUE(std::filesystem::copy_file(shared, path));
+}
+
+TEST_F(DiskAnnSearcherTest, TestGeneral) {
+  const string path = _dir + "/index";
+  ASSERT_NO_FATAL_FAILURE(prepare_search_index(path, IndexVariant::kDefault));
 
   // A fetch context now allocates only the sectors required for one node, so
   // the on-disk packing fields must be mutually consistent. Otherwise a
@@ -356,14 +426,6 @@ TEST_F(DiskAnnSearcherTest, TestGeneral) {
     EXPECT_EQ(IndexError_InvalidFormat,
               undersized_indexer.init(malformed_entity, pq_quantizer));
   }
-
-  auto &stats = builder->stats();
-  ASSERT_EQ(doc_cnt, stats.trained_count());
-  ASSERT_EQ(doc_cnt, stats.built_count());
-  ASSERT_EQ(doc_cnt, stats.dumped_count());
-  ASSERT_EQ(0UL, stats.discarded_count());
-  ASSERT_GT(stats.trained_costtime(), 0UL);
-  ASSERT_GT(stats.built_costtime(), 0UL);
 
   // test searcher
   IndexSearcher::Pointer searcher =
@@ -535,7 +597,7 @@ TEST_F(DiskAnnSearcherTest, TestGeneral) {
   }
 
   size_t step = 500;
-  for (size_t i = 0; i < doc_cnt; i += step) {
+  for (size_t i = 0; i < kSharedDocCount; i += step) {
     for (size_t j = 0; j < dim; ++j) {
       vec[j] = i + 0.1f;
     }
@@ -562,7 +624,7 @@ TEST_F(DiskAnnSearcherTest, TestGeneral) {
   }
 
   float recall = total_hits * step * step * 1.0f / total_cnts;
-  float topk1_recall = topk1_hits * step * 1.0f / doc_cnt;
+  float topk1_recall = topk1_hits * step * 1.0f / kSharedDocCount;
 
   EXPECT_GT(recall, 0.90f);
   EXPECT_GT(topk1_recall, 0.80f);
@@ -652,48 +714,8 @@ TEST_F(DiskAnnSearcherTest, TestGeneral) {
 }
 
 TEST_F(DiskAnnSearcherTest, TestNodeCache) {
-  IndexBuilder::Pointer builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
-  ASSERT_NE(builder, nullptr);
-
-  auto holder =
-      make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(dim);
-  size_t doc_cnt = 10000UL;
-  for (size_t i = 0; i < doc_cnt; i++) {
-    NumericalVector<float> vec(dim);
-    for (size_t j = 0; j < dim; ++j) {
-      vec[j] = i;
-    }
-    ASSERT_TRUE(holder->emplace(i, vec));
-  }
-
-  Params params;
-
-  params.set("zvec.diskann.builder.max_degree", 32);
-  params.set("zvec.diskann.builder.list_size", 300);
-  params.set("zvec.diskann.builder.max_pq_chunk_num", 32);
-  params.set("zvec.diskann.builder.threads", 4);
-
-  ASSERT_EQ(0, builder->init(*_index_meta_ptr, params));
-
-  ASSERT_EQ(0, builder->train(holder));
-
-  ASSERT_EQ(0, builder->build(holder));
-
-  auto dumper = IndexFactory::CreateDumper("FileDumper");
-  ASSERT_NE(dumper, nullptr);
-
-  string path = _dir + "/TestNodeCache";
-  ASSERT_EQ(0, dumper->create(path));
-  ASSERT_EQ(0, builder->dump(dumper));
-  ASSERT_EQ(0, dumper->close());
-
-  auto &stats = builder->stats();
-  ASSERT_EQ(doc_cnt, stats.trained_count());
-  ASSERT_EQ(doc_cnt, stats.built_count());
-  ASSERT_EQ(doc_cnt, stats.dumped_count());
-  ASSERT_EQ(0UL, stats.discarded_count());
-  ASSERT_GT(stats.trained_costtime(), 0UL);
-  ASSERT_GT(stats.built_costtime(), 0UL);
+  const string path = _dir + "/index";
+  ASSERT_NO_FATAL_FAILURE(prepare_search_index(path, IndexVariant::kDefault));
 
   // test searcher
   IndexSearcher::Pointer searcher =
@@ -750,7 +772,7 @@ TEST_F(DiskAnnSearcherTest, TestNodeCache) {
   knn_ctx->set_topk(topk);
 
   size_t step = 500;
-  for (size_t i = 0; i < doc_cnt; i += step) {
+  for (size_t i = 0; i < kSharedDocCount; i += step) {
     for (size_t j = 0; j < dim; ++j) {
       vec[j] = i + 0.1f;
     }
@@ -777,55 +799,15 @@ TEST_F(DiskAnnSearcherTest, TestNodeCache) {
   }
 
   float recall = total_hits * step * step * 1.0f / total_cnts;
-  float topk1_recall = topk1_hits * step * 1.0f / doc_cnt;
+  float topk1_recall = topk1_hits * step * 1.0f / kSharedDocCount;
 
   EXPECT_GT(recall, 0.90f);
   EXPECT_GT(topk1_recall, 0.80f);
 }
 
 TEST_F(DiskAnnSearcherTest, TestFilter) {
-  IndexBuilder::Pointer builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
-  ASSERT_NE(builder, nullptr);
-
-  auto holder =
-      make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(dim);
-  size_t doc_cnt = 10000UL;
-  for (size_t i = 0; i < doc_cnt; i++) {
-    NumericalVector<float> vec(dim);
-    for (size_t j = 0; j < dim; ++j) {
-      vec[j] = i;
-    }
-    ASSERT_TRUE(holder->emplace(i, vec));
-  }
-
-  Params params;
-
-  params.set("zvec.diskann.builder.max_degree", 32);
-  params.set("zvec.diskann.builder.list_size", 300);
-  params.set("zvec.diskann.builder.max_pq_chunk_num", 32);
-  params.set("zvec.diskann.builder.threads", 4);
-
-  ASSERT_EQ(0, builder->init(*_index_meta_ptr, params));
-
-  ASSERT_EQ(0, builder->train(holder));
-
-  ASSERT_EQ(0, builder->build(holder));
-
-  auto dumper = IndexFactory::CreateDumper("FileDumper");
-  ASSERT_NE(dumper, nullptr);
-
-  string path = _dir + "/TestFilter";
-  ASSERT_EQ(0, dumper->create(path));
-  ASSERT_EQ(0, builder->dump(dumper));
-  ASSERT_EQ(0, dumper->close());
-
-  auto &stats = builder->stats();
-  ASSERT_EQ(doc_cnt, stats.trained_count());
-  ASSERT_EQ(doc_cnt, stats.built_count());
-  ASSERT_EQ(doc_cnt, stats.dumped_count());
-  ASSERT_EQ(0UL, stats.discarded_count());
-  ASSERT_GT(stats.trained_costtime(), 0UL);
-  ASSERT_GT(stats.built_costtime(), 0UL);
+  const string path = _dir + "/index";
+  ASSERT_NO_FATAL_FAILURE(prepare_search_index(path, IndexVariant::kDefault));
 
   // test searcher
   IndexSearcher::Pointer searcher =
@@ -1591,48 +1573,8 @@ TEST_F(DiskAnnSearcherTest, TestFp16Entrypoint) {
 }
 
 TEST_F(DiskAnnSearcherTest, TestRnnSearch) {
-  IndexBuilder::Pointer builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
-  ASSERT_NE(builder, nullptr);
-
-  auto holder =
-      make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(dim);
-  size_t doc_cnt = 10000UL;
-  for (size_t i = 0; i < doc_cnt; i++) {
-    NumericalVector<float> vec(dim);
-    for (size_t j = 0; j < dim; ++j) {
-      vec[j] = i;
-    }
-    ASSERT_TRUE(holder->emplace(i, vec));
-  }
-
-  Params params;
-
-  params.set("zvec.diskann.builder.max_degree", 32);
-  params.set("zvec.diskann.builder.list_size", 300);
-  params.set("zvec.diskann.builder.max_pq_chunk_num", 32);
-  params.set("zvec.diskann.builder.threads", 4);
-
-  ASSERT_EQ(0, builder->init(*_index_meta_ptr, params));
-
-  ASSERT_EQ(0, builder->train(holder));
-
-  ASSERT_EQ(0, builder->build(holder));
-
-  auto dumper = IndexFactory::CreateDumper("FileDumper");
-  ASSERT_NE(dumper, nullptr);
-
-  string path = _dir + "/TestRnnSearch";
-  ASSERT_EQ(0, dumper->create(path));
-  ASSERT_EQ(0, builder->dump(dumper));
-  ASSERT_EQ(0, dumper->close());
-
-  auto &stats = builder->stats();
-  ASSERT_EQ(doc_cnt, stats.trained_count());
-  ASSERT_EQ(doc_cnt, stats.built_count());
-  ASSERT_EQ(doc_cnt, stats.dumped_count());
-  ASSERT_EQ(0UL, stats.discarded_count());
-  ASSERT_GT(stats.trained_costtime(), 0UL);
-  ASSERT_GT(stats.built_costtime(), 0UL);
+  const string path = _dir + "/index";
+  ASSERT_NO_FATAL_FAILURE(prepare_search_index(path, IndexVariant::kDefault));
 
   // test searcher
   IndexSearcher::Pointer searcher =
@@ -1678,49 +1620,8 @@ TEST_F(DiskAnnSearcherTest, TestRnnSearch) {
 }
 
 TEST_F(DiskAnnSearcherTest, TestGeneralTurbo) {
-  IndexBuilder::Pointer builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
-  ASSERT_NE(builder, nullptr);
-
-  auto holder =
-      make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(dim);
-  size_t doc_cnt = 10000UL;
-  for (size_t i = 0; i < doc_cnt; i++) {
-    NumericalVector<float> vec(dim);
-    for (size_t j = 0; j < dim; ++j) {
-      vec[j] = i;
-    }
-    ASSERT_TRUE(holder->emplace(i, vec));
-  }
-
-  Params params;
-
-  params.set("zvec.diskann.builder.max_degree", 32);
-  params.set("zvec.diskann.builder.list_size", 300);
-  params.set("zvec.diskann.builder.max_pq_chunk_num", 32);
-  params.set("zvec.diskann.builder.threads", 4);
-
-  ASSERT_EQ(0, builder->init(*_index_meta_ptr, params,
-                             make_turbo_quantizer(*_index_meta_ptr)));
-
-  ASSERT_EQ(0, builder->train(holder));
-
-  ASSERT_EQ(0, builder->build(holder));
-
-  auto dumper = IndexFactory::CreateDumper("FileDumper");
-  ASSERT_NE(dumper, nullptr);
-
-  string path = _dir + "/TestGeneralTurbo";
-  ASSERT_EQ(0, dumper->create(path));
-  ASSERT_EQ(0, builder->dump(dumper));
-  ASSERT_EQ(0, dumper->close());
-
-  auto &stats = builder->stats();
-  ASSERT_EQ(doc_cnt, stats.trained_count());
-  ASSERT_EQ(doc_cnt, stats.built_count());
-  ASSERT_EQ(doc_cnt, stats.dumped_count());
-  ASSERT_EQ(0UL, stats.discarded_count());
-  ASSERT_GT(stats.trained_costtime(), 0UL);
-  ASSERT_GT(stats.built_costtime(), 0UL);
+  const string path = _dir + "/index";
+  ASSERT_NO_FATAL_FAILURE(prepare_search_index(path, IndexVariant::kTurbo));
 
   // test searcher with an externally injected turbo quantizer
   IndexSearcher::Pointer searcher =
@@ -1803,7 +1704,7 @@ TEST_F(DiskAnnSearcherTest, TestGeneralTurbo) {
   }
 
   size_t step = 500;
-  for (size_t i = 0; i < doc_cnt; i += step) {
+  for (size_t i = 0; i < kSharedDocCount; i += step) {
     for (size_t j = 0; j < dim; ++j) {
       vec[j] = i + 0.1f;
     }
@@ -1829,7 +1730,7 @@ TEST_F(DiskAnnSearcherTest, TestGeneralTurbo) {
   }
 
   float recall = total_hits * step * step * 1.0f / total_cnts;
-  float topk1_recall = topk1_hits * step * 1.0f / doc_cnt;
+  float topk1_recall = topk1_hits * step * 1.0f / kSharedDocCount;
 
   EXPECT_GT(recall, 0.90f);
   EXPECT_GT(topk1_recall, 0.80f);
@@ -1920,49 +1821,8 @@ TEST_F(DiskAnnSearcherTest, TestGeneralTurbo) {
 }
 
 TEST_F(DiskAnnSearcherTest, TestNodeCacheTurbo) {
-  IndexBuilder::Pointer builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
-  ASSERT_NE(builder, nullptr);
-
-  auto holder =
-      make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(dim);
-  size_t doc_cnt = 10000UL;
-  for (size_t i = 0; i < doc_cnt; i++) {
-    NumericalVector<float> vec(dim);
-    for (size_t j = 0; j < dim; ++j) {
-      vec[j] = i;
-    }
-    ASSERT_TRUE(holder->emplace(i, vec));
-  }
-
-  Params params;
-
-  params.set("zvec.diskann.builder.max_degree", 32);
-  params.set("zvec.diskann.builder.list_size", 300);
-  params.set("zvec.diskann.builder.max_pq_chunk_num", 32);
-  params.set("zvec.diskann.builder.threads", 4);
-
-  ASSERT_EQ(0, builder->init(*_index_meta_ptr, params,
-                             make_turbo_quantizer(*_index_meta_ptr)));
-
-  ASSERT_EQ(0, builder->train(holder));
-
-  ASSERT_EQ(0, builder->build(holder));
-
-  auto dumper = IndexFactory::CreateDumper("FileDumper");
-  ASSERT_NE(dumper, nullptr);
-
-  string path = _dir + "/TestNodeCacheTurbo";
-  ASSERT_EQ(0, dumper->create(path));
-  ASSERT_EQ(0, builder->dump(dumper));
-  ASSERT_EQ(0, dumper->close());
-
-  auto &stats = builder->stats();
-  ASSERT_EQ(doc_cnt, stats.trained_count());
-  ASSERT_EQ(doc_cnt, stats.built_count());
-  ASSERT_EQ(doc_cnt, stats.dumped_count());
-  ASSERT_EQ(0UL, stats.discarded_count());
-  ASSERT_GT(stats.trained_costtime(), 0UL);
-  ASSERT_GT(stats.built_costtime(), 0UL);
+  const string path = _dir + "/index";
+  ASSERT_NO_FATAL_FAILURE(prepare_search_index(path, IndexVariant::kTurbo));
 
   // test searcher with an externally injected turbo quantizer
   IndexSearcher::Pointer searcher =
@@ -2001,7 +1861,7 @@ TEST_F(DiskAnnSearcherTest, TestNodeCacheTurbo) {
   knn_ctx->set_topk(topk);
 
   size_t step = 500;
-  for (size_t i = 0; i < doc_cnt; i += step) {
+  for (size_t i = 0; i < kSharedDocCount; i += step) {
     for (size_t j = 0; j < dim; ++j) {
       vec[j] = i + 0.1f;
     }
@@ -2027,56 +1887,15 @@ TEST_F(DiskAnnSearcherTest, TestNodeCacheTurbo) {
   }
 
   float recall = total_hits * step * step * 1.0f / total_cnts;
-  float topk1_recall = topk1_hits * step * 1.0f / doc_cnt;
+  float topk1_recall = topk1_hits * step * 1.0f / kSharedDocCount;
 
   EXPECT_GT(recall, 0.90f);
   EXPECT_GT(topk1_recall, 0.80f);
 }
 
 TEST_F(DiskAnnSearcherTest, TestFilterTurbo) {
-  IndexBuilder::Pointer builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
-  ASSERT_NE(builder, nullptr);
-
-  auto holder =
-      make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(dim);
-  size_t doc_cnt = 10000UL;
-  for (size_t i = 0; i < doc_cnt; i++) {
-    NumericalVector<float> vec(dim);
-    for (size_t j = 0; j < dim; ++j) {
-      vec[j] = i;
-    }
-    ASSERT_TRUE(holder->emplace(i, vec));
-  }
-
-  Params params;
-
-  params.set("zvec.diskann.builder.max_degree", 32);
-  params.set("zvec.diskann.builder.list_size", 300);
-  params.set("zvec.diskann.builder.max_pq_chunk_num", 32);
-  params.set("zvec.diskann.builder.threads", 4);
-
-  ASSERT_EQ(0, builder->init(*_index_meta_ptr, params,
-                             make_turbo_quantizer(*_index_meta_ptr)));
-
-  ASSERT_EQ(0, builder->train(holder));
-
-  ASSERT_EQ(0, builder->build(holder));
-
-  auto dumper = IndexFactory::CreateDumper("FileDumper");
-  ASSERT_NE(dumper, nullptr);
-
-  string path = _dir + "/TestFilterTurbo";
-  ASSERT_EQ(0, dumper->create(path));
-  ASSERT_EQ(0, builder->dump(dumper));
-  ASSERT_EQ(0, dumper->close());
-
-  auto &stats = builder->stats();
-  ASSERT_EQ(doc_cnt, stats.trained_count());
-  ASSERT_EQ(doc_cnt, stats.built_count());
-  ASSERT_EQ(doc_cnt, stats.dumped_count());
-  ASSERT_EQ(0UL, stats.discarded_count());
-  ASSERT_GT(stats.trained_costtime(), 0UL);
-  ASSERT_GT(stats.built_costtime(), 0UL);
+  const string path = _dir + "/index";
+  ASSERT_NO_FATAL_FAILURE(prepare_search_index(path, IndexVariant::kTurbo));
 
   // test searcher with an externally injected turbo quantizer
   IndexSearcher::Pointer searcher =
@@ -2563,49 +2382,8 @@ TEST_F(DiskAnnSearcherTest, TestFp16EntrypointTurbo) {
 }
 
 TEST_F(DiskAnnSearcherTest, TestRnnSearchTurbo) {
-  IndexBuilder::Pointer builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
-  ASSERT_NE(builder, nullptr);
-
-  auto holder =
-      make_shared<MultiPassIndexHolder<IndexMeta::DataType::DT_FP32>>(dim);
-  size_t doc_cnt = 10000UL;
-  for (size_t i = 0; i < doc_cnt; i++) {
-    NumericalVector<float> vec(dim);
-    for (size_t j = 0; j < dim; ++j) {
-      vec[j] = i;
-    }
-    ASSERT_TRUE(holder->emplace(i, vec));
-  }
-
-  Params params;
-
-  params.set("zvec.diskann.builder.max_degree", 32);
-  params.set("zvec.diskann.builder.list_size", 300);
-  params.set("zvec.diskann.builder.max_pq_chunk_num", 32);
-  params.set("zvec.diskann.builder.threads", 4);
-
-  ASSERT_EQ(0, builder->init(*_index_meta_ptr, params,
-                             make_turbo_quantizer(*_index_meta_ptr)));
-
-  ASSERT_EQ(0, builder->train(holder));
-
-  ASSERT_EQ(0, builder->build(holder));
-
-  auto dumper = IndexFactory::CreateDumper("FileDumper");
-  ASSERT_NE(dumper, nullptr);
-
-  string path = _dir + "/TestRnnSearchTurbo";
-  ASSERT_EQ(0, dumper->create(path));
-  ASSERT_EQ(0, builder->dump(dumper));
-  ASSERT_EQ(0, dumper->close());
-
-  auto &stats = builder->stats();
-  ASSERT_EQ(doc_cnt, stats.trained_count());
-  ASSERT_EQ(doc_cnt, stats.built_count());
-  ASSERT_EQ(doc_cnt, stats.dumped_count());
-  ASSERT_EQ(0UL, stats.discarded_count());
-  ASSERT_GT(stats.trained_costtime(), 0UL);
-  ASSERT_GT(stats.built_costtime(), 0UL);
+  const string path = _dir + "/index";
+  ASSERT_NO_FATAL_FAILURE(prepare_search_index(path, IndexVariant::kTurbo));
 
   // test searcher with an externally injected turbo quantizer
   IndexSearcher::Pointer searcher =

@@ -13,9 +13,11 @@
 // limitations under the License.
 #pragma once
 
+#include <limits>
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
+#include <vector>
 #include <roaring.hh>
 #include <roaring64map.hh>
 #include <roaring/roaring.h>
@@ -203,10 +205,61 @@ class ConcurrentRoaringBitmap64 {
   bool contains(size_t pos) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     if (is_32bit_) {
+      // A 32-bit bitmap cannot hold an id above UINT32_MAX; truncating the cast
+      // would alias it to a low id (e.g. (1<<32)+7 -> 7) and report a hit.
+      if (pos > std::numeric_limits<uint32_t>::max()) {
+        return false;
+      }
       return bitmap32_->contains(static_cast<uint32_t>(pos));
     } else {
       return bitmap64_->contains(static_cast<uint64_t>(pos));
     }
+  }
+
+  // Checks membership for `ids[0..count)` under a single shared lock and
+  // writes 1/0 into `out_present[0..count)`. Performs no heap allocation.
+  void contains_batch(const uint64_t *ids, size_t count,
+                      uint8_t *out_present) const {
+    if (count == 0) {
+      return;
+    }
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    if (is_32bit_) {
+      const auto &bm = *bitmap32_;
+      for (size_t i = 0; i < count; ++i) {
+        out_present[i] = (ids[i] <= std::numeric_limits<uint32_t>::max() &&
+                          bm.contains(static_cast<uint32_t>(ids[i])))
+                             ? uint8_t{1}
+                             : uint8_t{0};
+      }
+    } else {
+      const auto &bm = *bitmap64_;
+      for (size_t i = 0; i < count; ++i) {
+        out_present[i] = bm.contains(ids[i]) ? uint8_t{1} : uint8_t{0};
+      }
+    }
+  }
+
+
+  //! Count how many of `ids` are present in this bitmap. Acquires the shared
+  //! lock once for the whole batch instead of once per id.
+  size_t count_present(const std::vector<uint64_t> &ids) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    size_t count = 0;
+    if (is_32bit_) {
+      for (auto id : ids) {
+        // Skip ids a 32-bit bitmap can't hold; casting would truncate them to a
+        // low id and produce a false positive.
+        if (id > std::numeric_limits<uint32_t>::max()) {
+          continue;
+        }
+        if (bitmap32_->contains(static_cast<uint32_t>(id))) ++count;
+      }
+    } else {
+      for (auto id : ids)
+        if (bitmap64_->contains(static_cast<uint64_t>(id))) ++count;
+    }
+    return count;
   }
 
 
@@ -230,6 +283,16 @@ class ConcurrentRoaringBitmap64 {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     uint64_t max_rank{0}, min_rank{0};
     if (is_32bit_) {
+      // A 32-bit bitmap only holds ids in [0, UINT32_MAX]. Clamp the query so
+      // rank() on out-of-range bounds (and the implicit truncation it would do)
+      // can't alias high ids to low ones. Ids > UINT32_MAX are simply absent.
+      const uint64_t kMax32 = std::numeric_limits<uint32_t>::max();
+      if (min_doc_id > kMax32) {
+        return 0;
+      }
+      if (max_doc_id > kMax32) {
+        max_doc_id = kMax32;
+      }
       max_rank = bitmap32_->rank(max_doc_id);
       min_rank = min_doc_id <= 0 ? 0 : bitmap32_->rank(min_doc_id - 1);
     } else {

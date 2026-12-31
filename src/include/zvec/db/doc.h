@@ -107,12 +107,18 @@ class ZVEC_API Doc {
     return op_;
   }
 
+  void reserve_fields(size_t count) {
+    if (count > 0) {
+      fields_.reserve(count);
+    }
+  }
+
   // Set field value
   template <typename T>
   bool set(const std::string &field_name, T value) {
     // TODO: support char*
     static_assert(is_valid_type_v<T>, "Unsupported type");
-    fields_[field_name] = std::move(value);
+    fields_.insert_or_assign(field_name, std::move(value));
     return true;
   }
 

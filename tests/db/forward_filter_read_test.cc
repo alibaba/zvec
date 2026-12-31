@@ -27,13 +27,19 @@
 #include <thread>
 #include <vector>
 #include <arrow/compute/api.h>
+#include <arrow/util/byte_size.h>
 #include <gtest/gtest.h>
 #include <zvec/db/config.h>
 #include "db/common/file_helper.h"
 #include "db/sqlengine/common/util.h"
+#include "db/sqlengine/executor/doc_materializer.h"
+#include "db/sqlengine/executor/group_key_reader.h"
+#include "db/sqlengine/executor/scalar_scan.h"
 #include "db/sqlengine/planner/doc_filter.h"
+#include "db/sqlengine/planner/op_register.h"
 #include "db/sqlengine/planner/ops/contain_op.h"
 #include "index/utils/utils.h"
+#include "sqlengine/mock_segment.h"
 
 namespace zvec::test {
 namespace cp = arrow::compute;
@@ -71,6 +77,64 @@ class CaptureBarrier final : public ailego::Logger {
   size_t entered_{0};
   bool released_{false};
 };
+
+arrow::Status EnsureContainOpRegistered() {
+  static const arrow::Status status = []() {
+    auto init = cp::Initialize();
+    if (!init.ok()) {
+      return init;
+    }
+    auto reg = sqlengine::OpRegister::register_ops();
+    if (reg.ok() || reg.IsKeyError()) {
+      return arrow::Status::OK();
+    }
+    return reg;
+  }();
+  return status;
+}
+
+thread_local std::vector<int64_t> *g_recorded_bf_batch_sizes = nullptr;
+
+arrow::Status RecordBfBatchEval(cp::KernelContext *ctx,
+                                const cp::ExecSpan &batch,
+                                cp::ExecResult *out) {
+  if (g_recorded_bf_batch_sizes) {
+    g_recorded_bf_batch_sizes->push_back(batch.length);
+  }
+  arrow::BooleanBuilder builder(ctx->memory_pool());
+  ARROW_RETURN_NOT_OK(builder.Reserve(batch.length));
+  for (int64_t i = 0; i < batch.length; ++i) {
+    builder.UnsafeAppend((i % 2) == 0);
+  }
+  std::shared_ptr<arrow::Array> arr;
+  ARROW_RETURN_NOT_OK(builder.Finish(&arr));
+  out->value = std::move(arr->data());
+  return arrow::Status::OK();
+}
+
+arrow::Status EnsureTestRecordBfBatchOpRegistered() {
+  static const arrow::Status status = []() {
+    auto init = EnsureContainOpRegistered();
+    if (!init.ok()) {
+      return init;
+    }
+    auto func = std::make_shared<cp::ScalarFunction>(
+        "test_record_bf_batch", cp::Arity::Unary(), cp::FunctionDoc::Empty());
+    for (const auto &type :
+         {arrow::list(arrow::boolean()), arrow::list(arrow::utf8())}) {
+      cp::ScalarKernel kernel({type}, arrow::boolean(), RecordBfBatchEval);
+      kernel.mem_allocation = cp::MemAllocation::NO_PREALLOCATE;
+      kernel.null_handling = cp::NullHandling::COMPUTED_NO_PREALLOCATE;
+      ARROW_RETURN_NOT_OK(func->AddKernel(std::move(kernel)));
+    }
+    auto reg = cp::GetFunctionRegistry()->AddFunction(std::move(func));
+    if (reg.ok() || reg.IsKeyError()) {
+      return arrow::Status::OK();
+    }
+    return reg;
+  }();
+  return status;
+}
 }  // namespace
 
 class ForwardFilterReadTest : public testing::TestWithParam<bool> {
@@ -225,7 +289,8 @@ class ForwardFilterReadTest : public testing::TestWithParam<bool> {
       info->add_forward_filter_schema_ptr(column, field);
     }
     return std::make_unique<sqlengine::DocFilter>(
-        segment_, info, nullptr, std::make_unique<cp::Expression>(expression));
+        segment_, info, std::make_unique<cp::Expression>(expression),
+        sqlengine::ForwardFilterMode::kPerCandidate);
   }
 
   static ForwardReadView::Ptr make_owned_view(TablePtr table) {
@@ -1121,7 +1186,7 @@ TEST_P(ForwardFilterReadTest, ArrowPredicateParityAndGlobalIdDeletes) {
 }
 
 TEST_P(IpcForwardFilterReadTest, ListContainmentFallsBackToArrow) {
-  static const auto registered = sqlengine::ContainOp::register_op();
+  const auto registered = EnsureContainOpRegistered();
   ASSERT_TRUE(registered.ok()) << registered;
   // Row 0 is NULL. The other rows contain {1}, {2}, {3}, or both set members.
   ASSERT_NO_FATAL_FAILURE(create(4));
@@ -1885,20 +1950,18 @@ TEST_P(ForwardFilterReadTest, LiteralPredicatesAreEvaluatedOnBothPaths) {
 }
 
 TEST_P(ForwardFilterReadTest, BitmapRejectsRowsInsertedAfterScan) {
-  namespace ac = arrow::acero;
   ASSERT_NO_FATAL_FAILURE(create(24));
-  auto plan = std::make_unique<ac::Declaration>(
-      "record_batch_reader_source",
-      ac::RecordBatchReaderSourceNodeOptions{segment_->scan({"flag"})});
-  sqlengine::DocFilter candidate(segment_,
-                                 std::make_shared<sqlengine::QueryInfo>(),
-                                 std::move(plan), nullptr);
+  auto info = std::make_shared<sqlengine::QueryInfo>();
+  info->add_forward_filter_schema_ptr("flag", schema_->get_field("flag"));
+  sqlengine::DocFilter candidate(
+      segment_, info, std::make_unique<cp::Expression>(cp::field_ref("flag")),
+      sqlengine::ForwardFilterMode::kPrecomputed);
   ASSERT_TRUE(candidate.compute_filter().ok());
   auto doc = TestHelper::CreateDoc(24, *schema_);
   doc.set<bool>("flag", false);
   ASSERT_TRUE(segment_->insert(doc).ok());
   EXPECT_TRUE(candidate.is_filtered(24));
-  EXPECT_EQ(candidate.read_status().code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_EQ(candidate.callback_error().code(), StatusCode::INTERNAL_ERROR);
 }
 
 TEST_P(IpcForwardFilterReadTest, MissingViewRowFailsRecall) {
@@ -1908,11 +1971,11 @@ TEST_P(IpcForwardFilterReadTest, MissingViewRowFailsRecall) {
   ASSERT_TRUE(candidate->compute_filter().ok());
   ASSERT_TRUE(uses_view(*candidate));
   EXPECT_TRUE(candidate->is_filtered(24));
-  EXPECT_TRUE(candidate->read_status().ok());
+  EXPECT_TRUE(candidate->callback_error().ok());
 
   simulate_missing_view_row(*candidate);
   EXPECT_TRUE(candidate->is_filtered(24));
-  EXPECT_EQ(candidate->read_status().code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_EQ(candidate->callback_error().code(), StatusCode::INTERNAL_ERROR);
 }
 
 TEST_P(ForwardFilterReadTest, ExpressionFailureClearsOnRecompute) {
@@ -1923,11 +1986,11 @@ TEST_P(ForwardFilterReadTest, ExpressionFailureClearsOnRecompute) {
       filter({"i32"}, cp::call("equal", {quotient, cp::literal(int32_t{1})}));
   ASSERT_TRUE(candidate->compute_filter().ok());
   EXPECT_TRUE(candidate->is_filtered(2));
-  EXPECT_EQ(candidate->read_status().code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_EQ(candidate->callback_error().code(), StatusCode::INTERNAL_ERROR);
 
   replace_expression(*candidate, cp::literal(true));
   ASSERT_TRUE(candidate->compute_filter().ok());
-  EXPECT_TRUE(candidate->read_status().ok());
+  EXPECT_TRUE(candidate->callback_error().ok());
   EXPECT_FALSE(candidate->is_filtered(2));
 }
 
@@ -1948,7 +2011,8 @@ TEST_P(ForwardFilterReadTest, SealedDeletionMatchesSegmentFilter) {
     ASSERT_NE(live, nullptr);
     auto filtered = filter({"i32"}, cp::literal(true));
     auto info = std::make_shared<sqlengine::QueryInfo>();
-    sqlengine::DocFilter unfiltered(segment_, info, nullptr, nullptr);
+    sqlengine::DocFilter unfiltered(segment_, info, nullptr,
+                                    sqlengine::ForwardFilterMode::kNone);
     ASSERT_TRUE(filtered->compute_filter().ok());
     ASSERT_TRUE(unfiltered.compute_filter().ok());
     // Sealed IPC replaces the locked segment lookup; Parquet keeps it.
@@ -2000,18 +2064,1280 @@ TEST_P(ForwardFilterReadTest, BindFailureAndUnfilteredDeletionRemainUnchanged) {
   missing_info->add_forward_filter_schema_ptr("missing",
                                               schema_->get_field("i32"));
   auto missing = std::make_unique<sqlengine::DocFilter>(
-      segment_, missing_info, nullptr,
-      std::make_unique<cp::Expression>(cp::literal(true)));
+      segment_, missing_info,
+      std::make_unique<cp::Expression>(cp::literal(true)),
+      sqlengine::ForwardFilterMode::kPerCandidate);
   auto status = missing->compute_filter();
   EXPECT_FALSE(status.ok());
   EXPECT_NE(status.message().find("Prepare forward read failed"),
             std::string::npos);
   EXPECT_TRUE(missing->is_filtered(1));
   auto info = std::make_shared<sqlengine::QueryInfo>();
-  sqlengine::DocFilter unfiltered(segment_, info, nullptr, nullptr);
+  sqlengine::DocFilter unfiltered(segment_, info, nullptr,
+                                  sqlengine::ForwardFilterMode::kNone);
   ASSERT_TRUE(unfiltered.compute_filter().ok());
   EXPECT_FALSE(unfiltered.is_filtered(1));
   EXPECT_TRUE(unfiltered.is_filtered(7));
+}
+
+TEST_P(IpcForwardFilterReadTest, IpcMaterializerRejectsNullSystemColumns) {
+  class ViewSegment : public MockSegment {
+   public:
+    explicit ViewSegment(ForwardReadView::Ptr view) : view_(std::move(view)) {}
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &, bool) override {
+      ForwardReadState st;
+      st.schema = view_->schema();
+      st.num_rows = static_cast<uint64_t>(view_->num_rows());
+      st.view = view_;
+      return st;
+    }
+
+   private:
+    ForwardReadView::Ptr view_;
+  };
+
+  for (bool null_user_id : {true, false}) {
+    SCOPED_TRACE(null_user_id ? "null_user_id" : "null_doc_id");
+    arrow::StringBuilder uid_b;
+    arrow::UInt64Builder did_b;
+    if (null_user_id) {
+      ASSERT_TRUE(uid_b.AppendNull().ok());
+      ASSERT_TRUE(did_b.Append(42).ok());
+    } else {
+      ASSERT_TRUE(uid_b.Append("pk_0").ok());
+      ASSERT_TRUE(did_b.AppendNull().ok());
+    }
+    std::shared_ptr<arrow::Array> uid_arr, did_arr;
+    ASSERT_TRUE(uid_b.Finish(&uid_arr).ok());
+    ASSERT_TRUE(did_b.Finish(&did_arr).ok());
+    auto sch = arrow::schema({arrow::field(USER_ID, arrow::utf8()),
+                              arrow::field(GLOBAL_DOC_ID, arrow::uint64())});
+    auto tbl = arrow::Table::Make(sch, {uid_arr, did_arr}, 1);
+    auto view = make_owned_view(tbl);
+    ASSERT_NE(view, nullptr);
+
+    ViewSegment seg(view);
+    sqlengine::QueryInfo qinfo;
+    qinfo.set_include_doc_id(true);
+    Doc doc;
+    Doc *doc_ptr = &doc;
+    auto st = sqlengine::DocMaterializer::materialize_single_segment(
+        seg, qinfo, {0}, nullptr, &doc_ptr);
+    EXPECT_FALSE(st.ok());
+  }
+}
+
+TEST_P(IpcForwardFilterReadTest, GroupKeyReaderIpcRejectsMismatchedColumnType) {
+  class MismatchedTypeViewSegment : public MockSegment {
+   public:
+    explicit MismatchedTypeViewSegment(ForwardReadView::Ptr view)
+        : view_(std::move(view)) {}
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &, bool) override {
+      ForwardReadState st;
+      st.schema = view_->schema();
+      st.num_rows = static_cast<uint64_t>(view_->num_rows());
+      st.view = view_;
+      return st;
+    }
+
+   private:
+    ForwardReadView::Ptr view_;
+  };
+
+  // Backing IPC ForwardColumn stores INT32 (4 bytes), while query schema asks
+  // for INT64 (8 bytes). GroupKeyReader must reject the mismatch instead of
+  // reading with an 8-byte stride.
+  arrow::Int32Builder b;
+  ASSERT_TRUE(b.Append(123).ok());
+  std::shared_ptr<arrow::Array> arr;
+  ASSERT_TRUE(b.Finish(&arr).ok());
+  auto sch = arrow::schema({arrow::field("grp", arrow::int32())});
+  auto tbl = arrow::Table::Make(sch, {arr}, 1);
+  auto view = make_owned_view(tbl);
+  ASSERT_NE(view, nullptr);
+
+  auto seg = std::make_shared<MismatchedTypeViewSegment>(view);
+  auto schema_field =
+      std::make_shared<FieldSchema>("grp", DataType::INT64, false);
+  auto reader =
+      sqlengine::GroupKeyReader::Create(seg, "grp", schema_field.get());
+  ASSERT_NE(reader, nullptr);
+  EXPECT_FALSE(reader->uses_forward_column());
+  EXPECT_FALSE(reader->error().ok());
+  EXPECT_EQ(reader->read(0), "");
+  EXPECT_FALSE(reader->error().ok());
+}
+
+TEST_P(IpcForwardFilterReadTest,
+       ScalarScanAndDocFilterRejectOutOfRangeInvertedCandidateId) {
+  class OobInvertIndexer : public InvertedColumnIndexer {
+   public:
+    explicit OobInvertIndexer(std::vector<uint32_t> ids)
+        : InvertedColumnIndexer(ctx_), ids_(std::move(ids)) {}
+
+    InvertedSearchResult::Ptr search(const std::string &,
+                                     CompareOp) const override {
+      roaring_bitmap_t *bm = roaring_bitmap_create();
+      for (uint32_t id : ids_) {
+        roaring_bitmap_add(bm, id);
+      }
+      return std::make_shared<InvertedSearchResult>(bm);
+    }
+
+   private:
+    RocksdbContext ctx_;
+    std::vector<uint32_t> ids_;
+  };
+
+  class OobViewSegment : public MockSegment {
+   public:
+    OobViewSegment(TablePtr table, std::vector<uint32_t> inv_ids)
+        : table_(std::move(table)),
+          inv_(std::make_shared<OobInvertIndexer>(std::move(inv_ids))) {}
+
+    const IndexFilter::Ptr get_filter() override {
+      return nullptr;
+    }
+
+    bool zero_doc_count_snapshot{false};
+
+    uint64_t doc_count_snapshot() const override {
+      return zero_doc_count_snapshot
+                 ? 0u
+                 : static_cast<uint64_t>(table_->num_rows());
+    }
+
+    InvertedColumnIndexer::Ptr get_scalar_indexer(
+        const std::string &field_name) const override {
+      return field_name == "tag" ? inv_ : nullptr;
+    }
+
+    RecordBatchReaderPtr scan(
+        const std::vector<std::string> &columns) const override {
+      std::vector<int> col_indices;
+      col_indices.reserve(columns.size());
+      for (const auto &name : columns) {
+        const int idx = table_->schema()->GetFieldIndex(name);
+        if (idx < 0) return nullptr;
+        col_indices.push_back(idx);
+      }
+      auto sub = table_->SelectColumns(col_indices);
+      if (!sub.ok()) return nullptr;
+      return std::make_shared<arrow::TableBatchReader>(sub.MoveValueUnsafe());
+    }
+
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &columns, bool) override {
+      std::vector<int> col_indices;
+      col_indices.reserve(columns.size());
+      for (const auto &name : columns) {
+        const int idx = table_->schema()->GetFieldIndex(name);
+        if (idx < 0) {
+          return arrow::Status::Invalid("Unknown column: ", name);
+        }
+        col_indices.push_back(idx);
+      }
+      ARROW_ASSIGN_OR_RAISE(auto sub, table_->SelectColumns(col_indices));
+      auto projected = make_owned_view(std::move(sub));
+      if (!projected) {
+        return arrow::Status::Invalid("Failed to build projected view");
+      }
+      ForwardReadState st;
+      st.schema = projected->schema();
+      st.num_rows = static_cast<uint64_t>(projected->num_rows());
+      st.view = std::move(projected);
+      return st;
+    }
+
+   private:
+    TablePtr table_;
+    InvertedColumnIndexer::Ptr inv_;
+  };
+
+  // Build a 100-row sealed IPC view so both ScalarScan compiled predicate and
+  // DocFilter's precomputed fast path (inv_count * 8 < total_rows) and early
+  // BF path are exercised.
+  constexpr int kRows = 100;
+  arrow::StringBuilder uid_b;
+  arrow::UInt64Builder did_b;
+  arrow::Int32Builder tag_b;
+  arrow::Int32Builder val_b;
+  for (int i = 0; i < kRows; ++i) {
+    ASSERT_TRUE(uid_b.Append("pk_" + std::to_string(i)).ok());
+    ASSERT_TRUE(did_b.Append(1000ULL + static_cast<uint64_t>(i)).ok());
+    ASSERT_TRUE(tag_b.Append(1).ok());
+    ASSERT_TRUE(val_b.Append(i + 1).ok());
+  }
+  std::shared_ptr<arrow::Array> uid_arr, did_arr, tag_arr, val_arr;
+  ASSERT_TRUE(uid_b.Finish(&uid_arr).ok());
+  ASSERT_TRUE(did_b.Finish(&did_arr).ok());
+  ASSERT_TRUE(tag_b.Finish(&tag_arr).ok());
+  ASSERT_TRUE(val_b.Finish(&val_arr).ok());
+  auto tbl = arrow::Table::Make(
+      arrow::schema({arrow::field(USER_ID, arrow::utf8()),
+                     arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
+                     arrow::field("tag", arrow::int32()),
+                     arrow::field("val", arrow::int32())}),
+      {uid_arr, did_arr, tag_arr, val_arr}, kRows);
+  // Inverted index returns valid row 0 and out-of-range row 150 (>= 100).
+  auto seg =
+      std::make_shared<OobViewSegment>(tbl, std::vector<uint32_t>{0, 150});
+
+  auto schema = std::make_shared<CollectionSchema>("oob_invert_test");
+  ASSERT_TRUE(schema
+                  ->add_field(std::make_shared<FieldSchema>(
+                      "tag", DataType::INT32, false,
+                      std::make_shared<InvertIndexParams>(false)))
+                  .ok());
+  ASSERT_TRUE(schema
+                  ->add_field(std::make_shared<FieldSchema>(
+                      "val", DataType::INT32, false))
+                  .ok());
+
+  auto make_qinfo = [&](bool with_select_val) {
+    auto qinfo = std::make_shared<sqlengine::QueryInfo>();
+    qinfo->set_query_topn(10);
+    qinfo->set_include_doc_id(true);
+    auto inv_cond = std::make_shared<sqlengine::QueryRelNode>();
+    inv_cond->set_op(sqlengine::QueryNodeOp::Q_EQ);
+    auto inv_lhs = std::make_shared<sqlengine::QueryIDNode>("tag");
+    inv_lhs->set_op(sqlengine::QueryNodeOp::Q_ID);
+    auto inv_rhs = std::make_shared<sqlengine::QueryConstantNode>("1");
+    inv_rhs->set_op(sqlengine::QueryNodeOp::Q_INT_VALUE);
+    inv_cond->set_left(inv_lhs);
+    inv_cond->set_right(inv_rhs);
+    qinfo->set_invert_cond(inv_cond);
+
+    auto fwd_cond = std::make_shared<sqlengine::QueryRelNode>();
+    fwd_cond->set_op(sqlengine::QueryNodeOp::Q_GT);
+    auto fwd_lhs = std::make_shared<sqlengine::QueryIDNode>("val");
+    fwd_lhs->set_op(sqlengine::QueryNodeOp::Q_ID);
+    auto fwd_rhs = std::make_shared<sqlengine::QueryConstantNode>("0");
+    fwd_rhs->set_op(sqlengine::QueryNodeOp::Q_INT_VALUE);
+    fwd_cond->set_left(fwd_lhs);
+    fwd_cond->set_right(fwd_rhs);
+    qinfo->set_filter_cond(fwd_cond);
+
+    qinfo->add_forward_filter_schema_ptr("val", schema->get_field("val"));
+    if (with_select_val) {
+      qinfo->add_select_item_schema_ptr("val", schema->get_field("val"));
+    }
+    return qinfo;
+  };
+
+  auto exec_res =
+      sqlengine::ScalarScanExecutor::execute(*schema, {seg}, make_qinfo(true));
+  ASSERT_FALSE(exec_res.has_value());
+  EXPECT_EQ(exec_res.error().code(), StatusCode::INTERNAL_ERROR);
+
+  // delete_by_filter uses execute_doc_ids: must also error instead of silently
+  // returning partial doc IDs.
+  auto ids_res = sqlengine::ScalarScanExecutor::execute_doc_ids(
+      *schema, {seg}, make_qinfo(false));
+  ASSERT_FALSE(ids_res.has_value());
+  EXPECT_EQ(ids_res.error().code(), StatusCode::INTERNAL_ERROR);
+
+  // DocFilter precomputed IPC compiled predicate & early BF paths must also
+  // reject out-of-range inverted candidate IDs.
+  for (float bf_ratio : {-1.0f, 1.0f}) {
+    SCOPED_TRACE(bf_ratio);
+    sqlengine::DocFilter df(seg, make_qinfo(false),
+                            std::make_unique<cp::Expression>(cp::greater(
+                                cp::field_ref("val"), cp::literal(int32_t{0}))),
+                            sqlengine::ForwardFilterMode::kPrecomputed);
+    auto st = df.compute_filter(bf_ratio);
+    ASSERT_FALSE(st.ok());
+    EXPECT_EQ(st.code(), StatusCode::INTERNAL_ERROR);
+  }
+
+  // Pure inverted BF path (no forward filter) must also reject out-of-range
+  // inverted candidate IDs.
+  {
+    auto pure_inv_qinfo = std::make_shared<sqlengine::QueryInfo>();
+    auto inv_cond = std::make_shared<sqlengine::QueryRelNode>();
+    inv_cond->set_op(sqlengine::QueryNodeOp::Q_EQ);
+    auto inv_lhs = std::make_shared<sqlengine::QueryIDNode>("tag");
+    inv_lhs->set_op(sqlengine::QueryNodeOp::Q_ID);
+    auto inv_rhs = std::make_shared<sqlengine::QueryConstantNode>("1");
+    inv_rhs->set_op(sqlengine::QueryNodeOp::Q_INT_VALUE);
+    inv_cond->set_left(inv_lhs);
+    inv_cond->set_right(inv_rhs);
+    pure_inv_qinfo->set_invert_cond(inv_cond);
+    sqlengine::DocFilter df(seg, pure_inv_qinfo, nullptr,
+                            sqlengine::ForwardFilterMode::kNone);
+    auto st = df.compute_filter(/*bf_ratio=*/1.0f);
+    ASSERT_FALSE(st.ok());
+    EXPECT_EQ(st.code(), StatusCode::INTERNAL_ERROR);
+  }
+
+  // Full-bitmap intersection path (high inverted cardinality: inv_count * 8 >=
+  // total_rows -> evaluate_precomputed_via_arrow) must also reject OOB IDs
+  // against the scanned forward row count even when doc_count_snapshot is 0.
+  {
+    std::vector<uint32_t> dense_ids;
+    for (uint32_t i = 0; i < 25; ++i) {
+      dense_ids.push_back(i);
+    }
+    dense_ids.push_back(150);
+    auto dense_seg = std::make_shared<OobViewSegment>(tbl, dense_ids);
+    dense_seg->zero_doc_count_snapshot = true;
+    sqlengine::DocFilter df(dense_seg, make_qinfo(false),
+                            std::make_unique<cp::Expression>(cp::greater(
+                                cp::field_ref("val"), cp::literal(int32_t{0}))),
+                            sqlengine::ForwardFilterMode::kPrecomputed);
+    auto st = df.compute_filter(/*bf_ratio=*/-1.0f);
+    ASSERT_FALSE(st.ok());
+    EXPECT_EQ(st.code(), StatusCode::INTERNAL_ERROR);
+  }
+}
+
+TEST_P(IpcForwardFilterReadTest,
+       EmptyDeleteSealedIpcSkipsDeletionLookupAndObservesLiveDelete) {
+  class CountingFilter : public IndexFilter {
+   public:
+    bool is_filtered(uint64_t id) const override {
+      calls.fetch_add(1, std::memory_order_relaxed);
+      return id == 0;
+    }
+    mutable std::atomic<int> calls{0};
+  };
+
+  class ZeroDeleteViewSegment : public MockSegment {
+   public:
+    explicit ZeroDeleteViewSegment(TablePtr table)
+        : table_(std::move(table)),
+          counting_filter_(std::make_shared<CountingFilter>()) {}
+
+    bool has_deletes{false};
+    mutable std::atomic<int> with_deletion_requests{0};
+
+    const IndexFilter::Ptr get_filter() override {
+      return has_deletes ? counting_filter_ : nullptr;
+    }
+
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &columns, bool with_deletion) override {
+      if (with_deletion) {
+        with_deletion_requests.fetch_add(1, std::memory_order_relaxed);
+      }
+      std::vector<int> col_indices;
+      col_indices.reserve(columns.size());
+      for (const auto &name : columns) {
+        const int idx = table_->schema()->GetFieldIndex(name);
+        if (idx < 0) {
+          return arrow::Status::Invalid("Unknown column: ", name);
+        }
+        col_indices.push_back(idx);
+      }
+      ARROW_ASSIGN_OR_RAISE(auto sub, table_->SelectColumns(col_indices));
+      auto projected = make_owned_view(std::move(sub));
+      if (!projected) {
+        return arrow::Status::Invalid("Failed to build projected view");
+      }
+      ForwardReadState st;
+      st.schema = projected->schema();
+      st.num_rows = static_cast<uint64_t>(projected->num_rows());
+      st.view = std::move(projected);
+      if (with_deletion) {
+        st.deletion_filter = counting_filter_;
+      }
+      return st;
+    }
+
+    int filter_calls() const {
+      return counting_filter_->calls.load(std::memory_order_relaxed);
+    }
+
+   private:
+    TablePtr table_;
+    std::shared_ptr<CountingFilter> counting_filter_;
+  };
+
+  // Part A: ScalarScanExecutor takes the zero-deletion fast path when the
+  // segment has no deletions (never requesting SealedDeletionFilter or calling
+  // is_filtered), and still applies deletion filtering once deletes exist.
+  arrow::StringBuilder uid_b;
+  arrow::UInt64Builder did_b;
+  arrow::Int32Builder val_b;
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(uid_b.Append("pk_" + std::to_string(i)).ok());
+    ASSERT_TRUE(did_b.Append(100ULL + static_cast<uint64_t>(i)).ok());
+    ASSERT_TRUE(val_b.Append(i).ok());
+  }
+  std::shared_ptr<arrow::Array> uid_arr, did_arr, val_arr;
+  ASSERT_TRUE(uid_b.Finish(&uid_arr).ok());
+  ASSERT_TRUE(did_b.Finish(&did_arr).ok());
+  ASSERT_TRUE(val_b.Finish(&val_arr).ok());
+  auto tbl = arrow::Table::Make(
+      arrow::schema({arrow::field(USER_ID, arrow::utf8()),
+                     arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
+                     arrow::field("val", arrow::int32())}),
+      {uid_arr, did_arr, val_arr}, 4);
+  auto seg = std::make_shared<ZeroDeleteViewSegment>(tbl);
+  auto schema = std::make_shared<CollectionSchema>("zero_delete_fast_path");
+  ASSERT_TRUE(schema
+                  ->add_field(std::make_shared<FieldSchema>(
+                      "val", DataType::INT32, false))
+                  .ok());
+
+  auto make_scan_qinfo = [&]() {
+    auto qinfo = std::make_shared<sqlengine::QueryInfo>();
+    qinfo->set_query_topn(4);
+    qinfo->add_select_item_schema_ptr("val", schema->get_field("val"));
+    return qinfo;
+  };
+
+  auto res =
+      sqlengine::ScalarScanExecutor::execute(*schema, {seg}, make_scan_qinfo());
+  ASSERT_TRUE(res.has_value()) << res.error().message();
+  ASSERT_EQ(res.value().size(), 4u);
+  EXPECT_EQ(seg->with_deletion_requests.load(), 0);
+  EXPECT_EQ(seg->filter_calls(), 0);
+
+  seg->has_deletes = true;
+  auto res_del =
+      sqlengine::ScalarScanExecutor::execute(*schema, {seg}, make_scan_qinfo());
+  ASSERT_TRUE(res_del.has_value()) << res_del.error().message();
+  ASSERT_EQ(res_del.value().size(), 3u);
+  EXPECT_GT(seg->with_deletion_requests.load(), 0);
+  EXPECT_GT(seg->filter_calls(), 0);
+  EXPECT_EQ(res_del.value()[0]->pk(), "pk_1");
+
+  // Part B: On a real sealed IPC segment with zero initial deletions,
+  // SealedDeletionFilter short-circuits via DeleteStore::empty() yet still
+  // observes a subsequent live mark_deleted().
+  ASSERT_NO_FATAL_FAILURE(create(16));
+  ASSERT_TRUE(segment_->dump().ok());
+  segment_->remove_writing_forward_block();
+  ASSERT_NO_FATAL_FAILURE(reopen_persisted(false));
+  EXPECT_EQ(segment_->get_filter(), nullptr);
+  auto state = segment_->prepare_forward_read({}, true);
+  ASSERT_TRUE(state.ok());
+  ASSERT_NE(state->deletion_filter, nullptr);
+  EXPECT_FALSE(state->deletion_filter->is_filtered(0));
+  deletes_->mark_deleted(10000);
+  EXPECT_TRUE(state->deletion_filter->is_filtered(0));
+  EXPECT_FALSE(state->deletion_filter->is_filtered(1));
+}
+
+TEST_P(IpcForwardFilterReadTest,
+       BfUncompilableMultiChunkAndWideConcatByteBudget) {
+  const auto reg_s = EnsureContainOpRegistered();
+  ASSERT_TRUE(reg_s.ok()) << reg_s.ToString();
+
+  class RangeInvertIndexer : public InvertedColumnIndexer {
+   public:
+    explicit RangeInvertIndexer(size_t count)
+        : InvertedColumnIndexer(ctx_), count_(count) {}
+
+    InvertedSearchResult::Ptr search(const std::string &,
+                                     CompareOp) const override {
+      roaring_bitmap_t *bm = roaring_bitmap_create();
+      for (size_t i = 0; i < count_; ++i) {
+        roaring_bitmap_add(bm, static_cast<uint32_t>(i));
+      }
+      return std::make_shared<InvertedSearchResult>(bm);
+    }
+
+   private:
+    RocksdbContext ctx_;
+    size_t count_;
+  };
+
+  class MultiChunkViewSegment : public MockSegment {
+   public:
+    MultiChunkViewSegment(TablePtr table, size_t inv_count)
+        : table_(std::move(table)),
+          inv_(std::make_shared<RangeInvertIndexer>(inv_count)) {}
+
+    const IndexFilter::Ptr get_filter() override {
+      return nullptr;
+    }
+
+    uint64_t doc_count_snapshot() const override {
+      return static_cast<uint64_t>(table_->num_rows());
+    }
+
+    InvertedColumnIndexer::Ptr get_scalar_indexer(
+        const std::string &field_name) const override {
+      return field_name == "tag" ? inv_ : nullptr;
+    }
+
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &columns, bool) override {
+      std::vector<int> col_indices;
+      col_indices.reserve(columns.size());
+      for (const auto &name : columns) {
+        const int idx = table_->schema()->GetFieldIndex(name);
+        if (idx < 0) {
+          return arrow::Status::Invalid("Unknown column: ", name);
+        }
+        col_indices.push_back(idx);
+      }
+      ARROW_ASSIGN_OR_RAISE(auto sub, table_->SelectColumns(col_indices));
+      auto view = make_owned_view(std::move(sub));
+      if (!view) {
+        return arrow::Status::Invalid("Failed to build ForwardReadView");
+      }
+      ForwardReadState st;
+      st.schema = view->schema();
+      st.num_rows = static_cast<uint64_t>(view->num_rows());
+      st.view = std::move(view);
+      return st;
+    }
+
+   private:
+    TablePtr table_;
+    InvertedColumnIndexer::Ptr inv_;
+  };
+
+  auto make_bf_qinfo = [](const std::string &fwd_col, DataType fwd_type) {
+    auto qinfo = std::make_shared<sqlengine::QueryInfo>();
+    auto inv_cond = std::make_shared<sqlengine::QueryRelNode>();
+    inv_cond->set_op(sqlengine::QueryNodeOp::Q_EQ);
+    auto lhs = std::make_shared<sqlengine::QueryIDNode>("tag");
+    lhs->set_op(sqlengine::QueryNodeOp::Q_ID);
+    auto rhs = std::make_shared<sqlengine::QueryConstantNode>("1");
+    rhs->set_op(sqlengine::QueryNodeOp::Q_INT_VALUE);
+    inv_cond->set_left(lhs);
+    inv_cond->set_right(rhs);
+    qinfo->set_invert_cond(inv_cond);
+    auto field = std::make_shared<FieldSchema>(fwd_col, fwd_type, false);
+    qinfo->add_forward_filter_schema_ptr(fwd_col, field.get());
+    return std::make_pair(qinfo, field);
+  };
+
+  // Part A: True multi-chunk (4 distinct chunks) ForwardReadView for both
+  // complex LIKE (with '_') and ARRAY_INT32 contain_any (> 16 BF candidates).
+  {
+    constexpr int kChunks = 4;
+    constexpr int kRowsPerChunk = 25;
+    constexpr int kTotal = kChunks * kRowsPerChunk;
+    arrow::ArrayVector text_chunks;
+    arrow::ArrayVector tag_chunks;
+    for (int c = 0; c < kChunks; ++c) {
+      arrow::StringBuilder sb;
+      auto val_builder = std::make_shared<arrow::Int32Builder>();
+      arrow::ListBuilder lb(arrow::default_memory_pool(), val_builder);
+      for (int r = 0; r < kRowsPerChunk; ++r) {
+        const int row = c * kRowsPerChunk + r;
+        const std::string s = (row % 3 == 0 ? "hit_" : "mis_") +
+                              std::to_string(row % 10) + "_end";
+        ASSERT_TRUE(sb.Append(s).ok());
+        ASSERT_TRUE(lb.Append().ok());
+        ASSERT_TRUE(val_builder->Append(row % 5).ok());
+        ASSERT_TRUE(val_builder->Append((row + 2) % 5).ok());
+      }
+      std::shared_ptr<arrow::Array> s_arr, l_arr;
+      ASSERT_TRUE(sb.Finish(&s_arr).ok());
+      ASSERT_TRUE(lb.Finish(&l_arr).ok());
+      text_chunks.push_back(std::move(s_arr));
+      tag_chunks.push_back(std::move(l_arr));
+    }
+    auto tbl = arrow::Table::Make(
+        arrow::schema({arrow::field("text", arrow::utf8()),
+                       arrow::field("tags", arrow::list(arrow::int32()))}),
+        {std::make_shared<arrow::ChunkedArray>(std::move(text_chunks)),
+         std::make_shared<arrow::ChunkedArray>(std::move(tag_chunks))},
+        kTotal);
+    auto full_view = make_owned_view(tbl);
+    ASSERT_NE(full_view, nullptr);
+    ASSERT_EQ(full_view->column(0)->arrays().size(),
+              static_cast<size_t>(kChunks));
+    ASSERT_EQ(full_view->column(1)->arrays().size(),
+              static_cast<size_t>(kChunks));
+
+    auto seg = std::make_shared<MultiChunkViewSegment>(tbl, kTotal);
+
+    // Uncompilable complex LIKE ('hit___end' has '_' wildcard).
+    {
+      auto [qinfo, field_keepalive] = make_bf_qinfo("text", DataType::STRING);
+      auto expr = std::make_unique<cp::Expression>(
+          cp::call("match_like", {cp::field_ref("text")},
+                   cp::MatchSubstringOptions("hit___end")));
+      sqlengine::DocFilter filter(seg, qinfo, std::move(expr),
+                                  sqlengine::ForwardFilterMode::kPrecomputed);
+      ASSERT_TRUE(filter.compute_filter(1.0f).ok());
+      auto bf = filter.get_bf_by_keys_and_update(1.0f);
+      ASSERT_TRUE(bf.has_value());
+      std::vector<uint64_t> expected;
+      for (int i = 0; i < kTotal; ++i) {
+        if (i % 3 == 0) expected.push_back(static_cast<uint64_t>(i));
+      }
+      EXPECT_EQ(*bf, expected);
+    }
+
+    // Uncompilable ARRAY_INT32 contain_any across 4 chunks.
+    {
+      auto [qinfo, field_keepalive] =
+          make_bf_qinfo("tags", DataType::ARRAY_INT32);
+      arrow::Int32Builder vb;
+      ASSERT_TRUE(vb.Append(1).ok());
+      std::shared_ptr<arrow::Array> val_set;
+      ASSERT_TRUE(vb.Finish(&val_set).ok());
+      auto opts = std::make_shared<sqlengine::ContainOp::Options>(
+          sqlengine::ContainOp::Args{std::move(val_set),
+                                     DataType::ARRAY_INT32});
+      auto expr = std::make_unique<cp::Expression>(
+          cp::call("contain_any", {cp::field_ref("tags")}, opts));
+      sqlengine::DocFilter filter(seg, qinfo, std::move(expr),
+                                  sqlengine::ForwardFilterMode::kPrecomputed);
+      ASSERT_TRUE(filter.compute_filter(1.0f).ok());
+      auto bf = filter.get_bf_by_keys_and_update(1.0f);
+      ASSERT_TRUE(bf.has_value());
+      std::vector<uint64_t> expected;
+      for (int i = 0; i < kTotal; ++i) {
+        if ((i % 5) == 1 || ((i + 2) % 5) == 1) {
+          expected.push_back(static_cast<uint64_t>(i));
+        }
+      }
+      EXPECT_EQ(*bf, expected);
+    }
+  }
+
+  // Part B: Virtual >2 GiB cross-chunk STRING candidates (200 shared 16 MiB
+  // chunks = 3,200 rows = 3.2 GiB total, using only 16 MiB RAM). Without
+  // proactive 64 MiB byte-budget splitting, arrow::Concatenate overflows 32-bit
+  // string offsets (> INT32_MAX) and fails with Status::Invalid.
+  {
+    constexpr int kChunks = 200;
+    constexpr int kRowsPerChunk = 16;
+    constexpr int kTotal = kChunks * kRowsPerChunk;
+    const std::string pad(1024 * 1024 - 6, 'x');
+    arrow::StringBuilder sb;
+    for (int r = 0; r < kRowsPerChunk; ++r) {
+      const std::string prefix = (r % 2 == 0 ? "hit_0_" : "mis_0_");
+      ASSERT_TRUE(sb.Append(prefix + pad).ok());
+    }
+    std::shared_ptr<arrow::Array> shared_chunk;
+    ASSERT_TRUE(sb.Finish(&shared_chunk).ok());
+    arrow::ArrayVector chunks(kChunks, shared_chunk);
+    auto tbl = arrow::Table::Make(
+        arrow::schema({arrow::field("payload", arrow::utf8())}),
+        {std::make_shared<arrow::ChunkedArray>(std::move(chunks))}, kTotal);
+    auto full_view = make_owned_view(tbl);
+    ASSERT_NE(full_view, nullptr);
+    ASSERT_EQ(full_view->column(0)->arrays().size(),
+              static_cast<size_t>(kChunks));
+
+    auto seg = std::make_shared<MultiChunkViewSegment>(tbl, kTotal);
+    auto [qinfo, field_keepalive] = make_bf_qinfo("payload", DataType::STRING);
+    auto expr = std::make_unique<cp::Expression>(
+        cp::call("match_like", {cp::field_ref("payload")},
+                 cp::MatchSubstringOptions("hit___%")));
+    sqlengine::DocFilter filter(seg, qinfo, std::move(expr),
+                                sqlengine::ForwardFilterMode::kPrecomputed);
+    auto st = filter.compute_filter(1.0f);
+    ASSERT_TRUE(st.ok()) << st.message();
+    auto bf = filter.get_bf_by_keys_and_update(1.0f);
+    ASSERT_TRUE(bf.has_value());
+    std::vector<uint64_t> expected;
+    expected.reserve(kTotal / 2);
+    for (int i = 0; i < kTotal; i += 2) {
+      expected.push_back(static_cast<uint64_t>(i));
+    }
+    EXPECT_EQ(*bf, expected);
+  }
+
+  // Part C: Virtual >2 GiB cross-chunk nested ARRAY_STRING (List<String>)
+  // candidates (200 shared 16 MiB chunks = 3,200 rows = 3.2 GiB child strings).
+  // Proves nested kOpaque columns enforce pre-Take byte budgets and split
+  // before Take/Concatenate can OOM or overflow 32-bit child offsets.
+  {
+    constexpr int kChunks = 200;
+    constexpr int kRowsPerChunk = 16;
+    constexpr int kTotal = kChunks * kRowsPerChunk;
+    const std::string pad(1024 * 1024 - 6, 'y');
+    const std::string hit_val = "hit_0_" + pad;
+    const std::string mis_val = "mis_0_" + pad;
+    auto val_builder = std::make_shared<arrow::StringBuilder>();
+    arrow::ListBuilder lb(arrow::default_memory_pool(), val_builder);
+    for (int r = 0; r < kRowsPerChunk; ++r) {
+      ASSERT_TRUE(lb.Append().ok());
+      ASSERT_TRUE(val_builder->Append(r % 2 == 0 ? hit_val : mis_val).ok());
+    }
+    std::shared_ptr<arrow::Array> shared_chunk;
+    ASSERT_TRUE(lb.Finish(&shared_chunk).ok());
+    arrow::ArrayVector chunks(kChunks, shared_chunk);
+    auto tbl = arrow::Table::Make(
+        arrow::schema({arrow::field("tags", arrow::list(arrow::utf8()))}),
+        {std::make_shared<arrow::ChunkedArray>(std::move(chunks))}, kTotal);
+    auto seg = std::make_shared<MultiChunkViewSegment>(tbl, kTotal);
+    auto [qinfo, field_keepalive] =
+        make_bf_qinfo("tags", DataType::ARRAY_STRING);
+
+    arrow::StringBuilder vb;
+    ASSERT_TRUE(vb.Append(hit_val).ok());
+    std::shared_ptr<arrow::Array> val_set;
+    ASSERT_TRUE(vb.Finish(&val_set).ok());
+    auto opts = std::make_shared<sqlengine::ContainOp::Options>(
+        sqlengine::ContainOp::Args{std::move(val_set), DataType::ARRAY_STRING});
+    auto expr = std::make_unique<cp::Expression>(
+        cp::call("contain_any", {cp::field_ref("tags")}, opts));
+    sqlengine::DocFilter filter(seg, qinfo, std::move(expr),
+                                sqlengine::ForwardFilterMode::kPrecomputed);
+    auto st = filter.compute_filter(1.0f);
+    ASSERT_TRUE(st.ok()) << st.message();
+    auto bf = filter.get_bf_by_keys_and_update(1.0f);
+    ASSERT_TRUE(bf.has_value());
+    std::vector<uint64_t> expected;
+    expected.reserve(kTotal / 2);
+    for (int i = 0; i < kTotal; i += 2) {
+      expected.push_back(static_cast<uint64_t>(i));
+    }
+    EXPECT_EQ(*bf, expected);
+  }
+
+  // Part D: Multi-column exact-64 MiB exhaustion edge case.
+  // Column 0 (`col_a`) consumes exact 64 MiB (67,108,864 bytes) on n = 64 rows,
+  // leaving remaining_budget == 0 for Column 1 (`col_b`, 64 shared 34 MiB
+  // chunks = 2.176 GiB virtual). Column 1 must still enforce the budget and
+  // split instead of disabling budget checks and overflowing 2 GiB Concatenate.
+  {
+    constexpr int kTotal = 64;
+    constexpr int64_t kExact64MiB = 64LL * 1024 * 1024;
+    constexpr int64_t kOffsetsBytes =
+        (kTotal + 1) * static_cast<int64_t>(sizeof(int32_t));
+    constexpr int64_t kRow0Len = 1024 * 1024 - kOffsetsBytes;
+    constexpr int64_t kOtherLen = 1024 * 1024;
+    const std::string pad0(static_cast<size_t>(kRow0Len - 6), 'a');
+    const std::string pad1(static_cast<size_t>(kOtherLen - 6), 'a');
+    arrow::StringBuilder sb_a;
+    for (int r = 0; r < kTotal; ++r) {
+      const std::string prefix = (r % 2 == 0 ? "hit_0_" : "mis_0_");
+      ASSERT_TRUE(sb_a.Append(prefix + (r == 0 ? pad0 : pad1)).ok());
+    }
+    std::shared_ptr<arrow::Array> col_a_arr;
+    ASSERT_TRUE(sb_a.Finish(&col_a_arr).ok());
+    ASSERT_EQ(arrow::util::TotalBufferSize(*col_a_arr), kExact64MiB);
+
+    arrow::StringBuilder sb_b;
+    const std::string pad_b(34 * 1024 * 1024 - 6, 'b');
+    ASSERT_TRUE(sb_b.Append("hit_0_" + pad_b).ok());
+    std::shared_ptr<arrow::Array> col_b_chunk;
+    ASSERT_TRUE(sb_b.Finish(&col_b_chunk).ok());
+    arrow::ArrayVector col_b_chunks(kTotal, col_b_chunk);
+
+    auto tbl = arrow::Table::Make(
+        arrow::schema({arrow::field("col_a", arrow::utf8()),
+                       arrow::field("col_b", arrow::utf8())}),
+        {std::make_shared<arrow::ChunkedArray>(col_a_arr),
+         std::make_shared<arrow::ChunkedArray>(std::move(col_b_chunks))},
+        kTotal);
+    auto seg = std::make_shared<MultiChunkViewSegment>(tbl, kTotal);
+
+    auto [qinfo, field_a] = make_bf_qinfo("col_a", DataType::STRING);
+    auto field_b =
+        std::make_shared<FieldSchema>("col_b", DataType::STRING, false);
+    qinfo->add_forward_filter_schema_ptr("col_b", field_b.get());
+    auto expr = std::make_unique<cp::Expression>(
+        cp::and_(cp::call("match_like", {cp::field_ref("col_a")},
+                          cp::MatchSubstringOptions("hit___%")),
+                 cp::call("match_like", {cp::field_ref("col_b")},
+                          cp::MatchSubstringOptions("hit___%"))));
+    sqlengine::DocFilter filter(seg, qinfo, std::move(expr),
+                                sqlengine::ForwardFilterMode::kPrecomputed);
+    auto st = filter.compute_filter(1.0f);
+    ASSERT_TRUE(st.ok()) << st.message();
+    auto bf = filter.get_bf_by_keys_and_update(1.0f);
+    ASSERT_TRUE(bf.has_value());
+    std::vector<uint64_t> expected;
+    for (int i = 0; i < kTotal; i += 2) {
+      expected.push_back(static_cast<uint64_t>(i));
+    }
+    EXPECT_EQ(*bf, expected);
+  }
+
+  // Part E: Single-chunk ARRAY_BOOL (64 rows x 1,048,576 bools = 8 MiB
+  // bit-packed payload, 256 MiB temporary int32 child-indices in Arrow
+  // ListTake). Post-Take TotalBufferSize is only 8 MiB (<< 64 MiB), so this
+  // can ONLY split if pre-Take nested estimation includes child-index overhead.
+  {
+    ASSERT_TRUE(EnsureTestRecordBfBatchOpRegistered().ok());
+    constexpr int kRows = 64;
+    constexpr int64_t kBoolsPerRow = 1024 * 1024;
+    constexpr int64_t kTotalBools = static_cast<int64_t>(kRows) * kBoolsPerRow;
+    auto bool_buf_res = arrow::AllocateBuffer((kTotalBools + 7) / 8);
+    ASSERT_TRUE(bool_buf_res.ok());
+    std::memset((*bool_buf_res)->mutable_data(), 0xAA,
+                static_cast<size_t>((*bool_buf_res)->size()));
+    auto bool_arr = std::make_shared<arrow::BooleanArray>(
+        kTotalBools, std::move(*bool_buf_res));
+    auto off_buf_res = arrow::AllocateBuffer(
+        (kRows + 1) * static_cast<int64_t>(sizeof(int32_t)));
+    ASSERT_TRUE(off_buf_res.ok());
+    auto *offsets = reinterpret_cast<int32_t *>((*off_buf_res)->mutable_data());
+    for (int r = 0; r <= kRows; ++r) {
+      offsets[r] = static_cast<int32_t>(r * kBoolsPerRow);
+    }
+    auto list_arr = std::make_shared<arrow::ListArray>(
+        arrow::list(arrow::boolean()), kRows, std::move(*off_buf_res),
+        std::move(bool_arr));
+    auto tbl = arrow::Table::Make(
+        arrow::schema({arrow::field("flags", arrow::list(arrow::boolean()))}),
+        {std::make_shared<arrow::ChunkedArray>(std::move(list_arr))}, kRows);
+    auto seg = std::make_shared<MultiChunkViewSegment>(tbl, kRows);
+    auto [qinfo, field_keepalive] =
+        make_bf_qinfo("flags", DataType::ARRAY_BOOL);
+    auto expr = std::make_unique<cp::Expression>(
+        cp::call("test_record_bf_batch", {cp::field_ref("flags")}));
+
+    std::vector<int64_t> batch_sizes;
+    g_recorded_bf_batch_sizes = &batch_sizes;
+    sqlengine::DocFilter filter(seg, qinfo, std::move(expr),
+                                sqlengine::ForwardFilterMode::kPrecomputed);
+    auto st = filter.compute_filter(1.0f);
+    g_recorded_bf_batch_sizes = nullptr;
+    ASSERT_TRUE(st.ok()) << st.message();
+    ASSERT_GE(batch_sizes.size(), 4u);
+    int64_t total_seen = 0;
+    for (int64_t sz : batch_sizes) {
+      EXPECT_LE(sz, 16)
+          << "Expected pre-Take child-index budget to split ARRAY_BOOL batch";
+      total_seen += sz;
+    }
+    EXPECT_EQ(total_seen, kRows);
+  }
+
+  // Part F: Single-chunk 128 MiB ARRAY_STRING (128 rows x 1 MiB string in ONE
+  // chunk). Proves pre-Take estimation rejects n=128 BEFORE Arrow Take
+  // allocates a 128 MiB throwaway copy (without pre-Take, n=128 allocates
+  // >= 128 MiB before post-Take discards it, pushing total allocations >= 256
+  // MiB instead of ~128 MiB).
+  {
+    ASSERT_TRUE(EnsureTestRecordBfBatchOpRegistered().ok());
+    constexpr int kRows = 128;
+    const std::string payload(1024 * 1024, 'z');
+    auto val_builder = std::make_shared<arrow::StringBuilder>();
+    arrow::ListBuilder lb(arrow::default_memory_pool(), val_builder);
+    for (int r = 0; r < kRows; ++r) {
+      ASSERT_TRUE(lb.Append().ok());
+      ASSERT_TRUE(val_builder->Append(payload).ok());
+    }
+    std::shared_ptr<arrow::Array> single_chunk;
+    ASSERT_TRUE(lb.Finish(&single_chunk).ok());
+    auto tbl = arrow::Table::Make(
+        arrow::schema({arrow::field("tags", arrow::list(arrow::utf8()))}),
+        {std::make_shared<arrow::ChunkedArray>(std::move(single_chunk))},
+        kRows);
+    auto seg = std::make_shared<MultiChunkViewSegment>(tbl, kRows);
+    auto [qinfo, field_keepalive] =
+        make_bf_qinfo("tags", DataType::ARRAY_STRING);
+    auto expr = std::make_unique<cp::Expression>(
+        cp::call("test_record_bf_batch", {cp::field_ref("tags")}));
+
+    std::vector<int64_t> batch_sizes;
+    g_recorded_bf_batch_sizes = &batch_sizes;
+    const int64_t alloc_before =
+        arrow::default_memory_pool()->total_bytes_allocated();
+    sqlengine::DocFilter filter(seg, qinfo, std::move(expr),
+                                sqlengine::ForwardFilterMode::kPrecomputed);
+    auto st = filter.compute_filter(1.0f);
+    const int64_t alloc_after =
+        arrow::default_memory_pool()->total_bytes_allocated();
+    g_recorded_bf_batch_sizes = nullptr;
+    ASSERT_TRUE(st.ok()) << st.message();
+    ASSERT_GE(batch_sizes.size(), 2u);
+    int64_t total_seen = 0;
+    for (int64_t sz : batch_sizes) {
+      EXPECT_LE(sz, 64)
+          << "Expected pre-Take nested budget to split 128 MiB ARRAY_STRING";
+      total_seen += sz;
+    }
+    EXPECT_EQ(total_seen, kRows);
+    EXPECT_LT(alloc_after - alloc_before, 192LL * 1024 * 1024)
+        << "Pre-Take check should avoid allocating a throwaway 128 MiB Take";
+  }
+}
+
+TEST_P(IpcForwardFilterReadTest,
+       SmallTopkRowInterpreterToArrowSimdSwitchAt8192) {
+  ASSERT_TRUE(arrow::compute::Initialize().ok());
+
+  class InstrumentedSealedViewSegment : public MockSegment {
+   public:
+    explicit InstrumentedSealedViewSegment(TablePtr table)
+        : table_(std::move(table)) {}
+
+    mutable std::atomic<int> scan_calls{0};
+
+    const IndexFilter::Ptr get_filter() override {
+      return nullptr;
+    }
+
+    uint64_t doc_count_snapshot() const override {
+      return static_cast<uint64_t>(table_->num_rows());
+    }
+
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &columns, bool) override {
+      std::vector<int> col_indices;
+      col_indices.reserve(columns.size());
+      for (const auto &name : columns) {
+        const int idx = table_->schema()->GetFieldIndex(name);
+        if (idx < 0) {
+          return arrow::Status::Invalid("Unknown column: ", name);
+        }
+        col_indices.push_back(idx);
+      }
+      ARROW_ASSIGN_OR_RAISE(auto sub, table_->SelectColumns(col_indices));
+      auto view = make_owned_view(std::move(sub));
+      if (!view) {
+        return arrow::Status::Invalid("Failed to build ForwardReadView");
+      }
+      ForwardReadState st;
+      st.schema = view->schema();
+      st.num_rows = static_cast<uint64_t>(view->num_rows());
+      st.view = std::move(view);
+      return st;
+    }
+
+    RecordBatchReaderPtr scan(
+        const std::vector<std::string> &columns) const override {
+      scan_calls.fetch_add(1, std::memory_order_relaxed);
+      std::vector<int> col_indices;
+      col_indices.reserve(columns.size());
+      for (const auto &name : columns) {
+        const int idx = table_->schema()->GetFieldIndex(name);
+        if (idx < 0) return nullptr;
+        col_indices.push_back(idx);
+      }
+      auto sub = table_->SelectColumns(col_indices);
+      if (!sub.ok()) return nullptr;
+      auto reader = std::make_shared<arrow::TableBatchReader>(*sub);
+      reader->set_chunksize(4096);
+      return reader;
+    }
+
+   private:
+    TablePtr table_;
+  };
+
+  constexpr int kNumRows = 12000;
+  const std::unordered_set<int> kHitRows{100, 8191, 8192, 8193, 11999};
+  arrow::StringBuilder uid_b;
+  arrow::UInt64Builder did_b;
+  arrow::Int32Builder spec_b;
+  arrow::Int32Builder num_b;
+  for (int i = 0; i < kNumRows; ++i) {
+    ASSERT_TRUE(uid_b.Append("p" + std::to_string(i)).ok());
+    ASSERT_TRUE(did_b.Append(static_cast<uint64_t>(i)).ok());
+    ASSERT_TRUE(spec_b.Append(kHitRows.count(i) ? 1 : 0).ok());
+    ASSERT_TRUE(num_b.Append(i).ok());
+  }
+  std::shared_ptr<arrow::Array> uid_arr, did_arr, spec_arr, num_arr;
+  ASSERT_TRUE(uid_b.Finish(&uid_arr).ok());
+  ASSERT_TRUE(did_b.Finish(&did_arr).ok());
+  ASSERT_TRUE(spec_b.Finish(&spec_arr).ok());
+  ASSERT_TRUE(num_b.Finish(&num_arr).ok());
+  auto tbl = arrow::Table::Make(
+      arrow::schema({arrow::field(USER_ID, arrow::utf8()),
+                     arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
+                     arrow::field("special", arrow::int32()),
+                     arrow::field("row_num", arrow::int32())}),
+      {uid_arr, did_arr, spec_arr, num_arr}, kNumRows);
+  auto seg = std::make_shared<InstrumentedSealedViewSegment>(tbl);
+
+  auto schema = std::make_shared<CollectionSchema>(
+      "probe_switch",
+      std::vector<FieldSchema::Ptr>{
+          std::make_shared<FieldSchema>("special", DataType::INT32, false),
+          std::make_shared<FieldSchema>("row_num", DataType::INT32, false),
+      });
+
+  auto run_topk = [&](int topk) {
+    seg->scan_calls.store(0, std::memory_order_relaxed);
+    auto qinfo = std::make_shared<sqlengine::QueryInfo>();
+    qinfo->set_query_topn(static_cast<size_t>(topk));
+    qinfo->add_select_item_schema_ptr("row_num", schema->get_field("row_num"));
+    qinfo->add_forward_filter_schema_ptr("special",
+                                         schema->get_field("special"));
+    auto cond = std::make_shared<sqlengine::QueryRelNode>();
+    cond->set_op(sqlengine::QueryNodeOp::Q_EQ);
+    auto lhs = std::make_shared<sqlengine::QueryIDNode>("special");
+    lhs->set_op(sqlengine::QueryNodeOp::Q_ID);
+    auto rhs = std::make_shared<sqlengine::QueryConstantNode>("1");
+    rhs->set_op(sqlengine::QueryNodeOp::Q_INT_VALUE);
+    cond->set_left(lhs);
+    cond->set_right(rhs);
+    qinfo->set_filter_cond(cond);
+
+    auto res = sqlengine::ScalarScanExecutor::execute(*schema, {seg}, qinfo);
+    EXPECT_TRUE(res.has_value())
+        << (res.has_value() ? "" : res.error().message());
+    std::vector<int32_t> out;
+    if (res.has_value()) {
+      for (const auto &doc : *res) {
+        out.push_back(doc->get<int32_t>("row_num").value());
+      }
+    }
+    return out;
+  };
+
+  // topk=1 and topk=2 are satisfied wholly within [0, 8192) -> stays in
+  // row_interpreter with 0 calls to segment->scan().
+  EXPECT_EQ(run_topk(1), (std::vector<int32_t>{100}));
+  EXPECT_EQ(seg->scan_calls.load(), 0);
+  EXPECT_EQ(run_topk(2), (std::vector<int32_t>{100, 8191}));
+  EXPECT_EQ(seg->scan_calls.load(), 0);
+
+  // topk=3 and topk=10 cross row 8192 -> switches seamlessly to Arrow SIMD
+  // (scan_calls == 1) with zero skips or duplicates across 8191 -> 8192.
+  EXPECT_EQ(run_topk(3), (std::vector<int32_t>{100, 8191, 8192}));
+  EXPECT_EQ(seg->scan_calls.load(), 1);
+  EXPECT_EQ(run_topk(10), (std::vector<int32_t>{100, 8191, 8192, 8193, 11999}));
+  EXPECT_EQ(seg->scan_calls.load(), 1);
+}
+
+TEST_P(IpcForwardFilterReadTest,
+       ParallelIpcDeleteByFilterCrosses4096FlushBatch) {
+  ASSERT_TRUE(arrow::compute::Initialize().ok());
+
+  class SealedViewDeleteSegment : public MockSegment {
+   public:
+    SealedViewDeleteSegment(size_t total_rows, size_t hit_count,
+                            uint64_t gid_base) {
+      arrow::UInt64Builder gid_b;
+      arrow::Int32Builder tag_b;
+      EXPECT_TRUE(gid_b.Reserve(static_cast<int64_t>(total_rows)).ok());
+      EXPECT_TRUE(tag_b.Reserve(static_cast<int64_t>(total_rows)).ok());
+      for (size_t i = 0; i < total_rows; ++i) {
+        gid_b.UnsafeAppend(gid_base + static_cast<uint64_t>(i));
+        tag_b.UnsafeAppend(i < hit_count ? 1 : 0);
+      }
+      std::shared_ptr<arrow::Array> gid_arr, tag_arr;
+      EXPECT_TRUE(gid_b.Finish(&gid_arr).ok());
+      EXPECT_TRUE(tag_b.Finish(&tag_arr).ok());
+      table_ = arrow::Table::Make(
+          arrow::schema({arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
+                         arrow::field("tag", arrow::int32())}),
+          {std::move(gid_arr), std::move(tag_arr)},
+          static_cast<int64_t>(total_rows));
+    }
+
+    mutable std::atomic<int> gid_materialize_flushes{0};
+
+    const IndexFilter::Ptr get_filter() override {
+      return nullptr;
+    }
+
+    uint64_t doc_count_snapshot() const override {
+      return static_cast<uint64_t>(table_->num_rows());
+    }
+
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &columns, bool) override {
+      if (columns.size() == 1 && columns[0] == GLOBAL_DOC_ID) {
+        gid_materialize_flushes.fetch_add(1, std::memory_order_relaxed);
+      }
+      std::vector<int> col_indices;
+      col_indices.reserve(columns.size());
+      for (const auto &name : columns) {
+        const int idx = table_->schema()->GetFieldIndex(name);
+        if (idx < 0) {
+          return arrow::Status::Invalid("Unknown column: ", name);
+        }
+        col_indices.push_back(idx);
+      }
+      ARROW_ASSIGN_OR_RAISE(auto sub, table_->SelectColumns(col_indices));
+      auto view = make_owned_view(std::move(sub));
+      if (!view) {
+        return arrow::Status::Invalid("Failed to build ForwardReadView");
+      }
+      ForwardReadState st;
+      st.schema = view->schema();
+      st.num_rows = static_cast<uint64_t>(view->num_rows());
+      st.view = std::move(view);
+      return st;
+    }
+
+    RecordBatchReaderPtr scan(
+        const std::vector<std::string> &columns) const override {
+      std::vector<int> col_indices;
+      col_indices.reserve(columns.size());
+      for (const auto &name : columns) {
+        const int idx = table_->schema()->GetFieldIndex(name);
+        if (idx < 0) return nullptr;
+        col_indices.push_back(idx);
+      }
+      auto sub = table_->SelectColumns(col_indices);
+      if (!sub.ok()) return nullptr;
+      return std::make_shared<arrow::TableBatchReader>(*sub);
+    }
+
+   private:
+    TablePtr table_;
+  };
+
+  auto schema = std::make_shared<CollectionSchema>(
+      "parallel_ipc_delete_4096",
+      std::vector<FieldSchema::Ptr>{
+          std::make_shared<FieldSchema>("tag", DataType::INT32, false)});
+  auto qinfo = std::make_shared<sqlengine::QueryInfo>();
+  qinfo->set_query_topn(
+      static_cast<size_t>(std::numeric_limits<int32_t>::max()));
+  qinfo->add_select_item_schema_ptr("tag", schema->get_field("tag"));
+  qinfo->add_forward_filter_schema_ptr("tag", schema->get_field("tag"));
+  auto cond = std::make_shared<sqlengine::QueryRelNode>();
+  cond->set_op(sqlengine::QueryNodeOp::Q_EQ);
+  auto lhs = std::make_shared<sqlengine::QueryIDNode>("tag");
+  lhs->set_op(sqlengine::QueryNodeOp::Q_ID);
+  auto rhs = std::make_shared<sqlengine::QueryConstantNode>("1");
+  rhs->set_op(sqlengine::QueryNodeOp::Q_INT_VALUE);
+  cond->set_left(lhs);
+  cond->set_right(rhs);
+  qinfo->set_filter_cond(cond);
+
+  // 3 segments x 25,000 rows = 75,000 rows (>= 65,536 parallel threshold).
+  // seg1 & seg0 each match 5,000 rows, crossing MatchedRowCollector's 4,096-row
+  // flush threshold twice (4,096 + 904) via ForwardReadView fast path.
+  constexpr size_t kSegRows = 25000;
+  constexpr size_t kHitsPerSeg = 5000;
+  auto seg0 =
+      std::make_shared<SealedViewDeleteSegment>(kSegRows, kHitsPerSeg, 100000);
+  auto seg1 =
+      std::make_shared<SealedViewDeleteSegment>(kSegRows, kHitsPerSeg, 200000);
+  auto seg2 = std::make_shared<SealedViewDeleteSegment>(kSegRows, 0, 300000);
+
+  auto ids = sqlengine::ScalarScanExecutor::execute_doc_ids(
+      *schema, {seg0, seg1, seg2}, qinfo);
+  ASSERT_TRUE(ids.has_value()) << ids.error().message();
+  ASSERT_EQ(ids->size(), kHitsPerSeg * 2);
+  for (size_t i = 0; i < kHitsPerSeg; ++i) {
+    EXPECT_EQ((*ids)[i], 200000u + i);
+    EXPECT_EQ((*ids)[kHitsPerSeg + i], 100000u + i);
+  }
+  EXPECT_EQ(seg1->gid_materialize_flushes.load(), 2);
+  EXPECT_EQ(seg0->gid_materialize_flushes.load(), 2);
+  EXPECT_EQ(seg2->gid_materialize_flushes.load(), 0);
+}
+
+TEST_P(ForwardFilterReadTest,
+       AddColumnPreservesDocCountSnapshotAndRejectsOobInvertId) {
+  constexpr size_t kRows = 24;
+  ASSERT_NO_FATAL_FAILURE(create(kRows));
+  ASSERT_NO_FATAL_FAILURE(reopen_persisted());
+  EXPECT_EQ(segment_->doc_count_snapshot(), kRows);
+
+  // add_column appends an extra BlockType::SCALAR block of kRows docs.
+  // doc_count_snapshot() must still return kRows (not 2 * kRows).
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  ASSERT_TRUE(segment_->add_column(extra, "7", AddColumnOptions()).ok());
+  EXPECT_EQ(segment_->doc_count_snapshot(), kRows);
+
+  auto extra2 = std::make_shared<FieldSchema>("extra2", DataType::INT32, true);
+  ASSERT_TRUE(segment_->add_column(extra2, "9", AddColumnOptions()).ok());
+  EXPECT_EQ(segment_->doc_count_snapshot(), kRows);
+
+  class CustomIdsInvertIndexer : public InvertedColumnIndexer {
+   public:
+    explicit CustomIdsInvertIndexer(std::vector<uint32_t> ids)
+        : InvertedColumnIndexer(ctx_), ids_(std::move(ids)) {}
+
+    InvertedSearchResult::Ptr search(const std::string &,
+                                     CompareOp) const override {
+      roaring_bitmap_t *bm = roaring_bitmap_create();
+      for (uint32_t id : ids_) {
+        roaring_bitmap_add(bm, id);
+      }
+      return std::make_shared<InvertedSearchResult>(bm);
+    }
+
+   private:
+    RocksdbContext ctx_;
+    std::vector<uint32_t> ids_;
+  };
+
+  class PostDdlInvertProxySegment : public MockSegment {
+   public:
+    using MockSegment::fetch;
+    PostDdlInvertProxySegment(Segment::Ptr inner, std::vector<uint32_t> ids)
+        : inner_(std::move(inner)),
+          inv_(std::make_shared<CustomIdsInvertIndexer>(std::move(ids))) {}
+
+    const IndexFilter::Ptr get_filter() override {
+      return inner_->get_filter();
+    }
+
+    uint64_t doc_count_snapshot() const override {
+      return inner_->doc_count_snapshot();
+    }
+
+    InvertedColumnIndexer::Ptr get_scalar_indexer(
+        const std::string &field_name) const override {
+      return field_name == "i32" ? inv_ : nullptr;
+    }
+
+    arrow::Result<ForwardReadState> prepare_forward_read(
+        const std::vector<std::string> &columns, bool with_deletions) override {
+      return inner_->prepare_forward_read(columns, with_deletions);
+    }
+
+    arrow::Result<TablePtr> fetch(
+        const std::vector<std::string> &columns,
+        const std::vector<int> &indices) const override {
+      return inner_->fetch(columns, indices);
+    }
+
+    RecordBatchReaderPtr scan(
+        const std::vector<std::string> &columns) const override {
+      return inner_->scan(columns);
+    }
+
+   private:
+    Segment::Ptr inner_;
+    InvertedColumnIndexer::Ptr inv_;
+  };
+
+  auto make_qinfo = [&]() {
+    auto qinfo = std::make_shared<sqlengine::QueryInfo>();
+    qinfo->set_query_topn(10);
+    qinfo->add_select_item_schema_ptr("i32", schema_->get_field("i32"));
+    auto inv_cond = std::make_shared<sqlengine::QueryRelNode>();
+    inv_cond->set_op(sqlengine::QueryNodeOp::Q_EQ);
+    auto lhs = std::make_shared<sqlengine::QueryIDNode>("i32");
+    lhs->set_op(sqlengine::QueryNodeOp::Q_ID);
+    auto rhs = std::make_shared<sqlengine::QueryConstantNode>("1");
+    rhs->set_op(sqlengine::QueryNodeOp::Q_INT_VALUE);
+    inv_cond->set_left(lhs);
+    inv_cond->set_right(rhs);
+    qinfo->set_invert_cond(inv_cond);
+    return qinfo;
+  };
+
+  // Row ID 24 is out of range for a 24-row segment (even though adding 2
+  // scalar columns previously inflated segment_meta_->doc_count() to 72).
+  {
+    auto oob_seg = std::make_shared<PostDdlInvertProxySegment>(
+        segment_, std::vector<uint32_t>{0, static_cast<uint32_t>(kRows)});
+    sqlengine::DocFilter df(oob_seg, make_qinfo(), nullptr,
+                            sqlengine::ForwardFilterMode::kPrecomputed);
+    EXPECT_FALSE(df.compute_filter(1.0f).ok());
+
+    auto scan_res = sqlengine::ScalarScanExecutor::execute(*schema_, {oob_seg},
+                                                           make_qinfo());
+    EXPECT_FALSE(scan_res.has_value());
+  }
+
+  // In-bounds row IDs {0, 23} still succeed cleanly on the post-DDL segment.
+  {
+    auto ok_seg = std::make_shared<PostDdlInvertProxySegment>(
+        segment_, std::vector<uint32_t>{0, static_cast<uint32_t>(kRows - 1)});
+    sqlengine::DocFilter df(ok_seg, make_qinfo(), nullptr,
+                            sqlengine::ForwardFilterMode::kPrecomputed);
+    auto st = df.compute_filter(1.0f);
+    ASSERT_TRUE(st.ok()) << st.message();
+    auto bf = df.get_bf_by_keys_and_update(1.0f);
+    ASSERT_TRUE(bf.has_value());
+    EXPECT_EQ(*bf, (std::vector<uint64_t>{0, kRows - 1}));
+
+    auto scan_res = sqlengine::ScalarScanExecutor::execute(*schema_, {ok_seg},
+                                                           make_qinfo());
+    ASSERT_TRUE(scan_res.has_value()) << scan_res.error().message();
+    EXPECT_EQ(scan_res->size(), 2u);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(PersistedStores, ForwardFilterReadTest,
