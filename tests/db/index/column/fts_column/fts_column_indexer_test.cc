@@ -14,12 +14,17 @@
 
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 #include <rocksdb/utilities/stackable_db.h>
@@ -432,10 +437,8 @@ TEST_F(FtsColumnIndexerTest, SearchExplicitOr) {
   ASSERT_EQ(results.size(), 2u);
 }
 
-// Regression: with an unknown WAND upper bound (side CFs dropped while postings
-// are still Roaring — the dump-time transient), the per-term max_score must be
-// +inf so the disjunction pivot never prunes the term. A 0 bound over-pruned:
-// once the top-k threshold rose, higher-scoring docs were dropped.
+// Even legacy Roaring postings without side CFs need a valid WAND upper
+// bound. A zero bound pruned higher-scoring docs as the threshold rose.
 TEST_F(FtsColumnIndexerTest, SearchRoaringDroppedSideCfsDoesNotOverPrune) {
   auto indexer = make_indexer();
   // doc0..2 match only "alpha"; doc3 also matches the rarer "beta", giving it
@@ -445,8 +448,7 @@ TEST_F(FtsColumnIndexerTest, SearchRoaringDroppedSideCfsDoesNotOverPrune) {
   EXPECT_TRUE(indexer->insert(2, "alpha").has_value());
   EXPECT_TRUE(indexer->insert(3, "alpha beta").has_value());
 
-  // Drop side CFs before converting postings to BitPacked: term iterators take
-  // the Roaring path with an unknown WAND upper bound.
+  // Simulate missing side CFs without converting the postings to BitPacked.
   indexer->reset_side_cfs();
 
   // topk=1 raises the threshold to score(doc0) after the first hit. A 0 bound
@@ -1990,6 +1992,121 @@ TEST_F(FtsStemmerIndexerTest, StemmerNoMatchAfterStemming) {
   EXPECT_TRUE(search_ok(*indexer, "nonexistent", 10, &results, pipeline));
   EXPECT_TRUE(results.empty());
 }
+
+namespace {
+
+// Pause after RocksDB has returned Roaring postings, before the search can
+// build any term iterators. The seal itself also reads the postings CF.
+class SealOnPostingsReadDB : public rocksdb::StackableDB {
+ public:
+  using StackableDB::Get;
+  using StackableDB::MultiGet;
+
+  SealOnPostingsReadDB(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *postings)
+      : StackableDB(db), postings_(postings) {}
+
+  rocksdb::Status Get(const rocksdb::ReadOptions &options,
+                      rocksdb::ColumnFamilyHandle *cf,
+                      const rocksdb::Slice &key,
+                      rocksdb::PinnableSlice *value) override {
+    auto status = db_->Get(options, cf, key, value);
+    if (cf == postings_ && status.ok()) {
+      on_read(*value);
+    }
+    return status;
+  }
+
+  void MultiGet(const rocksdb::ReadOptions &options, size_t count,
+                rocksdb::ColumnFamilyHandle **cfs, const rocksdb::Slice *keys,
+                rocksdb::PinnableSlice *values, rocksdb::Status *statuses,
+                bool sorted) override {
+    db_->MultiGet(options, count, cfs, keys, values, statuses, sorted);
+    if (count && cfs[0] == postings_ && statuses[0].ok()) {
+      on_read(values[0]);
+    }
+  }
+
+  std::function<void()> start_seal;
+
+ private:
+  void on_read(const rocksdb::Slice &value) {
+    if (start_seal) {
+      ASSERT_FALSE(BitPackedPostingList::is_bitpacked_format(value.data(),
+                                                             value.size()));
+      std::exchange(start_seal, {})();
+    }
+  }
+
+  rocksdb::ColumnFamilyHandle *postings_;
+};
+
+class FtsSealSearchTest : public ::testing::TestWithParam<const char *> {
+ protected:
+  void TearDown() override {
+    FileHelper::RemoveDirectory(path_);
+  }
+  const std::string path_{"./test_fts_seal_search"};
+};
+
+TEST_P(FtsSealSearchTest, PreservesBm25AcrossRollover) {
+  FileHelper::RemoveDirectory(path_);
+  auto field = make_test_field_meta(
+      "text", std::make_shared<zvec::FtsIndexParams>("whitespace"));
+  auto indexer = FtsIndexer::CreateAndOpen(path_, {field}, true);
+  ASSERT_NE(indexer, nullptr);
+  // Equal lengths, different frequencies. With tf = doc_len = 1 the scores
+  // tie and the first hit incorrectly wins top-1.
+  ASSERT_TRUE(indexer->insert("text", 0, "alpha beta x x x x").ok());
+  ASSERT_TRUE(
+      indexer->insert("text", 1, "alpha beta alpha beta alpha beta").ok());
+  auto column = indexer->get("text");
+  std::vector<FtsResult> before, during, fresh, after;
+  ASSERT_TRUE(search_ok(*column, GetParam(), 1, &before));
+  ASSERT_EQ(before.size(), 1u);
+  ASSERT_EQ(before.front().doc_id, 1u);
+
+  auto &db = column->ctx()->db_;
+  auto *wrapper = new SealOnPostingsReadDB(db.release(), column->postings_cf());
+  db.reset(wrapper);
+  std::future<Status> seal;
+  std::future<bool> new_search;
+  wrapper->start_seal = [&] {
+    seal = std::async(std::launch::async, [&] { return indexer->seal_all(); });
+    // reset_side_cfs() rejects writes before waiting for existing readers.
+    // Waiting for seal_all() to finish here would deadlock the paused query.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (column->write_pipeline()) {
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+      std::this_thread::yield();
+    }
+    // A new search must be able to use the converted postings while the
+    // original search still holds the side CFs.
+    new_search = std::async(std::launch::async, [&] {
+      return search_ok(*column, GetParam(), 1, &fresh);
+    });
+    EXPECT_EQ(new_search.wait_until(deadline), std::future_status::ready);
+    EXPECT_EQ(seal.wait_for(std::chrono::seconds(0)),
+              std::future_status::timeout);
+  };
+  ASSERT_TRUE(search_ok(*column, GetParam(), 1, &during));
+  ASSERT_TRUE(seal.valid());
+  ASSERT_TRUE(seal.get().ok());
+  ASSERT_TRUE(new_search.valid());
+  ASSERT_TRUE(new_search.get());
+  ASSERT_TRUE(search_ok(*column, GetParam(), 1, &after));
+  for (const auto &hits : {during, fresh, after}) {
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits.front().doc_id, before.front().doc_id);
+    EXPECT_FLOAT_EQ(hits.front().score, before.front().score);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Postings, FtsSealSearchTest,
+                         ::testing::Values("alpha", "alpha AND beta",
+                                           "alpha OR beta", "\"alpha beta\"",
+                                           "alpha AND \"alpha beta\""));
+}  // namespace
 
 #if GTEST_HAS_DEATH_TEST
 

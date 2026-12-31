@@ -15,9 +15,11 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <zvec/db/schema.h>
@@ -124,9 +126,8 @@ class FtsColumnIndexer {
   Result<std::vector<FtsResult>> search(
       const FtsAstNode &ast, const FtsQueryParams &query_params) const;
 
-  /*! Atomically reset $TF/$MAX_TF/$DOC_LEN CF pointers to nullptr.
-   *  Called before dropping these CFs so that concurrent search() calls
-   *  on the Roaring path gracefully degrade (return default tf=1/doc_len=1).
+  /*! After conversion, stop lending $TF/$MAX_TF/$DOC_LEN to new searches
+   *  and wait for existing searches to finish before dropping the CFs.
    */
   void reset_side_cfs();
 
@@ -190,16 +191,29 @@ class FtsColumnIndexer {
   }
 
  private:
+  struct SideCfs {
+    rocksdb::ColumnFamilyHandle *term_freq{nullptr};
+    rocksdb::ColumnFamilyHandle *max_tf{nullptr};
+    rocksdb::ColumnFamilyHandle *doc_len{nullptr};
+  };
+
+  const SideCfs *acquire_side_cfs() const;
+  void release_side_cfs() const;
+
   // --- Iterator tree construction (search internals) ---
-  Result<DocIteratorPtr> build_iterator(const FtsAstNode &node) const;
-  Result<DocIteratorPtr> build_term_iterator(const TermNode &term_node) const;
-  Result<DocIteratorPtr> build_phrase_iterator(
-      const PhraseNode &phrase_node) const;
-  Result<DocIteratorPtr> build_and_iterator(const AndNode &and_node) const;
-  Result<DocIteratorPtr> build_or_iterator(const OrNode &or_node) const;
+  Result<DocIteratorPtr> build_iterator(const FtsAstNode &node,
+                                        const SideCfs *cfs) const;
+  Result<DocIteratorPtr> build_term_iterator(const TermNode &term_node,
+                                             const SideCfs *cfs) const;
+  Result<DocIteratorPtr> build_phrase_iterator(const PhraseNode &phrase_node,
+                                               const SideCfs *cfs) const;
+  Result<DocIteratorPtr> build_and_iterator(const AndNode &and_node,
+                                            const SideCfs *cfs) const;
+  Result<DocIteratorPtr> build_or_iterator(const OrNode &or_node,
+                                           const SideCfs *cfs) const;
   Result<DocIteratorPtr> create_term_iterator_from_raw(
       const std::string &term, rocksdb::PinnableSlice raw_data,
-      float boost = 1.0f) const;
+      const SideCfs *cfs, float boost = 1.0f) const;
   std::vector<rocksdb::PinnableSlice> batch_get_postings(
       const std::vector<rocksdb::Slice> &terms) const;
 
@@ -219,11 +233,13 @@ class FtsColumnIndexer {
 
   rocksdb::ColumnFamilyHandle *postings_cf_{nullptr};
   rocksdb::ColumnFamilyHandle *positions_cf_{nullptr};
-  std::atomic<rocksdb::ColumnFamilyHandle *> term_freq_cf_{nullptr};
-  std::atomic<rocksdb::ColumnFamilyHandle *> max_tf_cf_{nullptr};
-  std::atomic<rocksdb::ColumnFamilyHandle *> doc_len_cf_{nullptr};
-  mutable std::atomic<int> cf_counter_{0};
-  std::atomic<bool> cf_dropped_{false};
+  // The segment serializes writes and sealing. Searches only hold this mutex
+  // to register or release a reader, never during RocksDB or filter calls.
+  SideCfs side_cfs_;
+  mutable std::mutex side_cfs_mutex_;
+  mutable std::condition_variable side_cfs_drained_;
+  mutable size_t side_cfs_readers_{0};
+  std::atomic<bool> side_cfs_closed_{false};
   rocksdb::ColumnFamilyHandle *stat_cf_{nullptr};
 
   // Minimum doc length observed so far. Used as a (loose) lower bound on

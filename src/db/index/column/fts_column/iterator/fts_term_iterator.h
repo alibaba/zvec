@@ -46,15 +46,13 @@ class TermDocIterator : public DocIterator {
    *                        and max_score_val_ to keep WAND pivot correct)
    *  \param term_freq_cf   $TF column family for reading per-doc term freq
    *  \param doc_len_cf     $DOC_LEN column family for reading doc length
-   *  \param cf_counter     CF reference counter for term_freq_cf and doc_len_cf
    *  \param boost          Per-term boost (1.0 = no boost)
    */
   TermDocIterator(std::string term, roaring_bitmap_t *bitmap, uint64_t df,
                   BM25ScorerPtr scorer, float max_score_val,
                   RocksdbContext *ctx,
                   rocksdb::ColumnFamilyHandle *term_freq_cf,
-                  rocksdb::ColumnFamilyHandle *doc_len_cf,
-                  std::atomic<int> *cf_counter, float boost = 1.0f);
+                  rocksdb::ColumnFamilyHandle *doc_len_cf, float boost = 1.0f);
 
   ~TermDocIterator() override;
 
@@ -122,9 +120,9 @@ class TermDocIterator : public DocIterator {
   roaring_uint32_iterator_t roaring_iter_{};
   bool roaring_iter_started_{false};  // tracks whether first next_doc called
   RocksdbContext *ctx_{nullptr};
+  // Borrowed for the lifetime of the enclosing search.
   rocksdb::ColumnFamilyHandle *term_freq_cf_{nullptr};
   rocksdb::ColumnFamilyHandle *doc_len_cf_{nullptr};
-  std::atomic<int> *cf_counter_{nullptr};
 
   // BitPacked mode state
   rocksdb::PinnableSlice packed_data_;  // owns the serialized data (zero-copy)
