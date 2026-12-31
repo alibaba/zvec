@@ -849,10 +849,10 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
     if (centroid_memory_) {
       row_topks_.reset();
       row_topks_capacity_ = 0;
-      candidate_memory_ = {};
+      candidate_memory_.retain_at_most(0);
       decltype(row_query_buffer_)().swap(row_query_buffer_);
       std::string().swap(batch_queries_);
-      query_memory_ = {};
+      query_memory_.retain_at_most(0);
     }
     group_topk_heaps_.clear();
   }

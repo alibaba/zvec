@@ -1263,17 +1263,19 @@ int IVFEntity::scan_list(size_t inverted_list_id, const void *query,
         return IndexError_ReadData;
       }
       const size_t serialized_size = std::min(block_size, size - block_offset);
-      if (Filtered && keeps == 0) {
-        if (row_major &&
-            !calculate_row_major_block(&scatter_cursor, distance, vecs_count,
-                                       element_size, serialized_size,
-                                       scatter_vector_, distances.data(), false,
-                                       packed_quantizer_ != nullptr)) {
-          LOG_ERROR("Invalid scatter-read IVF block, off=%zu, size=%zu",
-                    off + block_offset, serialized_size);
-          return IndexError_ReadData;
+      if constexpr (Filtered) {
+        if (keeps == 0) {
+          if (row_major &&
+              !calculate_row_major_block(&scatter_cursor, distance, vecs_count,
+                                         element_size, serialized_size,
+                                         scatter_vector_, distances.data(),
+                                         false, packed_quantizer_ != nullptr)) {
+            LOG_ERROR("Invalid scatter-read IVF block, off=%zu, size=%zu",
+                      off + block_offset, serialized_size);
+            return IndexError_ReadData;
+          }
+          continue;
         }
-        continue;
       }
 
       if (row_major) {

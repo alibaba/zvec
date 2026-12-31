@@ -1228,10 +1228,10 @@ class ChunkReadStorage::ReadSegment final : public ChunkReadSegment {
     state_->posting_epoch.fetch_add(1, std::memory_order_relaxed);
     // Exclude this range's own capacity from reclaimable space while pinned.
     auto &pool = Pool::get_instance();
-    const size_t room = pool.available() + pool.evictable_cache_used();
+    const size_t reclaimable = pool.available() + pool.evictable_cache_used();
     const bool resident = item->refs.load(std::memory_order_acquire) >= 0;
-    if (room >= reserved_bytes &&
-        item->allocation_bytes <= room - reserved_bytes &&
+    if (reclaimable >= reserved_bytes &&
+        item->allocation_bytes <= reclaimable - reserved_bytes &&
         (resident || state_->can_cache_chunk(item->allocation_bytes))) {
       chunk_read_error = IndexError_NoMemory;
       if (read_impl(offset, scan.whole, len, item) == len) {

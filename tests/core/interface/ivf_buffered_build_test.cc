@@ -841,20 +841,21 @@ TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
     SCOPED_TRACE(readers.size());
     // Reader metadata depends on the OS page size. Once it is charged,
     // leave room for both the heap and results plus query scratch.
-    // Keep the same pressure across point reads and large-query retries.
+    // Keep the same query headroom across point reads and large retries.
     reclaim();
     constexpr size_t query_margin = 64UL << 10;
     const size_t headroom = 2 * k * sizeof(core::IndexDocument) + query_margin;
     const size_t available = pool.available();
     ASSERT_GT(available, headroom);
+    const size_t fixed = pool.capacity() - available;
+    const auto external = pool.external_used();
     ailego::MemoryReservation pressure;
     pressure.add(available - headroom);
     const auto metadata = pool.metadata_used();
-    const auto external = pool.external_used();
     auto check_idle = [&] {
       reclaim();
       EXPECT_EQ(metadata, pool.metadata_used());
-      EXPECT_EQ(external, pool.external_used());
+      EXPECT_EQ(external + pressure.bytes(), pool.external_used());
       for (const auto &r : readers) {
         EXPECT_EQ(0u, r->stats().cache_bytes);
         EXPECT_EQ(0u, r->stats().workspace_bytes);
@@ -921,6 +922,11 @@ TEST(IVFBufferedBuildTest, PointReadsPreserveLargeTopKAfterReclaim) {
     }
     for (auto &worker : workers) worker.join();
     check_idle();
+    // New eviction queue producers can leave process-wide slabs behind.
+    // Offset only that loss of payload capacity, never growth in the readers.
+    const size_t capacity = pool.capacity();
+    ASSERT_GE(capacity, fixed + headroom);
+    pressure.retain_at_most(capacity - fixed - headroom);
     ASSERT_NO_FATAL_FAILURE(large());
     check_idle();
   }

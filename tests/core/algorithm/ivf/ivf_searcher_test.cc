@@ -851,6 +851,11 @@ void IVFSearcherTest::check_centroid_budget(bool nested) {
   // Warm up the read workspaces. Only the centroid heap scales with nprobe.
   ASSERT_EQ(0, search(1, 2));
   context->reset();
+  // Repeating a batch must not accumulate charges for Flat's selectors.
+  const size_t idle = pool.external_used();
+  ASSERT_EQ(0, search(1, 2));
+  context->reset();
+  EXPECT_EQ(idle, pool.external_used());
   const size_t room = lists * sizeof(IndexDocument) / 2;
   ASSERT_GT(pool.available(), room);
   {
@@ -1075,7 +1080,7 @@ TEST_F(IVFSearcherTest, QueryBindingAndBatchCopiesReclaimIdleScratch) {
 
 void IVFSearcherTest::check_uncached_search(IndexMeta::MajorOrder order,
                                             size_t workspaces) {
-  auto &pool = MemoryLimitPool::get_instance();
+  auto &pool = PoolPayloadBudget::get_instance();
   const auto previous = pool.capacity();
   ASSERT_EQ(0, pool.init(32UL << 20));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
@@ -5782,7 +5787,7 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
 };
 
 TEST_P(IVFTurboTest, UncachedQuantizerLoadReleasesHeader) {
-  auto &pool = MemoryLimitPool::get_instance();
+  auto &pool = PoolPayloadBudget::get_instance();
   const auto previous = pool.capacity();
   ASSERT_EQ(0, pool.init(32UL << 20));
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
