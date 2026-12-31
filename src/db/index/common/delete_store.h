@@ -193,7 +193,8 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
   Ptr clone() const {
     auto ptr = std::make_shared<DeleteStore>(collection_name_);
     ptr->bitmap_ = bitmap_;
-    ptr->empty_.store(bitmap_.cardinality() == 0, std::memory_order_release);
+    ptr->empty_.store(ptr->bitmap_.cardinality() == 0,
+                      std::memory_order_release);
     ptr->modified_since_last_flush_ = false;
     return ptr;
   }
@@ -208,7 +209,7 @@ class DeleteStore : public std::enable_shared_from_this<DeleteStore> {
   const std::string collection_name_{};
   ConcurrentRoaringBitmap64 bitmap_{};
   std::atomic<bool> empty_{true};
-  bool modified_since_last_flush_{false};
+  std::atomic<bool> modified_since_last_flush_{false};
 };
 
 
