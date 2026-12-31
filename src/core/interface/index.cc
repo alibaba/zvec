@@ -537,12 +537,14 @@ int Index::init_pq_quantizer(const QuantizerParam &param,
                              const BaseIndexParam &index_param,
                              std::shared_ptr<turbo::Quantizer> *quantizer) {
   const auto *pq = dynamic_cast<const PqQuantizerParam *>(&param);
+  const auto *v2 = dynamic_cast<const PqQuantizerParamV2 *>(&param);
+  const bool use_residual = v2 && v2->use_residual;
   if (!pq || pq->num_chunk <= 0 || pq->num_chunk > index_param.dimension ||
       (pq->num_bits != 4 && pq->num_bits != 8) ||
-      (pq->use_residual && (pq->num_bits != 4 || pq->fast_scan ||
-                            index_param.index_type != IndexType::kIVF ||
-                            index_param.metric_type != MetricType::kL2sq ||
-                            index_param.data_type != DataType::DT_FP32)) ||
+      (use_residual && (pq->num_bits != 4 || pq->fast_scan ||
+                        index_param.index_type != IndexType::kIVF ||
+                        index_param.metric_type != MetricType::kL2sq ||
+                        index_param.data_type != DataType::DT_FP32)) ||
       (pq->fast_scan &&
        (pq->num_bits != 4 || index_param.index_type != IndexType::kIVF)) ||
       (pq->num_bits == 4 && index_param.dimension % pq->num_chunk != 0) ||
@@ -557,7 +559,7 @@ int Index::init_pq_quantizer(const QuantizerParam &param,
   params.set("rotate_type", std::string(pq->enable_rotate ? "opq" : "none"));
   params.set("opq_iter", pq->opq_iter);
   params.set("opq_pq_iter", pq->opq_pq_iter);
-  if (pq->use_residual) params.set("use_residual", true);
+  if (use_residual) params.set("use_residual", true);
   proxima_index_meta_.set_quantizer(name, 0, params);
   *quantizer = core::IndexFactory::CreateQuantizer(name);
   if (!*quantizer) return core::IndexError_NoExist;

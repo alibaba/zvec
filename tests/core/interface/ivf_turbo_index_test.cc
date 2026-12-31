@@ -20,6 +20,7 @@
 #include <future>
 #include <limits>
 #include <map>
+#include <new>
 #include <random>
 #include <string>
 #include <thread>
@@ -550,7 +551,8 @@ class IVFPqTest : public testing::TestWithParam<PqCase> {
                        .with_n_iters(3);
     if (pq) {
       int mode = std::get<0>(GetParam());
-      PqQuantizerParam quantizer(3, mode == 8 ? 8 : 4, std::get<1>(GetParam()));
+      PqQuantizerParamV2 quantizer(3, mode == 8 ? 8 : 4,
+                                   std::get<1>(GetParam()));
       quantizer.fast_scan = mode == 0;
       quantizer.use_residual =
           mode == 4 && std::get<2>(GetParam()) == MetricType::kL2sq;
@@ -594,12 +596,28 @@ class IVFPqTest : public testing::TestWithParam<PqCase> {
   std::vector<std::vector<float>> vectors_;
 };
 
+TEST(IVFPqAbiTest, LegacyParametersNeverReadPaddingAsResidualFlag) {
+  alignas(PqQuantizerParam) unsigned char storage[sizeof(PqQuantizerParam)];
+  std::memset(storage, 1, sizeof(storage));
+  auto *legacy = new (storage) PqQuantizerParam(4, 4);
+  const auto json = legacy->serialize_to_json();
+  EXPECT_EQ(std::string::npos, json.find("use_residual"));
+  PqQuantizerParamV2 v2(4, 4);
+  v2.use_residual = true;
+  const auto residual_json = v2.clone()->serialize_to_json();
+  EXPECT_NE(std::string::npos, residual_json.find("use_residual"));
+  EXPECT_FALSE(legacy->deserialize_from_json(residual_json));
+  EXPECT_TRUE(v2.deserialize_from_json(json));
+  EXPECT_FALSE(v2.use_residual);
+  legacy->~PqQuantizerParam();
+}
+
 TEST_P(IVFPqTest, ScoresPersistenceCandidatesAndRefinement) {
   auto config = param();
   IVFIndexParam roundtrip;
   ASSERT_TRUE(roundtrip.deserialize_from_json(config->serialize_to_json()));
   const auto *pq =
-      dynamic_cast<PqQuantizerParam *>(roundtrip.quantizer_param.get());
+      dynamic_cast<PqQuantizerParamV2 *>(roundtrip.quantizer_param.get());
   ASSERT_NE(nullptr, pq);
   EXPECT_EQ(std::get<0>(GetParam()) == 0, pq->fast_scan);
   EXPECT_EQ(std::get<0>(GetParam()) == 4 &&

@@ -527,7 +527,7 @@ bool QuantizerParam::deserialize_from_json_object(
 QuantizerParam::Pointer QuantizerParam::Create(QuantizerType t) {
   switch (t) {
     case QuantizerType::kPQ:
-      return std::make_shared<PqQuantizerParam>();
+      return std::make_shared<PqQuantizerParamV2>();
     default:
       return std::make_shared<QuantizerParam>(t);
   }
@@ -539,7 +539,9 @@ ailego::JsonObject PqQuantizerParam::serialize_to_json_object(
   json_obj.set("num_chunk", ailego::JsonValue(num_chunk));
   json_obj.set("num_bits", ailego::JsonValue(num_bits));
   json_obj.set("fast_scan", ailego::JsonValue(fast_scan));
-  if (use_residual) json_obj.set("use_residual", ailego::JsonValue(true));
+  const auto *v2 = dynamic_cast<const PqQuantizerParamV2 *>(this);
+  if (v2 && v2->use_residual)
+    json_obj.set("use_residual", ailego::JsonValue(true));
   json_obj.set("opq_iter", ailego::JsonValue(opq_iter));
   json_obj.set("opq_pq_iter", ailego::JsonValue(opq_pq_iter));
   return json_obj;
@@ -553,9 +555,14 @@ bool PqQuantizerParam::deserialize_from_json_object(
   DESERIALIZE_VALUE_FIELD(json_obj, num_chunk);
   DESERIALIZE_VALUE_FIELD(json_obj, num_bits);
   DESERIALIZE_VALUE_FIELD(json_obj, fast_scan);
-  use_residual = false;
+  bool use_residual = false;
   if (json_obj.has("use_residual")) {
     DESERIALIZE_VALUE_FIELD(json_obj, use_residual);
+  }
+  if (auto *v2 = dynamic_cast<PqQuantizerParamV2 *>(this)) {
+    v2->use_residual = use_residual;
+  } else if (use_residual) {
+    return false;
   }
   DESERIALIZE_VALUE_FIELD(json_obj, opq_iter);
   DESERIALIZE_VALUE_FIELD(json_obj, opq_pq_iter);

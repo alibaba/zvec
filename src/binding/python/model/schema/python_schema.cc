@@ -28,6 +28,16 @@ void ZVecPySchemas::Initialize(pybind11::module_ &parent) {
   bind_collection_stats(m);
 }
 
+// The residual writer has a distinct C++ dynamic type but the same Python
+// IVFIndexParam API. Cast through the registered class on schema reload.
+static py::object python_index_params(const FieldSchema &field) {
+  auto params = field.index_params();
+  if (!params) return py::none();
+  if (auto ivf = std::dynamic_pointer_cast<IVFIndexParams>(params))
+    return py::cast(ivf);
+  return py::cast(params);
+}
+
 void ZVecPySchemas::bind_field_schema(py::module_ &m) {
   py::class_<FieldSchema, FieldSchema::Ptr>(m, "_FieldSchema")
       .def(py::init<const std::string &, DataType, uint32_t, bool,
@@ -46,22 +56,14 @@ void ZVecPySchemas::bind_field_schema(py::module_ &m) {
                                           ? self.index_type()
                                           : IndexType::UNDEFINED;
                              })
-      .def_property_readonly("index_param",
-                             [](const FieldSchema &self) -> py::object {
-                               if (self.index_params()) {
-                                 return py::cast(self.index_params());
-                               }
-                               return py::none();
-                             })
+      .def_property_readonly("index_param", &python_index_params)
       .def("__eq__", &FieldSchema::operator==)
       .def("__ne__", &FieldSchema::operator!=)
       .def(py::pickle(
           [](const FieldSchema &self) {
             return py::make_tuple(self.name(), self.data_type(),
                                   self.dimension(), self.nullable(),
-                                  self.index_params()
-                                      ? py::cast(self.index_params())
-                                      : py::none());
+                                  python_index_params(self));
           },
           [](py::tuple t) {
             if (t.size() != 5) {

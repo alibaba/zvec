@@ -27,6 +27,20 @@
 namespace zvec {
 
 namespace detail {
+// Only a versioned index object opts in. Legacy QuantizerParam objects are
+// passed by value and their padding can contain arbitrary bytes.
+struct ZVEC_API ResidualEncoding {};
+
+template <class Base>
+class ResidualIndexParams final : public Base, public ResidualEncoding {
+ public:
+  using Base::Base;
+
+  typename Base::Ptr clone() const override {
+    return std::make_shared<ResidualIndexParams>(*this);
+  }
+};
+
 struct FtsState;
 struct FtsPipelineHelper;
 }  // namespace detail
@@ -137,13 +151,11 @@ class ZVEC_API QuantizerParam {
       int num_bits = core_interface::kDefaultPqNumBits,
       bool fast_scan = core_interface::kDefaultPqFastScan,
       uint32_t opq_iter = core_interface::kDefaultOpqNumIterations,
-      uint32_t opq_pq_iter = core_interface::kDefaultOpqPqNumIterations,
-      bool use_residual = false)
+      uint32_t opq_pq_iter = core_interface::kDefaultOpqPqNumIterations)
       : enable_rotate_(enable_rotate),
         num_chunk_(num_chunk),
         num_bits_(num_bits),
         fast_scan_(fast_scan),
-        use_residual_(use_residual),
         opq_iter_(opq_iter),
         opq_pq_iter_(opq_pq_iter) {}
 
@@ -178,13 +190,6 @@ class ZVEC_API QuantizerParam {
     fast_scan_ = value;
   }
 
-  bool use_residual() const {
-    return use_residual_;
-  }
-  void set_use_residual(bool value) {
-    use_residual_ = value;
-  }
-
   uint32_t opq_iter() const {
     return opq_iter_;
   }
@@ -203,8 +208,7 @@ class ZVEC_API QuantizerParam {
     return enable_rotate_ == other.enable_rotate_ &&
            num_chunk_ == other.num_chunk_ && num_bits_ == other.num_bits_ &&
            fast_scan_ == other.fast_scan_ && opq_iter_ == other.opq_iter_ &&
-           opq_pq_iter_ == other.opq_pq_iter_ &&
-           use_residual_ == other.use_residual_;
+           opq_pq_iter_ == other.opq_pq_iter_;
   }
 
   bool operator!=(const QuantizerParam &other) const {
@@ -217,7 +221,6 @@ class ZVEC_API QuantizerParam {
   int num_chunk_{core_interface::kDefaultPqNumChunks};
   int num_bits_{core_interface::kDefaultPqNumBits};
   bool fast_scan_{core_interface::kDefaultPqFastScan};
-  bool use_residual_{false};
   uint32_t opq_iter_{core_interface::kDefaultOpqNumIterations};
   uint32_t opq_pq_iter_{core_interface::kDefaultOpqPqNumIterations};
 };
@@ -265,6 +268,10 @@ class ZVEC_API VectorIndexParams : public IndexParams {
 
   void set_quantizer_param(const QuantizerParam &quantizer_param) {
     quantizer_param_ = quantizer_param;
+  }
+
+  bool use_residual() const {
+    return dynamic_cast<const detail::ResidualEncoding *>(this) != nullptr;
   }
 
   // Convenience getter for internal use (engine_helper, segment, etc.)
@@ -723,6 +730,8 @@ class ZVEC_API IVFIndexParams : public VectorIndexParams {
     return type() == other.type() &&
            metric_type() ==
                static_cast<const IVFIndexParams &>(other).metric_type() &&
+           use_residual() ==
+               static_cast<const IVFIndexParams &>(other).use_residual() &&
            n_list_ == static_cast<const IVFIndexParams &>(other).n_list_ &&
            n_iters_ == static_cast<const IVFIndexParams &>(other).n_iters_ &&
            use_soar_ == static_cast<const IVFIndexParams &>(other).use_soar_ &&
@@ -737,6 +746,10 @@ class ZVEC_API IVFIndexParams : public VectorIndexParams {
   int n_iters_;
   bool use_soar_;
 };
+
+// Explicit V2 writer for multi-list FP32 L2 IVF-PQ4. Constructing the
+// original IVFIndexParams always preserves V1, including for old binaries.
+using ResidualIVFIndexParams = detail::ResidualIndexParams<IVFIndexParams>;
 
 class ZVEC_API DiskAnnIndexParams : public VectorIndexParams {
  public:

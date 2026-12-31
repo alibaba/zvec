@@ -167,8 +167,6 @@ struct PqQuantizerParam : public QuantizerParam {
   int num_bits = kDefaultPqNumBits;
   bool fast_scan =
       kDefaultPqFastScan;  // IVF packed PQ4 scan; requires num_bits == 4
-  bool use_residual =
-      false;  // Multi-list FP32 L2 IVF-PQ4, requires a v2 reader.
   uint32_t opq_iter = kDefaultOpqNumIterations;
   uint32_t opq_pq_iter = kDefaultOpqPqNumIterations;
 
@@ -191,6 +189,17 @@ struct PqQuantizerParam : public QuantizerParam {
 
   bool deserialize_from_json_object(
       const ailego::JsonObject &json_obj) override;
+};
+
+// Keep the legacy PQ layout and vtable intact. Only V2 objects carry the
+// residual flag, including when a quantizer is cloned by an index builder.
+struct PqQuantizerParamV2 final : public PqQuantizerParam {
+  using PqQuantizerParam::PqQuantizerParam;
+  bool use_residual{false};
+
+  QuantizerParam::Pointer clone() const override {
+    return std::make_shared<PqQuantizerParamV2>(*this);
+  }
 };
 
 // preprocessor

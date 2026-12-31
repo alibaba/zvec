@@ -507,7 +507,11 @@ def test_ivf_pq4_recall_across_shifted_clusters(tmp_path, residual):
 
     coll = zvec.open(path)
     try:
-        assert coll.schema.vector("v").index_param.quantizer_param == qp
+        restored = coll.schema.vector("v").index_param
+        assert type(restored) is zvec.IVFIndexParam
+        assert restored.quantizer_param == qp
+        assert restored.to_dict()["quantizer_param"] == qp.to_dict()
+        assert pickle.loads(pickle.dumps(restored)).quantizer_param == qp
         # Probe every list, with no exact reranking to mask PQ errors.
         query = query_param("ivf", is_using_refiner=False)
         hits = 0

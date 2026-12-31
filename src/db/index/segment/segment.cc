@@ -2799,6 +2799,8 @@ Status SegmentImpl::create_vector_index(
                                    vector_index_params->metric_type() &&
                                source_params->quantize_type() ==
                                    vector_index_params->quantize_type() &&
+                               source_params->use_residual() ==
+                                   vector_index_params->use_residual() &&
                                source_params->quantizer_param() ==
                                    vector_index_params->quantizer_param();
                       })) {
