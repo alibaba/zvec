@@ -809,8 +809,8 @@ INSTANTIATE_TEST_SUITE_P(
 
 void CheckTrainedIVF(core::IVFBuilder &builder, const std::string &path,
                      const std::string &key, const float *row,
-                     const core::IndexQueryMeta &query_meta,
-                     uint64_t expected, bool nested = false) {
+                     const core::IndexQueryMeta &query_meta, uint64_t expected,
+                     bool nested = false) {
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   ASSERT_NE(nullptr, dumper);
   ASSERT_EQ(0, dumper->create(path));
@@ -1462,9 +1462,8 @@ TEST(IVFTraining, KmeansMultiThreadFallbackAcrossPageBoundaryInputs) {
       test_util::RemoveTestFiles(path);
       auto index = IndexFactory::CreateAndInitIndex(*param);
       ASSERT_NE(nullptr, index);
-      ASSERT_EQ(0,
-                index->open(path, {StorageOptions::StorageType::kBufferPool,
-                                   true}));
+      ASSERT_EQ(0, index->open(
+                       path, {StorageOptions::StorageType::kBufferPool, true}));
       std::vector<float> row(dim, 0.0f);
       for (uint32_t i = 0; i < kCount; ++i) {
         row[0] = static_cast<float>(i + 1);
@@ -1773,8 +1772,8 @@ TEST(IVFTraining, CosineUsesAutomaticBudgetBeforePostingTraining) {
         // Enough for a reader and centroids, below the 163 KiB input.
         auto &budget = ailego::MemoryLimitPool::get_instance();
         const size_t room = 128UL << 10;
-        const size_t headroom = budget.capacity() - budget.external_used() -
-                                budget.metadata_used();
+        const size_t headroom =
+            budget.capacity() - budget.external_used() - budget.metadata_used();
         ASSERT_GT(headroom, room);
         ASSERT_NO_THROW(filler.add(headroom - room));
       }
@@ -2046,8 +2045,9 @@ TEST(IVFPqStorage, NewIndexReusesEncodingWorkspaceUnderTightBudget) {
   ASSERT_EQ(0, dumper->create(path));
 
   // One cosine scratch row must serve both full blocks and the final tail.
-  const auto scratch = AllocationProbe::Measure<turbo::PqModel::Vector<uint8_t>>(
-      [&](auto &v) { v.resize(dim * sizeof(float)); });
+  const auto scratch =
+      AllocationProbe::Measure<turbo::PqModel::Vector<uint8_t>>(
+          [&](auto &v) { v.resize(dim * sizeof(float)); });
   AllocationProbe probe{scratch, false, 0};
   probe.aligned = true;
   constexpr size_t room = 32UL << 10;
@@ -2117,8 +2117,9 @@ TEST(IVFPqStorage, OverwriteReservesEncodingWorkspaceBeforeTruncate) {
     ASSERT_EQ(0, seed->open(path, {mmap, true}));
     ASSERT_NO_FATAL_FAILURE(add_rows(seed, kPqCount));
     ASSERT_EQ(0, seed->train());
-    auto quantizer = std::static_pointer_cast<core::IVFStreamer>(
-                         seed->index_searcher())->quantizer();
+    auto quantizer =
+        std::static_pointer_cast<core::IVFStreamer>(seed->index_searcher())
+            ->quantizer();
     ASSERT_TRUE(quantizer);
     ASSERT_EQ(0, seed->close());
     const auto original = contents();
@@ -2131,9 +2132,9 @@ TEST(IVFPqStorage, OverwriteReservesEncodingWorkspaceBeforeTruncate) {
     // The first record table holds labels. Reject the second (dump keys)
     // to isolate the completed build from training's higher memory peak.
     using Records = ailego::BudgetedVector<core::IVFBuildRecords::Record>;
-    AllocationProbe stop{AllocationProbe::Measure<Records>(
-                             [&](auto &v) { v.resize(rows); }),
-                         false, 2};
+    AllocationProbe stop{
+        AllocationProbe::Measure<Records>([&](auto &v) { v.resize(rows); }),
+        false, 2};
     stop.aligned = true;
     ASSERT_EQ(core::IndexError_NoMemory,
               stop.run([&] { return target->train(); }));
