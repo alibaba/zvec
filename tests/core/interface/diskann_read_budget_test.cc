@@ -1025,6 +1025,25 @@ TEST_P(DiskAnnReadBudgetTest, SameThreadSwitchReleasesIdleReaderContexts) {
     if (background_running) Budget::resume_background(rss);
   });
   ASSERT_TRUE(rss.configure_process_rss_limit(kHighRss));
+  auto query = std::make_shared<DiskAnnQueryParam>();
+  query->topk = 2;
+  query->list_size = 48;
+  const VectorData input{DenseVector{rows.data() + kDimension}};
+  // DiskANN is approximate. Use the same graph under ample headroom as
+  // the reference for both result APIs when switching among its copies.
+  std::array<int64_t, 2> expected{};
+  {
+    auto reference = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, reference);
+    ASSERT_EQ(0, reference->open(path, {GetParam(), false, true}));
+    SearchResult result;
+    ASSERT_EQ(0, reference->search(input, query, &result));
+    ASSERT_EQ(expected.size(), result.doc_list_.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+      expected[i] = result.doc_list_[i].key();
+    ASSERT_NE(expected[0], expected[1]);
+    ASSERT_EQ(0, reference->close());
+  }
   std::array<Index::Pointer, 12> readers;
   for (size_t i = 0; i < readers.size(); ++i) {
     const auto copy = (directory_ / (std::to_string(i) + ".index")).string();
@@ -1036,10 +1055,6 @@ TEST_P(DiskAnnReadBudgetTest, SameThreadSwitchReleasesIdleReaderContexts) {
 
   // Keep every reader open but leave room for only a few query workspaces.
   ASSERT_TRUE(Budget::configure_headroom(rss, 128UL << 10));
-  auto query = std::make_shared<DiskAnnQueryParam>();
-  query->topk = 2;
-  query->list_size = 48;
-  const VectorData input{DenseVector{rows.data() + kDimension}};
   for (bool ids_only : {false, true}) {
     SCOPED_TRACE(ids_only);
     for (size_t i = 0; i < readers.size(); ++i) {
@@ -1049,12 +1064,13 @@ TEST_P(DiskAnnReadBudgetTest, SameThreadSwitchReleasesIdleReaderContexts) {
         std::array<float, 2> scores{};
         ASSERT_EQ(0, readers[i]->search_internal_ids(input, query, ids.data(),
                                                      scores.data()));
-        EXPECT_EQ(1, ids.front());
+        EXPECT_EQ(expected, ids);
       } else {
         SearchResult result;
         ASSERT_EQ(0, readers[i]->search(input, query, &result));
         ASSERT_EQ(2u, result.doc_list_.size());
-        EXPECT_EQ(1u, result.doc_list_.front().key());
+        for (size_t j = 0; j < expected.size(); ++j)
+          EXPECT_EQ(expected[j], result.doc_list_[j].key());
       }
       Budget::refresh_rss(rss);
     }
