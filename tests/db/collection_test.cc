@@ -121,6 +121,24 @@ class CollectionTest : public ::testing::Test {
     collection_ = std::move(result).value();
   }
 
+  // A prior manifest can still be pinned. Directory iteration order varies
+  // across filesystems, so block the ID after the largest numbered manifest.
+  uint32_t next_manifest_id() {
+    uint32_t next = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(col_path)) {
+      if (entry.path().stem() != GetFileName(FileID::MANIFEST_FILE)) {
+        continue;
+      }
+      const auto ext = entry.path().extension().string();
+      if (ext.size() > 1 &&
+          ext.find_first_not_of("0123456789", 1) == std::string::npos) {
+        const auto id = static_cast<uint32_t>(std::stoul(ext.substr(1)));
+        next = std::max(next, id + 1);
+      }
+    }
+    return next;
+  }
+
   void reopen_preferring_sealed_fts() {
     ASSERT_TRUE(collection_->close().ok());
     collection_.reset();
@@ -1082,17 +1100,7 @@ TEST_F(CollectionTest, OptimizeKeepsReplayBlockAfterFailedUpsertFlush) {
     ASSERT_EQ(
         barrier->compacted.get_future().wait_for(std::chrono::seconds(10)),
         std::future_status::ready);
-    for (const auto &entry : std::filesystem::directory_iterator(col_path)) {
-      if (entry.path().stem() == GetFileName(FileID::MANIFEST_FILE)) {
-        // Directory iteration order varies across filesystems.
-        const auto suffix = entry.path().extension().string().substr(1);
-        if (!suffix.empty() &&
-            suffix.find_first_not_of("0123456789") == std::string::npos) {
-          manifest_id = std::max(manifest_id,
-                                 static_cast<uint32_t>(std::stoul(suffix)) + 1);
-        }
-      }
-    }
+    manifest_id = next_manifest_id();
     ASSERT_GT(manifest_id, 0u);
     std::vector<Doc> updates{make_doc("existing", 3)};
     ASSERT_NO_FATAL_FAILURE(expect_write(collection_->upsert(updates), 1));
@@ -4173,16 +4181,10 @@ TEST_F(InvertedSealTest, FailedMergeCommitKeepsBothInputs) {
   ASSERT_NO_FATAL_FAILURE(during_optimize(
       "Compacted scalar and scalar index",
       [&] {
-        for (const auto &entry :
-             std::filesystem::directory_iterator(col_path)) {
-          if (entry.path().stem() == GetFileName(FileID::MANIFEST_FILE)) {
-            auto id = std::stoul(entry.path().extension().string().substr(1));
-            path = FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE,
-                                            id + 1);
-          }
-        }
-        ASSERT_FALSE(path.empty());
-        ASSERT_TRUE(FileHelper::CreateDirectory(path));
+        const auto id = next_manifest_id();
+        ASSERT_GT(id, 0u);
+        path = FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE, id);
+        ASSERT_TRUE(FileHelper::CreateDirectory(path)) << path;
       },
       StatusCode::INTERNAL_ERROR));
   ASSERT_TRUE(FileHelper::RemoveDirectory(path));
