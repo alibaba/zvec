@@ -363,6 +363,8 @@ class CollectionImpl : public Collection {
   // Prepared during open and immutable until close. Queries hold
   // schema_handle_mtx_ shared; close holds it exclusively before clearing.
   std::vector<Segment::Ptr> read_only_segments_;
+  // Same order as read_only_segments_. Clean segments have a null filter.
+  std::vector<IndexFilter::Ptr> read_only_filters_;
   std::unordered_map<std::string, QueryInternalIdsField>
       query_internal_ids_fields_;
 
@@ -541,6 +543,7 @@ Status CollectionImpl::close_unsafe() {
   }
 
   query_internal_ids_fields_.clear();
+  read_only_filters_.clear();
   read_only_segments_.clear();
 
   // always release resources regardless of flush outcome
@@ -1057,7 +1060,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
 Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
                                        bool &publishing) {
   std::vector<Segment::Ptr> persist_segments;
-  IndexFilter::Ptr compact_filter;
+  DeleteStore::Ptr compact_snapshot;
 
   // Phase 1: prepare a replacement, then checkpoint and switch writers.
   {
@@ -1097,7 +1100,7 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     // A later upsert may exist only in the new writer's unsynced WAL.
     // Never purge its checkpointed predecessor during this compaction.
     if (!persist_segments.empty() && !delete_store_->empty()) {
-      compact_filter = delete_store_->clone()->make_filter();
+      compact_snapshot = delete_store_->clone();
     }
   }
 
@@ -1119,9 +1122,9 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
   if (persist_segments.empty()) return Status::OK();
 
   std::vector<SegmentID> expired;
-  auto plan =
-      prepare_compact_tasks(schema_, persist_segments, options.concurrency_,
-                            compact_filter, &expired);
+  auto plan = prepare_compact_tasks(
+      schema_, persist_segments, options.concurrency_,
+      compact_snapshot ? compact_snapshot->make_filter() : nullptr, &expired);
   if (!plan.has_value()) {
     return plan.error();
   }
@@ -1171,12 +1174,18 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
     }
     task->disarm_unpublished_artifacts();
     moved_artifacts.arm(pending_moved_dir);
-    compact_task.output_segment_meta_->set_id(new_segment_id);
+    auto &meta = *compact_task.output_segment_meta_;
+    meta.set_id(new_segment_id);
+    if (compact_task.filter_) {
+      // Only a purging merge excludes every tombstone in the snapshot.
+      // Count inside the final bounds, including holes from earlier merges.
+      meta.set_compacted_deletes(
+          compact_snapshot->range_count(meta.min_doc_id(), meta.max_doc_id()));
+    }
 
-    auto new_segment =
-        Segment::Open(path_, *schema_, *compact_task.output_segment_meta_,
-                      id_map_, delete_store_, version_manager_,
-                      SegmentOptions{true, options_.enable_mmap_});
+    auto new_segment = Segment::Open(
+        path_, *schema_, meta, id_map_, delete_store_, version_manager_,
+        SegmentOptions{true, options_.enable_mmap_});
     if (!new_segment.has_value()) {
       return new_segment.error();
     }
@@ -2033,6 +2042,14 @@ void CollectionImpl::prepare_query_internal_ids() {
   read_only_segments_ = get_all_segments();
   for (const auto &field : schema_->vector_fields()) {
     if (!field->is_dense_vector()) continue;
+    if (read_only_filters_.empty()) {
+      // The read-only snapshot fixes both the segment bounds and the bitmap.
+      // Resolve once for all dense fields without scanning physical row IDs.
+      read_only_filters_.reserve(read_only_segments_.size());
+      for (const auto &segment : read_only_segments_) {
+        read_only_filters_.push_back(segment->get_read_only_deletion_filter());
+      }
+    }
     const auto *index_params =
         dynamic_cast<const VectorIndexParams *>(field->index_params().get());
     QueryInternalIdsField resolved{field.get(), {}};
@@ -2049,7 +2066,7 @@ void CollectionImpl::prepare_query_internal_ids() {
       resolved.indexers.push_back(std::move(indexer));
     }
     if (resolved.indexers.size() == 1 && resolved.indexers[0] &&
-        !read_only_segments_[0]->get_filter() &&
+        !read_only_filters_[0] &&
         read_only_segments_[0]->has_identity_doc_ids()) {
       const auto [primary, reference] =
           resolved.indexers[0]->single_block_indexers();
@@ -2167,8 +2184,7 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
     const auto &indexer = indexers[segment_id];
     if (!indexer || !indexer->has_searchable_indexers()) continue;
     searched = true;
-    auto filter = segment->get_filter();
-    params.filter = filter.get();
+    params.filter = read_only_filters_[segment_id].get();
     auto status = indexer->search_internal_ids(
         vector_data, params, out.ids.data(),
         out.scores.empty() ? nullptr : out.scores.data());

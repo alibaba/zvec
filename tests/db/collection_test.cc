@@ -60,9 +60,11 @@
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
+#include "db/index/segment/segment.h"
 #include "db/index/storage/wal/local_wal_file.h"
 #include "index/utils/utils.h"
 #include "zvec/ailego/utility/float_helper.h"
@@ -690,16 +692,10 @@ TEST_F(CollectionTest, UpsertsRecoverWhenIdMapIsAheadOfManifest) {
   EXPECT_TRUE(stale.value().empty());
 }
 
-TEST_F(CollectionTest, OptimizeKeepsReplayBlockAfterFailedUpsertFlush) {
-  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
-  std::vector<Doc> initial{make_doc("existing", 1)};
-  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1));
-  ASSERT_TRUE(collection_->optimize().ok());
-  std::vector<Doc> second{make_doc("other", 2)};
-  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(second), 1));
-
-  // Pause the second optimize after it has compacted both input segments,
-  // while concurrent writes are allowed and before it publishes its version.
+// Pause after scalar compaction, while concurrent writes are allowed and
+// before the output segment is opened and published.
+static void DuringCompaction(const Collection::Ptr &collection,
+                             const std::function<void()> &action) {
   struct CompactBarrier final : ailego::Logger {
     int init(const ailego::Params &) override {
       return 0;
@@ -721,23 +717,33 @@ TEST_F(CollectionTest, OptimizeKeepsReplayBlockAfterFailedUpsertFlush) {
   auto previous = ailego::LoggerBroker::Register(barrier);
   ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
   auto optimizer =
-      std::async(std::launch::async, [&] { return collection_->optimize(); });
+      std::async(std::launch::async, [&] { return collection->optimize(); });
+  auto release = ailego::ScopeGuard::Make([&] {
+    barrier->resume.set_value();
+    auto status = optimizer.get();
+    ailego::LoggerBroker::Register(previous);
+    ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
+    EXPECT_TRUE(status.ok()) << status.message();
+  });
+  ASSERT_EQ(barrier->compacted.get_future().wait_for(std::chrono::seconds(10)),
+            std::future_status::ready);
+  action();
+}
+
+TEST_F(CollectionTest, OptimizeKeepsReplayBlockAfterFailedUpsertFlush) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial{make_doc("existing", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1));
+  ASSERT_TRUE(collection_->optimize().ok());
+  std::vector<Doc> second{make_doc("other", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(second), 1));
+
   uint32_t manifest_id = 0;
   auto manifest_path = [&] {
     return FileHelper::MakeFilePath(col_path, FileID::MANIFEST_FILE,
                                     manifest_id);
   };
-  {
-    auto release = ailego::ScopeGuard::Make([&] {
-      barrier->resume.set_value();
-      auto status = optimizer.get();
-      ailego::LoggerBroker::Register(previous);
-      ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
-      EXPECT_TRUE(status.ok()) << status.message();
-    });
-    ASSERT_EQ(
-        barrier->compacted.get_future().wait_for(std::chrono::seconds(10)),
-        std::future_status::ready);
+  auto fail_flush = [&] {
     for (const auto &entry : std::filesystem::directory_iterator(col_path)) {
       if (entry.path().stem() == GetFileName(FileID::MANIFEST_FILE)) {
         manifest_id =
@@ -752,7 +758,8 @@ TEST_F(CollectionTest, OptimizeKeepsReplayBlockAfterFailedUpsertFlush) {
     ASSERT_FALSE(status.ok());
     ASSERT_NE(status.message().find(manifest_path()), std::string::npos);
     ASSERT_TRUE(FileHelper::RemoveDirectory(manifest_path()));
-  }
+  };
+  ASSERT_NO_FATAL_FAILURE(DuringCompaction(collection_, fail_flush));
 
   // Block the close-time retry to reopen with exactly the manifest that
   // optimize published and the WAL left by the failed flush.
@@ -770,6 +777,90 @@ TEST_F(CollectionTest, OptimizeKeepsReplayBlockAfterFailedUpsertFlush) {
   auto stale = collection_->query(query);
   ASSERT_TRUE(stale.has_value()) << stale.error().message();
   EXPECT_TRUE(stale->empty());
+}
+
+TEST_F(CollectionTest, OptimizeCountsOnlyDeletesRemovedByItsSnapshot) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> docs;
+  for (int i = 0; i < 10; ++i) {
+    docs.push_back(make_doc(std::to_string(i), i));
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 10));
+
+  // Read the persisted count and exercise the actual sealed IPC filter.
+  // Global ID 5 remains at local row 2 in all three outputs.
+  auto check_output = [&](size_t rows, uint64_t compacted, bool deleted) {
+    ASSERT_TRUE(collection_->close().ok());
+    auto manager = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(manager.has_value()) << manager.error().message();
+    auto version = (*manager)->get_current_version();
+    auto metas = version.persisted_segment_metas();
+    ASSERT_EQ(metas.size(), 1u);
+    const auto &meta = *metas.front();
+    ASSERT_EQ(meta.doc_count(), rows);
+    EXPECT_EQ(meta.compacted_deletes(), compacted);
+    auto deletes = DeleteStore::CreateAndLoad(
+        version.schema().name(),
+        FileHelper::MakeFilePath(col_path, FileID::DELETE_FILE,
+                                 version.delete_snapshot_path_suffix()));
+    ASSERT_NE(deletes, nullptr);
+    auto segment = Segment::Open(col_path, version.schema(), meta, nullptr,
+                                 deletes, *manager, SegmentOptions{true, true});
+    ASSERT_TRUE(segment.has_value()) << segment.error().message();
+    auto state = (*segment)->prepare_forward_read({}, true);
+    ASSERT_TRUE(state.ok()) << state.status().ToString();
+    const auto &filter = state->deletion_filter;
+    ASSERT_NE(filter, nullptr);
+    EXPECT_EQ(filter->range_is_clean(), !deleted);
+    EXPECT_EQ(filter->is_filtered(2), deleted);
+    EXPECT_FALSE(filter->is_filtered(1));
+    if (!deleted) {
+      // Simulate a delete during recall on this private copy of the bitmap.
+      deletes->mark_deleted(5);
+      EXPECT_FALSE(filter->range_is_clean());
+      EXPECT_TRUE(filter->is_filtered(2));
+
+      // A damaged snapshot is missing the tombstone for ID 4. A later
+      // deletion of ID 5 restores the count but must not enable skipping.
+      auto incomplete = std::make_shared<DeleteStore>(version.schema().name());
+      incomplete->mark_deleted(2);
+      auto recovered =
+          Segment::Open(col_path, version.schema(), meta, nullptr, incomplete,
+                        *manager, SegmentOptions{true, true});
+      ASSERT_TRUE(recovered) << recovered.error().message();
+      incomplete->mark_deleted(5);
+      ASSERT_EQ(incomplete->count(), compacted);
+      auto read = (*recovered)->prepare_forward_read({}, true);
+      ASSERT_TRUE(read.ok()) << read.status().ToString();
+      ASSERT_NE(read->deletion_filter, nullptr);
+      EXPECT_FALSE(read->deletion_filter->range_is_clean());
+      auto read_only_filter = (*recovered)->get_read_only_deletion_filter();
+      ASSERT_NE(read_only_filter, nullptr);
+      EXPECT_TRUE(read_only_filter->is_filtered(2));
+    }
+  };
+
+  // The retained range is [1, 8]. Only the two interior deletes count.
+  ASSERT_NO_FATAL_FAILURE(
+      expect_write(collection_->delete_({"0", "2", "4", "9"}), 4));
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(check_output(6, 2, false));
+
+  // A second purge keeps the old holes and removes two more rows. A
+  // concurrent delete must not enter the snapshot count or hide itself.
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->delete_({"6", "7"}), 2));
+  ASSERT_NO_FATAL_FAILURE(DuringCompaction(
+      collection_, [&] { expect_write(collection_->delete_({"5"}), 1); }));
+  ASSERT_NO_FATAL_FAILURE(check_output(4, 4, true));
+
+  // One deleted row out of five is below the purge threshold. This merge
+  // physically retains ID 5 and must not treat it as a compacted delete.
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  std::vector<Doc> next{make_doc("10", 10)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(next), 1));
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(check_output(5, 0, true));
 }
 
 TEST_F(CollectionTest, Feature_Write_InvalidIdRejectsWholeBatch) {
@@ -4202,7 +4293,8 @@ TEST_F(CollectionTest, Feature_Optimize_Cancel) {
     // neither queue a replacement build nor disarm cancellation.
     auto duplicate = collection_->optimize();
     ASSERT_EQ(duplicate.code(), StatusCode::FAILED_PRECONDITION);
-    EXPECT_NE(duplicate.message().find("already in progress"), std::string::npos);
+    EXPECT_NE(duplicate.message().find("already in progress"),
+              std::string::npos);
     ASSERT_NO_FATAL_FAILURE(check_search());
     if (merge) {
       ASSERT_NO_FATAL_FAILURE(

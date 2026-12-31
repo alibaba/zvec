@@ -87,12 +87,54 @@ void global_init() {
   });
 }
 
+namespace {
+
+// Capture once when the row set becomes immutable. Both vector recall and
+// read-only internal ID searches must use the same validated range.
+struct SegmentDeleteRange {
+  static SegmentDeleteRange Capture(const SegmentMeta &meta,
+                                    const std::vector<uint64_t> &ids,
+                                    const DeleteStore &store) {
+    if (ids.empty() || ids.front() > ids.back() ||
+        ids.front() != meta.min_doc_id() || ids.back() != meta.max_doc_id()) {
+      return {};
+    }
+
+    // Each removed row needs a distinct hole. Subtract the two distances
+    // instead of adding one to the inclusive range, which can overflow.
+    const auto distance = ids.back() - ids.front();
+    const auto row_distance = ids.size() - 1;
+    const auto compacted = meta.compacted_deletes();
+    if (distance < row_distance || compacted > distance - row_distance)
+      return {};
+
+    // A later deletion (including WAL replay) could mask a missing historical
+    // tombstone by bringing the count back up to the recorded baseline.
+    if (compacted && store.range_count(ids.front(), ids.back()) < compacted) {
+      return {};
+    }
+    return {ids.front(), ids.back(), compacted};
+  }
+
+  bool is_clean(const DeleteStore &store) const {
+    // Tombstones only accumulate for these immutable IDs. Any future GC
+    // must invalidate or recompute the baseline before dropping entries.
+    return first <= last && store.range_count(first, last) == compacted;
+  }
+
+  uint64_t first{1};
+  uint64_t last{0};
+  uint64_t compacted{0};
+};
+
+}  // namespace
+
 class SegmentImpl : public Segment,
                     public std::enable_shared_from_this<SegmentImpl> {
  public:
   using Ptr = std::shared_ptr<SegmentImpl>;
 
-  class SegmentIndexFilter : public IndexFilter {
+  class SegmentIndexFilter final : public DeletionFilter {
    public:
     SegmentIndexFilter(const DeleteStore::Ptr &delete_store,
                        SegmentImpl::Ptr impl)
@@ -240,7 +282,9 @@ class SegmentImpl : public Segment,
       const std::string &field_name, const fts::FtsAstNode &ast,
       const fts::FtsQueryParams &params) override;
 
-  const IndexFilter::Ptr get_filter() override;
+  DeletionFilter::Ptr get_deletion_filter() override;
+
+  IndexFilter::Ptr get_read_only_deletion_filter() override;
 
   Status create_all_vector_indexes(
       int concurrency, SegmentMeta::Ptr *new_segment_meta,
@@ -609,7 +653,8 @@ class SegmentImpl : public Segment,
       quant_vector_indexers_;
 
   // index filter
-  IndexFilter::Ptr filter_;
+  DeletionFilter::Ptr filter_;
+  SegmentDeleteRange delete_range_;
 
   std::string path_;
   std::string seg_path_;
@@ -683,7 +728,7 @@ class SegmentImpl : public Segment,
     // Persisted IPC projections own their views. On a read-only segment
     // with a writing block, only batch fetch uses the state.
     bool owning_views{false};
-    arrow::Result<IndexFilter::Ptr> deletion_filter{IndexFilter::Ptr{}};
+    arrow::Result<DeletionFilter::Ptr> deletion_filter{DeletionFilter::Ptr{}};
     std::unordered_map<std::string, Column> columns;
     // Read-only batch fetch can locate all selected columns with one layout.
     std::vector<std::vector<uint64_t>> fetch_offsets;
@@ -888,6 +933,11 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
   }
 
   fresh_persist_block_offset();
+
+  if (options_.read_only_ && delete_store_) {
+    delete_range_ =
+        SegmentDeleteRange::Capture(*segment_meta_, doc_ids_, *delete_store_);
+  }
 
   // The read state is an optimization. Failing to prepare it must not make
   // the segment unopenable; queries use locked fetch instead.
@@ -2599,7 +2649,24 @@ InvertedColumnIndexer::Ptr SegmentImpl::get_scalar_indexer(
   return nullptr;
 }
 
-const IndexFilter::Ptr SegmentImpl::get_filter() {
+IndexFilter::Ptr SegmentImpl::get_read_only_deletion_filter() {
+  if (delete_store_->empty() || delete_range_.is_clean(*delete_store_)) {
+    return nullptr;
+  }
+  return filter_;
+}
+
+Segment::DeletionFilter::Ptr Segment::prepare_deletion_filter() {
+  auto live = get_deletion_filter();
+  if (!live) return nullptr;
+  auto state = prepare_forward_read({}, true);
+  if (state.ok() && state->deletion_filter) {
+    return std::move(state->deletion_filter);
+  }
+  return live;
+}
+
+Segment::DeletionFilter::Ptr SegmentImpl::get_deletion_filter() {
   if (delete_store_->empty()) {
     return nullptr;
   }
@@ -3476,6 +3543,10 @@ void SegmentImpl::remove_writing_forward_block() {
   // writers. Readers must see the metadata and read state change together.
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   segment_meta_->remove_writing_forward_block();
+  if (delete_store_) {
+    delete_range_ =
+        SegmentDeleteRange::Capture(*segment_meta_, doc_ids_, *delete_store_);
+  }
   reserved_next_writing_block_id_.reset();
   publish_persisted_read_state();
 }
@@ -4505,11 +4576,18 @@ namespace {
 // candidate takes neither the segment lock nor a segment reference. The
 // delete bitmap is still consulted live, so deletes made during the query
 // remain visible exactly as with the segment's own filter.
-class PersistedDeletionFilter final : public IndexFilter {
+class PersistedDeletionFilter final : public Segment::DeletionFilter {
  public:
   PersistedDeletionFilter(ForwardColumn::Ptr doc_ids,
-                          std::shared_ptr<const DeleteStore> delete_store)
-      : doc_ids_(std::move(doc_ids)), delete_store_(std::move(delete_store)) {}
+                          std::shared_ptr<const DeleteStore> delete_store,
+                          SegmentDeleteRange range)
+      : doc_ids_(std::move(doc_ids)),
+        delete_store_(std::move(delete_store)),
+        range_(range) {}
+
+  bool range_is_clean() const override {
+    return range_.is_clean(*delete_store_);
+  }
 
   // Requires a fixed-width uint64 column with one raw span per chunk.
   static bool Supports(const ForwardColumn &doc_ids) {
@@ -4617,6 +4695,7 @@ class PersistedDeletionFilter final : public IndexFilter {
 
   const ForwardColumn::Ptr doc_ids_;
   const std::shared_ptr<const DeleteStore> delete_store_;
+  const SegmentDeleteRange range_;
 };
 
 }  // namespace
@@ -4660,7 +4739,7 @@ arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
     fields.push_back(column->field());
     selected.push_back(std::move(column));
   }
-  IndexFilter::Ptr deletion_filter;
+  DeletionFilter::Ptr deletion_filter;
   if (with_deletion) {
     ARROW_ASSIGN_OR_RAISE(deletion_filter, state->deletion_filter);
   }
@@ -5848,8 +5927,8 @@ SegmentImpl::build_persisted_read_state() const {
       if (!ids.ok()) {
         next->deletion_filter = ids.status();
       } else if (PersistedDeletionFilter::Supports(**ids)) {
-        next->deletion_filter =
-            std::make_shared<PersistedDeletionFilter>(*ids, delete_store_);
+        next->deletion_filter = std::make_shared<PersistedDeletionFilter>(
+            *ids, delete_store_, delete_range_);
       }
     }
   }

@@ -50,16 +50,28 @@ class Segment {
  public:
   using Ptr = std::shared_ptr<Segment>;
 
+  // Evaluates live deletions by segment-local row ID. Only immutable views
+  // with validated ID bounds can prove the range clean.
+  class DeletionFilter : public IndexFilter {
+   public:
+    using Ptr = std::shared_ptr<DeletionFilter>;
+    // True when no retained row is deleted. Tombstones for rows removed
+    // during compaction can still fall inside the sealed segment's range.
+    // Recheck after recall if this was used to skip row checks.
+    virtual bool range_is_clean() const {
+      return false;
+    }
+  };
+
   // How one query reads forward columns. A null view selects locked
   // Segment::fetch. Schema and row count are captured together with it.
   struct ForwardReadState {
     std::shared_ptr<arrow::Schema> schema;
     uint64_t num_rows{0};
     ForwardReadView::Ptr view;
-    // Persisted IPC only. Same results as get_filter() without a
-    // per-candidate segment lock. The delete bitmap is still read live.
-    // Null selects get_filter().
-    IndexFilter::Ptr deletion_filter;
+    // Persisted IPC only. Reads the live delete bitmap without a per-row
+    // segment lock. Fall back to get_deletion_filter() when null.
+    DeletionFilter::Ptr deletion_filter;
   };
 
   // Captures how a query reads `columns` per candidate. Persisted IPC segments
@@ -306,9 +318,20 @@ class Segment {
       const std::string &field_name, const fts::FtsAstNode &ast,
       const fts::FtsQueryParams &params) = 0;
 
-  // Returned filter is evaluated with segment-local row IDs. It translates the
-  // local row ID to a global doc ID before consulting the delete store.
-  virtual const IndexFilter::Ptr get_filter() = 0;
+  // Return null if the collection's delete store is empty. Otherwise map
+  // segment-local rows to global doc IDs and check the live delete bitmap.
+  virtual DeletionFilter::Ptr get_deletion_filter() = 0;
+
+  // Use when forward preparation did not already supply a deletion filter.
+  // Prefer the owning IPC view and fall back to the live segment lookup.
+  DeletionFilter::Ptr prepare_deletion_filter();
+
+  // Only for read-only collections after WAL recovery. The rows and delete
+  // bitmap stay fixed, so callers can cache a null filter for clean segments.
+  // This method does not copy the bitmap.
+  virtual IndexFilter::Ptr get_read_only_deletion_filter() {
+    return get_deletion_filter();
+  }
 
   // ---- Persistence and lifecycle -----------------------------------------
   virtual Status flush() = 0;

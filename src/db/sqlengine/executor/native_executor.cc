@@ -163,8 +163,7 @@ NativeExecutor::build_ranked_recall_tasks(
                      : ForwardFilterMode::kPrecomputed;
     }
     DocFilter::Ptr doc_filter;
-    if (prepared.query_info->invert_cond() || forward_filter ||
-        prepared.segment->get_filter()) {
+    if (prepared.query_info->invert_cond() || forward_filter) {
       doc_filter =
           std::make_shared<DocFilter>(prepared.segment, prepared.query_info,
                                       std::move(forward_filter), fwd_mode);
@@ -216,24 +215,10 @@ Result<IndexResults::Ptr> NativeExecutor::recall_vector(
   query_params.dimension = vector_cond->dimension();
   query_params.query_params = vector_cond->query_params();
 
-  IndexFilter::Ptr live_deletion;
   if (doc_filter) {
     auto brute_force_keys = doc_filter->get_bf_by_keys_and_update(bf_ratio);
     if (brute_force_keys) {
       query_params.bf_pks.emplace_back(std::move(brute_force_keys.value()));
-    }
-    // Set filter after brute force check so unfiltered fast paths stay nullptr.
-    query_params.filter = doc_filter->empty() ? nullptr : doc_filter.get();
-  } else {
-    // Re-check deletion state at execution time so a concurrent first delete
-    // arriving after planning is still observed.
-    live_deletion = segment->get_filter();
-    if (live_deletion) {
-      auto prep = segment->prepare_forward_read({}, true);
-      if (prep.ok() && prep->deletion_filter) {
-        live_deletion = std::move(prep->deletion_filter);
-      }
-      query_params.filter = live_deletion.get();
     }
   }
 
@@ -263,20 +248,44 @@ Result<IndexResults::Ptr> NativeExecutor::recall_vector(
         vector_cond->vector_sparse_values().data()};
   }
 
-  auto result = vector_indexer->search(vector_data, query_params);
-  if (doc_filter) {
-    auto cb_err = doc_filter->callback_error();
-    if (!cb_err.ok()) {
-      return tl::make_unexpected(cb_err);
+  auto search = [&](const IndexFilter *filter) -> Result<IndexResults::Ptr> {
+    query_params.filter = filter;
+    auto result = vector_indexer->search(vector_data, query_params);
+    if (doc_filter) {
+      auto cb_err = doc_filter->callback_error();
+      if (!cb_err.ok()) {
+        return tl::make_unexpected(cb_err);
+      }
     }
-  }
-  if (group_key_reader) {
-    auto gk_err = group_key_reader->error();
-    if (!gk_err.ok()) {
-      return tl::make_unexpected(gk_err);
+    if (group_key_reader) {
+      auto gk_err = group_key_reader->error();
+      if (!gk_err.ok()) {
+        return tl::make_unexpected(gk_err);
+      }
     }
+    return result;
+  };
+
+  // Reuse the deletion view captured with the predicates. For queries with
+  // no DocFilter, resolve it here to observe the first delete after planning.
+  const auto deletion = doc_filter ? doc_filter->deletion_filter()
+                                   : segment->prepare_deletion_filter();
+  const bool has_predicate = doc_filter && doc_filter->has_predicate();
+  auto dispatch = [&](bool check_deletion) {
+    if (!has_predicate)
+      return search(check_deletion ? deletion.get() : nullptr);
+    if (check_deletion) return search(doc_filter.get());
+    const DocFilter::PredicateOnly predicate(*doc_filter);
+    return search(&predicate);
+  };
+
+  // Retry only the affected segment, retaining BF keys and group-by state.
+  const bool recheck = deletion && deletion->range_is_clean();
+  {
+    auto result = dispatch(deletion && !recheck);
+    if (!result || !recheck || deletion->range_is_clean()) return result;
   }
-  return result;
+  return dispatch(true);
 }
 
 Result<IndexResults::Ptr> NativeExecutor::recall_fts(
@@ -305,15 +314,7 @@ Result<IndexResults::Ptr> NativeExecutor::recall_fts(
     }
     params.filter = doc_filter->empty() ? nullptr : doc_filter;
   } else {
-    // Re-check deletion state at execution time for concurrent first delete.
-    auto live_deletion = segment->get_filter();
-    if (live_deletion) {
-      auto prep = segment->prepare_forward_read({}, true);
-      if (prep.ok() && prep->deletion_filter) {
-        live_deletion = std::move(prep->deletion_filter);
-      }
-      params.filter = std::move(live_deletion);
-    }
+    params.filter = segment->prepare_deletion_filter();
   }
 
   auto results =

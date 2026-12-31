@@ -1083,6 +1083,38 @@ TEST(ManifestCodecGolden, IndexParamsLastBranchWins) {
   EXPECT_EQ(decoded->type(), IndexType::HNSW);
 }
 
+TEST(ManifestCodecGolden, CompactedDeletesAreOptionalAnd64Bit) {
+  // A legacy segment with just its ID must round-trip byte for byte.
+  const std::string legacy("\x08\x01", 2);
+  auto meta = ManifestCodec::DecodeSegmentMeta(legacy);
+  ASSERT_NE(meta, nullptr);
+  EXPECT_EQ(meta->compacted_deletes(), 0u);
+  std::string encoded;
+  ManifestCodec::EncodeSegmentMeta(*meta, &encoded);
+  EXPECT_EQ(encoded, legacy);
+
+  // Field 5, varint. The range may span more than 2^32 global IDs.
+  constexpr uint64_t count = (uint64_t{1} << 32) + 6;
+  meta->set_compacted_deletes(count);
+  encoded.clear();
+  ManifestCodec::EncodeSegmentMeta(*meta, &encoded);
+  EXPECT_EQ(encoded, legacy + std::string("\x28\x86\x80\x80\x80\x10", 6));
+  auto decoded = ManifestCodec::DecodeSegmentMeta(encoded);
+  ASSERT_NE(decoded, nullptr);
+  EXPECT_EQ(decoded->compacted_deletes(), count);
+  EXPECT_EQ(*decoded, *meta);
+}
+
+TEST(ManifestCodecGolden, CompactedDeletesIgnoreWrongWireType) {
+  // Segment ID 1 followed by an empty length-delimited field 5. The previous
+  // varint must never become a count of physically removed rows.
+  auto meta =
+      ManifestCodec::DecodeSegmentMeta(std::string("\x08\x01\x2a\x00", 4));
+  ASSERT_NE(meta, nullptr);
+  EXPECT_EQ(meta->id(), 1u);
+  EXPECT_EQ(meta->compacted_deletes(), 0u);
+}
+
 TEST(ManifestCodecGolden, UnknownFieldsAreIgnored) {
   // Forward compatibility: a manifest written by a newer zvec may carry fields
   // this build does not know about. They must be skipped silently.

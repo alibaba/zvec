@@ -159,13 +159,7 @@ Status run_invert_scan_segment(const Segment::Ptr &segment, QueryInfo &seg_info,
   }
 
   // Re-check deletion state after inverted search to minimize race window.
-  IndexFilter::Ptr live_del = segment->get_filter();
-  if (live_del) {
-    auto prep = segment->prepare_forward_read({}, true);
-    if (prep.ok() && prep->deletion_filter) {
-      live_del = std::move(prep->deletion_filter);
-    }
-  }
+  auto live_del = segment->prepare_deletion_filter();
   const IndexFilter *del_ptr = live_del.get();
 
   // Check pure constant forward filter once up front.
@@ -408,7 +402,7 @@ Status run_single_pass_forward_scan(
   }
   // Re-check deletion state AFTER scan() captures its snapshot so a concurrent
   // first delete arriving before scan() is never missed.
-  IndexFilter::Ptr live_del = segment->get_filter();
+  IndexFilter::Ptr live_del = segment->get_deletion_filter();
   const IndexFilter *del_ptr = live_del.get();
 
   std::optional<cp::Expression> bound_expr;
@@ -517,12 +511,12 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
   }
 
   // Probe for a sealed IPC owning view (fast ID-first path). Only request
-  // SealedDeletionFilter when deletions exist so zero-delete scans hit the
+  // a deletion filter when deletions exist so zero-delete scans hit the
   // no-deletion fast path; re-check below so a concurrent first delete stays
   // visible.
   const std::vector<std::string> empty_cols;
   const auto &probe_cols = forward_filter ? filter_cols : empty_cols;
-  const bool had_deletions = segment->get_filter() != nullptr;
+  const bool had_deletions = segment->get_deletion_filter() != nullptr;
   auto prepared = segment->prepare_forward_read(probe_cols, had_deletions);
   if (!prepared.ok() && prepared.status().IsOutOfMemory()) {
     return Status(StatusCode::RESOURCE_EXHAUSTED, prepared.status().message());
@@ -534,18 +528,9 @@ Status run_forward_scan_segment(const Segment::Ptr &segment,
   }
 
   auto state = prepared.MoveValueUnsafe();
-  // Re-check deletion state after capturing the view so a concurrent first
-  // delete is still observed, upgrading to SealedDeletionFilter if available.
-  IndexFilter::Ptr live_del = state.deletion_filter;
-  if (!live_del) {
-    live_del = segment->get_filter();
-    if (live_del) {
-      auto del_prep = segment->prepare_forward_read({}, true);
-      if (del_prep.ok() && del_prep->deletion_filter) {
-        live_del = std::move(del_prep->deletion_filter);
-      }
-    }
-  }
+  // A first delete may have arrived while capturing the view.
+  auto live_del = std::move(state.deletion_filter);
+  if (!live_del) live_del = segment->prepare_deletion_filter();
   const IndexFilter *del_ptr = live_del.get();
 
   const uint64_t total_rows = state.num_rows;

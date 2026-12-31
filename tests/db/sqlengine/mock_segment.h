@@ -282,7 +282,7 @@ inline arrow::Result<std::shared_ptr<arrow::Table>> CreateTable(
                array_row_id, array_doc_id, tag_list_array});
 }
 
-class MockIndexFilter : public IndexFilter {
+class MockIndexFilter : public Segment::DeletionFilter {
  public:
   bool is_filtered(uint64_t id) const override {
     return id % 2 == 1;
@@ -389,7 +389,7 @@ class MockSegment : public Segment {
     return std::make_shared<arrow::TableBatchReader>(table.ValueOrDie());
   }
 
-  const IndexFilter::Ptr get_filter() override {
+  DeletionFilter::Ptr get_deletion_filter() override {
     return std::make_shared<MockIndexFilter>();
   }
 
