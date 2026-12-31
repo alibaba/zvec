@@ -1,12 +1,13 @@
 diff --git a/include/cppjieba/DictTrie.hpp b/include/cppjieba/DictTrie.hpp
-index e3e1a7e4..ad718ab5 100644
+index e3e1a7e..895a5ea 100644
 --- a/include/cppjieba/DictTrie.hpp
 +++ b/include/cppjieba/DictTrie.hpp
-@@ -7,12 +7,14 @@
+@@ -7,12 +7,15 @@
  #include <cstdlib>
  #include <cmath>
  #include <deque>
 +#include <istream>
++#include <stdexcept>
  #include <memory>
  #include <mutex>
  #include <set>
@@ -17,7 +18,7 @@ index e3e1a7e4..ad718ab5 100644
  #include "limonp/StringUtil.hpp"
  #include "limonp/Logging.hpp"
  #include "UnicodeFile.hpp"
-@@ -34,10 +36,42 @@ class DictTrie {
+@@ -34,10 +37,42 @@ class DictTrie {
      WordWeightMax,
    }; // enum UserWordWeightOption
 
@@ -60,7 +61,7 @@ index e3e1a7e4..ad718ab5 100644
    ~DictTrie() {
      delete trie_;
    }
-@@ -73,6 +107,9 @@ class DictTrie {
+@@ -73,6 +108,9 @@ class DictTrie {
    }
 
    const DictUnit* Find(RuneStrArray::const_iterator begin, RuneStrArray::const_iterator end) const {
@@ -70,7 +71,7 @@ index e3e1a7e4..ad718ab5 100644
      return trie_->Find(begin, end);
    }
 
-@@ -80,6 +117,10 @@ class DictTrie {
+@@ -80,6 +118,10 @@ class DictTrie {
          RuneStrArray::const_iterator end,
          std::vector<struct Dag>&res,
          size_t max_word_len = MAX_WORD_LENGTH) const {
@@ -81,7 +82,19 @@ index e3e1a7e4..ad718ab5 100644
      trie_->Find(begin, end, res, max_word_len);
    }
 
-@@ -168,16 +209,16 @@ class DictTrie {
+@@ -154,7 +196,10 @@ class DictTrie {
+     for (size_t i = 0; i < files.size(); i++) {
+       std::ifstream ifs;
+       OpenInputFile(ifs, files[i]);
+-      XCHECK(ifs.is_open()) << "open " << files[i] << " failed";
++      if (!ifs.is_open()) {
++        throw std::runtime_error("open " + files[i] + " failed");
++      }
++      ifs.exceptions(std::ios::badbit);
+       std::string line;
+
+       while(getline(ifs, line)) {
+@@ -168,16 +213,16 @@ class DictTrie {
 
 
   private:
@@ -106,7 +119,7 @@ index e3e1a7e4..ad718ab5 100644
      base_static_node_infos_ = cache.node_infos;
      freq_sum_ = cache.freq_sum;
      min_weight_ = cache.min_weight;
-@@ -195,6 +236,9 @@ class DictTrie {
+@@ -195,6 +240,9 @@ class DictTrie {
          break;
      }
 
@@ -116,7 +129,7 @@ index e3e1a7e4..ad718ab5 100644
      if (user_dict_paths.size()) {
        LoadUserDict(user_dict_paths);
      }
-@@ -236,14 +280,18 @@ class DictTrie {
+@@ -236,14 +284,21 @@ class DictTrie {
    }
 
    static DictCacheEntry BuildDictCacheEntry(const std::string& filePath) {
@@ -124,7 +137,11 @@ index e3e1a7e4..ad718ab5 100644
 -    std::vector<DictUnit> node_infos;
      std::ifstream ifs;
      OpenInputFile(ifs, filePath);
-     XCHECK(ifs.is_open()) << "open " << filePath << " failed.";
+-    XCHECK(ifs.is_open()) << "open " << filePath << " failed.";
++    if (!ifs.is_open()) {
++      throw std::runtime_error("open " + filePath + " failed");
++    }
++    ifs.exceptions(std::ios::badbit);
 +    return BuildDictCacheEntry(ifs, filePath);
 +  }
 +
@@ -138,7 +155,7 @@ index e3e1a7e4..ad718ab5 100644
        limonp::Split(line, buf, " ");
        XCHECK(buf.size() == DICT_COLUMN_NUM) << "split result illegal, line:" << line;
        DictUnit node_info;
-@@ -309,6 +357,7 @@ class DictTrie {
+@@ -309,6 +364,7 @@ class DictTrie {
    std::vector<DictUnit> static_node_infos_;
    std::deque<DictUnit> active_node_infos_; // must not be std::vector
    Trie * trie_;
@@ -147,14 +164,15 @@ index e3e1a7e4..ad718ab5 100644
    double freq_sum_;
    double min_weight_;
 diff --git a/include/cppjieba/HMMModel.hpp b/include/cppjieba/HMMModel.hpp
-index 11524957..1068cb16 100644
+index 1152495..9889592 100644
 --- a/include/cppjieba/HMMModel.hpp
 +++ b/include/cppjieba/HMMModel.hpp
-@@ -1,6 +1,16 @@
+@@ -1,6 +1,17 @@
  #ifndef CPPJIEBA_HMMMODEL_H
  #define CPPJIEBA_HMMMODEL_H
 
 +#include <istream>
++#include <stdexcept>
 +#include <locale.h>
 +#include <stdlib.h>
 +#include <locale>
@@ -167,7 +185,7 @@ index 11524957..1068cb16 100644
  #include "UnicodeFile.hpp"
  #include "limonp/StringUtil.hpp"
  #include "Trie.hpp"
-@@ -18,24 +28,22 @@ struct HMMModel {
+@@ -18,24 +29,25 @@ struct HMMModel {
    enum {B = 0, E = 1, M = 2, S = 3, STATUS_SUM = 4};
 
    HMMModel(const string& modelPath) {
@@ -193,14 +211,18 @@ index 11524957..1068cb16 100644
    void LoadModel(const string& filePath) {
      ifstream ifile;
      OpenInputFile(ifile, filePath);
-     XCHECK(ifile.is_open()) << "open " << filePath << " failed";
+-    XCHECK(ifile.is_open()) << "open " << filePath << " failed";
++    if (!ifile.is_open()) {
++      throw std::runtime_error("open " + filePath + " failed");
++    }
++    ifile.exceptions(std::ios::badbit);
 +    LoadModel(ifile);
 +  }
 +  void LoadModel(std::istream& ifile) {
      string line;
      vector<string> tmp;
      vector<string> tmp2;
-@@ -44,7 +52,7 @@ struct HMMModel {
+@@ -44,7 +56,7 @@ struct HMMModel {
      Split(line, tmp, " ");
      XCHECK(tmp.size() == STATUS_SUM);
      for (size_t j = 0; j< tmp.size(); j++) {
@@ -209,7 +231,7 @@ index 11524957..1068cb16 100644
      }
 
      //Load transProb
-@@ -53,7 +61,7 @@ struct HMMModel {
+@@ -53,7 +65,7 @@ struct HMMModel {
        Split(line, tmp, " ");
        XCHECK(tmp.size() == STATUS_SUM);
        for (size_t j =0; j < STATUS_SUM; j++) {
@@ -218,7 +240,7 @@ index 11524957..1068cb16 100644
        }
      }
 
-@@ -81,7 +89,7 @@ struct HMMModel {
+@@ -81,7 +93,7 @@ struct HMMModel {
      }
      return cit->second;
    }
@@ -227,7 +249,7 @@ index 11524957..1068cb16 100644
      while (getline(ifile, line)) {
        Trim(line);
        if (line.empty()) {
-@@ -111,7 +119,7 @@ struct HMMModel {
+@@ -111,7 +123,7 @@ struct HMMModel {
          XLOG(ERROR) << "TransCode failed.";
          return false;
        }
@@ -236,7 +258,7 @@ index 11524957..1068cb16 100644
      }
      return true;
    }
-@@ -124,6 +132,44 @@ struct HMMModel {
+@@ -124,6 +136,44 @@ struct HMMModel {
    EmitProbMap emitProbM;
    EmitProbMap emitProbS;
    vector<EmitProbMap* > emitProbVec;
