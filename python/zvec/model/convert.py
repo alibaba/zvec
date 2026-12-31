@@ -31,23 +31,27 @@ def convert_to_cpp_doc(doc: Doc, collection_schema: CollectionSchema) -> _Doc:
         explain_utf8_conversion_error(doc.id, "Invalid doc: id")
         raise
 
+    # Borrowed C++ field lookups are fine here: they are only used for the
+    # duration of set_any() and avoid building Python wrappers per field.
+    cpp_schema = collection_schema._get_object()
+
     # set scalar fields
     for k, v in doc.fields.items():
-        field_schema = collection_schema.field(k)
+        field_schema = cpp_schema.get_forward_field(k)
         if not field_schema:
             raise ValueError(
                 f"Invalid schema: {format_name_for_error(k)} not found in collection schema"
             )
-        _doc.set_any(k, field_schema._get_object(), v)
+        _doc.set_any(k, field_schema, v)
 
     # set vector fields
     for k, v in doc.vectors.items():
-        vector_schema = collection_schema.vector(k)
+        vector_schema = cpp_schema.get_vector_field(k)
         if not vector_schema:
             raise ValueError(
                 f"Invalid schema: {format_name_for_error(k)} not found in collection schema"
             )
-        _doc.set_any(k, vector_schema._get_object(), v)
+        _doc.set_any(k, vector_schema, v)
     return _doc
 
 
