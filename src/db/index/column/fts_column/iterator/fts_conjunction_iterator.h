@@ -14,10 +14,12 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
 #include "fts_doc_iterator.h"
+#include "fts_score_bound.h"
 
 namespace zvec::fts {
 
@@ -48,9 +50,24 @@ class ConjunctionIterator : public DocIterator {
   float score() override;
   uint64_t cost() const override;
   float max_score() const override;
+  Status status() const override;
 
   void set_min_competitive_score(float min_score) override {
-    min_competitive_score_ = min_score;
+    // An unbounded child or unsupported FP rounding disables both skipping and
+    // remaining-score pruning.
+    if (!std::isfinite(cached_max_score_)) {
+      min_competitive_score_ = 0.0f;
+      scaled_threshold_ = 0.0;
+      opt_is_required_ = false;
+      return;
+    }
+    const size_t clause_count =
+        must_iterators_.size() + should_iterators_.size();
+    scaled_threshold_ = ScaledCompetitiveThreshold(min_score, clause_count);
+    min_competitive_score_ = scaled_threshold_ > 0.0 ? min_score : 0.0f;
+    if (scaled_threshold_ == 0.0) {
+      opt_is_required_ = false;
+    }
   }
 
  private:
@@ -72,11 +89,12 @@ class ConjunctionIterator : public DocIterator {
   std::vector<DocIteratorPtr> must_iterators_;
   std::vector<DocIteratorPtr> must_not_iterators_;
   std::vector<DocIteratorPtr> should_iterators_;
+  // Independent FP64 suffix sums avoid subtracting rounded global bounds.
+  std::vector<double> remaining_sum_d_;
   float min_competitive_score_{0.0f};
+  double scaled_threshold_{0.0};
   // Block-Max: upper bound of doc_id range already verified as competitive
   uint32_t block_max_up_to_{0};
-  // optIsRequired: must-only block_max sum for current block
-  float must_block_max_sum_{0.0f};
   // optIsRequired: whether should iterators are upgraded to required
   bool opt_is_required_{false};
 };

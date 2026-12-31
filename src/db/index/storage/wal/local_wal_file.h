@@ -42,6 +42,11 @@ class LocalWalFile : public WalFile {
   int flush() override;
   int remove() override;
   bool has_record() override;
+  Status finish_replay() override;
+  uint64_t size_bytes() const override {
+    std::lock_guard lock(file_mutex_);
+    return file_size_;
+  }
 
   uint64_t last_sequence() const override {
     std::lock_guard lock(file_mutex_);
@@ -82,6 +87,9 @@ class LocalWalFile : public WalFile {
   ailego::File parent_directory_;
   State state_{State::UNCHECKED};
   bool read_only_{false};
+  uint64_t epoch_{0};
+  bool frame_end_{false};
+  bool truncated_tail_{false};
   uint32_t max_docs_wal_flush_{0};
   uint64_t appended_{0};
   uint64_t synced_{0};

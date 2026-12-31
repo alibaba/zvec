@@ -86,6 +86,10 @@ class ForwardAccessProbe final : public ailego::Logger {
       ++fetch_shared_block_scans;
       return;
     }
+    if (message.find("Fetch cached chunk layout") != std::string::npos) {
+      ++fetch_cached_layouts;
+      return;
+    }
     if (message.find("Batch fetch direct pending range") != std::string::npos) {
       ++direct_pending_ranges;
       return;
@@ -124,6 +128,7 @@ class ForwardAccessProbe final : public ailego::Logger {
     return locked.load() + views.load();
   }
   std::atomic<int> fetch_shared_block_scans{0};
+  std::atomic<int> fetch_cached_layouts{0};
   std::atomic<int> direct_pending_ranges{0};
   std::atomic<int> skipped_vector_blocks{0}, forward_rewrites{0};
   std::atomic<int> locked{0}, views{0}, row_interpreter{0}, arrow{0};
@@ -577,6 +582,7 @@ TEST_P(ForwardFilterCollectionTest, ScalarBatchFetchAcrossColumnFiles) {
   const std::vector<std::string> keys{"pk_7", "pk_2", "pk_7", "pk_4"};
   const std::vector<std::string> fields{"label", "value", "extra"};
   probe_->fetch_shared_block_scans = 0;
+  probe_->fetch_cached_layouts = 0;
   auto rows = collection_->fetch(keys, fields, false);
   ASSERT_TRUE(rows.has_value()) << rows.error().message();
   ASSERT_EQ(rows->size(), 3u);
@@ -590,17 +596,22 @@ TEST_P(ForwardFilterCollectionTest, ScalarBatchFetchAcrossColumnFiles) {
   }
   // IPC must gather one row at a time across files so a whole request's
   // strings never have to fit one Arrow array. Parquet keeps its batch.
-  EXPECT_EQ(probe_->fetch_shared_block_scans.load(), GetParam() ? 3 : 1);
+  // FTS column changes reopen the sealed copy read-only, so IPC can use
+  // cached chunk offsets even when columns span different files.
+  EXPECT_EQ(probe_->fetch_cached_layouts.load(), GetParam() ? 3 : 0);
+  EXPECT_EQ(probe_->fetch_shared_block_scans.load(), GetParam() ? 0 : 1);
 
   // The extra file alone must not disable batching for the original fields.
   probe_->fetch_shared_block_scans = 0;
+  probe_->fetch_cached_layouts = 0;
   auto original =
       collection_->fetch(keys, std::vector<std::string>{"label"}, false);
   ASSERT_TRUE(original.has_value()) << original.error().message();
   ASSERT_EQ(original->size(), rows->size());
   ASSERT_NE(original->at("pk_7"), nullptr);
   EXPECT_EQ(original->at("pk_7")->get<std::string>("label"), "common document");
-  EXPECT_EQ(probe_->fetch_shared_block_scans.load(), 1);
+  EXPECT_EQ(probe_->fetch_cached_layouts.load(), GetParam() ? 1 : 0);
+  EXPECT_EQ(probe_->fetch_shared_block_scans.load(), GetParam() ? 0 : 1);
 }
 
 TEST_P(ForwardFilterCollectionTest, ScalarBatchFetchWithPendingRows) {

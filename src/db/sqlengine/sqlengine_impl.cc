@@ -193,7 +193,8 @@ Result<DocPtrList> SQLEngineImpl::execute(
   auto docs = NativeExecutor::execute(*collection, segments,
                                       std::move(query_info.value()));
   if (!docs) {
-    if (docs.error().code() == StatusCode::RESOURCE_EXHAUSTED ||
+    if (query.target_.get_fts_clause() ||
+        docs.error().code() == StatusCode::RESOURCE_EXHAUSTED ||
         (docs.error().code() == StatusCode::INTERNAL_ERROR &&
          docs.error().message().empty())) {
       return tl::make_unexpected(docs.error());
@@ -214,14 +215,19 @@ Result<DocPtrList> SQLEngineImpl::execute(
 Result<GroupResults> SQLEngineImpl::execute_group_by(
     CollectionSchema::Ptr collection, const GroupByVectorQuery &group_by_query,
     const std::vector<Segment::Ptr> &segments) try {
-  if (segments.empty()) {
-    // Apply the same FTS validation as ordinary queries on empty collections.
-    if (const auto *fts_clause = group_by_query.target_.get_fts_clause()) {
-      auto parsed =
-          parse_fts_query(collection, group_by_query.target_.field_name_,
-                          *fts_clause, group_by_query.target_.query_params_);
-      if (!parsed) return tl::make_unexpected(parsed.error());
+  // Apply the same FTS validation as ordinary queries, even on empty
+  // collections.
+  if (const auto *fts_clause = group_by_query.target_.get_fts_clause()) {
+    auto parsed =
+        parse_fts_query(collection, group_by_query.target_.field_name_,
+                        *fts_clause, group_by_query.target_.query_params_);
+    if (!parsed) {
+      return tl::make_unexpected(parsed.error());
     }
+    return tl::make_unexpected(
+        Status::InvalidArgument("Group-by search requires a vector target"));
+  }
+  if (segments.empty()) {
     auto group_field = QueryAnalyzer::validate_group_by_field(
         *collection, group_by_query.group_by_field_name_);
     if (!group_field) {
@@ -421,6 +427,9 @@ Result<FtsCondInfo::Ptr> SQLEngineImpl::parse_fts_query(
     }
   }
 
+  auto budget = fts::CheckQueryBudget(*ast);
+  CHECK_RETURN_STATUS_EXPECTED(budget);
+
   // Structural rewrite: dedup repeated terms (collapsed into a single node
   // with summed boost), flatten same-type composites for better WAND pruning,
   // propagate EmptyNode, and detect must/must_not contradictions. The pre-
@@ -429,6 +438,9 @@ Result<FtsCondInfo::Ptr> SQLEngineImpl::parse_fts_query(
   // debug logging is enabled.
   LOG_DEBUG("FTS AST before rewrite: %s", ast ? ast->text().c_str() : "<null>");
   fts::simplify(ast);
+  // Summing otherwise valid boosts can overflow during deduplication.
+  budget = fts::CheckQueryBudget(*ast);
+  CHECK_RETURN_STATUS_EXPECTED(budget);
   LOG_DEBUG("FTS AST after rewrite : %s", ast ? ast->text().c_str() : "<null>");
 
   return std::make_shared<FtsCondInfo>(field_name, std::move(ast));

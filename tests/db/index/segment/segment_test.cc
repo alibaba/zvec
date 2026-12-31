@@ -839,8 +839,8 @@ TEST_P(SegmentTest, RetryDeletionSnapshotAfterManifestFailure) {
   EXPECT_EQ(1u, version_manager_->delete_snapshot_path_suffix());
   EXPECT_EQ(committed, *writing_meta());
 
-  // Discard the uncommitted file so the retry must recreate it.
-  ASSERT_TRUE(FileHelper::RemoveFile(bitmap));
+  // Rollback discards the uncommitted file. The retry must recreate it.
+  ASSERT_FALSE(FileHelper::FileExists(bitmap));
   ASSERT_TRUE(FileHelper::RemoveDirectory(manifest));
   ASSERT_TRUE(segment->flush().ok());
   EXPECT_FALSE(delete_store_->modified_since_last_flush());

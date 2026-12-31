@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -32,6 +33,29 @@ struct WalOptions {
   bool create_new{false};
   bool read_only{false};
   uint32_t sync_interval_ms{0};
+  uint64_t epoch{0};  // Zero selects the legacy forward-block WAL.
+};
+
+// The serialized Doc is borrowed while encoding/decoding. UINT64_MAX and
+// UINT32_MAX mark absent IDs. The enclosing epoch frame checksums all bytes.
+struct WalOperation {
+  static constexpr size_t kRecordLimit = 64u << 20;
+  static constexpr size_t kHeaderBytes = 84;
+  static constexpr size_t kPayloadLimit = kRecordLimit - kHeaderBytes;
+  static Status CheckPayloadSize(size_t bytes);
+
+  enum class Kind : uint32_t { kInsert = 1, kReplace = 2, kDelete = 3 };
+  Kind kind{Kind::kInsert};
+  uint64_t epoch{0};
+  uint64_t sequence{0};
+  std::array<uint8_t, 32> schema_identity{};
+  uint64_t old_id{UINT64_MAX};
+  uint64_t new_id{UINT64_MAX};
+  uint32_t parent_row{UINT32_MAX};
+  std::string_view payload;
+
+  Result<std::string> encode() const;
+  static Result<WalOperation> Decode(std::string_view bytes);
 };
 
 class WalFile {
@@ -50,6 +74,10 @@ class WalFile {
                            const WalOptions &wal_options, WalFilePtr *wal_file);
 
  public:
+  // A prior sync failed and this append never started. Other nonzero
+  // returns may follow a partial write or a failed sync of this record.
+  static constexpr int kRejectedAfterSyncFailure = -2;
+
   // The caller owns the bytes. No reference is retained after append returns.
   virtual int append(std::string_view data) = 0;
 
@@ -81,6 +109,9 @@ class WalFile {
   virtual int sync(uint64_t target) = 0;
 
   virtual bool has_record() = 0;
+  virtual uint64_t size_bytes() const = 0;
+  // Finish a validated writable replay and remove any incomplete suffix.
+  virtual Status finish_replay() = 0;
 };
 
 };  // namespace zvec

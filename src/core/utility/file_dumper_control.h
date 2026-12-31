@@ -13,12 +13,15 @@
 // limitations under the License.
 #pragma once
 
+#include <zvec/ailego/io/file.h>
+
 namespace zvec {
 namespace core {
 
 // Internal capability for file-backed dumpers; does not change the public
 // IndexDumper ABI. Allows closing the file handle on error or exception
-// without invoking IndexPacker::finish() (which allocates).
+// without invoking IndexPacker::finish() (which allocates), and handing off
+// the open write descriptor for same-fd durability sync before close.
 class AbortableFileDumper {
  public:
   virtual ~AbortableFileDumper() = default;
@@ -26,6 +29,10 @@ class AbortableFileDumper {
   // Close the file handle and reset packer state without packing or allocating
   // memory. Safe during stack unwinding under sustained OOM.
   virtual void abort() noexcept = 0;
+
+  // Finish packing index metadata into the underlying file without closing it,
+  // transferring ownership of the open handle to `out`.
+  virtual bool finish_and_release(ailego::File *out) = 0;
 };
 
 }  // namespace core

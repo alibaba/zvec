@@ -39,6 +39,7 @@ class DisjunctionIterator : public DocIterator {
   float score() override;
   uint64_t cost() const override;
   float max_score() const override;
+  Status status() const override;
 
   //! Update the minimum competitive score threshold for WAND pruning.
   //! Documents whose total max_score sum falls below this threshold
@@ -56,6 +57,7 @@ class DisjunctionIterator : public DocIterator {
   std::vector<DocIterator *> postings_;  // Pointers for fast sorting (WAND)
   std::vector<DocIterator *> matching_iterators_;  // Current doc matches
   float min_competitive_score_{0.0f};
+  double scaled_threshold_{0.0};
   uint64_t total_cost_{0};
   float total_max_score_{0.0f};
 };

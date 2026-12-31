@@ -47,7 +47,8 @@ class DocFilter : public IndexFilter {
             ForwardFilterMode forward_mode)
       : segment_(std::move(segment)),
         query_info_(std::move(query_info)),
-        delete_filter_(segment_->get_filter()),
+        delete_filter_(
+            segment_->get_filter(query_info_->fts_cond_info() != nullptr)),
         invert_cond_(query_info_->invert_cond()),
         forward_mode_(forward_filter ? forward_mode : ForwardFilterMode::kNone),
         forward_filter_expr_(std::move(forward_filter)) {}
@@ -83,6 +84,12 @@ class DocFilter : public IndexFilter {
   std::optional<std::vector<uint64_t>> get_bf_by_keys_and_update(float ratio);
 
   bool empty() const;
+
+  // Deletes, inverted results and materialized forward predicates are
+  // stable membership tests. Keep row-wise predicates on the pushdown path.
+  bool bitmap_only() const {
+    return !per_candidate_active_;
+  }
 
   // Returns the first storage/evaluation error recorded inside is_filtered()
   // callbacks during search, or Status::OK() if none occurred.

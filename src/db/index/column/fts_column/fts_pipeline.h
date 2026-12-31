@@ -32,6 +32,8 @@ Result<fts::PreparedTokenizerPipeline> PrepareFtsPipeline(
 // released when the params instance is destroyed.
 Result<std::shared_ptr<fts::TokenizerPipeline>> AcquireFtsPipeline(
     FtsIndexParams &params);
+Result<size_t> FtsAnalysisMetadataBytes(const FtsIndexParams &params,
+                                        size_t limit);
 
 }  // namespace detail
 }  // namespace zvec

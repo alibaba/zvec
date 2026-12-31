@@ -2319,7 +2319,7 @@ TEST_P(IpcForwardFilterReadTest,
         : table_(std::move(table)),
           inv_(std::make_shared<OobInvertIndexer>(std::move(inv_ids))) {}
 
-    const IndexFilter::Ptr get_filter() override {
+    const IndexFilter::Ptr get_filter(bool /*stable_rows*/ = false) override {
       return nullptr;
     }
 
@@ -2556,7 +2556,7 @@ TEST_P(IpcForwardFilterReadTest,
     bool has_deletes{false};
     mutable std::atomic<int> with_deletion_requests{0};
 
-    const IndexFilter::Ptr get_filter() override {
+    const IndexFilter::Ptr get_filter(bool /*stable_rows*/ = false) override {
       return has_deletes ? counting_filter_ : nullptr;
     }
 
@@ -2695,7 +2695,7 @@ TEST_P(IpcForwardFilterReadTest,
         : table_(std::move(table)),
           inv_(std::make_shared<RangeInvertIndexer>(inv_count)) {}
 
-    const IndexFilter::Ptr get_filter() override {
+    const IndexFilter::Ptr get_filter(bool /*stable_rows*/ = false) override {
       return nullptr;
     }
 
@@ -3106,7 +3106,7 @@ TEST_P(IpcForwardFilterReadTest,
 
     mutable std::atomic<int> scan_calls{0};
 
-    const IndexFilter::Ptr get_filter() override {
+    const IndexFilter::Ptr get_filter(bool /*stable_rows*/ = false) override {
       return nullptr;
     }
 
@@ -3262,7 +3262,7 @@ TEST_P(IpcForwardFilterReadTest,
 
     mutable std::atomic<int> gid_materialize_flushes{0};
 
-    const IndexFilter::Ptr get_filter() override {
+    const IndexFilter::Ptr get_filter(bool /*stable_rows*/ = false) override {
       return nullptr;
     }
 
@@ -3400,8 +3400,8 @@ TEST_P(ForwardFilterReadTest,
         : inner_(std::move(inner)),
           inv_(std::make_shared<CustomIdsInvertIndexer>(std::move(ids))) {}
 
-    const IndexFilter::Ptr get_filter() override {
-      return inner_->get_filter();
+    const IndexFilter::Ptr get_filter(bool stable_rows = false) override {
+      return inner_->get_filter(stable_rows);
     }
 
     uint64_t doc_count_snapshot() const override {

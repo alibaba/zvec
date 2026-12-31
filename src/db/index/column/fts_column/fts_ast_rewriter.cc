@@ -16,8 +16,71 @@
 #include <algorithm>
 #include <utility>
 #include <vector>
+#include "fts_types.h"
 
 namespace zvec::fts {
+
+namespace {
+
+struct QueryBudget {
+  size_t nodes{0};
+  size_t terms{0};
+  size_t bytes{0};
+
+  Status term(std::string_view value) {
+    // Historical RocksDB keys can exceed the native dictionary block size.
+    // A single lookup borrows its AST key and the reader budgets the value.
+    constexpr size_t kCompoundBytes = 1024 * 1024;
+    if (++terms > kMaxQueryTerms || value.size() > UINT32_MAX ||
+        (terms > 1 && (value.size() > kCompoundBytes ||
+                       bytes > kCompoundBytes - value.size()))) {
+      return {StatusCode::RESOURCE_EXHAUSTED, "FTS query term budget exceeded"};
+    }
+    bytes += value.size();
+    return {};
+  }
+
+  Status check(const FtsAstNode &node, size_t depth = 0) {
+    if (++nodes > 4096 || depth > 128) {
+      return {StatusCode::RESOURCE_EXHAUSTED, "FTS query tree budget exceeded"};
+    }
+    if (!std::isfinite(node.boost) || node.boost < 0) {
+      return Status::InvalidArgument("Invalid FTS scoring weight");
+    }
+    if (node.type() == FtsNodeType::TERM) {
+      return term(static_cast<const TermNode &>(node).term);
+    }
+    if (node.type() == FtsNodeType::PHRASE) {
+      for (const auto &value : static_cast<const PhraseNode &>(node).terms) {
+        auto status = term(value);
+        if (!status.ok()) {
+          return status;
+        }
+      }
+    }
+    if (node.type() == FtsNodeType::AND || node.type() == FtsNodeType::OR) {
+      const auto &children = node.type() == FtsNodeType::AND
+                                 ? static_cast<const AndNode &>(node).children
+                                 : static_cast<const OrNode &>(node).children;
+      for (const auto &child : children) {
+        if (!child) {
+          return Status::InvalidArgument("Null FTS query child");
+        }
+        auto status = check(*child, depth + 1);
+        if (!status.ok()) {
+          return status;
+        }
+      }
+    }
+    return {};
+  }
+};
+
+}  // namespace
+
+Status CheckQueryBudget(const FtsAstNode &ast) {
+  return QueryBudget{}.check(ast);
+}
 
 namespace {
 
@@ -285,16 +348,18 @@ void simplify_or(FtsAstNodePtr &node) {
 
   for (auto &child : n.children) {
     simplify(child);
+    if (!child || child->type() != FtsNodeType::EMPTY) {
+      continue;
+    }
+    // A required clause must match even when its siblings are optional.
+    if (child->must) {
+      node = make_empty_like(n);
+      return;
+    }
+    // Optional and excluded empty clauses have no effect.
+    child.reset();
   }
   drop_nulls(n.children);
-
-  // EmptyNode in OR: a positive EMPTY contributes no documents → drop it.
-  // A must_not EMPTY excludes nothing → also drop. Either way, simply remove.
-  n.children.erase(std::remove_if(n.children.begin(), n.children.end(),
-                                  [](const FtsAstNodePtr &p) {
-                                    return p && p->type() == FtsNodeType::EMPTY;
-                                  }),
-                   n.children.end());
 
   flatten_or_children(n.children);
   merge_duplicate_siblings(n.children);

@@ -14,6 +14,7 @@
 
 #include "db/index/storage/wal/wal_file.h"
 #include <atomic>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -35,6 +36,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include "db/common/file_helper.h"
+#include "db/index/column/fts_column/fts_format.h"
 #include "db/index/storage/wal/local_wal_file.h"
 #include "tests/test_util.h"
 
@@ -174,7 +176,9 @@ TEST_F(WalFileTest, BackgroundFailureStopsWritesAndExplicitSync) {
   ASSERT_EQ(0, wal.append("record"));
   ASSERT_TRUE(wal.wait_for_sync());
   EXPECT_NE(0, wal.flush());
-  EXPECT_NE(0, wal.append("after failure"));
+  const auto before = wal.last_sequence();
+  EXPECT_EQ(WalFile::kRejectedAfterSyncFailure, wal.append("after failure"));
+  EXPECT_EQ(before, wal.last_sequence());
   EXPECT_EQ(1u, wal.calls.load());
 }
 
@@ -284,7 +288,9 @@ TEST_F(WalFileTest, PinnedWalAcknowledgesOnlySuccessfullySyncedRecords) {
   ObservedWal failed("./data.wal.retire_failure");
   ASSERT_EQ(0, failed.open(WalOptions{1, true}));
   failed.fail = true;
-  EXPECT_NE(0, failed.append("threshold sync fails"));
+  const auto result = failed.append("threshold sync fails");
+  EXPECT_NE(0, result);
+  EXPECT_NE(WalFile::kRejectedAfterSyncFailure, result);
   const auto failed_target = failed.last_sequence();
   EXPECT_NE(0, failed.remove());
   EXPECT_NE(0, failed.sync(failed_target));
@@ -354,6 +360,352 @@ TEST_F(WalFileTest, ReadOnlyCannotCreateWal) {
   options.read_only = true;
   EXPECT_NE(0, wal->open(options));
   EXPECT_FALSE(FileHelper::FileExists(path));
+}
+
+#if GTEST_HAS_DEATH_TEST && !defined(_WIN32)
+TEST_F(WalFileTest, IncompleteEpochHeaderCanBeRetriedAtTheSamePath) {
+  const std::string path = "./data.wal.partial_epoch";
+  WalOptions options;
+  options.create_new = true;
+  options.epoch = 1;
+  testing::FLAGS_gtest_death_test_style = "threadsafe";
+  // Limit only the child so the real header write fails after creating a file.
+  ASSERT_EXIT(
+      {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_FSIZE, &limit) != 0 ||
+            std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR) {
+          std::_Exit(2);
+        }
+        limit.rlim_cur = 1;
+        if (setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+          std::_Exit(2);
+        }
+        std::_Exit(WalFile::Create(path)->open(options) == 0 ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
+  ASSERT_FALSE(FileHelper::FileExists(path));
+  WalFilePtr wal;
+  ASSERT_EQ(0, WalFile::CreateAndOpen(path, options, &wal));
+  ASSERT_EQ(0, wal->append("first"));
+  EXPECT_NE(0, WalFile::Create(path)->open(options));
+  ASSERT_EQ(0, wal->prepare_for_read());
+  EXPECT_EQ("first", read_record(wal));
+  EXPECT_EQ(0, wal->remove());
+}
+
+TEST_F(WalFileTest, ShortEpochAppendRollsBackAndStopsFurtherWrites) {
+  const std::string path = "./data.wal.short_append";
+  WalOptions options;
+  options.create_new = true;
+  options.epoch = 1;
+  testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        WalFilePtr wal;
+        struct rlimit limit {};
+        if (WalFile::CreateAndOpen(path, options, &wal) != 0 ||
+            wal->append("first") != 0 || wal->flush() != 0 ||
+            getrlimit(RLIMIT_FSIZE, &limit) != 0 ||
+            std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR) {
+          std::_Exit(2);
+        }
+        const auto original = limit;
+        limit.rlim_cur = wal->size_bytes() + 13;
+        if (setrlimit(RLIMIT_FSIZE, &limit) != 0 ||
+            wal->append("partial") == 0 ||
+            setrlimit(RLIMIT_FSIZE, &original) != 0) {
+          std::_Exit(2);
+        }
+        std::_Exit(wal->append("later") != 0 && wal->flush() != 0 ? 0 : 1);
+      },
+      ::testing::ExitedWithCode(0), "");
+  options.create_new = false;
+  WalFilePtr wal;
+  ASSERT_EQ(0, WalFile::CreateAndOpen(path, options, &wal));
+  ASSERT_EQ(0, wal->prepare_for_read());
+  EXPECT_EQ("first", read_record(wal));
+  auto end = wal->next();
+  ASSERT_TRUE(end);
+  EXPECT_FALSE(*end);
+  EXPECT_EQ(0, wal->append("later"));
+  EXPECT_EQ(0, wal->remove());
+}
+#endif
+
+TEST_F(WalFileTest, SerializedPayloadLeavesSpaceForTheOperationHeader) {
+  EXPECT_TRUE(WalOperation::CheckPayloadSize((64u << 20) - 84).ok());
+  auto too_large = WalOperation::CheckPayloadSize((64u << 20) - 83);
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT, too_large.code());
+  EXPECT_NE(std::string::npos, too_large.message().find("67108780"));
+}
+
+TEST_F(WalFileTest, EpochOperationChecksIdentityAndWireLayout) {
+  WalOperation op;
+  op.epoch = 0x102;
+  op.sequence = 8;
+  op.kind = WalOperation::Kind::kReplace;
+  op.old_id = 11;
+  op.new_id = 15;
+  op.parent_row = 3;
+  op.schema_identity[0] = 22;
+  op.payload = std::string_view("a\0z", 3);
+  auto encoded = op.encode();
+  ASSERT_TRUE(encoded.has_value());
+  std::string expected(84, '\0');
+  expected.replace(0, 8, "ZVWALOP1");
+  expected[8] = 2;
+  expected[9] = 1;
+  expected[16] = 8;
+  expected[24] = 2;
+  expected[28] = 22;
+  expected[60] = 11;
+  expected[68] = 15;
+  expected[76] = 3;
+  expected[80] = 3;
+  expected.append(op.payload);
+  EXPECT_EQ(expected, *encoded);
+  auto decoded = WalOperation::Decode(*encoded);
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(op.payload, decoded->payload);
+  EXPECT_EQ(op.schema_identity, decoded->schema_identity);
+  EXPECT_EQ(op.parent_row, decoded->parent_row);
+  for (size_t i = 0; i < encoded->size(); ++i) {
+    EXPECT_FALSE(WalOperation::Decode(std::string_view(*encoded).substr(0, i)));
+  }
+  op.old_id = op.new_id;
+  EXPECT_FALSE(op.encode());
+}
+
+TEST_F(WalFileTest, EpochReaderSeparatesTailDamageFromChecksumFailure) {
+  const std::string path = "data.wal.epoch";
+  WalOptions options;
+  options.create_new = true;
+  options.epoch = 4;
+  auto wal = WalFile::Create(path);
+  ASSERT_EQ(0, wal->open(options));
+  ASSERT_EQ(0, wal->append("first"));
+  ASSERT_EQ(0, wal->append("second"));
+  ASSERT_EQ(0, wal->close());
+  options.create_new = false;
+  options.epoch = 5;
+  EXPECT_NE(0, wal->open(options));
+  wal = WalFile::Create(path);
+  options.epoch = 4;
+  ailego::File file;
+  ASSERT_TRUE(file.open(path, false));
+  ASSERT_TRUE(file.truncate(file.size() - 1));
+  file.close();
+  ASSERT_EQ(0, wal->open(options));
+  ASSERT_EQ(0, wal->prepare_for_read());
+  auto result = wal->next();
+  ASSERT_TRUE(result);
+  ASSERT_TRUE(*result);
+  EXPECT_EQ("first", **result);
+  result = wal->next();
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(*result);
+  ASSERT_TRUE(wal->finish_replay().ok());
+  ASSERT_EQ(0, wal->append("third"));
+  ASSERT_EQ(0, wal->prepare_for_read());
+  EXPECT_EQ("first", read_record(wal));
+  EXPECT_EQ("third", read_record(wal));
+  result = wal->next();
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(*result);
+  ASSERT_EQ(0, wal->close());
+  ASSERT_TRUE(file.open(path, false));
+  const char other = 'X';
+  ASSERT_EQ(1u, file.write(64 + 12, &other, 1));
+  file.close();
+  ASSERT_EQ(0, wal->open(options));
+  ASSERT_EQ(0, wal->prepare_for_read());
+  EXPECT_FALSE(wal->next());
+  EXPECT_FALSE(wal->finish_replay().ok());
+  EXPECT_EQ(0, wal->remove());
+}
+
+TEST_F(WalFileTest, EpochReaderRepairsOnlyAnEntirelyZeroSuffix) {
+  const std::string path = "zero-tail.epoch";
+  WalOptions options;
+  options.epoch = 7;
+  options.create_new = true;
+  auto wal = WalFile::Create(path);
+  ASSERT_EQ(0, wal->open(options));
+  ASSERT_EQ(0, wal->append("committed"));
+  ASSERT_EQ(0, wal->close());
+  ailego::File file;
+  ASSERT_TRUE(file.open(path, false));
+  const auto valid_size = file.size();
+  const std::string zeros(9000, '\0');
+  ASSERT_EQ(zeros.size(), file.write(valid_size, zeros.data(), zeros.size()));
+  ASSERT_EQ(1u, file.write(valid_size + zeros.size(), "x", 1));
+  file.close();
+  options.create_new = false;
+  ASSERT_EQ(0, wal->open(options));
+  ASSERT_EQ(0, wal->prepare_for_read());
+  ASSERT_EQ("committed", read_record(wal));
+  EXPECT_FALSE(wal->next());
+  EXPECT_FALSE(wal->finish_replay().ok());
+  ASSERT_EQ(0, wal->close());
+  ASSERT_TRUE(file.open(path, false));
+  ASSERT_TRUE(file.truncate(valid_size + zeros.size()));
+  file.close();
+  ASSERT_EQ(0, wal->open(options));
+  ASSERT_EQ(0, wal->prepare_for_read());
+  ASSERT_EQ("committed", read_record(wal));
+  auto tail = wal->next();
+  ASSERT_TRUE(tail);
+  EXPECT_FALSE(*tail);
+  EXPECT_TRUE(wal->finish_replay().ok());
+  EXPECT_EQ(valid_size, wal->size_bytes());
+  EXPECT_EQ(0, wal->remove());
+}
+
+TEST_F(WalFileTest, CrossPageEpochTailRequiresAnUnfinishedTrailer) {
+  enum class Damage { kTornTail, kTornInterior, kIntactTrailer };
+  for (auto damage :
+       {Damage::kTornTail, Damage::kTornInterior, Damage::kIntactTrailer}) {
+    const std::string path = "./data.wal.page_tail";
+    WalOptions options;
+    options.create_new = true;
+    options.epoch = 9;
+    WalFilePtr wal;
+    ASSERT_EQ(0, WalFile::CreateAndOpen(path, options, &wal));
+    constexpr size_t page = 16384;
+    // Place the second frame header at the end of a page and its entire
+    // payload on the following page.
+    const std::string first(page - wal->size_bytes() - 12 - 4 - 12, 'f');
+    ASSERT_EQ(0, wal->append(std::string(first)));
+    ASSERT_EQ(0, wal->flush());
+    const size_t second = wal->size_bytes();
+    ASSERT_EQ(page, second + 12);
+    ASSERT_EQ(0, wal->append(std::string(4096, 's')));
+    const auto size = wal->size_bytes();
+    if (damage == Damage::kTornInterior) {
+      ASSERT_EQ(0, wal->append("later"));
+    }
+    const auto file_size = wal->size_bytes();
+    ASSERT_EQ(0, wal->close());
+    ailego::File file;
+    ASSERT_TRUE(file.open(path, false));
+    // Model a partial last sector or a corrupt payload with an intact marker.
+    const auto keep = damage == Damage::kIntactTrailer ? 4 : 0;
+    const std::string zeros(size - page - 128 - keep, '\0');
+    ASSERT_EQ(zeros.size(), file.write(page + 128, zeros.data(), zeros.size()));
+    file.close();
+    options.create_new = false;
+    ASSERT_EQ(0, wal->open(options));
+    ASSERT_EQ(0, wal->prepare_for_read());
+    ASSERT_EQ(first, read_record(wal));
+    auto result = wal->next();
+    if (damage == Damage::kTornTail) {
+      ASSERT_TRUE(result);
+      EXPECT_FALSE(*result);
+      ASSERT_TRUE(wal->finish_replay().ok());
+      EXPECT_EQ(second, wal->size_bytes());
+      ASSERT_EQ(0, wal->append("replacement"));
+      ASSERT_EQ(0, wal->prepare_for_read());
+      EXPECT_EQ(first, read_record(wal));
+      EXPECT_EQ("replacement", read_record(wal));
+    } else {
+      EXPECT_FALSE(result);
+      EXPECT_FALSE(wal->finish_replay().ok());
+      EXPECT_EQ(file_size, wal->size_bytes());
+    }
+    ASSERT_EQ(0, wal->remove());
+  }
+}
+
+TEST_F(WalFileTest, TornEpochHeaderAndTrailerRequireAZeroSuffix) {
+  constexpr size_t page = 16384;
+  constexpr size_t header = 12, trailer = 4, payload = 513;
+  const std::string path = "./data.wal.zero_suffix";
+  auto check = [&](size_t persisted, bool later_record, bool invalid_prefix) {
+    SCOPED_TRACE(testing::Message()
+                 << persisted << " " << later_record << " " << invalid_prefix);
+    WalOptions options;
+    options.epoch = 1;
+    options.create_new = true;
+    WalFilePtr wal;
+    ASSERT_EQ(0, WalFile::CreateAndOpen(path, options, &wal));
+    const std::string first(
+        page - wal->size_bytes() - header - trailer - persisted, 'f');
+    ASSERT_EQ(0, wal->append(std::string(first)));
+    ASSERT_EQ(0, wal->flush());
+    const auto boundary = wal->size_bytes();
+    ASSERT_EQ(page, boundary + persisted);
+    ASSERT_EQ(0, wal->append(std::string(payload, 'x')));
+    const auto frame_end = wal->size_bytes();
+    if (later_record || persisted < header) {
+      ASSERT_EQ(0, wal->append(std::string(page, 'y')));
+    }
+    const auto end = wal->size_bytes();
+    ASSERT_EQ(0, wal->close());
+
+    ailego::File file;
+    ASSERT_TRUE(file.open(path, false));
+    const std::string zeros((later_record ? frame_end : end) - page, '\0');
+    ASSERT_EQ(zeros.size(), file.write(page, zeros.data(), zeros.size()));
+    if (invalid_prefix) {
+      ASSERT_EQ(1u, file.write(page - 1, "!", 1));
+    }
+    file.close();
+    options.create_new = false;
+    ASSERT_EQ(0, wal->open(options));
+    ASSERT_EQ(0, wal->prepare_for_read());
+    ASSERT_EQ(first, read_record(wal));
+    auto result = wal->next();
+    if (later_record || invalid_prefix) {
+      EXPECT_FALSE(result);
+      EXPECT_FALSE(wal->finish_replay().ok());
+      EXPECT_EQ(end, wal->size_bytes());
+    } else {
+      ASSERT_TRUE(result) << result.error().message();
+      ASSERT_FALSE(*result);
+      ASSERT_TRUE(wal->finish_replay().ok());
+      EXPECT_EQ(boundary, wal->size_bytes());
+      ASSERT_EQ(0, wal->append("replacement"));
+      ASSERT_EQ(0, wal->prepare_for_read());
+      EXPECT_EQ(first, read_record(wal));
+      EXPECT_EQ("replacement", read_record(wal));
+    }
+    ASSERT_EQ(0, wal->remove());
+  };
+  for (size_t n = 1; n < header; ++n) {
+    ASSERT_NO_FATAL_FAILURE(check(n, false, false));
+    ASSERT_NO_FATAL_FAILURE(check(n, true, false));
+  }
+  for (size_t n = 0; n < trailer; ++n) {
+    ASSERT_NO_FATAL_FAILURE(check(header + payload + n, false, false));
+    ASSERT_NO_FATAL_FAILURE(check(header + payload + n, true, false));
+  }
+  ASSERT_NO_FATAL_FAILURE(check(5, false, true));
+  ASSERT_NO_FATAL_FAILURE(check(header + payload + 2, false, true));
+}
+
+TEST_F(WalFileTest, ReopenedVersionOneEpochKeepsItsOriginalFrameLayout) {
+  const std::string path = "./data.wal.epoch_v1";
+  WalOptions options;
+  options.epoch = 11;
+  std::string header("ZVWALE01");
+  fts::format::AppendU64(options.epoch, &header);
+  header.resize(32, '\0');
+  fts::format::Sha256 hash;
+  hash.update(header);
+  const auto digest = hash.digest();
+  header.append(reinterpret_cast<const char *>(digest.data()), digest.size());
+  ailego::File file;
+  ASSERT_TRUE(file.create_exclusive(path.c_str()));
+  ASSERT_EQ(header.size(), file.write(header.data(), header.size()));
+  file.close();
+  WalFilePtr wal;
+  ASSERT_EQ(0, WalFile::CreateAndOpen(path, options, &wal));
+  ASSERT_EQ(0, wal->append("record"));
+  EXPECT_EQ(header.size() + 12 + 6, wal->size_bytes());
+  ASSERT_EQ(0, wal->prepare_for_read());
+  EXPECT_EQ("record", read_record(wal));
+  EXPECT_EQ(0, wal->remove());
 }
 
 TEST_F(WalFileTest, TestGeneral) {
@@ -1004,4 +1356,39 @@ TEST_F(WalFileTest, TruncatedFileHeaderReturnsError) {
   options.create_new = false;
   ASSERT_EQ(wal->open(options), 0);
   EXPECT_NE(wal->prepare_for_read(), 0);
+}
+
+TEST_F(WalFileTest, BackgroundSyncDoesNotRunBeforeReplayFinishes) {
+  const std::string path = "./data.wal.replay_sync";
+  WalOptions options;
+  options.epoch = 3;
+  options.create_new = true;
+  auto wal = WalFile::Create(path);
+  ASSERT_EQ(0, wal->open(options));
+  ASSERT_EQ(0, wal->append("alpha"));
+  ASSERT_EQ(0, wal->append("beta"));
+  ASSERT_EQ(0, wal->close());
+
+  options.create_new = false;
+  options.sync_interval_ms = 5;
+  const auto before_sync = LocalWalFile::TotalSyncCount();
+  ASSERT_EQ(0, wal->open(options));
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_EQ(before_sync, LocalWalFile::TotalSyncCount());
+  ASSERT_EQ(0, wal->prepare_for_read());
+  EXPECT_EQ("alpha", read_record(wal));
+  EXPECT_EQ("beta", read_record(wal));
+  auto end = wal->next();
+  ASSERT_TRUE(end && !*end);
+  EXPECT_EQ(before_sync, LocalWalFile::TotalSyncCount());
+  ASSERT_TRUE(wal->finish_replay().ok());
+  // Once replay finishes and enters APPENDING, background sync resumes.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (LocalWalFile::TotalSyncCount() == before_sync &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_GT(LocalWalFile::TotalSyncCount(), before_sync);
+  EXPECT_EQ(0, wal->remove());
 }

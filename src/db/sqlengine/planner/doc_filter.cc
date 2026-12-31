@@ -176,7 +176,8 @@ void DocFilter::record_callback_error(const Status &status) const {
 
 bool DocFilter::has_live_deletions() {
   if (!delete_filter_) {
-    delete_filter_ = segment_->get_filter();
+    delete_filter_ =
+        segment_->get_filter(query_info_->fts_cond_info() != nullptr);
   }
   return delete_filter_ != nullptr;
 }

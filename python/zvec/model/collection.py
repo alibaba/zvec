@@ -237,6 +237,26 @@ class Collection:
     def optimize(self, option: OptimizeOption = OptimizeOption()) -> None:
         """Optimize the collection (e.g., merge segments, rebuild index).
 
+        For a collection with legacy RocksDB full-text indexes, this also
+        upgrades the writer and converts the indexes to the new on-disk format.
+        Opening a legacy collection alone keeps its existing writer. New
+        collections with full-text indexes already use the new format.
+
+        Warning:
+            Older releases cannot open an upgraded collection. The writer
+            upgrade may commit before all segments finish merging. Before
+            calling this method, close the collection and back up its entire
+            directory, then reopen it. To roll back, restore the backup with
+            the collection closed and replay any later changes.
+
+        New full-text writes support analyzed terms of at most 4,000 bytes.
+        Longer legacy terms remain searchable but prevent the upgrade. Rebuild
+        the affected indexes with a tokenizer that produces shorter terms
+        before retrying. The new writer limits each serialized document to
+        64 MiB minus 84 bytes, including non-text fields and unchanged fields
+        in an update. The default 128 MiB analysis workspace is a separate
+        memory budget.
+
         Args:
             option (Optional[OptimizeOption], optional): Optimization options.
                 Defaults to ``OptimizeOption()``.

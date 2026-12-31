@@ -16,11 +16,105 @@
 
 #include <cstdint>
 #include <optional>
+#include <queue>
 #include <string>
 #include <vector>
 #include "db/index/common/index_filter.h"
 
 namespace zvec::fts {
+
+// Cap single tokens so every term fits inside one 4 KiB dictionary block.
+inline constexpr uint32_t kMaxTokenBytes = 4000;
+inline constexpr size_t kMaxQueryTerms = 1024;
+
+/*! Single document in FTS query results.
+ *
+ *  Note: `doc_id` here is the GLOBAL doc_id */
+struct FtsResult {
+  uint64_t doc_id{0};
+  float score{0.0f};
+
+  bool operator>(const FtsResult &other) const {
+    return score != other.score ? score > other.score : doc_id < other.doc_id;
+  }
+};
+
+// All query paths visit ascending document IDs. Use the same heap and strict
+// threshold for equal scores so they retain and return the same hits.
+class FtsTopK {
+ public:
+  explicit FtsTopK(uint32_t limit, const IndexFilter *filter = nullptr)
+      : limit_(limit), heap_(limit), filter_(filter) {}
+
+  bool add(uint32_t doc, float score) {
+    if (limit_ == 0 || !(score > 0.0f)) {
+      return false;
+    }
+    if (heap_.size() == limit_ && score <= heap_.top().score) {
+      return false;
+    }
+    // Only competitive candidates need a bitmap lookup. A rejected document
+    // must never evict a live hit or raise the block pruning threshold.
+    if (filter_ && filter_->is_filtered(doc)) {
+      return false;
+    }
+    if (heap_.size() == limit_) {
+      heap_.replace_top({doc, score});
+    } else {
+      heap_.push({doc, score});
+    }
+    return heap_.size() == limit_;
+  }
+
+  float threshold() const {
+    return limit_ && heap_.size() == limit_ ? heap_.top().score : 0.0f;
+  }
+
+  const IndexFilter *filter() const {
+    return filter_;
+  }
+
+  std::vector<FtsResult> drain() {
+    std::vector<FtsResult> result(heap_.size());
+    for (auto it = result.rbegin(); it != result.rend(); ++it) {
+      *it = heap_.top();
+      heap_.pop();
+    }
+    return result;
+  }
+
+ private:
+  struct ResultHeap : std::priority_queue<FtsResult, std::vector<FtsResult>,
+                                          std::greater<FtsResult>> {
+    explicit ResultHeap(uint32_t limit) {
+      c.reserve(limit < 256u ? limit : 256u);
+    }
+
+    void replace_top(const FtsResult &item) {
+      const size_t n = c.size();
+      size_t i = 0;
+      while (true) {
+        size_t child = i * 2 + 1;
+        if (child >= n) {
+          break;
+        }
+        if (child + 1 < n && comp(c[child], c[child + 1])) {
+          ++child;
+        }
+        if (!comp(item, c[child])) {
+          break;
+        }
+        c[i] = c[child];
+        i = child;
+      }
+      c[i] = item;
+    }
+  };
+
+  uint32_t limit_;
+  ResultHeap heap_;
+  const IndexFilter *filter_;
+};
 
 /*! FTS query parameters passed to FtsColumnIndexer::search(). */
 struct FtsQueryParams {
@@ -34,6 +128,11 @@ struct FtsQueryParams {
   // DocFilter::get_bf_by_keys_and_update when an invert result is highly
   // selective.
   std::optional<std::vector<uint64_t>> candidate_ids;
+  // Stable bitmap membership may be checked at TopK admission. Other
+  // predicates are evaluated by the iterator before scoring.
+  bool bitmap_filter{false};
+  // The planner validates its shared AST before dispatching to segments.
+  bool budget_checked{false};
 };
 
 /*! Per-segment statistics needed by the FTS reducer for doc_id remapping.

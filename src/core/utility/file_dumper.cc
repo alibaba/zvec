@@ -77,6 +77,24 @@ struct FileDumper : public IndexDumper, public AbortableFileDumper {
     packer_.reset();
   }
 
+  bool finish_and_release(ailego::File *out) override {
+    if (!out || !file_.is_valid()) {
+      return false;
+    }
+    auto write_data = [this](const void *buf, size_t size) {
+      return this->file_.write(buf, size);
+    };
+    if (!packer_.finish(write_data, stab_)) {
+      LOG_ERROR("Failed to finish packing index package");
+      return false;
+    }
+    stab_.clear();
+    packer_.reset();
+    out->close();
+    *out = std::move(file_);
+    return true;
+  }
+
   //! Close file
   int close() override {
     if (!this->close_index()) {

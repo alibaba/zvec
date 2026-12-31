@@ -164,7 +164,7 @@ NativeExecutor::build_ranked_recall_tasks(
     }
     DocFilter::Ptr doc_filter;
     if (prepared.query_info->invert_cond() || forward_filter ||
-        prepared.segment->get_filter()) {
+        prepared.segment->get_filter(/*stable_rows=*/!is_vector)) {
       doc_filter =
           std::make_shared<DocFilter>(prepared.segment, prepared.query_info,
                                       std::move(forward_filter), fwd_mode);
@@ -298,21 +298,24 @@ Result<IndexResults::Ptr> NativeExecutor::recall_fts(
   }
 
   fts::FtsQueryParams params;
+  params.budget_checked = true;
   params.topk = query_info->query_topn();
   if (doc_filter) {
     if (auto bf_keys = doc_filter->get_bf_by_keys_and_update(bf_ratio)) {
       params.candidate_ids = std::move(bf_keys.value());
     }
     params.filter = doc_filter->empty() ? nullptr : doc_filter;
+    params.bitmap_filter = doc_filter->bitmap_only();
   } else {
     // Re-check deletion state at execution time for concurrent first delete.
-    auto live_deletion = segment->get_filter();
+    auto live_deletion = segment->get_filter(/*stable_rows=*/true);
     if (live_deletion) {
       auto prep = segment->prepare_forward_read({}, true);
       if (prep.ok() && prep->deletion_filter) {
         live_deletion = std::move(prep->deletion_filter);
       }
       params.filter = std::move(live_deletion);
+      params.bitmap_filter = true;
     }
   }
 

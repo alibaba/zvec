@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 namespace zvec::fts {
 
@@ -28,16 +29,22 @@ inline uint32_t decode_uint32_big_endian(const char *data) {
          static_cast<uint32_t>(static_cast<uint8_t>(data[3]));
 }
 
+inline void store_uint32_big_endian(uint32_t value, char *output) {
+  output[0] = static_cast<char>(value >> 24);
+  output[1] = static_cast<char>(value >> 16);
+  output[2] = static_cast<char>(value >> 8);
+  output[3] = static_cast<char>(value);
+}
+
 inline void encode_uint32_big_endian(uint32_t value, std::string *output) {
-  output->push_back(static_cast<char>((value >> 24) & 0xFF));
-  output->push_back(static_cast<char>((value >> 16) & 0xFF));
-  output->push_back(static_cast<char>((value >> 8) & 0xFF));
-  output->push_back(static_cast<char>(value & 0xFF));
+  char bytes[sizeof(value)];
+  store_uint32_big_endian(value, bytes);
+  output->append(bytes, sizeof(bytes));
 }
 
 // Doc-term key: term + '\0' + doc_id (4-byte big-endian).
 // Used by postings ($TF/$POS) column families.
-inline std::string make_doc_term_key(const std::string &term, uint32_t doc_id) {
+inline std::string make_doc_term_key(std::string_view term, uint32_t doc_id) {
   std::string key;
   key.reserve(term.size() + 1 + sizeof(uint32_t));
   key.append(term);

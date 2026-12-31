@@ -20,8 +20,8 @@ namespace zvec::fts {
 bool parse_doc_term_key(const std::string &key, std::string *term_out,
                         uint32_t *doc_id_out) {
   // Key format: term + '\0' + doc_id(4B big-endian)
-  // Minimum length: 1 byte term + 1 byte '\0' + 4 bytes doc_id = 6 bytes.
-  if (key.size() < 6) {
+  // An empty term consists of just the separator and document ID.
+  if (key.size() < 1 + sizeof(uint32_t)) {
     LOG_WARN("parse_doc_term_key: key too short. size[%zu]", key.size());
     return false;
   }

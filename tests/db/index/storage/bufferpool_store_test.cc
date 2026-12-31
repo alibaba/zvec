@@ -832,6 +832,28 @@ TEST_F(BufferPoolStoreTest, DirectDocOwnsArraysAndDeclinesUnsupported) {
             std::vector<std::string>{});
 }
 
+TEST_F(BufferPoolStoreTest, EmptyReaderBuffersResizeWithoutRetainingBudget) {
+  RecycleCache();
+  auto &budget = ailego::MemoryLimitPool::get_instance();
+  for (auto *pool : {detail::parquet_memory_pool(),
+                     detail::parquet_non_evicting_memory_pool()}) {
+    const auto baseline = budget.external_used();
+    const auto live = pool->bytes_allocated();
+    uint8_t *data = nullptr;
+    ASSERT_TRUE(pool->Allocate(0, &data).ok());
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(
+        reinterpret_cast<uintptr_t>(data) % arrow::kDefaultBufferAlignment, 0u);
+    EXPECT_EQ(budget.external_used(), baseline);
+    ASSERT_TRUE(pool->Reallocate(0, 4096, &data).ok());
+    ASSERT_TRUE(pool->Reallocate(4096, 0, &data).ok());
+    EXPECT_NE(data, nullptr);
+    EXPECT_EQ(pool->bytes_allocated(), live);
+    EXPECT_EQ(budget.external_used(), baseline);
+    pool->Free(data, 0);
+  }
+}
+
 TEST_F(BufferPoolStoreTest, ReaderPoolAdmitsBackingBeforeGrowth) {
   RecycleCache();
   auto &budget = ailego::MemoryLimitPool::get_instance();

@@ -903,3 +903,16 @@ TEST(BitPackedPostingListTest, AdvanceConsistentWithNextDoc) {
     }
   }
 }
+
+TEST(BitPackedPostingListTest, PrefixSumGap1IgnoresFirstGapAcrossBackends) {
+  std::vector<uint32_t> gaps(128);
+  gaps[0] = 777u;  // Non-zero sentinel must be ignored by all backends.
+  for (uint32_t i = 1; i < 128; ++i) {
+    gaps[i] = (i * 13u) % 29u;
+  }
+  std::vector<uint32_t> expected(128), actual(128);
+  const uint32_t first = 12345u;
+  simd::scalar_prefix_sum_gap1_128(gaps.data(), first, expected.data());
+  simd::get_dispatch().prefix_sum_gap1_128(gaps.data(), first, actual.data());
+  EXPECT_EQ(expected, actual);
+}
