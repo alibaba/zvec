@@ -177,6 +177,9 @@ class PqInt8Quantizer : public Quantizer, public PrecomputeTableQuantizer {
     return chunk_offsets_[m + 1] - chunk_offsets_[m];
   }
 
+  friend class PqRowEncoder<PqInt8Quantizer>;
+  void encode_row(const void *vec, float vec_norm, void *output) const;
+
   friend struct PqTraining;
   friend struct PqSdc;
   int load_model(const void *data, size_t len);

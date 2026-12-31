@@ -51,6 +51,10 @@ class PqOpq {
     return preprocessor_ != nullptr;
   }
 
+  void reset_rotation() noexcept {
+    preprocessor_.reset();
+  }
+
   uint8_t rotate_type() const {
     return enabled() ? static_cast<uint8_t>(RotateType::kOpq) : uint8_t{0};
   }

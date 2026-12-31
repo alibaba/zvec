@@ -45,6 +45,10 @@ class FlatStreamerProvider : public StorageBackedIndexProvider,
     return StorageBackedIndexProvider::budget_workspace();
   }
 
+  bool requires_positional_keys() const override {
+    return !owner_->entity().use_key_info_map();
+  }
+
   //! Create a new iterator
   IndexProvider::Iterator::Pointer create_iterator() override {
     return owner_->is_open() ? owner_->entity().creater_iterator() : nullptr;

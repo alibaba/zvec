@@ -331,11 +331,11 @@ class FlatStreamerEntity {
   void copy_key_positions(
       std::unordered_map<uint64_t, uint32_t> &positions) const;
 
+ public:
   bool use_key_info_map() const {
     return use_key_info_map_;
   }
 
- public:
   //! Disable them
   FlatStreamerEntity(const FlatStreamerEntity &) = delete;
   FlatStreamerEntity &operator=(const FlatStreamerEntity &) = delete;
