@@ -30,13 +30,14 @@ constexpr diskann_key_t kInvalidKey = static_cast<diskann_key_t>(-1);
 struct VectorInfo {
   float dist_;
   diskann_id_t vector_slot_{kInvalidId};
-  std::string vec_;
+  ailego::ConditionalBudgetedString vec_;
 
   VectorInfo() = default;
   VectorInfo(float dist, diskann_id_t slot) : dist_{dist}, vector_slot_{slot} {}
-  VectorInfo(float dist, const std::string &vec) : dist_{dist}, vec_{vec} {}
-  VectorInfo(float dist, std::string &&vec)
-      : dist_{dist}, vec_{std::move(vec)} {}
+  VectorInfo(float dist, const char *vec, size_t size, bool buffered)
+      : dist_{dist},
+        vec_(vec, size,
+             DiskAnnReadAllocator(buffered, ailego::AllocationBudget::kHeap)) {}
 };
 
 /*! Key Value Vecotr Heap Comparer
@@ -54,10 +55,9 @@ struct KeyValueVectorHeapComparer {
 
 /*! Key Value Vector Heap
  */
-using TopkHeap =
-    ailego::Heap<std::pair<diskann_id_t, VectorInfo>,
-                 KeyValueVectorHeapComparer,
-                 DiskAnnReadVector<std::pair<diskann_id_t, VectorInfo>>>;
+using TopkEntries = DiskAnnReadVector<std::pair<diskann_id_t, VectorInfo>>;
+using TopkHeap = ailego::Heap<std::pair<diskann_id_t, VectorInfo>,
+                              KeyValueVectorHeapComparer, TopkEntries>;
 
 struct DiskAnnMetaHeader {
  public:
@@ -150,6 +150,12 @@ class DiskAnnEntity {
   }
 
  public:
+  // Select the query budget from the index storage. A global pool can
+  // also be configured while this index uses MMAP.
+  virtual bool uses_buffer_pool() const noexcept {
+    return false;
+  }
+
   virtual int add_vector(diskann_key_t /*key*/, const void * /*vec*/) {
     return IndexError_NotImplemented;
   }

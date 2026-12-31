@@ -272,7 +272,7 @@ int DiskAnnSearcherEntity::read_pq_quantizer_meta_buffer(
   // segment.
   // Read directly into the decoding input. A pointer read would retain a
   // second full model in the storage's thread-local scratch after load.
-  QuantizerMetaBuffer candidate;
+  QuantizerMetaBuffer candidate{DiskAnnReadReservation(uses_buffer_pool()), {}};
   if (pq_meta_.quantizer_meta_buffer_size >=
           std::numeric_limits<size_t>::max() ||
       pq_meta_segment_->data_size() < sizeof(DiskAnnPqMeta) ||

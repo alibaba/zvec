@@ -143,6 +143,34 @@ int DiskAnnIndex::create_and_init_streamer(const BaseIndexParam &param) {
   return 0;
 }
 
+static int init_buffer_reader(const core::IndexStorage::Pointer &storage,
+                              bool force_bypass) {
+  ailego::Params params;
+  params.set(core::BUFFER_READ_STORAGE_WARMUP_MODE,
+             core::BUFFER_READ_STORAGE_WARMUP_AUTO);
+  params.set(core::BUFFER_READ_STORAGE_PROCESS_RSS_SCRATCH, true);
+  params.set(core::BUFFER_READ_STORAGE_FORCE_BYPASS, force_bypass);
+  return storage->init(params);
+}
+
+// Retry once without the optional page table only if loading actually
+// exhausts memory. Query workspaces are charged when they are allocated.
+int DiskAnnIndex::open_stream(const core::IndexStorage::Pointer &storage,
+                              const std::string &path) {
+  if (!streamer_) return core::IndexError_Runtime;
+  int ret = streamer_->open(storage);
+  if (ret != core::IndexError_NoMemory || !storage->vec_buffer_pool() ||
+      !storage->vec_buffer_pool()->cache_enabled())
+    return ret;
+
+  streamer_->close();
+  storage->close();
+  ret = init_buffer_reader(storage, true);
+  if (ret == 0) ret = storage->open(path, false);
+  if (ret == 0) ret = streamer_->open(storage);
+  return ret;
+}
+
 int DiskAnnIndex::open(const std::string &file_path,
                        StorageOptions storage_options) try {
   if (storage_options.read_only && storage_options.create_new) {
@@ -192,15 +220,12 @@ int DiskAnnIndex::open(const std::string &file_path,
       break;
     }
     case StorageOptions::StorageType::kBufferPool: {
-      storage_params.set(core::BUFFER_READ_STORAGE_WARMUP_MODE,
-                         core::BUFFER_READ_STORAGE_WARMUP_AUTO);
-      storage_params.set(core::BUFFER_READ_STORAGE_PROCESS_RSS_SCRATCH, true);
       storage = core::IndexFactory::CreateStorage("BufferReadStorage");
       if (storage == nullptr) {
         LOG_ERROR("Failed to create BufferReadStorage");
         return core::IndexError_Runtime;
       }
-      int ret = storage->init(storage_params);
+      int ret = init_buffer_reader(storage, false);
       if (ret != 0) {
         LOG_ERROR("Failed to init BufferReadStorage, path: %s, err: %s",
                   next_path.c_str(), core::IndexError::What(ret));
@@ -223,8 +248,7 @@ int DiskAnnIndex::open(const std::string &file_path,
                 core::IndexError::What(ret));
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
-    if (!streamer_) return core::IndexError_Runtime;
-    ret = streamer_->open(storage);
+    ret = open_stream(storage, next_path);
     if (ret != 0) {
       LOG_ERROR("Failed to open streamer, path: %s", next_path.c_str());
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
@@ -377,6 +401,11 @@ int DiskAnnIndex::dump_and_open() {
     release_build_input();
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
+  } else if (storage_->memory_block_type() ==
+             core::IndexStorage::MemoryBlock::MBT_BUFFERPOOL) {
+    // A failed load may have bypassed the cache. Reconsider it on each retry.
+    const int ret = init_buffer_reader(storage_, false);
+    if (ret != 0) return ret;
   }
   AILEGO_DEFER([&]() {
     if (!is_trained_) {
@@ -387,7 +416,7 @@ int DiskAnnIndex::dump_and_open() {
   int ret = storage_->open(file_path_, false);
   if (ret != 0) return ret;
   if (!streamer_) return core::IndexError_NoReady;
-  ret = streamer_->open(storage_);
+  ret = open_stream(storage_, file_path_);
   if (ret != 0) return ret;
   if (reformer_) {
     ret = reformer_->load(storage_);

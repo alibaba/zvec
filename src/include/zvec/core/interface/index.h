@@ -224,7 +224,8 @@ class ZVEC_CORE_API Index {
                             std::vector<uint64_t> *candidate_keys = nullptr);
   template <typename Id>
   int _normalize_buffer_scores(const VectorData &query, const Id *ids,
-                               float *scores, size_t count, bool process_rss);
+                               float *scores, size_t count, bool process_rss,
+                               bool buffered, bool optional_workspace = false);
   int _search_refine_internal_ids(
       const VectorData &query, const BaseIndexQueryParam::Pointer &search_param,
       int64_t *output_ids, float *output_scores);
@@ -691,6 +692,8 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
 
  private:
   enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
+  int open_stream(const core::IndexStorage::Pointer &storage,
+                  const std::string &path);
   int reset_builder();
   int dump_and_open();
   BuildStage build_stage_{BuildStage::kCollecting};

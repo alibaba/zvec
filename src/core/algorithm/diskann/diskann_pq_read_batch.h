@@ -29,6 +29,7 @@ inline int ReadPagedQuantizedCodes(const IndexStorage::Segment &segment,
                                    size_t code_size,
                                    DiskAnnReadVector<uint8_t> &codes,
                                    const void **views) {
+  if (count == 0) return 0;
   const size_t capacity = segment.capacity();
   if (!ids || !code_size || code_size > capacity ||
       capacity > (std::numeric_limits<size_t>::max)() - segment.data_offset())
@@ -41,10 +42,12 @@ inline int ReadPagedQuantizedCodes(const IndexStorage::Segment &segment,
     if (ids[i] > max_id) return IndexError_ReadData;
     const size_t offset = static_cast<size_t>(ids[i]) * code_size;
     auto *destination = codes.data() + i * code_size;
-    if (segment.fetch(offset, destination, code_size) != code_size)
-      return segment.read_error();
-    views[i] = destination;
+    if (segment.fetch(offset, destination, code_size) != code_size) {
+      const int status = segment.read_error();
+      return status != 0 ? status : IndexError_ReadData;
+    }
   }
+  for (size_t i = 0; i < count; ++i) views[i] = codes.data() + i * code_size;
   return 0;
 }
 

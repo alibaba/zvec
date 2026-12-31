@@ -397,6 +397,7 @@ TEST(DiskAnnBufferPoolFileReaderTest,
   ASSERT_EQ(
       0, memory_pool.init(
              2 * page_size +  // One payload page and its slab header.
+             page_size / 2 +  // Scratch for the deduplication plan.
              ailego::VecBufferPool::metadata_bytes_for_page_count(kPageCount)));
   auto pool =
       std::make_shared<ailego::VecBufferPool>(file.path(), /*writable=*/false);
@@ -406,6 +407,7 @@ TEST(DiskAnnBufferPoolFileReaderTest,
 
   char *seed = pool->acquire_buffer(0, 10);
   ASSERT_NE(seed, nullptr);
+  ASSERT_LT(memory_pool.available(), page_size);
 
   void *output = nullptr;
   ASSERT_EQ(::posix_memalign(&output, page_size, 4 * page_size), 0);
@@ -707,6 +709,68 @@ TEST(DiskAnnLinuxAioTest, CacheFullGraphSubmitFallsBackWithoutCapacityWait) {
   ASSERT_EQ(1, reader.get_completed(batch, ctx, 1, done));
   EXPECT_EQ((std::vector<uint32_t>{0}), done);
   EXPECT_EQ(0, std::memcmp(output.get(), source.data() + page, page));
+}
+
+TEST(DiskAnnLinuxAioTest, BufferedRingRetryCopyFallsBackWithoutCapacityWait) {
+  const size_t page = ailego::kVectorPageSize;
+  TemporaryFile file;
+  ASSERT_GE(file.fd(), 0);
+  std::vector<uint8_t> source(2 * page, 0x67);
+  std::fill_n(source.begin(), page, 0x32);
+  ASSERT_EQ(static_cast<ssize_t>(source.size()),
+            ::pwrite(file.fd(), source.data(), source.size(), 0));
+  auto &memory = ailego::PoolPayloadBudget::get_instance();
+  const size_t previous = memory.capacity();
+  ASSERT_EQ(0, memory.init(4UL << 20));
+  const auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, memory.init(previous)); });
+  auto pool = std::make_shared<ailego::VecBufferPool>(file.path(), false);
+  ASSERT_EQ(0, pool->init());
+  ASSERT_TRUE(pool->cache_enabled());
+  BufferPoolAlignedFileReader reader(pool);
+  ASSERT_EQ(0, reader.open_from_pool(file.path()));
+  IoBackend backend;
+  backend.type = ailego::IOBackendType::kIoUring;
+  ailego::IoUringStagingTestPeer ring(backend.ring, file.fd());
+  IOContext ctx = &backend;
+  void *output = nullptr;
+  ASSERT_EQ(0, ::posix_memalign(&output, page, 2 * page));
+  const auto cleanup = ailego::ScopeGuard::Make([&] { std::free(output); });
+  auto *bytes = static_cast<uint8_t *>(output);
+  // Reverse the destinations so the two reads cannot coalesce.
+  std::vector<AlignedRead> reads{{page, page, bytes}, {0, page, bytes + page}};
+
+  // First admit the plan and its retry copy, leaving no room for page
+  // admission or ring staging. The plan holds the copy until get_completed.
+  ailego::MemoryReservation pressure;
+  ASSERT_GT(memory.available(), page);
+  pressure.add(memory.available() - (page - 1));
+  PendingBatch batch;
+  ASSERT_EQ(0, reader.submit(batch, reads, ctx));
+  ASSERT_NE(nullptr, batch.buffer);
+  ASSERT_TRUE(batch.used_pread);
+  const size_t spare = memory.available();
+  std::vector<uint32_t> done;
+  ASSERT_EQ(2, reader.get_completed(batch, ctx, 1, done));
+  ASSERT_EQ(nullptr, batch.buffer);
+
+  // Leave the same plan one byte short of its retry copy. A refusal during
+  // earlier planning would bypass the native submit and leave buffer null.
+  pressure.add(spare + 1);
+  std::memset(bytes, 0, 2 * page);
+  const auto available = memory.available();
+  const auto waits = memory.stats().capacity_waits;
+  ASSERT_EQ(0, reader.submit(batch, reads, ctx));
+  ASSERT_NE(nullptr, batch.buffer);
+  EXPECT_TRUE(batch.used_pread);
+  EXPECT_EQ(reads.size() * sizeof(AlignedRead) - 1, memory.available());
+  EXPECT_EQ(waits, memory.stats().capacity_waits);
+  ASSERT_EQ(2, reader.get_completed(batch, ctx, 1, done));
+  EXPECT_EQ(nullptr, batch.buffer);
+  EXPECT_EQ(available, memory.available());
+  EXPECT_EQ((std::vector<uint32_t>{1, 0}), done);
+  EXPECT_EQ(0, std::memcmp(bytes, source.data() + page, page));
+  EXPECT_EQ(0, std::memcmp(bytes + page, source.data(), page));
 }
 
 TEST(DiskAnnLinuxAioTest, OptionalStagingFallsBackWithoutCapacityWait) {

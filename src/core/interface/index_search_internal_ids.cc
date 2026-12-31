@@ -101,12 +101,25 @@ int Index::search_internal_ids(const VectorData &vector_data,
 
   thread_local std::vector<uint64_t> shared_keys;
   thread_local std::vector<float> shared_scores;
+  const bool buffered = is_diskann() && storage_ && storage_->vec_buffer_pool();
+  core::DiskAnnReadReservation key_memory(buffered), score_memory(buffered);
   std::vector<uint64_t> diskann_keys;
   std::vector<float> diskann_scores;
   auto &keys = is_diskann() ? diskann_keys : shared_keys;
   auto &score_buffer = is_diskann() ? diskann_scores : shared_scores;
   auto *scores = output_scores ? &score_buffer : nullptr;
-  if (ret == 0) {
+  if (ret == 0 && buffered) {
+    ret = streamer_->search_impl(query, query_meta, 1, context);
+    if (ret == 0) {
+      const auto &docs = context->result();
+      key_memory.reserve(keys, docs.size());
+      if (scores) score_memory.reserve(*scores, docs.size());
+      for (const auto &doc : docs) {
+        keys.push_back(doc.key());
+        if (scores) scores->push_back(doc.score());
+      }
+    }
+  } else if (ret == 0) {
     ret = streamer_->search_candidates_impl(query, query_meta, keys, context,
                                             scores);
   }
@@ -116,7 +129,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
       ret = core::IndexError_Runtime;
     } else if (output_scores) {
       ret = _normalize_buffer_scores(vector_data, keys.data(), scores->data(),
-                                     count, is_diskann());
+                                     count, is_diskann(), buffered);
     }
     if (ret == 0) {
       for (size_t i = 0; i < count; ++i) {
@@ -195,14 +208,24 @@ int Index::_search_refine_internal_ids(
   // within a thread, as is the existing candidate/context scratch.
   thread_local std::string coarse_query_storage;
   thread_local std::string reference_query_storage;
-  thread_local std::vector<uint64_t> keys;
+  thread_local std::vector<uint64_t> shared_keys;
+  const bool buffered = is_diskann() && storage_ && storage_->vec_buffer_pool();
+  core::DiskAnnReadReservation key_memory(buffered);
+  std::vector<uint64_t> local_keys;
+  auto &keys = buffered ? local_keys : shared_keys;
   const void *query = nullptr;
   core::IndexQueryMeta query_meta;
   ret = _prepare_dense_query(vector_data, &coarse_query_storage, &query,
                              &query_meta);
   if (ret == 0) {
-    ret =
-        _execute_dense_search(query, query_meta, search_param, context, &keys);
+    ret = _execute_dense_search(query, query_meta, search_param, context,
+                                buffered ? nullptr : &keys);
+    if (ret == 0 && buffered) {
+      // Charge only the returned candidates and release them after refinement.
+      const auto &docs = context->result();
+      key_memory.reserve(keys, docs.size());
+      for (const auto &doc : docs) keys.push_back(doc.key());
+    }
   }
   if (ret == 0) {
     auto &reference_context = reference->acquire_context();
@@ -224,26 +247,25 @@ int Index::_search_refine_internal_ids(
           fast_status = flat->search_by_p_keys_fast(
               query, keys, ids, scores, topk, query_meta, reference_context);
           if (fast_status != 0 || !scores) return fast_status;
-          return reference->_normalize_buffer_scores(vector_data, ids, scores,
-                                                     topk, is_diskann());
+          return reference->_normalize_buffer_scores(
+              vector_data, ids, scores, topk, is_diskann(), buffered,
+              /*optional_workspace=*/true);
         };
         if (is_diskann() && output_scores && reference->reformer_ &&
             keys.size() >= topk) {
           // A reformer can fail after the fast path has produced its scores.
-          core::DiskAnnReadVector<int64_t> ids;
-          core::DiskAnnReadVector<float> scores;
           try {
-            ids.resize(topk);
-            scores.resize(topk);
-          } catch (const std::bad_alloc &) {
-            // The existing refiner fallback can publish its result directly.
-          }
-          if (ids.size() == topk && scores.size() == topk) {
+            const auto alloc = core::DiskAnnOptionalAllocator(buffered);
+            core::DiskAnnReadVector<int64_t> ids(topk, alloc);
+            core::DiskAnnReadVector<float> scores(topk, alloc);
             ret = run_fast(ids.data(), scores.data());
             if (ret == 0) {
               std::copy(ids.begin(), ids.end(), output_ids);
               std::copy(scores.begin(), scores.end(), output_scores);
             }
+          } catch (const std::bad_alloc &) {
+            // Temporary outputs and normalization can both yield to refinement.
+            fast_status = core::IndexError_NotImplemented;
           }
         } else {
           ret = run_fast(output_ids, output_scores);
@@ -275,7 +297,8 @@ int Index::_search_refine_internal_ids(
 template <typename Id>
 int Index::_normalize_buffer_scores(const VectorData &vector_data,
                                     const Id *output_ids, float *output_scores,
-                                    size_t count, bool process_rss) {
+                                    size_t count, bool process_rss,
+                                    bool buffered, bool optional_workspace) {
   if (!output_scores || count == 0) return 0;
   if (metric_ && metric_->support_normalize()) {
     for (size_t i = 0; i < count; ++i) {
@@ -291,12 +314,14 @@ int Index::_normalize_buffer_scores(const VectorData &vector_data,
   if (!std::holds_alternative<DenseVector>(vector_data.vector)) {
     return core::IndexError_Runtime;
   }
-  core::DiskAnnReadReservation normalization_memory;
+  core::DiskAnnReadReservation normalization_memory(buffered);
   core::IndexDocumentList documents;
-  if (process_rss)
-    normalization_memory.reserve(documents, count);
-  else
+  if (!process_rss)
     documents.reserve(count);
+  else if (optional_workspace)
+    normalization_memory.reserve<false>(documents, count);
+  else
+    normalization_memory.reserve<true>(documents, count);
   for (size_t i = 0; i < count; ++i) {
     documents.emplace_back(static_cast<uint64_t>(output_ids[i]),
                            output_scores[i]);

@@ -2975,6 +2975,26 @@ TEST_F(BufferPoolTest, BypassReadDoesNotAdmitPage) {
   EXPECT_EQ(0u, stats.miss);
 }
 
+TEST_F(BufferPoolTest, ReadOnlyBypassDoesNotWaitForAlignmentScratch) {
+  init_vec_pool(/*capacity_pages=*/2, /*file_pages=*/4);
+  VecBufferPool pool(new_file(4), /*writable=*/false);
+  ASSERT_EQ(0, pool.init());
+  ASSERT_TRUE(pool.cache_enabled());
+  auto &memory = MemoryLimitPool::get_instance();
+  MemoryReservation pressure;
+  ASSERT_GT(memory.available(), kVectorPageSize);
+  pressure.add(memory.available() - (kVectorPageSize - 1));
+  const auto waits = memory.stats().capacity_waits;
+  std::array<char, 2> bytes{};
+  ASSERT_TRUE(pool.read_range_bypass(2 * kVectorPageSize - 1, bytes.size(),
+                                     bytes.data()));
+  EXPECT_EQ(1, bytes[0]);
+  EXPECT_EQ(2, bytes[1]);
+  EXPECT_EQ(waits, memory.stats().capacity_waits);
+  EXPECT_FALSE(pool.is_page_resident(1));
+  EXPECT_FALSE(pool.is_page_resident(2));
+}
+
 TEST_F(BufferPoolTest, OptionalPreparationIsSequentialCorrectAndIdempotent) {
   init_vec_pool(/*capacity_pages=*/128, /*file_pages=*/32);
   VecBufferPool pool(new_file(32), /*writable=*/false);

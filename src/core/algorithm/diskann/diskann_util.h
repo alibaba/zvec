@@ -285,9 +285,7 @@ class DiskAnnUtil {
     // aligned inside the buffer.
     ailego::ConditionalBudgetedVector<uint32_t> offsets(
         offset_count, 0,
-        ailego::ConditionalBudgetedAllocator<uint32_t>(
-            budgeted ? ailego::AllocationBudget::kProcess
-                     : ailego::AllocationBudget::kHeap));
+        DiskAnnReadAllocator(budgeted, ailego::AllocationBudget::kHeap));
     std::memcpy(offsets.data(), mean + mean_bytes, offset_bytes);
     for (size_t m = 0; m <= chunk_num; ++m) {
       if (offsets[m] != m * sub_dim + std::min(m, remainder)) {
@@ -351,12 +349,11 @@ class DiskAnnUtil {
     }
     ailego::Params params;
     params.set("num_chunk", chunk_num);
-    if (budgeted)
-      quantizer->set_memory_policy(ailego::AllocationBudget::kProcess);
+    if (budgeted) quantizer->set_memory_policy(DiskAnnReadBudget(true));
     int ret = quantizer->configure(init_meta, params);
     if (ret != 0) return ret;
     if (legacy) {
-      DiskAnnReadReservation reservation;
+      DiskAnnReadReservation reservation(budgeted);
       std::string centroids;
       if (budgeted) reservation.resize(centroids, meta_buffer.size());
       ret = legacy_pq_codebook_to_centroids(meta_buffer, init_meta, chunk_num,
@@ -406,15 +403,24 @@ struct Neighbor {
   bool expanded;
 };
 
+using PruneCandidates = ailego::ConditionalBudgetedVector<Neighbor>;
+
 //! NeighborPriorityQueue
 class NeighborPriorityQueue {
  public:
   NeighborPriorityQueue() : size_(0), capacity_(0), cur_(0) {}
 
+  explicit NeighborPriorityQueue(PruneCandidates::allocator_type allocator)
+      : size_(0), capacity_(0), cur_(0), data_(allocator) {}
+
   explicit NeighborPriorityQueue(size_t capacity)
-      : size_(0), capacity_(capacity), cur_(0), data_(capacity + 1) {}
+      : size_(0),
+        capacity_(capacity),
+        cur_(0),
+        data_(capacity + 1, PruneCandidates::allocator_type(false)) {}
 
   void insert(const Neighbor &nbr) {
+    if (capacity_ == 0) return;
     if (size_ == capacity_ && data_[size_ - 1] < nbr) {
       return;
     }
@@ -477,6 +483,7 @@ class NeighborPriorityQueue {
   }
 
   void reserve(size_t capacity) {
+    if (capacity == SIZE_MAX) throw std::bad_alloc();
     if (capacity + 1 > data_.size()) {
       data_.resize(capacity + 1);
     }
@@ -504,7 +511,7 @@ class NeighborPriorityQueue {
   size_t size_;
   size_t capacity_;
   size_t cur_;
-  std::vector<Neighbor> data_;
+  PruneCandidates data_{PruneCandidates::allocator_type(false)};
 };
 
 }  // namespace core
