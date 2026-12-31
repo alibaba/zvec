@@ -103,9 +103,18 @@ class HnswRabitqQueryAlgorithm {
                                  HnswRabitqQueryEntity *query_entity) const;
 
   void get_full_est(const void *vector, EstimateRecord &res,
-                    HnswRabitqQueryEntity &entity) const;
+                    HnswRabitqQueryEntity &entity) const {
+    // One-bit vectors have no extra codes or refinement factors.
+    if (ex_bits_ == 0) {
+      return get_bin_est(vector, res, entity);
+    }
+    get_multibit_est(vector, res, entity);
+  }
+
   void get_bin_est(const void *vector, EstimateRecord &res,
                    HnswRabitqQueryEntity &entity) const;
+  void get_multibit_est(const void *vector, EstimateRecord &res,
+                        HnswRabitqQueryEntity &entity) const;
 
  public:
   HnswRabitqQueryAlgorithm(const HnswRabitqQueryAlgorithm &) = delete;
