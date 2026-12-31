@@ -28,6 +28,7 @@
 #include <zvec/core/interface/index.h>
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/chunk_read_storage.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 
@@ -269,15 +270,33 @@ void Index::reset_query_contexts(bool enabled) {
 }
 
 struct Index::ThreadQueryContexts {
+  // Only IVF keeps an idle context per reader. DiskANN workspaces must
+  // yield their RSS reservations before another reader allocates its own.
   std::weak_ptr<QueryContextRegistry> latest;
+  std::vector<std::weak_ptr<QueryContextRegistry>> owners;
 
   void release(const std::shared_ptr<QueryContextRegistry> &registry) {
     std::lock_guard<std::mutex> lock(registry->mutex);
     registry->idle.erase(std::this_thread::get_id());
   }
 
+  void track(const std::shared_ptr<QueryContextRegistry> &registry) {
+    // A registry can survive a close/reopen with an empty idle map.
+    owners.erase(std::remove_if(owners.begin(), owners.end(),
+                                [&](const auto &weak) {
+                                  return weak.expired() ||
+                                         (!weak.owner_before(registry) &&
+                                          !registry.owner_before(weak));
+                                }),
+                 owners.end());
+    owners.emplace_back(registry);
+  }
+
   ~ThreadQueryContexts() {
     if (auto owner = latest.lock()) release(owner);
+    for (auto &weak : owners) {
+      if (auto owner = weak.lock()) release(owner);
+    }
   }
 };
 
@@ -297,7 +316,11 @@ Index::QueryContext::QueryContext(Index &index) : index_(index) {
   if (auto previous = cache.latest.lock(); previous && previous != registry) {
     cache.release(previous);
   }
-  cache.latest = registry;
+  if (index_.param_.index_type == IndexType::kIVF) {
+    cache.latest.reset();
+  } else {
+    cache.latest = registry;
+  }
   {
     std::lock_guard<std::mutex> lock(registry->mutex);
     auto slot = registry->idle.find(std::this_thread::get_id());
@@ -312,13 +335,22 @@ Index::QueryContext::QueryContext(Index &index) : index_(index) {
 
 Index::QueryContext::~QueryContext() {
   const auto &registry = index_.query_contexts_;
-  if (!reusable_ || !owned_ || !registry ||
-      Index::thread_query_contexts().latest.lock() != registry)
-    return;
+  if (!reusable_ || !owned_ || !registry) return;
+  auto &cache = Index::thread_query_contexts();
+  const bool ivf = index_.param_.index_type == IndexType::kIVF;
+  // A nested query may have switched readers while this one was active.
+  if (!ivf && cache.latest.lock() != registry) return;
   try {
     std::lock_guard<std::mutex> lock(registry->mutex);
-    auto &slot = registry->idle[std::this_thread::get_id()];
-    if (!slot) slot = std::move(owned_);
+    auto &idle = registry->idle;
+    const auto tid = std::this_thread::get_id();
+    auto slot = idle.find(tid);
+    if (slot == idle.end()) {
+      if (ivf) cache.track(registry);
+      idle.emplace(tid, std::move(owned_));
+    } else if (!slot->second) {
+      slot->second = std::move(owned_);
+    }
   } catch (const std::bad_alloc &) {
     // Reuse is optional. The result has already succeeded.
   }
@@ -1204,8 +1236,11 @@ int Index::search(const VectorData &vector_data,
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
-  // Buffered IVF PQ can also exhaust the budget while collecting vectors.
-  if (!query_contexts_) throw;
+  // Result collection can also exhaust the reader's memory budget.
+  const bool buffered_ivf = param_.index_type == IndexType::kIVF &&
+                            (core::IsChunkReadStorage(storage_) ||
+                             (storage_ && storage_->vec_buffer_pool()));
+  if (!is_diskann() && !buffered_ivf) throw;
   return core::IndexError_NoMemory;
 }
 
@@ -1847,9 +1882,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
 
   reducer->set_stop_flag(options.stop_flag);
   const bool allow_deferred_dump = allow_deferred_dump_reads();
-  const bool is_buffer_pool_storage =
-      storage_ && (storage_->name() == "BufferStorage" ||
-                   storage_->name() == "BufferReadStorage");
+  const bool is_buffer_pool_storage = core::IsBufferPoolStorage(storage_);
   const bool memory_budget_enabled =
       ailego::MemoryLimitPool::get_instance().capacity() != 0;
   const bool budget_build_input =

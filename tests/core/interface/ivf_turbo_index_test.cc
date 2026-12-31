@@ -809,8 +809,8 @@ INSTANTIATE_TEST_SUITE_P(
 
 void CheckTrainedIVF(core::IVFBuilder &builder, const std::string &path,
                      const std::string &key, const float *row,
-                     const core::IndexQueryMeta &query_meta,
-                     uint64_t expected, bool nested = false) {
+                     const core::IndexQueryMeta &query_meta, uint64_t expected,
+                     bool nested = false) {
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   ASSERT_NE(nullptr, dumper);
   ASSERT_EQ(0, dumper->create(path));
@@ -1462,9 +1462,8 @@ TEST(IVFTraining, KmeansMultiThreadFallbackAcrossPageBoundaryInputs) {
       test_util::RemoveTestFiles(path);
       auto index = IndexFactory::CreateAndInitIndex(*param);
       ASSERT_NE(nullptr, index);
-      ASSERT_EQ(0,
-                index->open(path, {StorageOptions::StorageType::kBufferPool,
-                                   true}));
+      ASSERT_EQ(0, index->open(
+                       path, {StorageOptions::StorageType::kBufferPool, true}));
       std::vector<float> row(dim, 0.0f);
       for (uint32_t i = 0; i < kCount; ++i) {
         row[0] = static_cast<float>(i + 1);
@@ -1773,8 +1772,8 @@ TEST(IVFTraining, CosineUsesAutomaticBudgetBeforePostingTraining) {
         // Enough for a reader and centroids, below the 163 KiB input.
         auto &budget = ailego::MemoryLimitPool::get_instance();
         const size_t room = 128UL << 10;
-        const size_t headroom = budget.capacity() - budget.external_used() -
-                                budget.metadata_used();
+        const size_t headroom =
+            budget.capacity() - budget.external_used() - budget.metadata_used();
         ASSERT_GT(headroom, room);
         ASSERT_NO_THROW(filler.add(headroom - room));
       }
@@ -2046,8 +2045,9 @@ TEST(IVFPqStorage, NewIndexReusesEncodingWorkspaceUnderTightBudget) {
   ASSERT_EQ(0, dumper->create(path));
 
   // One cosine scratch row must serve both full blocks and the final tail.
-  const auto scratch = AllocationProbe::Measure<turbo::PqModel::Vector<uint8_t>>(
-      [&](auto &v) { v.resize(dim * sizeof(float)); });
+  const auto scratch =
+      AllocationProbe::Measure<turbo::PqModel::Vector<uint8_t>>(
+          [&](auto &v) { v.resize(dim * sizeof(float)); });
   AllocationProbe probe{scratch, false, 0};
   probe.aligned = true;
   constexpr size_t room = 32UL << 10;
@@ -2117,8 +2117,9 @@ TEST(IVFPqStorage, OverwriteReservesEncodingWorkspaceBeforeTruncate) {
     ASSERT_EQ(0, seed->open(path, {mmap, true}));
     ASSERT_NO_FATAL_FAILURE(add_rows(seed, kPqCount));
     ASSERT_EQ(0, seed->train());
-    auto quantizer = std::static_pointer_cast<core::IVFStreamer>(
-                         seed->index_searcher())->quantizer();
+    auto quantizer =
+        std::static_pointer_cast<core::IVFStreamer>(seed->index_searcher())
+            ->quantizer();
     ASSERT_TRUE(quantizer);
     ASSERT_EQ(0, seed->close());
     const auto original = contents();
@@ -2131,9 +2132,9 @@ TEST(IVFPqStorage, OverwriteReservesEncodingWorkspaceBeforeTruncate) {
     // The first record table holds labels. Reject the second (dump keys)
     // to isolate the completed build from training's higher memory peak.
     using Records = ailego::BudgetedVector<core::IVFBuildRecords::Record>;
-    AllocationProbe stop{AllocationProbe::Measure<Records>(
-                             [&](auto &v) { v.resize(rows); }),
-                         false, 2};
+    AllocationProbe stop{
+        AllocationProbe::Measure<Records>([&](auto &v) { v.resize(rows); }),
+        false, 2};
     stop.aligned = true;
     ASSERT_EQ(core::IndexError_NoMemory,
               stop.run([&] { return target->train(); }));
@@ -2442,7 +2443,6 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   // Observe the actual search context without keeping it alive.
   struct ObservedIndex : IVFIndex {
     using Index::init;
-    using Index::storage_;
     std::weak_ptr<core::IVFEntity> last_entity;
     AllocationProbe *collect_fault{nullptr};
 
@@ -2469,6 +2469,7 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     EXPECT_EQ(0, pool.init(previous));
   });
   const auto baseline = pool.external_used();
+  const auto baseline_used = pool.used();
   constexpr auto storage = StorageOptions::StorageType::kBufferPool;
   auto params = IVFIndexParamBuilder()
                     .with_dimension(kPqDimension)
@@ -2492,7 +2493,7 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   ASSERT_EQ(0, index->train());
   const auto loaded = pool.external_used();
   // A second search must borrow and return the same entity.
-  std::thread repeat([&] {
+  auto repeat = [&] {
     auto query =
         IVFQueryParamBuilder().with_nprobe(3).with_topk(kPqTopK).build();
     SearchResult result;
@@ -2504,18 +2505,20 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     ASSERT_EQ(0, index->search(input, query, &result));
     ASSERT_FALSE(first.expired());
     EXPECT_EQ(first.lock(), observed->last_entity.lock());
-  });
-  repeat.join();
+  };
+  // The first search populates the reader's shared chunks and read slots.
+  // Once warm, another worker must release all its own query memory on exit.
+  std::thread(repeat).join();
   EXPECT_TRUE(observed->last_entity.expired());
-  EXPECT_EQ(loaded, pool.external_used());
+  const auto warmed = pool.external_used();
+  std::thread(repeat).join();
+  EXPECT_TRUE(observed->last_entity.expired());
+  EXPECT_EQ(warmed, pool.external_used());
 
   // Check before the calling thread exits or another fallback replaces its
   // result. The ID-only API must not retain fetched rows after close.
   auto check_fallback = [&](bool linear) {
     SCOPED_TRACE(linear);
-    std::weak_ptr<ailego::VecBufferPool> pages =
-        observed->storage_->vec_buffer_pool();
-    ASSERT_FALSE(pages.expired());
     auto query = IVFQueryParamBuilder()
                      .with_nprobe(3)
                      .with_topk(1)
@@ -2538,7 +2541,8 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
       EXPECT_FLOAT_EQ(expected.doc_list_[0].score(), score);
     }
     ASSERT_EQ(0, index->close());
-    EXPECT_TRUE(pages.expired());
+    // ChunkReadStorage charges the owned result payload to the pool.
+    EXPECT_EQ(baseline_used, pool.used());
   };
   for (bool linear : {false, true}) {
     std::thread(check_fallback, linear).join();
@@ -2585,18 +2589,6 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
     EXPECT_EQ(loaded, pool.external_used());
   }
 
-  // Measure the budgeted scratch token allocated by each provider segment
-  // clone. Warm the query context first so its own clones are out of scope.
-  auto segment = observed->storage_->get(core::IVF_INVERTED_BODY_SEG_ID);
-  ASSERT_TRUE(segment);
-  const auto before = pool.external_used();
-  auto clone = segment->clone();
-  ASSERT_TRUE(clone);
-  const auto scratch = pool.external_used() - before;
-  ASSERT_GT(scratch, 0u);
-  clone.reset();
-  segment.reset();
-
   auto query = IVFQueryParamBuilder()
                    .with_nprobe(3)
                    .with_topk(1)
@@ -2610,28 +2602,21 @@ TEST(IVFPqStorage, ReusesBufferedContextsUntilCloseOrWorkerExit) {
   ASSERT_EQ(1u, result.reverted_vector_list_.size());
   query->filter = std::make_shared<IndexFilter>();
   query->filter->set([](uint64_t) { return true; });
-  AllocationProbe fault{scratch, false, 1};
-  fault.aligned = true;
-  ASSERT_EQ(0, fault.run(search));
+  // Collection reuses the fetched row. Fail the decoded result allocation
+  // after the hit payload has been transferred out of the query context.
+  AllocationProbe fault{AllocationProbe::VectorBytes<std::string>(1), false, 1};
+  observed->collect_fault = &fault;
+  ASSERT_EQ(0, search());
   EXPECT_EQ(0, fault.hits.load());
   EXPECT_TRUE(result.doc_list_.empty());
   EXPECT_TRUE(result.reverted_vector_list_.empty());
 
   query->filter.reset();
-  // A hit already owns its posting. Decoding must not clone a provider.
-  EXPECT_EQ(0, fault.run(search));
-  EXPECT_EQ(0, fault.hits.load());
-  ASSERT_EQ(1u, result.reverted_vector_list_.size());
-  const auto previous_vector = result.reverted_vector_list_.front();
-  // Only fail the result allocation, after search has fetched the posting.
-  AllocationProbe decode{AllocationProbe::VectorBytes<std::string>(1), false,
-                         1};
-  observed->collect_fault = &decode;
   EXPECT_EQ(core::IndexError_NoMemory, search());
   observed->collect_fault = nullptr;
-  EXPECT_EQ(1, decode.hits.load());
-  ASSERT_EQ(1u, result.reverted_vector_list_.size());
-  EXPECT_EQ(previous_vector, result.reverted_vector_list_.front());
+  EXPECT_TRUE(result.doc_list_.empty());
+  EXPECT_TRUE(result.reverted_vector_list_.empty());
+  EXPECT_EQ(1, fault.hits.load());
   EXPECT_TRUE(observed->last_entity.expired());
   ASSERT_EQ(0, search());
   ASSERT_EQ(1u, result.reverted_vector_list_.size());

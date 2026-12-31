@@ -438,8 +438,8 @@ TEST_F(IVFBuilderTest, PagedOriginalVectorsMatchPostingKeys) {
     auto params = params_;
     if (legacy)
       params.set(PARAM_IVF_BUILDER_QUANTIZER_CLASS, "HalfFloatConverter");
-    auto input = std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(
-        dimension_);
+    auto input =
+        std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
     // Descending keys differ from both input ordinals and posting positions.
     for (size_t i = 0; i < count; ++i) {
       input->emplace(base + count - i,
@@ -482,6 +482,70 @@ TEST_F(IVFBuilderTest, PagedOriginalVectorsMatchPostingKeys) {
                 row);
     }
   }
+}
+
+TEST_F(IVFBuilderTest, BudgetedSegmentMetadataSurvivesChunkReopen) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto path = IVFUtility::GenerateRandomPath("ivf-segments");
+  auto cleanup = ScopeGuard::Make([&] { File::RemovePath(path); });
+  auto file = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, file);
+  ASSERT_EQ(0, file->create(path));
+  IVFDumper dump(index_meta_, file, 1, 32, nullptr, true, 3);
+  ASSERT_EQ(0, dump.reserve_keys(3, ""));
+  const uint64_t keys[] = {30, 10, 20};
+  const uint32_t mapping[] = {1, 2, 0};
+  const std::vector<float> row(dimension_, 1.0f);
+  for (auto key : keys)
+    ASSERT_EQ(0, dump.dump_inverted_vector(0, key, row.data()));
+  ASSERT_EQ(0, dump.dump_inverted_vector_finished());
+  // Cross the streaming buffer boundary and leave a partial alignment unit.
+  const std::string centroids((64UL << 10) + 3, 'x');
+  ASSERT_EQ(0, dump.dump_centroid_index(
+                   centroids.size(), [&](size_t off, void *out, size_t n) {
+                     std::memcpy(out, centroids.data() + off, n);
+                     return 0;
+                   }));
+  ASSERT_EQ(0, file->close());
+
+  auto storage = IndexFactory::CreateStorage("ChunkReadStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  size_t total = 0;
+  for (const auto &id :
+       {IVF_INVERTED_BODY_SEG_ID, IVF_INVERTED_HEADER_SEG_ID,
+        IVF_INVERTED_META_SEG_ID, IVF_KEYS_SEG_ID, IVF_MAPPING_SEG_ID,
+        IVF_OFFSETS_SEG_ID, IVF_CENTROID_SEG_ID}) {
+    SCOPED_TRACE(id);
+    auto segment = storage->get(id);
+    ASSERT_NE(nullptr, segment);
+    const size_t bytes = segment->data_size();
+    EXPECT_EQ((32 - bytes % 32) % 32, segment->padding_size());
+    total += segment->capacity();
+    std::vector<char> data(segment->capacity());
+    ASSERT_EQ(data.size(), segment->fetch(0, data.data(), data.size()));
+    EXPECT_TRUE(std::all_of(data.begin() + bytes, data.end(),
+                            [](char c) { return c == 0; }));
+    const bool crc = id == IVF_INVERTED_META_SEG_ID || id == IVF_KEYS_SEG_ID ||
+                     id == IVF_MAPPING_SEG_ID || id == IVF_CENTROID_SEG_ID;
+    EXPECT_EQ(crc ? Crc32c::Hash(data.data(), bytes) : 0u, segment->data_crc());
+    if (id == IVF_KEYS_SEG_ID) {
+      ASSERT_EQ(sizeof(keys), bytes);
+      EXPECT_EQ(0, std::memcmp(data.data(), keys, bytes));
+    } else if (id == IVF_MAPPING_SEG_ID) {
+      ASSERT_EQ(sizeof(mapping), bytes);
+      EXPECT_EQ(0, std::memcmp(data.data(), mapping, bytes));
+    } else if (id == IVF_CENTROID_SEG_ID) {
+      ASSERT_EQ(centroids.size(), bytes);
+      EXPECT_EQ(0, std::memcmp(data.data(), centroids.data(), bytes));
+    }
+  }
+  EXPECT_EQ(total, dump.dumped_size());
+  EXPECT_EQ(0, storage->close());
 }
 
 TEST_F(IVFBuilderTest, SegmentFinishFailureDoesNotAdvanceDumpedSize) {
@@ -558,8 +622,9 @@ TEST(IVFCentroidIndexBudget, SmallFlatPackageUsesAvailableHeadroom) {
       queries[i * meta.dimension()] = static_cast<float>((79 * i + 9) % 256);
     for (uint32_t count : {10U, 3U}) {
       std::vector<uint32_t> labels(count);
-      ASSERT_EQ(0, index.search_nearest_centroids(
-                       queries.data(), meta.element_size(), count, labels.data()));
+      ASSERT_EQ(
+          0, index.search_nearest_centroids(queries.data(), meta.element_size(),
+                                            count, labels.data()));
       IndexSearcher::Context::Pointer context;
       for (uint32_t i = 0; i < count; ++i) {
         uint32_t scalar = 0;
@@ -577,9 +642,9 @@ TEST(IVFCentroidIndexBudget, SmallFlatPackageUsesAvailableHeadroom) {
       pressure.add(pool.available());
       const auto timeouts = pool.stats().capacity_wait_timeouts;
       uint32_t labels[10]{};
-      EXPECT_EQ(IndexError_NoMemory, index.search_nearest_centroids(
-                                         queries.data(), meta.element_size(),
-                                         10, labels));
+      EXPECT_EQ(IndexError_NoMemory,
+                index.search_nearest_centroids(
+                    queries.data(), meta.element_size(), 10, labels));
       IndexSearcher::Context::Pointer context;
       ASSERT_EQ(0, index.search_nearest_centroid(
                        queries.data(), meta.element_size(), context, labels));
@@ -1812,12 +1877,18 @@ class StableTestHolder : public IndexHolder, public StableVectorHolder {
   size_t count() const override {
     return reported_count ? reported_count : delegate_->count();
   }
-  size_t dimension() const override { return delegate_->dimension(); }
+  size_t dimension() const override {
+    return delegate_->dimension();
+  }
   IndexMeta::DataType data_type() const override {
     return delegate_->data_type();
   }
-  size_t element_size() const override { return delegate_->element_size(); }
-  bool multipass() const override { return true; }
+  size_t element_size() const override {
+    return delegate_->element_size();
+  }
+  bool multipass() const override {
+    return true;
+  }
   IndexHolder::Iterator::Pointer create_iterator() override {
     ++iterations;
     return delegate_->create_iterator();
@@ -1828,8 +1899,12 @@ class StableTestHolder : public IndexHolder, public StableVectorHolder {
     if (!null_lifetime) *lifetime = delegate_;
     return 0;
   }
-  bool budget_workspace() const override { return true; }
-  bool budget_borrowed_tables() const override { return true; }
+  bool budget_workspace() const override {
+    return true;
+  }
+  bool budget_borrowed_tables() const override {
+    return true;
+  }
 
   size_t iterations{0};
   size_t retains{0};
@@ -1846,7 +1921,8 @@ TEST_F(IVFBuilderTest, StableSourceKeepsOriginalAddressesAndBackingData) {
   auto source = std::make_shared<StableTestHolder>(holder_);
   std::shared_ptr<const void> lifetime;
   ASSERT_EQ(0, source->retain_stable_data(&lifetime));
-  IVFBuilder::RandomAccessIndexHolder borrowed(index_meta_, std::move(lifetime));
+  IVFBuilder::RandomAccessIndexHolder borrowed(index_meta_,
+                                               std::move(lifetime));
   ASSERT_EQ(0, borrowed.reserve(source->count()));
   EXPECT_FALSE(borrowed.has_buffered_storage());
   const void *first = nullptr;
@@ -1874,7 +1950,8 @@ TEST_F(IVFBuilderTest,
        OrdinalNoMemoryDoesNotFallBackToStableAndBorrowedTablesAreBudgeted) {
   struct RestorePool {
     ~RestorePool() {
-      EXPECT_EQ(0, zvec::ailego::MemoryLimitPool::get_instance().init(prev_cap));
+      EXPECT_EQ(0,
+                zvec::ailego::MemoryLimitPool::get_instance().init(prev_cap));
     }
     const size_t prev_cap{
         zvec::ailego::MemoryLimitPool::get_instance().capacity()};
@@ -1890,8 +1967,12 @@ TEST_F(IVFBuilderTest,
       *lifetime = backing_;
       return 0;
     }
-    bool budget_workspace() const override { return true; }
-    bool budget_borrowed_tables() const override { return true; }
+    bool budget_workspace() const override {
+      return true;
+    }
+    bool budget_borrowed_tables() const override {
+      return true;
+    }
     size_t retains{0};
 
    private:
@@ -1963,8 +2044,8 @@ TEST_F(IVFBuilderTest, StableSourceSupportsTransformsAndRepeatedDumps) {
   // automatic Cosine/IP centroid converters all retain the original data.
   for (int mode : {0, 1, 2, 3, 4}) {
     SCOPED_TRACE(mode);
-    auto input = std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(
-        dimension_);
+    auto input =
+        std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
     // Primary keys deliberately differ from ordinal IDs and arrive unsorted.
     for (size_t i = 0; i < 103; ++i) {
       input->emplace(1000 + (103 - i) * 3,
@@ -2016,7 +2097,8 @@ TEST_F(IVFBuilderTest, StableSourceSupportsTransformsAndRepeatedDumps) {
            iter->next()) {
         const void *actual = provider->get_vector(iter->key());
         ASSERT_NE(nullptr, actual);
-        EXPECT_EQ(0, std::memcmp(actual, iter->data(), expected->element_size()));
+        EXPECT_EQ(0,
+                  std::memcmp(actual, iter->data(), expected->element_size()));
       }
       provider.reset();
       ASSERT_EQ(0, streamer->close());
@@ -2057,9 +2139,9 @@ TEST_F(IVFBuilderTest, StableSourceValidatesLifetimeAndCounts) {
 
 TEST_F(IVFBuilderTest, StableSourcePreservesIteratorReadErrors) {
   prepare_index_holder(100, 103);
-  for (auto operation : {IteratorErrorOperation::kValidity,
-                         IteratorErrorOperation::kKey,
-                         IteratorErrorOperation::kData}) {
+  for (auto operation :
+       {IteratorErrorOperation::kValidity, IteratorErrorOperation::kKey,
+        IteratorErrorOperation::kData}) {
     IVFBuilder builder;
     ASSERT_EQ(0, builder.init(index_meta_, params_));
     ASSERT_EQ(0, builder.train(threads_, holder_));

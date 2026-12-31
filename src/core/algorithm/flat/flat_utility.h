@@ -20,9 +20,17 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_meta.h>
 #include <zvec/core/framework/index_metric.h>
+#include <zvec/core/framework/index_searcher.h>
 
 namespace zvec {
 namespace core {
+
+// Buffered IVF needs to reserve the concrete Flat context before allocating
+// it. The batch size and the layout of its inline arrays belong to Flat.
+class FlatSearcherBase : public IndexSearcher {
+ public:
+  virtual Context::Pointer create_buffered_centroid_context() const = 0;
+};
 
 //! The default size of reading a block
 static constexpr uint32_t FLAT_DEFAULT_READ_BLOCK_SIZE = 4 * 1024 * 1024;

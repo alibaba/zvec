@@ -17,6 +17,7 @@
 #include <cstring>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_searcher.h>
+#include "utility/chunk_read_storage.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher_context.h"
 #include "flat_searcher_provider.h"
@@ -184,8 +185,17 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     return IndexError_Mismatch;
   }
 
+  const auto window = scan_window_size(meta.element_size());
+  if (!window) return IndexError_InvalidArgument;
+  bool no_id_map = false;
+  params_.get(PARAM_FLAT_INTERNAL_NO_ID_MAP, &no_id_map);
+  // Chunk-backed IVF centroids only need the winning keys. Avoid allocating
+  // a contiguous copy of the whole key column just to drop it at load time.
+  const bool defer_keys =
+      no_id_map &&
+      SegmentStorageAccess::HasBacking<ChunkReadSegment>(keys_segment.get());
   IndexStorage::MemoryBlock keys_block;
-  if (keys_size && !cntr->vec_buffer_pool()) {
+  if (keys_size && !defer_keys && !cntr->vec_buffer_pool()) {
     if (keys_segment->read(0, keys_block, keys_size) != keys_size) {
       LOG_ERROR("Failed to read data (%zu bytes) from keys segment", keys_size);
       return keys_segment->read_error();
@@ -193,8 +203,12 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     if (!keys_block.data()) return IndexError_ReadData;
   }
 
-  bool no_id_map = false;
-  params_.get(PARAM_FLAT_INTERNAL_NO_ID_MAP, &no_id_map);
+  // A centroid key lease can hold the reader's only execution workspace.
+  // Let read_keys() fetch bounded ranges after scoring instead.
+  if (no_id_map &&
+      keys_block.type_ == IndexStorage::MemoryBlock::MBT_REUSABLE_SCRATCH) {
+    keys_block.reset();
+  }
   const bool use_pool_budget = cntr->vec_buffer_pool() != nullptr;
   std::shared_ptr<KeyIdMap> key_id_mapping;
   if (!no_id_map && keys_count) {
@@ -236,6 +250,12 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   distance_matrix_ = std::move(distance_matrix);
   measure_ = std::move(measure);
   features_segment_ = std::move(features_segment);
+  if (!column_major_order_) {
+    size_t offset = 0;
+    if (auto *reader = SegmentStorageAccess::ResolveRange<ChunkReadSegment>(
+            features_segment_.get(), offset, features_size))
+      reader->hint_scan_windows(offset, features_size, window);
+  }
   keys_segment_ = std::move(keys_segment);
   keys_block_ = std::move(keys_block);
   key_id_mapping_ = std::move(key_id_mapping);
@@ -421,6 +441,20 @@ IndexSearcher::Context::Pointer FlatSearcher<BATCH_SIZE>::create_context()
   if (!container_) return nullptr;
   return IndexSearcher::Context::Pointer(
       new FlatSearcherContext<BATCH_SIZE>(this));
+}
+
+template <size_t BATCH_SIZE>
+IndexSearcher::Context::Pointer
+FlatSearcher<BATCH_SIZE>::create_buffered_centroid_context() const {
+  if (!container_) return nullptr;
+  using FlatContext = FlatSearcherContext<BATCH_SIZE>;
+  ailego::MemoryReservation memory;
+  std::unique_ptr<FlatContext> context;
+  memory.add_for_allocation(sizeof(FlatContext), [&] {
+    context = std::make_unique<FlatContext>(this);
+  });
+  context->set_centroid_memory(std::move(memory));
+  return context;
 }
 
 INDEX_FACTORY_REGISTER_SEARCHER_ALIAS(LinearSearcher, FlatSearcher<32>);

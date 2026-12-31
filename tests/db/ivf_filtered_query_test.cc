@@ -7,7 +7,9 @@
 #include <tuple>
 #include <vector>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/utility/file_helper.h>
+#include <zvec/core/framework/index_document.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/config.h>
 #include <zvec/db/doc.h>
@@ -180,6 +182,78 @@ INSTANTIATE_TEST_SUITE_P(
     StorageAndQuantization, IVFFilteredQueryTest,
     testing::Combine(testing::Bool(), testing::Values(QuantizeType::UNDEFINED,
                                                       QuantizeType::FP16)));
+
+TEST_F(IVFCollectionTest, SelectiveQueryPreservesSubsequentSearchBudget) {
+  constexpr uint32_t dim = 1024, rows = 8192, stride = 512;
+  CollectionSchema schema("ivf_point_budget");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "category", DataType::INT32, false,
+                      std::make_shared<InvertIndexParams>()))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "embedding", DataType::VECTOR_FP32, dim, false,
+                      std::make_shared<IVFIndexParams>(MetricType::L2, 1, 1)))
+                  .ok());
+  auto opened = Collection::CreateAndOpen(kCollectionPath, schema,
+                                          CollectionOptions{false, false});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  collection_ = std::move(opened.value());
+  std::vector<float> row(dim);
+  for (uint32_t start = 0; start < rows; start += 128) {
+    std::vector<Doc> docs(128);
+    for (uint32_t i = 0; i < docs.size(); ++i) {
+      const auto id = start + i;
+      row[0] = static_cast<float>(id);
+      docs[i].set_pk("doc_" + std::to_string(id));
+      ASSERT_TRUE(docs[i].set<int32_t>("category", id % stride));
+      ASSERT_TRUE(docs[i].set<std::vector<float>>("embedding", row));
+    }
+    auto inserted = collection_->insert(docs);
+    ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+    for (const auto &status : inserted.value()) ASSERT_TRUE(status.ok());
+  }
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  auto stats = collection_->stats();
+  ASSERT_TRUE(stats.has_value());
+  ASSERT_EQ(rows, stats->doc_count);
+  ASSERT_FLOAT_EQ(1.0F, stats->index_completeness.at("embedding"));
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  // Remove optional pages left over from construction before fixing the
+  // available budget. Do not reclaim between queries.
+  auto &queue = ailego::BlockEvictionQueue::get_instance();
+  for (int i = 0; i < 64; ++i) queue.reclaim_for_allocation(pool.capacity());
+  // Leave 116 KiB beyond the overlapping heap and result allocations.
+  constexpr uint32_t large_topk = 3800;
+  constexpr size_t headroom =
+      2 * large_topk * sizeof(core::IndexDocument) + (116UL << 10);
+  ASSERT_GT(pool.available(), headroom);
+  ailego::MemoryReservation pressure;
+  pressure.add(pool.available() - headroom);
+  auto search = [&](bool selective) {
+    SearchQuery query;
+    if (selective) query.filter_ = "category = 128";
+    query.topk_ = selective ? rows / stride : large_topk;
+    query.target_.field_name_ = "embedding";
+    query.target_.query_params_ = std::make_shared<IVFQueryParams>(1);
+    query.target_.set_vector(std::string(dim * sizeof(float), '\0'));
+    auto results = collection_->query(query);
+    ASSERT_TRUE(results.has_value()) << results.error().message();
+    ASSERT_EQ(query.topk_, results->size());
+    for (size_t i = 0; i < results->size(); ++i) {
+      const auto id = selective ? 128 + stride * i : i;
+      ASSERT_EQ("doc_" + std::to_string(id), results->at(i)->pk());
+    }
+  };
+  // No manual eviction or reopen between the selective and large queries.
+  ASSERT_NO_FATAL_FAILURE(search(false));
+  ASSERT_NO_FATAL_FAILURE(search(false));
+  ASSERT_NO_FATAL_FAILURE(search(true));
+  ASSERT_NO_FATAL_FAILURE(search(false));
+}
 
 class IVFNullableFlatTest : public IVFCollectionTest,
                             public testing::WithParamInterface<MetricType> {};

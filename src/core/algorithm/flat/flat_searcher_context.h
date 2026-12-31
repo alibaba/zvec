@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <memory>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_document.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/turbo/batch_topk.h>
@@ -107,12 +108,24 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
 
     auto batch = begin_result_batch();
     reset_key_batch();
-    prepare_result_rows(count, grouped);
-    if (!grouped) {
-      for (auto &heap : results_) {
-        heap.limit(topk_);
-        heap.set_threshold(this->threshold());
+    auto prepare = [&] {
+      prepare_result_rows(count, grouped);
+      if (!grouped) {
+        for (auto &heap : results_) {
+          heap.limit(topk_);
+          heap.set_threshold(this->threshold());
+        }
       }
+    };
+    if (centroid_memory_) {
+      const size_t bytes = sizeof(IndexDocumentHeap);
+      if (!count || SIZE_MAX / count < bytes ||
+          topk_ > (SIZE_MAX / count - bytes) / sizeof(IndexDocument))
+        return IndexError_NoMemory;
+      centroid_memory_->add_for_allocation(
+          count * (bytes + size_t{topk_} * sizeof(IndexDocument)), prepare);
+    } else {
+      prepare();
     }
     const int status = run();
     return status == 0 ? batch.publish() : status;
@@ -209,9 +222,7 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
     magic_ = owner->magic();
     feature_size_ = owner->meta().element_size();
 
-    uint32_t block_size = feature_size_ * BATCH_SIZE;
-    actual_read_size_ =
-        (owner->read_block_size() + block_size - 1) / block_size * block_size;
+    actual_read_size_ = owner->scan_window_size(feature_size_);
     features_segment_ = owner->clone_features_segment();
     quantizer_ = owner->quantizer();
     owner_ = owner;
@@ -248,7 +259,12 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
   int search_row(const void *query, const IndexQueryMeta &qmeta, size_t count) {
     if ((quantizer_ || row_batch_distance_) &&
         topk_ < features_segment_->data_size() / feature_size_) {
-      if (count == 1) return search_row(query, qmeta);
+      // The inline selector needs no charge. Use the releasable batch
+      // workspace for larger buffered centroid searches, even a single row.
+      if (count == 1 &&
+          (!centroid_memory_ ||
+           (!row_query_preprocess_ && !turbo::BatchTopK::scratch_bytes(topk_))))
+        return search_row(query, qmeta);
       return this->filter().is_valid()
                  ? this->batch_search_row_topk<true>(query, qmeta, count)
                  : this->batch_search_row_topk<false>(query, qmeta, count);
@@ -566,15 +582,31 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
   template <bool Filter>
   int batch_search_row_topk(const void *query, const IndexQueryMeta &qmeta,
                             size_t query_count) {
-    if (query_count > row_topks_capacity_) {
-      row_topks_ = std::make_unique<turbo::BatchTopK[]>(query_count);
-      row_topks_capacity_ = query_count;
+    auto prepare = [&] {
+      if (query_count > row_topks_capacity_) {
+        row_topks_ = std::make_unique<turbo::BatchTopK[]>(query_count);
+        row_topks_capacity_ = query_count;
+      }
+      for (size_t q = 0; q < query_count; ++q)
+        row_topks_[q].reset(results_[q].limit(), this->threshold());
+    };
+    if (centroid_memory_) {
+      const size_t extra = turbo::BatchTopK::scratch_bytes(topk_);
+      if (extra > SIZE_MAX - sizeof(turbo::BatchTopK) ||
+          query_count > SIZE_MAX / (sizeof(turbo::BatchTopK) + extra))
+        return IndexError_NoMemory;
+      candidate_memory_.add_for_allocation(
+          query_count * (sizeof(turbo::BatchTopK) + extra), prepare);
+      if (row_query_preprocess_) {
+        if (qmeta.element_size() > SIZE_MAX / query_count)
+          return IndexError_NoMemory;
+        ailego::ReserveVectorCapacity(row_query_buffer_, query_memory_,
+                                      query_count * qmeta.element_size());
+      }
+    } else {
+      prepare();
     }
     auto *topks = row_topks_.get();
-    for (size_t q = 0; q < query_count; ++q) {
-      auto &heap = results_[q];
-      topks[q].reset(heap.limit(), this->threshold());
-    }
     const auto *queries = static_cast<const char *>(query);
     const void *batch_queries = query;
     if (row_query_preprocess_) {
@@ -814,6 +846,14 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
   }
 
   void clear_candidates() override {
+    if (centroid_memory_) {
+      row_topks_.reset();
+      row_topks_capacity_ = 0;
+      candidate_memory_.retain_at_most(0);
+      decltype(row_query_buffer_)().swap(row_query_buffer_);
+      std::string().swap(batch_queries_);
+      query_memory_.retain_at_most(0);
+    }
     group_topk_heaps_.clear();
   }
 
@@ -824,6 +864,7 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
   uint32_t actual_read_size_{0};
   IndexStorage::Segment::Pointer features_segment_{};
   std::shared_ptr<zvec::turbo::Quantizer> quantizer_{};
+  ailego::MemoryReservation candidate_memory_, query_memory_;
   std::string batch_queries_{};
   turbo::BatchTopK row_topk_;
   IndexMetric::MatrixBatchDistance row_batch_distance_{};
@@ -1014,7 +1055,14 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_nofilter(
     const void *query, const IndexQueryMeta &qmeta, size_t query_count) {
   // Transpose queries
   batch_queries_.clear();
-  batch_queries_.reserve(query_count * qmeta.element_size());
+  if (centroid_memory_) {
+    if (qmeta.element_size() > SIZE_MAX / query_count)
+      return IndexError_NoMemory;
+    ailego::ReserveStringCapacity(batch_queries_, query_memory_,
+                                  query_count * qmeta.element_size());
+  } else {
+    batch_queries_.reserve(query_count * qmeta.element_size());
+  }
   TransposeQueries<BATCH_SIZE>(query, qmeta, query_count, &batch_queries_);
 
   const size_t total_size = features_segment_->data_size();

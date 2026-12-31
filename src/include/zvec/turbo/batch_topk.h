@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <zvec/export.h>
 
 namespace zvec {
@@ -45,6 +46,16 @@ class BatchTopK {
   BatchTopK() noexcept;
   BatchTopK(const BatchTopK &) = delete;
   BatchTopK &operator=(const BatchTopK &) = delete;
+
+  // Dynamic storage for reset(k) on a fresh selector, excluding inline data.
+  static size_t scratch_bytes(size_t k) {
+    const size_t capacity = capacity_for(k);
+    if (capacity <= kInlineCapacity) return 0;
+    constexpr size_t bytes_per_group =
+        32 * (sizeof(float) + sizeof(uint64_t)) + sizeof(uint32_t);
+    if (capacity / 32 > SIZE_MAX / bytes_per_group) throw std::bad_alloc();
+    return capacity / 32 * bytes_per_group;
+  }
 
   // Reuses allocations. The initial bound is inclusive unless strict is set.
   // k == 0 accepts nothing; small selections need no dynamic allocation.
@@ -80,6 +91,11 @@ class BatchTopK {
   void reset_impl(size_t k, float threshold, bool strict,
                   batch_topk_internal::Isa isa, bool small);
   void compact_aos();
+  static size_t capacity_for(size_t k) {
+    if (k > (SIZE_MAX - 31) / 2)
+      throw std::length_error("BatchTopK capacity overflow");
+    return k ? (2 * k + 31) & ~size_t{31} : 32;
+  }
 
   static constexpr size_t kInlineCapacity = 128;
   // The crossover is an internal policy, not part of the public contract.

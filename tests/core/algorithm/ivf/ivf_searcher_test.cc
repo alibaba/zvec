@@ -26,13 +26,18 @@
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/core/framework/index_segment_storage.h>
+#include "algorithm/flat/flat_utility.h"
+#include "utility/chunk_read_storage.h"
+#include "utility/reusable_read_scratch.h"
 #include "zvec/core/framework/index_framework.h"
 #include "ivf_batch_test_helper.h"
 #include "ivf_builder.h"
 #include "ivf_dumper.h"
 #include "ivf_streamer.h"
+#include "ivf_test_segment_storage.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -148,6 +153,11 @@ class IVFSearcherTest : public testing::Test {
   void prepare_int8_index_holder(uint32_t base_key, uint32_t num);
 
   void prepare_same_index_holder(uint32_t base_key, uint32_t num);
+
+  void build_nested_ivf();
+  void check_centroid_budget(bool nested);
+  void build_single_list(IndexMeta::MajorOrder order, uint32_t count);
+  void check_uncached_search(IndexMeta::MajorOrder order, size_t workspaces);
 
   IndexMeta index_meta_;
   Params params_;
@@ -364,6 +374,905 @@ void IVFSearcherTest::prepare_same_index_holder(uint32_t base_key,
   }
 
   holder_.reset(holder);
+}
+
+TEST_F(IVFSearcherTest, RowPostingStreamsUnderPinnedBudgetIncludingTail) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  dimension_ = 768;
+  // Force cross-page key reads even with 16 KiB pages.
+  static constexpr uint32_t count = 4099;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  index_meta_.set_major_order(IndexMeta::MO_ROW);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  params_.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
+  prepare_index_holder(0, count);
+  {
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_));
+    ASSERT_EQ(0,
+              builder.train(CreateFixedCentroidTrainer(index_meta_, {0.0f})));
+    ASSERT_EQ(0, builder.build(threads_, holder_));
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(index_path_));
+    ASSERT_EQ(0, builder.dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+  }
+  auto storage = std::make_shared<ChunkReadStorage>();
+  Params options;
+  options.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  options.set(CHUNK_READ_STORAGE_WORKSPACE_COUNT, size_t{1});
+  options.set(CHUNK_READ_STORAGE_WAIT_MS, size_t{0});
+  options.set(CHUNK_READ_STORAGE_MAX_READ_BYTES, size_t{1UL << 20});
+  ASSERT_EQ(0, storage->init(options));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFSearcher searcher;
+  Params search_params;
+  search_params.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+  search_params.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 1U);
+  ASSERT_EQ(0, searcher.init(search_params));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> queries(2 * dimension_, float(count - 1));
+  for (int mode = 0; mode < 3; ++mode) {
+    SCOPED_TRACE(mode);
+    auto context = searcher.create_context();
+    ASSERT_NE(nullptr, context);
+    context->set_topk(3);
+    if (mode == 1)
+      context->set_filter([](uint64_t id) { return id == count - 1; });
+    const size_t n = mode == 2 ? 2 : 1;
+    MemoryReservation pressure;
+    ASSERT_GT(pool.available(), 2UL << 20);
+    pressure.add(pool.available() - (2UL << 20));
+    auto before = storage->stats();
+    ASSERT_EQ(0, searcher.search_impl(queries.data(), meta, n, context));
+    for (size_t q = 0; q < n; ++q) {
+      const auto &result = context->result(q);
+      ASSERT_EQ(3u, result.size());
+      for (size_t i = 0; i < 3; ++i) {
+        const auto delta = i + (mode == 1);
+        EXPECT_EQ(count - 1 - delta, result[i].key());
+        EXPECT_FLOAT_EQ(float(delta * delta * dimension_), result[i].score());
+      }
+    }
+    const auto after = storage->stats();
+    EXPECT_EQ(before.workspace_waits, after.workspace_waits);
+    EXPECT_GE(after.io_bytes - before.io_bytes,
+              size_t(count) * dimension_ * sizeof(float));
+    EXPECT_LT(after.cache_bytes, 2UL << 20);
+    EXPECT_LT(after.workspace_bytes, 1UL << 20);
+    EXPECT_LE(pool.used(), pool.capacity());
+  }
+}
+
+static Params UncachedChunkOptions(size_t workspaces = 1) {
+  Params options;
+  options.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  options.set(CHUNK_READ_STORAGE_CACHE_BYTES, size_t{0});
+  options.set(CHUNK_READ_STORAGE_WORKSPACE_COUNT, workspaces);
+  options.set(CHUNK_READ_STORAGE_WAIT_MS, size_t{0});
+  return options;
+}
+
+void IVFSearcherTest::build_single_list(IndexMeta::MajorOrder order,
+                                        uint32_t count) {
+  index_meta_.set_major_order(order);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  params_.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
+  prepare_index_holder(0, count);
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(CreateFixedCentroidTrainer(index_meta_, {0.0f})));
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(index_path_));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+}
+
+TEST_F(IVFSearcherTest, CachedPostingLeavesRoomForKeys) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  // Four blocks, one page each. A whole-list cache fill fits below the
+  // watermark but would pin all except a fraction of the next page.
+  const size_t page = pool.page_buffer_size();
+  dimension_ = page / (32 * sizeof(float));
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, 128));
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> query(dimension_, 127.f);
+  auto check = [&](bool direct, bool pinned) {
+    SCOPED_TRACE(direct);
+    SCOPED_TRACE(pinned);
+    auto storage = std::make_shared<ChunkReadStorage>();
+    Params options;
+    options.set(CHUNK_READ_STORAGE_DIRECT_IO, direct);
+    options.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+    if (pinned) options.set(CHUNK_READ_STORAGE_MAX_READ_BYTES, page);
+    ASSERT_EQ(0, storage->init(options));
+    ASSERT_EQ(0, storage->open(index_path_, false));
+    IVFSearcher searcher;
+    ASSERT_EQ(0, searcher.init(Params()));
+    ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+    auto context = searcher.create_context();
+    ASSERT_TRUE(context);
+    context->set_topk(1);
+
+    auto &entity = static_cast<IVFSearcherContext &>(*context).entity();
+    // If the list and keys are already pinned, a cache hit still works
+    // without enough space for even a single streaming block.
+    if (!pinned && !direct) {
+      IndexStorage::MemoryBlock keys, list, meta_block;
+      ASSERT_TRUE(entity->inverted_list_meta(0, meta_block));
+      ASSERT_TRUE(entity->get_keys(0, 128, keys));
+      ASSERT_EQ(0, entity->get_vector(0, list));
+      const auto before = storage->stats().io_calls;
+      MemoryReservation pressure;
+      pressure.add(pool.available() - 7 * page / 8);
+      ASSERT_EQ(0, searcher.search_bf_impl(query.data(), meta, context));
+      EXPECT_EQ(before, storage->stats().io_calls);
+    }
+    // A point lookup can keep a page pinned through the entire scan.
+    IndexStorage::MemoryBlock pin;
+    if (pinned) ASSERT_EQ(0, entity->get_vector(0, pin));
+    auto &queue = BlockEvictionQueue::get_instance();
+    for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(pool.capacity());
+    const size_t room = (direct ? 5 : 4) * page + 7 * page / 8;
+    ASSERT_GT(pool.available(), room);
+    MemoryReservation pressure;
+    pressure.add(pool.available() - room);
+    ASSERT_EQ(0, searcher.search_bf_impl(query.data(), meta, context));
+    ASSERT_EQ(1u, context->result().size());
+    EXPECT_EQ(127u, context->result().front().key());
+  };
+  for (bool direct : {false, true}) {
+    ASSERT_NO_FATAL_FAILURE(check(direct, false));
+    ASSERT_NO_FATAL_FAILURE(check(direct, true));
+  }
+}
+
+TEST_F(IVFSearcherTest, PostingStreamLeavesRoomForKeys) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  const size_t page = pool.page_buffer_size();
+  const size_t block = std::max<size_t>(16UL << 10, page);
+  dimension_ = block / (32 * sizeof(float));
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  const uint32_t count = page / sizeof(uint64_t) + 321;
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, count));
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> query(2 * dimension_, static_cast<float>(count - 1));
+
+  // A full stream can leave room for one page but too little for the
+  // copy of a batch spanning two key pages. Start each scan cold.
+  for (uint32_t batch : {1u, 2u}) {
+    SCOPED_TRACE(batch);
+    for (bool direct : {false, true}) {
+      SCOPED_TRACE(direct);
+      const size_t prefix = direct ? page : 0;
+      const size_t stream = 10 * block + prefix;
+      // A one-block stream must not pay for a ten-block key copy.
+      const size_t small = block + prefix + page + (batch == 1 ? 3072 : 5120);
+      for (size_t room :
+           {small, stream - 2 * block, stream + page, stream + page + 3072,
+            stream + page + 4608, stream + page + 6656, stream + 3 * page}) {
+        SCOPED_TRACE(room);
+        auto storage = std::make_shared<ChunkReadStorage>();
+        auto options = UncachedChunkOptions();
+        options.set(CHUNK_READ_STORAGE_DIRECT_IO, direct);
+        ASSERT_EQ(0, storage->init(options));
+        ASSERT_EQ(0, storage->open(index_path_, false));
+        IVFSearcher searcher;
+        ASSERT_EQ(0, searcher.init(Params()));
+        ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+        auto context = searcher.create_context();
+        ASSERT_TRUE(context);
+        context->set_topk(1);
+        ASSERT_GT(pool.available(), room);
+        MemoryReservation pressure;
+        pressure.add(pool.available() - room);
+        ASSERT_EQ(0,
+                  searcher.search_bf_impl(query.data(), meta, batch, context));
+        for (uint32_t i = 0; i < batch; ++i) {
+          ASSERT_EQ(1u, context->result(i).size());
+          EXPECT_EQ(count - 1, context->result(i).front().key());
+          EXPECT_FLOAT_EQ(0.0f, context->result(i).front().score());
+        }
+      }
+    }
+  }
+}
+
+TEST_F(IVFSearcherTest, WarmPostingFitsTheSameBudgetAsColdScan) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  const auto page = pool.page_buffer_size();
+  auto check = [&](size_t block, uint32_t count, size_t room) {
+    SCOPED_TRACE(block);
+    dimension_ = block / (32 * sizeof(float));
+    index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+    ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, count));
+    const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+    std::vector<float> query(2 * dimension_, float(count - 1));
+    for (bool warm : {false, true}) {
+      SCOPED_TRACE(warm);
+      auto storage = std::make_shared<ChunkReadStorage>();
+      auto options = UncachedChunkOptions();
+      options.set(CHUNK_READ_STORAGE_DIRECT_IO, false);
+      ASSERT_EQ(0, storage->init(options));
+      ASSERT_EQ(0, storage->open(index_path_, false));
+      IVFSearcher searcher;
+      ASSERT_EQ(0, searcher.init(Params()));
+      ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+      auto context = searcher.create_context();
+      ASSERT_TRUE(context);
+      context->set_topk(1);
+      if (warm) {
+        ASSERT_EQ(0, searcher.search_bf_impl(query.data(), meta, 2, context));
+        context->reset();
+        context->set_topk(1);
+      }
+      // Give both scans the same payload budget, counting retained buffers.
+      const size_t available =
+          pool.available() + storage->stats().workspace_bytes;
+      ASSERT_GT(available, room);
+      MemoryReservation pressure;
+      pressure.add(available - room);
+      ASSERT_EQ(0, searcher.search_bf_impl(query.data(), meta, context));
+      ASSERT_EQ(1u, context->result().size());
+      EXPECT_EQ(count - 1, context->result().front().key());
+      EXPECT_FLOAT_EQ(0.f, context->result().front().score());
+    }
+  };
+  // The idle three-page stream must yield to a one-page metadata read.
+  ASSERT_NO_FATAL_FAILURE(check(page, 96, 3 * page + 3 * page / 4));
+  // A ten-block batch needs a cross-page key copy. Test both a stream
+  // that can shrink and one already backed by a single page.
+  const uint32_t count = page / sizeof(uint64_t) + 321;
+  ASSERT_NO_FATAL_FAILURE(check(page / 4, count, 4 * page + 2048));
+  ASSERT_NO_FATAL_FAILURE(check(page / 16, count, 2 * page + 2048));
+}
+
+TEST_F(IVFSearcherTest, FailedBatchReleasesResultSlotsForSingleQueryRetry) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  dimension_ = 16;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, 2));
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFSearcher searcher;
+  ASSERT_EQ(0, searcher.init(Params()));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  auto context = searcher.create_context();
+  ASSERT_TRUE(context);
+  context->set_topk(1);
+
+  // The result slots fit, but allocating the per-query stats must fail.
+  constexpr uint32_t count = 4096;
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> queries(count * dimension_, 0.0f);
+  const size_t room = BudgetedAllocator<IndexDocumentList>::charge_bytes(count);
+  ASSERT_GT(pool.available(), room);
+  MemoryReservation pressure;
+  pressure.add(pool.available() - room);
+  EXPECT_EQ(IndexError_NoMemory,
+            searcher.search_impl(queries.data(), meta, count, context));
+  EXPECT_GE(pool.available(), room);
+  EXPECT_TRUE(context->result().empty());
+  EXPECT_TRUE(context->result(count - 1).empty());
+  EXPECT_EQ(nullptr, context->mutable_result(0));
+
+  // Retry without releasing the pressure or replacing the context.
+  ASSERT_EQ(0, searcher.search_impl(queries.data(), meta, context));
+  ASSERT_EQ(1u, context->result().size());
+  EXPECT_EQ(0u, context->result()[0].key());
+}
+
+TEST_F(IVFSearcherTest, BatchReleasesReformerForSingleQuery) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  dimension_ = 4096;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  params_.set(PARAM_IVF_BUILDER_QUANTIZER_CLASS, "HalfFloatConverter");
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, 32));
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFSearcher searcher;
+  ASSERT_EQ(0, searcher.init(Params()));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  auto context = searcher.create_context();
+  ASSERT_TRUE(context);
+  context->set_topk(1);
+
+  // A 256 KiB posting block fits alongside one query but not the 160 KiB
+  // transform buffer for all ten queries.
+  constexpr uint32_t count = 10;
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> queries(count * dimension_, 0.f);
+  constexpr size_t room = 384UL << 10;
+  const size_t available = pool.available();
+  ASSERT_GT(available, room);
+
+  // Tighten the budget after a successful batch, including its workspace
+  // in the limit. The first single query should fit without a retry.
+  ASSERT_EQ(0, searcher.search_bf_impl(queries.data(), meta, count, context));
+  {
+    MemoryReservation pressure;
+    pressure.add(available - room);
+    ASSERT_EQ(0, searcher.search_bf_impl(queries.data(), meta, context));
+    ASSERT_EQ(1u, context->result().size());
+    EXPECT_EQ(0u, context->result()[0].key());
+  }
+
+  ASSERT_EQ(0, searcher.search_bf_impl(queries.data(), meta, count, context));
+  const size_t before_reset = pool.available();
+  context->reset();
+  EXPECT_GE(pool.available(), before_reset + count * meta.element_size());
+  context->set_topk(1);
+
+  // A failed batch must also release its workspace for a smaller retry.
+  MemoryReservation pressure;
+  pressure.add(pool.available() - room);
+  EXPECT_EQ(IndexError_NoMemory,
+            searcher.search_bf_impl(queries.data(), meta, count, context));
+  EXPECT_TRUE(context->result().empty());
+  ASSERT_EQ(0, searcher.search_bf_impl(queries.data(), meta, context));
+  ASSERT_EQ(1u, context->result().size());
+  EXPECT_EQ(0u, context->result()[0].key());
+}
+
+TEST_F(IVFSearcherTest, ChunkCentroidKeysNeedOnlyTheSelectedRange) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  // A small shard can use a shared trainer with many empty lists.
+  const size_t key_bytes =
+      std::max<size_t>(128UL << 10, 4 * pool.page_buffer_size());
+  const size_t lists = key_bytes / sizeof(uint64_t);
+  std::vector<float> values(lists);
+  std::iota(values.begin(), values.end(), 0.f);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, std::to_string(lists));
+  params_.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
+  prepare_index_holder(0, 32);
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(CreateFixedCentroidTrainer(index_meta_, values)));
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(index_path_));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+
+  auto storage = std::make_shared<ChunkReadStorage>();
+  Params options;
+  options.set(CHUNK_READ_STORAGE_DIRECT_IO, false);
+  ASSERT_EQ(0, storage->init(options));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  Params params, flat;
+  flat.set(PARAM_FLAT_READ_BLOCK_SIZE, 16384U);
+  params.set(PARAM_IVF_SEARCHER_OPTIMIZER_PARAMS, flat);
+  params.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+  params.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+  IVFSearcher searcher;
+  ASSERT_EQ(0, searcher.init(params));
+  // Each feature window fits, but the full centroid key column does not.
+  const size_t room = key_bytes * 3 / 4;
+  ASSERT_GT(pool.available(), room);
+  MemoryReservation pressure;
+  pressure.add(pool.available() - room);
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  auto context = searcher.create_context();
+  ASSERT_TRUE(context);
+  context->set_topk(1);
+  std::vector<float> query(dimension_, 17.f);
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  ASSERT_EQ(0, searcher.search_impl(query.data(), meta, context));
+  ASSERT_EQ(1u, context->result().size());
+  EXPECT_EQ(17u, context->result().front().key());
+}
+
+TEST_F(IVFSearcherTest, CentroidCandidatesRespectProbeBudgetAndRetry) {
+  check_centroid_budget(false);
+}
+
+TEST_F(IVFSearcherTest, NestedCentroidsRespectProbeBudgetAndRetry) {
+  check_centroid_budget(true);
+}
+
+void IVFSearcherTest::check_centroid_budget(bool nested) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr uint32_t lists = 1024;
+  dimension_ = 8;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  index_meta_.set_major_order(IndexMeta::MO_ROW);
+  params_.set(PARAM_IVF_BUILDER_CENTROID_COUNT, std::to_string(lists));
+  if (nested) {
+    params_.set(PARAM_IVF_BUILDER_OPTIMIZER_CLASS, std::string("IVFBuilder"));
+    Params centroid_params;
+    centroid_params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "2");
+    params_.set(PARAM_IVF_BUILDER_OPTIMIZER_PARAMS, centroid_params);
+  }
+  prepare_index_holder(0, lists);
+  std::vector<float> values(lists);
+  std::iota(values.begin(), values.end(), 0.f);
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(index_meta_, params_));
+  ASSERT_EQ(0, builder.train(CreateFixedCentroidTrainer(index_meta_, values)));
+  ASSERT_EQ(0, builder.build(threads_, holder_));
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(index_path_));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFSearcher searcher;
+  Params params;
+  params.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+  ASSERT_EQ(0, searcher.init(params));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  auto context = searcher.create_context();
+  ASSERT_TRUE(context);
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> queries(2 * dimension_, 0.f);
+  auto search = [&](uint32_t probes, uint32_t count) {
+    params.set(PARAM_IVF_SEARCHER_NPROBE, probes);
+    context->set_topk(1);
+    EXPECT_EQ(0, context->update(params));
+    return searcher.search_impl(queries.data(), meta, count, context);
+  };
+  // Warm up the read workspaces. Only the centroid heap scales with nprobe.
+  ASSERT_EQ(0, search(1, 2));
+  context->reset();
+  // Repeating a batch must not accumulate charges for Flat's selectors.
+  const size_t idle = pool.external_used();
+  ASSERT_EQ(0, search(1, 2));
+  context->reset();
+  EXPECT_EQ(idle, pool.external_used());
+  const size_t room = lists * sizeof(IndexDocument) / 2;
+  ASSERT_GT(pool.available(), room);
+  {
+    MemoryReservation pressure;
+    pressure.add(pool.available() - room);
+    EXPECT_EQ(IndexError_NoMemory, search(lists, 1));
+    EXPECT_TRUE(context->result().empty());
+    EXPECT_EQ(
+        nullptr,
+        static_cast<IVFSearcherContext &>(*context).centroid_searcher_ctx());
+    EXPECT_EQ(IndexError_NoMemory, search(lists / 2, 2));
+    EXPECT_TRUE(context->result().empty());
+    ASSERT_EQ(0, search(1, 1));
+  }
+  // Admit the heaps but leave too little for Flat's selectors or the
+  // nested IVF's result lists. A smaller batch must still be able to retry.
+  context->reset();
+  {
+    const size_t heap_room = lists * sizeof(IndexDocument) + 12 * 1024;
+    ASSERT_GT(pool.available(), heap_room);
+    MemoryReservation pressure;
+    pressure.add(pool.available() - heap_room);
+    EXPECT_EQ(IndexError_NoMemory, search(lists / 2, 2));
+    EXPECT_TRUE(context->result().empty());
+    ASSERT_EQ(0, search(1, 2));
+  }
+  ASSERT_EQ(0, search(lists / 2, 2));
+  ASSERT_EQ(1u, context->result(1).size());
+  ASSERT_EQ(0, search(lists, 1));
+  ASSERT_EQ(1u, context->result().size());
+  EXPECT_EQ(0u, context->result().front().key());
+  const auto before_reset = pool.available();
+  context->reset();
+  EXPECT_GE(pool.available(), before_reset + lists * sizeof(IndexDocument));
+}
+
+TEST_F(IVFSearcherTest, FlatCentroidContextFollowsQueryBudget) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  dimension_ = 16;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, 32));
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  Params params;
+  params.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+  IVFSearcher searcher;
+  ASSERT_EQ(0, searcher.init(params));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  auto context = searcher.create_context();
+  auto *ivf = dynamic_cast<IVFSearcherContext *>(context.get());
+  ASSERT_NE(nullptr, ivf);
+  EXPECT_EQ(nullptr, ivf->centroid_searcher_ctx());
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> query(dimension_, 0.f);
+  context->set_topk(1);
+  ASSERT_EQ(0, searcher.search_impl(query.data(), meta, context));
+  ASSERT_NE(nullptr, ivf->centroid_searcher_ctx());
+  // Even without the selector, the 32x32 scores and 512 keys need 8 KiB.
+  constexpr size_t bytes = 32 * 32 * sizeof(float) + 512 * sizeof(uint64_t);
+  const auto active = pool.external_used();
+  context->reset();
+  EXPECT_EQ(nullptr, ivf->centroid_searcher_ctx());
+  EXPECT_GE(active, pool.external_used() + bytes);
+
+  context->set_topk(1);
+  {
+    // Reclaim the warm read workspace first. The fixed Flat arrays must
+    // fail admission before issuing any centroid or posting reads.
+    auto &queue = BlockEvictionQueue::get_instance();
+    for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(pool.capacity());
+    const auto before = storage->stats().io_calls;
+    MemoryReservation pressure;
+    ASSERT_GT(pool.available(), bytes);
+    pressure.add(pool.available() - (bytes - 1));
+    const auto held = pool.external_used();
+    EXPECT_EQ(IndexError_NoMemory,
+              searcher.search_impl(query.data(), meta, context));
+    EXPECT_EQ(before, storage->stats().io_calls);
+    EXPECT_EQ(held, pool.external_used());
+    EXPECT_TRUE(context->result().empty());
+    EXPECT_EQ(nullptr, ivf->centroid_searcher_ctx());
+  }
+  ASSERT_EQ(0, searcher.search_bf_impl(query.data(), meta, context));
+  EXPECT_EQ(nullptr, ivf->centroid_searcher_ctx());
+  ASSERT_EQ(0, searcher.search_impl(query.data(), meta, context));
+  ASSERT_EQ(1u, context->result().size());
+  EXPECT_EQ(0u, context->result()[0].key());
+}
+
+TEST_F(IVFSearcherTest, QueryReclaimsIdlePostingsAndRetriesAfterExhaustion) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr uint32_t rows = 8192;
+  constexpr size_t heap_bytes = size_t{rows} * sizeof(IndexDocument);
+  dimension_ = 96;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, rows));
+  auto storage = std::make_shared<ChunkReadStorage>();
+  Params options;
+  options.set(CHUNK_READ_STORAGE_ADAPTIVE, true);
+  ASSERT_EQ(0, storage->init(options));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFStreamer streamer;
+  Params params;
+  params.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+  params.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 1U);
+  ASSERT_EQ(0, streamer.init(index_meta_, params));
+  ASSERT_EQ(0, streamer.open(storage));
+  auto context = streamer.create_context();
+  ASSERT_TRUE(context);
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> query(dimension_, 0.0f);
+  auto search = [&](uint32_t k) {
+    context->set_topk(k);
+    return streamer.search_impl(query.data(), meta, context);
+  };
+  auto check_results = [&] {
+    const auto &docs = context->result();
+    ASSERT_EQ(rows, docs.size());
+    for (size_t i = 0; i < rows; ++i) ASSERT_EQ(i, docs[i].key());
+  };
+
+  // Leave too little for the heap, then enough for the heap but not the
+  // result list. In both cases a completed scan has left the posting idle.
+  for (size_t room : {heap_bytes * 3 / 4, heap_bytes * 7 / 4}) {
+    SCOPED_TRACE(room);
+    ASSERT_EQ(0, search(1));
+    context->reset();
+    const auto warm = storage->stats();
+    ASSERT_GT(warm.cache_bytes + room, 2 * heap_bytes);
+    ASSERT_GT(pool.available(), room);
+    MemoryReservation pressure;
+    pressure.add(pool.available() - room);
+    const int status = search(rows);
+    EXPECT_EQ(0, status);
+    EXPECT_GT(storage->stats().trims, warm.trims);
+    if (status == 0) {
+      ASSERT_NO_FATAL_FAILURE(check_results());
+    }
+    context->reset();
+  }
+
+  // Even evicting the entire cache cannot fit one heap. Release the
+  // non-evictable charge and retry the same query on the same context.
+  {
+    MemoryReservation pressure;
+    ASSERT_GT(pool.available(), heap_bytes / 2);
+    pressure.add(pool.available() + storage->stats().cache_bytes -
+                 heap_bytes / 2);
+    EXPECT_EQ(IndexError_NoMemory, search(rows));
+    EXPECT_TRUE(context->result().empty());
+  }
+  ASSERT_EQ(0, search(rows));
+  ASSERT_NO_FATAL_FAILURE(check_results());
+}
+
+TEST_F(IVFSearcherTest, QueryBindingAndBatchCopiesReclaimIdleScratch) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  dimension_ = 1024;
+  index_meta_.set_meta(IndexMeta::DT_FP32, dimension_);
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, 2));
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFSearcher searcher;
+  ASSERT_EQ(0, searcher.init(Params()));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  auto context = searcher.create_context();
+  ASSERT_TRUE(context);
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> queries(2 * dimension_, 0.0f);
+  std::fill(queries.begin() + dimension_, queries.end(), 1.0f);
+  context->set_topk(1);
+  for (uint32_t count : {1u, 2u}) {
+    SCOPED_TRACE(count);
+    auto search = [&] {
+      return searcher.search_bf_impl(queries.data(), meta, count, context);
+    };
+    ASSERT_EQ(0, search());
+    context->reset();
+    context->set_topk(1);
+
+    // Leave a real, unpinned scratch allocation on the eviction queue.
+    ReusableReadScratch scratch;
+    constexpr size_t bytes = ReusableReadScratch::kMaxBytes;
+    std::weak_ptr<BudgetedAlignedBuffer> idle;
+    scratch.acquire(bytes, 64, /*deep_copy=*/false, [&] {
+      auto buffer = std::make_shared<BudgetedAlignedBuffer>(bytes, 64);
+      idle = buffer;
+      return IndexStorage::MemoryBlock::MakeSharedView(buffer->data(), buffer);
+    });
+    ASSERT_FALSE(idle.expired());
+    // The single query must reclaim to bind its distance handle. In the
+    // batch the first binding fits, but copying that handle does not.
+    const size_t room = meta.element_size() * (count == 1 ? 3 : 7) / 4;
+    ASSERT_GT(pool.available(), room);
+    MemoryReservation pressure;
+    pressure.add(pool.available() - room);
+    const int status = search();
+    EXPECT_EQ(0, status);
+    EXPECT_TRUE(idle.expired());
+    if (status == 0) {
+      for (uint32_t q = 0; q < count; ++q) {
+        ASSERT_EQ(1u, context->result(q).size());
+        EXPECT_EQ(q, context->result(q).front().key());
+      }
+    }
+  }
+}
+
+void IVFSearcherTest::check_uncached_search(IndexMeta::MajorOrder order,
+                                            size_t workspaces) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  // Cross the ten-block batch boundary and include a partial tail.
+  static constexpr uint32_t last = 320;
+  ASSERT_NO_FATAL_FAILURE(build_single_list(order, last + 1));
+  const auto before = pool.used();
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions(workspaces)));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFSearcher searcher;
+  Params search_params;
+  search_params.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+  search_params.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 1U);
+  ASSERT_EQ(0, searcher.init(search_params));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> queries(2 * dimension_, float(last));
+  std::fill(queries.begin() + dimension_, queries.end(), 0.0f);
+  auto context = searcher.create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+  for (int mode = 0; mode < 3; ++mode) {
+    SCOPED_TRACE(mode);
+    context->reset_filter();
+    if (mode == 1) context->set_filter([](uint64_t id) { return id == last; });
+    const size_t n = mode == 2 ? 2 : 1;
+    ASSERT_EQ(0, searcher.search_impl(queries.data(), meta, n, context));
+    for (size_t q = 0; q < n; ++q) {
+      const auto &result = context->result(q);
+      ASSERT_EQ(1u, result.size());
+      const uint64_t expected = q == 1 ? 0 : (mode == 1 ? last - 1 : last);
+      EXPECT_EQ(expected, result.front().key());
+      EXPECT_FLOAT_EQ(mode == 1 ? float(dimension_) : 0.0f,
+                      result.front().score());
+    }
+  }
+  EXPECT_EQ(0u, storage->stats().workspace_waits);
+  EXPECT_EQ(0u, storage->stats().cache_bytes);
+  context.reset();
+  ASSERT_EQ(0, searcher.unload());
+  ASSERT_EQ(0, storage->close());
+  EXPECT_EQ(before, pool.used());
+}
+
+TEST_F(IVFSearcherTest, ConcurrentSearchStreamsWhenPostingWorkspaceIsBusy) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  // A partial last block must still be scored by the competing scan.
+  static constexpr uint32_t last = 320;
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, last + 1));
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFStreamer streamer;
+  Params params;
+  params.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+  params.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 1U);
+  ASSERT_EQ(0, streamer.init(index_meta_, params));
+  ASSERT_EQ(0, streamer.open(storage));
+  auto holder = streamer.create_context();
+  auto contender = streamer.create_context();
+  ASSERT_TRUE(holder);
+  ASSERT_TRUE(contender);
+  holder->set_topk(1);
+  contender->set_topk(1);
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> first(dimension_, 0.0f), tail(dimension_, float(last));
+  bool started = false;
+  holder->set_filter([&](uint64_t) {
+    if (!started) {
+      started = true;
+      // The filter runs with the only posting slot held. Wait for the
+      // other query to finish before allowing that slot to be released.
+      const auto before = storage->stats();
+      auto search = std::async(std::launch::async, [&] {
+        return streamer.search_impl(tail.data(), meta, 1, contender);
+      });
+      EXPECT_EQ(0, search.get());
+      EXPECT_GT(storage->stats().workspace_waits, before.workspace_waits);
+      EXPECT_EQ(before.workspace_bytes, storage->stats().workspace_bytes);
+    }
+    return false;
+  });
+  ASSERT_EQ(0, streamer.search_impl(first.data(), meta, 1, holder));
+  ASSERT_TRUE(started);
+  ASSERT_EQ(1u, holder->result(0).size());
+  EXPECT_EQ(0u, holder->result(0).front().key());
+  ASSERT_EQ(1u, contender->result(0).size());
+  EXPECT_EQ(last, contender->result(0).front().key());
+  EXPECT_FLOAT_EQ(0.0f, contender->result(0).front().score());
+}
+
+TEST_F(IVFSearcherTest, UncachedCentroidKeysReleaseOnlyWorkspace) {
+  check_uncached_search(IndexMeta::MO_ROW, 1);
+}
+
+TEST_F(IVFSearcherTest, UncachedListMetadataReleasesWorkspaceBeforeScan) {
+  check_uncached_search(IndexMeta::MO_ROW, 2);
+}
+
+TEST_F(IVFSearcherTest, UncachedColumnScanReleasesKeysAndPreviousBatch) {
+  check_uncached_search(IndexMeta::MO_COLUMN, 1);
+}
+
+TEST_F(IVFSearcherTest, ColumnPointReadReturnsNoMemoryAndRetries) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_COLUMN, 32));
+  auto storage = IndexFactory::CreateStorage("BufferReadStorage");
+  ASSERT_TRUE(storage);
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  auto streamer = IndexFactory::CreateStreamer("IVFStreamer");
+  ASSERT_TRUE(streamer);
+  ASSERT_EQ(0, streamer->init(index_meta_, Params()));
+  ASSERT_EQ(0, streamer->open(storage));
+
+  // Keep lookup pages resident but reclaim all idle pages before filling the
+  // pool. The first column read must allocate space to gather its row.
+  std::vector<IndexStorage::MemoryBlock> pins;
+  for (const auto &id :
+       {IVF_MAPPING_SEG_ID, IVF_KEYS_SEG_ID, IVF_OFFSETS_SEG_ID}) {
+    auto segment = storage->get(id);
+    ASSERT_TRUE(segment);
+    ASSERT_EQ(1u, segment->read(0, pins.emplace_back(), 1));
+  }
+  IndexStorage::MemoryBlock block;
+  {
+    auto &queue = BlockEvictionQueue::get_instance();
+    for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(pool.capacity());
+    MemoryReservation pressure;
+    pressure.add(pool.available());
+    EXPECT_EQ(IndexError_NoMemory, streamer->get_vector_by_id(7, block));
+  }
+  ASSERT_EQ(0, streamer->get_vector_by_id(7, block));
+  ASSERT_NE(nullptr, block.data());
+  EXPECT_FLOAT_EQ(7.0f, *static_cast<const float *>(block.data()));
+}
+
+TEST_F(IVFSearcherTest, UncachedPointReadsReuseOutputBlock) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  ASSERT_NO_FATAL_FAILURE(build_single_list(IndexMeta::MO_ROW, 65));
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, storage->open(index_path_, false));
+  IVFEntity entity;
+  ASSERT_EQ(0, entity.load(storage));
+  const auto id = entity.key_to_id(31);
+  ASSERT_LT(id, entity.vector_count());
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, entity.get_vector_by_key(7, block));
+  EXPECT_EQ(0, entity.get_vector_by_key(31, block));
+  ASSERT_NE(nullptr, block.data());
+  EXPECT_FLOAT_EQ(31.0f, *static_cast<const float *>(block.data()));
+  EXPECT_EQ(0, entity.get_vector(id, block));
+  size_t count = 0;
+  EXPECT_NE(nullptr, entity.read_block(0, 0, &count, block));
+  EXPECT_EQ(entity.block_vector_count(), count);
+  block.reset();
+  EXPECT_NE(nullptr, entity.read_block(0, 64 / entity.block_vector_count(),
+                                       &count, block));
+  EXPECT_EQ(1u, count);
+  EXPECT_EQ(0u, storage->stats().workspace_waits);
+
+  // A retained result must not prevent a second point read. Exhausting
+  // the actual budget must still fail without invalidating either result.
+  block.reset();
+  ASSERT_EQ(0, entity.get_vector_by_key(31, block));
+  IndexStorage::MemoryBlock other;
+  ASSERT_EQ(0, entity.get_vector_by_key(7, other));
+  EXPECT_FLOAT_EQ(7.0f, *static_cast<const float *>(other.data()));
+  IndexStorage::MemoryBlock third;
+  {
+    const auto remaining = pool.available();
+    ASSERT_TRUE(pool.try_charge_external(remaining));
+    auto refund = ScopeGuard::Make([&] { pool.release_external(remaining); });
+    EXPECT_EQ(IndexError_NoMemory, entity.get_vector_by_key(13, third));
+  }
+  ASSERT_EQ(0, entity.get_vector_by_key(13, third));
+  EXPECT_FLOAT_EQ(13.0f, *static_cast<const float *>(third.data()));
+  EXPECT_FLOAT_EQ(31.0f, *static_cast<const float *>(block.data()));
+  EXPECT_FLOAT_EQ(7.0f, *static_cast<const float *>(other.data()));
+  EXPECT_EQ(0u, storage->stats().workspace_waits);
 }
 
 TEST_F(IVFSearcherTest, TestInit) {
@@ -2718,6 +3627,10 @@ TEST_F(IVFSearcherTest, TestColumnMajorFloatWithConverterAndQuantizer) {
 }
 
 TEST_F(IVFSearcherTest, KeyedBruteForceWithEmptyQuantizedCentroids) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   const std::vector<std::vector<float>> centroid_layouts{
       {1.0f, -1.0f, 0.0f, 0.0f},
       {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f},
@@ -2787,11 +3700,14 @@ TEST_F(IVFSearcherTest, KeyedBruteForceWithEmptyQuantizedCentroids) {
         ASSERT_EQ(0, dumper->close());
 
         for (const char *storage_name :
-             {"FileReadStorage", "MMapFileReadStorage", "BufferReadStorage"}) {
+             {"FileReadStorage", "MMapFileReadStorage", "BufferReadStorage",
+              "ChunkReadStorage"}) {
           SCOPED_TRACE(storage_name);
           auto storage = IndexFactory::CreateStorage(storage_name);
           ASSERT_NE(nullptr, storage);
-          ASSERT_EQ(0, storage->init(Params()));
+          auto chunk = std::dynamic_pointer_cast<ChunkReadStorage>(storage);
+          ASSERT_EQ(0,
+                    storage->init(chunk ? UncachedChunkOptions() : Params()));
           ASSERT_EQ(0, storage->open(index_path_, false));
           ASSERT_TRUE(storage->has(IVF_INT8_QUANTIZED_PARAMS_SEG_ID) ||
                       storage->has(IVF_INT4_QUANTIZED_PARAMS_SEG_ID));
@@ -2811,6 +3727,7 @@ TEST_F(IVFSearcherTest, KeyedBruteForceWithEmptyQuantizedCentroids) {
               entity.inverted_list_meta(centroids.size() - 1, meta_block);
           ASSERT_NE(nullptr, last_list);
           EXPECT_EQ(0u, last_list->id_offset);
+          meta_block.reset();
 
           Params search_params;
           search_params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 1.0);
@@ -2828,6 +3745,9 @@ TEST_F(IVFSearcherTest, KeyedBruteForceWithEmptyQuantizedCentroids) {
           ASSERT_EQ(0, streamer.open(storage));
           CheckKeyedBruteForce(&streamer, queries.data(), qmeta, keys);
           ASSERT_EQ(0, streamer.close());
+          if (chunk) {
+            EXPECT_EQ(0u, chunk->stats().workspace_waits);
+          }
         }
       }
     }
@@ -4214,7 +5134,7 @@ TEST_F(IVFSearcherTest, TestNprobeMaxScanCountValue) {
   EXPECT_EQ(0, ret);
 }
 
-TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
+void IVFSearcherTest::build_nested_ivf() {
   IVFBuilder builder;
   Params build_params;
   build_params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
@@ -4232,6 +5152,112 @@ TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
   ASSERT_EQ(0, dumper->create(index_path_));
   ASSERT_EQ(0, builder.dump(dumper));
   ASSERT_EQ(0, dumper->close());
+}
+
+TEST_F(IVFSearcherTest, UncachedNestedIVFWithOneWorkspace) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  for (auto order : {IndexMeta::MO_ROW, IndexMeta::MO_COLUMN}) {
+    SCOPED_TRACE(order);
+    index_meta_.set_major_order(order);
+    ASSERT_NO_FATAL_FAILURE(build_nested_ivf());
+    auto storage = std::make_shared<ChunkReadStorage>();
+    ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+    ASSERT_EQ(0, storage->open(index_path_, false));
+
+    // The centroid IVF reads keys and vectors through IndexSegmentStorage.
+    // Both reads must remain valid even with the same underlying reader.
+    Params options;
+    options.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+    options.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+    const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+    std::vector<float> queries(2 * dimension_, 0.0f);
+    std::fill(queries.begin() + dimension_, queries.end(), 399.0f);
+    auto check = [&](auto &reader, size_t n) {
+      SCOPED_TRACE(n);
+      auto context = reader.create_context();
+      ASSERT_NE(nullptr, context);
+      context->set_topk(1);
+      ASSERT_EQ(0, reader.search_impl(queries.data(), meta, n, context));
+      for (size_t q = 0; q < n; ++q) {
+        const auto &result = context->result(q);
+        ASSERT_EQ(1u, result.size());
+        EXPECT_EQ(q ? 399u : 0u, result.front().key());
+        EXPECT_FLOAT_EQ(0.0f, result.front().score());
+      }
+    };
+    IVFSearcher searcher;
+    ASSERT_EQ(0, searcher.init(options));
+    ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+    check(searcher, 1);
+    check(searcher, 2);
+    ASSERT_EQ(0, searcher.unload());
+    IVFStreamer streamer;
+    ASSERT_EQ(0, streamer.init(index_meta_, options));
+    ASSERT_EQ(0, streamer.open(storage));
+    check(streamer, 1);
+    check(streamer, 2);
+    ASSERT_EQ(0, streamer.close());
+    EXPECT_EQ(0u, storage->stats().workspace_waits);
+    EXPECT_EQ(0u, storage->stats().cache_bytes);
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(IVFSearcherTest, CentroidLifetimeFollowsDestinationReader) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  ASSERT_NO_FATAL_FAILURE(build_nested_ivf());
+  auto mapped = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_EQ(0, mapped->init(Params()));
+  ASSERT_EQ(0, mapped->open(index_path_, false));
+  auto buffered = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, buffered->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, buffered->open(index_path_, false));
+
+  Params defaults;
+  defaults.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+  defaults.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 0.5f);
+  IVFSearcher searcher;
+  IVFStreamer streamer;
+  ASSERT_EQ(0, searcher.init(defaults));
+  ASSERT_EQ(0, searcher.load(mapped, IndexMetric::Pointer()));
+  ASSERT_EQ(0, streamer.init(index_meta_, defaults));
+  ASSERT_EQ(0, streamer.open(buffered));
+  auto context = searcher.create_context();
+  auto *ivf = dynamic_cast<IVFSearcherContext *>(context.get());
+  ASSERT_NE(nullptr, ivf);
+  ASSERT_NE(nullptr, ivf->centroid_searcher_ctx());
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dimension_);
+  std::vector<float> query(dimension_, 0.f);
+  for (uint32_t probes : {1U, 3U, 0U}) {
+    Params params;
+    params.set(PARAM_IVF_SEARCHER_NPROBE, probes);
+    const auto limit = probes ? probes : 2U;
+    for (bool use_buffer : {true, false}) {
+      context->set_topk(1);
+      ASSERT_EQ(0, context->update(params));
+      ASSERT_EQ(0, use_buffer
+                       ? streamer.search_impl(query.data(), meta, context)
+                       : searcher.search_impl(query.data(), meta, context));
+      auto *child = ivf->centroid_searcher_ctx().get();
+      ASSERT_NE(nullptr, child);
+      EXPECT_EQ(limit, child->result().size());
+      ASSERT_EQ(1u, context->result().size());
+      EXPECT_EQ(0u, context->result()[0].key());
+      context->reset();
+      EXPECT_EQ(use_buffer ? nullptr : child,
+                ivf->centroid_searcher_ctx().get());
+    }
+  }
+}
+
+TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
+  ASSERT_NO_FATAL_FAILURE(build_nested_ivf());
   auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
   ASSERT_EQ(0, storage->init(Params()));
   ASSERT_EQ(0, storage->open(index_path_, false));
@@ -4248,13 +5274,12 @@ TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
   ASSERT_EQ(0, streamer.open(storage));
   auto context = searcher.create_context();
   ASSERT_NE(nullptr, context);
-  context->set_topk(400);
   auto *ivf = dynamic_cast<IVFSearcherContext *>(context.get());
   ASSERT_NE(nullptr, ivf);
   std::vector<float> query(dimension_, 0.0f);
   IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension_);
-  // The centroid heap already holds one probe. Remembering the first query's
-  // overrides should succeed even when no more memory is available.
+  // A context may still belong to a previous mmap reader. Setting query
+  // options must not allocate a heap before the destination is known.
   Params first_query;
   first_query.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
   int first_update = IndexError_Runtime;
@@ -4262,6 +5287,7 @@ TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
     auto reset =
         ScopeGuard::Make([]() { fail_query_update_allocations = false; });
     fail_query_update_allocations = true;
+    context->set_topk(400);
     first_update = context->update(first_query);
   });
   ASSERT_EQ(0, first_update);
@@ -4269,6 +5295,8 @@ TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
   auto *source =
       dynamic_cast<IVFSearcherContext *>(ivf->centroid_searcher_ctx().get());
   ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, searcher.search_impl(query.data(), qmeta, context));
+  ASSERT_EQ(1U, source->result().size());
   const size_t one_probe_capacity =
       source->result_heap()->container().capacity();
   ASSERT_EQ(0, streamer.search_impl(query.data(), qmeta, context));
@@ -4391,6 +5419,19 @@ TEST_F(IVFSearcherTest, PartialQueryUpdatesSurviveContextRebind) {
   check_rebind(0.25f, 2001U, 1U, 4000U);
   ASSERT_EQ(0, context->update(Params()));
   check_rebind(0.25f, 2001U, 1U, 2001U);
+
+  // A completed query must not override the next one on the same reader.
+  // The reader was configured with three probes and threshold 10.
+  const auto heap_capacity = ivf->result_heap()->container().capacity();
+  context->reset();
+  EXPECT_TRUE(context->result().empty());
+  EXPECT_EQ(0u, context->topk());
+  EXPECT_EQ(10U, ivf->bruteforce_threshold());
+  EXPECT_EQ(heap_capacity, ivf->result_heap()->container().capacity());
+  context->set_topk(4000);
+  ASSERT_EQ(0, searcher.search_impl(query.data(), qmeta, context));
+  EXPECT_EQ(3U, ivf->centroid_searcher_ctx()->result().size());
+  EXPECT_EQ(4000U, ivf->max_scan_count());
 
   // Unspecified query fields still follow each index's defaults. An empty
   // update must also keep nprobe reset when the index has a nonzero default.
@@ -4745,6 +5786,26 @@ class IVFTurboTest : public testing::TestWithParam<TurboCase> {
   std::string path_;
 };
 
+TEST_P(IVFTurboTest, UncachedQuantizerLoadReleasesHeader) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto before = pool.used();
+  auto storage = std::make_shared<ChunkReadStorage>();
+  ASSERT_EQ(0, storage->init(UncachedChunkOptions()));
+  ASSERT_EQ(0, storage->open(path_, false));
+  IVFSearcher searcher;
+  ASSERT_EQ(0, searcher.init(search_params()));
+  ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  check_decoded_provider(searcher.create_provider());
+  check_searches(&searcher);
+  EXPECT_EQ(0u, storage->stats().workspace_waits);
+  ASSERT_EQ(0, searcher.unload());
+  ASSERT_EQ(0, storage->close());
+  EXPECT_EQ(before, pool.used());
+}
+
 TEST_P(IVFTurboTest, BatchedQueriesMatchIndependentQueries) {
   std::vector<float> queries;
   // Cross the internal query chunk boundary, with different centroid orders.
@@ -4754,9 +5815,20 @@ TEST_P(IVFTurboTest, BatchedQueriesMatchIndependentQueries) {
     queries[queries.size() - 2] += 0.013f * q;
   }
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
-  for (const char *storage_name :
-       {"FileReadStorage", "MMapFileReadStorage", "BufferReadStorage"}) {
+  for (const char *storage_name : {"FileReadStorage", "MMapFileReadStorage",
+                                   "BufferReadStorage", "ChunkReadStorage"}) {
     SCOPED_TRACE(storage_name);
+    auto &pool = MemoryLimitPool::get_instance();
+    const auto previous = pool.capacity();
+    const bool chunk = std::strcmp(storage_name, "ChunkReadStorage") == 0;
+    if (chunk) {
+      ASSERT_EQ(0, pool.init(32UL << 20));
+    }
+    auto restore = ScopeGuard::Make([&] {
+      if (chunk) {
+        EXPECT_EQ(0, pool.init(previous));
+      }
+    });
     auto storage = open_storage(storage_name);
     IVFSearcher searcher;
     ASSERT_EQ(0, searcher.init(search_params()));
@@ -4798,6 +5870,93 @@ TEST_P(IVFTurboTest, BatchedQueriesMatchIndependentQueries) {
               static_cast<bool>(ctx->entity()->many_distance()));
   }
 }
+
+// Exercise segment errors once per posting layout, independent of metric.
+class IVFReadErrorTest : public IVFTurboTest {};
+
+TEST_P(IVFReadErrorTest, QueryPreservesSegmentReadErrors) {
+  // Fail one segment after loading a real index. The search context clones
+  // the segment, so keep the fault switch shared for the retry.
+  class QuerySegment : public IndexSegmentStorage::Segment {
+   public:
+    explicit QuerySegment(const IndexStorage::Segment::Pointer &src)
+        : Segment(src, 0, src->data_size(), src->padding_size(),
+                  src->data_crc()) {}
+    IndexStorage::Segment::Pointer clone() override {
+      return shared_from_this();
+    }
+    size_t read(size_t off, IndexStorage::MemoryBlock &block,
+                size_t len) override {
+      if (error && !allow_one_read) return 0;
+      allow_one_read = false;
+      return Segment::read(off, block, len);
+    }
+    size_t read_scatter(size_t off, ScatterBlock &block, size_t len) override {
+      return error ? 0 : Segment::read_scatter(off, block, len);
+    }
+    size_t fetch(size_t off, void *out, size_t len) const override {
+      return error ? 0 : Segment::fetch(off, out, len);
+    }
+    int read_error() const override {
+      return error ? error : Segment::read_error();
+    }
+    int error{0};
+    bool allow_one_read{false};
+  };
+
+  auto file = open_storage("MMapFileReadStorage");
+  ASSERT_NE(nullptr, file);
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  for (const auto &id :
+       {IVF_INVERTED_META_SEG_ID, IVF_KEYS_SEG_ID, IVF_INVERTED_BODY_SEG_ID,
+        IVF_MAPPING_SEG_ID, IVF_OFFSETS_SEG_ID}) {
+    SCOPED_TRACE(id);
+    auto storage = std::make_shared<test::TestSegmentStorage>();
+    storage->segments = file->get_all();
+    auto &segment = storage->segments.at(id);
+    auto fault = std::make_shared<QuerySegment>(segment);
+    segment = fault;
+    IVFSearcher searcher;
+    ASSERT_EQ(0, searcher.init(search_params()));
+    ASSERT_EQ(0, searcher.load(storage, nullptr));
+    auto ctx = searcher.create_context();
+    auto filtered = searcher.create_context();
+    ASSERT_NE(nullptr, ctx);
+    ASSERT_NE(nullptr, filtered);
+    ctx->set_topk(kTopK);
+    filtered->set_topk(kTopK);
+    filtered->set_filter([](uint64_t key) { return key == Key(1); });
+    for (int error :
+         {IndexError_NoMemory, IndexError_ReadData, IndexError_Success}) {
+      SCOPED_TRACE(error);
+      fault->error = error;
+      if (id != IVF_MAPPING_SEG_ID && id != IVF_OFFSETS_SEG_ID) {
+        EXPECT_EQ(error, searcher.search_impl(queries_.data(), qmeta, ctx));
+        EXPECT_EQ(error,
+                  searcher.search_bf_impl(queries_.data(), qmeta, filtered));
+        EXPECT_EQ(error, searcher.search_bf_impl(queries_.data(), qmeta,
+                                                 kQueryCount, ctx));
+      } else {
+        // Fail the second vector fetch to exercise partial-result cleanup.
+        fault->allow_one_read = id == IVF_OFFSETS_SEG_ID;
+        ctx->set_fetch_vector(true);
+        EXPECT_EQ(error, searcher.search_impl(queries_.data(), qmeta, ctx));
+        if (error) EXPECT_TRUE(ctx->result().empty());
+        ctx->set_fetch_vector(false);
+      }
+      if (id != IVF_INVERTED_META_SEG_ID) {
+        EXPECT_EQ(error, searcher.search_bf_by_p_keys_impl(
+                             queries_.data(), {{Key(7)}}, qmeta, 1, ctx));
+      }
+    }
+    EXPECT_FALSE(ctx->result().empty());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PostingLayouts, IVFReadErrorTest,
+    testing::Values(TurboCase{"Fp32Quantizer", "SquaredEuclidean"},
+                    TurboCase{"PqInt4Quantizer", "SquaredEuclidean"}));
 
 TEST_P(IVFTurboTest, ManyDistanceAcrossStoragePages) {
   const auto type = quantizer_->type();
