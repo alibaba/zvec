@@ -60,6 +60,17 @@ class DocFilter : public IndexFilter {
 
   bool is_filtered(uint64_t id) const override;
 
+  bool has_fast_batch_filter() const override {
+    if (per_candidate_active_ && !interpreted_predicate_) {
+      return false;
+    }
+    return interpreted_predicate_ || delete_filter_ || has_static_mask_ ||
+           invert_roaring_;
+  }
+
+  void is_filtered_batch(const uint64_t *ids, size_t count,
+                         uint8_t *out_filtered) const override;
+
   // Returns brute-force candidate local row IDs for the caller:
   //   - std::nullopt: run normal index search
   //   - empty vector: no surviving candidates; caller skips underlying index
@@ -105,6 +116,7 @@ class DocFilter : public IndexFilter {
   void refresh_live_deletion();
   void record_callback_error(const Status &status) const;
   bool is_deleted(uint64_t id) const;
+  bool is_statically_excluded(uint64_t id) const;
   bool is_excluded_by_invert(uint64_t id) const;
   bool handle_out_of_bitmap_row(uint64_t id) const;
   Result<bool> is_matched_by_forward_filter(uint64_t id) const;
