@@ -148,6 +148,10 @@ class FtsColumnIndexer {
    */
   Result<void> flush();
 
+  bool seal_started() const {
+    return seal_started_.load();
+  }
+
   /*! Convert all Roaring-format postings in postings_cf to BitPacked format
    *  with inline tf/doc_len/max_score payloads and synchronously flush them
    *  along with segment statistics. Preserve auxiliary data until CF removal.
@@ -224,6 +228,7 @@ class FtsColumnIndexer {
   std::atomic<rocksdb::ColumnFamilyHandle *> doc_len_cf_{nullptr};
   mutable std::atomic<int> cf_counter_{0};
   std::atomic<bool> cf_dropped_{false};
+  std::atomic<bool> seal_started_{false};
   rocksdb::ColumnFamilyHandle *stat_cf_{nullptr};
 
   // Minimum doc length observed so far. Used as a (loose) lower bound on

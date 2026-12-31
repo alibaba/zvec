@@ -374,7 +374,7 @@ class SegmentImpl : public Segment,
   bool requires_writer_switch_unsafe() const {
     return frozen_ ||
            (invert_indexers_ && invert_indexers_->has_sealed_column()) ||
-           (fts_indexer_ && fts_indexer_->has_sealed_field());
+           (fts_indexer_ && fts_indexer_->requires_writer_switch());
   }
 
   // Helper functions for Open()

@@ -54,12 +54,14 @@
 #include <gtest/gtest.h>
 #include <magic_enum/magic_enum.hpp>
 #include <rocksdb/db.h>
+#include <rocksdb/utilities/stackable_db.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/common/id_map.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
@@ -3899,6 +3901,154 @@ TEST_F(CollectionTest, ReopenAfterFailedFtsWriterSwitch) {
   ASSERT_TRUE(docs.has_value()) << docs.error().message();
   EXPECT_EQ(docs->size(), 2u);
 }
+
+namespace {
+class InterruptedFtsSealTest : public CollectionTest,
+                               public ::testing::WithParamInterface<bool> {
+ protected:
+  void insert_range(int begin, int end) {
+    std::vector<Doc> docs;
+    for (int i = begin; i < end; ++i) {
+      auto doc = make_doc(std::to_string(i), i);
+      std::string text = i == 0   ? "beta other other other"
+                         : i == 1 ? "alpha alpha alpha alpha"
+                                  : "theta theta theta theta";
+      ASSERT_TRUE(doc.set<std::string>("content", text));
+      docs.push_back(std::move(doc));
+    }
+    expect_write(collection_->insert(docs), docs.size());
+  }
+
+  void prepare_writer() {
+    auto schema = make_schema();
+    if (GetParam()) {
+      ASSERT_TRUE(
+          schema.add_index("value", std::make_shared<InvertIndexParams>(true))
+              .ok());
+    }
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "content", DataType::STRING, false,
+                        std::make_shared<FtsIndexParams>()))
+                    .ok());
+    ASSERT_NO_FATAL_FAILURE(create(schema));
+    ASSERT_NO_FATAL_FAILURE(insert_range(0, 2));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+
+  void check_ranking() {
+    SearchQuery query;
+    query.target_.field_name_ = "content";
+    query.target_.clause_ = FtsClause{"beta OR alpha", ""};
+    query.topk_ = 2;
+    auto two = collection_->query(query);
+    ASSERT_TRUE(two.has_value()) << two.error().message();
+    ASSERT_EQ(two->size(), 2u);
+    EXPECT_EQ(two->front()->pk(), "1");
+    EXPECT_EQ(two->back()->pk(), "0");
+    query.topk_ = 1;
+    auto one = collection_->query(query);
+    ASSERT_TRUE(one.has_value()) << one.error().message();
+    ASSERT_EQ(one->size(), 1u);
+    EXPECT_EQ(one->front()->pk(), two->front()->pk());
+    EXPECT_FLOAT_EQ(one->front()->score(), two->front()->score());
+  }
+
+  void append_and_check() {
+    // In the old segment these rows would raise alpha's IDF above its
+    // packed WAND bound, causing Top-1 to prune the winning document.
+    ASSERT_NO_FATAL_FAILURE(insert_range(2, 102));
+    ASSERT_NO_FATAL_FAILURE(check_ranking());
+    auto manager = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(manager.has_value());
+    auto version = (*manager)->get_current_version();
+    ASSERT_EQ(version.persisted_segment_metas().size(), 1u);
+    EXPECT_EQ(version.writing_segment_meta()->min_doc_id(), 2u);
+
+    ASSERT_TRUE(collection_->optimize().ok());
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    ASSERT_NO_FATAL_FAILURE(check_ranking());
+    SearchQuery query;
+    query.target_.field_name_ = "content";
+    query.target_.clause_ = FtsClause{"theta", ""};
+    query.topk_ = 102;
+    auto appended = collection_->query(query);
+    ASSERT_TRUE(appended.has_value());
+    EXPECT_EQ(appended->size(), 100u);
+    EXPECT_EQ(collection_->stats().value().doc_count, 102u);
+  }
+};
+
+TEST_P(InterruptedFtsSealTest, RetryPartialConversionBeforeAppend) {
+  class FailSecondTerm : public rocksdb::StackableDB {
+   public:
+    using StackableDB::StackableDB;
+    rocksdb::Status Put(const rocksdb::WriteOptions &options,
+                        rocksdb::ColumnFamilyHandle *cf,
+                        const rocksdb::Slice &key,
+                        const rocksdb::Slice &value) override {
+      if (cf->GetName() == "content" && key == "beta" && failures_ < 2) {
+        ++failures_;
+        return rocksdb::Status::IOError("injected posting failure");
+      }
+      return StackableDB::Put(options, cf, key, value);
+    }
+
+   private:
+    int failures_{0};
+  };
+  ASSERT_NO_FATAL_FAILURE(prepare_writer());
+  auto reset = ailego::ScopeGuard::Make(
+      [] { FtsIndexer::before_seal_for_test = nullptr; });
+  FtsIndexer::before_seal_for_test = [](RocksdbContext &ctx) {
+    FtsIndexer::before_seal_for_test = nullptr;
+    ctx.db_.reset(new FailSecondTerm(ctx.db_.release()));
+  };
+  auto status = collection_->optimize();
+  ASSERT_FALSE(status.ok());
+  ASSERT_NE(status.message().find("term=beta"), std::string::npos);
+  // A second failure on the implicit retry must still reject the batch.
+  std::vector<Doc> blocked{make_doc("blocked", -1)};
+  ASSERT_TRUE(blocked[0].set<std::string>("content", "theta"));
+  auto result = collection_->insert(blocked);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_NE(result.error().message().find("term=beta"), std::string::npos);
+  append_and_check();
+}
+
+#if GTEST_HAS_DEATH_TEST
+TEST_P(InterruptedFtsSealTest, ReopenAfterConversionBeforeFirstDrop) {
+  class ExitBeforeDrop : public rocksdb::StackableDB {
+   public:
+    using StackableDB::StackableDB;
+    rocksdb::Status DropColumnFamily(rocksdb::ColumnFamilyHandle *cf) override {
+      std::_Exit(cf->GetName() == "content$TF" ? 0 : 1);
+    }
+  };
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        prepare_writer();
+        if (HasFailure()) std::_Exit(2);
+        FtsIndexer::before_seal_for_test = [](RocksdbContext &ctx) {
+          ctx.db_.reset(new ExitBeforeDrop(ctx.db_.release()));
+        };
+        collection_->optimize();
+        std::_Exit(3);
+      },
+      ::testing::ExitedWithCode(0), "");
+  options_.read_only_ = true;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_ranking());
+  options_.read_only_ = false;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  append_and_check();
+}
+#endif
+
+INSTANTIATE_TEST_SUITE_P(WithInvertedIndex, InterruptedFtsSealTest,
+                         ::testing::Bool());
+}  // namespace
 
 #if GTEST_HAS_DEATH_TEST
 TEST_F(InvertedSealTest, SyncedInsertSurvivesFailedWriterSwitch) {

@@ -2207,14 +2207,17 @@ namespace zvec {
 namespace {
 class FailSealStatsDB : public rocksdb::StackableDB {
  public:
-  FailSealStatsDB(rocksdb::DB *db, bool fail_put)
-      : rocksdb::StackableDB(db), fail_put_(fail_put) {}
+  enum class Failure { kStatsPut, kMarkerPut, kFlush };
+  FailSealStatsDB(rocksdb::DB *db, Failure failure)
+      : rocksdb::StackableDB(db), failure_(failure) {}
   rocksdb::Status Put(const rocksdb::WriteOptions &options,
                       rocksdb::ColumnFamilyHandle *cf,
                       const rocksdb::Slice &key,
                       const rocksdb::Slice &value) override {
-    if (fail_put_ && !failed_ &&
-        key.ToString().find("_total_docs") != std::string::npos) {
+    if (cf->GetName() == "text") ++posting_writes;
+    if (!failed_ &&
+        ((failure_ == Failure::kStatsPut && key == "text_total_docs") ||
+         (failure_ == Failure::kMarkerPut && value == "sealing"))) {
       failed_ = true;
       return rocksdb::Status::IOError("injected statistics write failure");
     }
@@ -2222,7 +2225,8 @@ class FailSealStatsDB : public rocksdb::StackableDB {
   }
   rocksdb::Status Flush(const rocksdb::FlushOptions &options,
                         rocksdb::ColumnFamilyHandle *cf) override {
-    if (!fail_put_ && !failed_ && cf->GetName() == kFtsStatCfName) {
+    if (failure_ == Failure::kFlush && !failed_ &&
+        cf->GetName() == kFtsStatCfName) {
       failed_ = true;
       return rocksdb::Status::IOError("injected statistics flush failure");
     }
@@ -2240,9 +2244,10 @@ class FailSealStatsDB : public rocksdb::StackableDB {
     return rocksdb::StackableDB::DropColumnFamily(cf);
   }
   int cleanup_calls{0};
+  int posting_writes{0};
 
  private:
-  bool fail_put_;
+  Failure failure_;
   bool failed_{false};
 };
 }  // namespace
@@ -2273,7 +2278,9 @@ TEST(FtsSealStatsTest, RejectsLegacyRoaringWithoutTermFrequencies) {
 }
 
 TEST(FtsSealStatsTest, PersistenceFailureDoesNotDeleteSideData) {
-  for (bool fail_put : {false, true}) {
+  using Failure = FailSealStatsDB::Failure;
+  for (auto failure :
+       {Failure::kStatsPut, Failure::kMarkerPut, Failure::kFlush}) {
     const std::string path = "./test_fts_stats_failure";
     FileHelper::RemoveDirectory(path);
     auto field = make_test_field_meta(
@@ -2282,9 +2289,10 @@ TEST(FtsSealStatsTest, PersistenceFailureDoesNotDeleteSideData) {
     ASSERT_NE(indexer, nullptr);
     ASSERT_TRUE(indexer->insert("text", 0, "shared shared").ok());
     auto *ctx = indexer->get("text")->ctx();
-    auto *fault = new FailSealStatsDB(ctx->db_.release(), fail_put);
+    auto *fault = new FailSealStatsDB(ctx->db_.release(), failure);
     ctx->db_.reset(fault);
     ASSERT_FALSE(indexer->seal_all().ok());
+    EXPECT_EQ(fault->posting_writes, 0);
     EXPECT_EQ(fault->cleanup_calls, 0);
     for (const auto &suffix :
          {kFtsTfSuffix, kFtsMaxTfSuffix, kFtsDocLenSuffix}) {
@@ -2340,9 +2348,8 @@ TEST_P(FtsSealCleanupDeathTest, ResumeCleanupAfterProcessExit) {
       ::testing::ExitedWithCode(0), "");
   auto recovered = FtsIndexer::CreateAndOpen(path, {field}, false);
   ASSERT_NE(recovered, nullptr);
-  if (during_drop) {
-    EXPECT_FALSE(recovered->insert("text", 1, "unexpected").ok());
-  }
+  EXPECT_TRUE(recovered->requires_writer_switch());
+  EXPECT_FALSE(recovered->insert("text", 1, "unexpected").ok());
   ASSERT_TRUE(recovered->seal_all().ok());
   auto *ctx = recovered->get("text")->ctx();
   for (const auto &suffix : {kFtsTfSuffix, kFtsMaxTfSuffix, kFtsDocLenSuffix}) {

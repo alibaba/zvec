@@ -72,6 +72,25 @@ Result<void> FtsColumnIndexer::open_reader(
   doc_len_cf_ = doc_len_cf;
   stat_cf_ = stat_cf;
 
+  // A missing $TF means conversion finished. With $TF still present, a
+  // marker means we must resume conversion before switching writers.
+  seal_started_ = !term_freq_cf;
+  if (term_freq_cf) {
+    if (!ctx || !stat_cf) {
+      return tl::make_unexpected(Status::InternalError(
+          "FtsColumnIndexer: missing statistics CF. field=", field_name));
+    }
+    std::string marker;
+    auto s = ctx->db_->Get(ctx->read_opts_, stat_cf,
+                           make_seal_state_key(field_name), &marker);
+    if (!s.ok() && !s.IsNotFound()) {
+      return tl::make_unexpected(Status::InternalError(
+          "FtsColumnIndexer: read seal marker failed. field=", field_name,
+          " status=", s.ToString()));
+    }
+    seal_started_ = s.ok();
+  }
+
   scorer_ = std::make_shared<BM25Scorer>(bm25_params);
 
   // doc_len_cf == nullptr → immutable path, load persisted stats.
@@ -81,7 +100,7 @@ Result<void> FtsColumnIndexer::open_reader(
   // legitimately has no stats yet and falls back to zero below.
   auto load_stats_ret = scorer_->load_segment_stats(field_name, ctx, stat_cf);
   if (load_stats_ret != 0) {
-    if (doc_len_cf == nullptr) {
+    if (doc_len_cf == nullptr || seal_started_) {
       return tl::make_unexpected(Status::InternalError(
           "FtsColumnIndexer failed to load segment stats. field=", field_name));
     }
@@ -610,7 +629,7 @@ Result<TokenizerPipelinePtr> FtsColumnIndexer::write_pipeline() const {
         "FtsColumnIndexer::insert: not opened. field=", field_name_));
   }
 
-  if (cf_dropped_.load(std::memory_order_acquire)) {
+  if (seal_started_ || cf_dropped_.load(std::memory_order_acquire)) {
     return tl::make_unexpected(Status::InternalError(
         "FtsColumnIndexer::insert: field is sealed. field=", field_name_));
   }
@@ -818,6 +837,24 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
       doc_lens[local_doc_id] = doc_len;
       iter->Next();
     }
+    if (!iter->status().ok()) {
+      return tl::make_unexpected(
+          Status::InternalError(iter->status().ToString()));
+    }
+  }
+
+  // The first in-place rewrite fixes BM25 bounds to the current stats.
+  // FTS writes bypass the RocksDB WAL, so flush the marker and stats first.
+  seal_started_ = true;
+  auto s = ctx_->db_->Put(ctx_->write_opts_, stat_cf_,
+                          make_seal_state_key(field_name_), "sealing");
+  rocksdb::FlushOptions flush_options;
+  flush_options.wait = true;
+  if (s.ok()) s = ctx_->db_->Flush(flush_options, stat_cf_);
+  if (!s.ok()) {
+    return tl::make_unexpected(Status::InternalError(
+        "FtsColumnIndexer: persist seal marker failed. field=", field_name_,
+        " status=", s.ToString()));
   }
 
   // ---------------------------------------------------------------
@@ -900,6 +937,10 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
       tfs.push_back(tf);
       iter->Next();
     }
+    if (!iter->status().ok()) {
+      return tl::make_unexpected(
+          Status::InternalError(iter->status().ToString()));
+    }
   }
   // Flush the last term.
   auto ret = flush_current_term();
@@ -910,22 +951,11 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
   // Postings writes bypass the RocksDB WAL. Make the converted data durable
   // before clearing the side CFs: a successful dump can publish this segment
   // before its RocksDB is closed, and recovery expects BitPacked postings.
-  rocksdb::FlushOptions flush_options;
-  flush_options.wait = true;
   auto flush_status = ctx_->db_->Flush(flush_options, postings_cf_);
   if (!flush_status.ok()) {
     return tl::make_unexpected(Status::InternalError(
         "FtsColumnIndexer::convert_postings_to_bitpacked: flush failed. field=",
         field_name_, " status=", flush_status.ToString()));
-  }
-
-  // Statistics must also survive before $TF is dropped. Keep auxiliary data
-  // intact until DropColumnFamily so a failed first drop can retry conversion.
-  flush_status = ctx_->db_->Flush(flush_options, stat_cf_);
-  if (!flush_status.ok()) {
-    return tl::make_unexpected(Status::InternalError(
-        "FtsColumnIndexer: flush statistics failed. field=", field_name_,
-        " status=", flush_status.ToString()));
   }
 
   return {};

@@ -114,7 +114,7 @@ class Segment {
   virtual void set_initial_doc_id(uint64_t min_doc_id) = 0;
 
   // A writer must switch before accepting more writes if it is frozen or
-  // if an interrupted dump has already sealed any individual index.
+  // if an interrupted dump has sealed an index or begun FTS conversion.
   virtual bool requires_writer_switch() const {
     return false;
   }

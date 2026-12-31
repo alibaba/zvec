@@ -74,6 +74,10 @@ class FtsIndexer {
   // Seal all fields (used by dump path).
   Status seal_all();
 
+  // Allow collection tests to inject RocksDB failures on the dumping thread.
+  inline static thread_local void (*before_seal_for_test)(RocksdbContext &) =
+      nullptr;
+
   const std::string &working_dir() const {
     return working_dir_;
   }
@@ -86,8 +90,11 @@ class FtsIndexer {
     return indexers_.find(field_name) != indexers_.end();
   }
 
-  bool has_sealed_field() const {
-    return has_sealed_field_;
+  bool requires_writer_switch() const {
+    for (const auto &[name, indexer] : indexers_) {
+      if (indexer->seal_started()) return true;
+    }
+    return false;
   }
 
  private:
@@ -99,7 +106,6 @@ class FtsIndexer {
   std::string working_dir_;
   std::shared_ptr<RocksdbContext> fts_ctx_;
   std::unordered_map<std::string, fts::FtsColumnIndexerPtr> indexers_;
-  bool has_sealed_field_{false};
 };
 
 }  // namespace zvec
