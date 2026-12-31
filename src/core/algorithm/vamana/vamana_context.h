@@ -207,6 +207,11 @@ class VamanaContext : public IndexContext {
     return build_distance_offset_;
   }
 
+  //! Whether RobustPrune should use the inner-product occlusion rule
+  inline bool is_inner_product() const {
+    return is_inner_product_;
+  }
+
   inline void set_max_scan_num(uint32_t max_scan_num) {
     max_scan_num_ = max_scan_num;
   }
@@ -409,6 +414,9 @@ class VamanaContext : public IndexContext {
 
   //! Cached build-time distance offset (see build_distance_offset()).
   float build_distance_offset_{0.0f};
+
+  //! Cached from the metric (see is_inner_product()).
+  bool is_inner_product_{false};
 
   VisitFilter::Mode filter_mode_{VisitFilter::BitMap};
   float filter_negative_prob_{VamanaEntity::kDefaultBFNegativeProbability};

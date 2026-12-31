@@ -110,6 +110,11 @@ class InnerProductMetric : public IndexMetric,
     return true;
   }
 
+  //! Retrieve if the internal distance is a negated inner product
+  bool is_inner_product() const override {
+    return true;
+  }
+
   //! Retrieve params of Metric
   const ailego::Params &params() const override {
     return params_;
