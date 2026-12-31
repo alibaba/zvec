@@ -647,6 +647,12 @@ TEST(IVFBufferedBuildTest, IdleReadersReturnQueryWorkspaceBeforeWorkerExit) {
     bool expect_centroids{false};
     std::weak_ptr<core::IVFEntity> entity;
 
+    uint64_t read_buffer_bytes() const {
+      const auto stats =
+          std::dynamic_pointer_cast<core::ChunkReadStorage>(storage_)->stats();
+      return stats.cache_bytes + stats.workspace_bytes;
+    }
+
    protected:
     int _prepare_for_search(const VectorData &query,
                             const BaseIndexQueryParam::Pointer &params,
@@ -727,8 +733,20 @@ TEST(IVFBufferedBuildTest, IdleReadersReturnQueryWorkspaceBeforeWorkerExit) {
     }
     auto reclaim_cache = [&] {
       auto &queue = ailego::BlockEvictionQueue::get_instance();
-      for (int i = 0; i < 16; ++i)
+      // The background evictor may have dequeued a buffer without releasing
+      // its charge yet. Wait for the readers to drain before sampling the pool.
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      uint64_t pending;
+      do {
         queue.reclaim_for_allocation(pool.capacity());
+        pending = 0;
+        for (const auto &reader : readers)
+          pending += reader->read_buffer_bytes();
+        if (pending == 0) break;
+        std::this_thread::yield();
+      } while (std::chrono::steady_clock::now() < deadline);
+      EXPECT_EQ(0u, pending);
     };
     reclaim_cache();
     constexpr size_t room = 768UL << 10;
