@@ -66,7 +66,7 @@ int HnswRabitqQueryAlgorithm::search(HnswRabitqQueryEntity *entity,
 
   if (ex_bits_ > 0) {
     // Use all quantization bits for the final entry before inserting it.
-    get_full_est(entity_.get_vector(entry_point), curest, *entity);
+    get_multibit_est(entity_.get_vector(entry_point), curest, *entity);
   }
 
   auto &topk_heap = ctx->topk_heap();
@@ -196,7 +196,7 @@ int HnswRabitqQueryAlgorithm::search_neighbors(
       }
       if (ex_bits_ > 0) {
         // Compute the full estimate if promising.
-        get_full_est(cand_vector, candest, *query_entity);
+        get_multibit_est(cand_vector, candest, *query_entity);
       }
       candidates.emplace(node, ResultRecord(candest));
       // update entry_point for next level scan
@@ -391,7 +391,7 @@ void HnswRabitqQueryAlgorithm::get_bin_est(
   }
 }
 
-void HnswRabitqQueryAlgorithm::get_full_est(
+void HnswRabitqQueryAlgorithm::get_multibit_est(
     const void *vector, EstimateRecord &res,
     HnswRabitqQueryEntity &entity) const {
   const auto &q_to_centroids = entity.q_to_centroids;
