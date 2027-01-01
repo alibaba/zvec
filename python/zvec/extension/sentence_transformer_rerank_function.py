@@ -335,6 +335,9 @@ class DefaultLocalReRanker(SentenceTransformerFunctionBase, RerankFunction):
         if isinstance(query_results, dict):
             query_results = list(query_results.values())
 
+        if not any(query_results):
+            return []
+
         # Collect and deduplicate documents
         id_to_doc: dict[str, Doc] = {}
         doc_ids: list[str] = []

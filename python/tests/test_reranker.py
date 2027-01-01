@@ -194,11 +194,12 @@ class TestQwenReRanker:
         reranker = QwenReRanker(query="test", api_key="test_key", rerank_field="title")
         assert reranker.rerank_field == "title"
 
-    def test_rerank_empty_results(self):
+    @pytest.mark.parametrize("query_results", [{}, [[], []], {"vector1": []}])
+    def test_rerank_empty_results(self, query_results):
         reranker = QwenReRanker(
             query="test", api_key="test_key", rerank_field="content"
         )
-        results = reranker.rerank({})
+        results = reranker.rerank(query_results)
         assert results == []
 
     def test_rerank_no_valid_documents(self):
@@ -567,7 +568,8 @@ class TestDefaultLocalReRanker:
             )
             assert reranker.batch_size == 128
 
-    def test_rerank_empty_results(self):
+    @pytest.mark.parametrize("query_results", [{}, [[], []], {"vector1": []}])
+    def test_rerank_empty_results(self, query_results):
         """Test rerank with empty query_results."""
         mock_model = MagicMock()
         mock_model.predict = MagicMock()
@@ -580,7 +582,7 @@ class TestDefaultLocalReRanker:
             return_value=mock_st,
         ):
             reranker = DefaultLocalReRanker(query="test", rerank_field="content")
-            results = reranker.rerank({})
+            results = reranker.rerank(query_results)
             assert results == []
 
     def test_rerank_no_valid_documents(self):
