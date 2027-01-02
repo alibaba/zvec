@@ -14,6 +14,7 @@
 
 #include <array>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 #include <gtest/gtest.h>
@@ -228,6 +229,34 @@ TEST_F(VamanaFastSearchTest, DuplicateNeighborsAndReusedContextMatchFresh) {
   }
 }
 
+TEST_F(VamanaFastSearchTest, ReusesContextAcrossPoolAndFilteredSearch) {
+  create_graph({10, 2, 3, 1}, {{1, 2}, {0, 2}, {3}, {}});
+  const std::vector<std::pair<uint64_t, float>> all = {
+      {3, 1}, {1, 4}, {2, 9}, {0, 100}};
+  const std::vector<std::pair<uint64_t, float>> filtered = {
+      {3, 1}, {1, 4}, {0, 100}};
+  auto check = [&](uint32_t capacity, bool use_filter) {
+    SCOPED_TRACE(capacity);
+    if (use_filter) {
+      // Exclude the only path to node 3 from results, but still expand it.
+      context_->set_filter([](uint64_t key) { return key == 2; });
+    } else {
+      context_->set_filter(nullptr);
+    }
+    search(0, capacity);
+    EXPECT_EQ(use_filter ? filtered : all, results());
+    context_->search_result().dispatch([&](const auto &active) {
+      using Heap = std::decay_t<decltype(active)>;
+      EXPECT_EQ(use_filter, (std::is_same_v<Heap, TopkHeap>));
+      EXPECT_EQ(capacity, SearchResult::capacity(active));
+    });
+  };
+  check(128, false);
+  check(4, true);
+  check(129, false);
+  check(128, false);
+}
+
 TEST_F(VamanaFastSearchTest, EmptyNeighborRowKeepsTheEntryPoint) {
   create_graph({0}, {{}});
   search(0, 1);
@@ -259,7 +288,7 @@ TEST_F(VamanaFastSearchTest, InvalidVisitFilterFailsSearchExplicitly) {
   std::array<float, kDimension> query{};
   context_->reset_query(query.data());
   EXPECT_EQ(IndexError_Runtime, algorithm_->search(context_.get()));
-  EXPECT_EQ(0U, context_->search_heap().size());
+  EXPECT_EQ(0U, context_->search_result().size());
   EXPECT_TRUE(evaluated_.empty());
 }
 

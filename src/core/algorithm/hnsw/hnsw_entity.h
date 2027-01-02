@@ -13,9 +13,10 @@
 // limitations under the License.
 #pragma once
 
+#include <cstdint>
 #include <cstring>
+#include <functional>
 #include <ailego/utility/memory_helper.h>
-#include <zvec/ailego/container/heap.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_dumper.h>
 #include <zvec/core/framework/index_error.h>
@@ -29,9 +30,6 @@ using node_id_t = uint32_t;
 using key_t = uint64_t;
 using level_t = int32_t;
 using dist_t = float;
-using TopkHeap = ailego::KeyValueHeap<node_id_t, dist_t>;
-using CandidateHeap =
-    ailego::KeyValueHeap<node_id_t, dist_t, std::greater<dist_t>>;
 constexpr node_id_t kInvalidNodeId = static_cast<node_id_t>(-1);
 constexpr key_t kInvalidKey = static_cast<key_t>(-1);
 class DistCalculator;

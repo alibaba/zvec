@@ -16,7 +16,7 @@
 #include <utility>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/interface/constants.h>
-#include "utility/search_heap.h"
+#include "utility/search_result.h"
 #include "utility/visit_filter.h"
 #include "vamana_dist_calculator.h"
 #include "vamana_entity.h"
@@ -45,7 +45,7 @@ class VamanaContext : public IndexContext {
 
   void set_topk(uint32_t val) override {
     topk_ = val;
-    search_heap_.limit(std::max(val, ef_));
+    search_result_.limit(std::max(val, ef_));
   }
 
   const IndexDocumentList &result() const override {
@@ -150,8 +150,8 @@ class VamanaContext : public IndexContext {
   inline TopkHeap &update_heap() {
     return update_heap_;
   }
-  inline SearchHeap &search_heap() {
-    return search_heap_;
+  inline SearchResult &search_result() {
+    return search_result_;
   }
   inline VisitFilter &visit_filter() {
     return visit_filter_;
@@ -277,7 +277,7 @@ class VamanaContext : public IndexContext {
   }
 
   void reset() override {
-    search_heap_.clear();
+    search_result_.clear();
     dc_.clear();
     for (auto &it : results_) {
       it.clear();
@@ -318,7 +318,7 @@ class VamanaContext : public IndexContext {
   }
 
   inline void clear() {
-    search_heap_.clear();
+    search_result_.clear();
     dc_.clear();
     for (auto &it : results_) {
       it.clear();
@@ -335,7 +335,7 @@ class VamanaContext : public IndexContext {
     if (force_padding_topk_) {
       fill_random_to_topk_full();
     }
-    search_heap_.for_each_sorted(topk_, [&](node_id_t id, dist_t score) {
+    search_result_.for_each_sorted(topk_, [&](node_id_t id, dist_t score) {
       if (score > this->threshold()) {
         return false;
       }
@@ -385,7 +385,7 @@ class VamanaContext : public IndexContext {
   size_t min_scan_limit_{VamanaEntity::kDefaultMinScanLimit};
   uint32_t magic_{0U};
   std::vector<IndexDocumentList> results_{};
-  SearchHeap search_heap_{};
+  SearchResult search_result_{};
   TopkHeap update_heap_{};
   CandidateHeap candidates_{};
   VisitFilter visit_filter_{};

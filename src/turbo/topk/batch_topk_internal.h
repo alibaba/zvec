@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #pragma once
+#include <turbo/isa.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/turbo/batch_topk.h>
 
